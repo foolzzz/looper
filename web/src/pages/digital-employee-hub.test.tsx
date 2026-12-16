@@ -13,11 +13,13 @@ vi.mock("@/components/digital-employee-studio", () => ({
     managerName,
     defaultOpen,
     refreshToken = 0,
+    focusTab = null,
   }: {
     managerId: string;
     managerName: string;
     defaultOpen?: boolean;
     refreshToken?: number;
+    focusTab?: string | null;
   }) => (
     <div
       data-mock-studio=""
@@ -25,6 +27,7 @@ vi.mock("@/components/digital-employee-studio", () => ({
       data-manager-name={managerName}
       data-default-open={String(Boolean(defaultOpen))}
       data-refresh-token={String(refreshToken)}
+      data-focus-tab={focusTab ?? ""}
     >
       Studio:{managerId}:{managerName}
     </div>
@@ -33,6 +36,58 @@ vi.mock("@/components/digital-employee-studio", () => ({
 
 vi.mock("@/components/intent-rules-settings", () => ({
   IntentRulesSettings: () => <div data-mock-intent-rules="">Mock Intent Rules</div>,
+}));
+
+vi.mock("@/components/role-settings", () => ({
+  RolesSection: ({ sub }: { sub?: string }) => (
+    <div data-mock-roles-section="" data-sub={sub ?? ""}>
+      Mock RolesSection
+    </div>
+  ),
+}));
+
+vi.mock("@/components/workflows", () => ({
+  WorkflowsSection: () => <div data-mock-workflows-section="">Mock WorkflowsSection</div>,
+}));
+
+vi.mock("@/components/catalog-card", () => ({
+  CatalogCard: () => <div data-mock-catalog-card="">Mock CatalogCard</div>,
+}));
+
+vi.mock("@/components/digital-employee-soul-view", () => ({
+  DigitalEmployeeSoulView: ({
+    managerId,
+    onJumpToConfig,
+  }: {
+    managerId: string;
+    onJumpToConfig: (target: string) => void;
+  }) => (
+    <div data-mock-soul-view="" data-manager-id={managerId}>
+      SoulView:{managerId}
+      <button type="button" data-mock-jump-persona="" onClick={() => onJumpToConfig("config:persona")}>
+        Jump Persona
+      </button>
+    </div>
+  ),
+}));
+
+vi.mock("@/components/digital-employee-config-panel", () => ({
+  DigitalEmployeeConfigPanel: ({
+    manager,
+    focusSection,
+  }: {
+    manager: { id: string; name: string };
+    focusSection?: string | null;
+  }) => (
+    <div data-mock-config-panel="" data-manager-id={manager.id} data-focus-section={focusSection ?? ""}>
+      ConfigPanel:{manager.id}
+    </div>
+  ),
+  DigitalEmployeeBindingsPanel: ({ manager }: { manager: { id: string } }) => (
+    <div data-mock-bindings-panel="" data-manager-id={manager.id}>
+      BindingsPanel:{manager.id}
+    </div>
+  ),
 }));
 
 interface CallRecord {
@@ -271,17 +326,35 @@ describe("DigitalEmployeeHubPage", () => {
     vi.unstubAllGlobals();
   });
 
-  it("loads roster, renders summary status badges, and switches selected digital employee", async () => {
+  it("renders persistent left employee roster, filters items, shows status badges, and switches selected digital employee", async () => {
     await act(async () => {
       root.render(<DigitalEmployeeHubPage />);
     });
     await settle();
 
-    // Default manager is normalized from "管家" to "数字员工".
-    const select = host.querySelector<HTMLSelectElement>('select[aria-label="选择数字员工"]')!;
-    expect(select).not.toBeNull();
-    expect(select.value).toBe("manager");
-    expect(select.options[0].textContent).toContain("数字员工 (manager)");
+    // Persistent left roster pane lists both employees; default manager is normalized from "管家" to "数字员工".
+    const roster = host.querySelector("[data-employee-roster]")!;
+    expect(roster).not.toBeNull();
+    const mgrBtn = roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager"]')!;
+    const opsBtn = roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager-ops"]')!;
+    expect(mgrBtn).not.toBeNull();
+    expect(opsBtn).not.toBeNull();
+    expect(mgrBtn.getAttribute("aria-selected")).toBe("true");
+    expect(mgrBtn.textContent).toContain("数字员工");
+    expect(opsBtn.textContent).toContain("Ops Bot");
+
+    // Search filter narrows the roster list.
+    const searchInput = roster.querySelector<HTMLInputElement>("[data-employee-roster-search]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "Ops");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(roster.querySelector('[data-employee-roster-item="manager"]')).toBeNull();
+    expect(roster.querySelector('[data-employee-roster-item="manager-ops"]')).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
 
     // Compact summary strip reflects active counts & governance states.
     expect(host.querySelector('[data-hub-stat="playbooks"]')?.textContent).toContain("2");
@@ -296,10 +369,9 @@ describe("DigitalEmployeeHubPage", () => {
     expect(studio.getAttribute("data-manager-name")).toBe("数字员工");
     expect(studio.getAttribute("data-default-open")).toBe("true");
 
-    // Switch dropdown to manager-ops -> reloads counts and passes new managerId to Studio.
+    // Click manager-ops in left roster -> reloads counts and passes new managerId to Studio.
     await act(async () => {
-      select.value = "manager-ops";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
+      roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager-ops"]')!.click();
     });
     await settle();
 
@@ -308,6 +380,48 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector('[data-hub-stat="proposals"]')?.textContent).toContain("2");
     expect(host.querySelector("[data-mock-studio]")?.getAttribute("data-manager-id")).toBe("manager-ops");
     expect(host.querySelector("[data-mock-studio]")?.getAttribute("data-manager-name")).toBe("Ops Bot");
+
+    // Switch to Prompt Assembly (SOUL.md) perspective and jump back to config:persona section.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[data-hub-perspective="soul"]')!.click();
+    });
+    expect(host.querySelector("[data-mock-soul-view]")?.getAttribute("data-manager-id")).toBe("manager-ops");
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-mock-jump-persona]")!.click();
+    });
+    const configPanel = host.querySelector("[data-mock-config-panel]")!;
+    expect(configPanel.getAttribute("data-manager-id")).toBe("manager-ops");
+    expect(configPanel.getAttribute("data-focus-section")).toBe("persona");
+
+    // Switch to Skills & Channels tab.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[data-hub-tab="bindings"]')!.click();
+    });
+    expect(host.querySelector("[data-mock-bindings-panel]")?.getAttribute("data-manager-id")).toBe("manager-ops");
+
+    // Navigate to Roles & Workflows orchestration views directly inside #employee left rail.
+    await act(async () => {
+      roster.querySelector<HTMLButtonElement>('button[data-roster-orchestration="roles"]')!.click();
+    });
+    expect(host.querySelector("[data-mock-roles-section]")).not.toBeNull();
+
+    await act(async () => {
+      roster.querySelector<HTMLButtonElement>('button[data-roster-orchestration="workflows"]')!.click();
+    });
+    expect(host.querySelector("[data-mock-workflows-section]")).not.toBeNull();
+
+    await act(async () => {
+      roster.querySelector<HTMLButtonElement>('button[data-roster-orchestration="catalog"]')!.click();
+    });
+    expect(host.querySelector("[data-mock-catalog-card]")).not.toBeNull();
+
+    // Clicking an employee in the roster returns from orchestration mode back to employee workspace.
+    await act(async () => {
+      roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager"]')!.click();
+    });
+    await settle();
+    expect(host.querySelector("[data-mock-bindings-panel]")?.getAttribute("data-manager-id")).toBe("manager");
   });
 
   it("switches across all 3 tabs and updates Event Triage settings (including confirmation flow)", async () => {
@@ -377,31 +491,37 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector("[data-mock-intent-rules]")).not.toBeNull();
   });
 
-  it("translates headers, dropdown default label, summary badges, tabs, and triage card between EN and ZH", async () => {
+  it("translates headers, roster default label, summary badges, tabs, and triage card between EN and ZH", async () => {
     await act(async () => {
       root.render(<DigitalEmployeeHubPage />);
     });
     await settle();
 
-    expect(host.textContent).toContain("数字员工中心");
-    expect(host.textContent).toContain("职责与盯防");
+    expect(host.textContent).toContain("数字员工");
+    expect(host.textContent).toContain("职责与自治");
+    expect(host.textContent).toContain("基础与模型");
+    expect(host.textContent).toContain("技能与渠道");
+    expect(host.textContent).toContain("Prompt 组装 (SOUL.md)");
     expect(host.textContent).toContain("主动治理与降噪");
     expect(host.textContent).toContain("意图规则");
 
     await act(async () => {
       applyLocale("en");
     });
-    expect(host.textContent).toContain("Digital Employee Hub");
+    expect(host.textContent).toContain("Digital Employees");
     expect(host.textContent).toContain("Active Playbooks");
     expect(host.textContent).toContain("Active Watches");
     expect(host.textContent).toContain("Pending Proposals");
     expect(host.textContent).toContain("Proactive DND");
     expect(host.textContent).toContain("Event Triage");
     expect(host.textContent).toContain("Playbooks & Watches");
+    expect(host.textContent).toContain("Identity & Model");
+    expect(host.textContent).toContain("Skills & Channels");
+    expect(host.textContent).toContain("Prompt Assembly (SOUL.md)");
     expect(host.textContent).toContain("Governance & Noise");
     expect(host.textContent).toContain("Intent Rules");
-    const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select Digital Employee"]')!;
-    expect(select.options[0].textContent).toContain("Digital Employee (manager)");
+    const roster = host.querySelector("[data-employee-roster]")!;
+    expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Digital Employee");
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[data-hub-tab="governance"]')!.click();
@@ -478,11 +598,10 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector('[data-hub-stat="proposals"]')?.textContent).toContain("0");
     expect(host.querySelector("[data-mock-studio]")?.getAttribute("data-refresh-token")).toBe("1");
 
-    // Switch to manager-ops (2 pending: Memory & Rule) and test 1-click Reject
-    const select = host.querySelector<HTMLSelectElement>('select[aria-label="选择数字员工"]')!;
+    // Switch to manager-ops via left roster (2 pending: Memory & Rule) and test 1-click Reject
+    const opsRosterBtn = host.querySelector<HTMLButtonElement>('[data-employee-roster] [data-employee-roster-item="manager-ops"]')!;
     await act(async () => {
-      select.value = "manager-ops";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
+      opsRosterBtn.click();
     });
     await settle();
 

@@ -474,17 +474,15 @@ describe("Sidebar Settings 5-group consolidation", () => {
     });
 
     const groupButtons = [...host.querySelectorAll<HTMLButtonElement>("#sidebar-settings-pages button[data-sidebar-settings-group]")];
-    expect(groupButtons).toHaveLength(5);
+    expect(groupButtons).toHaveLength(4);
     expect(groupButtons.map((b) => b.getAttribute("data-sidebar-settings-group"))).toEqual([
       "models",
-      "agents",
       "channels",
       "runtime",
       "system",
     ]);
     expect(groupButtons.map((b) => b.textContent?.trim())).toEqual([
       "模型与供应商",
-      "角色与编排",
       "对话与渠道",
       "知识与治理",
       "系统与接入",
@@ -510,14 +508,13 @@ describe("Sidebar Settings 5-group consolidation", () => {
     await act(async () => { enBtn.click(); });
     expect(groupButtons.map((b) => b.textContent?.trim())).toEqual([
       "Models & Providers",
-      "Roles & Workflows",
       "Chat & Channels",
       "Knowledge & Guardrails",
       "System & Access",
     ]);
   });
 
-  it("opens DEFAULT_SETTINGS_PAGE from collapsed 48px rail when not on a Settings page", async () => {
+  it("opens DEFAULT_SIDEBAR_SETTINGS_PAGE from collapsed 48px rail when not on a Settings page", async () => {
     const onOpenSettings = vi.fn();
     await act(async () => {
       root.render(
@@ -539,6 +536,6 @@ describe("Sidebar Settings 5-group consolidation", () => {
     expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
     const settingsBtn = host.querySelector<HTMLButtonElement>('nav[aria-label="设置"] > button')!;
     act(() => { settingsBtn.click(); });
-    expect(onOpenSettings).toHaveBeenCalledWith("roles");
+    expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 });

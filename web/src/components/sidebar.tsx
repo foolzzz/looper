@@ -21,8 +21,8 @@ import { Badge } from "@/components/ui/badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
 import {
-  DEFAULT_SETTINGS_PAGE,
-  SETTINGS_GROUPS,
+  DEFAULT_SIDEBAR_SETTINGS_PAGE,
+  SIDEBAR_SETTINGS_GROUPS,
   settingsGroupLabel,
   type SettingsGroupId,
   type SettingsPageId,
@@ -565,7 +565,7 @@ function SettingsGroup({
         type="button"
         onClick={() => {
           if (collapsed) {
-            onOpen(activePage ?? DEFAULT_SETTINGS_PAGE);
+            onOpen(activePage ?? DEFAULT_SIDEBAR_SETTINGS_PAGE);
             return;
           }
           toggle();
@@ -591,7 +591,7 @@ function SettingsGroup({
         />
       </button>
       <ul id={SETTINGS_LIST_ID} hidden={!expanded} className={cn("mt-0.5 space-y-0.5", collapsed && "lg:hidden")}>
-        {SETTINGS_GROUPS.map((group) => {
+        {SIDEBAR_SETTINGS_GROUPS.map((group) => {
           const Icon = SETTINGS_GROUP_ICONS[group.id];
           const active = activePage !== null && group.pages.includes(activePage);
           const itemLabel = settingsGroupLabel(group, effectiveLocale);

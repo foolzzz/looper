@@ -1089,3 +1089,102 @@ export async function rollbackEmployeeBlueprint(input: {
     ),
   );
 }
+
+export type SoulAssemblyAudience = "operator" | "group" | "client";
+export type SoulAssemblyEnvelope = "system_prompt" | "turn_context" | "autonomy";
+export type SoulAssemblyLayerStatus = "active" | "standby" | "omitted";
+
+export interface SoulAssemblyLayer {
+  layer_id: string;
+  order: number;
+  envelope: SoulAssemblyEnvelope;
+  title_zh: string;
+  title_en: string;
+  source: string;
+  status: SoulAssemblyLayerStatus;
+  status_reason: string;
+  status_reason_zh?: string;
+  status_reason_en?: string;
+  chars: number;
+  sha256: string;
+  edit_target: string;
+  default_expanded: boolean;
+  content: string;
+}
+
+export interface SoulAssemblyPlaybookIndexItem {
+  playbook_id: string;
+  slug: string;
+  title: string;
+  trigger_keywords: string[];
+  stakes_level: StakesLevel;
+  enabled: boolean;
+  sop_chars: number;
+}
+
+export interface SoulAssemblyBudget {
+  system_prompt_chars: number;
+  initial_turn_context_chars: number;
+  triggered_playbooks_chars: number;
+  total_initial_chars: number;
+  estimated_tokens: number;
+  core_soul_chars: number;
+  recommended_soul_max_chars: number;
+  needs_prompt_diet: boolean;
+}
+
+export interface SoulAssemblyEmployeeMeta {
+  manager_id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  enabled: boolean;
+  tools: string;
+  task_scope: string;
+  task_policy: string;
+  routing_mode: string;
+  routing_aliases: string[];
+  routing_hint: string;
+  routing_priority: number;
+  access_scope: string;
+  default_scope_id: string | null;
+  profile_id: string | null;
+  profile_name: string;
+  runtime: string;
+  model: string;
+  system_prompt_mode: string;
+  profile_warning: string;
+  active_watches: number;
+  enabled_playbooks: number;
+  mounted_installs: number;
+}
+
+export interface SoulAssemblyResult {
+  employee: SoulAssemblyEmployeeMeta;
+  audience: SoulAssemblyAudience;
+  sample_message: string;
+  budget: SoulAssemblyBudget;
+  layers: SoulAssemblyLayer[];
+  playbook_index: SoulAssemblyPlaybookIndexItem[];
+  matched_playbooks: MatchedPlaybook[];
+  soul_markdown: string;
+}
+
+export async function fetchEmployeeSoulAssembly(
+  input: {
+    manager_id: string;
+    audience?: SoulAssemblyAudience;
+    sample_message?: string;
+    max_playbooks?: number;
+    max_playbook_chars?: number;
+  },
+  signal?: AbortSignal,
+): Promise<SoulAssemblyResult> {
+  return unwrap(
+    await callV1<SoulAssemblyResult>(
+      "/api/v1/digital_employees/soul_assembly",
+      input,
+      { signal },
+    ),
+  );
+}

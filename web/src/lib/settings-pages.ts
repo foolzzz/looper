@@ -343,6 +343,14 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
 ] as const;
 
+/** Settings groups displayed in the L1 Sidebar and Settings nav; "agents" (Roles & Workflows) lives in #employee. */
+export const SIDEBAR_SETTINGS_GROUPS: readonly SettingsGroup[] = SETTINGS_GROUPS.filter(
+  (group) => group.id !== "agents",
+);
+
+/** Default page when opening Settings from the L1 Sidebar ("roles" lives in #employee/roles). */
+export const DEFAULT_SIDEBAR_SETTINGS_PAGE: SettingsPageId = "providers";
+
 /** Where #settings, and the links from before the pages split, go. */
 export const DEFAULT_SETTINGS_PAGE: SettingsPageId = "roles";
 

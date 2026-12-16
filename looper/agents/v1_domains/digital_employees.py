@@ -11,6 +11,7 @@ from __future__ import annotations
 from ...db import digital_employee_autonomy as db_autonomy
 from .. import (
     employee_blueprint,
+    employee_soul_assembly,
     entity_watch,
     manager_consolidation,
     playbooks,
@@ -146,6 +147,97 @@ ROLE_TEMPLATE_VIEW = _object(
         "read_only": _BOOL,
         "playbooks": _array(ROLE_TEMPLATE_PLAYBOOK_VIEW),
         "trust_policies": _array(ROLE_TEMPLATE_TRUST_VIEW),
+    },
+    closed=True,
+)
+
+_SOUL_AUDIENCE = {"type": "string", "enum": ["operator", "group", "client"]}
+_SOUL_ENVELOPE = {"type": "string", "enum": ["system_prompt", "turn_context", "autonomy"]}
+_SOUL_LAYER_STATUS = {"type": "string", "enum": ["active", "standby", "omitted"]}
+
+SOUL_ASSEMBLY_LAYER_VIEW = _object(
+    {
+        "layer_id": _STR,
+        "order": _INT,
+        "envelope": _SOUL_ENVELOPE,
+        "title_zh": _STR,
+        "title_en": _STR,
+        "source": _STR,
+        "status": _SOUL_LAYER_STATUS,
+        "status_reason": _STR,
+        "status_reason_zh": _STR,
+        "status_reason_en": _STR,
+        "chars": _INT,
+        "sha256": _STR,
+        "edit_target": _STR,
+        "default_expanded": _BOOL,
+        "content": _STR,
+    },
+    closed=True,
+)
+
+SOUL_PLAYBOOK_INDEX_ITEM_VIEW = _object(
+    {
+        "playbook_id": _STR,
+        "slug": _STR,
+        "title": _STR,
+        "trigger_keywords": _array(_STR),
+        "stakes_level": _STAKES,
+        "enabled": _BOOL,
+        "sop_chars": _INT,
+    },
+    closed=True,
+)
+
+SOUL_ASSEMBLY_VIEW = _object(
+    {
+        "employee": _object(
+            {
+                "manager_id": _STR,
+                "name": _STR,
+                "description": _STR,
+                "builtin": _BOOL,
+                "enabled": _BOOL,
+                "tools": _STR,
+                "task_scope": _STR,
+                "task_policy": _STR,
+                "routing_mode": _STR,
+                "routing_aliases": _array(_STR),
+                "routing_hint": _STR,
+                "routing_priority": _INT,
+                "access_scope": _STR,
+                "default_scope_id": _NULL_STR,
+                "profile_id": _NULL_STR,
+                "profile_name": _STR,
+                "runtime": _STR,
+                "model": _STR,
+                "system_prompt_mode": _STR,
+                "profile_warning": _STR,
+                "active_watches": _INT,
+                "enabled_playbooks": _INT,
+                "mounted_installs": _INT,
+            },
+            closed=True,
+        ),
+        "audience": _SOUL_AUDIENCE,
+        "sample_message": _STR,
+        "budget": _object(
+            {
+                "system_prompt_chars": _INT,
+                "initial_turn_context_chars": _INT,
+                "triggered_playbooks_chars": _INT,
+                "total_initial_chars": _INT,
+                "estimated_tokens": _INT,
+                "core_soul_chars": _INT,
+                "recommended_soul_max_chars": _INT,
+                "needs_prompt_diet": _BOOL,
+            },
+            closed=True,
+        ),
+        "layers": _array(SOUL_ASSEMBLY_LAYER_VIEW),
+        "playbook_index": _array(SOUL_PLAYBOOK_INDEX_ITEM_VIEW),
+        "matched_playbooks": _array(MATCHED_PLAYBOOK_VIEW),
+        "soul_markdown": _STR,
     },
     closed=True,
 )
@@ -928,6 +1020,28 @@ OPERATIONS = (
         ),
         BLUEPRINT_ROLLBACK_VIEW,
     ),
+    _op(
+        "soul_assembly",
+        "Assemble a Digital Employee's initial startup prompt pipeline and synthesized SOUL.md view.",
+        (
+            "Read-only initial-state inspector showing the ordered startup prompt layers, audience isolation "
+            "(operator/group/client), optional sample-message Playbook trigger match, and synthesized SOUL.md. "
+            "Zero model calls. Operator only."
+        ),
+        _object(
+            {
+                "manager_id": _STR,
+                "audience": _SOUL_AUDIENCE,
+                "sample_message": _STR,
+                "max_playbooks": {"type": "integer", "minimum": 1, "maximum": 10},
+                "max_playbook_chars": {"type": "integer", "minimum": 200, "maximum": 20000},
+            },
+            [],
+            closed=True,
+        ),
+        SOUL_ASSEMBLY_VIEW,
+        risk="read",
+    ),
 )
 
 
@@ -1294,6 +1408,20 @@ async def run(server, operation, arguments, principal, headers):
             try:
                 return await employee_blueprint.blueprint_rollback(
                     snapshot_id=str(arguments["snapshot_id"]).strip(),
+                )
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+
+        if action == "soul_assembly":
+            try:
+                return await employee_soul_assembly.assemble_employee_soul(
+                    manager_id=str(arguments.get("manager_id") or "manager").strip() or "manager",
+                    audience=str(arguments.get("audience") or "operator"),
+                    sample_message=str(arguments.get("sample_message") or ""),
+                    max_playbooks=int(arguments.get("max_playbooks", playbooks.DEFAULT_MAX_PLAYBOOKS)),
+                    max_playbook_chars=int(
+                        arguments.get("max_playbook_chars", playbooks.DEFAULT_MAX_PLAYBOOK_CHARS)
+                    ),
                 )
             except LookupError as exc:
                 raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
