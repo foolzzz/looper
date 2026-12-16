@@ -5,12 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { type SelfCheck } from "@/lib/api";
 import { redactDisplay } from "@/lib/attention-display";
+import { applyLocale } from "@/lib/i18n";
 import cases from "@/test-fixtures/attention-redaction.json";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 beforeEach(() => {
   window.localStorage.clear();
+  applyLocale("zh");
 });
 
 afterEach(() => {
@@ -28,8 +30,7 @@ it.each(cases)("shares the server redaction rule for $name", ({ input, expected 
   expect(redactDisplay(expected)).toBe(expected);
 });
 
-it.each(cases)("renders the server's safe detail and fix for $name", async ({ expected, secrets }) => {
-  // Python's HTTP regression checks this exact response text against the raw input.
+it.each(cases)("renders the server's safe detail in the single-line bar for $name", async ({ expected, secrets }) => {
   stubChecks([
     { id: "claude_login", label: "Synthetic login", status: "fail", detail: expected, fix: expected },
   ]);
@@ -37,8 +38,9 @@ it.each(cases)("renders the server's safe detail and fix for $name", async ({ ex
   const root = createRoot(host);
   try {
     await act(async () => root.render(<ClaudeCheckBanner />));
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain(`Synthetic login: ${expected}.`);
-    expect(host.textContent).toContain(`To fix: ${expected}`);
+    const bar = host.querySelector('[role="alert"][data-compact-alert-bar="true"]');
+    expect(bar).not.toBeNull();
+    expect(bar?.textContent).toContain(`Synthetic login: ${expected}`);
     for (const secret of secrets) {
       expect(host.innerHTML).not.toContain(secret);
     }
@@ -47,50 +49,35 @@ it.each(cases)("renders the server's safe detail and fix for $name", async ({ ex
   }
 });
 
-it("shows a process confinement failure without asking for a restart", async () => {
+it("collapses multiple failures into a single-line compact alert bar linking to #work/view/incidents", async () => {
   stubChecks([
-    { id: "process_confinement", label: "Process confinement", status: "fail",
-      detail: "the host cannot enforce process confinement", fix: "run looper doctor" },
-  ]);
-  const host = document.createElement("div");
-  const root = createRoot(host);
-  try {
-    await act(async () => root.render(<ClaudeCheckBanner />));
-    const text = host.querySelector('[role="alert"]')?.textContent ?? "";
-    expect(text).toContain("Process confinement: the host cannot enforce process confinement.");
-    expect(text).toContain("looper doctor");
-    expect(text).not.toContain("looper serve");
-  } finally {
-    act(() => root.unmount());
-  }
-});
-
-it("never renders broken 'To fix:' when fix is empty or whitespace and avoids double periods", async () => {
-  stubChecks([
-    { id: "ttadk", label: "TTADK", status: "fail", detail: "TTADK has no valid sign-in.", fix: "   " },
-    { id: "cursor_login", label: "Cursor login", status: "fail", detail: "Not signed in", fix: "Run cursor-agent login." },
+    { id: "ttadk", label: "TTADK", status: "fail", detail: "TTADK has no valid sign-in", fix: "run login" },
+    { id: "cursor_login", label: "Cursor login", status: "fail", detail: "Not signed in", fix: "Run login" },
     { id: "channel_down:channel-lark", label: "Channel channel-lark", status: "fail", detail: "Down for 15 minutes", fix: "" },
-    { id: "claude_login", label: "Claude login", status: "fail", detail: "Not logged in", fix: "" },
+    { id: "process_confinement", label: "Process confinement", status: "fail", detail: "Host cannot enforce confinement", fix: "run looper doctor" },
   ]);
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
     await act(async () => root.render(<ClaudeCheckBanner />));
-    const items = [...host.querySelectorAll('[role="alert"] p')].map((node) => node.textContent ?? "");
-    expect(items).toHaveLength(4);
-    expect(items[0]).toContain("TTADK: TTADK has no valid sign-in.");
-    expect(items[0]).not.toContain("..");
-    expect(items[0]).not.toContain("To fix:");
-    expect(items[1]).toContain("To fix: Run cursor-agent login.");
-    expect(items[1]).not.toContain("..");
-    expect(items[2]).not.toContain("To fix:");
-    expect(items[3]).not.toContain("To fix:");
+    const bar = host.querySelector('[role="alert"][data-compact-alert-bar="true"]');
+    expect(bar).not.toBeNull();
+    // Strictly a single headline paragraph, never a multi-line wall of text.
+    const paragraphs = bar!.querySelectorAll("p");
+    expect(paragraphs).toHaveLength(1);
+    expect(paragraphs[0].className).toContain("truncate");
+    expect(paragraphs[0].textContent).toContain("TTADK: TTADK has no valid sign-in");
+    expect(bar!.textContent).toContain("共 4 项");
+
+    const link = bar!.querySelector<HTMLAnchorElement>('a[href="#work/view/incidents"]');
+    expect(link).not.toBeNull();
+    expect(link!.textContent).toContain("查看故障台账");
   } finally {
     act(() => root.unmount());
   }
 });
 
-it("dismisses a single alert, persists it in localStorage across reload, and restores via expand button", async () => {
+it("dismisses visible alerts, persists in localStorage across reload, and restores cleanly", async () => {
   const check: SelfCheck = {
     id: "ttadk",
     label: "TTADK",
@@ -104,18 +91,19 @@ it("dismisses a single alert, persists it in localStorage across reload, and res
   try {
     await act(async () => root.render(<ClaudeCheckBanner />));
     expect(host.querySelector('[role="alert"]')).not.toBeNull();
-    const dismissButton = host.querySelector<HTMLButtonElement>('button[aria-label="关闭告警"]')!;
+    const dismissButton = host.querySelector<HTMLButtonElement>('button[aria-label="收起告警栏"]')!;
     expect(dismissButton).not.toBeNull();
-    expect(dismissButton.title).toBe("关闭此提示");
 
     await act(async () => dismissButton.click());
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("已隐藏 1 条系统提示 · 展开");
+    const statusBar = host.querySelector('[role="status"]')!;
+    expect(statusBar.textContent).toContain("已隐藏 1 条系统提示 · 展开");
+    expect(statusBar.querySelector('a[href="#work/view/incidents"]')).not.toBeNull();
 
     const stored = JSON.parse(window.localStorage.getItem("looper.check_banner.dismissed") ?? "[]");
     expect(stored).toEqual([`${check.id}:${check.status}:${check.detail}`]);
 
-    // Simulate reload: unmount and mount fresh instance with persisted localStorage.
+    // Simulate reload with persisted localStorage.
     await act(async () => root.unmount());
     root = createRoot(host);
     await act(async () => root.render(<ClaudeCheckBanner />));
@@ -123,44 +111,42 @@ it("dismisses a single alert, persists it in localStorage across reload, and res
     const expandButton = host.querySelector<HTMLButtonElement>('button[aria-label="展开已隐藏的系统提示"]')!;
     expect(expandButton).not.toBeNull();
 
-    // Restore with one click.
     await act(async () => expandButton.click());
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain("TTADK: TTADK has no valid sign-in on this machine.");
-    expect(host.querySelector('button[aria-label="展开已隐藏的系统提示"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("TTADK: TTADK has no valid sign-in on this machine");
     expect(window.localStorage.getItem("looper.check_banner.dismissed")).toBeNull();
   } finally {
     act(() => root.unmount());
   }
 });
 
-it("collapses multiple alerts at once and re-surfaces an alert when its detail changes", async () => {
+it("re-surfaces automatically when an alert detail changes on the next poll and supports English copy", async () => {
   vi.useFakeTimers();
+  applyLocale("en");
   let checks: SelfCheck[] = [
-    { id: "ttadk", label: "TTADK", status: "fail", detail: "TTADK has no valid sign-in", fix: "run ttadk auth login sso" },
-    { id: "cursor_login", label: "Cursor login", status: "fail", detail: "Not signed in", fix: "run cursor-agent login" },
+    { id: "ttadk", label: "TTADK", status: "fail", detail: "TTADK has no valid sign-in", fix: "run login" },
+    { id: "cursor_login", label: "Cursor login", status: "fail", detail: "Not signed in", fix: "run login" },
   ];
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { checks } })));
   const host = document.createElement("div");
   const root = createRoot(host);
   try {
     await act(async () => root.render(<ClaudeCheckBanner />));
-    const hideAll = host.querySelector<HTMLButtonElement>('button[aria-label="隐藏全部告警"]')!;
-    expect(hideAll).not.toBeNull();
-
-    await act(async () => hideAll.click());
+    expect(host.textContent).toContain("View incidents");
+    const dismissButton = host.querySelector<HTMLButtonElement>('button[aria-label="Dismiss alert bar"]')!;
+    await act(async () => dismissButton.click());
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("已隐藏 2 条系统提示 · 展开");
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("2 hidden alerts · Expand");
 
-    // When one alert's detail changes on the next poll, it surfaces again while the unchanged one stays hidden.
+    // Change detail of the first alert -> re-surfaces as single-line compact bar with +1 hidden indicator.
     checks = [
-      { ...checks[0], detail: "`ttadk` is not on the server's PATH" },
+      { ...checks[0], detail: "`ttadk` is not on PATH" },
       checks[1],
     ];
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    const visible = [...host.querySelectorAll('[role="alert"] p')].map((node) => node.textContent ?? "");
-    expect(visible).toHaveLength(1);
-    expect(visible[0]).toContain("TTADK: `ttadk` is not on the server's PATH.");
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("已隐藏 1 条系统提示 · 展开");
+    const bar = host.querySelector('[role="alert"][data-compact-alert-bar="true"]')!;
+    expect(bar).not.toBeNull();
+    expect(bar.textContent).toContain("TTADK: `ttadk` is not on PATH");
+    expect(bar.textContent).toContain("+1 hidden");
   } finally {
     act(() => root.unmount());
   }

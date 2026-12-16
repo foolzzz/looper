@@ -1,6 +1,8 @@
 import { useState } from "react";
-import { AlertTriangle, EyeOff, X } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, X } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { type SelfCheck } from "@/lib/api";
+import { useWorkLocale } from "@/lib/i18n";
 import { useStartupChecks } from "@/lib/use-startup-checks";
 
 /** The checks of the runtimes' own logins Agent Profiles may use. */
@@ -8,6 +10,7 @@ const LOGIN_CHECKS = ["codex_login", "coco_login", "grok_login", "cursor_login",
 
 const DISMISSED_STORAGE_KEY = "looper.check_banner.dismissed";
 const MAX_STORED_DISMISSALS = 100;
+const INCIDENTS_HREF = "#work/view/incidents";
 
 const shown = (c: SelfCheck) =>
   (c.id.startsWith("claude_") || c.id.startsWith("channel_down:") || LOGIN_CHECKS.includes(c.id)
@@ -43,53 +46,18 @@ function writeDismissed(keys: Set<string>): void {
   }
 }
 
-function ensurePeriod(text: string): string {
-  const trimmed = text.trim();
-  if (!trimmed) return "";
-  return /[.!?。]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+function conciseHeadline(c: SelfCheck): string {
+  const detail = c.detail.replace(/\s+/g, " ").trim();
+  if (!detail) return c.label;
+  return `${c.label}: ${detail}`;
 }
 
-function renderGuidance(c: SelfCheck) {
-  const fixText = c.fix?.trim() ?? "";
-  if (c.id.startsWith("channel_down:")) {
-    return fixText ? <>To fix: {fixText}</> : null;
-  }
-  if (LOGIN_CHECKS.includes(c.id)) {
-    return (
-      <>
-        Agent Profiles with the {c.label} cannot run until this is fixed.
-        {fixText ? ` To fix: ${ensurePeriod(fixText)}` : ""}
-      </>
-    );
-  }
-  if (c.id === "process_confinement") {
-    return (
-      <>
-        The host cannot enforce process confinement. To fix: run{" "}
-        <code className="font-mono text-xs">looper doctor</code>.
-      </>
-    );
-  }
-  if (fixText) {
-    return (
-      <>
-        Agents cannot run until this is fixed. To fix: {fixText.replace(/\.+$/, "")}; then restart{" "}
-        <code className="font-mono text-xs">looper serve</code>.
-      </>
-    );
-  }
-  return (
-    <>
-      Agents cannot run until this is fixed. Restart{" "}
-      <code className="font-mono text-xs">looper serve</code> after fixing.
-    </>
-  );
-}
-
-/** Says, on every page, when the server started without the Claude Code CLI or its login, or when a runtime
- * login or launcher an Agent Profile uses cannot run, or a channel has a sustained outage. Individual alerts can
- * be dismissed and expanded back cleanly. */
+/**
+ * Single-line compact top alert bar for failing startup/runtime/channel checks.
+ * Full details, remediation steps, and history live in `#work/view/incidents`.
+ */
 export function ClaudeCheckBanner() {
+  const { tx } = useWorkLocale();
   const problems = (useStartupChecks(30_000) ?? []).filter(shown);
   const [dismissed, setDismissed] = useState<Set<string>>(readDismissed);
 
@@ -98,16 +66,7 @@ export function ClaudeCheckBanner() {
   const visibleProblems = problems.filter((c) => !dismissed.has(alertFingerprint(c)));
   const hiddenProblems = problems.filter((c) => dismissed.has(alertFingerprint(c)));
 
-  const dismissOne = (c: SelfCheck) => {
-    setDismissed((prev) => {
-      const next = new Set(prev);
-      next.add(alertFingerprint(c));
-      writeDismissed(next);
-      return next;
-    });
-  };
-
-  const dismissAll = () => {
+  const dismissVisible = () => {
     setDismissed((prev) => {
       const next = new Set(prev);
       for (const c of visibleProblems) next.add(alertFingerprint(c));
@@ -125,70 +84,84 @@ export function ClaudeCheckBanner() {
     });
   };
 
-  const collapsedBar = hiddenProblems.length > 0 && (
-    <div
-      role="status"
-      className="flex shrink-0 items-center border-b border-border bg-muted/40 px-4 py-1 text-xs text-muted-foreground"
-    >
-      <button
-        type="button"
-        onClick={restoreAll}
-        aria-label="展开已隐藏的系统提示"
-        className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none"
-      >
-        <AlertTriangle className="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
-        <span>已隐藏 {hiddenProblems.length} 条系统提示 · 展开</span>
-      </button>
-    </div>
-  );
-
   if (visibleProblems.length === 0) {
-    return collapsedBar;
+    return (
+      <div
+        role="status"
+        className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 text-xs text-muted-foreground"
+      >
+        <button
+          type="button"
+          onClick={restoreAll}
+          aria-label={tx("展开已隐藏的系统提示", "Expand hidden system alerts")}
+          className="inline-flex min-w-0 items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none"
+        >
+          <AlertTriangle className="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
+          <span className="truncate">
+            {tx(`已隐藏 ${hiddenProblems.length} 条系统提示 · 展开`, `${hiddenProblems.length} hidden alerts · Expand`)}
+          </span>
+        </button>
+        <a
+          href={INCIDENTS_HREF}
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <span>{tx("故障台账", "Incidents")}</span>
+          <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+        </a>
+      </div>
+    );
   }
 
+  const primary = visibleProblems[0];
+  const headline = conciseHeadline(primary);
+  const totalCount = problems.length;
+  const extraVisible = visibleProblems.length - 1;
+
   return (
-    <div className="shrink-0">
-      <div role="alert" className="space-y-1.5 border-b border-destructive/40 bg-destructive/10 px-4 py-2 text-sm">
-        {visibleProblems.length > 1 && (
-          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span>{visibleProblems.length} 条系统告警</span>
-            <button
-              type="button"
-              onClick={dismissAll}
-              aria-label="隐藏全部告警"
-              title="隐藏全部告警"
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none"
-            >
-              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>全部隐藏</span>
-            </button>
-          </div>
-        )}
-        {visibleProblems.map((c) => {
-          const guidance = renderGuidance(c);
-          return (
-            <p key={c.id} className="flex items-start gap-2">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
-              <span className="min-w-0 flex-1">
-                <span className="font-medium text-destructive">
-                  {c.label}: {ensurePeriod(c.detail)}
-                </span>
-                {guidance ? <>{" "}{guidance}</> : null}
-              </span>
-              <button
-                type="button"
-                onClick={() => dismissOne(c)}
-                aria-label="关闭告警"
-                title="关闭此提示"
-                className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11 motion-reduce:transition-none"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </p>
-          );
-        })}
-      </div>
-      {collapsedBar}
+    <div
+      role="alert"
+      data-compact-alert-bar="true"
+      className="flex h-9 shrink-0 items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-3 text-xs"
+    >
+      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden="true" />
+      <p className="min-w-0 flex-1 truncate font-medium text-destructive" title={headline}>
+        {headline}
+      </p>
+      <Badge
+        variant="destructive"
+        aria-label={tx(`${totalCount} 项活跃故障`, `${totalCount} active incidents`)}
+        className="shrink-0 whitespace-nowrap tabular-nums"
+      >
+        {extraVisible > 0
+          ? tx(`共 ${totalCount} 项`, `${totalCount} active`)
+          : tx(`${totalCount} 项`, `${totalCount}`)}
+      </Badge>
+      {hiddenProblems.length > 0 && (
+        <button
+          type="button"
+          onClick={restoreAll}
+          aria-label={tx("展开已隐藏的系统提示", "Expand hidden system alerts")}
+          className="hidden shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:inline-flex motion-reduce:transition-none"
+        >
+          {tx(`+${hiddenProblems.length} 已隐藏`, `+${hiddenProblems.length} hidden`)}
+        </button>
+      )}
+      <a
+        href={INCIDENTS_HREF}
+        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-destructive/15 px-2 py-0.5 font-medium text-destructive transition-colors hover:bg-destructive/25 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none"
+      >
+        <span>{tx("查看故障台账", "View incidents")}</span>
+        <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+      </a>
+      <button
+        type="button"
+        onClick={dismissVisible}
+        aria-label={tx("收起告警栏", "Dismiss alert bar")}
+        title={tx("收起此提示", "Dismiss alert bar")}
+        className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-11 pointer-coarse:w-11 motion-reduce:transition-none"
+      >
+        <X className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
     </div>
   );
 }

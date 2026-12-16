@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Menu, MessageSquare, Radio } from "lucide-react";
+import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Menu, MessageSquare, Radio, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference } from "@/lib/theme";
@@ -12,6 +12,7 @@ import { DegradedBanner } from "@/components/degraded-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
 import { WorkStatusBar } from "@/components/work-status-bar";
 import { intentsSettingsGet } from "@/lib/api-leads";
+import { fetchIncidentSummary, INCIDENTS_CHANGED_EVENT, type IncidentSummary } from "@/lib/api-incidents";
 import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
 import { LedgerProvider, useLedger } from "@/lib/use-ledger";
@@ -59,10 +60,13 @@ function retiredHash(shown: string): string {
   if (shown === "todo" || shown.startsWith("todo/") || shown.startsWith("todo?")) {
     return "work/manager";
   }
+  if (shown === "incidents" || shown.startsWith("incidents/") || shown.startsWith("incidents?")) {
+    return `work/view/${shown}`;
+  }
   return shown;
 }
 
-type WorkTopTabId = "work" | "dashboard" | "tasks" | "ledger" | "schedules" | "messages" | "memory" | "intents";
+type WorkTopTabId = "work" | "dashboard" | "tasks" | "ledger" | "schedules" | "messages" | "memory" | "intents" | "incidents";
 
 const WORK_TABS: { page: WorkTopTabId; zh: string; en: string; icon: React.ElementType }[] = [
   { page: "work", zh: "会话", en: "Sessions", icon: MessageSquare },
@@ -73,10 +77,11 @@ const WORK_TABS: { page: WorkTopTabId; zh: string; en: string; icon: React.Eleme
   { page: "messages", zh: "消息流", en: "Messages", icon: Radio },
   { page: "memory", zh: "记忆", en: "Memory", icon: BrainCircuit },
   { page: "intents", zh: "意图", en: "Intents", icon: ListChecks },
+  { page: "incidents", zh: "故障", en: "Incidents", icon: ShieldAlert },
 ];
 
 const WORK_TAB_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
-const WORK_EMBEDDED_TABS = new Set<WorkTopTabId>(["dashboard", "tasks", "ledger", "schedules", "messages", "memory", "intents"]);
+const WORK_EMBEDDED_TABS = new Set<WorkTopTabId>(["dashboard", "tasks", "ledger", "schedules", "messages", "memory", "intents", "incidents"]);
 
 function workTopTabFor(route: Route): WorkTopTabId {
   if (WORK_EMBEDDED_TABS.has(route.page as WorkTopTabId)) {
@@ -103,6 +108,7 @@ function WorkTopTabs({
     ? useLedger()
     : { enabled: false, count: null, stale: false, error: null, revision: 0, refresh: () => {}, changed: () => {} };
   const [intentsOn, setIntentsOn] = useState(false);
+  const [incidentSummary, setIncidentSummary] = useState<IncidentSummary | null>(null);
   useEffect(() => {
     let live = true;
     intentsSettingsGet().then(
@@ -110,6 +116,27 @@ function WorkTopTabs({
       () => { if (live) setIntentsOn(false); },
     );
     return () => { live = false; };
+  }, []);
+  useEffect(() => {
+    let live = true;
+    let ctrl: AbortController | null = null;
+    const read = () => {
+      ctrl?.abort();
+      ctrl = new AbortController();
+      fetchIncidentSummary(ctrl.signal).then(
+        (summary) => { if (live) setIncidentSummary(summary); },
+        () => { /* Keep last known count or omit badge when unavailable. */ },
+      );
+    };
+    read();
+    const timer = window.setInterval(read, 30_000);
+    window.addEventListener(INCIDENTS_CHANGED_EVENT, read);
+    return () => {
+      live = false;
+      ctrl?.abort();
+      window.clearInterval(timer);
+      window.removeEventListener(INCIDENTS_CHANGED_EVENT, read);
+    };
   }, []);
 
   const visibleTabs = WORK_TABS.filter((tab) => {
@@ -157,6 +184,15 @@ function WorkTopTabs({
             )}
             {page === "ledger" && ledger.stale && (
               <span className="text-[10px] text-muted-foreground">{tx("暂无法刷新", "Unable to refresh")}</span>
+            )}
+            {page === "incidents" && incidentSummary && incidentSummary.active > 0 && (
+              <Badge
+                variant={incidentSummary.open > 0 ? "destructive" : "warning"}
+                aria-label={tx(`${incidentSummary.active} 项活跃故障`, `${incidentSummary.active} active incidents`)}
+                className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+              >
+                {incidentSummary.active > 99 ? "99+" : incidentSummary.active}
+              </Badge>
             )}
           </button>
         );
@@ -325,7 +361,9 @@ function App() {
           <WorkTopTabs
             activePage={workTopTabFor(route)}
             onSelect={(tab) => {
-              if (route.page === "work") {
+              if (tab === "incidents") {
+                navigateSub("work", workViewSub("incidents"));
+              } else if (route.page === "work") {
                 if (tab === "work") navigateSub("work", "manager");
                 else navigateSub("work", workViewSub(tab));
               } else {
