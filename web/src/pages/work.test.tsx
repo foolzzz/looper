@@ -477,7 +477,6 @@ describe("Work page shell", () => {
     expect(workSelection("view/ledger?status=done")).toEqual({ kind: "view", page: "ledger", sub: "", query: "status=done" });
     expect(workSelection("view/schedules/s-1")).toEqual({ kind: "view", page: "schedules", sub: "s-1", query: "" });
     expect(workSelection("view/history/worker-1?task=t-b1")).toEqual({ kind: "view", page: "history", sub: "worker-1", query: "task=t-b1" });
-    expect(workSelection("view/settings/providers")).toEqual({ kind: "view", page: "settings", sub: "providers", query: "" });
 
     expect(workSubFromHash("#projects/p-beta/knowledge")).toBe("project/p-beta/knowledge");
     expect(workSubFromHash("#tasks/t-b1")).toBe("task/t-b1");
@@ -488,7 +487,8 @@ describe("Work page shell", () => {
     expect(workSubFromHash("#ledger?item=L-1")).toBe("view/ledger?item=L-1");
     expect(workSubFromHash("#gates?state=open")).toBe("view/gates?state=open");
     expect(workSubFromHash("#history/worker-1?task=t-b1")).toBe("view/history/worker-1?task=t-b1");
-    expect(workSubFromHash("#settings/providers")).toBe("view/settings/providers");
+    expect(workSubFromHash("#settings/providers")).toBeNull();
+    expect(workSubFromHash("#employee")).toBeNull();
     expect(workSubFromHash("#work/task/t-b1")).toBe("task/t-b1");
     expect(workSubFromHash("#dashboard")).toBe("view/dashboard");
     expect(workSubFromHash("#messages?collection=all")).toBe("view/messages?collection=all");
@@ -541,7 +541,13 @@ describe("Work page shell", () => {
     const clickAnchor = async (href: string) => {
       const a = host.querySelector<HTMLAnchorElement>(`[data-work-embedded] a[href="${href}"]`)!;
       expect(a).not.toBeNull();
-      await act(async () => { a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+      await act(async () => {
+        const notCancelled = a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        if (notCancelled && window.location.hash !== href) {
+          window.location.hash = href;
+        }
+        window.dispatchEvent(new Event("hashchange"));
+      });
       await settle();
     };
 
@@ -611,9 +617,9 @@ describe("Work page shell", () => {
     await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
     await settle();
     await clickAnchor("#settings/providers");
-    expect(window.location.hash).toBe("#work/view/settings/providers");
+    expect(window.location.hash).toBe("#settings/providers");
     expect(host.querySelector('[data-mock-page="settings"]')?.getAttribute("data-sub")).toBe("providers");
-    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+    expect(host.querySelector("[data-work-list-pane]")).toBeNull();
   });
 
   it("renders messages, memory, and intents in-place inside Work without unmounting WorkList, and shows draft archive/delete in task header", async () => {
@@ -786,13 +792,14 @@ describe("Work page shell", () => {
     expect(window.location.hash).toBe("#work/manager");
   });
 
-  it("renders Digital Employee Hub in-place at #work/view/employee from Sidebar without leaving Work", async () => {
+  it("navigates to standalone L1 Digital Employee Hub at #employee from Sidebar and hides WorkList and WorkTopTabs", async () => {
     window.localStorage.setItem("looper.sidebar.collapsed", "false");
     window.history.replaceState(null, "", "#work/manager");
     await render(<App />);
 
     const workListBefore = host.querySelector("[data-work-list-pane]")!;
     expect(workListBefore).not.toBeNull();
+    expect(host.querySelector('[role="tablist"][aria-label="工作台视图"]')).not.toBeNull();
 
     const employeeBtn = host.querySelector<HTMLButtonElement>("button[data-sidebar-employee-hub]")!;
     expect(employeeBtn).not.toBeNull();
@@ -802,11 +809,11 @@ describe("Work page shell", () => {
     });
     await settle();
 
-    expect(window.location.hash).toBe("#work/view/employee");
-    expect(host.querySelector('[data-work-embedded="employee"]')).not.toBeNull();
+    expect(window.location.hash).toBe("#employee");
     expect(host.querySelector('[data-mock-page="employee"]')?.textContent).toContain("Embedded Digital Employee Hub");
-    expect(host.querySelector('header[aria-label="工作台内嵌视图"]')?.textContent).toContain("数字员工");
-    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+    expect(host.querySelector("[data-work-list-pane]")).toBeNull();
+    expect(host.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
+    expect(host.querySelector('header[aria-label="工作台内嵌视图"]')).toBeNull();
   });
 });
 

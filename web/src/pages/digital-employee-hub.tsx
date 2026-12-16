@@ -9,6 +9,7 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
+  Sliders,
   Sparkles,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -271,15 +272,69 @@ function EventTriageCard({
   );
 }
 
-/** In-place Workstation Digital Employee Command Center rendered at #work/view/employee. */
-export function DigitalEmployeeHubPage() {
+function hubTabFromSub(sub?: string): HubTab {
+  const first = (sub ?? "").split("/")[0]?.split("?")[0]?.trim();
+  if (first === "governance") return "governance";
+  if (first === "intents") return "intents";
+  return "studio";
+}
+
+function managerFromQuery(sub?: string, query?: string): string | null {
+  const rawQuery = query || (sub && sub.includes("?") ? sub.slice(sub.indexOf("?") + 1) : "");
+  if (!rawQuery) return null;
+  const val = new URLSearchParams(rawQuery).get("manager")?.trim();
+  return val || null;
+}
+
+/** Top-level Digital Employee Command Center rendered at #employee[/governance|/intents]. */
+export function DigitalEmployeeHubPage({
+  sub = "",
+  query = "",
+  onNavigate,
+}: {
+  sub?: string;
+  query?: string;
+  onNavigate?: (sub: string, query?: string, replace?: boolean) => void;
+} = {}) {
   const id = useId();
   const { locale, tx } = useWorkLocale();
   const [roster, setRoster] = useState<ManagerRosterItem[]>([
     { id: "manager", name: DEFAULT_DIGITAL_EMPLOYEE_NAME, enabled: true },
   ]);
-  const [selectedId, setSelectedId] = useState("manager");
-  const [activeTab, setActiveTab] = useState<HubTab>("studio");
+  const [localSelectedId, setLocalSelectedId] = useState(() => managerFromQuery(sub, query) ?? "manager");
+  const [localTab, setLocalTab] = useState<HubTab>(() => hubTabFromSub(sub));
+
+  const activeTab: HubTab = onNavigate ? hubTabFromSub(sub) : localTab;
+  const selectedId = onNavigate ? (managerFromQuery(sub, query) ?? localSelectedId) : localSelectedId;
+
+  useEffect(() => {
+    const qMgr = managerFromQuery(sub, query);
+    if (qMgr) setLocalSelectedId(qMgr);
+  }, [sub, query]);
+
+  const selectTab = useCallback(
+    (nextTab: HubTab) => {
+      setLocalTab(nextTab);
+      if (onNavigate) {
+        const nextSub = nextTab === "studio" ? "" : nextTab;
+        const nextQuery = selectedId !== "manager" ? `manager=${encodeURIComponent(selectedId)}` : "";
+        onNavigate(nextSub, nextQuery);
+      }
+    },
+    [onNavigate, selectedId],
+  );
+
+  const selectEmployee = useCallback(
+    (nextId: string) => {
+      setLocalSelectedId(nextId);
+      if (onNavigate) {
+        const nextSub = activeTab === "studio" ? "" : activeTab;
+        const nextQuery = nextId !== "manager" ? `manager=${encodeURIComponent(nextId)}` : "";
+        onNavigate(nextSub, nextQuery, true);
+      }
+    },
+    [onNavigate, activeTab],
+  );
 
   const [counts, setCounts] = useState<EmployeeSummaryCounts>({
     activePlaybooks: null,
@@ -299,7 +354,7 @@ export function DigitalEmployeeHubPage() {
       .then((items) => {
         if (controller.signal.aborted || items.length === 0) return;
         setRoster(items);
-        setSelectedId((prev) => (items.some((item) => item.id === prev) ? prev : items[0].id));
+        setLocalSelectedId((prev) => (items.some((item) => item.id === prev) ? prev : items[0].id));
       })
       .catch(() => {
         // Fallback default manager item stays selectable.
@@ -383,186 +438,211 @@ export function DigitalEmployeeHubPage() {
   const formatCount = (n: number | null) => (n === null ? "–" : String(n));
 
   return (
-    <div data-digital-employee-hub="" className="mx-auto flex max-w-5xl flex-col gap-5 p-4 sm:p-6">
-      {/* Top Command Center Header */}
-      <Card className="min-w-0 space-y-4 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
-              <h1 className="text-base font-semibold tracking-tight text-foreground">
-                {tx("数字员工中心", "Digital Employee Hub")}
-              </h1>
-              <Badge variant="outline" className="font-mono text-[11px]">
-                {selectedId}
-              </Badge>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {tx(
-                "在工作台原地统筹管理数字员工职责手册、实体盯防、主动降噪、事件分诊与意图规则。",
-                "Manage Digital Employee playbooks, entity watches, proactive noise governance, event triage, and intent rules in-place without leaving Work.",
-              )}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor={`${id}-employee-select`} className="text-xs font-medium text-muted-foreground">
-              {tx("当前数字员工", "Digital Employee")}
-            </label>
-            <select
-              id={`${id}-employee-select`}
-              aria-label={tx("选择数字员工", "Select Digital Employee")}
-              value={selectedId}
-              onChange={(event) => setSelectedId(event.target.value)}
-              className={SELECT_CLS}
-            >
-              {roster.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {formatEmployeeLabel(item, locale)} ({item.id})
-                </option>
-              ))}
-            </select>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={summaryRefreshing}
-              aria-label={tx("刷新状态摘要", "Refresh summary")}
-              onClick={() => void refreshAll()}
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", summaryRefreshing && "animate-spin")} aria-hidden="true" />
-            </Button>
-          </div>
-        </div>
-
-        {/* Compact Summary Status Strip */}
+    <div data-digital-employee-hub="" className="flex h-full min-h-0 flex-col bg-background">
+      {/* Level-2 Top Tab Bar — visually aligned with WorkTopTabs */}
+      <div className="flex h-10 min-w-0 max-w-full shrink-0 items-center justify-between gap-2 overflow-x-auto overscroll-x-contain whitespace-nowrap border-b border-border/70 bg-background/90 px-3">
         <div
-          aria-label={tx("数字员工状态总览", "Digital Employee status summary")}
-          className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-3"
+          role="tablist"
+          aria-label={tx("数字员工中心分区", "Digital Employee Hub sections")}
+          className="flex shrink-0 items-center gap-1"
         >
-          <div
-            data-hub-stat="playbooks"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-          >
-            <BookMarked className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span className="text-muted-foreground">{tx("活跃职责手册", "Active Playbooks")}</span>
-            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[11px]">
-              {formatCount(counts.activePlaybooks)}
-            </Badge>
-          </div>
-
-          <div
-            data-hub-stat="watches"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-          >
-            <Eye className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span className="text-muted-foreground">{tx("活跃盯防", "Active Watches")}</span>
-            <Badge variant="outline" className="h-5 px-1.5 font-mono text-[11px]">
-              {formatCount(counts.activeWatches)}
-            </Badge>
-          </div>
-
-          <div
-            data-hub-stat="proposals"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-          >
-            <Lightbulb className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span className="text-muted-foreground">{tx("待审学习提案", "Pending Proposals")}</span>
-            <Badge
-              variant={counts.pendingProposals && counts.pendingProposals > 0 ? "warning" : "outline"}
-              className="h-5 px-1.5 font-mono text-[11px]"
-            >
-              {formatCount(counts.pendingProposals)}
-            </Badge>
-          </div>
-
-          <div
-            data-hub-stat="dnd"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-          >
-            <BellOff className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span className="text-muted-foreground">{tx("主动投递降噪", "Proactive DND")}</span>
-            <Badge variant={delivery?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
-              {delivery === null
-                ? "–"
-                : delivery.enabled
-                  ? tx("已开启", "On")
-                  : tx("未开启", "Off")}
-            </Badge>
-          </div>
-
-          <div
-            data-hub-stat="triage"
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-          >
-            <Filter className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-            <span className="text-muted-foreground">{tx("事件分诊", "Event Triage")}</span>
-            <Badge variant={triage?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
-              {triage === null
-                ? "–"
-                : triage.enabled
-                  ? tx(`已开启 · ${triage.max_turns_per_day}/天`, `On · ${triage.max_turns_per_day}/day`)
-                  : tx("已关闭", "Off")}
-            </Badge>
-          </div>
+          {hubTabs.map(({ id: tabId, zh, en, icon: Icon }) => {
+            const active = activeTab === tabId;
+            return (
+              <button
+                key={tabId}
+                type="button"
+                role="tab"
+                data-hub-tab={tabId}
+                aria-selected={active}
+                onClick={() => selectTab(tabId)}
+                className={cn(
+                  "relative inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
+                  active
+                    ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                )}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                <span>{tx(zh, en)}</span>
+                {tabId === "studio" && counts.pendingProposals !== null && counts.pendingProposals > 0 && (
+                  <Badge
+                    variant="warning"
+                    aria-label={tx(`${counts.pendingProposals} 项待审学习提案`, `${counts.pendingProposals} pending proposals`)}
+                    className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+                  >
+                    {counts.pendingProposals > 99 ? "99+" : counts.pendingProposals}
+                  </Badge>
+                )}
+              </button>
+            );
+          })}
         </div>
-      </Card>
 
-      {/* 3-Tab Segmented Switcher */}
-      <div
-        role="tablist"
-        aria-label={tx("数字员工中心分区", "Digital Employee Hub sections")}
-        className="flex flex-wrap gap-1 rounded-lg border border-border bg-muted/40 p-1"
-      >
-        {hubTabs.map(({ id: tabId, zh, en, icon: Icon }) => {
-          const active = activeTab === tabId;
-          return (
-            <button
-              key={tabId}
-              type="button"
-              role="tab"
-              data-hub-tab={tabId}
-              aria-selected={active}
-              onClick={() => setActiveTab(tabId)}
-              className={cn(
-                "inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                active
-                  ? "bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
-                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-              )}
-            >
-              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{tx(zh, en)}</span>
-            </button>
-          );
-        })}
+        <div className="flex shrink-0 items-center gap-1.5">
+          <label htmlFor={`${id}-employee-select`} className="sr-only">
+            {tx("当前数字员工", "Digital Employee")}
+          </label>
+          <select
+            id={`${id}-employee-select`}
+            aria-label={tx("选择数字员工", "Select Digital Employee")}
+            value={selectedId}
+            onChange={(event) => selectEmployee(event.target.value)}
+            className={cn(SELECT_CLS, "h-7 py-0 text-xs")}
+          >
+            {roster.map((item) => (
+              <option key={item.id} value={item.id}>
+                {formatEmployeeLabel(item, locale)} ({item.id})
+              </option>
+            ))}
+          </select>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={summaryRefreshing}
+            aria-label={tx("刷新状态摘要", "Refresh summary")}
+            title={tx("刷新状态摘要", "Refresh summary")}
+            onClick={() => void refreshAll()}
+            className="h-7 w-7 p-0"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", summaryRefreshing && "animate-spin")} aria-hidden="true" />
+          </Button>
+          <a
+            href="#settings/managers"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Sliders className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{tx("实例设置", "Managers")}</span>
+          </a>
+        </div>
       </div>
 
-      {/* Tab Content */}
-      <div role="tabpanel" className="min-w-0 space-y-5">
-        {activeTab === "studio" && (
-          <DigitalEmployeeStudio
-            key={selectedId}
-            managerId={selectedId}
-            managerName={selectedName}
-            defaultOpen
-            onDataMutated={() => void loadEmployeeCounts(selectedId)}
-          />
-        )}
+      {/* Main Scrollable Content */}
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto flex max-w-6xl flex-col gap-5 p-4 sm:p-6">
+          {/* Compact Overview & Live Status Summary Strip */}
+          <Card className="min-w-0 space-y-3 p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
+                  <h1 className="text-base font-semibold tracking-tight text-foreground">
+                    {tx("数字员工中心", "Digital Employee Hub")}
+                  </h1>
+                  <Badge variant="outline" className="font-mono text-[11px]">
+                    {selectedId}
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {tx(
+                    "统筹管理数字员工的职责手册、实体盯防、主动投递降噪、事件分诊与意图规则。",
+                    "Manage Digital Employee playbooks, entity watches, proactive delivery governance, event triage, and intent rules.",
+                  )}
+                </p>
+              </div>
+            </div>
 
-        {activeTab === "governance" && (
-          <div className="space-y-5">
-            <ProactiveGovernanceCard onApplied={() => void loadGovernanceStatus()} />
-            <EventTriageCard
-              settings={triage}
-              loading={triageLoading}
-              loadError={triageLoadError}
-              onUpdated={(next) => setTriage(next)}
-            />
+            <div
+              aria-label={tx("数字员工状态总览", "Digital Employee status summary")}
+              className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-3"
+            >
+              <div
+                data-hub-stat="playbooks"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+              >
+                <BookMarked className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="text-muted-foreground">{tx("活跃职责手册", "Active Playbooks")}</span>
+                <Badge variant="outline" className="h-5 px-1.5 font-mono text-[11px]">
+                  {formatCount(counts.activePlaybooks)}
+                </Badge>
+              </div>
+
+              <div
+                data-hub-stat="watches"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+              >
+                <Eye className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="text-muted-foreground">{tx("活跃盯防", "Active Watches")}</span>
+                <Badge variant="outline" className="h-5 px-1.5 font-mono text-[11px]">
+                  {formatCount(counts.activeWatches)}
+                </Badge>
+              </div>
+
+              <div
+                data-hub-stat="proposals"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+              >
+                <Lightbulb className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="text-muted-foreground">{tx("待审学习提案", "Pending Proposals")}</span>
+                <Badge
+                  variant={counts.pendingProposals && counts.pendingProposals > 0 ? "warning" : "outline"}
+                  className="h-5 px-1.5 font-mono text-[11px]"
+                >
+                  {formatCount(counts.pendingProposals)}
+                </Badge>
+              </div>
+
+              <div
+                data-hub-stat="dnd"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+              >
+                <BellOff className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="text-muted-foreground">{tx("主动投递降噪", "Proactive DND")}</span>
+                <Badge variant={delivery?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
+                  {delivery === null
+                    ? "–"
+                    : delivery.enabled
+                      ? tx("已开启", "On")
+                      : tx("未开启", "Off")}
+                </Badge>
+              </div>
+
+              <div
+                data-hub-stat="triage"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+              >
+                <Filter className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="text-muted-foreground">{tx("事件分诊", "Event Triage")}</span>
+                <Badge variant={triage?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
+                  {triage === null
+                    ? "–"
+                    : triage.enabled
+                      ? tx(`已开启 · ${triage.max_turns_per_day}/天`, `On · ${triage.max_turns_per_day}/day`)
+                      : tx("已关闭", "Off")}
+                </Badge>
+              </div>
+            </div>
+          </Card>
+
+          {/* Active L2 Tab Content */}
+          <div role="tabpanel" className="min-w-0 space-y-5">
+            {activeTab === "studio" && (
+              <DigitalEmployeeStudio
+                key={selectedId}
+                managerId={selectedId}
+                managerName={selectedName}
+                defaultOpen
+                collapsible={false}
+                onDataMutated={() => void loadEmployeeCounts(selectedId)}
+              />
+            )}
+
+            {activeTab === "governance" && (
+              <div className="space-y-5">
+                <ProactiveGovernanceCard onApplied={() => void loadGovernanceStatus()} />
+                <EventTriageCard
+                  settings={triage}
+                  loading={triageLoading}
+                  loadError={triageLoadError}
+                  onUpdated={(next) => setTriage(next)}
+                />
+              </div>
+            )}
+
+            {activeTab === "intents" && <IntentRulesSettings />}
           </div>
-        )}
-
-        {activeTab === "intents" && <IntentRulesSettings />}
+        </div>
       </div>
     </div>
   );
