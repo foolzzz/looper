@@ -12,6 +12,7 @@ import { ProjectSchedulesSection } from "@/components/project-schedules";
 import { ProjectSkillsSection } from "@/components/project-skills";
 import { ProjectSettingsForm } from "@/components/project-settings";
 import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
+import { ProjectWorkspaceGroupCard } from "@/components/project-workspace-group-card";
 import { TabStrip } from "@/components/tab-strip";
 import {
   fetchKnowledge,
@@ -865,6 +866,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
               projectsRoot={projectsRoot}
               onDeleted={() => (window.location.hash = "tasks")}
             />
+            <ProjectWorkspaceGroupCard projectId={project.project_id} primaryWorkDir={project.work_dir} />
             <ProjectWorkspaceEnvCard projectId={project.project_id} />
           </div>
         )}

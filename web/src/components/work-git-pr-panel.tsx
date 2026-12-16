@@ -15,6 +15,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { CompanionRepoInspector, WorkMultiRepoBar } from "@/components/work-multirepo-bar";
+import type { WorkspaceGroupRepoStatus } from "@/lib/api-multirepo";
 import {
   commitAndPushTaskGit,
   createTaskPr,
@@ -310,6 +312,7 @@ function CheckStatusDot({
 
 export function WorkGitPrPanel({
   taskId,
+  projectId,
   dispatchMode = "planner",
   replying = false,
   canSteer = false,
@@ -317,6 +320,7 @@ export function WorkGitPrPanel({
   onSentToAgent,
 }: {
   taskId: string;
+  projectId?: string;
   dispatchMode?: "task" | "planner";
   replying?: boolean;
   canSteer?: boolean;
@@ -324,6 +328,7 @@ export function WorkGitPrPanel({
   onSentToAgent?: () => void;
 }) {
   const { locale, tx } = useWorkLocale();
+  const [selectedCompanion, setSelectedCompanion] = useState<WorkspaceGroupRepoStatus | null>(null);
   const [gitStatus, setGitStatus] = useState<TaskGitStatusResponse | null>(null);
   const [prStatus, setPrStatus] = useState<TaskPrStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -346,6 +351,10 @@ export function WorkGitPrPanel({
   const [dispatchingKey, setDispatchingKey] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState("");
   const [dispatchSuccess, setDispatchSuccess] = useState("");
+
+  useEffect(() => {
+    setSelectedCompanion(null);
+  }, [taskId]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -606,6 +615,15 @@ export function WorkGitPrPanel({
         </div>
       </div>
 
+      <WorkMultiRepoBar
+        taskId={taskId}
+        projectId={projectId}
+        selectedAlias={selectedCompanion?.alias ?? "primary"}
+        onSelectRepo={setSelectedCompanion}
+        onMutated={() => setRevision((n) => n + 1)}
+        refreshToken={revision}
+      />
+
       {dispatchError && (
         <div role="alert" className="border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
           {tx("发送给智能体失败：", "Failed to send to agent: ")}{dispatchError}
@@ -618,6 +636,13 @@ export function WorkGitPrPanel({
       )}
 
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
+        {selectedCompanion ? (
+          <CompanionRepoInspector
+            repo={selectedCompanion}
+            onBackToPrimary={() => setSelectedCompanion(null)}
+          />
+        ) : (
+          <>
         {/* Section 1: Git workspace & commit */}
         <div className="space-y-3 rounded-lg border border-border bg-card/60 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1060,6 +1085,8 @@ export function WorkGitPrPanel({
             </div>
           ) : null}
         </div>
+          </>
+        )}
       </div>
     </section>
   );

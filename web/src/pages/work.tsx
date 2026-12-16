@@ -1737,6 +1737,7 @@ function WorkPageContent({
                       return (
                         <WorkGitPrPanel
                           taskId={taskId}
+                          projectId={selected.project_id}
                           dispatchMode={globalMode === "task" ? "task" : "planner"}
                           onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
                         />
