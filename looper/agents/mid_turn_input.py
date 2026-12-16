@@ -442,7 +442,10 @@ class MidTurnInputs:
                 if self.agent.ops is not None and isinstance(body, dict):
                     for block in body.get("content") or []:
                         if isinstance(block, dict) and block.get("type") == "tool_use":
-                            bare, arguments = _looper_call(block.get("name"), block.get("input"))
+                            unwrapped = _looper_call(block.get("name"), block.get("input"))
+                            if unwrapped is None:
+                                continue
+                            bare, arguments = unwrapped
                             self.agent.ops.expect(merged_token.binding, bare, arguments, call_id=block.get("id"),
                                                   parent_call_id=event.get("parent_tool_use_id"))
                             if isinstance(block.get("id"), str):

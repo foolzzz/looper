@@ -315,6 +315,35 @@ def _invoke_parser(
     return parser(command, **kwargs)
 
 
+def _has_raw_input(update: Mapping[str, Any]) -> bool:
+    """True when an ACP tool update carries a non-empty ``rawInput`` payload."""
+    if "rawInput" not in update:
+        return False
+    raw = update.get("rawInput")
+    if raw is None:
+        return False
+    if isinstance(raw, Mapping):
+        return bool(raw)
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return True
+
+
+def _merge_tool_update(prior: Mapping[str, Any] | None, update: Mapping[str, Any]) -> dict[str, Any]:
+    """Combine a deferred ``tool_call`` with a later ``tool_call_update`` without clobbering tool metadata."""
+    merged = dict(prior) if prior is not None else {}
+    for key, value in update.items():
+        if key in ("name", "title", "kind"):
+            if isinstance(value, str) and value:
+                merged[key] = value
+        elif key == "rawInput":
+            if _has_raw_input(update) or key not in merged:
+                merged[key] = value
+        elif value is not None:
+            merged[key] = value
+    return merged
+
+
 # --- Turn event translation ---
 
 
@@ -343,6 +372,7 @@ class AcpResidentTurn:
         self._blocks: list[dict[str, Any]] = []
         self._open: tuple[str, list[str]] | None = None
         self._tools: set[str] = set()
+        self._pending_tools: dict[str, dict[str, Any]] = {}
         self._messages = 0
         self._runtime_usd: float | None = None
 
@@ -409,12 +439,18 @@ class AcpResidentTurn:
             if not isinstance(ident, str) or not ident:
                 return []
             events: list[dict[str, Any]] = []
+            terminal = update.get("status") in {"completed", "failed"}
             if ident not in self._tools:
-                self._tools.add(ident)
-                self._tool_call(update, ident)
-                events.extend(self._flush())
-                self.responses += 1
-            if update.get("status") in {"completed", "failed"}:
+                merged = _merge_tool_update(self._pending_tools.get(ident), update)
+                if _has_raw_input(merged) or terminal:
+                    self._pending_tools.pop(ident, None)
+                    self._tools.add(ident)
+                    self._tool_call(merged, ident)
+                    events.extend(self._flush())
+                    self.responses += 1
+                else:
+                    self._pending_tools[ident] = merged
+            if terminal:
                 events.extend(self._tool_result(update, ident))
             return events
         if kind == "usage_update":
@@ -452,7 +488,7 @@ class AcpResidentTurn:
         self._close()
         raw = update.get("rawInput")
         call_input = dict(raw) if isinstance(raw, Mapping) else ({"value": raw} if raw is not None else {})
-        name = str(update.get("title") or update.get("kind") or f"{self.runtime_name} tool")
+        name = str(update.get("name") or update.get("title") or update.get("kind") or f"{self.runtime_name} tool")
         self._blocks.append({"type": "tool_use", "id": ident, "name": name, "input": call_input})
 
     def _tool_result(self, update: Mapping[str, Any], ident: str) -> list[dict[str, Any]]:
@@ -526,7 +562,16 @@ class AcpResidentTurn:
         prior_usage: Mapping[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Flush pending assistant blocks and build the turn's final ``result`` event."""
-        events = self._flush()
+        events: list[dict[str, Any]] = []
+        if self._pending_tools:
+            pending, self._pending_tools = self._pending_tools, {}
+            for ident, merged in pending.items():
+                if ident not in self._tools:
+                    self._tools.add(ident)
+                    self._tool_call(merged, ident)
+                    events.extend(self._flush())
+                    self.responses += 1
+        events.extend(self._flush())
         result = response.get("result") if isinstance(response, Mapping) else None
         error = response.get("error") if isinstance(response, Mapping) else None
         usage = _combine_raw_usage(prior_usage or {}, _extract_raw_usage(response))

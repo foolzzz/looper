@@ -1,0 +1,4 @@
+### Added
+
+- **Generic `CommandEntityWatchAdapter`**: add a pluggable `EntityWatchAdapter` protocol, normalized `EntityWatchSnapshot`, and operator-configurable `CommandEntityWatchAdapter` (using `asyncio.create_subprocess_exec` and `asyncio.timeout`, with allowlisted environment passthrough, template/stdin target context, typed error handling, `LOOPER_ENTITY_WATCH_ADAPTERS` factory wiring, and automatic 3-strike circuit-breaker integration in `EntityWatchPoller`).
+- **ACP `call_mcp_tool` turn-binding & late `rawInput` support**: unwrap lazy-loaded `call_mcp_tool` calls targeting the `looper` MCP server (PascalCase/snake_case keys, dict or JSON-stringified arguments, `mcp__looper__` / `looper__` prefixes, ignoring non-Looper servers) in the Manager turn-binding ledger, and defer `tool_use` emission in `AcpResidentTurn` until `rawInput` arrives in `tool_call_update` (or completion) without double-emitting.

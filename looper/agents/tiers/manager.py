@@ -647,24 +647,75 @@ def channel_line(envelope: MessageEnvelope, *, fence: bool = False) -> str:
 _LOOPER_TOOL_PREFIXES = ("mcp__looper__", "looper__")
 # Grok's meta-tool that calls an MCP server's tool: ``{"tool_name": "<server>__<tool>", "tool_input": {...}}``.
 _USE_TOOL = "use_tool"
+# ACP wrapper tool for lazy-loaded MCP tools: ``{"ServerName": "looper", "ToolName": "...", "Arguments": {...}}``.
+_CALL_MCP_TOOL = "call_mcp_tool"
+_LOOPER_MCP_SERVER = "looper"
 
 
-def _looper_call(name: Any, raw: Any) -> tuple[str, dict[str, Any]]:
+def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
+    """Decode dict or JSON-stringified tool arguments; malformed or non-object payloads safely fall back to ``{}``."""
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def _looper_call(name: Any, raw: Any) -> tuple[str, dict[str, Any]] | None:
     """The Looper tool a streamed tool_use calls, and its arguments, as the bridge's call names them: the prefix
-    taken off, and a Grok ``use_tool`` unwrapped to the tool and the arguments inside it."""
-    name, arguments = str(name or ""), raw if isinstance(raw, dict) else {}
-    if name == _USE_TOOL and isinstance(arguments.get("tool_name"), str):
-        name, inner = arguments["tool_name"], arguments.get("tool_input")
-        if isinstance(inner, str):
-            try:
-                inner = json.loads(inner) if inner.strip() else {}
-            except ValueError:
-                inner = None
-        arguments = inner if isinstance(inner, dict) else {}
+    taken off, Grok ``use_tool`` unwrapped, and ACP ``call_mcp_tool`` unwrapped when targeting Looper.
+
+    Returns ``None`` for ``call_mcp_tool`` calls targeting a non-Looper MCP server or lacking a valid tool name.
+    """
+    tool_name = str(name or "")
+    arguments = dict(raw) if isinstance(raw, Mapping) else {}
+    if tool_name == _CALL_MCP_TOOL:
+        server_raw = arguments.get("ServerName")
+        if server_raw is None or server_raw == "":
+            server_raw = arguments.get("server_name")
+        if server_raw is not None and not isinstance(server_raw, str):
+            return None
+        server_name = server_raw.strip() if isinstance(server_raw, str) else ""
+
+        inner_name_raw = arguments.get("ToolName")
+        if inner_name_raw is None or inner_name_raw == "":
+            inner_name_raw = arguments.get("tool_name")
+        if not isinstance(inner_name_raw, str) or not inner_name_raw.strip():
+            return None
+        inner_name = inner_name_raw.strip()
+
+        if server_name:
+            if server_name != _LOOPER_MCP_SERVER:
+                return None
+        elif not (inner_name.startswith("looper_") or inner_name.startswith(_LOOPER_TOOL_PREFIXES)):
+            return None
+
+        for prefix in _LOOPER_TOOL_PREFIXES:
+            if inner_name.startswith(prefix):
+                inner_name = inner_name.removeprefix(prefix)
+                break
+        if not inner_name:
+            return None
+
+        inner_args = arguments.get("Arguments")
+        if inner_args is None and "arguments" in arguments:
+            inner_args = arguments.get("arguments")
+        return inner_name, _parse_tool_arguments(inner_args)
+
+    if tool_name == _USE_TOOL and isinstance(arguments.get("tool_name"), str):
+        tool_name = arguments["tool_name"]
+        arguments = _parse_tool_arguments(arguments.get("tool_input"))
     for prefix in _LOOPER_TOOL_PREFIXES:
-        if name.startswith(prefix):
-            return name.removeprefix(prefix), arguments
-    return name, arguments
+        if tool_name.startswith(prefix):
+            return tool_name.removeprefix(prefix), arguments
+    return tool_name, arguments
 
 
 def _recorded_sender_kind(envelope: MessageEnvelope) -> PrincipalKind | None:
@@ -3517,7 +3568,10 @@ class ManagerAgent:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     # Every tool call of the turn may come to the bridge, a subagent's too: each is expected,
                     # though only the Manager's own blocks are shown.
-                    bare, arguments = _looper_call(block.get("name"), block.get("input"))
+                    unwrapped = _looper_call(block.get("name"), block.get("input"))
+                    if unwrapped is None:
+                        continue
+                    bare, arguments = unwrapped
                     if not self._mid_turn.expected(token, block.get("id")):
                         self.ops.expect(token.binding, bare, arguments, call_id=block.get("id"),
                                         parent_call_id=payload.get("parent_tool_use_id"))

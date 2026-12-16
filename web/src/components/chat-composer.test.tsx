@@ -346,4 +346,39 @@ describe("ChatComposer", () => {
     expect(seen).toEqual({ draft: "", staged: ["urgent note", "queued later"] });
     expect(container.textContent).toContain("Runtime does not support live mid-turn steer; prioritized next in queue");
   });
+
+  it("recalls a single queued message back into the composer without losing remaining queue items or current draft", () => {
+    mount({
+      draft: "current draft",
+      staged: ["first queued", "second queued", "third queued"],
+      replying: true,
+    });
+
+    const recallSecond = container.querySelector<HTMLButtonElement>('[data-recall-queued-item="1"]')!;
+    expect(recallSecond).toBeTruthy();
+    expect(recallSecond.getAttribute("aria-label")).toBe("Recall queued message to edit");
+
+    act(() => { recallSecond.click(); });
+
+    expect(seen).toEqual({
+      draft: "second queued\n\ncurrent draft",
+      staged: ["first queued", "third queued"],
+    });
+    expect(document.activeElement).toBe(input());
+
+    // With empty draft and Chinese locale, recalling an item loads it cleanly without extra blank lines.
+    act(() => { applyLocale("zh"); });
+    mount({
+      draft: "",
+      staged: ["第一条", "第二条"],
+      replying: true,
+    });
+    const recallFirstZh = container.querySelector<HTMLButtonElement>('[data-recall-queued-item="0"]')!;
+    expect(recallFirstZh.getAttribute("aria-label")).toBe("撤回此条到输入框编辑");
+    act(() => { recallFirstZh.click(); });
+    expect(seen).toEqual({
+      draft: "第一条",
+      staged: ["第二条"],
+    });
+  });
 });

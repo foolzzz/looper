@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Global Shortcuts</title>
+    <style>
+      :root, :root[data-theme="dark"] {
+        --bg: #18181c;
+        --card: #202026;
+        --input-bg: #151519;
+        --btn-bg: rgba(255, 255, 255, 0.055);
+        --btn-hover: rgba(255, 255, 255, 0.1);
+        --border: rgba(255, 255, 255, 0.09);
+        --fg: #ebebf0;
+        --muted: #9898a3;
+        --accent: #7c85e6;
+        --accent-soft: rgba(124, 133, 230, 0.15);
+        --accent-border: rgba(124, 133, 230, 0.45);
+        --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.1);
+        --warn: #e2b354;
+        --warn-bg: rgba(226, 179, 84, 0.12);
+        --err: #f27474;
+        --err-bg: rgba(242, 116, 116, 0.12);
+        --err-border: rgba(242, 116, 116, 0.3);
+      }
+      :root[data-theme="light"] {
+        --bg: #f6f5f2;
+        --card: #ffffff;
+        --input-bg: #f1f0ec;
+        --btn-bg: rgba(28, 28, 32, 0.045);
+        --btn-hover: rgba(28, 28, 32, 0.09);
+        --border: rgba(28, 28, 32, 0.1);
+        --fg: #1f1f24;
+        --muted: #6c6c75;
+        --accent: #4f58c8;
+        --accent-soft: rgba(79, 88, 200, 0.1);
+        --accent-border: rgba(79, 88, 200, 0.4);
+        --ok: #15803d;
+        --ok-bg: rgba(21, 128, 61, 0.09);
+        --warn: #a16207;
+        --warn-bg: rgba(161, 98, 7, 0.1);
+        --err: #c92a2a;
+        --err-bg: rgba(201, 42, 42, 0.08);
+        --err-border: rgba(201, 42, 42, 0.28);
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 12px;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      .panel {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        padding: 13px 14px 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        gap: 10px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .title-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.25;
+      }
+      .subtitle {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .toggle-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .toggle-input {
+        position: absolute;
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+      .toggle-track {
+        width: 32px;
+        height: 18px;
+        border-radius: 999px;
+        background: var(--border);
+        position: relative;
+        transition: background-color 140ms ease;
+      }
+      .toggle-thumb {
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 140ms ease;
+      }
+      .toggle-input:checked + .toggle-track {
+        background: var(--accent);
+      }
+      .toggle-input:checked + .toggle-track .toggle-thumb {
+        transform: translateX(14px);
+      }
+      .status-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 7px 10px;
+        border-radius: 8px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        font-size: 11px;
+      }
+      .status-label {
+        color: var(--muted);
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 7px;
+        border-radius: 6px;
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 500;
+        background: var(--btn-bg);
+        color: var(--fg);
+        border: 1px solid var(--border);
+      }
+      .badge.disabled {
+        color: var(--muted);
+      }
+      .badge.conflict {
+        color: var(--warn);
+        background: var(--warn-bg);
+        border-color: var(--warn);
+      }
+      .section-label {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--muted);
+        margin-bottom: 5px;
+      }
+      .presets {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .preset-btn {
+        width: 100%;
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--fg);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        cursor: pointer;
+        font-size: 12px;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      .preset-btn:hover {
+        background: var(--btn-hover);
+      }
+      .preset-btn.active {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+      }
+      .preset-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+      .preset-check {
+        width: 12px;
+        font-size: 11px;
+        color: var(--accent);
+        text-align: center;
+        flex-shrink: 0;
+      }
+      .preset-name {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .custom-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .custom-input {
+        flex: 1;
+        min-width: 0;
+        height: 30px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+        padding: 0 9px;
+        font-size: 11px;
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        outline: none;
+        user-select: text;
+      }
+      .custom-input:focus {
+        border-color: var(--accent);
+      }
+      .custom-input.recording {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      button.action {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--fg);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      button.action:hover {
+        background: var(--btn-hover);
+      }
+      button.action.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      button.action.recording {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent);
+      }
+      .feedback {
+        min-height: 32px;
+        padding: 6px 9px;
+        border-radius: 7px;
+        font-size: 11px;
+        line-height: 1.38;
+        display: flex;
+        align-items: center;
+        border: 1px solid transparent;
+        color: var(--muted);
+      }
+      .feedback.error {
+        color: var(--err);
+        background: var(--err-bg);
+        border-color: var(--err-border);
+      }
+      .feedback.ok {
+        color: var(--ok);
+        background: var(--ok-bg);
+        border-color: transparent;
+      }
+      .feedback.warn {
+        color: var(--warn);
+        background: var(--warn-bg);
+        border-color: transparent;
+      }
+      .footer {
+        margin-top: auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: 6px;
+        border-top: 1px solid var(--border);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <div class="header">
+        <div class="title-wrap">
+          <div id="title-text" class="title">Global Shortcut</div>
+          <div id="subtitle-text" class="subtitle">Quick Ask Anywhere</div>
+        </div>
+        <label class="toggle-wrap" for="toggle-enabled">
+          <span id="toggle-label">Enabled</span>
+          <input id="toggle-enabled" class="toggle-input" type="checkbox" checked />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="status-row">
+        <span id="status-label" class="status-label">Active shortcut</span>
+        <span id="status-badge" class="badge">⌥Space</span>
+      </div>
+
+      <div>
+        <div id="presets-label" class="section-label">Presets</div>
+        <div id="presets-list" class="presets"></div>
+      </div>
+
+      <div>
+        <div id="custom-label" class="section-label">Custom shortcut</div>
+        <div class="custom-row">
+          <input id="custom-input" class="custom-input" type="text" placeholder="CommandOrControl+Shift+K" spellcheck="false" autocomplete="off" />
+          <button id="btn-record" class="action" type="button">Record</button>
+          <button id="btn-apply" class="action primary" type="button">Apply</button>
+        </div>
+      </div>
+
+      <div id="feedback" class="feedback"></div>
+
+      <div class="footer">
+        <button id="btn-reset" class="action" type="button">Reset Default</button>
+        <button id="btn-close" class="action" type="button">Done</button>
+      </div>
+    </div>
+
+    <script>
+      const api = window.looperShell;
+      const titleEl = document.getElementById("title-text");
+      const subtitleEl = document.getElementById("subtitle-text");
+      const toggleInput = document.getElementById("toggle-enabled");
+      const toggleLabelEl = document.getElementById("toggle-label");
+      const statusLabelEl = document.getElementById("status-label");
+      const statusBadgeEl = document.getElementById("status-badge");
+      const presetsLabelEl = document.getElementById("presets-label");
+      const presetsListEl = document.getElementById("presets-list");
+      const customLabelEl = document.getElementById("custom-label");
+      const customInputEl = document.getElementById("custom-input");
+      const btnRecord = document.getElementById("btn-record");
+      const btnApply = document.getElementById("btn-apply");
+      const feedbackEl = document.getElementById("feedback");
+      const btnReset = document.getElementById("btn-reset");
+      const btnClose = document.getElementById("btn-close");
+
+      let locale = "en";
+      let shortcutState = null;
+      let recording = false;
+      let customFeedback = null; // { kind: "ok" | "error" | "warn", zh: string, en: string }
+
+      function tx(zh, en) {
+        return locale === "zh" ? zh : en;
+      }
+
+      function setFeedback(kind, zh, en) {
+        customFeedback = kind ? { kind, zh, en } : null;
+        renderFeedback();
+      }
+
+      function renderFeedback() {
+        if (recording) {
+          feedbackEl.className = "feedback warn";
+          feedbackEl.textContent = tx(
+            "请按下组合键（例如 Option/Command + 按键），按 Esc 取消录制。",
+            "Press a key combination (e.g. Option/Cmd + key). Press Esc to cancel.",
+          );
+          return;
+        }
+        if (customFeedback) {
+          feedbackEl.className = "feedback " + customFeedback.kind;
+          feedbackEl.textContent = tx(customFeedback.zh, customFeedback.en);
+          return;
+        }
+        if (shortcutState && shortcutState.enabled && shortcutState.startupConflict && !shortcutState.registered) {
+          const disp = shortcutState.displayLabel || shortcutState.quickAskAccelerator || "";
+          feedbackEl.className = "feedback error";
+          feedbackEl.textContent = tx(
+            `快捷键「${disp}」在启动时已被其他应用占用，请选择其他组合键。`,
+            `Shortcut "${disp}" was already taken on startup. Please select another combination.`,
+          );
+          return;
+        }
+        feedbackEl.className = "feedback";
+        feedbackEl.textContent = tx(
+          "更改立即生效；如与系统快捷键冲突将自动回滚。",
+          "Changes apply live and roll back automatically on OS conflict.",
+        );
+      }
+
+      function setRecording(next) {
+        recording = next;
+        btnRecord.classList.toggle("recording", recording);
+        customInputEl.classList.toggle("recording", recording);
+        btnRecord.textContent = recording ? tx("按键中…", "Listening…") : tx("录制", "Record");
+        if (recording) {
+          customInputEl.focus();
+        }
+        renderFeedback();
+      }
+
+      function mapKeyboardEventToAccelerator(e) {
+        const isMac = shortcutState && shortcutState.platform === "darwin";
+        const mods = [];
+        if (isMac ? e.metaKey : e.ctrlKey) mods.push("CommandOrControl");
+        if (isMac && e.ctrlKey) mods.push("Control");
+        if (!isMac && e.metaKey) mods.push("Super");
+        if (e.altKey) mods.push("Alt");
+        if (e.shiftKey) mods.push("Shift");
+
+        const ignoreKeys = new Set(["Meta", "Control", "Alt", "Shift", "OS", "AltGraph"]);
+        if (ignoreKeys.has(e.key)) {
+          return null;
+        }
+
+        let mainKey = null;
+        const code = e.code || "";
+        if (/^Key([A-Z])$/.test(code)) {
+          mainKey = code.slice(3);
+        } else if (/^Digit([0-9])$/.test(code)) {
+          mainKey = code.slice(5);
+        } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) {
+          mainKey = code;
+        } else {
+          const codeMap = {
+            Space: "Space",
+            Tab: "Tab",
+            Backspace: "Backspace",
+            Delete: "Delete",
+            Insert: "Insert",
+            Enter: "Return",
+            ArrowUp: "Up",
+            ArrowDown: "Down",
+            ArrowLeft: "Left",
+            ArrowRight: "Right",
+            Home: "Home",
+            End: "End",
+            PageUp: "PageUp",
+            PageDown: "PageDown",
+            Minus: "-",
+            Equal: "=",
+            BracketLeft: "[",
+            BracketRight: "]",
+            Backslash: "\\",
+            Semicolon: ";",
+            Quote: "'",
+            Backquote: "`",
+            Comma: ",",
+            Period: ".",
+            Slash: "/",
+          };
+          if (codeMap[code]) {
+            mainKey = codeMap[code];
+          } else if (e.key && e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+            mainKey = e.key.toUpperCase();
+          }
+        }
+
+        if (!mainKey) return null;
+        return mods.length > 0 ? [...mods, mainKey].join("+") : mainKey;
+      }
+
+      function renderUI() {
+        const isZh = locale === "zh";
+        document.documentElement.lang = isZh ? "zh-CN" : "en";
+        document.title = tx("全局快捷键", "Global Shortcuts");
+        titleEl.textContent = tx("全局快捷键", "Global Shortcut");
+        subtitleEl.textContent = tx("快速提问（Quick Ask）", "Quick Ask Anywhere");
+        statusLabelEl.textContent = tx("当前状态", "Current shortcut");
+        presetsLabelEl.textContent = tx("常用预设", "Presets");
+        customLabelEl.textContent = tx("自定义组合键", "Custom shortcut");
+        btnRecord.textContent = recording ? tx("按键中…", "Listening…") : tx("录制", "Record");
+        btnApply.textContent = tx("应用", "Apply");
+        btnClose.textContent = tx("完成", "Done");
+
+        const s = shortcutState;
+        if (!s) return;
+
+        toggleInput.checked = Boolean(s.enabled);
+        toggleLabelEl.textContent = s.enabled ? tx("已启用", "Enabled") : tx("已禁用", "Disabled");
+        btnReset.textContent = tx(
+          `恢复默认 (${s.defaultDisplayLabel})`,
+          `Reset (${s.defaultDisplayLabel})`,
+        );
+
+        if (!s.enabled || !s.displayLabel) {
+          statusBadgeEl.className = "badge disabled";
+          statusBadgeEl.textContent = tx("已禁用", "Disabled");
+        } else if (!s.registered && s.startupConflict) {
+          statusBadgeEl.className = "badge conflict";
+          statusBadgeEl.textContent = `${tx("冲突", "Conflict")} · ${s.displayLabel}`;
+        } else {
+          statusBadgeEl.className = "badge";
+          statusBadgeEl.textContent = s.displayLabel;
+        }
+
+        if (!recording && document.activeElement !== customInputEl) {
+          customInputEl.value = s.quickAskAccelerator || "";
+        }
+
+        presetsListEl.textContent = "";
+        for (const preset of s.presets || []) {
+          const isActive = Boolean(s.enabled && s.quickAskAccelerator === preset.accelerator);
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "preset-btn" + (isActive ? " active" : "");
+
+          const left = document.createElement("span");
+          left.className = "preset-left";
+
+          const check = document.createElement("span");
+          check.className = "preset-check";
+          check.textContent = isActive ? "✓" : "";
+
+          const name = document.createElement("span");
+          name.className = "preset-name";
+          name.textContent = isZh ? preset.labelZh : preset.labelEn;
+
+          left.appendChild(check);
+          left.appendChild(name);
+
+          const kbd = document.createElement("span");
+          kbd.className = "badge";
+          kbd.textContent = preset.displayLabel;
+
+          btn.appendChild(left);
+          btn.appendChild(kbd);
+          btn.addEventListener("click", () => {
+            void applyShortcut({ enabled: true, accelerator: preset.accelerator });
+          });
+          presetsListEl.appendChild(btn);
+        }
+
+        renderFeedback();
+      }
+
+      async function applyShortcut(input) {
+        try {
+          const res = await api.setShortcuts(input);
+          if (res && res.state) {
+            shortcutState = res.state;
+          }
+          if (res && res.ok) {
+            if (!res.state.enabled) {
+              setFeedback("ok", "已禁用 Quick Ask 全局快捷键。", "Global Quick Ask shortcut disabled.");
+            } else {
+              const disp = res.state.displayLabel || res.state.quickAskAccelerator || "";
+              setFeedback("ok", `已更新全局快捷键为「${disp}」。`, `Global shortcut updated to "${disp}".`);
+            }
+          } else {
+            setFeedback(
+              "error",
+              (res && res.errorZh) || (res && res.error) || "快捷键设置失败。",
+              (res && res.errorEn) || (res && res.error) || "Failed to update shortcut.",
+            );
+          }
+          renderUI();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFeedback("error", `快捷键设置失败：${msg}`, `Failed to update shortcut: ${msg}`);
+        }
+      }
+
+      toggleInput.addEventListener("change", () => {
+        if (recording) setRecording(false);
+        void applyShortcut({ enabled: toggleInput.checked });
+      });
+
+      btnRecord.addEventListener("click", () => {
+        setRecording(!recording);
+      });
+
+      btnApply.addEventListener("click", () => {
+        if (recording) setRecording(false);
+        const raw = customInputEl.value.trim();
+        void applyShortcut({ enabled: true, accelerator: raw });
+      });
+
+      customInputEl.addEventListener("keydown", (e) => {
+        if (recording) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Escape") {
+            setRecording(false);
+            return;
+          }
+          const accel = mapKeyboardEventToAccelerator(e);
+          if (!accel) return;
+          customInputEl.value = accel;
+          setRecording(false);
+          void applyShortcut({ enabled: true, accelerator: accel });
+          return;
+        }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const raw = customInputEl.value.trim();
+          void applyShortcut({ enabled: true, accelerator: raw });
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (recording) {
+            e.preventDefault();
+            setRecording(false);
+          } else {
+            e.preventDefault();
+            api.closeShortcutsPopover();
+          }
+        }
+      });
+
+      btnReset.addEventListener("click", async () => {
+        if (recording) setRecording(false);
+        try {
+          const res = await api.resetShortcuts();
+          if (res && res.state) {
+            shortcutState = res.state;
+          }
+          if (res && res.ok) {
+            const disp = res.state.displayLabel || "Alt+Space";
+            setFeedback("ok", `已恢复默认快捷键「${disp}」。`, `Reset to default shortcut "${disp}".`);
+          } else {
+            setFeedback(
+              "error",
+              (res && res.errorZh) || (res && res.error) || "恢复默认快捷键失败。",
+              (res && res.errorEn) || (res && res.error) || "Failed to reset shortcut.",
+            );
+          }
+          renderUI();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFeedback("error", `恢复默认失败：${msg}`, `Reset failed: ${msg}`);
+        }
+      });
+
+      btnClose.addEventListener("click", () => {
+        api.closeShortcutsPopover();
+      });
+
+      function applyShellState(s) {
+        if (!s) return;
+        if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
+          document.documentElement.dataset.theme = s.resolvedTheme;
+        }
+        if (s.locale === "zh" || s.locale === "en") {
+          locale = s.locale;
+        }
+        if (s.shortcuts) {
+          shortcutState = s.shortcuts;
+        }
+        renderUI();
+      }
+
+      api.getState().then(applyShellState).catch(() => {});
+      api.getShortcuts().then((s) => {
+        if (s) {
+          shortcutState = s;
+          renderUI();
+        }
+      }).catch(() => {});
+      api.onStateChanged(applyShellState);
+      api.onShortcutsChanged((s) => {
+        shortcutState = s;
+        renderUI();
+      });
+    </script>
+  </body>
+</html>

@@ -1,9 +1,14 @@
 """Operator-only task Git status/commit/push and PR/CI inspection operations."""
 
-from .. import task_git_pr
+import logging
+
+from ...db import digital_employee_autonomy as db_autonomy
+from .. import entity_watch_poller, task_git_pr
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _BOOL, _INT, _NULL_STR, _STR
 from ..ops.config import answered
+
+logger = logging.getLogger(__name__)
 
 _NULL_INT = {"type": ["integer", "null"]}
 
@@ -137,6 +142,7 @@ OPERATIONS = (
             "body": {**_STR, "maxLength": 65536, "default": ""},
             "draft": {**_BOOL, "default": False},
             "push_first": {**_BOOL, "default": True},
+            "watch": {**_BOOL, "default": True},
         }, ["task_id", "title"], closed=True),
         _object({
             "ok": _BOOL,
@@ -150,6 +156,28 @@ OPERATIONS = (
         level=ActionLevel.MACHINE,
     ),
 )
+
+
+async def _best_effort_enroll_pr_watch(task_id: str, pr_url: str) -> None:
+    parsed = entity_watch_poller.parse_github_pr_ref(pr_url)
+    if parsed is None:
+        return
+    repo, number = parsed
+    entity_ref = f"{repo}#{number}"
+    try:
+        await db_autonomy.upsert_watch(
+            manager_id="manager",
+            entity_kind="github_pr",
+            entity_ref=entity_ref,
+            metadata={"task_id": task_id, "pr_url": pr_url},
+        )
+    except Exception:
+        logger.debug(
+            "tasks.pr_create: best-effort EntityWatch enroll failed for %s (%s)",
+            task_id,
+            entity_ref,
+            exc_info=True,
+        )
 
 
 async def run(server, operation, arguments, principal, headers):
@@ -166,11 +194,14 @@ async def run(server, operation, arguments, principal, headers):
     if op_id == "tasks.pr_status":
         return await answered(task_git_pr.read_pr_status(arguments["task_id"]))
     if op_id == "tasks.pr_create":
-        return await answered(task_git_pr.create_pr(
+        result = await answered(task_git_pr.create_pr(
             arguments["task_id"],
             title=arguments["title"],
             body=arguments.get("body", ""),
             draft=arguments.get("draft", False),
             push_first=arguments.get("push_first", True),
         ))
+        if arguments.get("watch", True) and isinstance(result, dict) and result.get("ok") and result.get("url"):
+            await _best_effort_enroll_pr_watch(arguments["task_id"], str(result["url"]))
+        return result
     raise ValueError(f"unknown operation: {op_id}")

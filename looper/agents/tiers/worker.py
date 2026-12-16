@@ -957,6 +957,11 @@ class ProcessRun:
         if not self._ended:
             self._ended = True
             try:
+                if self._runtime.type == "codex" and self._channel is not None and callable(getattr(self._channel, "interrupt", None)):
+                    try:
+                        await self._channel.interrupt()
+                    except Exception:
+                        logger.warning("%s graceful Codex turn/interrupt failed", self._label, exc_info=True)
                 if self._runtime.type == "acp" and self._channel is not None:
                     try:
                         self._channel.end_input()

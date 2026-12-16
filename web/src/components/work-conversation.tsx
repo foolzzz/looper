@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AtSign, Download, Eye, FileImage, FileText, Loader2, Paperclip, Trash2, X } from "lucide-react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import type { ComposerMentionItem } from "@/components/composer-autocomplete";
 import { ComposerProfilePill } from "@/components/composer-profile-pill";
@@ -8,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import {
   fetchChatMessages,
   fetchChatTargets,
+  fetchTaskFileRead,
   type ChatAttachmentInput,
   type ChatTarget,
   type DbChatMessage,
@@ -15,6 +17,22 @@ import {
   type TaskDetail,
   type UserGate,
 } from "@/lib/api";
+import {
+  deleteTaskAttachment,
+  downloadTaskAttachment,
+  fetchTaskAttachments,
+  formatAttachmentTypeLabel,
+  getCachedAttachmentPreview,
+  isImageAttachment,
+  notifyTaskAttachmentsChanged,
+  readFileToBase64,
+  rememberAttachmentPreview,
+  subscribeTaskAttachmentsChanged,
+  TASK_ATTACHMENT_MAX_BYTES,
+  TASK_ATTACHMENT_PREVIEW_MAX_BYTES,
+  uploadTaskAttachment,
+  type TaskAttachmentRecord,
+} from "@/lib/api-task-attachments";
 import { historyFrom, joinStaged, pullBack, type SteerState } from "@/lib/composer";
 import { isExplicitEnglish, useWorkLocale, type Locale } from "@/lib/i18n";
 import { randomId } from "@/lib/ids";
@@ -32,6 +50,9 @@ import { useWorkManagerConversation, type UseWorkManagerConversationOptions } fr
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
 import { errorText } from "@/lib/use-action";
 import { clearWorkConversationMemory, useWorkConversationState, useWorkConversationViewport } from "@/lib/use-work-conversation-state";
+import { formatBytes } from "@/lib/utils";
+import { V1Error } from "@/lib/v1";
+import { isMissingOperation } from "@/lib/work";
 
 /** The owner of the conversation shown in the pane. */
 export type WorkIdentity =
@@ -102,7 +123,7 @@ export interface WorkConversationProps {
 export const WORK_COMPOSER_COPY: ComposerCopy = {
   idle: "输入消息…（Shift+Enter 换行）", replying: "正在回复… 按 Enter 加入队列",
   stoppable: "正在回复… 按 Enter 加入队列，Esc 停止", full: "队列已满",
-  queued: "已排队 · 回复结束后发送", edit: "编辑", remove: "移除排队消息", message: "消息",
+  queued: "已排队 · 回复结束后发送", edit: "编辑", recallItem: "撤回此条到输入框编辑", remove: "移除排队消息", message: "消息",
   stop: "停止回复（Esc）", stopReason: "停止回复", queue: "加入队列", queueButton: "加入队列", send: "发送",
   replyingSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入`,
   stoppableSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入，Esc 停止`,
@@ -119,6 +140,7 @@ const WORK_COMPOSER_COPY_EN: ComposerCopy = {
   full: "Queue is full",
   queued: "Queued · sent when the reply ends",
   edit: "Edit",
+  recallItem: "Recall queued message to edit",
   remove: "Remove queued message",
   message: "Message",
   stop: "Stop the reply (Esc)",
@@ -318,6 +340,265 @@ export function WorkConversation(props: WorkConversationProps) {
   const ownerKey = identity.kind === "manager"
     ? `${identity.managerId && identity.managerId !== "manager" ? `manager:${identity.managerId}` : "manager"}:${identity.sessionId ?? ""}`
     : `${identity.kind}:${identity.taskId}`;
+  const taskAttachmentId = identity.kind === "manager" || missing ? "" : identity.taskId;
+  const [taskAttachments, setTaskAttachments] = useState<TaskAttachmentRecord[]>([]);
+  const [taskAttachmentsSupported, setTaskAttachmentsSupported] = useState(false);
+  const [taskAttachmentsUnavailable, setTaskAttachmentsUnavailable] = useState<string | null>(null);
+  const [taskAttachmentsLoading, setTaskAttachmentsLoading] = useState(false);
+  const [taskAttachmentsUploading, setTaskAttachmentsUploading] = useState(false);
+  const [taskAttachmentsError, setTaskAttachmentsError] = useState("");
+  const [taskAttachmentsNotice, setTaskAttachmentsNotice] = useState("");
+  const [deletingTaskAttachmentId, setDeletingTaskAttachmentId] = useState<string | null>(null);
+  const [downloadingTaskAttachmentId, setDownloadingTaskAttachmentId] = useState<string | null>(null);
+  const [taskAttachmentsRevision, setTaskAttachmentsRevision] = useState(0);
+  const [taskThumbnails, setTaskThumbnails] = useState<Record<string, string>>({});
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    record: TaskAttachmentRecord;
+    kind: "image" | "text" | "binary";
+    content: string;
+    loading: boolean;
+    error: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setTaskAttachments([]);
+    setTaskAttachmentsSupported(false);
+    setTaskAttachmentsUnavailable(null);
+    setTaskAttachmentsError("");
+    setTaskAttachmentsNotice("");
+    setTaskThumbnails({});
+    setPreviewAttachment(null);
+  }, [taskAttachmentId]);
+
+  useEffect(() => {
+    if (!taskAttachmentId) return;
+    return subscribeTaskAttachmentsChanged(taskAttachmentId, () => {
+      setTaskAttachmentsRevision((n) => n + 1);
+    });
+  }, [taskAttachmentId]);
+
+  useEffect(() => {
+    if (!taskAttachmentId) return;
+    const ctrl = new AbortController();
+    let live = true;
+    setTaskAttachmentsLoading(true);
+    fetchTaskAttachments(taskAttachmentId, ctrl.signal)
+      .then((res) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (!res || typeof res !== "object" || !Array.isArray(res.attachments)) {
+          setTaskAttachmentsSupported(false);
+          setTaskAttachments([]);
+          setTaskAttachmentsLoading(false);
+          return;
+        }
+        setTaskAttachmentsSupported(true);
+        if (res.kind === "unavailable") {
+          setTaskAttachments([]);
+          setTaskAttachmentsUnavailable(res.reason ?? "workspace_missing");
+        } else {
+          setTaskAttachments(res.attachments);
+          setTaskAttachmentsUnavailable(null);
+        }
+        setTaskAttachmentsLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (err instanceof V1Error && !isMissingOperation(err) && err.status >= 400) {
+          setTaskAttachmentsSupported(true);
+          setTaskAttachmentsError(errorText(err));
+        } else {
+          setTaskAttachmentsSupported(false);
+          setTaskAttachments([]);
+        }
+        setTaskAttachmentsLoading(false);
+      });
+    return () => { live = false; ctrl.abort(); };
+  }, [taskAttachmentId, taskAttachmentsRevision]);
+
+  useEffect(() => {
+    if (!taskAttachmentId || taskAttachments.length === 0) return;
+    const imageRecords = taskAttachments.filter((att) => isImageAttachment(att));
+    if (imageRecords.length === 0) return;
+    const ctrl = new AbortController();
+    let live = true;
+    const cachedUpdates: Record<string, string> = {};
+    const toFetch: TaskAttachmentRecord[] = [];
+    for (const att of imageRecords) {
+      if (taskThumbnails[att.attachment_id]) continue;
+      const cached = getCachedAttachmentPreview(taskAttachmentId, att.attachment_id);
+      if (cached && cached.dataUrl.startsWith("data:image/")) {
+        cachedUpdates[att.attachment_id] = cached.dataUrl;
+      } else if (att.size_bytes <= TASK_ATTACHMENT_PREVIEW_MAX_BYTES) {
+        toFetch.push(att);
+      }
+    }
+    if (Object.keys(cachedUpdates).length > 0) {
+      setTaskThumbnails((prev) => ({ ...prev, ...cachedUpdates }));
+    }
+    for (const att of toFetch.slice(0, 8)) {
+      fetchTaskFileRead(taskAttachmentId, att.relative_path, TASK_ATTACHMENT_PREVIEW_MAX_BYTES, ctrl.signal)
+        .then((res) => {
+          if (!live || ctrl.signal.aborted) return;
+          if (res.kind === "ok" && res.encoding === "base64" && res.content.startsWith("data:image/")) {
+            rememberAttachmentPreview(taskAttachmentId, att.attachment_id, res.content, res.mime_type || att.mime_type);
+            setTaskThumbnails((prev) => ({ ...prev, [att.attachment_id]: res.content }));
+          }
+        })
+        .catch(() => {
+          // Keep icon fallback when thumbnail read is unavailable.
+        });
+    }
+    return () => { live = false; ctrl.abort(); };
+  }, [taskAttachmentId, taskAttachments, taskThumbnails]);
+
+  const handleUploadTaskFiles = useCallback(async (files: File[]) => {
+    if (!taskAttachmentId || files.length === 0 || taskAttachmentsUploading) return;
+    setTaskAttachmentsUploading(true);
+    setTaskAttachmentsError("");
+    setTaskAttachmentsNotice("");
+    let uploaded = 0;
+    const errors: string[] = [];
+    for (const file of files) {
+      const filename = file.name?.trim() || `attachment-${Date.now()}.png`;
+      if (file.size <= 0) {
+        errors.push(tx(`空文件无法上传：${filename}`, `Cannot upload empty file: ${filename}`));
+        continue;
+      }
+      if (file.size > TASK_ATTACHMENT_MAX_BYTES) {
+        errors.push(tx(`${filename} 超过 10 MiB 上限`, `${filename} exceeds the 10 MiB limit`));
+        continue;
+      }
+      try {
+        const contentBase64 = await readFileToBase64(file);
+        const mimeType = file.type || null;
+        const res = await uploadTaskAttachment(taskAttachmentId, {
+          filename,
+          content_base64: contentBase64,
+          mime_type: mimeType,
+        });
+        const record = res.attachment;
+        const resolvedMime = record.mime_type || mimeType || "application/octet-stream";
+        const dataUrl = `data:${resolvedMime};base64,${contentBase64}`;
+        rememberAttachmentPreview(taskAttachmentId, record.attachment_id, dataUrl, resolvedMime);
+        if (isImageAttachment(record)) {
+          setTaskThumbnails((prev) => ({ ...prev, [record.attachment_id]: dataUrl }));
+        }
+        setTaskAttachments((prev) => [...prev.filter((item) => item.attachment_id !== record.attachment_id), record]);
+        setTaskAttachmentsSupported(true);
+        setTaskAttachmentsUnavailable(null);
+        uploaded += 1;
+      } catch (err: unknown) {
+        errors.push(errorText(err));
+      }
+    }
+    if (uploaded > 0) {
+      setTaskAttachmentsNotice(tx(`已上传 ${uploaded} 个任务附件`, `Uploaded ${uploaded} task attachment(s)`));
+      notifyTaskAttachmentsChanged(taskAttachmentId);
+    }
+    if (errors.length > 0) {
+      setTaskAttachmentsError(errors[0]);
+    }
+    setTaskAttachmentsUploading(false);
+  }, [taskAttachmentId, taskAttachmentsUploading, tx]);
+
+  const handleDeleteTaskAttachment = useCallback(async (att: TaskAttachmentRecord) => {
+    if (!taskAttachmentId || deletingTaskAttachmentId) return;
+    setDeletingTaskAttachmentId(att.attachment_id);
+    setTaskAttachmentsError("");
+    setTaskAttachmentsNotice("");
+    try {
+      await deleteTaskAttachment(taskAttachmentId, att.attachment_id);
+      setTaskAttachments((prev) => prev.filter((item) => item.attachment_id !== att.attachment_id));
+      setTaskThumbnails((prev) => {
+        if (!(att.attachment_id in prev)) return prev;
+        const next = { ...prev };
+        delete next[att.attachment_id];
+        return next;
+      });
+      setPreviewAttachment((prev) => (prev?.record.attachment_id === att.attachment_id ? null : prev));
+      notifyTaskAttachmentsChanged(taskAttachmentId);
+    } catch (err: unknown) {
+      setTaskAttachmentsError(errorText(err));
+    } finally {
+      setDeletingTaskAttachmentId(null);
+    }
+  }, [deletingTaskAttachmentId, taskAttachmentId]);
+
+  const handleDownloadTaskAttachment = useCallback(async (att: TaskAttachmentRecord) => {
+    if (!taskAttachmentId || downloadingTaskAttachmentId) return;
+    setDownloadingTaskAttachmentId(att.attachment_id);
+    setTaskAttachmentsError("");
+    setTaskAttachmentsNotice("");
+    try {
+      const outcome = await downloadTaskAttachment(taskAttachmentId, att);
+      if (!outcome.ok) {
+        setTaskAttachmentsNotice(
+          tx(
+            `该二进制附件暂不支持浏览器直下，请在工作区路径 ${att.relative_path} 打开。`,
+            `Direct download is unavailable for this binary file; open ${att.relative_path} in the workspace.`,
+          ),
+        );
+      }
+    } catch (err: unknown) {
+      setTaskAttachmentsError(errorText(err));
+    } finally {
+      setDownloadingTaskAttachmentId(null);
+    }
+  }, [downloadingTaskAttachmentId, taskAttachmentId, tx]);
+
+  const handlePreviewTaskAttachment = useCallback(async (att: TaskAttachmentRecord) => {
+    if (!taskAttachmentId) return;
+    const cached = getCachedAttachmentPreview(taskAttachmentId, att.attachment_id);
+    if (cached && isImageAttachment(att)) {
+      setPreviewAttachment({ record: att, kind: "image", content: cached.dataUrl, loading: false, error: "" });
+      return;
+    }
+    setPreviewAttachment({ record: att, kind: isImageAttachment(att) ? "image" : "text", content: "", loading: true, error: "" });
+    try {
+      const res = await fetchTaskFileRead(taskAttachmentId, att.relative_path, TASK_ATTACHMENT_PREVIEW_MAX_BYTES);
+      if (res.kind !== "ok") {
+        setPreviewAttachment({
+          record: att,
+          kind: "binary",
+          content: "",
+          loading: false,
+          error: tx("暂时无法读取附件预览。", "Unable to read attachment preview."),
+        });
+        return;
+      }
+      if (res.encoding === "base64" && res.content.startsWith("data:image/")) {
+        rememberAttachmentPreview(taskAttachmentId, att.attachment_id, res.content, res.mime_type || att.mime_type);
+        setTaskThumbnails((prev) => ({ ...prev, [att.attachment_id]: res.content }));
+        setPreviewAttachment({ record: att, kind: "image", content: res.content, loading: false, error: "" });
+        return;
+      }
+      if (res.encoding === "utf-8" && !res.binary) {
+        setPreviewAttachment({ record: att, kind: "text", content: res.content, loading: false, error: "" });
+        return;
+      }
+      setPreviewAttachment({ record: att, kind: "binary", content: "", loading: false, error: "" });
+    } catch (err: unknown) {
+      setPreviewAttachment({ record: att, kind: "binary", content: "", loading: false, error: errorText(err) });
+    }
+  }, [taskAttachmentId, tx]);
+
+  const referenceTaskAttachment = useCallback((att: TaskAttachmentRecord) => {
+    const token = `@${att.relative_path}`;
+    const next = draft.trim() ? `${draft.trimEnd()} ${token}` : token;
+    onDraft(next);
+  }, [draft, onDraft]);
+
+  const showTaskAttachmentsStrip = Boolean(
+    taskAttachmentId
+    && taskAttachmentsSupported
+    && (
+      taskAttachments.length > 0
+      || taskAttachmentsUploading
+      || Boolean(taskAttachmentsError)
+      || Boolean(taskAttachmentsNotice)
+      || Boolean(previewAttachment)
+    ),
+  );
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
   const jump = useJumpToLatest(position.viewport);
   if (missing) return <p role="status" data-identity={ownerKey}>{tx(NOT_FOUND, "Task not found")}</p>;
@@ -382,6 +663,174 @@ export function WorkConversation(props: WorkConversationProps) {
         <div className="mx-auto w-full max-w-3xl space-y-2">
         {refusal && <p role="status" className="px-1 text-xs text-muted-foreground">{refusal}</p>}
         {shownPhase && <p role="status" data-phase={shownPhase} className="px-1 text-xs text-muted-foreground">{shownPhase}</p>}
+        {showTaskAttachmentsStrip && (
+          <div
+            data-work-task-attachments=""
+            aria-label={tx("任务工作区附件", "Task workspace attachments")}
+            className="space-y-1.5 rounded-xl border border-border/75 bg-muted/25 p-2 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1 font-medium text-foreground/90">
+                <Paperclip className="h-3 w-3 text-primary/80" aria-hidden="true" />
+                <span>{tx("任务附件", "Task attachments")}</span>
+                <span className="tabular-nums text-muted-foreground">({taskAttachments.length})</span>
+              </span>
+              {(taskAttachmentsLoading || taskAttachmentsUploading) && (
+                <span role="status" className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <span>{taskAttachmentsUploading ? tx("上传中…", "Uploading…") : tx("加载中…", "Loading…")}</span>
+                </span>
+              )}
+            </div>
+
+            {taskAttachmentsError && (
+              <p role="alert" className="rounded bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                {taskAttachmentsError}
+              </p>
+            )}
+
+            {taskAttachmentsNotice && !taskAttachmentsError && (
+              <p role="status" className="rounded bg-muted/60 px-2 py-1 text-[11px] text-muted-foreground">
+                {taskAttachmentsNotice}
+              </p>
+            )}
+
+            {taskAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {taskAttachments.map((att) => {
+                  const thumb = taskThumbnails[att.attachment_id];
+                  const typeLabel = formatAttachmentTypeLabel(att.mime_type, att.filename);
+                  const isDeleting = deletingTaskAttachmentId === att.attachment_id;
+                  const isDownloading = downloadingTaskAttachmentId === att.attachment_id;
+                  return (
+                    <div
+                      key={att.attachment_id}
+                      data-work-task-attachment={att.attachment_id}
+                      className="flex max-w-full items-center gap-1.5 rounded-lg border border-border/80 bg-card px-2 py-1"
+                    >
+                      {thumb ? (
+                        <img
+                          src={thumb}
+                          alt={att.filename}
+                          className="h-7 w-7 shrink-0 rounded border border-border/60 object-cover"
+                        />
+                      ) : isImageAttachment(att) ? (
+                        <FileImage className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      ) : (
+                        <FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      )}
+                      <div className="max-w-[11rem] min-w-0">
+                        <div className="truncate font-mono text-[11px] font-medium text-foreground" title={att.relative_path}>
+                          {att.filename}
+                        </div>
+                        <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                          <span className="rounded bg-muted px-1 py-0 text-[9px] font-medium uppercase">{typeLabel}</span>
+                          <span className="tabular-nums">{formatBytes(att.size_bytes)}</span>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          data-preview-task-attachment={att.attachment_id}
+                          aria-label={tx(`预览附件 ${att.filename}`, `Preview attachment ${att.filename}`)}
+                          title={tx("预览附件", "Preview attachment")}
+                          onClick={() => void handlePreviewTaskAttachment(att)}
+                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <Eye className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          data-reference-task-attachment={att.attachment_id}
+                          disabled={!canSend}
+                          aria-label={tx(`引用附件 @${att.relative_path}`, `Reference attachment @${att.relative_path}`)}
+                          title={tx(`引用到输入框 (@${att.relative_path})`, `Insert @${att.relative_path} in draft`)}
+                          onClick={() => referenceTaskAttachment(att)}
+                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-primary disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <AtSign className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          data-download-task-attachment={att.attachment_id}
+                          disabled={isDownloading}
+                          aria-label={tx(`下载附件 ${att.filename}`, `Download attachment ${att.filename}`)}
+                          title={tx("下载附件", "Download attachment")}
+                          onClick={() => void handleDownloadTaskAttachment(att)}
+                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          {isDownloading ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-3 w-3" aria-hidden="true" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-delete-task-attachment={att.attachment_id}
+                          disabled={isDeleting}
+                          aria-label={tx(`删除附件 ${att.filename}`, `Delete attachment ${att.filename}`)}
+                          title={tx("删除附件", "Delete attachment")}
+                          onClick={() => void handleDeleteTaskAttachment(att)}
+                          className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          {isDeleting ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {previewAttachment && (
+              <div
+                data-task-attachment-preview=""
+                className="rounded-lg border border-border/80 bg-background p-2"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[11px] font-medium text-foreground">
+                    {previewAttachment.record.filename}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={tx("关闭附件预览", "Close attachment preview")}
+                    onClick={() => setPreviewAttachment(null)}
+                    className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+                {previewAttachment.loading ? (
+                  <p role="status" className="text-[11px] text-muted-foreground">{tx("正在加载预览…", "Loading preview…")}</p>
+                ) : previewAttachment.error ? (
+                  <p role="alert" className="text-[11px] text-destructive">{previewAttachment.error}</p>
+                ) : previewAttachment.kind === "image" && previewAttachment.content ? (
+                  <img
+                    src={previewAttachment.content}
+                    alt={previewAttachment.record.filename}
+                    className="max-h-48 max-w-full rounded border border-border/70 object-contain"
+                  />
+                ) : previewAttachment.kind === "text" ? (
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 font-mono text-[11px] text-foreground">
+                    {previewAttachment.content}
+                  </pre>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">
+                    {tx(
+                      `二进制文件（${formatBytes(previewAttachment.record.size_bytes)}），已保存在 ${previewAttachment.record.relative_path}。`,
+                      `Binary file (${formatBytes(previewAttachment.record.size_bytes)}), stored at ${previewAttachment.record.relative_path}.`,
+                    )}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <ChatComposer
           key={ownerKey}
           draft={draft}
@@ -408,6 +857,12 @@ export function WorkConversation(props: WorkConversationProps) {
             ),
           } : {
             autocompleteMode: "task" as const,
+            ...(taskAttachmentId && taskAttachmentsSupported && !taskAttachmentsUnavailable
+              ? {
+                  onUploadFiles: handleUploadTaskFiles,
+                  uploadBusy: taskAttachmentsUploading,
+                }
+              : {}),
           })}
           mentions={props.mentions}
           onSend={(text, attachments) => {

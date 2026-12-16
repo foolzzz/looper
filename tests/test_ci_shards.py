@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from tests import conftest
+from tests.time_scale_support import time_scale
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +54,7 @@ def collection(tmp_path: Path):
         result = subprocess.run(
             [sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", PR_MARKERS,
              "-p", "collection_ids", *paths],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=180 * time_scale(),
         )
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(output.read_text(encoding="utf-8"))

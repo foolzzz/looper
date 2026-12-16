@@ -401,4 +401,160 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
     expect(contexts).not.toContain("task:lru-1");
     expect(readPaths.length).toBeGreaterThan(0);
   });
+
+  it("lists, uploads, previews, downloads, references, and deletes multimodal task attachments in zh/en", async () => {
+    const uploadedPayloads: Record<string, unknown>[] = [];
+    const deletedIds: string[] = [];
+    let currentAttachments = [
+      {
+        attachment_id: "att_img001",
+        filename: "mockup.png",
+        stored_name: "att_img001-mockup.png",
+        relative_path: ".looper-attachments/att_img001-mockup.png",
+        mime_type: "image/png",
+        size_bytes: 1536,
+        sha256: "a".repeat(64),
+        created_at: "2026-10-16T00:00:00Z",
+      },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (String(url).includes("/tasks/files_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-att",
+            kind: "ok",
+            truncated: false,
+            reason: null,
+            entries: [
+              { path: "README.md", kind: "file", size: 12 },
+              ...currentAttachments.map((a) => ({ path: a.relative_path, kind: "file", size: a.size_bytes })),
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/tasks/attachments_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-att",
+            kind: "ok",
+            directory: ".looper-attachments",
+            attachments: currentAttachments,
+            reason: null,
+          },
+        });
+      }
+      if (String(url).includes("/tasks/attachment_upload")) {
+        uploadedPayloads.push(body);
+        const created = {
+          attachment_id: "att_log002",
+          filename: String(body.filename),
+          stored_name: `att_log002-${String(body.filename)}`,
+          relative_path: `.looper-attachments/att_log002-${String(body.filename)}`,
+          mime_type: String(body.mime_type || "text/plain"),
+          size_bytes: 11,
+          sha256: "b".repeat(64),
+          created_at: "2026-10-16T00:01:00Z",
+        };
+        currentAttachments = [...currentAttachments, created];
+        return Response.json({
+          status: "ok",
+          result: { task_id: "t-att", attachment: created },
+        });
+      }
+      if (String(url).includes("/tasks/attachment_delete")) {
+        deletedIds.push(String(body.attachment_id));
+        currentAttachments = currentAttachments.filter((a) => a.attachment_id !== body.attachment_id);
+        return Response.json({
+          status: "ok",
+          result: { task_id: "t-att", attachment_id: String(body.attachment_id), deleted: true },
+        });
+      }
+      if (String(url).includes("/tasks/file_read")) {
+        if (String(body.path).endsWith(".png")) {
+          return Response.json({
+            status: "ok",
+            result: {
+              task_id: "t-att",
+              kind: "ok",
+              path: String(body.path),
+              encoding: "base64",
+              mime_type: "image/png",
+              content: "data:image/png;base64,iVBORw0KGgo=",
+              size: 1536,
+              truncated: false,
+              binary: false,
+              sha256: "a".repeat(64),
+              reason: null,
+            },
+          });
+        }
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-att",
+            kind: "ok",
+            path: String(body.path),
+            encoding: "utf-8",
+            mime_type: "text/plain",
+            content: "hello error",
+            size: 11,
+            truncated: false,
+            binary: false,
+            sha256: "b".repeat(64),
+            reason: null,
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onRef = vi.fn();
+    act(() => { applyLocale("zh"); });
+    await act(async () => {
+      root.render(<WorkFileExplorer taskId="t-att" onReferencePath={onRef} />);
+    });
+    await settle();
+
+    // Lists existing attachment with thumbnail, filename, type badge, and size.
+    const section = host.querySelector("[data-task-attachments-section]")!;
+    expect(section).toBeTruthy();
+    expect(section.textContent).toContain("任务附件");
+    expect(section.textContent).toContain("mockup.png");
+    expect(section.textContent).toContain("PNG");
+    expect(section.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+
+    // Reference attachment inserts @relative_path.
+    const refBtn = host.querySelector<HTMLButtonElement>('button[aria-label="引用附件 @.looper-attachments/att_img001-mockup.png"]')!;
+    await act(async () => { refBtn.click(); });
+    expect(onRef).toHaveBeenCalledWith("@.looper-attachments/att_img001-mockup.png");
+
+    // Upload a new file via drag-and-drop onto explorer.
+    const explorer = host.querySelector("section")!;
+    const logFile = new File(["hello error"], "trace.log", { type: "text/plain" });
+    const dropEvent = new Event("drop", { bubbles: true, cancelable: true }) as unknown as DragEvent;
+    Object.defineProperty(dropEvent, "dataTransfer", { value: { types: ["Files"], files: [logFile] } });
+    await act(async () => { explorer.dispatchEvent(dropEvent); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    await settle();
+
+    expect(uploadedPayloads).toHaveLength(1);
+    expect(uploadedPayloads[0].filename).toBe("trace.log");
+    expect(host.querySelector('[data-task-attachment="att_log002"]')).toBeTruthy();
+
+    // Switch to English and delete attachment.
+    act(() => { applyLocale("en"); });
+    await settle();
+    expect(host.querySelector("[data-task-attachments-section]")?.textContent).toContain("Task attachments");
+
+    const delBtn = host.querySelector<HTMLButtonElement>('[data-delete-attachment="att_img001"]')!;
+    expect(delBtn.getAttribute("aria-label")).toBe("Delete attachment mockup.png");
+    await act(async () => { delBtn.click(); });
+    await settle();
+
+    expect(deletedIds).toEqual(["att_img001"]);
+    expect(host.querySelector('[data-task-attachment="att_img001"]')).toBeNull();
+  });
 });

@@ -126,6 +126,7 @@
  "digital_employees.trust_record_outcome": "inside",
  "digital_employees.trust_set": "inside",
  "digital_employees.watches_list": "inside",
+ "digital_employees.watches_poll": "inside",
  "digital_employees.watches_transition": "inside",
  "digital_employees.watches_upsert": "inside",
  "digital_employees.watches_verify_fingerprint": "inside",

@@ -77,6 +77,10 @@ export interface TrayStatusInput {
   poolProviders?: TrayPoolProviderSummary[];
   desktopServiceRunning?: boolean;
   locale?: DesktopLocale;
+  /** Active Quick Ask accelerator; undefined defaults to "Alt+Space", null omits accelerator. */
+  quickAskAccelerator?: string | null;
+  /** Active Workbench toggle accelerator; undefined defaults to "CommandOrControl+Shift+L", null omits accelerator. */
+  workbenchAccelerator?: string | null;
 }
 
 export type TrayMenuAction =
@@ -285,6 +289,15 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   const topGates = input.waitingUserGates.slice(0, 3);
   const gatesTotal = Math.max(input.waitingUserGatesTotal, topGates.length);
 
+  const quickAskAccel =
+    input.quickAskAccelerator === undefined ? "Alt+Space" : input.quickAskAccelerator;
+  const workbenchAccel =
+    input.workbenchAccelerator === undefined
+      ? quickAskAccel === "CommandOrControl+Shift+L"
+        ? null
+        : "CommandOrControl+Shift+L"
+      : input.workbenchAccelerator;
+
   const items: TrayMenuNode[] = [
     {
       label: `${activeServerLabel}${input.version ? ` (v${input.version})` : ""}`,
@@ -294,12 +307,12 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
     { type: "separator" },
     {
       label: tx("快速提问…", "Quick Ask…"),
-      accelerator: "Alt+Space",
+      ...(quickAskAccel ? { accelerator: quickAskAccel } : {}),
       action: { type: "open-quick-ask" },
     },
     {
       label: tx("打开工作台", "Open Workbench"),
-      accelerator: "CommandOrControl+Shift+L",
+      ...(workbenchAccel ? { accelerator: workbenchAccel } : {}),
       action: { type: "open-workbench" },
     },
   ];
