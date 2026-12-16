@@ -1,3 +1,0 @@
-### Added
-
-- **Interactive Artifacts Canvas (`#work`)**: Added a dedicated `Artifacts` (`画布产物`) split-pane tab and inline `"Open in Canvas (vN)"` pills on structured assistant code blocks (`html`, `svg`, `mermaid`, `table`/`csv`/large Markdown tables, and `.canvas` JSON Canvas). Includes strict CSP-hardened `<iframe sandbox="allow-scripts" srcDoc>` isolation, interactive Mermaid/table/JSON Canvas renderers with zoom/pan and filtering/sorting, cross-message version chains (`v1..vN`) with unified line diffs, Point-and-Revise scoped annotations back to the chat composer, local file downloads, and workspace `docs/` saving via `tasks.file_write`.

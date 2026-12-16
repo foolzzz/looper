@@ -1,7 +1,0 @@
-### Added
-
-- **Oncall 30s Three-Diagnostics War-Room, Pre-Meeting 5-Min Context Brief & Portable Digital Employee Blueprint**:
-  - Added `digital_employees.generate_warroom` (`looper/agents/warroom_and_brief.py`) to concurrently aggregate active System Incidents, EntityWatches, failed/blocked tasks, and inbound events under a strict `<= 30s` `asyncio.timeout` budget with graceful partial degradation into a 4-section stop-loss card (Authenticity, Blast Radius, Root Cause Hypotheses, Stop-Loss Actions) plus copyable Markdown.
-  - Added `digital_employees.generate_meeting_brief` to correlate recent tasks, watches, incidents, and open ledger items into a `<= 200`-character TL;DR headline, structured progress/risks/decisions/questions lists, and copyable Markdown.
-  - Added `digital_employees.blueprint_export`, `digital_employees.blueprint_import`, and `digital_employees.blueprint_rollback` (`looper/agents/employee_blueprint.py`) for portable `looper-employee-blueprint/v1` (`.looper-employee.json`) bundles with strict redaction of secrets, local paths, personal emails, and private URLs, canonical SHA-256 verification, safe `dry_run=true` default diff preview, and persisted pre-import rollback snapshots.
-  - Added lazy-triggered Oncall War-Room, Pre-Meeting Brief, and Portable Blueprint tabs (with mandatory Dry-Run before Apply and dismissible banners) to Digital Employee Studio (`web/src/components/digital-employee-studio.tsx`).
