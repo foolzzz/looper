@@ -123,9 +123,20 @@ async def _resolve_profile_summary(profile_override_id: str | None) -> dict[str,
             else:
                 warning = f"Configured Agent Profile '{profile_override_id}' was not found; falling back to Manager role profile."
         prof = resolved.profile
-        profile_id = getattr(prof, "profile_id", "") or profile_id
-        profile_name = getattr(prof, "name", "") or profile_id
-        runtime = str(getattr(prof, "runtime", "") or "")
+        profile_id = str(getattr(prof, "id", "") or getattr(prof, "profile_id", "") or profile_id)
+        profile_name = str(getattr(prof, "name", "") or profile_id)
+        rt_obj = getattr(prof, "runtime", None)
+        if isinstance(rt_obj, str):
+            runtime = rt_obj
+        elif rt_obj is not None:
+            runtime = str(
+                getattr(rt_obj, "name", "")
+                or getattr(rt_obj, "type", "")
+                or getattr(rt_obj, "id", "")
+                or ""
+            )
+        else:
+            runtime = ""
         model = str(getattr(prof, "model", "") or getattr(prof, "model_id", "") or "")
         custom_prompt = str(getattr(prof, "custom_prompt", "") or "")
         harness_text = str(getattr(resolved.harness, "text", "") or "")
