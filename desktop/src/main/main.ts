@@ -15,16 +15,20 @@ import {
   ipcMain,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   safeStorage,
   screen,
   session,
   shell,
 } from "electron";
 import {
+  type ChatMessagePreview,
   type QuickAskAttachmentPayload,
   type QuickAskTargetRef,
+  type ServerAuthParams,
   type ServerLiveSummary,
   createDirectTask,
+  directHttpRequest,
   discoverLocalServerUrl,
   fetchAttentionCountIfEnabled,
   fetchOperatorChatTargets,
@@ -44,6 +48,7 @@ import {
 } from "../core/local-service";
 import {
   type DesktopNotificationEventKind,
+  NotificationCoalescer,
   extractHashFromUrl,
   shouldSuppressForFocusedWindows,
 } from "../core/notification-policy";
@@ -60,6 +65,7 @@ import {
   type TrayGateItem,
   type TrayMenuAction,
   type TrayMenuNode,
+  type TrayRunningTaskItem,
   buildTrayPresentation,
   computeNeedsYouCount,
 } from "../core/tray-controller";
@@ -159,9 +165,405 @@ let latestSummary: ServerLiveSummary = {
 };
 let latestWaitingUserGates: TrayGateItem[] = [];
 let latestWaitingUserGatesTotal = 0;
+let latestRunningTasks: TrayRunningTaskItem[] = [];
+let lastRunningTasksMap = new Map<string, TrayRunningTaskItem>();
+let lastRunningTasksCount = 0;
+let hasCompletedInitialPoll = false;
 let latestAttentionTotal: number | null = null;
+const notificationCoalescer = new NotificationCoalescer({ windowMs: 15_000 });
 const desktopServiceManager = new DesktopServiceManager();
 let latestDesktopServiceRunning = false;
+
+interface QuickAskIpcTargetItem {
+  kind: "manager" | "planner" | "session" | "new-session";
+  id: string;
+  taskId?: string;
+  sessionId?: string;
+  managerId?: string;
+  channel?: string;
+  name: string;
+  status?: string;
+  requirement?: string;
+  canSend: boolean;
+}
+
+interface QuickAskIpcTargetRef {
+  kind: "manager" | "planner" | "task" | "session" | "new-session";
+  id?: string;
+  taskId?: string;
+  sessionId?: string;
+}
+
+function buildJsonAuthHeaders(
+  bearerToken?: string | null,
+  cookieHeader?: string | null,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (bearerToken && bearerToken.trim()) {
+    headers.Authorization = `Bearer ${bearerToken.trim()}`;
+  } else if (cookieHeader && cookieHeader.trim()) {
+    headers.Cookie = cookieHeader.trim();
+  }
+  return headers;
+}
+
+async function fetchRunningTasksForTray(
+  auth: ServerAuthParams,
+  limit = 8,
+): Promise<TrayRunningTaskItem[]> {
+  try {
+    const origin = new URL(auth.baseUrl).origin;
+    const res = await directHttpRequest({
+      url: `${origin}/api/v1/tasks/page`,
+      method: "POST",
+      headers: buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader),
+      body: JSON.stringify({ group: "in_progress", limit }),
+      timeoutMs: auth.timeoutMs ?? 4000,
+      pinnedSha256: auth.pinnedSha256,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return [];
+    }
+    const parsed = JSON.parse(res.body) as {
+      status?: string;
+      result?: {
+        tasks?: Array<{
+          task_id?: string;
+          name?: string;
+          requirement?: string;
+          project_name?: string | null;
+          status?: string;
+        }>;
+      };
+    };
+    if (parsed.status !== "ok" || !Array.isArray(parsed.result?.tasks)) {
+      return [];
+    }
+    const items: TrayRunningTaskItem[] = [];
+    for (const row of parsed.result.tasks) {
+      const taskId = typeof row?.task_id === "string" ? row.task_id.trim() : "";
+      if (!taskId) continue;
+      const rawName =
+        (typeof row.name === "string" && row.name.trim()) ||
+        (typeof row.requirement === "string" && row.requirement.trim()) ||
+        taskId;
+      items.push({
+        taskId,
+        name: rawName,
+        projectName:
+          typeof row.project_name === "string" && row.project_name.trim()
+            ? row.project_name.trim()
+            : null,
+        status: typeof row.status === "string" && row.status.trim() ? row.status.trim() : "running",
+      });
+    }
+    return items.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+async function stopTaskById(auth: ServerAuthParams, taskId: string): Promise<void> {
+  const origin = new URL(auth.baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/ops/task_control/stop`,
+    method: "POST",
+    headers: buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader),
+    body: JSON.stringify({ task_id: taskId }),
+    timeoutMs: auth.timeoutMs ?? 8000,
+    pinnedSha256: auth.pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Stop task failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    error?: { message?: string };
+  };
+  if (parsed.status !== "ok") {
+    throw new Error(parsed.error?.message || "Server rejected stop task request");
+  }
+}
+
+function summarizeQuickAskSessionTitle(
+  sessionId: string,
+  namedTitle?: string | null,
+  sessionTitle?: string | null,
+  lastContent?: string | null,
+  locale: DesktopLocale = currentLocale,
+): string {
+  if (namedTitle && namedTitle.trim()) return namedTitle.trim();
+  if (sessionTitle && sessionTitle.trim()) return sessionTitle.trim();
+  const compact = (lastContent || "").replace(/\s+/g, " ").trim();
+  if (compact) {
+    return compact.length > 28 ? `${compact.slice(0, 27).trimEnd()}…` : compact;
+  }
+  const suffix = sessionId.slice(-6) || sessionId;
+  return locale === "zh" ? `会话 ${suffix}` : `Session ${suffix}`;
+}
+
+async function fetchQuickAskSessionTargets(
+  auth: ServerAuthParams,
+  limit = 10,
+): Promise<QuickAskIpcTargetItem[]> {
+  const origin = new URL(auth.baseUrl).origin;
+  const headers = buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader);
+  const timeoutMs = auth.timeoutMs ?? 4000;
+
+  const [chatRes, runtimeRes] = await Promise.allSettled([
+    directHttpRequest({
+      url: `${origin}/api/v1/operator_chat/sessions`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256: auth.pinnedSha256,
+    }),
+    directHttpRequest({
+      url: `${origin}/api/v1/manager_sessions/list`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256: auth.pinnedSha256,
+    }),
+  ]);
+
+  const operatorMeta = new Map<
+    string,
+    { name: string; state: "active" | "archived"; lastActiveAt: string | null }
+  >();
+  if (
+    runtimeRes.status === "fulfilled" &&
+    runtimeRes.value.statusCode >= 200 &&
+    runtimeRes.value.statusCode < 300
+  ) {
+    try {
+      const parsed = JSON.parse(runtimeRes.value.body) as {
+        status?: string;
+        result?: {
+          sessions?: Array<{
+            kind?: string;
+            name?: string;
+            session_id?: string;
+            state?: string;
+            last_active_at?: string | null;
+            created_at?: string | null;
+          }>;
+        };
+      };
+      const rows = parsed.status === "ok" && Array.isArray(parsed.result?.sessions)
+        ? parsed.result.sessions
+        : [];
+      for (const row of rows) {
+        if (row?.kind === "operator" && typeof row.session_id === "string" && row.session_id.trim()) {
+          operatorMeta.set(row.session_id.trim(), {
+            name: typeof row.name === "string" ? row.name.trim() : "",
+            state: row.state === "archived" ? "archived" : "active",
+            lastActiveAt: row.last_active_at ?? row.created_at ?? null,
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed manager_sessions/list payload
+    }
+  }
+
+  const merged = new Map<
+    string,
+    { sessionId: string; name: string; channel: string; lastActivityAt: number; state: "active" | "archived" }
+  >();
+
+  if (
+    chatRes.status === "fulfilled" &&
+    chatRes.value.statusCode >= 200 &&
+    chatRes.value.statusCode < 300
+  ) {
+    try {
+      const parsed = JSON.parse(chatRes.value.body) as {
+        status?: string;
+        result?: {
+          sessions?: Array<{
+            session_id?: string;
+            channel?: string;
+            title?: string | null;
+            state?: string;
+            last_content?: string | null;
+            last_message_at?: string | null;
+            first_message_at?: string | null;
+          }>;
+        };
+      };
+      const rows = parsed.status === "ok" && Array.isArray(parsed.result?.sessions)
+        ? parsed.result.sessions
+        : [];
+      for (const row of rows) {
+        const sid = typeof row?.session_id === "string" ? row.session_id.trim() : "";
+        if (!sid) continue;
+        const meta = operatorMeta.get(sid);
+        const state: "active" | "archived" =
+          meta?.state ?? (row.state === "archived" ? "archived" : "active");
+        const activityRaw = row.last_message_at || meta?.lastActiveAt || row.first_message_at || "";
+        const activityMs = activityRaw ? Date.parse(activityRaw) || 0 : 0;
+        merged.set(sid, {
+          sessionId: sid,
+          name: summarizeQuickAskSessionTitle(sid, meta?.name, row.title, row.last_content),
+          channel: typeof row.channel === "string" && row.channel ? row.channel : "web",
+          lastActivityAt: activityMs,
+          state,
+        });
+      }
+    } catch {
+      // Ignore malformed operator_chat/sessions payload
+    }
+  }
+
+  for (const [sid, meta] of operatorMeta.entries()) {
+    if (merged.has(sid)) continue;
+    merged.set(sid, {
+      sessionId: sid,
+      name: summarizeQuickAskSessionTitle(sid, meta.name, null, null),
+      channel: "web",
+      lastActivityAt: meta.lastActiveAt ? Date.parse(meta.lastActiveAt) || 0 : 0,
+      state: meta.state,
+    });
+  }
+
+  return [...merged.values()]
+    .filter((item) => item.state !== "archived")
+    .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+    .slice(0, limit)
+    .map<QuickAskIpcTargetItem>((item) => ({
+      kind: "session",
+      id: "manager",
+      managerId: "manager",
+      sessionId: item.sessionId,
+      channel: item.channel,
+      name: item.name,
+      canSend: true,
+    }));
+}
+
+async function fetchMessagesForSessionId(
+  auth: ServerAuthParams,
+  sessionId: string,
+  managerId?: string,
+  limit = 3,
+): Promise<ChatMessagePreview[]> {
+  try {
+    const origin = new URL(auth.baseUrl).origin;
+    const res = await directHttpRequest({
+      url: `${origin}/api/v1/operator_chat/messages`,
+      method: "POST",
+      headers: buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader),
+      body: JSON.stringify({
+        session_id: sessionId,
+        limit,
+        ...(managerId && managerId !== "manager" ? { manager: managerId } : {}),
+      }),
+      timeoutMs: auth.timeoutMs ?? 4000,
+      pinnedSha256: auth.pinnedSha256,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return [];
+    }
+    const parsed = JSON.parse(res.body) as {
+      status?: string;
+      result?: {
+        messages?: Array<{
+          message_id?: string;
+          role?: string;
+          content?: string;
+          created_at?: string;
+        }>;
+      };
+    };
+    const rawList = Array.isArray(parsed.result?.messages) ? parsed.result.messages : [];
+    return rawList
+      .slice(-limit)
+      .filter((m) => m && typeof m.content === "string")
+      .map((m) => ({
+        messageId: typeof m.message_id === "string" ? m.message_id : "",
+        role: typeof m.role === "string" ? m.role : "assistant",
+        content: m.content ?? "",
+        createdAt: typeof m.created_at === "string" ? m.created_at : "",
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function buildQuickAskSessionName(promptText: string, locale: DesktopLocale, withTimeSuffix = false): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const fallback = locale === "zh" ? `会话 ${stamp}` : `Session ${stamp}`;
+
+  const firstLine = promptText
+    .split(/\r?\n/, 1)[0]
+    .replace(/[\p{C}\u2028\u2029]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!firstLine) {
+    return fallback;
+  }
+  const lower = firstLine.toLowerCase();
+  if (lower === "main" || firstLine === "主会话") {
+    return fallback;
+  }
+  if (withTimeSuffix) {
+    const shortStamp = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const maxBase = 40 - shortStamp.length - 1;
+    const base = firstLine.length > maxBase ? firstLine.slice(0, maxBase).trimEnd() : firstLine;
+    return `${base} ${shortStamp}`.slice(0, 40);
+  }
+  return firstLine.length > 36 ? firstLine.slice(0, 36).trimEnd() : firstLine;
+}
+
+async function createFreshOperatorSession(
+  auth: ServerAuthParams,
+  promptText: string,
+  locale: DesktopLocale,
+): Promise<string> {
+  const origin = new URL(auth.baseUrl).origin;
+  const headers = buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader);
+  const timeoutMs = auth.timeoutMs ?? 6000;
+
+  for (const withTimeSuffix of [false, true]) {
+    try {
+      const name = buildQuickAskSessionName(promptText, locale, withTimeSuffix);
+      const res = await directHttpRequest({
+        url: `${origin}/api/v1/manager_sessions/create`,
+        method: "POST",
+        headers,
+        body: JSON.stringify({ name }),
+        timeoutMs,
+        pinnedSha256: auth.pinnedSha256,
+      });
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        const parsed = JSON.parse(res.body) as {
+          status?: string;
+          result?: { session_id?: string };
+        };
+        if (parsed.status === "ok" && typeof parsed.result?.session_id === "string" && parsed.result.session_id) {
+          return parsed.result.session_id;
+        }
+      }
+      // Retry with timestamp suffix only if the first attempt collided on name_taken
+      if (!withTimeSuffix && res.body.includes("name_taken")) {
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return `session-qa-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -703,6 +1105,15 @@ function getFocusedLooperWindows(): Array<{ focused: boolean; url: string | null
   return list;
 }
 
+function getSystemIdleSecondsSafely(): number | undefined {
+  try {
+    const idle = powerMonitor.getSystemIdleTime();
+    return typeof idle === "number" && Number.isFinite(idle) ? idle : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function dispatchQuietAwareNotification(params: {
   title: string;
   body: string;
@@ -716,8 +1127,13 @@ function dispatchQuietAwareNotification(params: {
     windows: getFocusedLooperWindows(),
     eventKind: params.eventKind,
     targetHash: params.targetHash,
+    systemIdleSeconds: getSystemIdleSecondsSafely(),
   });
   if (suppressed) {
+    return false;
+  }
+  const coalesce = notificationCoalescer.check(params.eventKind);
+  if (!coalesce.allow) {
     return false;
   }
   const notif = new Notification({
@@ -733,6 +1149,7 @@ function dispatchQuietAwareNotification(params: {
 
 async function pollSummaryNow(): Promise<ServerLiveSummary> {
   const { server, baseUrl, bearerToken, cookieHeader, pinnedSha256 } = await getActiveServerAuthParams();
+  const auth: ServerAuthParams = { baseUrl, bearerToken, cookieHeader, pinnedSha256 };
   const summary = await fetchServerSummary({
     baseUrl,
     bearerToken,
@@ -742,16 +1159,18 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
 
   const previousNeedsYou = lastNeedsYouCount;
   const previousGateKeys = lastWaitingGateKeys;
+  const previousRunningMap = lastRunningTasksMap;
+  const previousRunningCount = lastRunningTasksCount;
   latestSummary = summary;
 
   if (summary.reachable) {
-    const [gatesResult, attentionCount] = await Promise.all([
+    const [gatesResult, attentionCount, runningTasks] = await Promise.all([
       fetchWaitingUserGates({
         baseUrl,
         bearerToken,
         cookieHeader,
         pinnedSha256,
-        limit: 3,
+        limit: 10,
       }),
       fetchAttentionCountIfEnabled({
         baseUrl,
@@ -759,14 +1178,17 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
         cookieHeader,
         pinnedSha256,
       }),
+      fetchRunningTasksForTray(auth, 8),
     ]);
     latestWaitingUserGates = gatesResult.gates;
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
+    latestRunningTasks = runningTasks;
   } else {
     latestWaitingUserGates = [];
     latestWaitingUserGatesTotal = 0;
     latestAttentionTotal = null;
+    latestRunningTasks = [];
   }
 
   const nextNeedsYou = getCurrentNeedsYouCount();
@@ -774,8 +1196,26 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   const newlyAddedGates = latestWaitingUserGates.filter(
     (g) => !previousGateKeys.has(`${g.taskId}/${g.step}`),
   );
+  const nextRunningMap = new Map<string, TrayRunningTaskItem>();
+  for (const t of latestRunningTasks) {
+    nextRunningMap.set(t.taskId, t);
+  }
+  const newlyAddedGateTaskIds = new Set(newlyAddedGates.map((g) => g.taskId));
+  const finishedTasks =
+    hasCompletedInitialPoll &&
+    summary.reachable &&
+    previousRunningCount > summary.runningTasks &&
+    previousRunningMap.size <= 8
+      ? [...previousRunningMap.values()].filter(
+          (t) => !nextRunningMap.has(t.taskId) && !newlyAddedGateTaskIds.has(t.taskId),
+        )
+      : [];
+
   lastNeedsYouCount = nextNeedsYou;
   lastWaitingGateKeys = nextGateKeys;
+  lastRunningTasksMap = nextRunningMap;
+  lastRunningTasksCount = summary.reachable ? summary.runningTasks : 0;
+  hasCompletedInitialPoll = true;
 
   if (!IS_HEADLESS_MODE && server.kind === "local") {
     try {
@@ -829,6 +1269,26 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
               ),
         eventKind: "attention",
         targetHash: "#work",
+      });
+    } else if (finishedTasks.length > 0) {
+      const firstFinished = finishedTasks[0];
+      dispatchQuietAwareNotification({
+        title: `Looper · ${serverDisplayName}`,
+        body:
+          finishedTasks.length === 1
+            ? tx(
+                `任务状态更新：${firstFinished.name}`,
+                `Task finished: ${firstFinished.name}`,
+              )
+            : tx(
+                `${finishedTasks.length} 个运行中任务已结束。`,
+                `${finishedTasks.length} running tasks finished.`,
+              ),
+        eventKind: "task",
+        targetHash:
+          finishedTasks.length === 1
+            ? `#tasks/${encodeURIComponent(firstFinished.taskId)}`
+            : "#work",
       });
     }
   }
@@ -1062,6 +1522,11 @@ function openQuickAskWindow(): void {
     },
   });
 
+  quickAskWindow.on("hide", () => {
+    if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
+      quickAskWindow.webContents.send("looper-shell:quick-ask-hidden");
+    }
+  });
   quickAskWindow.on("blur", () => {
     if (quickAskWindow && !quickAskWindow.isDestroyed()) {
       quickAskWindow.hide();
@@ -1230,6 +1695,36 @@ function executeTrayAction(action: TrayMenuAction): void {
         }
       })();
       return;
+    case "reject-gate":
+      void (async () => {
+        try {
+          const auth = await getActiveServerAuthParams();
+          await replyToGate({
+            ...auth,
+            taskId: action.taskId,
+            step: action.step,
+            text: action.text,
+            agendaItemId: action.agendaItemId,
+            option: action.option,
+          });
+          await pollSummaryNow();
+        } catch {
+          // If direct rejection failed (e.g. gate state changed), open the gate in Looper.
+          navigateMainWindowToHash(`#tasks/${encodeURIComponent(action.taskId)}`);
+        }
+      })();
+      return;
+    case "stop-task":
+      void (async () => {
+        try {
+          const auth = await getActiveServerAuthParams();
+          await stopTaskById(auth, action.taskId);
+          await pollSummaryNow();
+        } catch {
+          navigateMainWindowToHash(`#work/task/${encodeURIComponent(action.taskId)}`);
+        }
+      })();
+      return;
     case "switch-server":
       if (serverStore) {
         serverStore.setActive(action.serverId);
@@ -1327,6 +1822,7 @@ function updateTrayMenu(): void {
     attentionTotal: latestAttentionTotal,
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    runningTasks: latestRunningTasks,
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
     locale: currentLocale,
@@ -1503,6 +1999,12 @@ function setupApplicationMenu(): void {
           label: tx("新建独立窗口", "New Pop-out Window"),
           accelerator: "CommandOrControl+Shift+N",
           click: () => {
+            if (quickAskWindow && !quickAskWindow.isDestroyed() && quickAskWindow.isFocused()) {
+              quickAskWindow.webContents.send("looper-shell:quick-ask-shortcut", {
+                action: "reject-gate",
+              });
+              return;
+            }
             void openPopOutWindow();
           },
         },
@@ -1674,28 +2176,57 @@ function registerIpcHandlers(): void {
     }
   });
   ipcMain.handle("looper-shell:quick-ask-targets", async () => {
+    const newSessionItem: QuickAskIpcTargetItem = {
+      kind: "new-session",
+      id: "new-session",
+      managerId: "manager",
+      name: tx("+ 新建数字员工会话", "+ New Session"),
+      canSend: true,
+    };
+    const defaultManagerItem: QuickAskIpcTargetItem = {
+      kind: "manager",
+      id: "manager",
+      name: "Manager",
+      canSend: true,
+    };
     try {
       const auth = await getActiveServerAuthParams();
-      const targets = await fetchOperatorChatTargets(auth);
-      if (targets.length === 0) {
-        return {
-          ok: true,
-          targets: [{ kind: "manager" as const, id: "manager", name: "Manager", canSend: true }],
-        };
-      }
-      return { ok: true, targets };
+      const [baseTargets, sessionTargets] = await Promise.all([
+        fetchOperatorChatTargets(auth).catch(() => []),
+        fetchQuickAskSessionTargets(auth, 10).catch(() => []),
+      ]);
+      const managers = baseTargets.filter((t) => t.kind === "manager");
+      const planners = baseTargets.filter((t) => t.kind === "planner");
+      const combined: QuickAskIpcTargetItem[] = [
+        ...(managers.length > 0 ? managers : [defaultManagerItem]),
+        newSessionItem,
+        ...sessionTargets,
+        ...planners,
+      ];
+      return { ok: true, targets: combined };
     } catch (err) {
       return {
         ok: false,
-        targets: [{ kind: "manager" as const, id: "manager", name: "Manager", canSend: true }],
+        targets: [defaultManagerItem, newSessionItem],
         error: err instanceof Error ? err.message : String(err),
       };
     }
   });
-  ipcMain.handle("looper-shell:quick-ask-messages", async (_event, target: QuickAskTargetRef) => {
+  ipcMain.handle("looper-shell:quick-ask-messages", async (_event, target: QuickAskIpcTargetRef) => {
     try {
+      if (target?.kind === "new-session") {
+        return { ok: true, sessionId: null, messages: [] };
+      }
       const auth = await getActiveServerAuthParams();
-      const result = await fetchTargetRecentMessages({ ...auth, target, limit: 3 });
+      if (target?.kind === "session" && target.sessionId) {
+        const messages = await fetchMessagesForSessionId(auth, target.sessionId, target.id, 3);
+        return { ok: true, sessionId: target.sessionId, messages };
+      }
+      const normalizedTarget: QuickAskTargetRef =
+        target?.kind === "planner" || target?.kind === "task"
+          ? { kind: target.kind, taskId: target.taskId }
+          : { kind: "manager", id: target?.id };
+      const result = await fetchTargetRecentMessages({ ...auth, target: normalizedTarget, limit: 3 });
       return { ok: true, sessionId: result.sessionId, messages: result.messages };
     } catch (err) {
       return {
@@ -1709,7 +2240,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle("looper-shell:quick-ask-gates", async () => {
     try {
       const auth = await getActiveServerAuthParams();
-      const result = await fetchWaitingUserGates({ ...auth, limit: 3 });
+      const result = await fetchWaitingUserGates({ ...auth, limit: 10 });
       latestWaitingUserGates = result.gates;
       latestWaitingUserGatesTotal = result.total;
       updateTrayMenu();
@@ -1814,7 +2345,7 @@ function registerIpcHandlers(): void {
         | string
         | {
             text: string;
-            target?: QuickAskTargetRef;
+            target?: QuickAskIpcTargetRef;
             sessionId?: string | null;
             attachments?: QuickAskAttachmentPayload[];
             openMainAfter?: boolean;
@@ -1827,11 +2358,31 @@ function registerIpcHandlers(): void {
             ? { text: input, openMainAfter: Boolean(legacyOpenMainAfter) }
             : input;
         const auth = await getActiveServerAuthParams();
-        await sendQuickAskMessage({
+
+        let sendTarget: QuickAskTargetRef | undefined;
+        let effectiveSessionId: string | null | undefined = req.sessionId;
+
+        if (req.target?.kind === "new-session") {
+          const managerId = req.target.id && req.target.id !== "new-session" ? req.target.id : "manager";
+          effectiveSessionId = await createFreshOperatorSession(auth, req.text, currentLocale);
+          sendTarget = { kind: "manager", id: managerId };
+        } else if (req.target?.kind === "session") {
+          const managerId = req.target.id || "manager";
+          effectiveSessionId = req.target.sessionId || req.sessionId || null;
+          sendTarget = { kind: "manager", id: managerId };
+        } else if (req.target) {
+          sendTarget = {
+            kind: req.target.kind,
+            id: req.target.id,
+            taskId: req.target.taskId,
+          };
+        }
+
+        const sendRes = await sendQuickAskMessage({
           ...auth,
           text: req.text,
-          target: req.target,
-          sessionId: req.sessionId,
+          target: sendTarget,
+          sessionId: effectiveSessionId,
           attachments: req.attachments,
         });
         if (req.openMainAfter) {
@@ -1841,7 +2392,11 @@ function registerIpcHandlers(): void {
             showAndFocusMainWindow();
           }
         }
-        return { ok: true };
+        return {
+          ok: true,
+          sessionId: sendRes.sessionId || effectiveSessionId || null,
+          messageId: sendRes.messageId || null,
+        };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }

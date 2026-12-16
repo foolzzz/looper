@@ -493,10 +493,11 @@ export type WorkEmbeddedViewPage =
   | "dashboard"
   | "messages"
   | "memory"
-  | "intents";
+  | "intents"
+  | "employee";
 
 const WORK_EMBEDDED_VIEW_PAGES = new Set<WorkEmbeddedViewPage>([
-  "tasks", "ledger", "schedules", "gates", "history", "settings", "dashboard", "messages", "memory", "intents",
+  "tasks", "ledger", "schedules", "gates", "history", "settings", "dashboard", "messages", "memory", "intents", "employee",
 ]);
 
 export type WorkSelection =

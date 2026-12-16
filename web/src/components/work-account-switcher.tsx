@@ -41,6 +41,29 @@ export interface WorkAccountSwitcherProps {
 
 type QuotaHealth = "healthy" | "warning" | "critical";
 
+function formatAccountQuotaBrief(account: ProviderPoolAccount): string {
+  const valid = account.windows.filter((w) => w.utilization !== null && Number.isFinite(w.utilization));
+  if (valid.length === 0) return "";
+  const primary = valid.filter(
+    (w) => (w.quota_group || "").toLowerCase() === "gemini" || w.window_name.toLowerCase().startsWith("agy_gemini"),
+  );
+  const chosen = (primary.length > 0 ? primary : valid)
+    .slice()
+    .sort((a, b) => (a.window_minutes ?? Number.MAX_SAFE_INTEGER) - (b.window_minutes ?? Number.MAX_SAFE_INTEGER))
+    .slice(0, 2);
+  const parts = chosen.map((w) => {
+    const rem = Math.max(0, Math.min(100, 100 - Math.round((w.utilization ?? 0) * 100)));
+    const tag =
+      w.window_minutes === 300 || w.window_name.endsWith("_5h")
+        ? "5h"
+        : w.window_minutes === 10080 || w.window_name.endsWith("_weekly")
+          ? "周"
+          : "";
+    return tag ? `${tag}剩 ${rem}%` : `剩 ${rem}%`;
+  });
+  return parts.length > 0 ? ` · ${parts.join(" / ")}` : "";
+}
+
 function accountHealth(account: ProviderPoolAccount): QuotaHealth {
   if (account.status === "signed_out") return "critical";
   if (account.status === "paused" || account.cooldowns.length > 0) return "warning";
@@ -429,6 +452,7 @@ export function WorkAccountSwitcher({
                     </span>
                     <span className="block truncate text-[11px] text-muted-foreground">
                       {acct.email_hint || acct.account_id}
+                      {formatAccountQuotaBrief(acct)}
                       {statusSuffix}
                     </span>
                   </span>

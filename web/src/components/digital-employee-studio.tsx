@@ -79,6 +79,7 @@ import {
   type TrustPolicyRecord,
   type WatchState,
 } from "@/lib/api-digital-employees";
+import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 
 type StudioTab =
@@ -95,13 +96,6 @@ type StudioTab =
 
 const AUTONOMY_LEVELS: AutonomyLevel[] = ["L0_suggest", "L1_confirm", "L2_act_notify", "L3_silent"];
 const STAKES_LEVELS: StakesLevel[] = ["low", "medium", "high", "critical"];
-
-const AUTONOMY_LABEL: Record<AutonomyLevel, string> = {
-  L0_suggest: "L0 Suggest",
-  L1_confirm: "L1 Confirm (Gate)",
-  L2_act_notify: "L2 Act & Notify",
-  L3_silent: "L3 Silent",
-};
 
 function watchStateVariant(state: WatchState): "outline" | "warning" | "destructive" | "success" {
   if (state === "circuit_broken") return "destructive";
@@ -154,12 +148,15 @@ export function DigitalEmployeeStudio({
   managerId,
   managerName,
   defaultOpen = false,
+  onDataMutated,
 }: {
   managerId: string;
   managerName: string;
   defaultOpen?: boolean;
+  onDataMutated?: () => void;
 }) {
   const id = useId();
+  const { tx } = useWorkLocale();
   const [open, setOpen] = useState(defaultOpen);
   const [tab, setTab] = useState<StudioTab>("playbooks");
   const [loading, setLoading] = useState(false);
@@ -232,6 +229,34 @@ export function DigitalEmployeeStudio({
   const [credPolicy, setCredPolicy] = useState<ActionPolicy>("ask");
   const [credManagers, setCredManagers] = useState(managerId);
   const [authResults, setAuthResults] = useState<Record<string, ConnectorAuthorizeResult>>({});
+
+  useEffect(() => {
+    setEvents(null);
+    setProposals(null);
+    setCollabs(null);
+    setHeartbeatRuns(null);
+    setLastTidy(null);
+    setMatchResults(null);
+    setRuleOfThree(null);
+    setLastHeartbeat(null);
+    setAuthResults({});
+    setCredManagers(managerId);
+    setNotice("");
+    setError("");
+  }, [managerId]);
+
+  const autonomyLabel = (lvl: AutonomyLevel): string => {
+    switch (lvl) {
+      case "L0_suggest":
+        return tx("L0 仅建议", "L0 Suggest");
+      case "L1_confirm":
+        return tx("L1 需确认（门禁）", "L1 Confirm (Gate)");
+      case "L2_act_notify":
+        return tx("L2 执行并通知", "L2 Act & Notify");
+      case "L3_silent":
+        return tx("L3 静默执行", "L3 Silent");
+    }
+  };
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -387,16 +412,18 @@ export function DigitalEmployeeStudio({
       setPbTitle("");
       setPbKeywords("");
       setPbSop("");
-      setNotice("Playbook saved.");
+      setNotice(tx("职责手册已保存。", "Playbook saved."));
       await loadAll();
+      onDataMutated?.();
     });
   };
 
   const handleDeletePlaybook = async (playbookId: string) => {
     await runMutation(async () => {
       await deletePlaybook(playbookId);
-      setNotice("Playbook removed.");
+      setNotice(tx("职责手册已删除。", "Playbook removed."));
       await loadAll();
+      onDataMutated?.();
     });
   };
 
@@ -417,7 +444,7 @@ export function DigitalEmployeeStudio({
         trigger_id: triggerId.trim(),
       });
       setTriggerId("");
-      setNotice("Trigger bound.");
+      setNotice(tx("触发器已绑定。", "Trigger bound."));
       await loadAll();
     });
   };
@@ -425,7 +452,7 @@ export function DigitalEmployeeStudio({
   const handleUnbindTrigger = async (bindingId: string) => {
     await runMutation(async () => {
       await unbindOwnedTrigger(bindingId);
-      setNotice("Trigger unbound.");
+      setNotice(tx("触发器已解绑。", "Trigger unbound."));
       await loadAll();
     });
   };
@@ -444,8 +471,9 @@ export function DigitalEmployeeStudio({
       setWatchRef("");
       setWatchFp("");
       setWatchBots("");
-      setNotice("Entity watch saved.");
+      setNotice(tx("实体盯防已保存。", "Entity watch saved."));
       await loadAll();
+      onDataMutated?.();
     });
   };
 
@@ -457,8 +485,9 @@ export function DigitalEmployeeStudio({
         actor: "operator",
         summary: "Paused via Studio",
       });
-      setNotice("Watch paused for human takeover.");
+      setNotice(tx("已暂停盯防并切换为人工接管。", "Watch paused for human takeover."));
       await loadAll();
+      onDataMutated?.();
     });
   };
 
@@ -471,8 +500,13 @@ export function DigitalEmployeeStudio({
         reset_attempts: resetBreaker,
         reason: resetBreaker ? "operator_reset_circuit_breaker" : "operator_resume",
       });
-      setNotice(resetBreaker ? "Circuit breaker reset and watch resumed." : "Watch resumed.");
+      setNotice(
+        resetBreaker
+          ? tx("已重置熔断并恢复盯防。", "Circuit breaker reset and watch resumed.")
+          : tx("已恢复盯防。", "Watch resumed."),
+      );
       await loadAll();
+      onDataMutated?.();
     });
   };
 
@@ -487,7 +521,7 @@ export function DigitalEmployeeStudio({
         autonomy_level: trustAutonomy,
       });
       setTrustActionClass("");
-      setNotice("Trust policy saved.");
+      setNotice(tx("信任策略已保存。", "Trust policy saved."));
       await loadAll();
     });
   };
@@ -512,7 +546,11 @@ export function DigitalEmployeeStudio({
         action_class: actionClass,
         outcome,
       });
-      setNotice(res.demoted ? `Auto-demoted ${actionClass} to ${res.new_autonomy}.` : res.reason);
+      setNotice(
+        res.demoted
+          ? tx(`已自动将 ${actionClass} 降级至 ${res.new_autonomy}。`, `Auto-demoted ${actionClass} to ${res.new_autonomy}.`)
+          : res.reason,
+      );
       await loadAll();
     });
   };
@@ -520,8 +558,14 @@ export function DigitalEmployeeStudio({
   const handleApplyTemplate = async (templateId: string) => {
     await runMutation(async () => {
       const res = await applyRoleTemplate({ manager_id: managerId, template_id: templateId });
-      setNotice(`Applied template "${res.template.name}" (${res.playbooks.length} playbooks, ${res.trust_policies.length} trust policies).`);
+      setNotice(
+        tx(
+          `已应用角色模板「${res.template.name}」（${res.playbooks.length} 份职责手册，${res.trust_policies.length} 条信任策略）。`,
+          `Applied template "${res.template.name}" (${res.playbooks.length} playbooks, ${res.trust_policies.length} trust policies).`,
+        ),
+      );
       await loadAll();
+      onDataMutated?.();
     });
   };
 
@@ -534,7 +578,12 @@ export function DigitalEmployeeStudio({
         dry_run: false,
       });
       setLastTidy(res);
-      setNotice(`Tidy-up complete: archived ${res.archived_count} entries (batch ${res.batch_id}).`);
+      setNotice(
+        tx(
+          `草稿整理完成：归档 ${res.archived_count} 条记录（批次 ${res.batch_id}）。`,
+          `Tidy-up complete: archived ${res.archived_count} entries (batch ${res.batch_id}).`,
+        ),
+      );
     });
   };
 
@@ -543,7 +592,12 @@ export function DigitalEmployeeStudio({
     await runMutation(async () => {
       const res = await undoScratchpadTidy({ batch_id: lastTidy.batch_id, manager_id: managerId });
       setLastTidy(null);
-      setNotice(`Undid tidy batch ${res.batch_id}: restored ${res.restored_count} entries.`);
+      setNotice(
+        tx(
+          `已撤销整理批次 ${res.batch_id}：恢复 ${res.restored_count} 条记录。`,
+          `Undid tidy batch ${res.batch_id}: restored ${res.restored_count} entries.`,
+        ),
+      );
     });
   };
 
@@ -563,8 +617,9 @@ export function DigitalEmployeeStudio({
       setLpTitle("");
       setLpRationale("");
       setLpProposed("");
-      setNotice("Learning proposal queued for Diff review.");
+      setNotice(tx("学习提案已提交等待 Diff 审批。", "Learning proposal queued for Diff review."));
       await loadProposals();
+      onDataMutated?.();
     });
   };
 
@@ -577,15 +632,29 @@ export function DigitalEmployeeStudio({
       });
       if (res.applied_playbook) {
         setNotice(
-          `Approved & applied Playbook "${res.applied_playbook.slug}" (v${res.applied_playbook.version}).`,
+          tx(
+            `已批准并生效职责手册「${res.applied_playbook.slug}」（v${res.applied_playbook.version}）。`,
+            `Approved & applied Playbook "${res.applied_playbook.slug}" (v${res.applied_playbook.version}).`,
+          ),
         );
         await loadAll();
       } else if (res.ready_for_vault_apply) {
-        setNotice(`Approved knowledge-note proposal ${proposalId} (ready for vault Diff apply).`);
+        setNotice(
+          tx(
+            `已批准知识笔记提案 ${proposalId}（可提交知识库 Diff 应用）。`,
+            `Approved knowledge-note proposal ${proposalId} (ready for vault Diff apply).`,
+          ),
+        );
       } else {
-        setNotice(`Proposal ${proposalId} marked ${res.proposal.status}.`);
+        setNotice(
+          tx(
+            `提案 ${proposalId} 已标记为 ${res.proposal.status}。`,
+            `Proposal ${proposalId} marked ${res.proposal.status}.`,
+          ),
+        );
       }
       await loadProposals();
+      onDataMutated?.();
     });
   };
 
@@ -595,8 +664,14 @@ export function DigitalEmployeeStudio({
       setRuleOfThree(res);
       setNotice(
         res.candidates.length === 0
-          ? `Rule of Three: 0 promotion candidates across ${res.scanned_count} proposals.`
-          : `Rule of Three: found ${res.candidates.length} candidate(s) ready for deterministic rule promotion.`,
+          ? tx(
+              `三次法则检测：扫描 ${res.scanned_count} 条提案，暂无达到提升阈值的候选。`,
+              `Rule of Three: 0 promotion candidates across ${res.scanned_count} proposals.`,
+            )
+          : tx(
+              `三次法则检测：发现 ${res.candidates.length} 项可升级为确定性规则的候选。`,
+              `Rule of Three: found ${res.candidates.length} candidate(s) ready for deterministic rule promotion.`,
+            ),
       );
     });
   };
@@ -616,8 +691,14 @@ export function DigitalEmployeeStudio({
       setCollabSubject("");
       setNotice(
         res.wakes_target
-          ? `Sent ${res.request.collab_kind} (${res.request.collab_id}) to ${res.request.to_manager_id}.`
-          : `Logged status (${res.request.collab_id}) without waking ${res.request.to_manager_id}.`,
+          ? tx(
+              `已向 ${res.request.to_manager_id} 发送 ${res.request.collab_kind}（${res.request.collab_id}）。`,
+              `Sent ${res.request.collab_kind} (${res.request.collab_id}) to ${res.request.to_manager_id}.`,
+            )
+          : tx(
+              `已记录状态同步（${res.request.collab_id}），未唤醒 ${res.request.to_manager_id}。`,
+              `Logged status (${res.request.collab_id}) without waking ${res.request.to_manager_id}.`,
+            ),
       );
       await loadCollabAndHeartbeat();
     });
@@ -630,7 +711,7 @@ export function DigitalEmployeeStudio({
         state,
         response_text: (collabReplies[collabId] || "").trim(),
       });
-      setNotice(`Collaboration ${collabId} marked ${state}.`);
+      setNotice(tx(`协作请求 ${collabId} 已标记为 ${state}。`, `Collaboration ${collabId} marked ${state}.`));
       await loadCollabAndHeartbeat();
     });
   };
@@ -645,8 +726,14 @@ export function DigitalEmployeeStudio({
       setLastHeartbeat(res);
       setNotice(
         res.outcome === "HEARTBEAT_OK"
-          ? `HEARTBEAT_OK: scanned ${res.scanned_count} active item(s), zero overdue (quiet).`
-          : `ESCALATED: ${res.escalated_count} overdue item(s) require attention.`,
+          ? tx(
+              `HEARTBEAT_OK：已扫描 ${res.scanned_count} 条活跃事项，无超时项（静默）。`,
+              `HEARTBEAT_OK: scanned ${res.scanned_count} active item(s), zero overdue (quiet).`,
+            )
+          : tx(
+              `ESCALATED：${res.escalated_count} 条超时事项需要关注。`,
+              `ESCALATED: ${res.escalated_count} overdue item(s) require attention.`,
+            ),
       );
       await loadCollabAndHeartbeat();
     });
@@ -665,7 +752,12 @@ export function DigitalEmployeeStudio({
       });
       setCredName("");
       setCredSecret("");
-      setNotice(`Stored host credential "${saved.display_name}" (${saved.secret_hint}).`);
+      setNotice(
+        tx(
+          `已保存宿主凭据「${saved.display_name}」（${saved.secret_hint}）。`,
+          `Stored host credential "${saved.display_name}" (${saved.secret_hint}).`,
+        ),
+      );
       await loadCredentials();
     });
   };
@@ -673,7 +765,7 @@ export function DigitalEmployeeStudio({
   const handleDeleteCredential = async (credentialId: string) => {
     await runMutation(async () => {
       await deleteConnectorCredential(credentialId);
-      setNotice(`Deleted host credential ${credentialId}.`);
+      setNotice(tx(`已删除宿主凭据 ${credentialId}。`, `Deleted host credential ${credentialId}.`));
       await loadCredentials();
     });
   };
@@ -685,21 +777,26 @@ export function DigitalEmployeeStudio({
         manager_id: managerId,
       });
       setAuthResults((prev) => ({ ...prev, [credentialId]: res }));
-      setNotice(`Access check for ${managerId}: ${res.decision.toUpperCase()} (${res.reason}).`);
+      setNotice(
+        tx(
+          `${managerId} 访问检查结果：${res.decision.toUpperCase()}（${res.reason}）。`,
+          `Access check for ${managerId}: ${res.decision.toUpperCase()} (${res.reason}).`,
+        ),
+      );
     });
   };
 
   const tabs: Array<{ key: StudioTab; label: string; count?: number }> = [
-    { key: "playbooks", label: "Playbooks", count: playbooks.length },
-    { key: "triggers", label: "Triggers", count: triggers.length },
-    { key: "watches", label: "Watches", count: watches.length },
-    { key: "trust", label: "Trust Matrix", count: policies.length },
-    { key: "templates", label: "Role Templates", count: templates.length },
-    { key: "scratchpad", label: "Scratchpad Tidy" },
-    { key: "events", label: "事件总线 (Event Bus)", count: events?.length },
-    { key: "learning", label: "学习提案 (Diff 审批)", count: proposals?.length },
-    { key: "collab", label: "协作 & 心跳", count: collabs?.length },
-    { key: "vault", label: "宿主凭据库", count: credentials?.length },
+    { key: "playbooks", label: tx("职责手册", "Playbooks"), count: playbooks.length },
+    { key: "triggers", label: tx("触发器", "Triggers"), count: triggers.length },
+    { key: "watches", label: tx("实体盯防", "Watches"), count: watches.length },
+    { key: "trust", label: tx("信任矩阵", "Trust Matrix"), count: policies.length },
+    { key: "templates", label: tx("角色模板", "Role Templates"), count: templates.length },
+    { key: "scratchpad", label: tx("草稿整理", "Scratchpad Tidy") },
+    { key: "events", label: tx("事件总线", "Event Bus"), count: events?.length },
+    { key: "learning", label: tx("学习提案", "Learning Proposals"), count: proposals?.length },
+    { key: "collab", label: tx("协作与心跳", "Collab & Heartbeat"), count: collabs?.length },
+    { key: "vault", label: tx("宿主凭据库", "Connector Vault"), count: credentials?.length },
   ];
 
   return (
@@ -709,13 +806,14 @@ export function DigitalEmployeeStudio({
           type="button"
           size="sm"
           variant="outline"
+          data-studio-toggle=""
           aria-expanded={open}
           aria-controls={`${id}-studio`}
           onClick={() => setOpen((v) => !v)}
         >
           {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           <Sparkles className="h-3.5 w-3.5" />
-          Digital Employee Studio
+          {tx("数字员工工作台", "Digital Employee Studio")}
         </Button>
         {open && (
           <span className="text-xs text-muted-foreground">
@@ -727,12 +825,17 @@ export function DigitalEmployeeStudio({
       {open && (
         <Card id={`${id}-studio`} className="mt-2">
           <CardContent className="space-y-3 p-3">
-            <div className="flex flex-wrap gap-1 border-b border-border pb-2" role="tablist" aria-label="Digital Employee Studio sections">
+            <div
+              className="flex flex-wrap gap-1 border-b border-border pb-2"
+              role="tablist"
+              aria-label={tx("数字员工工作台分区", "Digital Employee Studio sections")}
+            >
               {tabs.map((item) => (
                 <Button
                   key={item.key}
                   type="button"
                   role="tab"
+                  data-studio-tab={item.key}
                   size="sm"
                   aria-selected={tab === item.key}
                   variant={tab === item.key ? "default" : "ghost"}
@@ -746,14 +849,23 @@ export function DigitalEmployeeStudio({
               ))}
             </div>
 
-            {loading && <p role="status" className="text-xs text-muted-foreground">Loading studio state…</p>}
+            {loading && (
+              <p role="status" className="text-xs text-muted-foreground">
+                {tx("正在加载数字员工状态…", "Loading studio state…")}
+              </p>
+            )}
             {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
             {notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
 
             {tab === "playbooks" && (
               <div className="space-y-3">
                 {playbooks.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No on-demand Playbooks yet. Add one below or apply a Role Template.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx(
+                      "暂无按需职责手册。可在下方新增，或直接套用角色模板。",
+                      "No on-demand Playbooks yet. Add one below or apply a Role Template.",
+                    )}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {playbooks.map((pb) => (
@@ -764,11 +876,12 @@ export function DigitalEmployeeStudio({
                             <code className="text-xs text-muted-foreground">{pb.slug}</code>
                             <Badge variant={stakesVariant(pb.stakes_level)}>{pb.stakes_level}</Badge>
                             <Badge variant="outline">v{pb.version}</Badge>
-                            {!pb.enabled && <Badge variant="outline">disabled</Badge>}
+                            {!pb.enabled && <Badge variant="outline">{tx("已停用", "disabled")}</Badge>}
                           </div>
                           {pb.trigger_keywords.length > 0 && (
                             <p className="text-xs text-muted-foreground">
-                              Keywords: {pb.trigger_keywords.join(", ")}
+                              {tx("触发关键词：", "Keywords: ")}
+                              {pb.trigger_keywords.join(", ")}
                             </p>
                           )}
                         </div>
@@ -777,7 +890,7 @@ export function DigitalEmployeeStudio({
                           size="sm"
                           variant="ghost"
                           disabled={busy}
-                          aria-label={`Delete playbook ${pb.slug}`}
+                          aria-label={tx(`删除职责手册 ${pb.slug}`, `Delete playbook ${pb.slug}`)}
                           onClick={() => void handleDeletePlaybook(pb.playbook_id)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -789,57 +902,71 @@ export function DigitalEmployeeStudio({
 
                 <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleSavePlaybook(e)}>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-pb-slug`}>Slug</label>
+                    <label className={LABEL} htmlFor={`${id}-pb-slug`}>{tx("标识（Slug）", "Slug")}</label>
                     <Input id={`${id}-pb-slug`} value={pbSlug} onChange={(e) => setPbSlug(e.target.value)} placeholder="incident-triage" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-pb-title`}>Title</label>
-                    <Input id={`${id}-pb-title`} value={pbTitle} onChange={(e) => setPbTitle(e.target.value)} placeholder="Incident Triage" />
+                    <label className={LABEL} htmlFor={`${id}-pb-title`}>{tx("标题", "Title")}</label>
+                    <Input
+                      id={`${id}-pb-title`}
+                      value={pbTitle}
+                      onChange={(e) => setPbTitle(e.target.value)}
+                      placeholder={tx("异常告警分诊", "Incident Triage")}
+                    />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-pb-kw`}>Trigger keywords (comma-separated)</label>
+                    <label className={LABEL} htmlFor={`${id}-pb-kw`}>
+                      {tx("触发关键词（逗号分隔）", "Trigger keywords (comma-separated)")}
+                    </label>
                     <Input id={`${id}-pb-kw`} value={pbKeywords} onChange={(e) => setPbKeywords(e.target.value)} placeholder="alert, 5xx, timeout" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-pb-stakes`}>Stakes</label>
+                    <label className={LABEL} htmlFor={`${id}-pb-stakes`}>{tx("风险等级", "Stakes")}</label>
                     <select id={`${id}-pb-stakes`} className={SELECT} value={pbStakes} onChange={(e) => setPbStakes(e.target.value as StakesLevel)}>
                       {STAKES_LEVELS.map((s) => <option key={s} value={s}>{s}</option>)}
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className={LABEL} htmlFor={`${id}-pb-sop`}>SOP Markdown</label>
+                    <label className={LABEL} htmlFor={`${id}-pb-sop`}>{tx("操作规程（SOP Markdown）", "SOP Markdown")}</label>
                     <textarea
                       id={`${id}-pb-sop`}
                       rows={2}
                       className="w-full rounded-md border border-input bg-transparent p-2 text-xs text-foreground"
                       value={pbSop}
                       onChange={(e) => setPbSop(e.target.value)}
-                      placeholder="1. Inspect error logs..."
+                      placeholder={tx("1. 检查错误日志与近期变更…", "1. Inspect error logs...")}
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <Button type="submit" size="sm" disabled={busy || !pbSlug.trim() || !pbTitle.trim()}>Save Playbook</Button>
+                    <Button type="submit" size="sm" disabled={busy || !pbSlug.trim() || !pbTitle.trim()}>
+                      {tx("保存职责手册", "Save Playbook")}
+                    </Button>
                   </div>
                 </form>
 
                 <div className="space-y-2 rounded-md border border-border p-2">
-                  <label className={LABEL} htmlFor={`${id}-pb-match`}>Test on-demand Playbook matcher</label>
+                  <label className={LABEL} htmlFor={`${id}-pb-match`}>
+                    {tx("测试职责手册按需匹配器", "Test on-demand Playbook matcher")}
+                  </label>
                   <div className="flex gap-2">
                     <Input
                       id={`${id}-pb-match`}
                       value={matchQuery}
                       onChange={(e) => setMatchQuery(e.target.value)}
-                      placeholder="Type a sample incoming alert or PR query…"
+                      placeholder={tx("输入示例告警或 PR 消息以测试命中…", "Type a sample incoming alert or PR query…")}
                     />
                     <Button type="button" size="sm" variant="outline" disabled={busy || !matchQuery.trim()} onClick={() => void handleTestMatch()}>
-                      Match
+                      {tx("测试匹配", "Match")}
                     </Button>
                   </div>
                   {matchResults !== null && (
                     <p className="text-xs text-muted-foreground">
                       {matchResults.length === 0
-                        ? "No playbooks matched this query."
-                        : `Matched ${matchResults.length}: ${matchResults.map((m) => `${m.playbook.slug} (score ${m.score})`).join(", ")}`}
+                        ? tx("未命中任何职责手册。", "No playbooks matched this query.")
+                        : tx(
+                            `命中 ${matchResults.length} 份：${matchResults.map((m) => `${m.playbook.slug}（得分 ${m.score}）`).join("，")}`,
+                            `Matched ${matchResults.length}: ${matchResults.map((m) => `${m.playbook.slug} (score ${m.score})`).join(", ")}`,
+                          )}
                     </p>
                   )}
                 </div>
@@ -849,7 +976,9 @@ export function DigitalEmployeeStudio({
             {tab === "triggers" && (
               <div className="space-y-3">
                 {triggers.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No schedules or webhooks bound to this Digital Employee.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("当前数字员工尚未绑定任何定时任务或 Webhook。", "No schedules or webhooks bound to this Digital Employee.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {triggers.map((trg) => (
@@ -865,7 +994,7 @@ export function DigitalEmployeeStudio({
                           disabled={busy}
                           onClick={() => void handleUnbindTrigger(trg.binding_id)}
                         >
-                          Unbind
+                          {tx("解绑", "Unbind")}
                         </Button>
                       </li>
                     ))}
@@ -874,17 +1003,19 @@ export function DigitalEmployeeStudio({
 
                 <form className="flex flex-wrap items-end gap-2 rounded-md border border-border p-2" onSubmit={(e) => void handleBindTrigger(e)}>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-trg-kind`}>Kind</label>
+                    <label className={LABEL} htmlFor={`${id}-trg-kind`}>{tx("类型", "Kind")}</label>
                     <select id={`${id}-trg-kind`} className={SELECT} value={triggerKind} onChange={(e) => setTriggerKind(e.target.value as TriggerKind)}>
                       <option value="schedule">schedule</option>
                       <option value="webhook">webhook</option>
                     </select>
                   </div>
                   <div className="min-w-[12rem] flex-1">
-                    <label className={LABEL} htmlFor={`${id}-trg-id`}>Trigger ID</label>
+                    <label className={LABEL} htmlFor={`${id}-trg-id`}>{tx("触发器 ID", "Trigger ID")}</label>
                     <Input id={`${id}-trg-id`} value={triggerId} onChange={(e) => setTriggerId(e.target.value)} placeholder="sched-nightly or wh-github-pr" />
                   </div>
-                  <Button type="submit" size="sm" disabled={busy || !triggerId.trim()}>Bind Trigger</Button>
+                  <Button type="submit" size="sm" disabled={busy || !triggerId.trim()}>
+                    {tx("绑定触发器", "Bind Trigger")}
+                  </Button>
                 </form>
               </div>
             )}
@@ -892,7 +1023,9 @@ export function DigitalEmployeeStudio({
             {tab === "watches" && (
               <div className="space-y-3">
                 {watches.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No active Entity Watches.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("暂无活跃实体盯防。", "No active Entity Watches.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {watches.map((w) => (
@@ -902,30 +1035,37 @@ export function DigitalEmployeeStudio({
                             <Badge variant="outline">{w.entity_kind}</Badge>
                             <span className="text-sm font-medium">{w.entity_ref}</span>
                             <Badge variant={watchStateVariant(w.state)}>{w.state}</Badge>
-                            <Badge variant="outline">attempts {w.attempt_count}/{w.max_attempts}</Badge>
-                            {w.human_takeover && <Badge variant="warning">human takeover</Badge>}
-                            {w.state === "circuit_broken" && <Badge variant="destructive">3-strike breaker</Badge>}
+                            <Badge variant="outline">
+                              {tx(`尝试 ${w.attempt_count}/${w.max_attempts}`, `attempts ${w.attempt_count}/${w.max_attempts}`)}
+                            </Badge>
+                            {w.human_takeover && (
+                              <Badge variant="warning">{tx("人工接管", "human takeover")}</Badge>
+                            )}
+                            {w.state === "circuit_broken" && (
+                              <Badge variant="destructive">{tx("3次熔断", "3-strike breaker")}</Badge>
+                            )}
                           </div>
                           {w.last_fingerprint && (
                             <p className="font-mono text-xs text-muted-foreground">
-                              fingerprint: {w.last_fingerprint}
+                              {tx("指纹：", "fingerprint: ")}
+                              {w.last_fingerprint}
                             </p>
                           )}
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {w.state !== "human_takeover_paused" && w.state !== "resolved" && (
                             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handlePauseWatch(w.watch_id)}>
-                              <Pause className="h-3.5 w-3.5" /> Pause
+                              <Pause className="h-3.5 w-3.5" /> {tx("暂停", "Pause")}
                             </Button>
                           )}
                           {w.state === "human_takeover_paused" && (
                             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleResumeWatch(w.watch_id, false)}>
-                              <Play className="h-3.5 w-3.5" /> Resume
+                              <Play className="h-3.5 w-3.5" /> {tx("恢复", "Resume")}
                             </Button>
                           )}
                           {w.state === "circuit_broken" && (
                             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleResumeWatch(w.watch_id, true)}>
-                              <RotateCcw className="h-3.5 w-3.5" /> Reset breaker
+                              <RotateCcw className="h-3.5 w-3.5" /> {tx("重置熔断", "Reset breaker")}
                             </Button>
                           )}
                         </div>
@@ -936,23 +1076,25 @@ export function DigitalEmployeeStudio({
 
                 <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleCreateWatch(e)}>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-w-kind`}>Entity kind</label>
+                    <label className={LABEL} htmlFor={`${id}-w-kind`}>{tx("实体类型", "Entity kind")}</label>
                     <Input id={`${id}-w-kind`} value={watchKind} onChange={(e) => setWatchKind(e.target.value)} placeholder="pull_request" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-w-ref`}>Entity ref</label>
+                    <label className={LABEL} htmlFor={`${id}-w-ref`}>{tx("实体引用", "Entity ref")}</label>
                     <Input id={`${id}-w-ref`} value={watchRef} onChange={(e) => setWatchRef(e.target.value)} placeholder="org/repo#42" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-w-fp`}>Fingerprint (SHA / digest)</label>
+                    <label className={LABEL} htmlFor={`${id}-w-fp`}>{tx("状态指纹（SHA / 摘要）", "Fingerprint (SHA / digest)")}</label>
                     <Input id={`${id}-w-fp`} value={watchFp} onChange={(e) => setWatchFp(e.target.value)} placeholder="abc1234" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-w-bots`}>Bot allowlist (comma-separated)</label>
+                    <label className={LABEL} htmlFor={`${id}-w-bots`}>{tx("机器人白名单（逗号分隔）", "Bot allowlist (comma-separated)")}</label>
                     <Input id={`${id}-w-bots`} value={watchBots} onChange={(e) => setWatchBots(e.target.value)} placeholder="github-actions[bot]" />
                   </div>
                   <div className="sm:col-span-2">
-                    <Button type="submit" size="sm" disabled={busy || !watchKind.trim() || !watchRef.trim()}>Add Watch</Button>
+                    <Button type="submit" size="sm" disabled={busy || !watchKind.trim() || !watchRef.trim()}>
+                      {tx("添加盯防", "Add Watch")}
+                    </Button>
                   </div>
                 </form>
               </div>
@@ -961,10 +1103,15 @@ export function DigitalEmployeeStudio({
             {tab === "trust" && (
               <div className="space-y-3">
                 <p className="text-xs text-muted-foreground">
-                  High and critical stakes always require L1 Gate confirmation regardless of trust promotion.
+                  {tx(
+                    "高风险（high）与致命风险（critical）动作无论信任等级如何提升，始终强制收口为 L1 门禁确认。",
+                    "High and critical stakes always require L1 Gate confirmation regardless of trust promotion.",
+                  )}
                 </p>
                 {policies.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No trust policies configured yet.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("尚未配置信任策略。", "No trust policies configured yet.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {policies.map((pol) => (
@@ -973,32 +1120,37 @@ export function DigitalEmployeeStudio({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <code className="text-xs font-medium">{pol.action_class}</code>
                             <Badge variant={stakesVariant(pol.stakes_level)}>{pol.stakes_level}</Badge>
-                            <Badge variant="outline">effective: {pol.decision.effective_autonomy}</Badge>
+                            <Badge variant="outline">
+                              {tx(`生效：${pol.decision.effective_autonomy}`, `effective: ${pol.decision.effective_autonomy}`)}
+                            </Badge>
                             {pol.decision.clamped_by_stakes && (
-                              <Badge variant="warning">clamped to L1 Gate</Badge>
+                              <Badge variant="warning">{tx("已限制为 L1 门禁", "clamped to L1 Gate")}</Badge>
                             )}
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            +{pol.consecutive_successes} ok · -{pol.consecutive_rejections}/{pol.auto_demote_threshold} auto-demote
+                            {tx(
+                              `+${pol.consecutive_successes} 次通过 · -${pol.consecutive_rejections}/${pol.auto_demote_threshold} 自动降级`,
+                              `+${pol.consecutive_successes} ok · -${pol.consecutive_rejections}/${pol.auto_demote_threshold} auto-demote`,
+                            )}
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <select
-                            aria-label={`Autonomy level for ${pol.action_class}`}
+                            aria-label={tx(`${pol.action_class} 的自治等级`, `Autonomy level for ${pol.action_class}`)}
                             className={SELECT}
                             value={pol.autonomy_level}
                             disabled={busy}
                             onChange={(e) => void handleUpdateAutonomy(pol, e.target.value as AutonomyLevel)}
                           >
                             {AUTONOMY_LEVELS.map((lvl) => (
-                              <option key={lvl} value={lvl}>{AUTONOMY_LABEL[lvl]}</option>
+                              <option key={lvl} value={lvl}>{autonomyLabel(lvl)}</option>
                             ))}
                           </select>
                           <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void handleOutcome(pol.action_class, "approved")}>
-                            +OK
+                            {tx("+通过", "+OK")}
                           </Button>
                           <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void handleOutcome(pol.action_class, "rejected")}>
-                            -Reject
+                            {tx("-驳回", "-Reject")}
                           </Button>
                         </div>
                       </li>
@@ -1008,83 +1160,99 @@ export function DigitalEmployeeStudio({
 
                 <form className="flex flex-wrap items-end gap-2 rounded-md border border-border p-2" onSubmit={(e) => void handleAddTrustPolicy(e)}>
                   <div className="min-w-[10rem] flex-1">
-                    <label className={LABEL} htmlFor={`${id}-tp-class`}>Action class</label>
+                    <label className={LABEL} htmlFor={`${id}-tp-class`}>{tx("动作类别", "Action class")}</label>
                     <Input id={`${id}-tp-class`} value={trustActionClass} onChange={(e) => setTrustActionClass(e.target.value)} placeholder="code_fix_push" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-tp-stakes`}>Stakes</label>
+                    <label className={LABEL} htmlFor={`${id}-tp-stakes`}>{tx("风险等级", "Stakes")}</label>
                     <select id={`${id}-tp-stakes`} className={SELECT} value={trustStakes} onChange={(e) => setTrustStakes(e.target.value as StakesLevel)}>
                       {STAKES_LEVELS.map((s) => <option key={s} value={s}>{s}</option>)}
                     </select>
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-tp-lvl`}>Autonomy</label>
+                    <label className={LABEL} htmlFor={`${id}-tp-lvl`}>{tx("自治等级", "Autonomy")}</label>
                     <select id={`${id}-tp-lvl`} className={SELECT} value={trustAutonomy} onChange={(e) => setTrustAutonomy(e.target.value as AutonomyLevel)}>
-                      {AUTONOMY_LEVELS.map((lvl) => <option key={lvl} value={lvl}>{AUTONOMY_LABEL[lvl]}</option>)}
+                      {AUTONOMY_LEVELS.map((lvl) => <option key={lvl} value={lvl}>{autonomyLabel(lvl)}</option>)}
                     </select>
                   </div>
-                  <Button type="submit" size="sm" disabled={busy || !trustActionClass.trim()}>Set Policy</Button>
+                  <Button type="submit" size="sm" disabled={busy || !trustActionClass.trim()}>
+                    {tx("保存策略", "Set Policy")}
+                  </Button>
                 </form>
               </div>
             )}
 
             {tab === "templates" && (
               <div className="space-y-2">
-                {templates.map((tpl) => (
-                  <div key={tpl.template_id} className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-border p-2">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Shield className="h-3.5 w-3.5 text-muted-foreground" />
-                        <span className="text-sm font-medium">{tpl.name}</span>
-                        <code className="text-xs text-muted-foreground">{tpl.template_id}</code>
-                        {tpl.read_only && <Badge variant="outline">read-only</Badge>}
+                {templates.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {tx("暂无可用角色模板。", "No role templates available.")}
+                  </p>
+                ) : (
+                  templates.map((tpl) => (
+                    <div key={tpl.template_id} className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-border p-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Shield className="h-3.5 w-3.5 text-muted-foreground" />
+                          <span className="text-sm font-medium">{tpl.name}</span>
+                          <code className="text-xs text-muted-foreground">{tpl.template_id}</code>
+                          {tpl.read_only && <Badge variant="outline">{tx("只读", "read-only")}</Badge>}
+                        </div>
+                        <p className="text-xs text-muted-foreground">{tpl.summary}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {tx(
+                            `包含 ${tpl.playbooks.length} 份职责手册与 ${tpl.trust_policies.length} 条信任策略。`,
+                            `Includes ${tpl.playbooks.length} playbooks & ${tpl.trust_policies.length} trust policies.`,
+                          )}
+                        </p>
                       </div>
-                      <p className="text-xs text-muted-foreground">{tpl.summary}</p>
-                      <p className="text-xs text-muted-foreground">
-                        Includes {tpl.playbooks.length} playbooks &amp; {tpl.trust_policies.length} trust policies.
-                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() => void handleApplyTemplate(tpl.template_id)}
+                      >
+                        {tx("应用模板", "Apply template")}
+                      </Button>
                     </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => void handleApplyTemplate(tpl.template_id)}
-                    >
-                      Apply template
-                    </Button>
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             )}
 
             {tab === "scratchpad" && (
               <div className="space-y-3">
                 <p className="text-xs text-muted-foreground">
-                  Bounded zero-tool Tidy-up archives duplicate, stale, or excess unpinned entries strictly inside this
-                  employee&apos;s ephemeral working scratchpad. Authoritative vault notes and Playbooks are never touched.
+                  {tx(
+                    "零工具受限草稿整理仅归档当前数字员工临时工作草稿中的重复、过期或超额未置顶条目，绝不触碰权威知识库与职责手册。",
+                    "Bounded zero-tool Tidy-up archives duplicate, stale, or excess unpinned entries strictly inside this employee's ephemeral working scratchpad. Authoritative vault notes and Playbooks are never touched.",
+                  )}
                 </p>
                 <div className="flex flex-wrap items-end gap-2">
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-sp-max`}>Max active</label>
+                    <label className={LABEL} htmlFor={`${id}-sp-max`}>{tx("最大活跃条数", "Max active")}</label>
                     <Input id={`${id}-sp-max`} type="number" min={0} max={500} value={maxActive} onChange={(e) => setMaxActive(e.target.value)} className="w-24" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-sp-days`}>Stale days</label>
+                    <label className={LABEL} htmlFor={`${id}-sp-days`}>{tx("过期天数", "Stale days")}</label>
                     <Input id={`${id}-sp-days`} type="number" min={0} max={365} value={staleDays} onChange={(e) => setStaleDays(e.target.value)} className="w-24" />
                   </div>
                   <Button type="button" size="sm" disabled={busy} onClick={() => void handleRunTidy()}>
-                    Run Tidy-up
+                    {tx("执行整理", "Run Tidy-up")}
                   </Button>
                   {lastTidy && (
                     <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleUndoTidy()}>
-                      <RotateCcw className="h-3.5 w-3.5" /> Undo last tidy
+                      <RotateCcw className="h-3.5 w-3.5" /> {tx("撤销上次整理", "Undo last tidy")}
                     </Button>
                   )}
                 </div>
                 {lastTidy && (
                   <p className="font-mono text-xs text-muted-foreground">
-                    Batch {lastTidy.batch_id}: archived {lastTidy.archived_count} ({lastTidy.total_active_before} → {lastTidy.total_active_after} active)
+                    {tx(
+                      `批次 ${lastTidy.batch_id}：已归档 ${lastTidy.archived_count} 条（活跃 ${lastTidy.total_active_before} → ${lastTidy.total_active_after}）`,
+                      `Batch ${lastTidy.batch_id}: archived ${lastTidy.archived_count} (${lastTidy.total_active_before} → ${lastTidy.total_active_after} active)`,
+                    )}
                   </p>
                 )}
               </div>
@@ -1094,7 +1262,10 @@ export function DigitalEmployeeStudio({
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-muted-foreground">
-                    Unified InboundEvent audit log across channels, webhooks, GitHub, schedules, and message streams.
+                    {tx(
+                      "覆盖渠道、Webhook、GitHub、定时任务与消息流的统一入站事件审计日志。",
+                      "Unified InboundEvent audit log across channels, webhooks, GitHub, schedules, and message streams.",
+                    )}
                   </p>
                   <Button
                     type="button"
@@ -1103,11 +1274,13 @@ export function DigitalEmployeeStudio({
                     disabled={loading || busy}
                     onClick={() => void loadEvents()}
                   >
-                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    <RefreshCw className="h-3.5 w-3.5" /> {tx("刷新", "Refresh")}
                   </Button>
                 </div>
                 {!events || events.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No inbound events recorded for this Digital Employee yet.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("该数字员工暂无入站事件记录。", "No inbound events recorded for this Digital Employee yet.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {events.map((ev) => (
@@ -1116,9 +1289,11 @@ export function DigitalEmployeeStudio({
                           <Badge variant="outline">{ev.source_kind}</Badge>
                           <Badge variant={decisionVariant(ev.decision)}>{ev.decision}</Badge>
                           {ev.subject_key && <code className="text-xs font-medium">{ev.subject_key}</code>}
-                          {ev.is_self_bot && <Badge variant="destructive">self-bot</Badge>}
+                          {ev.is_self_bot && <Badge variant="destructive">{tx("自发机器人", "self-bot")}</Badge>}
                           {ev.author_id && (
-                            <span className="text-xs text-muted-foreground">by {ev.author_id}</span>
+                            <span className="text-xs text-muted-foreground">
+                              {tx(`来源 ${ev.author_id}`, `by ${ev.author_id}`)}
+                            </span>
                           )}
                         </div>
                         <p className="font-mono text-[11px] text-muted-foreground">
@@ -1136,7 +1311,10 @@ export function DigitalEmployeeStudio({
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-muted-foreground">
-                    Diff-gated self-learning proposals. Playbook changes verify base SHA-256 before applying; knowledge notes never bypass vault Diff review.
+                    {tx(
+                      "基于 Diff 门禁的自学习提案。职责手册修改生效前校验基线 SHA-256；知识笔记变更绝不绕过知识库 Diff 审批。",
+                      "Diff-gated self-learning proposals. Playbook changes verify base SHA-256 before applying; knowledge notes never bypass vault Diff review.",
+                    )}
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     <Button
@@ -1146,7 +1324,7 @@ export function DigitalEmployeeStudio({
                       disabled={loading || busy}
                       onClick={() => void handleDetectRuleOfThree()}
                     >
-                      Rule of Three Check
+                      {tx("三次法则检测", "Rule of Three Check")}
                     </Button>
                     <Button
                       type="button"
@@ -1155,17 +1333,22 @@ export function DigitalEmployeeStudio({
                       disabled={loading || busy}
                       onClick={() => void loadProposals()}
                     >
-                      <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                      <RefreshCw className="h-3.5 w-3.5" /> {tx("刷新", "Refresh")}
                     </Button>
                   </div>
                 </div>
                 {ruleOfThree && (
                   <div className="space-y-1 rounded-md border border-border p-2">
                     <p className="text-xs font-medium">
-                      Rule of Three Candidates (threshold ≥ {ruleOfThree.threshold}, scanned {ruleOfThree.scanned_count})
+                      {tx(
+                        `三次法则候选（阈值 ≥ ${ruleOfThree.threshold}，已扫描 ${ruleOfThree.scanned_count} 条）`,
+                        `Rule of Three Candidates (threshold ≥ ${ruleOfThree.threshold}, scanned ${ruleOfThree.scanned_count})`,
+                      )}
                     </p>
                     {ruleOfThree.candidates.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">No repeated correction patterns reached threshold yet.</p>
+                      <p className="text-xs text-muted-foreground">
+                        {tx("暂无达到阈值的重复纠偏模式。", "No repeated correction patterns reached threshold yet.")}
+                      </p>
                     ) : (
                       <ul className="space-y-1">
                         {ruleOfThree.candidates.map((cand) => (
@@ -1181,7 +1364,9 @@ export function DigitalEmployeeStudio({
                   </div>
                 )}
                 {!proposals || proposals.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No learning proposals yet.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("暂无学习提案。", "No learning proposals yet.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {proposals.map((prop) => (
@@ -1208,17 +1393,20 @@ export function DigitalEmployeeStudio({
                           </pre>
                         )}
                         {prop.reviewer_note && prop.status !== "pending" && (
-                          <p className="text-xs text-muted-foreground">Reviewer note: {prop.reviewer_note}</p>
+                          <p className="text-xs text-muted-foreground">
+                            {tx("审批备注：", "Reviewer note: ")}
+                            {prop.reviewer_note}
+                          </p>
                         )}
                         {prop.status === "pending" && (
                           <div className="flex flex-wrap items-center gap-2">
                             <Input
-                              aria-label={`Reviewer note for ${prop.proposal_id}`}
+                              aria-label={tx(`提案 ${prop.proposal_id} 的审批备注`, `Reviewer note for ${prop.proposal_id}`)}
                               value={reviewNotes[prop.proposal_id] || ""}
                               onChange={(e) =>
                                 setReviewNotes((prev) => ({ ...prev, [prop.proposal_id]: e.target.value }))
                               }
-                              placeholder="Optional reviewer note…"
+                              placeholder={tx("可选审批备注…", "Optional reviewer note…")}
                               className="h-8 min-w-[12rem] flex-1 text-xs"
                             />
                             <Button
@@ -1227,7 +1415,7 @@ export function DigitalEmployeeStudio({
                               disabled={busy}
                               onClick={() => void handleDecideProposal(prop.proposal_id, "approve")}
                             >
-                              <Check className="h-3.5 w-3.5" /> Approve
+                              <Check className="h-3.5 w-3.5" /> {tx("批准", "Approve")}
                             </Button>
                             <Button
                               type="button"
@@ -1236,7 +1424,7 @@ export function DigitalEmployeeStudio({
                               disabled={busy}
                               onClick={() => void handleDecideProposal(prop.proposal_id, "reject")}
                             >
-                              <X className="h-3.5 w-3.5" /> Reject
+                              <X className="h-3.5 w-3.5" /> {tx("拒绝", "Reject")}
                             </Button>
                           </div>
                         )}
@@ -1247,7 +1435,7 @@ export function DigitalEmployeeStudio({
 
                 <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleCreateProposal(e)}>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-lp-kind`}>Target kind</label>
+                    <label className={LABEL} htmlFor={`${id}-lp-kind`}>{tx("目标类型", "Target kind")}</label>
                     <select id={`${id}-lp-kind`} className={SELECT} value={lpKind} onChange={(e) => setLpKind(e.target.value as LearningTargetKind)}>
                       <option value="playbook">playbook</option>
                       <option value="knowledge_note">knowledge_note</option>
@@ -1255,31 +1443,41 @@ export function DigitalEmployeeStudio({
                     </select>
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-lp-ref`}>Target ref (slug or note path)</label>
+                    <label className={LABEL} htmlFor={`${id}-lp-ref`}>{tx("目标引用（slug 或笔记路径）", "Target ref (slug or note path)")}</label>
                     <Input id={`${id}-lp-ref`} value={lpRef} onChange={(e) => setLpRef(e.target.value)} placeholder="incident-triage or notes/oncall.md" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-lp-title`}>Proposal title</label>
-                    <Input id={`${id}-lp-title`} value={lpTitle} onChange={(e) => setLpTitle(e.target.value)} placeholder="Add timeout check step" />
+                    <label className={LABEL} htmlFor={`${id}-lp-title`}>{tx("提案标题", "Proposal title")}</label>
+                    <Input
+                      id={`${id}-lp-title`}
+                      value={lpTitle}
+                      onChange={(e) => setLpTitle(e.target.value)}
+                      placeholder={tx("补充超时排查步骤", "Add timeout check step")}
+                    />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-lp-rationale`}>Rationale</label>
-                    <Input id={`${id}-lp-rationale`} value={lpRationale} onChange={(e) => setLpRationale(e.target.value)} placeholder="Operator feedback from incident review" />
+                    <label className={LABEL} htmlFor={`${id}-lp-rationale`}>{tx("提案依据", "Rationale")}</label>
+                    <Input
+                      id={`${id}-lp-rationale`}
+                      value={lpRationale}
+                      onChange={(e) => setLpRationale(e.target.value)}
+                      placeholder={tx("来自值班复盘的改进建议", "Operator feedback from incident review")}
+                    />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className={LABEL} htmlFor={`${id}-lp-content`}>Proposed content</label>
+                    <label className={LABEL} htmlFor={`${id}-lp-content`}>{tx("建议内容", "Proposed content")}</label>
                     <textarea
                       id={`${id}-lp-content`}
                       rows={3}
                       className="w-full rounded-md border border-input bg-transparent p-2 text-xs text-foreground"
                       value={lpProposed}
                       onChange={(e) => setLpProposed(e.target.value)}
-                      placeholder="Proposed SOP markdown or note content…"
+                      placeholder={tx("输入建议修改后的 SOP Markdown 或笔记正文…", "Proposed SOP markdown or note content…")}
                     />
                   </div>
                   <div className="sm:col-span-2">
                     <Button type="submit" size="sm" disabled={busy || !lpRef.trim() || !lpTitle.trim() || !lpProposed.trim()}>
-                      Propose Diff
+                      {tx("提交 Diff 提案", "Propose Diff")}
                     </Button>
                   </div>
                 </form>
@@ -1292,10 +1490,14 @@ export function DigitalEmployeeStudio({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <Activity className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span className="text-xs font-medium">Work-Ledger Quiet Heartbeat Patrol</span>
+                      <span className="text-xs font-medium">
+                        {tx("工作账本静默心跳巡检", "Work-Ledger Quiet Heartbeat Patrol")}
+                      </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <label className="text-xs text-muted-foreground" htmlFor={`${id}-hb-sla`}>SLA (h)</label>
+                      <label className="text-xs text-muted-foreground" htmlFor={`${id}-hb-sla`}>
+                        {tx("SLA（小时）", "SLA (h)")}
+                      </label>
                       <Input
                         id={`${id}-hb-sla`}
                         type="number"
@@ -1306,9 +1508,16 @@ export function DigitalEmployeeStudio({
                         className="h-8 w-20 text-xs"
                       />
                       <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunHeartbeat()}>
-                        Run Heartbeat
+                        {tx("运行心跳巡检", "Run Heartbeat")}
                       </Button>
-                      <Button type="button" size="sm" variant="ghost" disabled={loading || busy} onClick={() => void loadCollabAndHeartbeat()}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={tx("刷新协作与心跳", "Refresh collaboration and heartbeat")}
+                        disabled={loading || busy}
+                        onClick={() => void loadCollabAndHeartbeat()}
+                      >
                         <RefreshCw className="h-3.5 w-3.5" />
                       </Button>
                     </div>
@@ -1318,7 +1527,10 @@ export function DigitalEmployeeStudio({
                       <div className="flex flex-wrap items-center gap-1.5 text-xs">
                         <Badge variant={heartbeatOutcomeVariant(lastHeartbeat.outcome)}>{lastHeartbeat.outcome}</Badge>
                         <span className="text-muted-foreground">
-                          scanned {lastHeartbeat.scanned_count} · overdue {lastHeartbeat.escalated_count} · notify: {String(lastHeartbeat.notify)}
+                          {tx(
+                            `已扫描 ${lastHeartbeat.scanned_count} · 超时 ${lastHeartbeat.escalated_count} · 通知：${String(lastHeartbeat.notify)}`,
+                            `scanned ${lastHeartbeat.scanned_count} · overdue ${lastHeartbeat.escalated_count} · notify: ${String(lastHeartbeat.notify)}`,
+                          )}
                         </span>
                       </div>
                       {lastHeartbeat.escalated.length > 0 && (
@@ -1344,7 +1556,7 @@ export function DigitalEmployeeStudio({
                             <code className="text-[11px] text-muted-foreground">{run.run_id}</code>
                           </div>
                           <span className="text-muted-foreground">
-                            due {run.due_count} · escalated {run.escalated_count}
+                            {tx(`到期 ${run.due_count} · 升级 ${run.escalated_count}`, `due ${run.due_count} · escalated ${run.escalated_count}`)}
                           </span>
                         </li>
                       ))}
@@ -1354,10 +1566,15 @@ export function DigitalEmployeeStudio({
 
                 <div className="space-y-2">
                   <p className="text-xs text-muted-foreground">
-                    Typed Inter-Employee Collaboration: question (hop ≤ 2), handoff (worker tier refused with 403), status (logged without target wakeup).
+                    {tx(
+                      "类型化跨员工协作：question（跳数 ≤ 2）、handoff（worker 层级返回 403 拒绝）、status（仅记录不唤醒目标）。",
+                      "Typed Inter-Employee Collaboration: question (hop ≤ 2), handoff (worker tier refused with 403), status (logged without target wakeup).",
+                    )}
                   </p>
                   {!collabs || collabs.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">No collaboration requests for this Digital Employee yet.</p>
+                    <p className="text-xs text-muted-foreground">
+                      {tx("该数字员工暂无协作请求。", "No collaboration requests for this Digital Employee yet.")}
+                    </p>
                   ) : (
                     <ul className="space-y-2">
                       {collabs.map((req) => (
@@ -1376,17 +1593,20 @@ export function DigitalEmployeeStudio({
                               : ""}
                           </p>
                           {req.response_text && (
-                            <p className="text-xs text-muted-foreground">Response: {req.response_text}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {tx("回复：", "Response: ")}
+                              {req.response_text}
+                            </p>
                           )}
                           {req.state === "open" && (
                             <div className="flex flex-wrap items-center gap-1.5">
                               <Input
-                                aria-label={`Response for ${req.collab_id}`}
+                                aria-label={tx(`协作 ${req.collab_id} 的回复内容`, `Response for ${req.collab_id}`)}
                                 value={collabReplies[req.collab_id] || ""}
                                 onChange={(e) =>
                                   setCollabReplies((prev) => ({ ...prev, [req.collab_id]: e.target.value }))
                                 }
-                                placeholder="Response note…"
+                                placeholder={tx("回复说明…", "Response note…")}
                                 className="h-8 min-w-[10rem] flex-1 text-xs"
                               />
                               <Button
@@ -1400,7 +1620,7 @@ export function DigitalEmployeeStudio({
                                   )
                                 }
                               >
-                                {req.collab_kind === "handoff" ? "Accept" : "Answer"}
+                                {req.collab_kind === "handoff" ? tx("接受", "Accept") : tx("回复", "Answer")}
                               </Button>
                               <Button
                                 type="button"
@@ -1409,7 +1629,7 @@ export function DigitalEmployeeStudio({
                                 disabled={busy}
                                 onClick={() => void handleRespondCollab(req.collab_id, "rejected")}
                               >
-                                Reject
+                                {tx("拒绝", "Reject")}
                               </Button>
                             </div>
                           )}
@@ -1420,11 +1640,11 @@ export function DigitalEmployeeStudio({
 
                   <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleSendCollab(e)}>
                     <div>
-                      <label className={LABEL} htmlFor={`${id}-col-to`}>Target employee ID</label>
+                      <label className={LABEL} htmlFor={`${id}-col-to`}>{tx("目标数字员工 ID", "Target employee ID")}</label>
                       <Input id={`${id}-col-to`} value={collabTo} onChange={(e) => setCollabTo(e.target.value)} placeholder="manager-release" />
                     </div>
                     <div>
-                      <label className={LABEL} htmlFor={`${id}-col-kind`}>Kind</label>
+                      <label className={LABEL} htmlFor={`${id}-col-kind`}>{tx("协作类型", "Kind")}</label>
                       <select id={`${id}-col-kind`} className={SELECT} value={collabKind} onChange={(e) => setCollabKind(e.target.value as CollabKind)}>
                         <option value="question">question</option>
                         <option value="handoff">handoff</option>
@@ -1432,7 +1652,7 @@ export function DigitalEmployeeStudio({
                       </select>
                     </div>
                     <div>
-                      <label className={LABEL} htmlFor={`${id}-col-tier`}>Caller tier</label>
+                      <label className={LABEL} htmlFor={`${id}-col-tier`}>{tx("调用方层级", "Caller tier")}</label>
                       <select id={`${id}-col-tier`} className={SELECT} value={collabTier} onChange={(e) => setCollabTier(e.target.value as CallerTier)}>
                         <option value="operator">operator</option>
                         <option value="manager">manager</option>
@@ -1441,12 +1661,17 @@ export function DigitalEmployeeStudio({
                       </select>
                     </div>
                     <div>
-                      <label className={LABEL} htmlFor={`${id}-col-subj`}>Subject</label>
-                      <Input id={`${id}-col-subj`} value={collabSubject} onChange={(e) => setCollabSubject(e.target.value)} placeholder="Verify deployment readiness" />
+                      <label className={LABEL} htmlFor={`${id}-col-subj`}>{tx("主题", "Subject")}</label>
+                      <Input
+                        id={`${id}-col-subj`}
+                        value={collabSubject}
+                        onChange={(e) => setCollabSubject(e.target.value)}
+                        placeholder={tx("确认灰度发布状态", "Verify deployment readiness")}
+                      />
                     </div>
                     <div className="sm:col-span-2">
                       <Button type="submit" size="sm" disabled={busy || !collabTo.trim() || !collabSubject.trim()}>
-                        Send Collaboration
+                        {tx("发起协作", "Send Collaboration")}
                       </Button>
                     </div>
                   </form>
@@ -1458,7 +1683,10 @@ export function DigitalEmployeeStudio({
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-muted-foreground">
-                    Host-managed encrypted connector credentials. Raw secrets and ciphertext are never returned to clients or employees.
+                    {tx(
+                      "宿主托管加密连接器凭据库。明文密钥与密文绝不返回给客户端或数字员工。",
+                      "Host-managed encrypted connector credentials. Raw secrets and ciphertext are never returned to clients or employees.",
+                    )}
                   </p>
                   <Button
                     type="button"
@@ -1467,12 +1695,14 @@ export function DigitalEmployeeStudio({
                     disabled={loading || busy}
                     onClick={() => void loadCredentials()}
                   >
-                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    <RefreshCw className="h-3.5 w-3.5" /> {tx("刷新", "Refresh")}
                   </Button>
                 </div>
 
                 {!credentials || credentials.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No host connector credentials stored yet.</p>
+                  <p className="text-xs text-muted-foreground">
+                    {tx("尚未存储任何宿主连接器凭据。", "No host connector credentials stored yet.")}
+                  </p>
                 ) : (
                   <ul className="space-y-2">
                     {credentials.map((cred) => {
@@ -1495,14 +1725,14 @@ export function DigitalEmployeeStudio({
                                 disabled={busy}
                                 onClick={() => void handleAuthorizeCredential(cred.credential_id)}
                               >
-                                Check Access
+                                {tx("检查权限", "Check Access")}
                               </Button>
                               <Button
                                 type="button"
                                 size="sm"
                                 variant="ghost"
                                 disabled={busy}
-                                aria-label={`Delete credential ${cred.display_name}`}
+                                aria-label={tx(`删除凭据 ${cred.display_name}`, `Delete credential ${cred.display_name}`)}
                                 onClick={() => void handleDeleteCredential(cred.credential_id)}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -1510,11 +1740,15 @@ export function DigitalEmployeeStudio({
                             </div>
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            Allowed managers: {cred.allowed_managers.length > 0 ? cred.allowed_managers.join(", ") : "none (fail-closed)"}
+                            {tx("授权数字员工：", "Allowed managers: ")}
+                            {cred.allowed_managers.length > 0
+                              ? cred.allowed_managers.join(", ")
+                              : tx("无（默认拒绝）", "none (fail-closed)")}
                           </p>
                           {auth && (
                             <p className="text-xs text-muted-foreground">
-                              Gate for {auth.manager_id}: <strong>{auth.decision}</strong> — {auth.reason}
+                              {tx(`${auth.manager_id} 门禁结果：`, `Gate for ${auth.manager_id}: `)}
+                              <strong>{auth.decision}</strong> — {auth.reason}
                             </p>
                           )}
                         </li>
@@ -1525,19 +1759,19 @@ export function DigitalEmployeeStudio({
 
                 <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleUpsertCredential(e)}>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-cv-kind`}>Connector kind</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-kind`}>{tx("连接器类型", "Connector kind")}</label>
                     <Input id={`${id}-cv-kind`} value={credKind} onChange={(e) => setCredKind(e.target.value)} placeholder="github, webhook, slack" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-cv-name`}>Display name</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-name`}>{tx("显示名称", "Display name")}</label>
                     <Input id={`${id}-cv-name`} value={credName} onChange={(e) => setCredName(e.target.value)} placeholder="GitHub Webhook Secret" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-cv-secret`}>Secret (encrypted on host)</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-secret`}>{tx("密钥（宿主端加密存储）", "Secret (encrypted on host)")}</label>
                     <Input id={`${id}-cv-secret`} type="password" value={credSecret} onChange={(e) => setCredSecret(e.target.value)} placeholder="whsec_…" />
                   </div>
                   <div>
-                    <label className={LABEL} htmlFor={`${id}-cv-policy`}>Action policy</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-policy`}>{tx("访问策略", "Action policy")}</label>
                     <select id={`${id}-cv-policy`} className={SELECT} value={credPolicy} onChange={(e) => setCredPolicy(e.target.value as ActionPolicy)}>
                       <option value="ask">ask</option>
                       <option value="allow">allow</option>
@@ -1545,12 +1779,12 @@ export function DigitalEmployeeStudio({
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className={LABEL} htmlFor={`${id}-cv-mgrs`}>Allowed managers (comma-separated)</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-mgrs`}>{tx("授权数字员工（逗号分隔）", "Allowed managers (comma-separated)")}</label>
                     <Input id={`${id}-cv-mgrs`} value={credManagers} onChange={(e) => setCredManagers(e.target.value)} placeholder="manager-ops, manager-dev" />
                   </div>
                   <div className="sm:col-span-2">
                     <Button type="submit" size="sm" disabled={busy || !credKind.trim() || !credName.trim() || !credSecret.trim()}>
-                      Store Credential
+                      {tx("保存凭据", "Store Credential")}
                     </Button>
                   </div>
                 </form>

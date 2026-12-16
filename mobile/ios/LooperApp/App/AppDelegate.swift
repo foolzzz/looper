@@ -190,24 +190,39 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             ids.append(extra)
         }
 
-        let delivered = await center.deliveredNotifications()
-        var remainingCount = 0
-        for notification in delivered {
-            let reqId = notification.request.identifier
-            let parsed = PushNotificationRoute.parse(userInfo: notification.request.content.userInfo)
-            let matchesEntity = parsed?.entityId == entityId || ids.contains(reqId)
-            if matchesEntity {
-                if !ids.contains(reqId) {
-                    ids.append(reqId)
+        let (resolvedIds, remainingCount) = await resolveDeliveredNotificationCleanup(
+            entityId: entityId,
+            initialIds: ids
+        )
+
+        center.removeDeliveredNotifications(withIdentifiers: resolvedIds)
+        center.removePendingNotificationRequests(withIdentifiers: resolvedIds)
+        try? await center.setBadgeCount(remainingCount)
+    }
+
+    private nonisolated static func resolveDeliveredNotificationCleanup(
+        entityId: String,
+        initialIds: [String]
+    ) async -> ([String], Int) {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getDeliveredNotifications { delivered in
+                var ids = initialIds
+                var remainingCount = 0
+                for notification in delivered {
+                    let reqId = notification.request.identifier
+                    let parsed = PushNotificationRoute.parse(userInfo: notification.request.content.userInfo)
+                    let matchesEntity = parsed?.entityId == entityId || ids.contains(reqId)
+                    if matchesEntity {
+                        if !ids.contains(reqId) {
+                            ids.append(reqId)
+                        }
+                    } else {
+                        remainingCount += 1
+                    }
                 }
-            } else {
-                remainingCount += 1
+                continuation.resume(returning: (ids, remainingCount))
             }
         }
-
-        center.removeDeliveredNotifications(withIdentifiers: ids)
-        center.removePendingNotificationRequests(withIdentifiers: ids)
-        try? await center.setBadgeCount(remainingCount)
     }
 
     private func requestPushAuthorizationIfNeeded(

@@ -112,3 +112,17 @@ Apple Developer **TestFlight Internal Testing** lets up to 100 team members inst
    - In App Store Connect → **TestFlight → Internal Testing**, add your internal testers. Because `ITSAppUsesNonExemptEncryption` is already declared `false` in `project.yml`, builds become available to install in TestFlight within ~5–10 minutes after upload processing completes without manual export compliance prompts.
 
 For the full release architecture and runbook, see [docs/architecture/rfcs/native-clients-release-and-testflight-v0.zh-CN.md](../../docs/architecture/rfcs/native-clients-release-and-testflight-v0.zh-CN.md).
+
+## 5. CI & Local Runner
+
+`.github/workflows/ios-tests.yml` runs a path-scoped 2-tier Hybrid iOS CI workflow that triggers only on pull requests touching `mobile/ios/**` or `.github/workflows/ios-tests.yml` (plus manual `workflow_dispatch`), so backend, web, and desktop PRs consume zero macOS CI minutes:
+
+1. **Tier 1 — `LooperKit` Swift 6 package tests (`looperkit-tests`)**: always runs `swift build` and `swift test` in `mobile/ios/LooperKit` (automatically falling back to Command Line Tools test flags when full Xcode is absent).
+2. **Tier 2 — `LooperApp` unsigned iOS archive check (`ios-app-verify`)**: runs `bash mobile/ios/scripts/ship-testflight.sh --verify-only` (1024×1024 opaque AppIcon validation, `xcodegen generate`, and unsigned `generic/platform=iOS` Release `.xcarchive` including Share and Widget extensions) when app/extension/project/script/workflow files change or on `workflow_dispatch`. Pure `LooperKit` edits skip this heavier Xcode step.
+
+### Hybrid `mac-looper` Routing
+
+- The lightweight `route` job (`ubuntu-24.04`) inspects repository variables `MAC_RUNNER_ONLINE` (`"1"` to enable), `MAC_RUNNER_CAP` (concurrent job limit, default `1`), and optional `MAC_HOSTED_FALLBACK` (valid `macos-*` label).
+- Trusted same-repo runs route to the local Mac self-hosted runner (`mac-looper`) when `MAC_RUNNER_ONLINE=1`, `MAC_RUNNER_CAP > 0`, and the runner is idle and healthy (queue wait ≤ 2 minutes).
+- Fork pull requests, bot accounts, offline/busy/unhealthy states, API errors, or `workflow_dispatch` runs with `runner=hosted` automatically fall back to GitHub Hosted macOS (`macos-15-intel` for `LooperKit` tests, `macos-15` for `LooperApp` archive verification).
+- Every pool-capable iOS job runs strictly with `permissions: contents: read` and zero secret or token access, enforced by `scripts/ci/check_phy_workflows.py`.
