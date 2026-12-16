@@ -164,4 +164,59 @@ describe("SettingsPage language switcher & grouped navigation", () => {
     });
     expect(container.querySelector("h1")?.textContent).toBe("快捷键");
   });
+
+  it("filters across all 22 Settings pages by id, bilingual labels, and descriptions, with clear button and empty state", () => {
+    act(() => root.render(<SettingsPage sub="shortcuts" />));
+
+    const input = container.querySelector<HTMLInputElement>("input[data-settings-filter-input]")!;
+    expect(input).not.toBeNull();
+    expect(input.placeholder).toBe("Filter settings…");
+    expect(container.querySelector("[data-settings-search-result]")).toBeNull();
+
+    const setInputValue = (value: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+
+    // Match by description keyword (HMAC-SHA256 -> webhooks)
+    setInputValue("HMAC-SHA256");
+    const webhookPill = container.querySelector<HTMLAnchorElement>('a[data-settings-search-result="webhooks"]')!;
+    expect(webhookPill).not.toBeNull();
+    expect(webhookPill.getAttribute("href")).toBe("#settings/webhooks");
+
+    // Match by Chinese label while UI is in EN
+    setInputValue("托管浏览器");
+    const browserPill = container.querySelector<HTMLAnchorElement>('a[data-settings-search-result="browser"]')!;
+    expect(browserPill).not.toBeNull();
+    expect(browserPill.getAttribute("href")).toBe("#settings/browser");
+
+    // Match by page id
+    setInputValue("gateway");
+    expect(container.querySelector<HTMLAnchorElement>('a[data-settings-search-result="gateway"]')?.getAttribute("href")).toBe(
+      "#settings/gateway",
+    );
+
+    // Empty state on unmatched query
+    setInputValue("zzzz-no-such-setting");
+    expect(container.querySelector("[data-settings-search-result]")).toBeNull();
+    expect(container.querySelector("[data-settings-filter-empty]")?.textContent).toContain("No matching settings found.");
+
+    // Clear button resets query & hides results region
+    const clearBtn = container.querySelector<HTMLButtonElement>("button[data-settings-filter-clear]")!;
+    expect(clearBtn).not.toBeNull();
+    act(() => clearBtn.click());
+    expect(input.value).toBe("");
+    expect(container.querySelector("[data-settings-filter-empty]")).toBeNull();
+
+    // Pressing Escape also clears query
+    setInputValue("gateway");
+    expect(container.querySelector('a[data-settings-search-result="gateway"]')).not.toBeNull();
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(input.value).toBe("");
+    expect(container.querySelector("[data-settings-search-result]")).toBeNull();
+  });
 });

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Bot,
+  Cloud,
   Layers,
   ChevronDown,
+  MessageSquare,
+  Shield,
   Sliders,
   Sparkles,
   PanelLeftClose,
@@ -11,12 +14,19 @@ import {
   Sun,
   Moon,
   Monitor,
+  Users,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
-import { DEFAULT_SETTINGS_PAGE, SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
+import {
+  DEFAULT_SETTINGS_PAGE,
+  SETTINGS_GROUPS,
+  settingsGroupLabel,
+  type SettingsGroupId,
+  type SettingsPageId,
+} from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
@@ -501,6 +511,14 @@ function ThemeSwitcher({ collapsed }: { collapsed: boolean }) {
 const SETTINGS_OPEN_KEY = "looper.sidebar.settings-open";
 const SETTINGS_LIST_ID = "sidebar-settings-pages";
 
+const SETTINGS_GROUP_ICONS: Record<SettingsGroupId, React.ElementType> = {
+  models: Cloud,
+  agents: Users,
+  channels: MessageSquare,
+  runtime: Shield,
+  system: Sliders,
+};
+
 function storedOpen(): boolean | null {
   try {
     const value = window.localStorage.getItem(SETTINGS_OPEN_KEY);
@@ -510,7 +528,7 @@ function storedOpen(): boolean | null {
   }
 }
 
-/** The Settings pages, one item each, in a group that folds; it opens by itself on a Settings page. */
+/** The 5 consolidated Settings groups in a collapsible L1 section; opens automatically on a Settings page. */
 function SettingsGroup({
   activePage,
   onOpen,
@@ -522,7 +540,8 @@ function SettingsGroup({
   collapsed?: boolean;
   explicitLocale?: Locale | null;
 }) {
-  const { tx } = useWorkLocale();
+  const { locale, tx } = useWorkLocale();
+  const effectiveLocale = explicitLocale ?? locale;
   const settingsLabel = tx("设置", "Settings");
   const [expanded, setExpanded] = useState(() => storedOpen() ?? activePage !== null);
   const [shownFor, setShownFor] = useState(activePage);
@@ -572,15 +591,17 @@ function SettingsGroup({
         />
       </button>
       <ul id={SETTINGS_LIST_ID} hidden={!expanded} className={cn("mt-0.5 space-y-0.5", collapsed && "lg:hidden")}>
-        {SETTINGS_PAGES.map(({ id, label, labelEn, labelZh, icon: Icon }) => {
-          const active = id === activePage;
-          const itemLabel = explicitLocale === "zh" ? labelZh : explicitLocale === "en" ? labelEn : label;
+        {SETTINGS_GROUPS.map((group) => {
+          const Icon = SETTINGS_GROUP_ICONS[group.id];
+          const active = activePage !== null && group.pages.includes(activePage);
+          const itemLabel = settingsGroupLabel(group, effectiveLocale);
           return (
-            <li key={id}>
+            <li key={group.id}>
               <button
                 type="button"
-                onClick={() => onOpen(id)}
-                aria-current={active ? "page" : undefined}
+                data-sidebar-settings-group={group.id}
+                onClick={() => onOpen(group.pages[0])}
+                aria-current={active ? "true" : undefined}
                 title={collapsed ? itemLabel : undefined}
                 aria-label={collapsed ? itemLabel : undefined}
                 className={cn(

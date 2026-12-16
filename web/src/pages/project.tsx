@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Archive, ArchiveRestore, ArrowRight, Folder, Loader2 } from "lucide-react";
+import { AlertCircle, Archive, ArchiveRestore, ArrowRight, ChevronDown, ChevronRight, FileCode2, Folder, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import { ProjectSettingsForm } from "@/components/project-settings";
 import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
 import { ProjectWorkspaceGroupCard } from "@/components/project-workspace-group-card";
 import { TabStrip } from "@/components/tab-strip";
+import { WorkFileExplorer } from "@/components/work-file-explorer";
 import {
   fetchKnowledge,
   fetchProjectAgentSettings,
@@ -27,7 +28,7 @@ import {
   type ProjectKnowledge,
   type TaskInfo,
 } from "@/lib/api";
-import { useLocale, type Locale } from "@/lib/i18n";
+import { useLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { ADVISOR_LIMITS, ROOM_LIMITS, type AdvisorLimitField, type RoomLimitField } from "@/lib/room";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { useProjects } from "@/lib/use-projects";
@@ -694,6 +695,45 @@ function ExecutionCard({ project, onOpen }: { project: Project; onOpen: () => vo
   );
 }
 
+function ProjectWorkspaceFilesCard({ project }: { project: Project }) {
+  const { tx } = useWorkLocale();
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <section
+      aria-label={tx("工作区文件与轻编辑", "Workspace Files")}
+      data-project-workspace-files=""
+      className="flex flex-col rounded-lg border border-border bg-card lg:col-span-2"
+    >
+      <button
+        type="button"
+        data-project-files-toggle=""
+        aria-expanded={expanded}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-accent/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {expanded ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          )}
+          <FileCode2 className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+          <h2 className="text-sm font-semibold">{tx("工作区文件与轻编辑", "Workspace Files")}</h2>
+        </div>
+        <span className="truncate font-mono text-xs text-muted-foreground">
+          {project.work_dir || tx("未设置工作目录", "No directory set")}
+        </span>
+      </button>
+      {expanded && (
+        <div className="h-[28rem] min-h-0 border-t border-border/80">
+          <WorkFileExplorer projectId={project.project_id} />
+        </div>
+      )}
+    </section>
+  );
+}
+
 function Overview({ project, onTab }: { project: Project; onTab: (tab: Tab) => void }) {
   const { tx } = useLocale();
   return (
@@ -723,6 +763,7 @@ function Overview({ project, onTab }: { project: Project; onTab: (tab: Tab) => v
       <SkillsCard project={project} onOpen={() => onTab("skills")} />
       <AgentProfilesCard project={project} onOpen={() => onTab(AGENT_PROFILE.slug)} />
       <ExecutionCard project={project} onOpen={() => onTab("settings")} />
+      <ProjectWorkspaceFilesCard project={project} />
     </div>
   );
 }

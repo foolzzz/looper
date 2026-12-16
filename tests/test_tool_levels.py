@@ -318,6 +318,10 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_groups.cleanup_task_worktrees": MACHINE,  # removes local task git worktrees across companion repos
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
     "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
+    "session_import.prepare_cli_handoff": MACHINE,  # writes a confined handoff Markdown file under the local runtime root
+    "projects.files_list": MACHINE,  # reads a bounded relative file tree from a local project workspace
+    "projects.file_read": MACHINE,  # reads a confined file preview from a local project workspace
+    "projects.file_write": MACHINE,  # atomically writes UTF-8 text to a confined file in a local project workspace
 }
 
 
