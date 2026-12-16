@@ -10,6 +10,7 @@ import {
   fetchGates, GATES_CHANGED_EVENT, isActiveTask, type GateList, type GateListRow, type GateListState,
 } from "@/lib/api";
 import { gateLook, gateWaitsOn, isGateWaiting, sinceText } from "@/lib/gates";
+import { txStatic, useLocale, type Locale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
 import { cn } from "@/lib/utils";
@@ -48,28 +49,32 @@ function filterQuery({ state, waiting, project }: Filters): string {
   return params.toString();
 }
 
-const EMPTY: Record<GateListState, string> = {
-  open: "No gate waits for an answer.",
-  closed: "No gate has closed yet.",
-  all: "No task has opened a gate yet.",
-};
+function emptyText(state: GateListState, tx: (zh: string, en: string) => string): string {
+  if (state === "open") return tx("暂无等待回复的门禁。", "No gate waits for an answer.");
+  if (state === "closed") return tx("暂无已关闭的门禁。", "No gate has closed yet.");
+  return tx("尚无任务开启过门禁。", "No task has opened a gate yet.");
+}
 
 const taskHref = (id: string) => `#tasks/${encodeURIComponent(id)}`;
 const rowKey = ({ task, gate }: GateListRow) => `${task.task_id}/${gate.step}`;
 const full = (iso: string) => new Date(iso).toLocaleString();
 
-function lastMessageText(row: GateListRow): string {
+function lastMessageText(row: GateListRow, locale: Locale): string {
   const m = row.last_message;
   if (!m) return "—";
-  return `${m.author || (m.role === "user" ? "You" : "Planner")} · ${sinceText(m.created_at)}`;
+  const lang = locale === "zh" ? "zh-CN" : undefined;
+  const fallbackAuthor = m.role === "user" ? txStatic("你", "You", locale) : txStatic("规划器", "Planner", locale);
+  return `${m.author || fallbackAuthor} · ${sinceText(m.created_at, lang)}`;
 }
 
 function GateRow({ row, answering, onAnswer, onChanged }: {
   row: GateListRow; answering: boolean; onAnswer: () => void; onChanged: () => void;
 }) {
+  const { locale, tx } = useLocale();
   const { task, gate } = row;
   const active = isActiveTask(task);
-  const look = gateLook(gate, active);
+  const lang = locale === "zh" ? "zh-CN" : undefined;
+  const look = gateLook(gate, active, lang);
   const canAnswer = task.group !== "completed" && isGateWaiting(gate) && gateWaitsOn(gate, active) === "user";
   const closed = gate.closed_at && !isGateWaiting(gate);
   return (
@@ -81,22 +86,27 @@ function GateRow({ row, answering, onAnswer, onChanged }: {
         <span><Badge variant={look.variant}>{look.label}</Badge></span>
         <span className="text-xs text-muted-foreground">
           {gate.opened_at
-            ? <time dateTime={gate.opened_at} title={full(gate.opened_at)}>{sinceText(gate.opened_at)}</time>
+            ? <time dateTime={gate.opened_at} title={full(gate.opened_at)}>{sinceText(gate.opened_at, lang)}</time>
             : "—"}
           {closed && gate.closed_at && (
-            <> · <time dateTime={gate.closed_at} title={full(gate.closed_at)}>closed {sinceText(gate.closed_at)} ago</time></>
+            <> · <time dateTime={gate.closed_at} title={full(gate.closed_at)}>
+              {tx(`${sinceText(gate.closed_at, lang)}前关闭`, `closed ${sinceText(gate.closed_at)} ago`)}
+            </time></>
           )}
         </span>
-        <span className="text-xs text-muted-foreground">{lastMessageText(row)}</span>
+        <span className="text-xs text-muted-foreground">{lastMessageText(row, locale)}</span>
         <span className="text-xs text-muted-foreground">
-          {row.agenda_open > 0 && `${row.agenda_open} open ${row.agenda_open === 1 ? "question" : "questions"}`}
+          {row.agenda_open > 0 && tx(
+            `${row.agenda_open} 个待回答问题`,
+            `${row.agenda_open} open ${row.agenda_open === 1 ? "question" : "questions"}`,
+          )}
         </span>
         <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <a href={`${taskHref(task.task_id)}?gate=${encodeURIComponent(gate.step)}`}
-            className={cn("inline-flex min-h-11 items-center text-primary", linkClass)}>Open the discussion</a>
+            className={cn("inline-flex min-h-11 items-center text-primary", linkClass)}>{tx("打开讨论", "Open the discussion")}</a>
           {canAnswer && (
             <Button type="button" variant="outline" size="sm" aria-expanded={answering} onClick={onAnswer}
-              className="min-h-11 focus-visible:ring-2">Answer</Button>
+              className="min-h-11 focus-visible:ring-2">{tx("回复", "Answer")}</Button>
           )}
         </span>
       </div>
@@ -110,6 +120,7 @@ function GateRow({ row, answering, onAnswer, onChanged }: {
 }
 
 export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: string) => void }) {
+  const { tx } = useLocale();
   const filters = readFilters(query);
   const { state, waiting, project } = filters;
   const { projects } = useProjects();
@@ -143,12 +154,12 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
         let next = list;
         while (through && next.gates.length === MAX_ROWS && next.has_more && next.next_cursor) {
           next = await request(MAX_ROWS, next.next_cursor, through);
-          if (next.total !== list.total) throw new Error("The gate list changed while loading. Retry the request.");
+          if (next.total !== list.total) throw new Error(txStatic("加载期间门禁列表已变化，请重试。", "The gate list changed while loading. Retry the request."));
           if (next.gates.length === 0) break;
           list = { ...next, gates: [...list.gates, ...next.gates] };
         }
         if (new Set(list.gates.map(rowKey)).size !== list.gates.length)
-          throw new Error("The gate list changed while loading. Retry the request.");
+          throw new Error(txStatic("加载期间门禁列表已变化，请重试。", "The gate list changed while loading. Retry the request."));
         return list;
       };
       return load()
@@ -193,7 +204,9 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
   const change = (next: Partial<Filters>) => onQuery(filterQuery({ ...filters, ...next }));
   const counts = data?.counts;
   const tabs: [GateListState, string, number | undefined][] = [
-    ["open", "Open", counts?.open], ["closed", "Closed", counts?.closed], ["all", "All", counts?.all],
+    ["open", tx("进行中", "Open"), counts?.open],
+    ["closed", tx("已关闭", "Closed"), counts?.closed],
+    ["all", tx("全部", "All"), counts?.all],
   ];
   const onChanged = () => {
     void read("refresh", true);
@@ -203,11 +216,15 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
   return (
     <div className="space-y-4">
       <div className="space-y-1">
-        <h1 className="text-xl font-semibold">User Gates</h1>
-        {counts && <p className="text-sm text-muted-foreground">{counts.open} open · {counts.waiting_user} waiting for you</p>}
+        <h1 className="text-xl font-semibold">{tx("待确认门禁", "User Gates")}</h1>
+        {counts && (
+          <p className="text-sm text-muted-foreground">
+            {tx(`${counts.open} 个进行中 · ${counts.waiting_user} 个待你回复`, `${counts.open} open · ${counts.waiting_user} waiting for you`)}
+          </p>
+        )}
       </div>
       <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
-        <div role="group" aria-label="Gate state" className="flex gap-1">
+        <div role="group" aria-label={tx("门禁状态", "Gate state")} className="flex gap-1">
           {tabs.map(([value, label, n]) => (
             <Button key={value} type="button" size="sm" variant={state === value ? "default" : "outline"}
               aria-pressed={state === value} onClick={() => change({ state: value, waiting: false })}
@@ -218,15 +235,20 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
         </div>
         {state === "open" && (
           <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm">
-            <Switch checked={waiting} onChange={(on) => change({ waiting: on })} label="Waiting for you only" />
-            <span>Waiting for you only{counts && ` (${counts.waiting_user})`}</span>
+            <Switch checked={waiting} onChange={(on) => change({ waiting: on })} label={tx("仅看待你回复", "Waiting for you only")} />
+            <span>
+              {tx(
+                `仅看待你回复${counts ? `（${counts.waiting_user}）` : ""}`,
+                `Waiting for you only${counts ? ` (${counts.waiting_user})` : ""}`,
+              )}
+            </span>
           </label>
         )}
         <label className="flex min-w-40 flex-col gap-1">
-          <span className={LABEL}>Project</span>
+          <span className={LABEL}>{tx("项目", "Project")}</span>
           <select value={project} onChange={(e) => change({ project: e.target.value })}
             className={cn(SELECT, "min-h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
-            <option value="">All projects</option>
+            <option value="">{tx("全部项目", "All projects")}</option>
             {(projects ?? []).map((p) => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
           </select>
         </label>
@@ -234,32 +256,32 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
 
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive [overflow-wrap:anywhere]">
-          <span>Cannot load gates ({error})</span>
+          <span>{tx(`无法加载门禁（${error}）`, `Cannot load gates (${error})`)}</span>
           <Button type="button" variant="outline" size="sm" className="min-h-11" onClick={() => {
             // Only this request omits the saved boundary; commit its replacement on success.
             void read("retry", true);
           }}>
-            Retry
+            {tx("重试", "Retry")}
           </Button>
         </div>
       )}
 
       {!data && !error && (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Loading gates…
+          <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> {tx("正在加载门禁…", "Loading gates…")}
         </p>
       )}
       {data && rows.length === 0 && !error && (
         <p className="text-sm text-muted-foreground">
-          {state === "open" && waiting ? "No gate waits for you." : EMPTY[state]}
+          {state === "open" && waiting ? tx("暂无待你回复的门禁。", "No gate waits for you.") : emptyText(state, tx)}
         </p>
       )}
       {rows.length > 0 && (
         <div className="space-y-2">
           <div aria-hidden="true"
             className={cn("hidden gap-x-4 px-4 text-xs font-medium text-muted-foreground xl:grid", COLUMNS)}>
-            <span>Task</span><span>Topic</span><span>State</span><span>Opened</span>
-            <span>Last message</span><span>Questions</span><span>Actions</span>
+            <span>{tx("任务", "Task")}</span><span>{tx("议题", "Topic")}</span><span>{tx("状态", "State")}</span><span>{tx("开启时间", "Opened")}</span>
+            <span>{tx("最新消息", "Last message")}</span><span>{tx("待答问题", "Questions")}</span><span>{tx("操作", "Actions")}</span>
           </div>
           <ul className="space-y-2">
           {rows.map((row) => (
@@ -273,7 +295,7 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
       )}
       {data?.has_more && (
         <Button type="button" variant="outline" className="min-h-11" onClick={() => void read("more", true)}>
-          Show more
+          {tx("加载更多", "Show more")}
         </Button>
       )}
     </div>

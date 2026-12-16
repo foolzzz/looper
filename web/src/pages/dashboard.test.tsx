@@ -806,4 +806,108 @@ describe("Dashboard waiting gates", () => {
     expect(section()!.textContent).toContain("Fresh topic");
     expect(section()!.textContent).not.toContain("Stale topic");
   });
+
+  it("renders full Simplified Chinese Dashboard copy when looper.locale is zh", async () => {
+    window.localStorage.setItem("looper.locale", "zh");
+    overview.tasks = {
+      needs_you: 1, in_progress: 2, ready: 3, attention: 1, completed: 4, cancelled: 1, other: 0, total: 12, other_statuses: {},
+    };
+    overview.processes = [
+      proc({ agent_id: "manager", role: "manager", name: "Manager", task_id: null, task_name: null, project_id: null, project_name: null, step: null, instruction: null }),
+      proc({ agent_id: "planner-a", role: "planner", name: null }),
+      proc({ agent_id: "worker-a", role: "worker", name: null }),
+      proc({ agent_id: "reviewer-a", role: "reviewer", name: null, state: "waiting", tpm: null, pid: null }),
+    ];
+    overview.agents.managers = [
+      { agent_id: "manager", name: "Manager", state: "busy" },
+      { agent_id: "manager-idle", name: "巡检助手", state: "idle" },
+    ];
+    overview.projects = [{
+      project_id: "p1", name: "核心服务",
+      tasks: { running: 2, ready: 1 }, workers: { running: 1, waiting: 1 }, reviewers: { running: 0, waiting: 0 },
+    }];
+    overview.idle_projects = 2;
+    overview.health = {
+      unhealthy: [{ name: "bus", state: "crash_looping", up: true, restart_count: 2, next_restart_at: null, last_crash_at: null }],
+    };
+    overview.schedules = {
+      total: 3, enabled: 2,
+      next: [{ schedule_id: "s1", project_id: "p1", project_name: "核心服务", name: "每日巡检", next_fire_at: "2026-10-20T12:00:00Z", timezone: "UTC" }],
+      failing: [{
+        schedule_id: "s2", project_id: "p1", project_name: "核心服务", name: "异常任务", timezone: "UTC",
+        consecutive_failures: 2, failures_since: "2026-10-20T09:00:00Z", last_status: "timed_out",
+      }],
+      skipped_today: { skipped_gate: 1, skipped_overlap: 2, skipped_missed: 0, skipped_budget: 0, skipped_busy: 1 },
+    } as unknown as Overview["schedules"];
+    overview.spend_today = { since: "2026-10-20T00:00:00Z", provider_priced_usd: 1.5, equivalent_usd: 2.25, runs: 5, running: 0, unpriced_runs: 1 };
+    details = [task("a", [gate("g1")])];
+    await show();
+
+    const text = container.textContent ?? "";
+    expect(container.querySelector("h1")?.textContent).toBe("概览");
+    for (const zh of [
+      "当前系统运行全景",
+      "bus 持续崩溃。",
+      "已连续重启 2 次。",
+      "待你处理", "进行中", "就绪", "需关注", "已完成", "已取消",
+      "运行中的智能体", "3 个运行中 · 1 个等待中",
+      "数字员工", "规划器", "执行器", "评审器", "等待中", "空闲：巡检助手",
+      "按项目运行负载", "另有 2 个空闲项目",
+      "定时任务", "已启用 2 / 3", "即将执行", "异常任务", "今日跳过", "连续失败 2 次", "已超时", "无新内容", "上一轮仍在运行", "数字员工忙碌",
+      "今日花费", "按量计费", "订阅折算", "未计价运行：1 次",
+      "打开讨论", "发送",
+    ]) {
+      expect(text).toContain(zh);
+    }
+    expect(text).not.toContain("Dashboard");
+    expect(text).not.toContain("Agents running now");
+    expect(text).not.toContain("Today's spend");
+    expect(text).not.toContain("Running by project");
+    expect(text).not.toContain("No failing schedules");
+  });
+
+  it("renders full English Dashboard copy when looper.locale is en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    overview.tasks = {
+      needs_you: 1, in_progress: 2, ready: 3, attention: 1, completed: 4, cancelled: 1, other: 0, total: 12, other_statuses: {},
+    };
+    overview.spend_today = { since: "2026-10-20T00:00:00Z", provider_priced_usd: 1.5, equivalent_usd: 2.25, runs: 5, running: 0, unpriced_runs: 0 };
+    details = [task("a", [gate("g1")])];
+    await show();
+
+    const text = container.textContent ?? "";
+    expect(container.querySelector("h1")?.textContent).toBe("Dashboard");
+    for (const en of [
+      "What is happening now",
+      "All components healthy",
+      "Needs you", "In progress", "Ready", "Needs attention", "Completed", "Cancelled",
+      "Waiting for you",
+      "Agents running now",
+      "Running by project",
+      "Today's spend", "provider-priced", "subscription equivalent",
+      "Open the discussion",
+    ]) {
+      expect(text).toContain(en);
+    }
+    expect(text).not.toMatch(/[\u4e00-\u9fff]/);
+  });
+
+  it("resolves unset looper.locale from navigator.language (zh-CN -> zh, en-US -> en)", async () => {
+    window.localStorage.removeItem("looper.locale");
+    const original = Object.getOwnPropertyDescriptor(Navigator.prototype, "language")
+      ?? Object.getOwnPropertyDescriptor(navigator, "language");
+    try {
+      Object.defineProperty(navigator, "language", { configurable: true, value: "zh-CN" });
+      await show();
+      expect(container.querySelector("h1")?.textContent).toBe("概览");
+
+      await act(async () => root.unmount());
+      root = createRoot(container);
+      Object.defineProperty(navigator, "language", { configurable: true, value: "en-US" });
+      await show();
+      expect(container.querySelector("h1")?.textContent).toBe("Dashboard");
+    } finally {
+      if (original) Object.defineProperty(navigator, "language", original);
+    }
+  });
 });

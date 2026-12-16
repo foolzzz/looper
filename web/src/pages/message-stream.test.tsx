@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageStreamPage } from "@/pages/message-stream";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 import {
   configureMessageStream, fetchMessageStream, fetchMessageStreamRuns, fetchMessageStreamChats,
   setMessageStreamChat, previewMessageStreamDeletion, deleteMessageStream, triageWhy,
@@ -43,6 +44,7 @@ describe("MessageStreamPage", () => {
   let container: HTMLDivElement;
   let root: Root;
   beforeEach(() => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     vi.useFakeTimers();
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     vi.setSystemTime(new Date("2026-11-18T12:00:00Z"));
@@ -59,6 +61,7 @@ describe("MessageStreamPage", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     vi.useRealTimers();
   });
   const show = async () => {
@@ -112,7 +115,7 @@ describe("MessageStreamPage", () => {
     vi.mocked(getMessageCollection).mockRejectedValue(new Error("synthetic unavailable"));
     await show();
     expect(getMessageCollection).toHaveBeenCalledWith("lark-user", expect.any(AbortSignal));
-    expect(container.textContent).toContain("运行时间规则和完整性见采集与对账面板");
+    expect(container.textContent).toContain("collection and reconciliation panel");
     expect(container.textContent).not.toContain("every pass on");
     expect(container.textContent).not.toContain("/srv/collector");
   });
@@ -144,7 +147,7 @@ describe("MessageStreamPage", () => {
     act(() => root.unmount());
     root = createRoot(container);
     await show();
-    const tab = [...container.querySelectorAll('[role="tab"]')].find((item) => item.textContent === "线索")!;
+    const tab = [...container.querySelectorAll('[role="tab"]')].find((item) => item.textContent === "Leads")!;
     expect(tab).toBeTruthy();
     await act(async () => { (tab as HTMLButtonElement).click(); });
     expect(container.textContent).toContain("来自飞书消息，未经确认；只当线索，不当权威。");
@@ -308,16 +311,16 @@ describe("MessageStreamPage", () => {
     });
     await show();
     expect(container.textContent).toContain("1,234");
-    const form = container.querySelector<HTMLFormElement>('form[aria-label="为什么没告诉我"]')!;
+    const form = container.querySelector<HTMLFormElement>('form[aria-label="Why wasn\'t I notified?"]')!;
     await change("#why-message", "om_synthetic");
     await act(async () => { form.requestSubmit(); });
     expect(triageWhy).toHaveBeenCalledWith("om_synthetic");
     const text = container.textContent ?? "";
-    expect(text).toContain("有事件引用（重要）");
+    expect(text).toContain("Cited by an event (important)");
     expect(text).toContain("E-7");
     expect(text).toContain("synthetic-reason-delta");
-    expect(text).toContain("模型给出");
-    expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain("模型给出");
+    expect(text).toContain("From model");
+    expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain("From model");
     expect(text).toContain("not handed to the Manager yet (that step is not built)");
     vi.mocked(triageWhy).mockRejectedValueOnce(new Error("the read failed"));
     await act(async () => { form.requestSubmit(); });
@@ -331,15 +334,15 @@ describe("MessageStreamPage", () => {
       case: "event", event_id: "E-8", category: "digest", reason: "代码保底", reason_kind: "raised",
     });
     await show();
-    const form = container.querySelector<HTMLFormElement>('form[aria-label="为什么没告诉我"]')!;
+    const form = container.querySelector<HTMLFormElement>('form[aria-label="Why wasn\'t I notified?"]')!;
     await change("#why-message", "om_raised");
     await act(async () => { form.requestSubmit(); });
     const live = container.querySelector('[aria-live="polite"]');
-    expect(live?.textContent).toContain("理由来源");
-    expect(live?.textContent).toContain("代码调高");
+    expect(live?.textContent).toContain("Reason source");
+    expect(live?.textContent).toContain("Raised by code");
     expect(live?.textContent).toContain("代码保底");
-    expect(live?.textContent).toContain("有事件引用（进摘要）");
-    expect(live?.textContent).not.toContain("模型给出");
+    expect(live?.textContent).toContain("Cited by an event (digest)");
+    expect(live?.textContent).not.toContain("From model");
   });
 
   it("keeps the existing page region when reading is off", async () => {
@@ -349,13 +352,13 @@ describe("MessageStreamPage", () => {
     const copy = container.cloneNode(true) as HTMLElement;
     copy.querySelector("#why-title")?.closest("section")?.remove();
     const region = (copy.textContent ?? "").replace(/\s+/g, " ").trim();
-    expect(why?.textContent).toContain("为什么没告诉我");
+    expect(why?.textContent).toContain("Why wasn't I notified?");
     for (const line of [
       "Message stream", "Not reading", "Nothing is being read. What was stored stays.", "Mode: off",
       "Messages stored", "1,234", "56 in the last hour", "Chats", "No chats found.",
       "Delete stored messages", "Recent passes", "No pass has run yet.",
     ]) expect(region).toContain(line);
-    expect(region).not.toContain("为什么没告诉我");
+    expect(region).not.toContain("Why wasn't I notified?");
     // textContent inserts no space between adjacent elements. This is that collapsed region.
     expect(region).toBe([
       "Message stream",
@@ -380,6 +383,42 @@ describe("MessageStreamPage", () => {
       "Review deletion",
       "Recent passes", "No pass has run yet.",
     ].join(""));
+  });
+
+  it("switches all UI copy between zh and en locales reactively", async () => {
+    vi.mocked(fetchMessageStream).mockResolvedValue({ sources: [source()] });
+    vi.mocked(leadsSettingsGet).mockResolvedValue({ enabled: true, valid_days: 14, subscriptions: [] });
+    vi.mocked(triageWhy).mockResolvedValue({
+      case: "event", event_id: "E-9", category: "important", reason: "priority match", reason_kind: "model",
+    });
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+    await show();
+    expect(container.textContent).toContain("消息流");
+    expect(container.textContent).toContain("健康");
+    expect(container.textContent).toContain("读取中");
+    expect(container.textContent).toContain("已存储消息");
+    expect(container.textContent).toContain("删除已存储消息");
+    expect(container.textContent).toContain("最近采集轮次");
+    expect(container.textContent).toContain("为什么没告诉我");
+    expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual(["消息", "线索"]);
+    const zhForm = container.querySelector<HTMLFormElement>('form[aria-label="为什么没告诉我"]')!;
+    await change("#why-message", "om_zh");
+    await act(async () => { zhForm.requestSubmit(); });
+    expect(container.textContent).toContain("有事件引用（重要）");
+    expect(container.textContent).toContain("模型给出");
+
+    await act(async () => { applyLocale("en"); });
+    expect(container.textContent).toContain("Message stream");
+    expect(container.textContent).toContain("Healthy");
+    expect(container.textContent).toContain("Reading");
+    expect(container.textContent).toContain("Messages stored");
+    expect(container.textContent).toContain("Delete stored messages");
+    expect(container.textContent).toContain("Recent passes");
+    expect(container.textContent).toContain("Why wasn't I notified?");
+    expect(container.textContent).toContain("Cited by an event (important)");
+    expect(container.textContent).toContain("From model");
+    expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual(["Messages", "Leads"]);
+    expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
   });
 
 });

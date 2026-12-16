@@ -67,7 +67,7 @@ describe("Sidebar global navigation", () => {
   it("shows Work 工作台 and 数字员工 in primary nav while keeping Settings, theme switcher, and version", async () => {
     await render();
     const buttons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
-    const labels = buttons.map((b) => b.textContent?.trim() ?? "");
+    const labels = buttons.map((b) => (b.textContent ?? "").replace(/\d+\+?$/, "").trim());
     expect(labels).toEqual(["Work 工作台", "数字员工"]);
     expect(host.querySelector('section[aria-label="Projects"]')).toBeNull();
     act(() => buttons[0].click());
@@ -84,6 +84,29 @@ describe("Sidebar global navigation", () => {
     const buttons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
     expect(buttons[0].getAttribute("aria-current")).toBeNull();
     expect(buttons[1].getAttribute("aria-current")).toBe("page");
+  });
+
+  it("shows waiting gates badge on Work 工作台 with singular/plural labels and 99+ cap", async () => {
+    await render();
+    expect(host.querySelector('[aria-label="2 gates waiting for you"]')?.textContent).toBe("2");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(1));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label="1 gate waiting for you"]')?.textContent).toBe("1");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(150));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label="150 gates waiting for you"]')?.textContent).toBe("99+");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(0));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label*="waiting for you"]')).toBeNull();
   });
 
   it.each(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"] as const)(
@@ -173,6 +196,7 @@ describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
     expect(navButtons[0].getAttribute("title")).toBe("Work 工作台");
     expect(navButtons[0].getAttribute("aria-label")).toBe("Work 工作台");
     expect(navButtons[0].querySelector("span")?.className).toContain("lg:hidden");
+    expect(navButtons[0].querySelector('[aria-label="2 gates waiting for you"]')?.className).toContain("lg:absolute");
     expect(navButtons[1].getAttribute("title")).toBe("数字员工");
     expect(navButtons[1].getAttribute("aria-label")).toBe("数字员工");
     expect(navButtons[1].querySelector("span")?.className).toContain("lg:hidden");
@@ -334,10 +358,11 @@ describe("Sidebar locale switcher", () => {
     await act(async () => { enBtn.click(); });
     expect(window.localStorage.getItem("looper.locale")).toBe("en");
     expect(enBtn.getAttribute("aria-pressed")).toBe("true");
-    expect([...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) => b.textContent?.trim())).toEqual([
-      "Work",
-      "Digital Employee",
-    ]);
+    expect(
+      [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) =>
+        (b.textContent ?? "").replace(/\d+\+?$/, "").trim(),
+      ),
+    ).toEqual(["Work", "Digital Employee"]);
     expect(host.querySelector('button[data-sidebar-collapse]')?.getAttribute("aria-label")).toBe("Collapse sidebar");
     expect(host.querySelector('nav[aria-label="Settings"] > button')?.textContent).toContain("Settings");
     expect(host.querySelector('button[aria-label="Close navigation"]')).not.toBeNull();
@@ -350,10 +375,11 @@ describe("Sidebar locale switcher", () => {
     await act(async () => { zhBtn.click(); });
     expect(window.localStorage.getItem("looper.locale")).toBe("zh");
     expect(zhBtn.getAttribute("aria-pressed")).toBe("true");
-    expect([...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) => b.textContent?.trim())).toEqual([
-      "工作台",
-      "数字员工",
-    ]);
+    expect(
+      [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) =>
+        (b.textContent ?? "").replace(/\d+\+?$/, "").trim(),
+      ),
+    ).toEqual(["工作台", "数字员工"]);
     expect(host.querySelector('button[data-sidebar-collapse]')?.getAttribute("aria-label")).toBe("收起侧栏");
     expect(host.querySelector('nav[aria-label="设置"] > button')?.textContent).toContain("设置");
     expect(host.querySelector('button[aria-label="关闭导航"]')).not.toBeNull();

@@ -13,12 +13,14 @@ import {
   Monitor,
   X,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
 import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
+import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
 import { workSelection, workSubFromHash } from "@/lib/work";
 
@@ -164,6 +166,7 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", onKey);
   }, [hidden, toggleCollapsed]);
 
+  const waitingGates = useWaitingGates();
   const [version, setVersion] = useState<string | null>(null);
   const [, setHashTick] = useState(0);
   useEffect(() => {
@@ -186,6 +189,9 @@ export function Sidebar({
   const workNavLabel = explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台";
   const employeeNavLabel = tx("数字员工", "Digital Employee");
   const employeeHubActive = activePage === "work" && isEmployeeHubHash();
+  const cornerBadge = collapsed
+    ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
+    : undefined;
 
   const isNavItemActive = (page: Page) =>
     page === "work" ? isWorkFamilyPage(activePage) && !employeeHubActive : activePage === page;
@@ -294,6 +300,15 @@ export function Sidebar({
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{label}</span>
+                {page === "work" && waitingGates !== null && waitingGates > 0 && (
+                  <Badge
+                    variant="warning"
+                    aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
+                    className={cn("ml-auto tabular-nums", cornerBadge)}
+                  >
+                    {waitingGates > 99 ? "99+" : waitingGates}
+                  </Badge>
+                )}
               </button>
             );
           })}
