@@ -73,21 +73,25 @@ public struct PushNotificationDecisionRouter: Sendable {
 
         do {
             switch decision {
-            case .approveGate(let taskId, let gate, _, _):
+            case .approveGate(let taskId, let gate, _, _, let agendaItem):
+                let cleanedAgenda = agendaItem?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedAgenda = (cleanedAgenda?.isEmpty == false) ? cleanedAgenda : nil
                 _ = try await client.replyGate(
                     taskId: taskId,
                     gate: gate,
                     text: "Approved from lock screen",
-                    agendaItem: nil,
-                    option: "approve"
+                    agendaItem: resolvedAgenda,
+                    option: resolvedAgenda != nil ? "approve" : nil
                 )
-            case .rejectGate(let taskId, let gate, _, _):
+            case .rejectGate(let taskId, let gate, _, _, let agendaItem):
+                let cleanedAgenda = agendaItem?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedAgenda = (cleanedAgenda?.isEmpty == false) ? cleanedAgenda : nil
                 _ = try await client.replyGate(
                     taskId: taskId,
                     gate: gate,
                     text: "Rejected from lock screen",
-                    agendaItem: nil,
-                    option: "reject"
+                    agendaItem: resolvedAgenda,
+                    option: resolvedAgenda != nil ? "reject" : nil
                 )
             case .approveDesktopOnce(let id, let kind, let bindingHash, _):
                 _ = try await client.approveDesktopApproval(

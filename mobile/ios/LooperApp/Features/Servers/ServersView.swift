@@ -304,7 +304,7 @@ struct ServersView: View {
                             }
                             .pickerStyle(.segmented)
 
-                            if newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("https://") {
+                            if !newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http://") {
                                 TextField("Optional TLS SHA-256 Pin (64 hex chars)", text: $newEndpointPinText)
                                     .font(.caption.monospaced())
                                     .textInputAutocapitalization(.never)
@@ -323,7 +323,7 @@ struct ServersView: View {
                             }
                         }
                     } footer: {
-                        Text("On Wi-Fi, Looper probes Direct LAN endpoints first (800 ms) and falls back to Direct HTTPS or Relay. On Cellular, LAN endpoints are skipped automatically.")
+                        Text("On Wi-Fi, Looper probes Direct LAN endpoints first (3.5 s) and falls back to Direct HTTPS or Relay. On Cellular, LAN endpoints are skipped automatically.")
                     }
                 }
 
@@ -442,14 +442,14 @@ struct ServersView: View {
 
     private func addEndpoint(to serverId: UUID) {
         let trimmed = newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed) else {
-            pairingError = "Please enter a valid server URL."
-            return
-        }
         let trimmedPin = newEndpointPinText.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
+            let normalizedURL = try ServerProfile.validateAndNormalizeURL(
+                trimmed,
+                preferHTTPS: !trimmedPin.isEmpty
+            )
             let endpoint = try ServerEndpoint(
-                url: url,
+                url: normalizedURL,
                 kind: newEndpointKindSelection.endpointKind,
                 pinnedCertSHA256: trimmedPin.isEmpty ? nil : trimmedPin
             )
@@ -599,6 +599,7 @@ private struct ManualPairingSheet: View {
                                 if nameText.isEmpty {
                                     nameText = service.name
                                 }
+                                pinnedCertText = service.certFingerprintHint ?? ""
                                 LooperHaptics.impactLight()
                                 if mode == .pairingCode {
                                     isCodeFocused = true
@@ -736,13 +737,13 @@ private struct ManualPairingSheet: View {
                 if !trimmedRaw.isEmpty {
                     uri = try PairingURI.parse(trimmedRaw)
                 } else {
-                    guard let url = URL(string: serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                        validationError = "Please enter a valid server URL."
-                        return
-                    }
                     let trimmedPin = pinnedCertText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let normalizedURL = try ServerProfile.validateAndNormalizeURL(
+                        serverURLText,
+                        preferHTTPS: !trimmedPin.isEmpty
+                    )
                     uri = try PairingURI(
-                        serverURL: url,
+                        serverURL: normalizedURL,
                         code: codeText,
                         suggestedName: nameText,
                         pinnedCertSHA256: trimmedPin.isEmpty ? nil : trimmedPin
@@ -764,12 +765,13 @@ private struct ManualPairingSheet: View {
             }
         } else {
             let trimmedURL = serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: trimmedURL) else {
-                validationError = "Please enter a valid server URL."
-                return
-            }
+            let trimmedPin = pinnedCertText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let url: URL
             do {
-                _ = try ServerProfile.validateAndNormalizeURL(url)
+                url = try ServerProfile.validateAndNormalizeURL(
+                    trimmedURL,
+                    preferHTTPS: !trimmedPin.isEmpty
+                )
             } catch {
                 validationError = error.localizedDescription
                 return
@@ -784,12 +786,8 @@ private struct ManualPairingSheet: View {
             var alternates: [URL] = []
             let trimmedFallback = fallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFallback.isEmpty {
-                guard let fallbackURL = URL(string: trimmedFallback) else {
-                    validationError = "Fallback URL is invalid."
-                    return
-                }
                 do {
-                    alternates.append(try ServerProfile.validateAndNormalizeURL(fallbackURL))
+                    alternates.append(try ServerProfile.validateAndNormalizeURL(trimmedFallback))
                 } catch {
                     validationError = error.localizedDescription
                     return
@@ -797,7 +795,6 @@ private struct ManualPairingSheet: View {
             }
 
             let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedPin = pinnedCertText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedPin.isEmpty {
                 do {
                     _ = try ServerEndpoint.normalizeCertSHA256(trimmedPin)

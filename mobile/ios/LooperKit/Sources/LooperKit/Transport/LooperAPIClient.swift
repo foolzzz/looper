@@ -16,6 +16,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case unauthorized
     case invalidPairingCode(String)
     case httpsRequired(String)
+    case privateLanHttpDisabled
     case deviceReadOnly(String)
     case forbidden(code: String, message: String)
     case tunnelOffline(slug: String?)
@@ -44,7 +45,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
 
     public var isFatalAuthError: Bool {
         switch self {
-        case .unauthorized, .missingToken, .httpsRequired, .deviceReadOnly, .forbidden:
+        case .unauthorized, .missingToken, .httpsRequired, .privateLanHttpDisabled, .deviceReadOnly, .forbidden:
             return true
         default:
             return false
@@ -55,7 +56,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     /// that must never be masked by endpoint failover.
     public var isAuthOrPolicyError: Bool {
         switch self {
-        case .unauthorized, .missingToken, .invalidPairingCode, .httpsRequired, .deviceReadOnly, .forbidden:
+        case .unauthorized, .missingToken, .invalidPairingCode, .httpsRequired, .privateLanHttpDisabled, .deviceReadOnly, .forbidden:
             return true
         default:
             return false
@@ -86,6 +87,8 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
                 : message
         case .httpsRequired(let message):
             return message.isEmpty ? "HTTPS is required to connect to a remote Looper instance." : message
+        case .privateLanHttpDisabled:
+            return "Plaintext LAN HTTP is disabled on your Looper host. Enable 'Allow Private LAN HTTP' in Settings → Mobile Devices, or enable self-signed TLS."
         case .deviceReadOnly(let message):
             return message.isEmpty ? "This device is paired with read-only access." : message
         case .forbidden(_, let message):
@@ -508,14 +511,51 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         )
     }
 
+    /// Probes reachability with lightweight `GET /api/mobile/ping` first; if the server returns 404
+    /// (older Looper host without `/api/mobile/ping`), falls back seamlessly to `GET /api/mobile/bootstrap`.
+    /// Returns `nil` when `/api/mobile/ping` succeeded, or the fallback `BootstrapSnapshot` when 404 fallback ran.
+    public func probeEndpoint(
+        at baseURL: URL,
+        bearerToken: String,
+        pinnedCertSHA256: String?,
+        timeout: TimeInterval? = nil
+    ) async throws -> BootstrapSnapshot? {
+        let normalized = try ServerProfile.validateAndNormalizeURL(baseURL)
+        let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw LooperAPIError.missingToken
+        }
+        var request = URLRequest(url: ServerProfile.endpointURL(baseURL: normalized, path: "/api/mobile/ping"))
+        request.httpMethod = "GET"
+        if let timeout, timeout > 0 {
+            request.timeoutInterval = timeout
+        }
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, http) = try await performRaw(request, pinnedCertSHA256: pinnedCertSHA256)
+            try await checkStatus(http, data: data, isAuthenticated: true)
+            return nil
+        } catch let error as LooperAPIError where Self.isNotFoundError(error) {
+            return try await fetchBootstrap(
+                at: normalized,
+                bearerToken: trimmedToken,
+                pinnedCertSHA256: pinnedCertSHA256,
+                timeout: timeout
+            )
+        }
+    }
+
     /// Probes `profile.endpoints` with direct-first routing on the current network interface.
     public func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot) {
         let resolved = try await resolveReachableEndpoint(for: profile, networkInterface: .wifi)
         return (resolved.endpoint.url, resolved.snapshot)
     }
 
-    /// Probes `profile.endpoints` using `ConnectionManager` (direct LAN first with 800ms timeout on Wi-Fi,
-    /// skipping LAN on cellular 5G, failing over on transport errors and `503 tunnel_offline`, never swallowing 401/403).
+    /// Probes `profile.endpoints` using `ConnectionManager` (lightweight `/api/mobile/ping` probe with
+    /// 404 fallback to `/api/mobile/bootstrap`, 3.5s LAN timeout on Wi-Fi, skipping LAN on cellular 5G,
+    /// failing over on transport errors and `503 tunnel_offline`, never swallowing 401/403), then fetches
+    /// the full `BootstrapSnapshot` once from the fastest reachable endpoint.
     public func resolveReachableEndpoint(
         for profile: ServerProfile,
         networkInterface: NetworkInterfaceClass
@@ -524,17 +564,28 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             throw LooperAPIError.missingToken
         }
 
-        return try await connectionManager.resolveReachableEndpoint(
+        let resolved = try await connectionManager.resolveReachableEndpoint(
             for: profile,
             network: networkInterface
         ) { endpoint, timeout in
-            try await self.fetchBootstrap(
+            try await self.probeEndpoint(
                 at: endpoint.url,
                 bearerToken: token,
                 pinnedCertSHA256: endpoint.pinnedCertSHA256,
                 timeout: timeout
             )
         }
+
+        if let fallbackBootstrap = resolved.snapshot {
+            return (resolved.endpoint, fallbackBootstrap)
+        }
+        let snapshot = try await fetchBootstrap(
+            at: resolved.endpoint.url,
+            bearerToken: token,
+            pinnedCertSHA256: resolved.endpoint.pinnedCertSHA256,
+            timeout: connectionManager.remoteProbeTimeoutSeconds
+        )
+        return (resolved.endpoint, snapshot)
     }
 
     public func registerPushToken(_ registration: PushTokenRegistration) async throws {
@@ -893,7 +944,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         let safeAction = allowed.contains(action) ? action : "stop"
         let request = try authenticatedRequest(
             method: "POST",
-            path: "/api/v1/task_control/\(safeAction)",
+            path: "/api/v1/ops/task_control/\(safeAction)",
             body: Payload(task_id: taskId)
         )
         _ = try await executeAllowingEmpty(request)
@@ -1062,23 +1113,13 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     }
 
     public func listSchedules() async throws -> [ScheduleItem] {
-        let primary = try authenticatedRequest(
+        let request = try authenticatedRequest(
             method: "POST",
-            path: "/api/v1/schedules/list",
+            path: "/api/v1/schedule_admin/list",
             body: EmptyResult()
         )
-        do {
-            let response = try await execute(primary, expecting: SchedulesListResponse.self)
-            return response.schedules
-        } catch let error as LooperAPIError where Self.isNotFoundError(error) {
-            let adminFallback = try authenticatedRequest(
-                method: "POST",
-                path: "/api/v1/schedule_admin/list",
-                body: EmptyResult()
-            )
-            let response = try await execute(adminFallback, expecting: SchedulesListResponse.self)
-            return response.schedules
-        }
+        let response = try await execute(request, expecting: SchedulesListResponse.self)
+        return response.schedules
     }
 
     public func listWebhooks() async throws -> [WebhookEndpointItem] {
@@ -1544,6 +1585,8 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         }
 
         switch primaryKey {
+        case "private_lan_http_disabled":
+            return .privateLanHttpDisabled
         case "https_required":
             return .httpsRequired(resolvedMessage(for: "https_required"))
         case "device_read_only":
@@ -1553,6 +1596,9 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case "unauthorized":
             return .unauthorized
         case "forbidden", "blocked":
+            if code == "private_lan_http_disabled" {
+                return .privateLanHttpDisabled
+            }
             if code == "https_required" {
                 return .httpsRequired(resolvedMessage(for: "https_required"))
             }
@@ -1561,6 +1607,9 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             }
             return .forbidden(code: code, message: message)
         default:
+            if code == "private_lan_http_disabled" {
+                return .privateLanHttpDisabled
+            }
             if code == "https_required" {
                 return .httpsRequired(resolvedMessage(for: "https_required"))
             }
@@ -1585,7 +1634,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
 
     // MARK: - SSE Reply Mapping
 
-    private static func mapManagerReplyEvent(_ sseEvent: SSEEvent) -> ManagerReplyEvent? {
+    static func mapManagerReplyEvent(_ sseEvent: SSEEvent) -> ManagerReplyEvent? {
         struct DeltaDTO: Decodable { let text: String }
         struct FinalResponseDTO: Decodable { let message: String? }
         struct FinalDTO: Decodable {
@@ -1606,6 +1655,28 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             let name: String
             let is_error: Bool?
         }
+        struct SystemOrTaskEventDTO: Decodable {
+            let type: String?
+            let kind: String?
+            let event: String?
+            let status: String?
+            let outcome: String?
+            let text: String?
+            let message: String?
+            let error: String?
+            let reason: String?
+            let summary: String?
+            let label: String?
+        }
+
+        func firstNonEmpty(_ candidates: String?...) -> String? {
+            for candidate in candidates {
+                if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            return nil
+        }
 
         switch sseEvent.event {
         case "answer.delta", "delta":
@@ -1624,6 +1695,35 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case "agent.tool":
             guard let dto = try? sseEvent.decodeJSON(ToolDTO.self) else { return nil }
             return .tool(name: dto.name, isError: dto.is_error ?? false)
+        case "system.event":
+            let dto = try? sseEvent.decodeJSON(SystemOrTaskEventDTO.self)
+            let kind = (firstNonEmpty(dto?.kind, dto?.type, dto?.event, dto?.status) ?? "").lowercased()
+            let outcome = dto?.outcome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let visibleText = firstNonEmpty(dto?.text, dto?.message, dto?.error, dto?.reason, dto?.summary, dto?.label)
+            if kind == "refused" || outcome == "refused" {
+                return .final(text: visibleText ?? "Request refused.", outcome: "refused")
+            }
+            if kind == "error" || kind == "failed" || kind == "rejected" || dto?.error != nil {
+                let effectiveOutcome = outcome ?? (kind.isEmpty ? "error" : kind)
+                return .final(text: visibleText ?? "System error: \(effectiveOutcome)", outcome: effectiveOutcome)
+            }
+            let fallbackText = visibleText ?? (!kind.isEmpty ? kind : firstNonEmpty(sseEvent.data))
+            guard let fallbackText else { return nil }
+            return .phase(label: fallbackText, activity: kind.isEmpty ? "system" : kind, tool: nil)
+        case "task.event":
+            let dto = try? sseEvent.decodeJSON(SystemOrTaskEventDTO.self)
+            let kind = (firstNonEmpty(dto?.kind, dto?.type, dto?.event, dto?.status) ?? "").lowercased()
+            let outcome = dto?.outcome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let visibleText = firstNonEmpty(dto?.text, dto?.message, dto?.error, dto?.reason, dto?.summary, dto?.label)
+            if kind == "refused" || outcome == "refused" {
+                return .final(text: visibleText ?? "Task refused.", outcome: "refused")
+            }
+            if kind == "error" || kind == "failed" || dto?.error != nil {
+                return .phase(label: visibleText ?? "Task error (\(kind.isEmpty ? "failed" : kind))", activity: "error", tool: nil)
+            }
+            let fallbackText = visibleText ?? (!kind.isEmpty ? kind : firstNonEmpty(sseEvent.data))
+            guard let fallbackText else { return nil }
+            return .phase(label: fallbackText, activity: kind.isEmpty ? "task" : kind, tool: nil)
         case "heartbeat":
             return .heartbeat
         default:
