@@ -128,10 +128,13 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workAttention({ ...base, status: "pending" })).toBe("waiting");
   });
 
-  it("maps messages, memory, and intents hashes into embedded Work views", () => {
+  it("maps messages, memory, intents, and employee hashes into embedded Work views", () => {
     expect(workSubFromHash("#messages?collection=all")).toBe("view/messages?collection=all");
     expect(workSubFromHash("#memory/cand-1")).toBe("view/memory/cand-1");
     expect(workSubFromHash("#intents")).toBe("view/intents");
+    expect(workSubFromHash("#employee")).toBe("view/employee");
+    expect(workSubFromHash("#work/view/employee")).toBe("view/employee");
+    expect(workViewSub("employee")).toBe("view/employee");
     expect(workSelection("view/messages?collection=all")).toEqual({
       kind: "view",
       page: "messages",
@@ -147,6 +150,12 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workSelection("view/intents")).toEqual({
       kind: "view",
       page: "intents",
+      sub: "",
+      query: "",
+    });
+    expect(workSelection("view/employee")).toEqual({
+      kind: "view",
+      page: "employee",
       sub: "",
       query: "",
     });

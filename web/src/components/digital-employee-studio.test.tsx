@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DigitalEmployeeStudio } from "@/components/digital-employee-studio";
 import * as api from "@/lib/api-digital-employees";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -189,6 +190,7 @@ describe("DigitalEmployeeStudio", () => {
   let root: Root;
 
   beforeEach(() => {
+    window.localStorage.clear();
     vi.clearAllMocks();
     mocked.listPlaybooks.mockResolvedValue([SAMPLE_PLAYBOOK]);
     mocked.listOwnedTriggers.mockResolvedValue([SAMPLE_TRIGGER]);
@@ -283,13 +285,14 @@ describe("DigitalEmployeeStudio", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    window.localStorage.clear();
   });
 
   const button = (text: string) =>
     Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(text))!;
   const click = (el: Element) => act(async () => (el as HTMLElement).click());
 
-  it("stays collapsed by default without triggering network calls", async () => {
+  it("stays collapsed by default without triggering network calls and translates toggle label across zh/en", async () => {
     await act(async () => {
       root.render(<DigitalEmployeeStudio managerId="manager-ops" managerName="Ops" />);
     });
@@ -300,10 +303,21 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.listCollabRequests).not.toHaveBeenCalled();
     expect(mocked.listLedgerHeartbeatHistory).not.toHaveBeenCalled();
     expect(mocked.listConnectorCredentials).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("数字员工工作台");
+
+    await act(async () => {
+      applyLocale("en");
+    });
     expect(host.textContent).toContain("Digital Employee Studio");
+
+    await act(async () => {
+      applyLocale("zh");
+    });
+    expect(host.textContent).toContain("数字员工工作台");
   });
 
-  it("loads studio tabs on expand and supports watch breaker reset, trust matrix clamp badge, templates, and tidy undo", async () => {
+  it("loads studio tabs on expand in EN locale and supports watch breaker reset, trust matrix clamp badge, templates, and tidy undo", async () => {
+    applyLocale("en");
     await act(async () => {
       root.render(<DigitalEmployeeStudio managerId="manager-ops" managerName="Ops" />);
     });
@@ -356,13 +370,13 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.listLearningProposals).not.toHaveBeenCalled();
 
     // Event Bus tab: lazy-loads inbound event log entries.
-    await click(button("事件总线 (Event Bus)"));
+    await click(button("Event Bus"));
     expect(mocked.listInboundEvents).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 50 });
     expect(host.textContent).toContain("github:org/repo#42");
     expect(host.textContent).toContain("human_takeover_paused");
 
     // Learning Proposals tab: lazy-loads proposals, renders unified diff, and approves.
-    await click(button("学习提案 (Diff 审批)"));
+    await click(button("Learning Proposals"));
     expect(mocked.listLearningProposals).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 100 });
     expect(host.textContent).toContain("Add timeout triage step");
     expect(host.textContent).toContain("+2. Check upstream timeout.");
@@ -385,7 +399,7 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.listConnectorCredentials).not.toHaveBeenCalled();
 
     // Collab & Heartbeat tab: lazy-loads collaboration & heartbeat runs, runs quiet HEARTBEAT_OK patrol, answers question.
-    await click(button("协作 & 心跳"));
+    await click(button("Collab & Heartbeat"));
     expect(mocked.listCollabRequests).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 50 });
     expect(mocked.listLedgerHeartbeatHistory).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 20 });
     expect(host.textContent).toContain("Confirm canary status");
@@ -404,7 +418,7 @@ describe("DigitalEmployeeStudio", () => {
     });
 
     // Host Connector Vault tab: lazy-loads redacted credentials and checks manager access gate.
-    await click(button("宿主凭据库"));
+    await click(button("Connector Vault"));
     expect(mocked.listConnectorCredentials).toHaveBeenCalledWith(expect.any(AbortSignal), { limit: 100 });
     expect(host.textContent).toContain("GitHub Webhook Secret");
     expect(host.textContent).toContain("whsec_ab…89");
@@ -414,5 +428,30 @@ describe("DigitalEmployeeStudio", () => {
       manager_id: "manager-ops",
     });
     expect(host.textContent).toContain("requires operator confirmation");
+  });
+
+  it("renders pure Chinese tabs, badges, and buttons in default ZH locale and translates live to EN", async () => {
+    await act(async () => {
+      root.render(<DigitalEmployeeStudio managerId="manager-ops" managerName="Ops" defaultOpen />);
+    });
+    expect(host.textContent).toContain("职责手册");
+    expect(host.textContent).toContain("实体盯防");
+    expect(host.textContent).toContain("信任矩阵");
+    expect(host.textContent).toContain("角色模板");
+    expect(host.textContent).toContain("学习提案");
+    expect(host.textContent).toContain("宿主凭据库");
+
+    await click(button("实体盯防"));
+    expect(host.textContent).toContain("3次熔断");
+    expect(host.textContent).toContain("重置熔断");
+
+    await click(button("信任矩阵"));
+    expect(host.textContent).toContain("已限制为 L1 门禁");
+
+    await act(async () => {
+      applyLocale("en");
+    });
+    expect(host.textContent).toContain("Trust Matrix");
+    expect(host.textContent).toContain("clamped to L1 Gate");
   });
 });

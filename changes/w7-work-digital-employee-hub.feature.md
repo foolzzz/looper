@@ -1,0 +1,4 @@
+### Added
+
+- **In-place Digital Employee Hub inside Work (`#work/view/employee`)**: Added a unified Digital Employee Command Center accessible directly from the Sidebar (`数字员工` / `Digital Employee`) without leaving the Work shell. Includes a Digital Employee roster selector, live status summary strip (active Playbooks, active Entity Watches, pending Learning Proposals, Proactive DND status, and Event Triage status), and a 3-tab layout covering Playbooks & Watches, Governance & Noise (with inline Event Triage controls), and Intent Rules.
+- **Bilingual Digital Employee governance & 1-click noise/backlog presets**: Localized `DigitalEmployeeStudio`, `ProactiveGovernanceCard`, and `IntentRulesSettings` across `中文` and `EN` via `useWorkLocale()`, and added 3 quick proactive governance profiles (`Quiet`, `Balanced`, `High-Alert`) plus 1-click stale attention backlog horizon preview/confirm controls (`24h+`, `72h+`, `All (1h+)`).

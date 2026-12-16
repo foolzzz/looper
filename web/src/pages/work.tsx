@@ -58,6 +58,7 @@ import { SettingsPage } from "@/pages/settings";
 import { MessageStreamPage } from "@/pages/message-stream";
 import { MemoryPage } from "@/pages/memory";
 import { IntentsPage } from "@/pages/intents";
+import { DigitalEmployeeHubPage } from "@/pages/digital-employee-hub";
 import {
   archiveManagerSession, archiveTask, awaitingTaskWorkspace, fitWorkColumns, isArchivableTaskStatus, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
@@ -89,6 +90,7 @@ const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, { zh: string; en: strin
   messages: { zh: "消息流", en: "Messages" },
   memory: { zh: "记忆", en: "Memory" },
   intents: { zh: "意图", en: "Intents" },
+  employee: { zh: "数字员工", en: "Digital Employee" },
 };
 
 function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
@@ -1414,6 +1416,9 @@ function WorkPageContent({
                   )}
                   {selection.page === "intents" && (
                     <IntentsPage />
+                  )}
+                  {selection.page === "employee" && (
+                    <DigitalEmployeeHubPage />
                   )}
                 </div>
               </>
