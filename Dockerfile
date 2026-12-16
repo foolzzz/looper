@@ -82,7 +82,7 @@ COPY --from=wheel-builder /out/looper-*.whl /out/looper-*.whl.sha256 /
 
 # --- Stage 6: extract PostgreSQL 16 client tools (pg_dump / pg_restore) ---
 # Tag: postgres:16-bookworm (multi-arch OCI index digest)
-FROM postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37 AS pg-client
+FROM postgres:19-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241 AS pg-client
 
 RUN set -eu \
     && mkdir -p /pg-export/bin /pg-export/lib \
