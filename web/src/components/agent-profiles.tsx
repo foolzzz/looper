@@ -771,17 +771,15 @@ function AgentProfileRow({ profile, registry }: { profile: AgentProfile; registr
       ref={ref}
       title={<><RowName name={profile.name} builtin={profile.builtin} />{profile.model_path === "translated" && <Badge variant="outline">via local gateway</Badge>}</>}
       actions={
-        !profile.builtin && (
-          <EditDelete
-            what={AGENT_PROFILE.name}
-            name={profile.name}
-            editing={editing}
-            busy={action.busy}
-            onEdit={() => setEditing(!editing)}
-            onDelete={remove}
-            deleteBlocked={inUse ? `in use by ${inUse}` : undefined}
-          />
-        )
+        <EditDelete
+          what={AGENT_PROFILE.name}
+          name={profile.name}
+          editing={editing}
+          busy={action.busy}
+          onEdit={profile.builtin ? undefined : () => setEditing(!editing)}
+          onDelete={remove}
+          deleteBlocked={inUse ? `in use by ${inUse}` : undefined}
+        />
       }
       below={
         <>

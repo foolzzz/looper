@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   fitWorkColumns,
+  isArchivableTaskStatus,
   WORK_LEFT_COLUMN,
   workAttention,
   workProjectSub,
@@ -153,5 +154,14 @@ describe("work route helpers and expandedProjects storage", () => {
       sub: "",
       query: "",
     });
+  });
+
+  it("allows archiving completed and non-active tasks while refusing active statuses", () => {
+    for (const status of ["draft", "init", "stopped", "failed", "cancelled", "completed"]) {
+      expect(isArchivableTaskStatus(status)).toBe(true);
+    }
+    for (const status of ["running", "waiting", "waiting_user", "pending", "assigned", undefined]) {
+      expect(isArchivableTaskStatus(status)).toBe(false);
+    }
   });
 });

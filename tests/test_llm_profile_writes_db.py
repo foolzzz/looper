@@ -255,11 +255,17 @@ def test_selected_roles_revalidate_before_runtime_change(kind, monkeypatch):
 @needs_db
 def test_builtin_duplicate_missing_and_unselected_deletion_contracts(monkeypatch):
     async def test(pool):
+        from looper.db import connection
+
         builtin = "agent-claude-code-opus"
-        for operation in (lambda: service.update_profile(builtin, {"name": "Changed"}),
-                          lambda: service.deletable_profile(builtin), lambda: service.delete_profile(builtin)):
-            with pytest.raises(service.RegistryError):
-                await operation()
+        with pytest.raises(service.RegistryError):
+            await service.update_profile(builtin, {"name": "Changed"})
+        assert (await service.deletable_profile(builtin))["id"] == builtin
+        assert await service.delete_profile(builtin) == {"deleted": builtin}
+        assert await db.get_profile(builtin) is None
+        # Replaying seeds.sql must not resurrect an operator-deleted built-in profile.
+        await pool.execute(connection.SEEDS_PATH.read_text(encoding="utf-8"))
+        assert await db.get_profile(builtin) is None
         profile_id = (await service.create_profile(_body()))["profile"]["profile_id"]
         other = (await service.create_profile(_body(name="Other profile")))["profile"]["profile_id"]
         with pytest.raises(service.RegistryConflict):

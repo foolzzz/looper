@@ -104,3 +104,69 @@ def test_generated_agent_profiles_cli_round_trips_web_search(action, web_search)
     assert args._run(args, SimpleNamespace(api=lambda: api, as_json=True, session="profiles")) == 0
     assert calls[0][2]["web_search"] is web_search
     api_v1.validate_arguments(api_v1.find("POST", calls[0][1]).request, calls[0][2])
+
+
+def test_builtin_profile_deletable_when_unused_and_tombstone_recorded(monkeypatch):
+    from looper.agents import profile_registry as service
+    from looper.db import profile_registry as db_profiles, workflows as db_workflows
+
+    builtin_row = {
+        "id": "agent-claude-code-opus",
+        "name": "claude-code/opus",
+        "builtin": True,
+        "fallback_profile_id": None,
+    }
+    usage_state = {}
+
+    async def fake_get_profile(profile_id: str, *, pool=None):
+        return builtin_row if profile_id == builtin_row["id"] else None
+
+    async def fake_list_profiles(*, pool=None):
+        return [builtin_row]
+
+    async def fake_profile_usage(profile_id: str, *, pool=None):
+        return dict(usage_state)
+
+    monkeypatch.setattr(db_profiles, "get_profile", fake_get_profile)
+    monkeypatch.setattr(db_profiles, "list_profiles", fake_list_profiles)
+    monkeypatch.setattr(db_profiles, "profile_usage", fake_profile_usage)
+
+    async def run():
+        # Unused built-in profile is deletable.
+        assert (await service.deletable_profile(builtin_row["id"]))["id"] == builtin_row["id"]
+        # Selected built-in profile is still protected with RegistryConflict.
+        usage_state[builtin_row["id"]] = {
+            "layers": [{"scope": "role", "role": "worker", "project_id": None, "project_name": None}],
+            "task_count": 0, "schedule_count": 0, "allowed_in": [], "manager_session": False,
+            "manager_sessions": [], "managers": [], "manager_templates": [], "workflows": [],
+        }
+        with pytest.raises(service.RegistryConflict, match="worker"):
+            await service.deletable_profile(builtin_row["id"])
+
+        # _delete_profile records a tombstone in system_settings when deleting a built-in profile.
+        stored: dict[str, str] = {}
+
+        class _FakeConn:
+            async def fetchrow(self, sql: str, *args):
+                if "DELETE FROM agent_profiles" in sql:
+                    return {"builtin": True}
+                return None
+
+            async def fetchval(self, sql: str, *args):
+                if "FROM system_settings" in sql:
+                    return stored.get(args[0])
+                return None
+
+            async def execute(self, sql: str, *args):
+                if "INSERT INTO system_settings" in sql:
+                    stored[args[0]] = args[1]
+                return "INSERT 0 1"
+
+        async def no_workflows(profile_id: str, *, pool=None):
+            return []
+
+        monkeypatch.setattr(db_workflows, "profile_references", no_workflows)
+        assert await db_profiles._delete_profile(_FakeConn(), builtin_row["id"]) is True
+        assert json.loads(stored[db_profiles._DELETED_BUILTIN_PROFILES_KEY]) == [builtin_row["id"]]
+
+    asyncio.run(run())

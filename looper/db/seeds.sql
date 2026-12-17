@@ -130,19 +130,23 @@ ON CONFLICT (provider_id, name, protocol) DO NOTHING;
 INSERT INTO agent_profiles (id, name, runtime_id, model_id, builtin, agent_teams)
 SELECT 'agent-claude-code-opus', 'claude-code/opus', 'rt-claude-code', id, true, true
 FROM llm_models WHERE provider_id = 'prov-claude-subscription' AND name = 'opus' AND protocol = 'anthropic-messages'
+  AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'registry.deleted_builtin_profiles' AND value::jsonb ? 'agent-claude-code-opus')
 ON CONFLICT DO NOTHING;
 -- The built-in profiles of the advisor, its judge, explorer and outbound check (profile_registry.BUILTIN_ROLE_PROFILES): each
 -- role runs its own when its role layer chooses none.
 INSERT INTO agent_profiles (id, name, runtime_id, model_id, effort, builtin, agent_teams)
 SELECT 'agent-claude-code-fable-5-2', 'claude-code/fable-5-2', 'rt-claude-code', id, 'high', true, false
 FROM llm_models WHERE provider_id = 'prov-claude-subscription' AND name = 'claude-fable-5-2' AND protocol = 'anthropic-messages'
+  AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'registry.deleted_builtin_profiles' AND value::jsonb ? 'agent-claude-code-fable-5-2')
 ON CONFLICT DO NOTHING;
 INSERT INTO agent_profiles (id, name, runtime_id, model_id, builtin, agent_teams)
 SELECT 'agent-claude-code-sonnet-5-5', 'claude-code/sonnet-5-5', 'rt-claude-code', id, true, false
 FROM llm_models WHERE provider_id = 'prov-claude-subscription' AND name = 'claude-sonnet-5-5' AND protocol = 'anthropic-messages'
+  AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'registry.deleted_builtin_profiles' AND value::jsonb ? 'agent-claude-code-sonnet-5-5')
 ON CONFLICT DO NOTHING;
 -- The leads check's built-in profile (profile_registry.BUILTIN_ROLE_PROFILES), under the id an earlier release seeded.
 INSERT INTO agent_profiles (id, name, runtime_id, model_id, builtin, agent_teams)
 SELECT 'agent-claude-code-haiku-5-5', 'claude-code/haiku-5-5', 'rt-claude-code', id, true, false
 FROM llm_models WHERE provider_id = 'prov-claude-subscription' AND name = 'claude-haiku-5-5' AND protocol = 'anthropic-messages'
+  AND NOT EXISTS (SELECT 1 FROM system_settings WHERE key = 'registry.deleted_builtin_profiles' AND value::jsonb ? 'agent-claude-code-haiku-5-5')
 ON CONFLICT DO NOTHING;

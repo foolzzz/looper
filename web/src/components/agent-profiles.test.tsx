@@ -1231,3 +1231,66 @@ describe("usedByPlaces", () => {
     expect(places).toContainEqual({ text: "the Manager's current session", href: "#work/manager" });
   });
 });
+
+describe("built-in AgentProfile deletion in AgentProfilesSection", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders Delete (without Edit) on built-in profiles, blocks when in use, and calls /api/v1/profiles/delete when unused", async () => {
+    const unusedBuiltin: AgentProfile = {
+      ...PROFILE,
+      profile_id: "agent-claude-code-opus",
+      name: "claude-code/opus",
+      builtin: true,
+      used_by: { layers: [], task_count: 0, schedule_count: 0, allowed_in: [] },
+    };
+    const usedBuiltin: AgentProfile = {
+      ...PROFILE,
+      profile_id: "agent-claude-code-sonnet-5-5",
+      name: "claude-code/sonnet-5-5",
+      builtin: true,
+      used_by: { layers: [{ scope: "role", role: "worker", project_id: null, project_name: null }], task_count: 0, schedule_count: 0, allowed_in: [] },
+    };
+    const reg: Registry = { ...structuredClone(REGISTRY), profiles: [unusedBuiltin, usedBuiltin] };
+    const deleted: string[] = [];
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/registry/view") return Response.json({ status: "ok", result: reg });
+      if (url === "/api/v1/profiles/delete") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { profile_id: string };
+        deleted.push(body.profile_id);
+        return Response.json({ status: "ok", result: { deleted: body.profile_id } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => root.render(<AgentProfilesSection />));
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+    expect(container.querySelector('button[aria-label^="Edit Agent Profile claude-code/opus"]')).toBeNull();
+    const deleteUnused = container.querySelector<HTMLButtonElement>('button[aria-label="Delete Agent Profile claude-code/opus"]');
+    expect(deleteUnused).not.toBeNull();
+    expect(deleteUnused!.disabled).toBe(false);
+
+    const deleteUsed = container.querySelector<HTMLButtonElement>('button[aria-label^="Delete Agent Profile claude-code/sonnet-5-5:"]');
+    expect(deleteUsed).not.toBeNull();
+    expect(deleteUsed!.disabled).toBe(true);
+
+    await act(async () => { deleteUnused!.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(deleted).toEqual(["agent-claude-code-opus"]);
+  });
+});
