@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
+import os
 import time
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
@@ -192,6 +194,12 @@ class ManagerFleet:
             await self._restore(row["id"])
         if self._idle_task is None:
             self._idle_task = asyncio.create_task(self._idle_loop())
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            for ops in self._ops.values():
+                ops.prewarm_probe()
+            default_agent = self._agents.get(DEFAULT_MANAGER_ID)
+            if default_agent is not None:
+                default_agent.schedule_prime_session()
 
     async def _idle_loop(self) -> None:
         """One fleet-owned sweep; shutdown joins an idle close already admitted before cancelling the sweep."""
@@ -221,9 +229,15 @@ class ManagerFleet:
         retries = list(self._retries.values())
         # The idle close can take longer than a second and may be reaping a session, so it uses the process-class
         # interval. Retries are ordinary service tasks. They run at the same time, so the two waits overlap.
+        close_probes = [
+            close()
+            for ops in getattr(self, "_ops", {}).values()
+            if inspect.iscoroutinefunction(close := getattr(ops, "close_probe", None))
+        ]
         await asyncio.gather(
             cancel_tasks([idle], again_after=RECANCEL_SEC),
             cancel_tasks(retries),
+            *close_probes,
         )
         self._retries.clear()
 

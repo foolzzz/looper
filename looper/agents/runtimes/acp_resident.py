@@ -841,6 +841,30 @@ class AcpResidentSession:
 
         return pool.prime_in_background(spec, _spawn, env=env, cwd=cwd, fingerprint=fp)
 
+    def _schedule_warm_refill(self, pool: WarmAcpPool, spec: AcpResidentSpec) -> None:
+        """Schedule a non-blocking standby refill for the same fresh spec after adoption."""
+        if spec.session_id is not None or self._has_resume_args():
+            return
+        cwd = self._cwd
+        env = dict(self._env) if self._env is not None else None
+        label = f"{self._label} (warm)"
+
+        async def _refill() -> None:
+            try:
+                fp = await async_spec_fingerprint(spec, env=env, cwd=cwd)
+
+                async def _spawn() -> WarmAcpHandle:
+                    return await spawn_warm_handle(spec, cwd=cwd, env=env, label=label, fingerprint=fp)
+
+                pool.prime_in_background(spec, _spawn, env=env, cwd=cwd, fingerprint=fp)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("%s: background warm standby refill skipped: %s", self._label, exc)
+
+        task = asyncio.create_task(_refill())
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+
     async def _adopt_warm_handle(self, handle: WarmAcpHandle) -> None:
         process = handle.process
         self._inbox = asyncio.Queue()
@@ -1123,6 +1147,8 @@ class AcpResidentSession:
                     handle = await pool.acquire(spec, env=self._env, cwd=self._cwd)
                     if handle is not None:
                         await self._adopt_warm_handle(handle)
+                        if self._warm_pool is None and warm_pool_enabled():
+                            self._schedule_warm_refill(pool, spec)
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
                         return

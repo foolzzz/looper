@@ -116,8 +116,10 @@ MATCH_WAIT_SEC = 2.0
 # The most chats with a confirmation waiting at once; past it, the oldest one's is dropped.
 CONFIRMATION_CHATS = 50
 CONFIRM_TOOL = "looper_confirm"
-# How long a working MCP entry is trusted before the next turn checks it again, and how long a check may take.
+# How long a working MCP entry is trusted before background refresh, maximum stale-while-revalidate window,
+# and how long a single probe may take.
 PROBE_KEPT_SECONDS = 300
+STALE_PROBE_MAX_SECONDS = 3600
 PROBE_TIMEOUT_SECONDS = 20
 
 CONFIRM = Tool(
@@ -283,6 +285,8 @@ class ManagerOps:
         self._routed_turns: dict[int, Turn] = {}  # enforcement survives a switch-off until end_turn
         self._pending: dict[tuple[str | None, str | None, str | None], _Pending] = {}
         self._working_at: float | None = None  # when the MCP entry last listed the tools
+        self._probe_task: asyncio.Task[str | None] | None = None
+        self._last_probe_problem: str | None = None
         # Per binding, the tool calls its turn's stream showed and no call has claimed yet: (call id, tool, args).
         self._expected: dict[str, list[tuple[str | None, str, str]]] = {}
         self._expected_event: dict[str, asyncio.Event] = {}
@@ -610,17 +614,62 @@ class ManagerOps:
         if self._turn is not None and not self._turn.autonomous:
             self._turn.refused = True
 
-    async def tools_problem(self) -> str | None:
-        """Why the Manager's tools cannot work now (its MCP server does not start, or Looper refuses it); None when
-        they work."""
-        import asyncio
-
-        if self._working_at is not None and self._clock() - self._working_at < PROBE_KEPT_SECONDS:
-            return None
+    async def _refresh_probe(self) -> str | None:
         problem = await asyncio.to_thread(self._probe)
         if problem is None:
             self._working_at = self._clock()
+            self._last_probe_problem = None
+        else:
+            self._working_at = None
+            self._last_probe_problem = problem
         return problem
+
+    def prewarm_probe(self) -> asyncio.Task[str | None]:
+        """Start or return the deduplicated background MCP probe task."""
+        if self._probe_task is not None and not self._probe_task.done():
+            return self._probe_task
+        task = asyncio.create_task(self._refresh_probe())
+        self._probe_task = task
+
+        def _done(finished: asyncio.Task[str | None]) -> None:
+            if self._probe_task is finished:
+                self._probe_task = None
+            if not finished.cancelled():
+                exc = finished.exception()
+                if exc is not None:
+                    logger.debug("background MCP probe failed: %s", exc)
+
+        task.add_done_callback(_done)
+        return task
+
+    async def close_probe(self) -> None:
+        """Cancel any in-flight background MCP probe during shutdown."""
+        task, self._probe_task = self._probe_task, None
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def tools_problem(self, *, allow_stale: bool | None = None) -> str | None:
+        """Why the Manager's tools cannot work now (its MCP server does not start, or Looper refuses it); None when
+        they work.
+
+        When ``allow_stale`` is active (default outside pytest), a working probe within
+        ``STALE_PROBE_MAX_SECONDS`` returns immediately while refreshing in the background.
+        """
+        use_stale = ("PYTEST_CURRENT_TEST" not in os.environ) if allow_stale is None else allow_stale
+        if self._last_probe_problem is None and self._working_at is not None:
+            age = self._clock() - self._working_at
+            if age < PROBE_KEPT_SECONDS:
+                return None
+            if use_stale and age < STALE_PROBE_MAX_SECONDS:
+                self.prewarm_probe()
+                return None
+        task = self.prewarm_probe()
+        return await asyncio.shield(task)
 
     def _probe(self) -> str | None:
         """Start the MCP entry's command as a runtime would, and list the tools through it."""

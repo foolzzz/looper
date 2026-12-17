@@ -163,6 +163,16 @@
     },
     {
       "args": [
+        "agent_settings",
+        "library"
+      ],
+      "keywords": {
+        "role": "AgentType.MANAGER"
+      },
+      "use_id": "'manager'"
+    },
+    {
+      "args": [
         "await self._load_agent_settings()"
       ],
       "keywords": {

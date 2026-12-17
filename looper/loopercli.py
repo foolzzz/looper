@@ -427,6 +427,7 @@ class Context:
     as_json: bool
     _api: Api | None = field(default=None, repr=False)
     operator: bool = False
+    explicit_client_file: bool = False
 
     def api(self) -> Api:
         if self._api is None:
@@ -2088,6 +2089,264 @@ def _attention(args: argparse.Namespace, ctx: Context) -> int:
     return finish(status, answer, ctx.as_json, ctx.session)
 
 
+def _split_csv_values(items: Sequence[str] | None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in items or ():
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+    return result
+
+
+def _playbook_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="playbook_command", required=True)
+
+    sub_list = commands.add_parser("list", help="List Digital Employee playbooks")
+    _operator_arguments(sub_list)
+    sub_list.add_argument("--manager", dest="manager_id", default=None,
+                          help="filter by Digital Employee id (default: all employees)")
+    sub_list.add_argument("--enabled-only", action="store_true",
+                          help="only show enabled playbooks")
+
+    sub_get = commands.add_parser("get", help="Show a playbook by slug or playbook_id")
+    _operator_arguments(sub_get)
+    sub_get.add_argument("target", metavar="SLUG_OR_ID", help="playbook slug or playbook_id")
+    sub_get.add_argument("--manager", dest="manager_id", default=None,
+                         help="Digital Employee id (disambiguates shared slugs)")
+
+    sub_put = commands.add_parser("put", help="Create or replace a playbook")
+    _operator_arguments(sub_put)
+    sub_put.add_argument("slug", metavar="SLUG", help="playbook slug (e.g. incident-triage)")
+    sub_put.add_argument("--manager", dest="manager_id", default="manager",
+                         help="Digital Employee id (default: %(default)s)")
+    sub_put.add_argument("--title", required=True, help="playbook title")
+    sop_put = sub_put.add_mutually_exclusive_group()
+    sop_put.add_argument("--sop", dest="sop_markdown", default="", help="SOP markdown body")
+    sop_put.add_argument("--sop-file", dest="sop_file", default=None, metavar="PATH",
+                         help="read SOP markdown body from file ('-' reads stdin)")
+    sub_put.add_argument("--keywords", action="append", default=[], metavar="KW",
+                         help="trigger keywords (comma-separated or repeatable)")
+    sub_put.add_argument("--tools", action="append", default=[], metavar="TOOL",
+                         help="required tools (comma-separated or repeatable)")
+    sub_put.add_argument("--stakes", dest="stakes_level", default="medium",
+                         choices=("low", "medium", "high", "critical"),
+                         help="stakes level (default: %(default)s)")
+    sub_put.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True,
+                         help="enable or disable this playbook (default: --enabled)")
+    sub_put.add_argument("--playbook-id", dest="playbook_id", default=None,
+                         help="existing playbook_id to update in place")
+
+    sub_update = commands.add_parser("update", help="Partially update an existing playbook")
+    _operator_arguments(sub_update)
+    sub_update.add_argument("target", metavar="SLUG_OR_ID", help="playbook slug or playbook_id")
+    sub_update.add_argument("--manager", dest="manager_id", default=None,
+                            help="Digital Employee id (disambiguates shared slugs)")
+    sub_update.add_argument("--title", default=argparse.SUPPRESS, help="updated title")
+    sop_upd = sub_update.add_mutually_exclusive_group()
+    sop_upd.add_argument("--sop", dest="sop_markdown", default=argparse.SUPPRESS, help="updated SOP markdown body")
+    sop_upd.add_argument("--sop-file", dest="sop_file", default=argparse.SUPPRESS, metavar="PATH",
+                         help="read updated SOP markdown from file ('-' reads stdin)")
+    sub_update.add_argument("--keywords", action="append", default=argparse.SUPPRESS, metavar="KW",
+                            help="replace trigger keywords (comma-separated or repeatable)")
+    sub_update.add_argument("--clear-keywords", action="store_true", help="clear all trigger keywords")
+    sub_update.add_argument("--tools", action="append", default=argparse.SUPPRESS, metavar="TOOL",
+                            help="replace required tools (comma-separated or repeatable)")
+    sub_update.add_argument("--clear-tools", action="store_true", help="clear all required tools")
+    sub_update.add_argument("--stakes", dest="stakes_level", default=argparse.SUPPRESS,
+                            choices=("low", "medium", "high", "critical"),
+                            help="updated stakes level")
+    sub_update.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                            help="enable or disable this playbook")
+
+    sub_delete = commands.add_parser("delete", help="Delete a playbook by slug or playbook_id")
+    _operator_arguments(sub_delete)
+    sub_delete.add_argument("target", metavar="SLUG_OR_ID", help="playbook slug or playbook_id")
+    sub_delete.add_argument("--manager", dest="manager_id", default=None,
+                            help="Digital Employee id (disambiguates shared slugs)")
+
+    sub_match = commands.add_parser("match", help="Preview which playbooks match a query")
+    _operator_arguments(sub_match)
+    sub_match.add_argument("query", metavar="QUERY", help="sample user message to match against playbooks")
+    sub_match.add_argument("--manager", dest="manager_id", default="manager",
+                           help="Digital Employee id (default: %(default)s)")
+    sub_match.add_argument("--max-playbooks", dest="max_playbooks", type=int, default=argparse.SUPPRESS,
+                           help="maximum matched playbooks to return")
+    sub_match.add_argument("--max-chars", dest="max_chars", type=int, default=argparse.SUPPRESS,
+                           help="maximum rendered markdown characters")
+    return commands
+
+
+def _resolve_playbook_row(ctx: Context, target: str, *, manager_id: str | None) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if manager_id:
+        body["manager_id"] = manager_id
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/digital_employees/playbooks_list", body)
+    if answer.get("status") != "ok":
+        err = answer.get("error") or {}
+        raise CliError(str(err.get("message") or f"playbooks_list failed (HTTP {status})"))
+    rows = _rows((answer.get("result") or {}).get("playbooks"))
+    needle = target.strip()
+    exact_id = [row for row in rows if str(row.get("playbook_id") or "") == needle]
+    if len(exact_id) == 1:
+        return exact_id[0]
+    norm = needle.lower()
+    matched = [row for row in rows if str(row.get("slug") or "").strip().lower() == norm]
+    if not matched:
+        scope = f" for manager {manager_id!r}" if manager_id else ""
+        raise CliError(f"playbook {target!r} not found{scope}")
+    if len(matched) > 1:
+        owners = ", ".join(sorted({str(row.get("manager_id") or "") for row in matched}))
+        raise CliError(f"playbook {target!r} matches multiple employees ({owners}); pass --manager")
+    return matched[0]
+
+
+def _playbook(args: argparse.Namespace, ctx: Context) -> int:
+    if (
+        ctx.explicit_client_file
+        and getattr(args, "operator_token_file", None) is None
+        and not os.environ.get("LOOPER_OPERATOR_TOKEN_FILE")
+    ):
+        raise UsageError("an operator token is required; use --url and --operator-token-file")
+    uses_stdin = getattr(args, "sop_file", None) == "-"
+    if not ctx.operator and ctx._api is None:
+        _use_operator(args, ctx, stdin_payload=uses_stdin)
+    cmd = args.playbook_command
+
+    if cmd == "list":
+        body: dict[str, Any] = {}
+        if args.manager_id:
+            body["manager_id"] = args.manager_id
+        if args.enabled_only:
+            body["enabled_only"] = True
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/digital_employees/playbooks_list", body)
+        if ctx.as_json or answer.get("status") != "ok":
+            return finish(status, answer, ctx.as_json, ctx.session)
+        rows = _rows((answer.get("result") or {}).get("playbooks"))
+        if not rows:
+            print("No playbooks found.")
+            return EXIT_OK
+        formatted = [
+            {
+                "manager_id": row.get("manager_id", ""),
+                "slug": row.get("slug", ""),
+                "stakes": row.get("stakes_level", ""),
+                "enabled": "yes" if row.get("enabled", True) else "no",
+                "keywords": ",".join(str(k) for k in (row.get("trigger_keywords") or ())),
+                "title": row.get("title", ""),
+                "playbook_id": row.get("playbook_id", ""),
+            }
+            for row in rows
+        ]
+        for line in _table(formatted, ("manager_id", "slug", "stakes", "enabled", "keywords", "title", "playbook_id")):
+            print(line)
+        return EXIT_OK
+
+    if cmd == "get":
+        row = _resolve_playbook_row(ctx, args.target, manager_id=args.manager_id)
+        if ctx.as_json:
+            return finish(200, {"status": "ok", "result": {"playbook": row}}, True, ctx.session)
+        print(f"playbook_id: {row.get('playbook_id', '')}")
+        print(f"manager_id: {row.get('manager_id', '')}")
+        print(f"slug: {row.get('slug', '')}")
+        print(f"title: {row.get('title', '')}")
+        print(f"stakes_level: {row.get('stakes_level', '')}")
+        print(f"enabled: {bool(row.get('enabled', True))}")
+        print(f"trigger_keywords: {', '.join(str(k) for k in (row.get('trigger_keywords') or ())) or '(none)'}")
+        print(f"required_tools: {', '.join(str(t) for t in (row.get('required_tools') or ())) or '(none)'}")
+        print("sop_markdown:")
+        print(row.get("sop_markdown") or "")
+        return EXIT_OK
+
+    if cmd == "put":
+        sop = _read_text(args.sop_file, "--sop-file") if args.sop_file is not None else args.sop_markdown
+        body = {
+            "manager_id": args.manager_id,
+            "slug": args.slug,
+            "title": args.title,
+            "trigger_keywords": _split_csv_values(args.keywords),
+            "sop_markdown": sop,
+            "required_tools": _split_csv_values(args.tools),
+            "stakes_level": args.stakes_level,
+            "enabled": bool(args.enabled),
+        }
+        if args.playbook_id:
+            body["playbook_id"] = args.playbook_id
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/digital_employees/playbooks_upsert", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "update":
+        values = vars(args)
+        changed = any(
+            key in values for key in ("title", "sop_markdown", "sop_file", "keywords", "tools", "stakes_level", "enabled")
+        ) or bool(args.clear_keywords) or bool(args.clear_tools)
+        if not changed:
+            raise UsageError("playbook update requires at least one field to change")
+        existing = _resolve_playbook_row(ctx, args.target, manager_id=args.manager_id)
+        if "sop_file" in values:
+            sop = _read_text(values["sop_file"], "--sop-file")
+        elif "sop_markdown" in values:
+            sop = values["sop_markdown"]
+        else:
+            sop = str(existing.get("sop_markdown") or "")
+        if args.clear_keywords:
+            keywords: list[str] = []
+        elif "keywords" in values:
+            keywords = _split_csv_values(values["keywords"])
+        else:
+            keywords = [str(k) for k in (existing.get("trigger_keywords") or ())]
+        if args.clear_tools:
+            tools: list[str] = []
+        elif "tools" in values:
+            tools = _split_csv_values(values["tools"])
+        else:
+            tools = [str(t) for t in (existing.get("required_tools") or ())]
+        body = {
+            "playbook_id": existing["playbook_id"],
+            "manager_id": existing["manager_id"],
+            "slug": existing["slug"],
+            "title": values.get("title", existing.get("title") or ""),
+            "trigger_keywords": keywords,
+            "sop_markdown": sop,
+            "required_tools": tools,
+            "stakes_level": values.get("stakes_level", existing.get("stakes_level") or "medium"),
+            "enabled": bool(values["enabled"]) if "enabled" in values else bool(existing.get("enabled", True)),
+        }
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/digital_employees/playbooks_upsert", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "delete":
+        existing = _resolve_playbook_row(ctx, args.target, manager_id=args.manager_id)
+        status, answer = ctx.api().call(
+            "POST", f"{API_PREFIX}/digital_employees/playbooks_delete", {"playbook_id": existing["playbook_id"]},
+        )
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    values = vars(args)
+    body = {"manager_id": args.manager_id, "query_text": args.query}
+    if "max_playbooks" in values:
+        body["max_playbooks"] = values["max_playbooks"]
+    if "max_chars" in values:
+        body["max_chars"] = values["max_chars"]
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/digital_employees/playbooks_match", body)
+    if ctx.as_json or answer.get("status") != "ok":
+        return finish(status, answer, ctx.as_json, ctx.session)
+    result = answer.get("result") or {}
+    matches = _rows(result.get("matches"))
+    if not matches:
+        print("No matching playbooks.")
+        return EXIT_OK
+    for row in matches:
+        print(f"- {row.get('slug', '')} (score={row.get('score', 0)}, stakes={row.get('stakes_level', '')}): {row.get('title', '')}")
+    rendered = str(result.get("rendered_markdown") or "").strip()
+    if rendered:
+        print("")
+        print(rendered)
+    return EXIT_OK
+
+
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
@@ -2117,6 +2376,9 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
                 _proactive_preset_arguments, _proactive_preset),
     HandCommand("attention", "Inspect needs-you items or bulk-acknowledge stale historical items",
                 _attention_arguments, _attention),
+    HandCommand("playbook", "List, inspect, create, update, delete or test-match Digital Employee playbooks",
+                _playbook_arguments, _playbook),
+    HandCommand("playbooks", "Alias for playbook", _playbook_arguments, _playbook),
 )}
 
 
@@ -2560,7 +2822,12 @@ def _needs_document(rest: list[str]) -> bool:
 
 
 def _run(opts: argparse.Namespace, rest: list[str]) -> int:
-    ctx = Context(client_file(opts.client_file), opts.session, opts.json)
+    ctx = Context(
+        client_file(opts.client_file),
+        opts.session,
+        opts.json,
+        explicit_client_file=opts.client_file is not None or bool(os.environ.get("LOOPER_CLIENT_FILE")),
+    )
     document = None
     needs_document = _needs_document(rest)
     if needs_document or (rest and rest[0] in ("config", "confirm")):
