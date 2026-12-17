@@ -1,2 +1,4 @@
-- Improved Workbench task conversation viewport vertical space by merging the project label into the compact task sub-header, making step-agent session pills horizontally scrollable, collapsing already-resolved user gates into a compact pill by default, and capping the fixed status header height with internal scroll.
-- Added `POST /api/v1/costs/analytics` (`loopercli costs analytics`) and a bilingual Token & Budget Spend Analytics dashboard across Workbench Overview, Project Usage tab, and Settings -> Cost with time-range presets/custom dates, project rollups, task-level token/spend drill-down, and task budget utilization meters.
+### Added
+
+- **Workbench task viewport space recovery**: merged the project label inline next to the task link, made step-agent session pills single-row horizontally scrollable, collapsed resolved user gates by default behind a compact toggle pill, and bounded the fixed status header height with internal scrolling.
+- **Project & task token and budget spend analytics**: added `POST /api/v1/costs/analytics` (`loopercli cost-analytics`) and a bilingual Token & Budget Spend Analytics view across Workbench Overview, Project `Usage & Spend` tab, and Settings → Cost with time-range presets/custom dates, project rollups (with Manager/Unassigned reconciliation), task-level token/spend drill-down, and task budget utilization meters.
