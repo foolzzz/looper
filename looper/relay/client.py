@@ -69,6 +69,10 @@ class _HttpTunnelAuthError(RuntimeError):
         super().__init__(f"HTTP tunnel unauthorized ({status_code})")
 
 
+class _WsPostHandshakeBlockedError(RuntimeError):
+    """Raised when an intermediate gateway accepts WS 101 + hello but rejects client WS frames."""
+
+
 def normalize_relay_transport(raw: str | None) -> str:
     """Normalize a transport selector into ``'auto'``, ``'ws'``, or ``'https'``."""
     cleaned = (raw or "auto").strip().lower()
@@ -263,6 +267,7 @@ class RelayClient:
         self._window_bytes: int = DEFAULT_STREAM_WINDOW_BYTES
         self._active_transport: str | None = None
         self._auto_prefer_http: bool = False
+        self._resolved_tunnel_path: str | None = None
 
         self._stop_event = asyncio.Event()
         self._connected_event = asyncio.Event()
@@ -418,16 +423,16 @@ class RelayClient:
             headers[k] = v
         return headers
 
-    def _ws_tunnel_url(self) -> str:
+    def _ws_tunnel_url(self, *, path_override: str | None = None) -> str:
         parsed = urllib.parse.urlsplit(self.config.relay_url)
         ws_scheme = "wss" if parsed.scheme.lower() in ("wss", "https") else "ws"
-        path = parsed.path or "/v1/tunnel"
+        path = path_override or self._resolved_tunnel_path or parsed.path or "/v1/tunnel"
         return urllib.parse.urlunsplit((ws_scheme, parsed.netloc, path, parsed.query, ""))
 
-    def _http_tunnel_base_and_headers(self) -> tuple[str, dict[str, str], bool]:
+    def _http_tunnel_base_and_headers(self, *, path_override: str | None = None) -> tuple[str, dict[str, str], bool]:
         parsed = urllib.parse.urlsplit(self.config.relay_url)
         http_scheme = "https" if parsed.scheme.lower() in ("wss", "https") else "http"
-        path = (parsed.path or "/v1/tunnel").rstrip("/")
+        path = (path_override or self._resolved_tunnel_path or parsed.path or "/v1/tunnel").rstrip("/")
         headers = self._build_tunnel_headers()
         if self.config.connect_host is not None and self.config.connect_port is not None:
             netloc = _format_host_port(self.config.connect_host, int(self.config.connect_port))
@@ -485,6 +490,58 @@ class RelayClient:
             )
             self._auto_prefer_http = True
             return await self._connect_and_serve_http_once()
+        except (_WsPostHandshakeBlockedError, ProtocolError) as exc:
+            logger.info(
+                "relay_ws_frame_blocked_falling_back_to_https slug=%s error=%s",
+                self.config.slug,
+                exc,
+            )
+            self._auto_prefer_http = True
+            return await self._connect_and_serve_http_once()
+
+    async def _serve_ws_connection(self, ws: Any) -> int:
+        async with asyncio.timeout(self.config.connect_timeout_s):
+            raw_hello = await ws.recv()
+        if not isinstance(raw_hello, str):
+            raise ProtocolError("expected text hello control frame")
+        hello = decode_control(raw_hello)
+        if hello.get("type") != "hello":
+            raise ProtocolError(f"expected hello control frame, got {hello.get('type')!r}")
+        if self.config.transport == "auto":
+            # Probe client->server binary frame + RFC 6455 ping before announcing connected so L7 WAFs
+            # that allow 101 + hello but reject client WebSocket frames trigger clean HTTPS fallback.
+            try:
+                await ws.send(encode_data_frame(DATA_KIND_RES_BODY, 0x7FFFFFFF, b"", eos=True))
+                pong_waiter = await ws.ping()
+                await asyncio.wait_for(pong_waiter, timeout=min(5.0, self.config.connect_timeout_s))
+            except websockets.exceptions.ConnectionClosed as exc:
+                if exc.rcvd is not None and exc.rcvd.code == WS_CLOSE_REVOKED:
+                    return WS_CLOSE_REVOKED
+                raise _WsPostHandshakeBlockedError(
+                    f"ws closed on post-handshake frame probe ({exc.rcvd.code if exc.rcvd else 'eof'})"
+                ) from exc
+            except TimeoutError as exc:
+                raise _WsPostHandshakeBlockedError("ws ping timed out on post-handshake frame probe") from exc
+
+        self._generation = int(hello.get("generation") or 0)
+        self._window_bytes = int(hello.get("window_bytes") or DEFAULT_STREAM_WINDOW_BYTES)
+        if not self.config.public_url and hello.get("public_url"):
+            self._public_url = str(hello["public_url"])
+        self._active_transport = "ws"
+        self._connected_since = _utc_now_iso()
+        self._set_state("connected")
+        self._connected_event.set()
+
+        sender = _WsTunnelSender(ws, self._ws_write_lock)
+        try:
+            async for message in ws:
+                if isinstance(message, str):
+                    await self._handle_control_frame(sender, decode_control(message))
+                elif isinstance(message, (bytes, bytearray)):
+                    await self._handle_binary_frame(decode_data_frame(message))
+        except websockets.exceptions.ConnectionClosed as exc:
+            return exc.rcvd.code if exc.rcvd is not None else 1006
+        return ws.close_code or 1000
 
     async def _connect_and_serve_ws_once(self) -> int:
         headers = self._build_tunnel_headers()
@@ -509,161 +566,170 @@ class RelayClient:
         if self.config.connect_port is not None:
             connect_kwargs["port"] = self.config.connect_port
 
-        async with websockets.asyncio.client.connect(ws_url, **connect_kwargs) as ws:
-            async with asyncio.timeout(self.config.connect_timeout_s):
-                raw_hello = await ws.recv()
-            if not isinstance(raw_hello, str):
-                raise ProtocolError("expected text hello control frame")
-            hello = decode_control(raw_hello)
-            if hello.get("type") != "hello":
-                raise ProtocolError(f"expected hello control frame, got {hello.get('type')!r}")
-            self._generation = int(hello.get("generation") or 0)
-            self._window_bytes = int(hello.get("window_bytes") or DEFAULT_STREAM_WINDOW_BYTES)
-            if not self.config.public_url and hello.get("public_url"):
-                self._public_url = str(hello["public_url"])
-            self._active_transport = "ws"
-            self._connected_since = _utc_now_iso()
-            self._set_state("connected")
-            self._connected_event.set()
+        try:
+            async with websockets.asyncio.client.connect(ws_url, **connect_kwargs) as ws:
+                return await self._serve_ws_connection(ws)
+        except websockets.exceptions.InvalidStatus as exc:
+            ws_path = parsed.path.rstrip("/")
+            if exc.response.status_code == 404 and not ws_path.endswith("/v1/tunnel"):
+                fallback_path = f"{ws_path}/v1/tunnel"
+                fallback_url = self._ws_tunnel_url(path_override=fallback_path)
+                async with websockets.asyncio.client.connect(fallback_url, **connect_kwargs) as ws:
+                    self._resolved_tunnel_path = fallback_path
+                    return await self._serve_ws_connection(ws)
+            raise
 
-            sender = _WsTunnelSender(ws, self._ws_write_lock)
-            try:
-                async for message in ws:
-                    if isinstance(message, str):
-                        await self._handle_control_frame(sender, decode_control(message))
-                    elif isinstance(message, (bytes, bytearray)):
-                        await self._handle_binary_frame(decode_data_frame(message))
-            except websockets.exceptions.ConnectionClosed as exc:
-                return exc.rcvd.code if exc.rcvd is not None else 1006
-            return ws.close_code or 1000
-
-    async def _connect_and_serve_http_once(self) -> int:
-        base_url, headers, trust_env = self._http_tunnel_base_and_headers()
-        stream_url = f"{base_url}/stream"
-        send_url = f"{base_url}/send"
-        read_timeout = max(30.0, self.config.ping_interval_s + self.config.ping_timeout_s + 15.0)
+    async def _serve_http_stream_response(
+        self,
+        tunnel_http: httpx.AsyncClient,
+        resp: httpx.Response,
+        send_url: str,
+        headers: dict[str, str],
+    ) -> int:
         uplink_queue: asyncio.Queue[str | None] = asyncio.Queue()
         sender = _HttpTunnelSender(uplink_queue)
         uplink_error: list[BaseException] = []
         close_code = 1006
 
-        async with httpx.AsyncClient(
-            verify=self.config.relay_verify,
-            trust_env=trust_env,
-            follow_redirects=True,
-            timeout=httpx.Timeout(connect=self.config.connect_timeout_s, read=read_timeout, write=30.0, pool=10.0),
-        ) as tunnel_http:
-            async with tunnel_http.stream("GET", stream_url, headers=headers) as resp:
-                if resp.status_code in (401, 403):
-                    raise _HttpTunnelAuthError(resp.status_code)
-                if resp.status_code != 200:
-                    raise ConnectionError(f"HTTP tunnel stream failed with status {resp.status_code}")
+        lines_iter = resp.aiter_lines()
+        hello: dict[str, Any] | None = None
+        async with asyncio.timeout(self.config.connect_timeout_s):
+            async for raw_line in lines_iter:
+                line = raw_line.strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    payload_str = line[5:].lstrip()
+                    kind, obj = decode_http_envelope(payload_str)
+                    if kind != "control" or not isinstance(obj, dict) or obj.get("type") != "hello":
+                        raise ProtocolError("expected hello control envelope on HTTP tunnel stream")
+                    hello = obj
+                    break
+        if hello is None:
+            raise ProtocolError("HTTP tunnel stream ended before hello")
 
-                lines_iter = resp.aiter_lines()
-                hello: dict[str, Any] | None = None
-                async with asyncio.timeout(self.config.connect_timeout_s):
-                    async for raw_line in lines_iter:
-                        line = raw_line.strip()
-                        if not line or line.startswith(":"):
-                            continue
-                        if line.startswith("data:"):
-                            payload_str = line[5:].lstrip()
-                            kind, obj = decode_http_envelope(payload_str)
-                            if kind != "control" or not isinstance(obj, dict) or obj.get("type") != "hello":
-                                raise ProtocolError("expected hello control envelope on HTTP tunnel stream")
-                            hello = obj
+        self._generation = int(hello.get("generation") or 0)
+        self._window_bytes = int(hello.get("window_bytes") or DEFAULT_STREAM_WINDOW_BYTES)
+        if not self.config.public_url and hello.get("public_url"):
+            self._public_url = str(hello["public_url"])
+        self._active_transport = "https"
+        self._connected_since = _utc_now_iso()
+        self._set_state("connected")
+        self._connected_event.set()
+
+        send_headers = {
+            **headers,
+            "Content-Type": "application/x-ndjson",
+            "X-Looper-Relay-Generation": str(self._generation),
+        }
+
+        async def _uplink_loop() -> None:
+            try:
+                while True:
+                    first = await uplink_queue.get()
+                    if first is None:
+                        return
+                    batch = [first]
+                    batch_bytes = len(first) + 1
+                    while len(batch) < 64 and batch_bytes < 512 * 1024:
+                        try:
+                            nxt = uplink_queue.get_nowait()
+                        except asyncio.QueueEmpty:
                             break
-                if hello is None:
-                    raise ProtocolError("HTTP tunnel stream ended before hello")
+                        if nxt is None:
+                            break
+                        batch.append(nxt)
+                        batch_bytes += len(nxt) + 1
+                    body = ("\n".join(batch) + "\n").encode("utf-8")
+                    post_resp = await tunnel_http.post(send_url, headers=send_headers, content=body)
+                    if post_resp.status_code in (401, 403):
+                        uplink_error.append(_HttpTunnelAuthError(post_resp.status_code))
+                        return
+                    if post_resp.status_code >= 400:
+                        uplink_error.append(
+                            ConnectionError(f"HTTP tunnel send failed ({post_resp.status_code})")
+                        )
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                uplink_error.append(exc)
 
-                self._generation = int(hello.get("generation") or 0)
-                self._window_bytes = int(hello.get("window_bytes") or DEFAULT_STREAM_WINDOW_BYTES)
-                if not self.config.public_url and hello.get("public_url"):
-                    self._public_url = str(hello["public_url"])
-                self._active_transport = "https"
-                self._connected_since = _utc_now_iso()
-                self._set_state("connected")
-                self._connected_event.set()
-
-                send_headers = {
-                    **headers,
-                    "Content-Type": "application/x-ndjson",
-                    "X-Looper-Relay-Generation": str(self._generation),
-                }
-
-                async def _uplink_loop() -> None:
+        uplink_task = asyncio.create_task(_uplink_loop(), name=f"relay-http-uplink-{self.config.slug}")
+        try:
+            async for raw_line in lines_iter:
+                if uplink_error:
+                    break
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(": close "):
+                    parts = line[len(": close "):].split(" ", 1)
                     try:
-                        while True:
-                            first = await uplink_queue.get()
-                            if first is None:
-                                return
-                            batch = [first]
-                            batch_bytes = len(first) + 1
-                            while len(batch) < 64 and batch_bytes < 512 * 1024:
-                                try:
-                                    nxt = uplink_queue.get_nowait()
-                                except asyncio.QueueEmpty:
-                                    break
-                                if nxt is None:
-                                    break
-                                batch.append(nxt)
-                                batch_bytes += len(nxt) + 1
-                            body = ("\n".join(batch) + "\n").encode("utf-8")
-                            post_resp = await tunnel_http.post(send_url, headers=send_headers, content=body)
-                            if post_resp.status_code in (401, 403):
-                                uplink_error.append(_HttpTunnelAuthError(post_resp.status_code))
-                                return
-                            if post_resp.status_code >= 400:
-                                uplink_error.append(
-                                    ConnectionError(f"HTTP tunnel send failed ({post_resp.status_code})")
-                                )
-                                return
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        uplink_error.append(exc)
-
-                uplink_task = asyncio.create_task(_uplink_loop(), name=f"relay-http-uplink-{self.config.slug}")
-                try:
-                    async for raw_line in lines_iter:
-                        if uplink_error:
-                            break
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        if line.startswith(": close "):
-                            parts = line[len(": close "):].split(" ", 1)
-                            try:
-                                close_code = int(parts[0])
-                            except ValueError:
-                                close_code = 1000
-                            break
-                        if line.startswith(":"):
-                            continue
-                        if line.startswith("data:"):
-                            payload_str = line[5:].lstrip()
-                            kind, obj = decode_http_envelope(payload_str)
-                            if kind == "control":
-                                assert isinstance(obj, dict)
-                                await self._handle_control_frame(sender, obj)
-                            else:
-                                assert isinstance(obj, DataFrame)
-                                await self._handle_binary_frame(obj)
-                finally:
-                    sender.closed = True
-                    uplink_queue.put_nowait(None)
-                    uplink_task.cancel()
-                    try:
-                        await uplink_task
-                    except asyncio.CancelledError:
-                        pass
-
+                        close_code = int(parts[0])
+                    except ValueError:
+                        close_code = 1000
+                    break
+                if line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    payload_str = line[5:].lstrip()
+                    kind, obj = decode_http_envelope(payload_str)
+                    if kind == "control":
+                        assert isinstance(obj, dict)
+                        await self._handle_control_frame(sender, obj)
+                    else:
+                        assert isinstance(obj, DataFrame)
+                        await self._handle_binary_frame(obj)
+        finally:
+            sender.closed = True
+            uplink_queue.put_nowait(None)
+            uplink_task.cancel()
+            try:
+                await uplink_task
+            except asyncio.CancelledError:
+                pass
         if uplink_error:
             err = uplink_error[0]
             if isinstance(err, _HttpTunnelAuthError):
                 raise err
             return 1006
         return close_code
+
+    async def _connect_and_serve_http_once(self) -> int:
+        base_url, headers, trust_env = self._http_tunnel_base_and_headers()
+        read_timeout = max(30.0, self.config.ping_interval_s + self.config.ping_timeout_s + 15.0)
+        async with httpx.AsyncClient(
+            verify=self.config.relay_verify,
+            trust_env=trust_env,
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=self.config.connect_timeout_s, read=read_timeout, write=30.0, pool=10.0),
+        ) as tunnel_http:
+            retry_with_default_suffix = False
+            async with tunnel_http.stream("GET", f"{base_url}/stream", headers=headers) as resp:
+                if resp.status_code in (401, 403):
+                    raise _HttpTunnelAuthError(resp.status_code)
+                if resp.status_code == 404 and not base_url.endswith("/v1/tunnel"):
+                    retry_with_default_suffix = True
+                elif resp.status_code != 200:
+                    raise ConnectionError(f"HTTP tunnel stream failed with status {resp.status_code}")
+                else:
+                    return await self._serve_http_stream_response(tunnel_http, resp, f"{base_url}/send", headers)
+
+            if retry_with_default_suffix:
+                cur_path = urllib.parse.urlsplit(base_url).path.rstrip("/")
+                fallback_path = f"{cur_path}/v1/tunnel"
+                fallback_base, headers, _ = self._http_tunnel_base_and_headers(path_override=fallback_path)
+                async with tunnel_http.stream("GET", f"{fallback_base}/stream", headers=headers) as resp:
+                    if resp.status_code in (401, 403):
+                        raise _HttpTunnelAuthError(resp.status_code)
+                    if resp.status_code != 200:
+                        raise ConnectionError(f"HTTP tunnel stream failed with status {resp.status_code}")
+                    self._resolved_tunnel_path = fallback_path
+                    return await self._serve_http_stream_response(
+                        tunnel_http, resp, f"{fallback_base}/send", headers
+                    )
+        return 1006
 
     async def _handle_control_frame(self, sender: Any, frame: dict[str, Any]) -> None:
         ftype = frame["type"]

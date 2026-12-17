@@ -124,7 +124,8 @@ def test_gate_turn_skips_timed_retries_on_environment_profile_error(
     from looper.agents.user_gates import Gate, GateState
     from looper.db import user_gates as db_user_gates
 
-    recorded_min_failures: list[int] = []
+    recorded_messages: list[dict[str, Any]] = []
+    failure_counter = {"n": 0}
 
     async def fake_record_failure(
         step_id: str,
@@ -133,21 +134,20 @@ def test_gate_turn_skips_timed_retries_on_environment_profile_error(
         failed_through: int,
         failed_at: Any,
         build_message: Any,
-        min_failures: int = 1,
         pool: Any = None,
     ) -> dict[str, Any]:
-        recorded_min_failures.append(min_failures)
+        failure_counter["n"] += 1
         updated = {
             "step_id": step_id,
             "state": "discussing",
             "topic": "t",
             "agenda": [],
             "findings": "",
-            "failures": max(1, min_failures),
+            "failures": failure_counter["n"],
             "failed_through": failed_through,
             "failed_at": failed_at,
         }
-        build_message(updated)
+        recorded_messages.append(dict(build_message(updated)))
         return updated
 
     async def scenario() -> None:
@@ -177,14 +177,20 @@ def test_gate_turn_skips_timed_retries_on_environment_profile_error(
         )
 
         await p._gate_turn(plan, step, [{"id": 10, "kind": "message", "text": "retry"}])
-        assert recorded_min_failures == [len(planner_mod.GATE_RETRY_WAIT_SEC) + 1]
         assert step.gate is not None
+        assert step.gate.failures == 1
+        assert step.gate.auto_retry is False
         assert step.gate.retry_at(planner_mod.GATE_RETRY_WAIT_SEC) is None
+        assert "your message is kept" in recorded_messages[-1]["text"]
+        assert "tries again in" not in recorded_messages[-1]["text"]
+        assert "provider is disabled" in recorded_messages[-1]["text"]
 
         # Transient error without FailureClass.ENVIRONMENT keeps normal 1-min / 5-min retry backoff.
         monkeypatch.setattr(p, "_ask", AsyncMock(side_effect=planner_mod.PlannerTurnError("temporary timeout")))
         await p._gate_turn(plan, step, [{"id": 11, "kind": "message", "text": "retry2"}])
-        assert recorded_min_failures[-1] == 1
+        assert step.gate.failures == 2
+        assert step.gate.auto_retry is True
         assert step.gate.retry_at(planner_mod.GATE_RETRY_WAIT_SEC) is not None
+        assert "tries again in" in recorded_messages[-1]["text"]
 
     asyncio.run(scenario())

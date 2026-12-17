@@ -276,10 +276,15 @@ class Gate:
     # Not the Planner's: the API sets it with the user's first message.
     first_reply_at: datetime | None = field(default=None, compare=False)
     purpose: GatePurpose = GatePurpose.DISCUSSION
+    # In-memory guard set to False after deterministic environment/profile failures so the idle loop
+    # does not spam automatic timed retries without modifying the persisted ``failures`` count.
+    auto_retry: bool = field(default=True, compare=False)
 
     def retry_at(self, waits: Sequence[float] = RETRY_WAIT_SEC) -> datetime | None:
         """When its failed [GATE] turn is tried again on its own (after ``waits``, one for each retry); None when no
-        turn failed or no retry is left."""
+        turn failed, automatic retry is disabled for an environment error, or no retry is left."""
+        if not self.auto_retry:
+            return None
         return retry_at(self.failures, self.failed_at, waits)
 
     def row(self, step_id: str) -> dict[str, Any]:

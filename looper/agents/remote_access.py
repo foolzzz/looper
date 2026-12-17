@@ -86,6 +86,16 @@ def _validate_http_url(raw: str, *, field_name: str = "public_url") -> str:
     return url
 
 
+def _extract_relay_base_path(raw_path: str) -> str:
+    clean = (raw_path or "").rstrip("/")
+    for suffix in ("/v1/tunnel", "/v1/enroll", "/tunnel", "/enroll"):
+        if clean == suffix:
+            return ""
+        if clean.endswith(suffix):
+            return clean[: -len(suffix)]
+    return clean
+
+
 def normalize_relay_ws_url(raw: str) -> str:
     """Normalize a user-supplied relay URL (http(s) or ws(s)) into ``ws(s)://<netloc><path>``."""
     value = raw.strip()
@@ -97,7 +107,14 @@ def normalize_relay_ws_url(raw: str) -> str:
     if scheme is None or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"relay url must be a valid wss://, ws://, https://, or http:// URL, got {raw!r}")
     cleaned_path = parsed.path.rstrip("/") if parsed.path else ""
-    path = cleaned_path if cleaned_path else "/v1/tunnel"
+    if not cleaned_path:
+        path = "/v1/tunnel"
+    elif cleaned_path == "/v1/enroll" or cleaned_path.endswith("/v1/enroll"):
+        path = cleaned_path[: -len("/v1/enroll")] + "/v1/tunnel"
+    elif cleaned_path == "/enroll" or cleaned_path.endswith("/enroll"):
+        path = cleaned_path[: -len("/enroll")] + "/tunnel"
+    else:
+        path = cleaned_path
     return urllib.parse.urlunsplit((scheme, parsed.netloc, path, "", ""))
 
 
@@ -749,24 +766,44 @@ class RemoteAccessController:
         token = str(enrolled["token"]).strip()
         public_url = str(enrolled.get("public_url") or "").strip().rstrip("/")
 
-        # Choose the tunnel URL: preserve explicit ws:// / loopback port and custom base paths.
+        # Choose the tunnel URL: preserve explicit ws:// / loopback port and custom base paths
+        # (both when the server uses --base-path and when an outer reverse proxy strips the prefix).
         parsed_in = urllib.parse.urlsplit(clean_url)
+        caller_base = _extract_relay_base_path(parsed_in.path)
         server_tunnel = str(enrolled.get("tunnel_url") or "").strip()
-        if parsed_in.scheme.lower() in ("ws", "http"):
-            if connect_host is None and is_loopback(parsed_in.hostname or "") and parsed_in.port is not None:
-                tunnel_url = normalized_ws
-            elif server_tunnel:
-                parsed_srv = urllib.parse.urlsplit(normalize_relay_ws_url(server_tunnel))
-                tunnel_url = urllib.parse.urlunsplit(("ws", parsed_srv.netloc, parsed_srv.path, "", ""))
-            else:
-                tunnel_url = normalized_ws
+        if server_tunnel:
+            srv_parsed = urllib.parse.urlsplit(normalize_relay_ws_url(server_tunnel))
+            srv_path = srv_parsed.path or "/v1/tunnel"
         else:
-            # Preserve caller's custom prefix when reverse proxy stripped it before forwarding to RelayServer.
-            in_path = parsed_in.path.rstrip("/")
-            if server_tunnel and (not in_path or in_path in ("/v1/tunnel", "/v1/enroll")):
-                tunnel_url = normalize_relay_ws_url(server_tunnel)
+            srv_parsed = None
+            srv_path = f"{caller_base}/v1/tunnel" if caller_base else "/v1/tunnel"
+
+        if caller_base and srv_path != caller_base and not srv_path.startswith(f"{caller_base}/"):
+            effective_path = f"{caller_base}{srv_path}"
+        else:
+            effective_path = srv_path
+
+        if parsed_in.scheme.lower() in ("ws", "http"):
+            ws_scheme = "ws"
+            if connect_host is None and is_loopback(parsed_in.hostname or "") and parsed_in.port is not None:
+                netloc = parsed_in.netloc
             else:
-                tunnel_url = normalized_ws
+                netloc = (srv_parsed.netloc if (srv_parsed and srv_parsed.netloc) else parsed_in.netloc)
+        else:
+            ws_scheme = "wss"
+            netloc = (srv_parsed.netloc if (srv_parsed and srv_parsed.netloc) else parsed_in.netloc)
+        tunnel_url = urllib.parse.urlunsplit((ws_scheme, netloc, effective_path, "", ""))
+
+        if public_url and caller_base:
+            pub_parsed = urllib.parse.urlsplit(public_url)
+            if (
+                pub_parsed.netloc == parsed_in.netloc
+                and pub_parsed.path != caller_base
+                and not pub_parsed.path.startswith(f"{caller_base}/")
+            ):
+                public_url = urllib.parse.urlunsplit(
+                    (pub_parsed.scheme, pub_parsed.netloc, f"{caller_base}{pub_parsed.path}", "", "")
+                ).rstrip("/")
 
         return await self.configure_relay(
             enabled=True,

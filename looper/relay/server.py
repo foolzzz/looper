@@ -1784,6 +1784,17 @@ class RelayServer:
             await self._send_json(conn, writer, 503, {"error": "tunnel_offline", "slug": slug}, close=True)
             return True
 
+        async def _stop_disconnect_watch() -> None:
+            nonlocal disconnect_task
+            if disconnect_task is not None:
+                task = disconnect_task
+                disconnect_task = None
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
         try:
             if has_body:
                 req_task = asyncio.create_task(_forward_request_body())
@@ -1798,6 +1809,7 @@ class RelayServer:
             )
 
             if first_item == ("_body_too_large", None):
+                session.remove_stream(stream.stream_id)
                 await self._send_json(conn, writer, 413, {"error": "payload_too_large"}, close=True)
                 if not is_tls and writer.can_write_eof():
                     with contextlib.suppress(Exception):
@@ -1805,9 +1817,11 @@ class RelayServer:
                 await asyncio.sleep(0.01)
                 return True
             if first_item == ("_client_disconnected", None):
+                session.remove_stream(stream.stream_id)
                 await self._send_stream_cancel(session, stream.stream_id, "client_disconnected")
                 return True
             if first_item == ("_timeout", None):
+                session.remove_stream(stream.stream_id)
                 await self._send_stream_cancel(session, stream.stream_id, "response_timeout")
                 await self._send_json(conn, writer, 504, {"error": "gateway_timeout"}, close=True)
                 return True
@@ -1820,7 +1834,17 @@ class RelayServer:
             status = int(payload["status"])
             res_headers = sanitize_response_headers(payload.get("headers") or [])
             allows_body = not (100 <= status < 200 or status in (204, 304) or method == "HEAD")
-            has_content_length = any(k.lower() == "content-length" for k, _ in res_headers)
+            expected_content_length: int | None = None
+            for k, v in res_headers:
+                if k.lower() == "content-length":
+                    try:
+                        parsed_cl = int(v.strip())
+                        if parsed_cl >= 0:
+                            expected_content_length = parsed_cl
+                    except ValueError:
+                        expected_content_length = None
+                    break
+            has_content_length = expected_content_length is not None
 
             out_headers: list[tuple[bytes, bytes]] = [
                 (k.encode("latin-1"), v.encode("latin-1")) for k, v in res_headers
@@ -1837,47 +1861,65 @@ class RelayServer:
             await writer.drain()
             response_started = True
 
+            sent_body_bytes = 0
             acked_bytes = 0
             window_ack_threshold = max(1, self.config.stream_window_bytes // 4)
 
-            while True:
-                item = await self._wait_stream_item(
-                    stream,
-                    client_disconnected=client_disconnected,
-                    body_too_large=body_too_large,
-                    timeout_s=None,
-                )
-                if item == ("_client_disconnected", None):
-                    await self._send_stream_cancel(session, stream.stream_id, "client_disconnected")
-                    return True
-                if item == ("_body_too_large", None):
-                    return True
-                item_kind, item_payload = item
-                if item_kind == "body":
-                    chunk_bytes, eos = item_payload
-                    if chunk_bytes and allows_body:
-                        writer.write(conn.send(h11.Data(data=chunk_bytes)))
-                        await writer.drain()
-                        acked_bytes += len(chunk_bytes)
-                        if acked_bytes >= window_ack_threshold and not eos:
-                            try:
-                                await session.send_control(
-                                    make_stream_window(stream_id=stream.stream_id, delta=acked_bytes)
-                                )
-                            except Exception:
-                                pass
-                            acked_bytes = 0
-                    if eos:
+            if not allows_body or expected_content_length == 0:
+                await _stop_disconnect_watch()
+                writer.write(conn.send(h11.EndOfMessage()))
+                await writer.drain()
+            else:
+                while True:
+                    item = await self._wait_stream_item(
+                        stream,
+                        client_disconnected=client_disconnected,
+                        body_too_large=body_too_large,
+                        timeout_s=None,
+                    )
+                    if item == ("_client_disconnected", None):
+                        await self._send_stream_cancel(session, stream.stream_id, "client_disconnected")
+                        return True
+                    if item == ("_body_too_large", None):
+                        return True
+                    item_kind, item_payload = item
+                    if item_kind == "body":
+                        chunk_bytes, eos = item_payload
+                        if chunk_bytes and allows_body:
+                            sent_body_bytes += len(chunk_bytes)
+                            complete_by_cl = (
+                                expected_content_length is not None and sent_body_bytes >= expected_content_length
+                            )
+                            if eos or complete_by_cl:
+                                await _stop_disconnect_watch()
+                            writer.write(conn.send(h11.Data(data=chunk_bytes)))
+                            if eos or complete_by_cl:
+                                writer.write(conn.send(h11.EndOfMessage()))
+                                await writer.drain()
+                                break
+                            await writer.drain()
+                            acked_bytes += len(chunk_bytes)
+                            if acked_bytes >= window_ack_threshold:
+                                try:
+                                    await session.send_control(
+                                        make_stream_window(stream_id=stream.stream_id, delta=acked_bytes)
+                                    )
+                                except Exception:
+                                    pass
+                                acked_bytes = 0
+                        elif eos:
+                            await _stop_disconnect_watch()
+                            writer.write(conn.send(h11.EndOfMessage()))
+                            await writer.drain()
+                            break
+                    elif item_kind == "end":
+                        await _stop_disconnect_watch()
                         writer.write(conn.send(h11.EndOfMessage()))
                         await writer.drain()
                         break
-                elif item_kind == "end":
-                    writer.write(conn.send(h11.EndOfMessage()))
-                    await writer.drain()
-                    break
-                elif item_kind == "cancel":
-                    # Mid-stream cancellation from tunnel: close socket so client does not see clean EOF.
-                    return True
+                    elif item_kind == "cancel":
+                        # Mid-stream cancellation from tunnel: close socket so client does not see clean EOF.
+                        return True
 
             if req_task is not None and not req_task.done():
                 if body_done.is_set():
@@ -1889,12 +1931,7 @@ class RelayServer:
             await self._send_stream_cancel(session, stream.stream_id, "client_disconnected")
             return True
         finally:
-            if disconnect_task is not None:
-                disconnect_task.cancel()
-                try:
-                    await disconnect_task
-                except asyncio.CancelledError:
-                    pass
+            await _stop_disconnect_watch()
             if req_task is not None and not req_task.done():
                 req_task.cancel()
                 try:

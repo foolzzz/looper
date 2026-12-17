@@ -901,7 +901,7 @@ class _PlanStore:
 
     async def record_gate_failure(
         self, step_id: str, task_id: str, *, failed_through: int, failed_at: Any,
-        build_message: Any, min_failures: int = 1, **_: object,
+        build_message: Any, **_: object,
     ) -> dict[str, Any] | None:
         stored = self.gates.get(task_id, {}).get(step_id)
         if stored is None or stored["state"] not in ("open", "discussing"):
@@ -909,8 +909,7 @@ class _PlanStore:
         if stored["state"] == "open":
             stored["state"] = "discussing"
         prev_through = int(stored.get("failed_through") or 0)
-        next_failures = int(stored.get("failures") or 0) + 1 if int(failed_through) <= prev_through else 1
-        stored["failures"] = max(max(1, int(min_failures)), next_failures)
+        stored["failures"] = int(stored.get("failures") or 0) + 1 if int(failed_through) <= prev_through else 1
         stored["failed_through"] = max(prev_through, int(failed_through))
         prev_at = stored.get("failed_at")
         stored["failed_at"] = failed_at if prev_at is None else max(prev_at, failed_at)

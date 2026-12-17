@@ -2540,11 +2540,10 @@ class PlannerAgent:
                 exc.failure is not None
                 and exc.failure.cls is failures.FailureClass.ENVIRONMENT
             )
-            min_failures = (len(GATE_RETRY_WAIT_SEC) + 1) if non_retryable_env else 1
 
             def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
                 count = int(updated_row.get("failures") or 1)
-                if count <= len(GATE_RETRY_WAIT_SEC):
+                if not non_retryable_env and count <= len(GATE_RETRY_WAIT_SEC):
                     again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[count - 1] / 60))} min, "
                              "and your next message sends it again too.")
                 else:
@@ -2556,7 +2555,6 @@ class PlannerAgent:
                     step.step_id, self._task_id,
                     failed_through=newest, failed_at=failed_at,
                     build_message=build_error_message,
-                    min_failures=min_failures,
                 )
             except Exception:
                 logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
@@ -2571,6 +2569,7 @@ class PlannerAgent:
                     step.gate = Gate.from_row(persisted)
                 return
             step.gate = Gate.from_row(updated)
+            step.gate.auto_retry = not non_retryable_env
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
                                           f"(failure {step.gate.failures}): {exc}"[:500],
                                  category=db_activity.ActivityCategory.PROGRESS)

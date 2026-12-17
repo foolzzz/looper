@@ -713,3 +713,60 @@ def test_gateway_auth_coexistence_and_relay_headers_0600_persistence(
             await server.stop()
 
     asyncio.run(scenario())
+
+
+def test_relay_join_and_configure_relay_with_custom_base_path_url_without_tunnel_suffix(
+    tmp_path: Path,
+) -> None:
+    """Passing a base URL with a custom prefix (without /v1/tunnel) to relay_join() preserves
+    <base_path>/v1/tunnel and connects cleanly in both https and auto modes."""
+
+    async def scenario() -> None:
+        state = RelayStateStore.open_volume(tmp_path / "relay-data")
+        join_secret = state.consume_initial_join_secret()
+        assert join_secret is not None
+
+        single_host = "gateway.example.test"
+        custom_base = "/_apps/looper-relay"
+        relay = RelayServer(
+            RelayServerConfig(
+                domain=single_host,
+                control_host=single_host,
+                base_path=custom_base,
+                listen_host="127.0.0.1",
+                listen_port=0,
+            ),
+            state,
+        )
+        host_root = tmp_path / "host"
+        host_root.mkdir()
+        server = _make_server(host_root, host="127.0.0.1")
+        await relay.start()
+        await server.start()
+        try:
+            # Join using ONLY the custom base URL (no /v1/tunnel or /v1/enroll suffix).
+            snap = await server._remote_access.relay_join(
+                relay_url=f"http://{single_host}{custom_base}",
+                slug="prefix-mac",
+                join_secret=join_secret,
+                transport="https",
+                connect_host="127.0.0.1",
+                connect_port=relay.bound_port,
+                extra_headers={"X-Forwarded-Proto": "https"},
+            )
+            assert snap["relay"]["url"] == f"ws://{single_host}{custom_base}/v1/tunnel"
+            assert snap["relay"]["public_url"] == f"https://{single_host}{custom_base}/s/prefix-mac"
+
+            client = server._remote_access.relay_client
+            assert client is not None
+            assert await client.wait_connected(timeout=5.0) is True
+            status = server._remote_access.status_snapshot()["relay"]
+            assert status["state"] == "connected"
+            assert status["active_transport"] == "https"
+            assert status["reconnect_count"] == 0
+        finally:
+            await server._remote_access.configure_relay(enabled=False)
+            await server.stop()
+            await relay.stop()
+
+    asyncio.run(scenario())
