@@ -120,6 +120,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "digital_employees.scratchpad_tidy",
     "digital_employees.scratchpad_undo",
     "digital_employees.consolidate_managers",
+    "digital_employees.split_to_backoffice",
     "digital_employees.blueprint_import",
     "digital_employees.blueprint_rollback",
     "inbound_bus.ingest",

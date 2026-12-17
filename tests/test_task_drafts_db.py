@@ -443,7 +443,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.trust_set", "digital_employees.trust_record_outcome",
         "digital_employees.role_templates_list", "digital_employees.apply_role_template",
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
-        "digital_employees.consolidate_managers",
+        "digital_employees.consolidate_managers", "digital_employees.split_to_backoffice",
         "digital_employees.generate_warroom", "digital_employees.generate_meeting_brief",
         "digital_employees.blueprint_export", "digital_employees.blueprint_import",
         "digital_employees.blueprint_rollback", "digital_employees.soul_assembly",
