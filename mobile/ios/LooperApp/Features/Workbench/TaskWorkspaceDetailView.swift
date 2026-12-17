@@ -64,9 +64,9 @@ struct TaskWorkspaceDetailView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Workspace Tab", selection: $selectedTab) {
+                Picker(store.tx("工作区标签", "Workspace Tab"), selection: $selectedTab) {
                     ForEach(WorkspaceTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Text(tabTitle(tab)).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -100,10 +100,10 @@ struct TaskWorkspaceDetailView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
-                    .accessibilityLabel("Refresh")
+                    .accessibilityLabel(store.tx("刷新", "Refresh"))
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(store.tx("完成", "Done")) { dismiss() }
                 }
             }
             .task(id: initialTask.taskId) {
@@ -130,6 +130,15 @@ struct TaskWorkspaceDetailView: View {
                     diffCommentBanner = confirmation
                 }
             }
+        }
+    }
+
+    private func tabTitle(_ tab: WorkspaceTab) -> String {
+        switch tab {
+        case .control: return store.tx("控制", "Control")
+        case .diff: return "Diff"
+        case .files: return store.tx("文件", "Files")
+        case .gitPR: return "Git & PR"
         }
     }
 
@@ -165,7 +174,7 @@ struct TaskWorkspaceDetailView: View {
                     Text(task.name)
                         .font(.title3.weight(.semibold))
 
-                    Text("Task ID: \(task.taskId)")
+                    Text("\(store.tx("任务 ID", "Task ID")): \(task.taskId)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
@@ -174,7 +183,7 @@ struct TaskWorkspaceDetailView: View {
                 .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 // Quick task controls
-                detailSection(title: "任务控制") {
+                detailSection(title: store.tx("任务控制", "Task Controls")) {
                     VStack(spacing: 10) {
                         HStack(spacing: 8) {
                             if task.status == "running" || task.status == "in_progress" {
@@ -185,7 +194,7 @@ struct TaskWorkspaceDetailView: View {
                                         await loadFullDetail()
                                     }
                                 } label: {
-                                    Label("停止", systemImage: "stop.fill")
+                                    Label(store.tx("停止", "Stop"), systemImage: "stop.fill")
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -199,7 +208,7 @@ struct TaskWorkspaceDetailView: View {
                                         await loadFullDetail()
                                     }
                                 } label: {
-                                    Label("启动", systemImage: "play.fill")
+                                    Label(store.tx("启动", "Start"), systemImage: "play.fill")
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -214,7 +223,7 @@ struct TaskWorkspaceDetailView: View {
                                     await loadFullDetail()
                                 }
                             } label: {
-                                Label("重启", systemImage: "arrow.counterclockwise")
+                                Label(store.tx("重启", "Restart"), systemImage: "arrow.counterclockwise")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
@@ -227,7 +236,7 @@ struct TaskWorkspaceDetailView: View {
                                     await loadFullDetail()
                                 }
                             } label: {
-                                Label("取消", systemImage: "xmark.circle")
+                                Label(store.tx("取消", "Cancel"), systemImage: "xmark.circle")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
@@ -242,7 +251,10 @@ struct TaskWorkspaceDetailView: View {
                                     await loadFullDetail()
                                 }
                             } label: {
-                                Label("放行花费等待 (Release Cost Hold)", systemImage: "dollarsign.circle.fill")
+                                Label(
+                                    store.tx("放行花费等待", "Release Cost Hold"),
+                                    systemImage: "dollarsign.circle.fill"
+                                )
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -253,7 +265,7 @@ struct TaskWorkspaceDetailView: View {
                 }
 
                 if let progress = task.latestProgress, !progress.isEmpty {
-                    detailSection(title: "Latest Progress") {
+                    detailSection(title: store.tx("最新进展", "Latest Progress")) {
                         Text(progress)
                             .font(.subheadline)
                             .textSelection(.enabled)
@@ -261,7 +273,7 @@ struct TaskWorkspaceDetailView: View {
                 }
 
                 if !task.steps.isEmpty {
-                    detailSection(title: "Steps") {
+                    detailSection(title: store.tx("步骤", "Steps")) {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(task.steps) { step in
                                 HStack(alignment: .top, spacing: 10) {
@@ -286,7 +298,7 @@ struct TaskWorkspaceDetailView: View {
                 }
 
                 if let result = task.resultSummary, !result.isEmpty {
-                    detailSection(title: "Result", trailing: {
+                    detailSection(title: store.tx("执行结果", "Result"), trailing: {
                         Button {
                             #if canImport(UIKit)
                             UIPasteboard.general.string = result
@@ -294,15 +306,18 @@ struct TaskWorkspaceDetailView: View {
                             LooperHaptics.impactLight()
                             copiedResult = true
                         } label: {
-                            Label(copiedResult ? "Copied" : "Copy", systemImage: copiedResult ? "checkmark" : "doc.on.doc")
+                            Label(
+                                copiedResult ? store.tx("已复制", "Copied") : store.tx("复制", "Copy"),
+                                systemImage: copiedResult ? "checkmark" : "doc.on.doc"
+                            )
                                 .font(.caption)
                         }
                     }) {
-                        MarkdownMessageContent(markdown: result)
+                        MarkdownMessageContent(markdown: result, store: store)
                     }
                 } else if let requirement = task.requirement, !requirement.isEmpty {
-                    detailSection(title: "Requirement") {
-                        MarkdownMessageContent(markdown: requirement)
+                    detailSection(title: store.tx("任务需求", "Requirement")) {
+                        MarkdownMessageContent(markdown: requirement, store: store)
                     }
                 }
             }
@@ -316,7 +331,7 @@ struct TaskWorkspaceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if isLoadingDiff {
-                    ProgressView("Loading unified diff...")
+                    ProgressView(store.tx("正在加载 Diff...", "Loading unified diff..."))
                         .frame(maxWidth: .infinity, minHeight: 200)
                 } else if let diffError {
                     inlineErrorBanner(diffError) {
@@ -325,23 +340,26 @@ struct TaskWorkspaceDetailView: View {
                 } else if let diff = diffResponse {
                     if diff.kind != "ok" {
                         ContentUnavailableView(
-                            "Diff Unavailable",
+                            store.tx("Diff 不可用", "Diff Unavailable"),
                             systemImage: "doc.text.magnifyingglass",
-                            description: Text(diff.reason ?? "Workspace diff is unavailable.")
+                            description: Text(diff.reason ?? store.tx("当前工作区 Diff 不可用。", "Workspace diff is unavailable."))
                         )
                         .padding(.top, 40)
                     } else if diff.files.isEmpty {
                         ContentUnavailableView(
-                            "No Changes",
+                            store.tx("无文件变更", "No Changes"),
                             systemImage: "checkmark.circle",
-                            description: Text("This task currently has no changed files.")
+                            description: Text(store.tx("当前任务暂无已变更文件。", "This task currently has no changed files."))
                         )
                         .padding(.top, 40)
                     } else {
                         let totalAdd = diff.files.reduce(0) { $0 + $1.additions }
                         let totalDel = diff.files.reduce(0) { $0 + $1.deletions }
                         HStack(spacing: 12) {
-                            Label("\(diff.files.count) files", systemImage: "doc.on.doc")
+                            Label(
+                                store.tx("\(diff.files.count) 个文件", "\(diff.files.count) files"),
+                                systemImage: "doc.on.doc"
+                            )
                                 .font(.caption.weight(.semibold))
                             Text("+\(totalAdd)")
                                 .font(.caption.monospacedDigit().weight(.semibold))
@@ -350,7 +368,11 @@ struct TaskWorkspaceDetailView: View {
                                 .font(.caption.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(LooperTheme.danger)
                             Spacer()
-                            Button(expandedDiffPaths.count == diff.files.count ? "全部折叠" : "全部展开") {
+                            Button(
+                                expandedDiffPaths.count == diff.files.count
+                                    ? store.tx("全部折叠", "Collapse All")
+                                    : store.tx("全部展开", "Expand All")
+                            ) {
                                 if expandedDiffPaths.count == diff.files.count {
                                     expandedDiffPaths.removeAll()
                                 } else {
@@ -384,6 +406,7 @@ struct TaskWorkspaceDetailView: View {
                         ForEach(diff.files) { file in
                             CollapsibleDiffCard(
                                 file: file,
+                                store: store,
                                 isExpanded: Binding(
                                     get: { expandedDiffPaths.contains(file.path) },
                                     set: { open in
@@ -421,7 +444,7 @@ struct TaskWorkspaceDetailView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("搜索路径...", text: $fileSearchText)
+                TextField(store.tx("搜索路径...", "Filter path..."), text: $fileSearchText)
                     .textFieldStyle(.plain)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -440,7 +463,7 @@ struct TaskWorkspaceDetailView: View {
             .padding(.vertical, 10)
 
             if isLoadingFiles {
-                ProgressView("Loading files...")
+                ProgressView(store.tx("正在加载文件...", "Loading files..."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let filesError {
                 inlineErrorBanner(filesError) {
@@ -450,15 +473,15 @@ struct TaskWorkspaceDetailView: View {
                 Spacer()
             } else if let resp = filesResponse, resp.kind != "ok" {
                 ContentUnavailableView(
-                    "Files Unavailable",
+                    store.tx("文件列表不可用", "Files Unavailable"),
                     systemImage: "folder.badge.questionmark",
-                    description: Text(resp.reason ?? "Task workspace directory is unavailable.")
+                    description: Text(resp.reason ?? store.tx("当前任务工作区目录不可用。", "Task workspace directory is unavailable."))
                 )
             } else if filteredFileEntries.isEmpty {
                 ContentUnavailableView(
-                    "No Matching Files",
+                    store.tx("无匹配文件", "No Matching Files"),
                     systemImage: "doc.questionmark",
-                    description: Text("Try clearing the filter or refreshing.")
+                    description: Text(store.tx("请尝试清空搜索词或刷新。", "Try clearing the filter or refreshing."))
                 )
             } else {
                 List(filteredFileEntries) { entry in
@@ -504,7 +527,7 @@ struct TaskWorkspaceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if isLoadingGitPR {
-                    ProgressView("Loading Git & PR status...")
+                    ProgressView(store.tx("正在加载 Git 与 PR 状态...", "Loading Git & PR status..."))
                         .frame(maxWidth: .infinity, minHeight: 200)
                 } else if let gitPRError {
                     inlineErrorBanner(gitPRError) {
@@ -512,9 +535,9 @@ struct TaskWorkspaceDetailView: View {
                     }
                 } else {
                     if let git = gitStatus {
-                        detailSection(title: "Git Branch") {
+                        detailSection(title: store.tx("Git 分支", "Git Branch")) {
                             if git.kind != "ok" {
-                                Text(git.reason ?? "Git repository unavailable.")
+                                Text(git.reason ?? store.tx("Git 仓库不可用。", "Git repository unavailable."))
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             } else {
@@ -528,7 +551,7 @@ struct TaskWorkspaceDetailView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     if let base = git.baseBranch, !base.isEmpty {
-                                        Text("Base: \(base)")
+                                        Text("\(store.tx("基线", "Base")): \(base)")
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                     }
@@ -545,7 +568,7 @@ struct TaskWorkspaceDetailView: View {
                                     }
                                     if !git.commits.isEmpty {
                                         Divider()
-                                        Text("Recent Commits")
+                                        Text(store.tx("最近提交", "Recent Commits"))
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(.secondary)
                                         ForEach(git.commits.prefix(5)) { commit in
@@ -565,7 +588,7 @@ struct TaskWorkspaceDetailView: View {
                     }
 
                     if let prResp = prStatus {
-                        detailSection(title: "Pull Request & CI") {
+                        detailSection(title: store.tx("Pull Request 与 CI", "Pull Request & CI")) {
                             if let pr = prResp.pr {
                                 VStack(alignment: .leading, spacing: 10) {
                                     HStack(alignment: .top) {
@@ -582,7 +605,7 @@ struct TaskWorkspaceDetailView: View {
 
                                     if let url = URL(string: pr.url) {
                                         Link(destination: url) {
-                                            Label("在 GitHub 打开 PR", systemImage: "safari")
+                                            Label(store.tx("在 GitHub 打开 PR", "Open PR on GitHub"), systemImage: "safari")
                                                 .font(.caption.weight(.medium))
                                         }
                                     }
@@ -625,7 +648,10 @@ struct TaskWorkspaceDetailView: View {
                                             )
                                         }
                                     } label: {
-                                        Label("让 Agent 修复 CI", systemImage: "wrench.and.screwdriver.fill")
+                                        Label(
+                                            store.tx("让 Agent 修复 CI", "Ask Agent to Fix CI"),
+                                            systemImage: "wrench.and.screwdriver.fill"
+                                        )
                                             .frame(maxWidth: .infinity)
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -634,7 +660,7 @@ struct TaskWorkspaceDetailView: View {
                                 }
                             } else {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text(prResp.reason ?? "No pull request found for this branch.")
+                                    Text(prResp.reason ?? store.tx("当前分支未关联 Pull Request。", "No pull request found for this branch."))
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                 }
@@ -659,7 +685,9 @@ struct TaskWorkspaceDetailView: View {
             VoiceDictationStatusStrip(controller: dictationController)
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(
-                    isReadOnly ? "Read-only device" : "给任务发送语音或文字指令...",
+                    isReadOnly
+                        ? store.tx("只读设备", "Read-only device")
+                        : store.tx("给任务发送语音或文字指令...", "Send voice or text instruction to task..."),
                     text: $instructionDraft,
                     axis: .vertical
                 )
@@ -685,7 +713,7 @@ struct TaskWorkspaceDetailView: View {
                         .foregroundStyle(canSendInstruction ? LooperTheme.accent : Color.secondary.opacity(0.4))
                 }
                 .disabled(!canSendInstruction)
-                .accessibilityLabel("Send task instruction")
+                .accessibilityLabel(store.tx("发送任务指令", "Send task instruction"))
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
@@ -790,7 +818,7 @@ struct TaskWorkspaceDetailView: View {
                 .font(.footnote)
                 .foregroundStyle(LooperTheme.danger)
             Spacer()
-            Button("Retry", action: onRetry)
+            Button(store.tx("重试", "Retry"), action: onRetry)
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -887,6 +915,7 @@ private struct DiffDisplayLine: Identifiable {
 
 private struct CollapsibleDiffCard: View {
     let file: TaskDiffFile
+    let store: LooperStore
     @Binding var isExpanded: Bool
     let onSelectLine: (DiffLineSelection) -> Void
 
@@ -924,18 +953,18 @@ private struct CollapsibleDiffCard: View {
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             if file.binary {
-                Text("Binary file changed")
+                Text(store.tx("二进制文件已变更", "Binary file changed"))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .padding(.top, 8)
             } else if file.patch.isEmpty {
-                Text("(Empty patch)")
+                Text(store.tx("(空差异)", "(Empty patch)"))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .padding(.top, 8)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("轻点代码行可向 Agent 发送行级修改意见")
+                    Text(store.tx("轻点代码行可向 Agent 发送行级修改意见", "Tap a code line to send inline feedback to the Agent"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .padding(.top, 6)
@@ -1054,11 +1083,13 @@ private struct DiffLineCommentSheet: View {
     @State private var isSending = false
     @State private var errorMessage: String?
 
-    private let quickSuggestions = [
-        "请修复这里的边界条件",
-        "请补充对应的单元测试",
-        "请简化这里的实现",
-    ]
+    private var quickSuggestions: [String] {
+        [
+            store.tx("请修复这里的边界条件", "Please fix the edge case here"),
+            store.tx("请补充对应的单元测试", "Please add unit tests for this"),
+            store.tx("请简化这里的实现", "Please simplify this implementation"),
+        ]
+    }
 
     var body: some View {
         NavigationStack {
@@ -1089,7 +1120,11 @@ private struct DiffLineCommentSheet: View {
                     }
                 }
 
-                TextField("输入要发给任务 Agent 的修改指令...", text: $commentText, axis: .vertical)
+                TextField(
+                    store.tx("输入要发给任务 Agent 的修改指令...", "Enter feedback for the task Agent..."),
+                    text: $commentText,
+                    axis: .vertical
+                )
                     .lineLimit(3 ... 6)
                     .textFieldStyle(.plain)
                     .padding(12)
@@ -1108,7 +1143,7 @@ private struct DiffLineCommentSheet: View {
                                 await store.sendTaskInstruction(task: task, instruction: fallbackText)
                             }
                         } label: {
-                            Label("改为通过 Manager 发送", systemImage: "sparkles")
+                            Label(store.tx("改为通过秘书发送", "Send via Secretary instead"), systemImage: "sparkles")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
@@ -1125,7 +1160,7 @@ private struct DiffLineCommentSheet: View {
                         if isSending {
                             ProgressView()
                         } else {
-                            Label("发送到任务 Agent", systemImage: "paperplane.fill")
+                            Label(store.tx("发送到任务 Agent", "Send to Task Agent"), systemImage: "paperplane.fill")
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -1135,11 +1170,11 @@ private struct DiffLineCommentSheet: View {
                 .disabled(isReadOnly || isSending || commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding(16)
-            .navigationTitle("Diff 行级批注")
+            .navigationTitle(store.tx("Diff 行级批注", "Diff Line Comment"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(store.tx("取消", "Cancel")) { dismiss() }
                 }
             }
         }
@@ -1160,7 +1195,12 @@ private struct DiffLineCommentSheet: View {
                 comment: trimmed
             )
             LooperHaptics.success()
-            onDispatched("已发送行级批注至 \(selection.path):\(selection.lineNumber)")
+            onDispatched(
+                store.tx(
+                    "已发送行级批注至 \(selection.path):\(selection.lineNumber)",
+                    "Sent line comment to \(selection.path):\(selection.lineNumber)"
+                )
+            )
             dismiss()
         } catch {
             LooperHaptics.error()
@@ -1204,13 +1244,17 @@ private struct TaskFilePreviewSheet: View {
         NavigationStack {
             Group {
                 if isLoading {
-                    ProgressView("Reading file...")
+                    ProgressView(store.tx("正在读取文件...", "Reading file..."))
                 } else if let errorMessage {
-                    ContentUnavailableView("Unable to Read File", systemImage: "exclamationmark.triangle", description: Text(errorMessage))
+                    ContentUnavailableView(
+                        store.tx("无法读取文件", "Unable to Read File"),
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(errorMessage)
+                    )
                 } else if let file = fileResponse {
                     if file.binary {
                         ContentUnavailableView(
-                            "Binary File",
+                            store.tx("二进制文件", "Binary File"),
                             systemImage: "doc.zipper",
                             description: Text("\(file.path) (\(file.size) bytes)")
                         )
@@ -1264,7 +1308,7 @@ private struct TaskFilePreviewSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if isEditing {
-                        Button("Cancel") {
+                        Button(store.tx("取消", "Cancel")) {
                             draftContent = fileResponse?.content ?? ""
                             saveErrorMessage = nil
                             isEditing = false
@@ -1278,7 +1322,10 @@ private struct TaskFilePreviewSheet: View {
                             LooperHaptics.impactLight()
                             copied = true
                         } label: {
-                            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                            Label(
+                                copied ? store.tx("已复制", "Copied") : store.tx("复制", "Copy"),
+                                systemImage: copied ? "checkmark" : "doc.on.doc"
+                            )
                         }
                     }
                 }
@@ -1290,40 +1337,40 @@ private struct TaskFilePreviewSheet: View {
                             if isSaving {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("Save").fontWeight(.semibold)
+                                Text(store.tx("保存", "Save")).fontWeight(.semibold)
                             }
                         }
                         .disabled(isSaving || !hasUnsavedChanges)
                     } else {
                         if canEdit {
-                            Button("Edit") {
+                            Button(store.tx("编辑", "Edit")) {
                                 draftContent = fileResponse?.content ?? ""
                                 saveErrorMessage = nil
                                 saveSuccessMessage = nil
                                 isEditing = true
                             }
                         }
-                        Button("Done") { dismiss() }
+                        Button(store.tx("完成", "Done")) { dismiss() }
                     }
                 }
             }
             .alert(
-                "文件已在磁盘变更 (409 Conflict)",
+                store.tx("文件已在磁盘变更 (409 Conflict)", "File Changed on Disk (409 Conflict)"),
                 isPresented: Binding(
                     get: { conflictAlertMessage != nil },
                     set: { if !$0 { conflictAlertMessage = nil } }
                 )
             ) {
-                Button("重新加载最新内容", role: .destructive) {
+                Button(store.tx("重新加载最新内容", "Reload Latest"), role: .destructive) {
                     conflictAlertMessage = nil
                     isEditing = false
                     Task { await loadContent() }
                 }
-                Button("继续编辑", role: .cancel) {
+                Button(store.tx("继续编辑", "Keep Editing"), role: .cancel) {
                     conflictAlertMessage = nil
                 }
             } message: {
-                Text(conflictAlertMessage ?? "File changed on disk. Reload before saving.")
+                Text(conflictAlertMessage ?? store.tx("文件已在磁盘上被修改，请先重新加载再保存。", "File changed on disk. Reload before saving."))
             }
             .task {
                 await loadContent()
@@ -1379,13 +1426,19 @@ private struct TaskFilePreviewSheet: View {
                 reason: nil
             )
             isEditing = false
-            saveSuccessMessage = "已保存 (\(saved.bytesWritten) B)"
+            saveSuccessMessage = store.tx(
+                "已保存 (\(saved.bytesWritten) B)",
+                "Saved (\(saved.bytesWritten) B)"
+            )
             LooperHaptics.success()
         } catch let apiError as LooperAPIError {
             LooperHaptics.error()
             if case .fileConflict(let latestSha, let message) = apiError {
                 if let latestSha, !latestSha.isEmpty {
-                    conflictAlertMessage = "\(message)\n最新 SHA-256: \(latestSha.prefix(12))…"
+                    conflictAlertMessage = store.tx(
+                        "\(message)\n最新 SHA-256: \(latestSha.prefix(12))…",
+                        "\(message)\nLatest SHA-256: \(latestSha.prefix(12))…"
+                    )
                 } else {
                     conflictAlertMessage = message
                 }

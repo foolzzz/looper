@@ -250,6 +250,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         application: UIApplication,
         center: UNUserNotificationCenter
     ) {
+        #if targetEnvironment(simulator)
+        if SimulatorLaunchConfig.parse(arguments: ProcessInfo.processInfo.arguments) != nil {
+            return
+        }
+        #endif
         center.requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
             guard granted else { return }
             DispatchQueue.main.async {

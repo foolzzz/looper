@@ -24,9 +24,9 @@ struct ServersView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Connected Instances") {
+                Section(store.tx("已配对实例", "Connected Instances")) {
                     if store.servers.isEmpty {
-                        Text("No Looper instances paired yet.")
+                        Text(store.tx("尚未配对任何 Looper 实例。", "No Looper instances paired yet."))
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.servers) { server in
@@ -44,7 +44,9 @@ struct ServersView: View {
                                                 .font(.headline)
                                                 .foregroundStyle(.primary)
                                             StatusPill(
-                                                server.scope == .full ? "Full" : "Read Only",
+                                                server.scope == .full
+                                                    ? store.tx("读写", "Full")
+                                                    : store.tx("只读", "Read Only"),
                                                 color: server.scope == .full ? LooperTheme.success : LooperTheme.warning
                                             )
                                             if store.activeServerId == server.id {
@@ -69,11 +71,16 @@ struct ServersView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
                                         if server.endpoints.count > 1 {
-                                            Text("\(server.endpoints.count) endpoints configured")
+                                            Text(
+                                                store.tx(
+                                                    "已配置 \(server.endpoints.count) 个端点",
+                                                    "\(server.endpoints.count) endpoints configured"
+                                                )
+                                            )
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        Text("Device: \(server.deviceId)")
+                                        Text("\(store.tx("设备", "Device")): \(server.deviceId)")
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
                                     }
@@ -86,31 +93,31 @@ struct ServersView: View {
                     Button {
                         isShowingScanner = true
                     } label: {
-                        Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
+                        Label(store.tx("扫描配对二维码", "Scan Pairing QR Code"), systemImage: "qrcode.viewfinder")
                     }
                     .disabled(isPairing)
 
                     Button {
                         pastePairingPayloadFromClipboard()
                     } label: {
-                        Label("Paste Pairing Link or JSON", systemImage: "doc.on.clipboard")
+                        Label(store.tx("粘贴配对链接或 JSON", "Paste Pairing Link or JSON"), systemImage: "doc.on.clipboard")
                     }
                     .disabled(isPairing)
 
                     Button {
                         isShowingManualPair = true
                     } label: {
-                        Label("Nearby / Manual / Direct Token", systemImage: "network")
+                        Label(store.tx("附近设备 / 手动 / 直连令牌", "Nearby / Manual / Direct Token"), systemImage: "network")
                     }
                     .disabled(isPairing)
                 }
 
                 if let active = store.activeServer {
-                    Section("Active Instance Health") {
-                        LabeledContent("Status") {
+                    Section(store.tx("当前实例状态", "Active Instance Health")) {
+                        LabeledContent(store.tx("状态", "Status")) {
                             StatusPill(connectionBadgeText, color: connectionBadgeColor)
                         }
-                        LabeledContent("Transport") {
+                        LabeledContent(store.tx("传输链路", "Transport")) {
                             HStack(spacing: 6) {
                                 TransportBadge(
                                     label: store.activeTransportLabel,
@@ -122,7 +129,7 @@ struct ServersView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        LabeledContent("Hysteresis") {
+                        LabeledContent(store.tx("切换策略", "Hysteresis")) {
                             Text(store.hysteresisStatusSummary)
                                 .font(.caption)
                                 .foregroundStyle(store.activeEndpointMode == .relay ? LooperTheme.warning : LooperTheme.success)
@@ -137,7 +144,7 @@ struct ServersView: View {
                                 }
                             } label: {
                                 HStack {
-                                    Label("立即探测直连 (Probe Direct LAN)", systemImage: "antenna.radiowaves.left.and.right")
+                                    Label(store.tx("立即探测直连", "Probe Direct LAN"), systemImage: "antenna.radiowaves.left.and.right")
                                     Spacer()
                                     if isProbingDirect {
                                         ProgressView().controlSize(.small)
@@ -148,21 +155,28 @@ struct ServersView: View {
                         }
                         if store.isUsingPlaintextLAN {
                             Label(
-                                "Plaintext private LAN HTTP (no TLS). Recommended only on trusted home/VPN networks.",
+                                store.tx(
+                                    "当前为局域网明文 HTTP（无 TLS），建议仅在受信任的家庭或 VPN 网络使用。",
+                                    "Plaintext private LAN HTTP (no TLS). Recommended only on trusted home/VPN networks."
+                                ),
                                 systemImage: "exclamationmark.shield.fill"
                             )
                             .font(.caption2)
                             .foregroundStyle(LooperTheme.warning)
                         }
                         if let fpPrefix = store.activePinnedFingerprintPrefix {
-                            LabeledContent("TLS Cert Pin") {
+                            LabeledContent(store.tx("TLS 证书指纹", "TLS Cert Pin")) {
                                 Label("sha256:\(fpPrefix)…", systemImage: "checkmark.shield.fill")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(LooperTheme.success)
                             }
                         }
                         if let activeEndpoint = store.activeEndpointURL {
-                            LabeledContent(store.isUsingFallbackEndpoint ? "Active (Fallback)" : "Active Endpoint") {
+                            LabeledContent(
+                                store.isUsingFallbackEndpoint
+                                    ? store.tx("当前端点（回退）", "Active (Fallback)")
+                                    : store.tx("当前端点", "Active Endpoint")
+                            ) {
                                 Text(activeEndpoint.host ?? activeEndpoint.absoluteString)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(store.isUsingFallbackEndpoint ? LooperTheme.warning : .secondary)
@@ -177,32 +191,35 @@ struct ServersView: View {
                                     }
                                 }
                             } label: {
-                                Label("Retry Connection", systemImage: "arrow.clockwise")
+                                Label(store.tx("重试连接", "Retry Connection"), systemImage: "arrow.clockwise")
                             }
                         }
                         let resolvedHealth = store.serverHealth ?? store.snapshot?.health
                         if let snapshot = store.snapshot {
                             let version = snapshot.serverVersion.isEmpty ? (resolvedHealth?.version ?? "") : snapshot.serverVersion
-                            LabeledContent("Server Version", value: version.isEmpty ? "Unknown" : version)
-                            LabeledContent("Managers", value: "\(snapshot.managersCount)")
-                            LabeledContent("Routing Mode", value: snapshot.routingMode.capitalized)
+                            LabeledContent(store.tx("服务版本", "Server Version"), value: version.isEmpty ? store.tx("未知", "Unknown") : version)
+                            LabeledContent(store.tx("数字员工数量", "Digital Employees"), value: "\(snapshot.managersCount)")
+                            LabeledContent(store.tx("路由模式", "Routing Mode"), value: snapshot.routingMode.capitalized)
                         } else if let health = resolvedHealth, !health.version.isEmpty {
-                            LabeledContent("Server Version", value: health.version)
+                            LabeledContent(store.tx("服务版本", "Server Version"), value: health.version)
                         }
                         if let health = resolvedHealth {
-                            LabeledContent("Scheduler", value: health.schedulerRunning ? "Running" : "Stopped")
+                            LabeledContent(
+                                store.tx("调度器", "Scheduler"),
+                                value: health.schedulerRunning ? store.tx("运行中", "Running") : store.tx("已停止", "Stopped")
+                            )
                             if let spend = health.spendTodayUsd {
-                                LabeledContent("Spend Today", value: String(format: "$%.2f", spend))
+                                LabeledContent(store.tx("今日花费", "Spend Today"), value: String(format: "$%.2f", spend))
                             }
                         }
-                        LabeledContent("Device ID", value: active.deviceId)
+                        LabeledContent(store.tx("设备 ID", "Device ID"), value: active.deviceId)
                             .font(.footnote.monospaced())
 
                         NavigationLink {
                             OpsMonitorView(store: store)
                         } label: {
                             HStack {
-                                Label("Ops Monitor", systemImage: "gauge.with.dots.needle.67percent")
+                                Label(store.tx("运维监控", "Ops Monitor"), systemImage: "gauge.with.dots.needle.67percent")
                                 Spacer()
                                 let poolCount = store.providerPoolAccounts.count
                                 let schedCount = store.schedules.filter(\.enabled).count
@@ -229,7 +246,7 @@ struct ServersView: View {
                             }
                         } label: {
                             HStack {
-                                Label("发送测试推送", systemImage: "bell.badge.fill")
+                                Label(store.tx("发送测试推送", "Send Test Push"), systemImage: "bell.badge.fill")
                                 Spacer()
                                 if isSendingTestPush {
                                     ProgressView().controlSize(.small)
@@ -254,7 +271,7 @@ struct ServersView: View {
                                             isPlaintextLAN: endpoint.isPlaintextLAN
                                         )
                                         if store.activeEndpointURL == endpoint.url && store.connectionState == .connected {
-                                            StatusPill("In Use", color: LooperTheme.success)
+                                            StatusPill(store.tx("使用中", "In Use"), color: LooperTheme.success)
                                         }
                                     }
                                     Text(endpoint.url.absoluteString)
@@ -273,7 +290,7 @@ struct ServersView: View {
                                     Button(role: .destructive) {
                                         store.removeEndpoint(url: endpoint.url, from: active.id)
                                     } label: {
-                                        Label("Remove", systemImage: "trash")
+                                        Label(store.tx("移除", "Remove"), systemImage: "trash")
                                     }
                                 }
                             }
@@ -289,7 +306,7 @@ struct ServersView: View {
                                     .keyboardType(.URL)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
-                                Button("Add") {
+                                Button(store.tx("添加", "Add")) {
                                     addEndpoint(to: active.id)
                                 }
                                 .buttonStyle(.bordered)
@@ -297,7 +314,7 @@ struct ServersView: View {
                                 .disabled(newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
 
-                            Picker("Type", selection: $newEndpointKindSelection) {
+                            Picker(store.tx("类型", "Type"), selection: $newEndpointKindSelection) {
                                 ForEach(EndpointKindSelection.allCases) { option in
                                     Text(option.title).tag(option)
                                 }
@@ -305,7 +322,10 @@ struct ServersView: View {
                             .pickerStyle(.segmented)
 
                             if !newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http://") {
-                                TextField("Optional TLS SHA-256 Pin (64 hex chars)", text: $newEndpointPinText)
+                                TextField(
+                                    store.tx("可选 TLS SHA-256 指纹（64 位十六进制）", "Optional TLS SHA-256 Pin (64 hex chars)"),
+                                    text: $newEndpointPinText
+                                )
                                     .font(.caption.monospaced())
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
@@ -314,7 +334,7 @@ struct ServersView: View {
                         .padding(.vertical, 2)
                     } header: {
                         HStack {
-                            Text("Endpoints & Direct-First Routing")
+                            Text(store.tx("端点与直连优先路由", "Endpoints & Direct-First Routing"))
                             Spacer()
                             if active.endpoints.count > 1 {
                                 EditButton()
@@ -323,13 +343,26 @@ struct ServersView: View {
                             }
                         }
                     } footer: {
-                        Text("On Wi-Fi, Looper probes Direct LAN endpoints first (3.5 s) and falls back to Direct HTTPS or Relay. On Cellular, LAN endpoints are skipped automatically.")
+                        Text(
+                            store.tx(
+                                "在 Wi-Fi 下优先探测局域网直连（3.5 秒），失败时自动回退至直连 HTTPS 或 Relay；蜂窝网络下自动跳过局域网端点。",
+                                "On Wi-Fi, Looper probes Direct LAN endpoints first (3.5 s) and falls back to Direct HTTPS or Relay. On Cellular, LAN endpoints are skipped automatically."
+                            )
+                        )
                     }
                 }
 
-                Section("Security") {
+                Section(store.tx("应用偏好", "App Preferences")) {
+                    Picker(store.tx("界面语言", "Language"), selection: $store.languagePreference) {
+                        Text(store.tx("跟随系统", "System")).tag(LooperLanguagePreference.system)
+                        Text("中文").tag(LooperLanguagePreference.zh)
+                        Text("English").tag(LooperLanguagePreference.en)
+                    }
+                }
+
+                Section(store.tx("安全", "Security")) {
                     Toggle(isOn: $faceIDLockEnabled) {
-                        Label("Require Face ID to Open", systemImage: "faceid")
+                        Label(store.tx("打开应用需要面容 ID", "Require Face ID to Open"), systemImage: "faceid")
                     }
                 }
 
@@ -338,14 +371,22 @@ struct ServersView: View {
                         Button(role: .destructive) {
                             isConfirmingDisconnect = true
                         } label: {
-                            Label("Sign Out of \(active.name)", systemImage: "rectangle.portrait.and.arrow.right")
+                            Label(
+                                store.tx("退出 \(active.name)", "Sign Out of \(active.name)"),
+                                systemImage: "rectangle.portrait.and.arrow.right"
+                            )
                         }
                     } footer: {
-                        Text("Revokes this device's token on the Looper host and removes it from Keychain.")
+                        Text(
+                            store.tx(
+                                "将立即在 Looper 主机吊销当前设备令牌并从钥匙串移除。",
+                                "Revokes this device's token on the Looper host and removes it from Keychain."
+                            )
+                        )
                     }
                 }
             }
-            .navigationTitle("Servers")
+            .navigationTitle(store.tx("服务器", "Servers"))
             .task(id: store.activeServerId) {
                 await store.refreshHealth()
             }
@@ -355,7 +396,7 @@ struct ServersView: View {
             }
             .overlay {
                 if isPairing {
-                    ProgressView("Connecting...")
+                    ProgressView(store.tx("正在连接...", "Connecting..."))
                         .padding(20)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
@@ -382,23 +423,28 @@ struct ServersView: View {
                 )
             }
             .confirmationDialog(
-                "Sign Out & Revoke Device?",
+                store.tx("退出登录并吊销设备？", "Sign Out & Revoke Device?"),
                 isPresented: $isConfirmingDisconnect,
                 titleVisibility: .visible
             ) {
-                Button("Sign Out", role: .destructive) {
+                Button(store.tx("退出登录", "Sign Out"), role: .destructive) {
                     LooperHaptics.warning()
                     Task { await store.disconnectActiveServer() }
                 }
-                Button("Cancel", role: .cancel) {}
+                Button(store.tx("取消", "Cancel"), role: .cancel) {}
             } message: {
-                Text("This device token will be revoked immediately on the Looper server.")
+                Text(
+                    store.tx(
+                        "此设备令牌将立即在 Looper 服务端失效。",
+                        "This device token will be revoked immediately on the Looper server."
+                    )
+                )
             }
-            .alert("Connection Error", isPresented: Binding(
+            .alert(store.tx("连接错误", "Connection Error"), isPresented: Binding(
                 get: { pairingError != nil },
                 set: { if !$0 { pairingError = nil } }
             )) {
-                Button("OK", role: .cancel) {}
+                Button(store.tx("好", "OK"), role: .cancel) {}
             } message: {
                 Text(pairingError ?? "")
             }
@@ -407,12 +453,12 @@ struct ServersView: View {
 
     private var connectionBadgeText: String {
         switch store.connectionState {
-        case .connected: return "connected"
-        case .connecting: return "connecting"
-        case .hostOffline: return "host offline"
-        case .disconnected: return "disconnected"
-        case .reauthRequired: return "revoked"
-        case .error: return "error"
+        case .connected: return store.tx("已连接", "connected")
+        case .connecting: return store.tx("连接中", "connecting")
+        case .hostOffline: return store.tx("主机离线", "host offline")
+        case .disconnected: return store.tx("未连接", "disconnected")
+        case .reauthRequired: return store.tx("已吊销", "revoked")
+        case .error: return store.tx("异常", "error")
         }
     }
 
@@ -434,7 +480,10 @@ struct ServersView: View {
         #endif
         let trimmed = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            pairingError = "Clipboard is empty. Copy a looper://pair?... link or JSON pairing payload first."
+            pairingError = store.tx(
+                "剪贴板为空，请先复制 looper://pair?... 链接或 JSON 配对内容。",
+                "Clipboard is empty. Copy a looper://pair?... link or JSON pairing payload first."
+            )
             return
         }
         Task { await pairFromRawURI(trimmed) }
