@@ -132,9 +132,24 @@ public enum DirectTokenError: Error, LocalizedError, Sendable, Equatable {
 public final class LooperStore {
     public typealias ClientFactory = @Sendable (ServerProfile?, any TokenStore) -> any LooperClientProtocol
 
+    private static let languagePreferenceDefaultsKey = "looper.ios.language_preference"
+
     public var servers: [ServerProfile]
     public var activeServerId: UUID?
     public var selectedTab: AppTab = .managerChat
+
+    public var languagePreference: LooperLanguagePreference {
+        didSet {
+            userDefaults.set(languagePreference.rawValue, forKey: Self.languagePreferenceDefaultsKey)
+        }
+    }
+    public var workbenchGroupingMode: WorkbenchGroupingMode = .status
+    public var simulatorShouldOpenSwitcherOnAppear: Bool = false
+    public private(set) var workbenchTasks: [TaskSummary] = []
+    public private(set) var archivedTaskIds: Set<String> = []
+    public private(set) var collabRequestsById: [String: EmployeeCollabRequest] = [:]
+    public private(set) var activeHandoffs: [EmployeeCollabRequest] = []
+    public var selectedWorkbenchManagerFilter: String? = nil
 
     public var highlightedGateId: String?
     public var highlightedClientRequestId: String?
@@ -145,7 +160,12 @@ public final class LooperStore {
     public var pendingConfirmation: ConfirmationChallenge?
 
     public var connectionState: ConnectionState = .disconnected
-    public var snapshot: BootstrapSnapshot?
+    public var snapshot: BootstrapSnapshot? {
+        didSet {
+            preferTasksPageStatusInMerge = false
+            rebuildWorkbenchTasks()
+        }
+    }
     public var serverHealth: ServerHealthSummary?
     public var managers: [ManagerInfo] = []
     public var selectedManagerId: String = "manager"
@@ -176,6 +196,7 @@ public final class LooperStore {
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
+    private let userDefaults: UserDefaults
     private let networkMonitor: any NetworkPathMonitoring
     private let connectionManager: ConnectionManager
     private let clientFactory: ClientFactory
@@ -190,6 +211,8 @@ public final class LooperStore {
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
     private var inflightBootstrap: (token: UUID, serverId: UUID, task: Task<Void, Never>)?
     private var loadedHistorySessionKey: String?
+    private var cachedTasksPageTasks: [TaskSummary] = []
+    private var preferTasksPageStatusInMerge: Bool = false
 
     public var activeServer: ServerProfile? {
         guard let activeServerId else { return servers.first }
@@ -273,6 +296,122 @@ public final class LooperStore {
         return "Relay · Watching LAN (every 20s)"
     }
 
+    public var effectiveLanguageCode: String {
+        languagePreference.resolvedCode()
+    }
+
+    public var isChineseLocale: Bool {
+        effectiveLanguageCode == "zh"
+    }
+
+    public func tx(_ zh: String, _ en: String) -> String {
+        isChineseLocale ? zh : en
+    }
+
+    public var activeManagerInfo: ManagerInfo? {
+        managers.first(where: { $0.id == selectedManagerId })
+    }
+
+    public var isCurrentTargetFrontDeskSecretary: Bool {
+        activeManagerInfo?.isFrontDeskSecretary ?? (selectedManagerId == "manager")
+    }
+
+    public var frontDeskManagers: [ManagerInfo] {
+        managers.filter { $0.isFrontDeskSecretary && $0.isActiveForSelection }
+    }
+
+    public var activeBackOfficeEmployees: [ManagerInfo] {
+        managers.filter { $0.isBackOfficeEmployee && $0.isActiveForSelection }
+    }
+
+    public var archivedOrDisabledEmployees: [ManagerInfo] {
+        managers.filter { $0.isBackOfficeEmployee && !$0.isActiveForSelection }
+    }
+
+    public func displayName(for manager: ManagerInfo) -> String {
+        let trimmed = manager.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folded = trimmed.lowercased()
+        let isGenericDefault = trimmed.isEmpty
+            || trimmed == "管家"
+            || trimmed == "数字员工"
+            || folded == "manager"
+            || folded == "manager (管家)"
+            || folded == "manager(管家)"
+            || folded == "digital employee"
+        if manager.id == "manager" && isGenericDefault {
+            return tx("前台秘书", "Front-Desk Secretary")
+        }
+        if manager.id == "manager" && trimmed == "前台秘书" && !isChineseLocale {
+            return "Front-Desk Secretary"
+        }
+        return trimmed
+    }
+
+    public var activeManagerDisplayName: String {
+        if let found = managers.first(where: { $0.id == selectedManagerId }) {
+            return displayName(for: found)
+        }
+        if selectedManagerId == "manager" {
+            return tx("前台秘书", "Front-Desk Secretary")
+        }
+        return selectedManagerId
+    }
+
+    public var localizedTransportLabel: String {
+        switch activeTransportLabel {
+        case "Direct LAN":
+            return tx("局域网直连", "Direct LAN")
+        case "LAN HTTP":
+            return tx("局域网 HTTP", "LAN HTTP")
+        case "Direct HTTPS":
+            return tx("HTTPS 直连", "Direct HTTPS")
+        case "Relay":
+            return tx("中继", "Relay")
+        case "Host Offline":
+            return tx("主机离线", "Host Offline")
+        case "Disconnected":
+            return tx("未连接", "Disconnected")
+        default:
+            return activeTransportLabel
+        }
+    }
+
+    public func localizedStatusLabel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "in_progress", "executing", "planning":
+            return tx("进行中", "Running")
+        case "waiting_user", "waiting", "needs_you", "awaiting_user":
+            return tx("待你处理", "Needs You")
+        case "cost_hold", "awaiting_budget":
+            return tx("花费等待", "Cost Hold")
+        case "completed", "done", "verified":
+            return tx("已完成", "Completed")
+        case "stopped":
+            return tx("已停止", "Stopped")
+        case "failed", "error":
+            return tx("失败", "Failed")
+        case "cancelled", "canceled":
+            return tx("已取消", "Cancelled")
+        case "draft", "init", "pending":
+            return tx("草稿", "Draft")
+        default:
+            return raw.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+
+    public var activeRoleBadgeText: String {
+        isCurrentTargetFrontDeskSecretary
+            ? tx("前台秘书", "Front-Desk Secretary")
+            : tx("后台数字员工", "Digital Employee")
+    }
+
+    public func activeTaskCount(forManagerId managerId: String) -> Int {
+        workbenchTasks.filter { task in
+            (task.managerId ?? "manager") == managerId
+                && (task.group == "in_progress" || task.group == "needs_you" || task.hasCostHold)
+        }.count
+    }
+
     public var activeManagerName: String {
         if let found = managers.first(where: { $0.id == selectedManagerId }) {
             return found.name
@@ -309,10 +448,18 @@ public final class LooperStore {
         connectionManager: ConnectionManager = ConnectionManager(),
         activityDebounceNanoseconds: UInt64 = 450_000_000,
         directPromotionProbeIntervalNanoseconds: UInt64 = 20_000_000_000,
+        userDefaults: UserDefaults = .standard,
         clientFactory: ClientFactory? = nil
     ) {
         self.tokenStore = tokenStore
         self.profileStore = profileStore
+        self.userDefaults = userDefaults
+        if let savedRaw = userDefaults.string(forKey: Self.languagePreferenceDefaultsKey),
+           let savedPref = LooperLanguagePreference(rawValue: savedRaw) {
+            self.languagePreference = savedPref
+        } else {
+            self.languagePreference = .system
+        }
         #if canImport(Network)
         let resolvedMonitor: any NetworkPathMonitoring = networkMonitor ?? NWPathMonitorAdapter()
         #else
@@ -740,7 +887,9 @@ public final class LooperStore {
                     ManagerInfo(
                         id: item.id,
                         name: item.name,
-                        enabled: item.state != "disabled"
+                        enabled: item.state != "disabled",
+                        routingMode: item.id == "manager" ? "global" : "explicit_only",
+                        archived: item.state == "archived"
                     )
                 }
             }
@@ -1224,7 +1373,7 @@ public final class LooperStore {
     public func sendMessage(
         text: String,
         attachments: [ChatAttachmentUpload] = [],
-        language: String = "zh"
+        language: String? = nil
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let server = activeServer else { return }
@@ -1234,6 +1383,7 @@ public final class LooperStore {
             return
         }
 
+        let resolvedLanguage = language ?? effectiveLanguageCode
         sendMessageTask?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1241,7 +1391,7 @@ public final class LooperStore {
                 server: server,
                 trimmed: trimmed,
                 attachments: attachments,
-                language: language
+                language: resolvedLanguage
             )
         }
         sendMessageTask = task
@@ -1377,13 +1527,14 @@ public final class LooperStore {
 
     /// Sends a mid-turn `delivery = "steer"` message while the active Manager turn is streaming,
     /// without cancelling the ongoing SSE reply stream.
-    public func steerCurrentTurn(text: String, language: String = "zh") async {
+    public func steerCurrentTurn(text: String, language: String? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let server = activeServer else { return }
         guard server.scope.allowsWrites else {
             lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
             return
         }
+        let resolvedLanguage = language ?? effectiveLanguageCode
         let steerMessageId = "steer-\(UUID().uuidString.prefix(10).lowercased())"
         messages.append(ChatTurnItem(id: steerMessageId, role: .user, content: "[Steer] \(trimmed)"))
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
@@ -1394,7 +1545,7 @@ public final class LooperStore {
                 managerId: selectedManagerId == "manager" ? nil : selectedManagerId,
                 messageId: steerMessageId,
                 attachments: [],
-                language: language,
+                language: resolvedLanguage,
                 delivery: .steer
             )
             lastErrorMessage = nil
@@ -1656,6 +1807,193 @@ public final class LooperStore {
         let prompt = "针对任务 \(task.name) (\(task.taskId))：\(trimmed)"
         selectedTab = .managerChat
         await sendMessage(text: prompt)
+    }
+
+    // MARK: - Workbench Data, Archival, Employee Collab & Navigation Helpers
+
+    /// Concurrently refreshes managers, full tasks page, archived task IDs, and recent handoff
+    /// collaboration requests without letting one endpoint failure wipe other loaded data.
+    public func refreshWorkbenchData() async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        async let managersResult: Result<[ManagerInfo], any Error> = {
+            do { return .success(try await client.listManagers()) }
+            catch { return .failure(error) }
+        }()
+        async let tasksPageResult: Result<TasksPageResponse, any Error> = {
+            do { return .success(try await client.fetchTasksPage(limit: 50, managerId: nil, projectId: nil)) }
+            catch { return .failure(error) }
+        }()
+        async let archivedResult: Result<[ArchivedTaskItem], any Error> = {
+            do { return .success(try await client.listArchivedTasks()) }
+            catch { return .failure(error) }
+        }()
+        async let collabResult: Result<[EmployeeCollabRequest], any Error> = {
+            do { return .success(try await client.listEmployeeCollabRequests(managerId: nil, collabKind: "handoff", limit: 30)) }
+            catch { return .failure(error) }
+        }()
+
+        let (mRes, tRes, aRes, cRes) = await (managersResult, tasksPageResult, archivedResult, collabResult)
+        guard activeServerId == serverId else { return }
+
+        let allErrors: [any Error] = [
+            extractError(mRes),
+            extractError(tRes),
+            extractError(aRes),
+            extractError(cRes),
+        ].compactMap { $0 }
+
+        for err in allErrors {
+            if let apiError = err as? LooperAPIError, apiError.isFatalAuthError {
+                if case .forbidden = apiError {
+                    continue
+                }
+                handleAPIError(apiError)
+                return
+            }
+        }
+
+        if case .success(let loadedManagers) = mRes, !loadedManagers.isEmpty {
+            managers = loadedManagers
+        }
+        if case .success(let archivedItems) = aRes {
+            archivedTaskIds = Set(archivedItems.map(\.taskId))
+        }
+        if case .success(let page) = tRes {
+            cachedTasksPageTasks = page.tasks
+            preferTasksPageStatusInMerge = true
+        }
+        if case .success(let handoffs) = cRes {
+            activeHandoffs = handoffs
+            for req in handoffs {
+                collabRequestsById[req.collabId] = req
+            }
+        }
+        rebuildWorkbenchTasks()
+    }
+
+    /// Loads and caches collaboration request details for a delegation receipt capsule.
+    @discardableResult
+    public func loadCollabRequestDetail(
+        collabId: String,
+        managerId: String? = nil
+    ) async -> EmployeeCollabRequest? {
+        let cleanedCollabId = collabId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedCollabId.isEmpty, let server = activeServer else { return nil }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveManagerId = (cleanedManager?.isEmpty == false) ? cleanedManager : nil
+
+        do {
+            let requests = try await client.listEmployeeCollabRequests(
+                managerId: effectiveManagerId,
+                collabKind: "handoff",
+                limit: 30
+            )
+            guard activeServerId == serverId else { return nil }
+            for req in requests {
+                collabRequestsById[req.collabId] = req
+            }
+            if let matched = collabRequestsById[cleanedCollabId] {
+                return matched
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                // Non-fatal role gate; fall through to cached lookup.
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                return nil
+            }
+        } catch {
+            // Fall through to unfiltered fallback lookup when managerId was specified.
+        }
+
+        if effectiveManagerId != nil {
+            do {
+                let fallback = try await client.listEmployeeCollabRequests(
+                    managerId: nil,
+                    collabKind: "handoff",
+                    limit: 30
+                )
+                guard activeServerId == serverId else { return nil }
+                for req in fallback {
+                    collabRequestsById[req.collabId] = req
+                }
+                return collabRequestsById[cleanedCollabId]
+            } catch let error as LooperAPIError where error.isFatalAuthError {
+                if case .forbidden = error {
+                    return collabRequestsById[cleanedCollabId]
+                }
+                if activeServerId == serverId {
+                    handleAPIError(error)
+                }
+                return nil
+            } catch {
+                return collabRequestsById[cleanedCollabId]
+            }
+        }
+
+        return collabRequestsById[cleanedCollabId]
+    }
+
+    /// Optimistically archives a non-active task from the Workbench, rolling back on failure.
+    @discardableResult
+    public func archiveWorkbenchTask(_ taskId: String) async -> Bool {
+        let cleaned = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, let server = activeServer else { return false }
+        if !server.scope.allowsWrites {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return false
+        }
+        let serverId = server.id
+        let previousArchived = archivedTaskIds
+        let previousWorkbench = workbenchTasks
+
+        archivedTaskIds.insert(cleaned)
+        workbenchTasks.removeAll { $0.taskId == cleaned }
+
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.archiveTask(taskId: cleaned)
+            guard activeServerId == serverId else { return false }
+            cachedTasksPageTasks.removeAll { $0.taskId == cleaned }
+            lastErrorMessage = nil
+            return true
+        } catch let error as LooperAPIError {
+            guard activeServerId == serverId else { return false }
+            archivedTaskIds = previousArchived
+            workbenchTasks = previousWorkbench
+            handleAPIError(error)
+            return false
+        } catch {
+            guard activeServerId == serverId else { return false }
+            archivedTaskIds = previousArchived
+            workbenchTasks = previousWorkbench
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Opens a direct chat with a back-office digital employee in the Manager Chat tab.
+    public func openBackOfficeEmployeeChat(_ managerId: String) async {
+        selectedTab = .managerChat
+        await selectManager(managerId)
+    }
+
+    /// Returns the chat target to the active front-desk secretary.
+    public func returnToFrontDeskSecretary() async {
+        let targetId = frontDeskManagers.first?.id ?? "manager"
+        await selectManager(targetId)
+    }
+
+    /// Highlights a task and switches directly to the Workbench tab.
+    public func jumpToWorkbenchTask(_ taskId: String) {
+        highlightedTaskId = taskId
+        selectedTab = .workbench
     }
 
     // MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
@@ -2052,6 +2390,13 @@ public final class LooperStore {
         isLoadingHistory = false
         loadedHistorySessionKey = nil
         snapshot = nil
+        cachedTasksPageTasks = []
+        preferTasksPageStatusInMerge = false
+        archivedTaskIds = []
+        workbenchTasks = []
+        collabRequestsById = [:]
+        activeHandoffs = []
+        selectedWorkbenchManagerFilter = nil
         serverHealth = nil
         managers = []
         selectedManagerId = "manager"
@@ -2165,6 +2510,101 @@ public final class LooperStore {
         )
     }
 
+    private func extractError<T>(_ result: Result<T, any Error>) -> (any Error)? {
+        if case .failure(let error) = result {
+            return error
+        }
+        return nil
+    }
+
+    private func rebuildWorkbenchTasks() {
+        let snapshotTasks = snapshot?.activeTasks ?? []
+        let pageTasks = cachedTasksPageTasks
+
+        if snapshotTasks.isEmpty && pageTasks.isEmpty {
+            workbenchTasks = []
+            return
+        }
+
+        let pageById = Dictionary(pageTasks.map { ($0.taskId, $0) }, uniquingKeysWith: { first, _ in first })
+        let snapshotById = Dictionary(snapshotTasks.map { ($0.taskId, $0) }, uniquingKeysWith: { first, _ in first })
+
+        var merged: [TaskSummary] = []
+        var seen: Set<String> = []
+
+        for task in snapshotTasks {
+            guard !archivedTaskIds.contains(task.taskId), !seen.contains(task.taskId) else { continue }
+            seen.insert(task.taskId)
+            if let pageCopy = pageById[task.taskId] {
+                if preferTasksPageStatusInMerge {
+                    merged.append(Self.mergeTaskSummary(primary: pageCopy, fallback: task))
+                } else {
+                    merged.append(Self.mergeTaskSummary(primary: task, fallback: pageCopy))
+                }
+            } else {
+                merged.append(task)
+            }
+        }
+
+        for task in pageTasks {
+            guard !archivedTaskIds.contains(task.taskId), !seen.contains(task.taskId) else { continue }
+            seen.insert(task.taskId)
+            if let snapCopy = snapshotById[task.taskId] {
+                if preferTasksPageStatusInMerge {
+                    merged.append(Self.mergeTaskSummary(primary: task, fallback: snapCopy))
+                } else {
+                    merged.append(Self.mergeTaskSummary(primary: snapCopy, fallback: task))
+                }
+            } else {
+                merged.append(task)
+            }
+        }
+
+        workbenchTasks = merged
+    }
+
+    private static func mergeTaskSummary(primary: TaskSummary, fallback: TaskSummary) -> TaskSummary {
+        func nonEmpty(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return value
+        }
+
+        let resolvedName: String
+        if !primary.name.isEmpty && primary.name != primary.taskId {
+            resolvedName = primary.name
+        } else if !fallback.name.isEmpty {
+            resolvedName = fallback.name
+        } else {
+            resolvedName = primary.name
+        }
+
+        return TaskSummary(
+            taskId: primary.taskId,
+            name: resolvedName,
+            status: !primary.status.isEmpty ? primary.status : fallback.status,
+            group: !primary.group.isEmpty ? primary.group : fallback.group,
+            phase: nonEmpty(primary.phase) ?? fallback.phase,
+            projectName: nonEmpty(primary.projectName) ?? fallback.projectName,
+            managerId: nonEmpty(primary.managerId) ?? fallback.managerId,
+            managerName: nonEmpty(primary.managerName) ?? fallback.managerName,
+            requirement: nonEmpty(primary.requirement) ?? fallback.requirement,
+            resultSummary: nonEmpty(primary.resultSummary) ?? fallback.resultSummary,
+            latestProgress: nonEmpty(primary.latestProgress) ?? fallback.latestProgress,
+            completedSteps: primary.completedSteps ?? fallback.completedSteps,
+            totalSteps: primary.totalSteps ?? fallback.totalSteps,
+            costUsd: primary.costUsd ?? fallback.costUsd,
+            hasCostHold: primary.hasCostHold || fallback.hasCostHold,
+            hasPR: primary.hasPR ?? fallback.hasPR,
+            changedFilesCount: primary.changedFilesCount ?? fallback.changedFilesCount,
+            createdAt: nonEmpty(primary.createdAt) ?? fallback.createdAt,
+            updatedAt: nonEmpty(primary.updatedAt) ?? fallback.updatedAt,
+            steps: !primary.steps.isEmpty ? primary.steps : fallback.steps,
+            projectId: nonEmpty(primary.projectId) ?? fallback.projectId
+        )
+    }
+
     #if targetEnvironment(simulator)
     /// Applies Simulator-only loopback auto-pairing and initial tab selection from launch arguments.
     /// Compiled strictly under `#if targetEnvironment(simulator)` so physical iOS builds have zero test-hook surface.
@@ -2173,11 +2613,23 @@ public final class LooperStore {
         if let tab = config.initialTab {
             selectedTab = tab
         }
+        if let locale = config.localeOverride {
+            languagePreference = locale
+        }
+        if let grouping = config.workbenchGrouping {
+            workbenchGroupingMode = grouping
+        }
+        if config.openSessionSwitcher {
+            simulatorShouldOpenSwitcherOnAppear = true
+        }
 
         guard let serverURL = config.serverURL,
               let deviceToken = config.deviceToken,
               !deviceToken.isEmpty else {
             return config.initialTab != nil
+                || config.localeOverride != nil
+                || config.workbenchGrouping != nil
+                || config.openSessionSwitcher
         }
 
         let effectiveDeviceId = config.deviceId ?? "sim-device"
@@ -2198,6 +2650,15 @@ public final class LooperStore {
             persistProfiles()
             if let tab = config.initialTab {
                 selectedTab = tab
+            }
+            if let locale = config.localeOverride {
+                languagePreference = locale
+            }
+            if let grouping = config.workbenchGrouping {
+                workbenchGroupingMode = grouping
+            }
+            if config.openSessionSwitcher {
+                simulatorShouldOpenSwitcherOnAppear = true
             }
             return true
         } catch {

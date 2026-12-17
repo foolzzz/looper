@@ -237,6 +237,12 @@ public protocol LooperClientProtocol: Sendable {
     func listSchedules() async throws -> [ScheduleItem]
     func listWebhooks() async throws -> [WebhookEndpointItem]
 
+    func fetchTasksPage(limit: Int, managerId: String?, projectId: String?) async throws -> TasksPageResponse
+    func archiveTask(taskId: String) async throws -> TaskArchiveResponse
+    func unarchiveTask(taskId: String) async throws -> TaskArchiveResponse
+    func listArchivedTasks() async throws -> [ArchivedTaskItem]
+    func listEmployeeCollabRequests(managerId: String?, collabKind: String?, limit: Int) async throws -> [EmployeeCollabRequest]
+
     func replyGate(
         taskId: String,
         gate: String,
@@ -403,6 +409,32 @@ public extension LooperClientProtocol {
     func listProviderPool(providerId: String? = nil) async throws -> [ProviderPoolAccount] { [] }
     func listSchedules() async throws -> [ScheduleItem] { [] }
     func listWebhooks() async throws -> [WebhookEndpointItem] { [] }
+
+    func fetchTasksPage(
+        limit: Int = 50,
+        managerId: String? = nil,
+        projectId: String? = nil
+    ) async throws -> TasksPageResponse {
+        TasksPageResponse()
+    }
+
+    func archiveTask(taskId: String) async throws -> TaskArchiveResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func unarchiveTask(taskId: String) async throws -> TaskArchiveResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func listArchivedTasks() async throws -> [ArchivedTaskItem] { [] }
+
+    func listEmployeeCollabRequests(
+        managerId: String? = nil,
+        collabKind: String? = nil,
+        limit: Int = 30
+    ) async throws -> [EmployeeCollabRequest] {
+        []
+    }
 }
 
 /// Async/await HTTP & SSE client for Looper's `/api/mobile/*` and `/api/v1/*` contracts.
@@ -1130,6 +1162,91 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         )
         let response = try await execute(request, expecting: WebhooksListResponse.self)
         return response.webhooks
+    }
+
+    // MARK: - Tasks Page, Archival & Employee Collaboration
+
+    public func fetchTasksPage(
+        limit: Int = 50,
+        managerId: String? = nil,
+        projectId: String? = nil
+    ) async throws -> TasksPageResponse {
+        struct Payload: Encodable {
+            let limit: Int
+            let manager_id: String?
+            let project_id: String?
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/page",
+            body: Payload(
+                limit: max(1, limit),
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                project_id: (cleanedProject?.isEmpty == false) ? cleanedProject : nil
+            )
+        )
+        return try await execute(request, expecting: TasksPageResponse.self)
+    }
+
+    public func archiveTask(taskId: String) async throws -> TaskArchiveResponse {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/archive",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: TaskArchiveResponse.self)
+    }
+
+    public func unarchiveTask(taskId: String) async throws -> TaskArchiveResponse {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/unarchive",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: TaskArchiveResponse.self)
+    }
+
+    public func listArchivedTasks() async throws -> [ArchivedTaskItem] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/archived_list",
+            body: EmptyResult()
+        )
+        let response = try await execute(request, expecting: ArchivedTasksListResponse.self)
+        return response.items
+    }
+
+    public func listEmployeeCollabRequests(
+        managerId: String? = nil,
+        collabKind: String? = nil,
+        limit: Int = 30
+    ) async throws -> [EmployeeCollabRequest] {
+        struct Payload: Encodable {
+            let manager_id: String?
+            let collab_kind: String?
+            let limit: Int
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedKind = collabKind?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/employee_collab/list",
+            body: Payload(
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                collab_kind: (cleanedKind?.isEmpty == false) ? cleanedKind : nil,
+                limit: max(1, min(limit, 200))
+            )
+        )
+        let response = try await execute(request, expecting: EmployeeCollabListResponse.self)
+        return response.requests
     }
 
     private static func isNotFoundError(_ error: LooperAPIError) -> Bool {

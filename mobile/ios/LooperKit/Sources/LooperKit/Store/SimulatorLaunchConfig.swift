@@ -11,22 +11,34 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
     public static let deviceIdFlag = "--looper-sim-device-id"
     public static let deviceTokenFlag = "--looper-sim-device-token"
     public static let initialTabFlag = "--looper-sim-initial-tab"
+    public static let localeFlag = "--looper-sim-locale"
+    public static let openSwitcherFlag = "--looper-sim-open-switcher"
+    public static let workbenchGroupingFlag = "--looper-sim-workbench-grouping"
 
     public let serverURL: URL?
     public let deviceId: String?
     public let deviceToken: String?
     public let initialTab: AppTab?
+    public let localeOverride: LooperLanguagePreference?
+    public let openSessionSwitcher: Bool
+    public let workbenchGrouping: WorkbenchGroupingMode?
 
     public init(
         serverURL: URL? = nil,
         deviceId: String? = nil,
         deviceToken: String? = nil,
-        initialTab: AppTab? = nil
+        initialTab: AppTab? = nil,
+        localeOverride: LooperLanguagePreference? = nil,
+        openSessionSwitcher: Bool = false,
+        workbenchGrouping: WorkbenchGroupingMode? = nil
     ) {
         self.serverURL = serverURL
         self.deviceId = deviceId
         self.deviceToken = deviceToken
         self.initialTab = initialTab
+        self.localeOverride = localeOverride
+        self.openSessionSwitcher = openSessionSwitcher
+        self.workbenchGrouping = workbenchGrouping
     }
 
     /// True when both loopback server URL and device token are provided for auto-pairing.
@@ -44,6 +56,9 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
         var rawDeviceId: String?
         var rawDeviceToken: String?
         var rawInitialTab: String?
+        var rawLocale: String?
+        var openSwitcher = false
+        var rawWorkbenchGrouping: String?
 
         var index = 0
         while index < arguments.count {
@@ -56,6 +71,12 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
                 rawDeviceToken = value
             } else if let value = extractValue(flag: initialTabFlag, arguments: arguments, index: &index) {
                 rawInitialTab = value
+            } else if let value = extractValue(flag: localeFlag, arguments: arguments, index: &index) {
+                rawLocale = value
+            } else if let flagValue = extractBoolFlag(flag: openSwitcherFlag, arguments: arguments, index: &index) {
+                openSwitcher = flagValue
+            } else if let value = extractValue(flag: workbenchGroupingFlag, arguments: arguments, index: &index) {
+                rawWorkbenchGrouping = value
             } else {
                 _ = arg
                 index += 1
@@ -75,8 +96,16 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
         let cleanDeviceId = nonEmpty(rawDeviceId)
         let cleanToken = nonEmpty(rawDeviceToken)
         let parsedTab = rawInitialTab.flatMap(parseTab)
+        let parsedLocale = rawLocale.flatMap(parseLocale)
+        let parsedGrouping = rawWorkbenchGrouping.flatMap(parseWorkbenchGrouping)
 
-        if validatedURL == nil && cleanDeviceId == nil && cleanToken == nil && parsedTab == nil {
+        if validatedURL == nil
+            && cleanDeviceId == nil
+            && cleanToken == nil
+            && parsedTab == nil
+            && parsedLocale == nil
+            && !openSwitcher
+            && parsedGrouping == nil {
             return nil
         }
 
@@ -84,7 +113,10 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
             serverURL: validatedURL,
             deviceId: cleanDeviceId,
             deviceToken: cleanToken,
-            initialTab: parsedTab
+            initialTab: parsedTab,
+            localeOverride: parsedLocale,
+            openSessionSwitcher: openSwitcher,
+            workbenchGrouping: parsedGrouping
         )
     }
 
@@ -110,6 +142,38 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
         return nil
     }
 
+    private static func extractBoolFlag(flag: String, arguments: [String], index: inout Int) -> Bool? {
+        let current = arguments[index]
+        if current == flag {
+            let nextIndex = index + 1
+            if nextIndex < arguments.count,
+               let parsed = parseBoolLiteral(arguments[nextIndex]) {
+                index += 2
+                return parsed
+            }
+            index += 1
+            return true
+        }
+        let prefix = flag + "="
+        if current.hasPrefix(prefix) {
+            index += 1
+            let raw = String(current.dropFirst(prefix.count))
+            return parseBoolLiteral(raw) ?? false
+        }
+        return nil
+    }
+
+    private static func parseBoolLiteral(_ raw: String) -> Bool? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes":
+            return true
+        case "0", "false", "no":
+            return false
+        default:
+            return nil
+        }
+    }
+
     private static func nonEmpty(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -130,5 +194,13 @@ public struct SimulatorLaunchConfig: Sendable, Equatable {
         default:
             return nil
         }
+    }
+
+    private static func parseLocale(_ raw: String) -> LooperLanguagePreference? {
+        LooperLanguagePreference(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static func parseWorkbenchGrouping(_ raw: String) -> WorkbenchGroupingMode? {
+        WorkbenchGroupingMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 }
