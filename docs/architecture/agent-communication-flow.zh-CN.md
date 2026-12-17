@@ -9,30 +9,30 @@
 
 ---
 
-## 1. 核心分层心智模型（前台数字员工 Session vs 后台项目 / 任务 / Agent）
+## 1. 核心分层心智模型（五层研发组织：前台总秘书 → 后台业务小 Leader → 技术骨干 / 资深架构师 / 施工队）
 
-Looper 采用**「前台会话与决策面 + 后台自主编排执行面 + 观测与旁路消费层」**三层解耦模型。用户只与前台的统一入口（数字员工 / 管家 + 待确认门禁）交互；耗时、多步、可恢复的工程执行下沉到后台项目与任务体系；记忆、意图与账本则在旁路异步消费持久化记录，不拖慢前台响应。
+Looper 采用**「前台总秘书（Executive Secretary）+ 后台业务小 Leader（Domain Leaders，与 Project M:N 解耦）+ 后台项目攻坚与架构会诊执行面（技术骨干 Planner + 资深架构师 Advisor + 一线 Worker/Reviewer）+ 观测与旁路消费层」**的解耦组织架构。用户日常只需与前台唯一总秘书自然对话，无需反复选项目或确认建单；专业业务域工作由总秘书一键委派（`looper_delegate`）给对应后台业务小 Leader，由小 Leader 自主跨多个相关 Project 统筹派单，再由各 Project 内的技术骨干与施工队闭环交付。
 
-### 1.1 分层职责与边界对照表
+### 1.1 五层岗位职责与边界对照表
 
-| 架构层次 | 工作台 / 产品入口 | 核心后端组件 | 核心持久化表 | 职责边界 |
+| 架构层次 / 岗位对标 | 工作台 / 产品入口 | 核心后端组件 | 核心持久化表 | 职责边界 |
 | :--- | :--- | :--- | :--- | :--- |
-| **前台交互与决策面**（Front Desk） | `Work 工作台 → 会话`、`User Gates`（待确认门禁）、Lark / Telegram / Mobile / CLI | `WebChannelAdapter`、`Lark`/`Telegram` 适配器、`chat_routing`（Global Router）、`ManagerFleet` / `ManagerAgent`、`SessionRouter` / `ManagerSession`、`MidTurnInputs`、`GateCourier` | `chat_messages`、`chat_threads`、`agent_sessions`、`manager_sessions`、`operator_sessions`、`channel_configs`、`channel_chat_admissions`、`manager_chat_bindings`、`routing_rules`、`chat_message_routes`、`channel_outbox`、`proactive_deliveries` | 承接多渠道消息、做准入与会话隔离、理解意图、直接回答问答/状态查询、通过 `looper_*` 平台工具向后台派发任务或转交门禁原话、汇总终态回传。**不直接修改业务仓库代码**（常规编排模式下由后台任务承担）。 |
-| **后台项目与自主执行面**（Back Office） | `Work 工作台 → 任务 / 定时`、项目配置、任务详情页（Plan / Activity / Room / Gates） | `TaskRouter`、`PlannerAgent`（`planner-<task_id>`）、`WorkerPool`（`worker-*` / `reviewer-*`）、`RoomService`、`ConsultService`、`SpawnService`、`host_admission`、`cost_holds`（以及可选直连模式 `task_manager`） | `projects`、`project_documents`、`tasks`、`task_plans`、`task_steps`、`task_requirement_versions`、`task_journal`、`task_waits`、`task_user_gates`、`task_user_gate_messages`、`task_user_gate_posts`、`task_worktrees`、`step_workspaces`、`step_attempts`、`room_messages`、`room_consults`、`agent_spawns`、`cost_holds`、`llm_records` | 承接持久化 `Task` 生命周期：准备隔离工作区、规划并动态修订步骤 DAG、并发调度异构 Runtime 的 Worker / Reviewer、支持任务内 AgentRoom 协作 / 离线席位会诊 / 有界探索子智能体、执行质量验收与预算控制。**不直接调用外部 IM 发送 API**，只写持久表或发总线事件交由回传层投递。 |
-| **观测与旁路消费层**（Observability & Async Consumers） | `Dashboard`（概览）、`Message stream`（消息流）、`Memory 记忆`、`Intents 意图`、`Ledger 账本` | `Broadcaster`（SSE 实时事件流）、`memory_closeout` / `MemoryDraftService`、`IntentRecognitions` / `intent_rule_engine`、`LedgerReconciler`、`manager_metrics` | `activity`、`task_outcomes`、`source_events`、`source_chats`、`message_leads`、`memory_candidates`、`memory_candidate_revisions`、`intents`、`intent_recognitions`、`intent_rule_executions`、`ledger_items`、`ledger_events` | 以只读或短事务异步消费前后台落库数据，提供全局态势观测、知识库记忆候选起草、群聊需求意图提取与规则准入、待办/决策账本对账。**与前台回合完全解耦，失败或延迟不阻塞对话与任务推进**。 |
+| **L1 前台总秘书**（Front Desk · Executive Secretary） | `Work 工作台 → 会话`、`User Gates`、Lark / Telegram / Mobile / CLI | `WebChannelAdapter`、`Lark`/`Telegram` 适配器、`chat_routing`（Global Router R0–R4）、默认 `ManagerAgent`（`manager`）、`SessionRouter`、`MidTurnInputs`、`ops/delegate.py`（`looper_delegate`）、`GateCourier` | `chat_messages`、`chat_threads`、`agent_sessions`、`manager_sessions`、`operator_sessions`、`channel_configs`、`routing_rules`、`employee_collab_requests`、`channel_outbox`、`proactive_deliveries` | 面向操作者的唯一默认接待入口。30 秒只读查证/状态/记忆当场直答；专业业务域需求通过 `looper_delegate` 单跳无感转交后台业务小 Leader，聊天流仅呈现 1 行可折叠委派胶囊；汇总各业务线门禁与终态汇报。**不直接改业务仓库代码，不逼操作者填项目表**。 |
+| **L2 后台业务小 Leader**（Domain Leadership · Domain Leaders） | `数字员工中心 (#employee)` 左侧团队花名册（`业务小 Leader`）、`SOUL.md` 组装视角、按需 `Playbooks`、`EntityWatch` 盯盘 | 后台在岗 `ManagerAgent`（`manager-<domain>`，`enabled=true` + `routing_mode="explicit_only"`）、`employee_collab.py`、`entity_watch_poller.py`、`trust_graduation.py` | `managers`、`manager_playbooks`、`entity_watches`、`employee_collab_requests`、`trust_policies` | **按业务域划分，与 `Project` M:N 完全解耦**（如一位核心域小 Leader 同时统筹开发仓、告警排查、QA 与代码评审多个项目）。接过秘书委派后在后台静默统筹：优先查重已有进行中任务（`looper_task_instruct`）或跨一个/多个 Project 直接创建并启动后台任务（`looper_task_create(..., start=True)`），把领域 `Playbook` 传给手下技术骨干；有任务启动时不刷屏，无任务直答或遇高危确认时带小 Leader 署名回传原会话。 |
+| **L3–L5 后台项目攻坚与施工面**（Back Office · 技术骨干 / 资深架构师 / 一线施工队） | `Work 工作台 → 任务 / 定时`、项目配置、任务详情页（Plan / Activity / Room / Gates） | `TaskRouter`、**技术骨干** `PlannerAgent`（`planner-<task_id>`）、**资深架构师** `Advisor` / `NoProgressAdvisor`、**一线施工与评审** `WorkerPool`（`worker-*` / `reviewer-*`）、`WaitService`、`RoomService`、`ConsultService`、`SpawnService`、`host_admission`、`cost_holds` | `projects`、`project_documents`、`tasks`、`task_plans`、`task_steps`、`task_requirement_versions`、`task_journal`、`task_waits`、`task_user_gates`、`step_workspaces`、`step_attempts`、`room_messages`、`room_consults`、`agent_spawns`、`cost_holds`、`llm_records` | 承接具体 Project 下的持久化 `Task` 生命周期：技术骨干继承小 Leader 命中的领域 Playbook，拆解 `work / wait / gate` 步骤 DAG 并按反馈动态 `replan`；关键关卡或无进展死循环时邀请资深架构师跨模型会诊破局；一线 Worker/Reviewer 在隔离 worktree 并发施工验收；`WaitService` 零 Token 轮询外部等待条件。**不直接调外部 IM 发送 API**。 |
+| **观测与旁路消费层**（Observability & Async Consumers） | `Dashboard`、`Message stream`、`Memory 记忆`、`Intents 意图`、`Ledger 账本` | `Broadcaster`（SSE）、`DigitalEmployeeDaemon`（15m 零 LLM 心跳）、`memory_closeout` / `MemoryDraftService`、`LearningFlywheel`、`IntentRecognitions`、`LedgerReconciler` | `activity`、`task_outcomes`、`source_events`、`intents`、`memory_candidates`、`learning_proposals`、`ledger_items` | 以只读或短事务异步消费前后台落库数据，提供全局态势观测、经验/Playbook Diff 审批飞轮、意图提取与账本对账。**与前台回合完全解耦，零阻塞影响**。 |
 
-### 1.2 前后台之间的单向与双向契约
+### 1.2 层级之间的受控契约
 
-1. **前台 → 后台（受控下发，单向契约）**
-   - 前台 `ManagerAgent` 只能通过经 `ManagerOps` 校验的 `looper_*` 平台工具操作后台（`looper_task_create`、`looper_task_control`、`looper_task_instruct`、`looper_task_update`、`looper_task_gate_reply`），所有写操作先落 PostgreSQL 事务，再向 `MessageBus` 发布唤醒信号（`TASK_START` / `TASK_CHANGE` / `GATE_MESSAGE` 等）。
-   - **高风险操作显式确认**：新建不存在的项目、取消运行中任务、`start_over` 从头重建等均标记为需用户确认（返回 `needs_confirmation`），确认态绑定具体聊天与参数摘要。
-   - **门禁原话保真契约**：`looper_task_gate_reply` 强制校验只传递用户本轮原话（或逐字子串 `excerpt`），严禁将管家改写后的模型文本送入 `task_user_gate_messages`。
-2. **后台 → 前台（持久事件驱动，单向回传）**
-   - **门禁阻断**：`PlannerAgent` 只写入 `task_user_gates` 与 `task_user_gate_messages`；由独立后台服务 `GateCourier` 轮询未投递记录并按任务来源路由到任务页或原渠道（可选交互卡片）。
-   - **终态汇报**：`TaskRouter` 在任务进入终态（`completed` / `failed` / `stopped` / `cancelled`）后向原管家发送 `GOAL_STATUS`，写入 `manager_events`；由 `CompletionService` 聚合触发 `COMPLETION_DUE` 唤醒原会话（或按归档回落规则落至 `main`）执行只读 `[COMPLETION]` 汇总回合，失败或超时时无损回退到已持久化的确定性代码通知（`CHAT_NOTICE`）。
-   - **实时进度观测**：后台步骤与活动通过 `Broadcaster`（SSE）向工作台与移动端推送，不污染前台对话上下文。
-3. **直连任务对话（补充模式）**
-   - 除「管家 → TaskRouter → Planner → WorkerPool」标准编排模式外，工作台还支持可选的任务直连模式（`looper/agents/tiers/task_manager.py`，地址 `task-manager-<task_id>`），为单个任务绑定独立的直连常驻会话，与前台管家的对话上下文与工具边界相互隔离，并可通过 `/background` 或 `/start` 交回后台编排。
+1. **前台总秘书 → 后台业务小 Leader（单跳受控委派）**
+   - 前台总秘书仅在认证操作者的直接回合调用 `looper_delegate(to_manager_id, subject, brief)`，写入 `employee_collab_requests`（`collab_kind='handoff'`、`hop_depth=0`），并以新 `correlation_id` 异步唤醒目标小 Leader（不污染操作者聊天记录、不抢占前台 SSE 流）；小 Leader 禁止再次调用 `looper_delegate`（单跳防环）。
+2. **业务小 Leader / 秘书 → 后台 Project 任务（解耦调度，单向契约）**
+   - 通过经 `ManagerOps` 校验的 `looper_*` 平台工具（`looper_task_create`、`looper_task_control`、`looper_task_instruct`、`looper_task_update`、`looper_task_gate_reply`）先落 PostgreSQL 事务，再发 `MessageBus` 唤醒信号；小 Leader 创建的任务自动携带原会话 `origin_thread` / `origin_reply_route`，且 `PlannerAgent` 启动时自动按任务内容加载该小 Leader 命中的 `manager_playbooks`。
+   - **门禁原话保真契约**：`looper_task_gate_reply` 强制校验只传递用户本轮原话（或逐字子串 `excerpt`），严禁将模型改写文本送入 `task_user_gate_messages`。
+3. **后台执行面 → 前台会话（持久事件驱动，单向回传）**
+   - **门禁阻断**：技术骨干 `PlannerAgent` 只写 `task_user_gates`；`GateCourier` 每 2s 轮询并按任务锚定路由推交互卡片回原会话。
+   - **终态汇报**：`TaskRouter` 转发 `GOAL_STATUS` 落表 `manager_events`；`CompletionService` 聚合触发 `COMPLETION_DUE` 唤醒原会话执行只读 `[COMPLETION]` 汇总，失败或超时无损回退确定性代码通知（`CHAT_NOTICE`）。
+   - **实时进度观测**：通过 `Broadcaster`（SSE）向工作台/移动端推送；聊天流中通过 `WorkDelegationCapsule` 将委派与任务配置折叠为单行轻量胶囊。
 
 ### 1.3 分层架构全景图
 
@@ -46,19 +46,23 @@ flowchart TD
         U_CLI["loopercli / API Client (lpc_ Token)"]
     end
 
-    subgraph FrontDesk["前台交互与决策面 (Front Desk)"]
+    subgraph FrontDesk["L1 前台总秘书 (Front-Desk Executive Secretary)"]
         GR["Global Message Router (R0-R4 / legacy_bot)"]
         SR["SessionRouter + ManagerSession (main / operator / client / group / dm)"]
-        MGR["ManagerAgent (数字员工常驻回合 + MidTurnInputs)"]
-        OPS["ManagerOps (looper_* 平台工具与权限/确认校验)"]
+        MGR["ManagerAgent: manager (前台总秘书 + MidTurnInputs)"]
+        OPS["ManagerOps (looper_delegate / looper_task_* 权限校验)"]
         OGW["OutboundGateway + Outbox (channel_outbox + 限速/熔断)"]
     end
 
-    subgraph BackOffice["后台项目与自主执行面 (Back Office)"]
-        TR["TaskRouter (task-router 生命周期调度)"]
-        PLN["PlannerAgent (planner-task_id DAG 规划与决策)"]
-        WP["WorkerPool (host_admission + 并发槽 + step_workspaces)"]
-        WRK["Worker / Reviewer (异构 Runtime 执行)"]
+    subgraph DomainLeaders["L2 后台业务小 Leader (M:N 与 Project 解耦)"]
+        DL["Domain Leader: manager-<domain> (领域 SOUL + Playbooks + EntityWatch)"]
+    end
+
+    subgraph BackOffice["L3-L5 后台攻坚与施工面 (技术骨干 / 资深架构师 / 施工队)"]
+        TR["TaskRouter (task-router 跨多 Project 生命周期调度)"]
+        PLN["技术骨干 PlannerAgent (planner-task_id DAG 规划 + 继承领域 Playbook)"]
+        ADV["资深架构师 Advisor / NoProgressAdvisor (关键关卡 & 无进展破局会诊)"]
+        WP["一线施工 WorkerPool (host_admission + step_workspaces + Reviewer)"]
         ROOM["AgentRoom + Consult + Subagents (任务内协作)"]
         GC["GateCourier + CompletionService (门禁与终态回传)"]
     end
@@ -92,17 +96,20 @@ flowchart TD
     OGW --> U_Lark
     OGW --> U_TG
 
-    OPS -->|"分支 B: 写库 + TASK_START / TASK_CHANGE / GATE_MESSAGE"| PG
+    OPS -->|"分支 B1: looper_delegate (employee_collab HANDOFF)"| DL
+    DL -->|"自主选定一个或多个 Project 派单"| PG
+    DL -->|"TASK_START / TASK_CHANGE"| BUS
+    OPS -->|"分支 B2: 直派任务 + TASK_START / GATE_MESSAGE"| PG
     OPS --> BUS
     BUS --> TR
     TR --> PLN
+    PLN <-->|"checkpoint / no_progress 跨模型会诊"| ADV
     PLN --> PG
     PLN -->|"WORK_ITEM / VERIFY_REQUEST"| BUS
     BUS --> WP
-    WP --> WRK
-    WRK <--> ROOM
+    WP <--> ROOM
     ROOM -->|"ROOM_MESSAGE (30s 聚合)"| PLN
-    WRK -->|"WORK_RESULT / VERIFY_RESULT"| BUS
+    WP -->|"WORK_RESULT / VERIFY_RESULT"| BUS
     BUS --> PLN
     PLN -->|"GOAL_STATUS"| TR
 

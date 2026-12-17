@@ -1,0 +1,4 @@
+### Added
+
+- **Peer Digital Employee lifecycle controls**: removed primary/secondary hierarchy badges across the Digital Employee Center, added 1-click inline renaming for every Digital Employee in both the header and roster, added archive/restore support backed by a collapsible Archived drawer for disabled employees, and added `reassign_dependents` deletion so disabled employees with historical tasks, schedules, or chat bindings can be cleanly retired while preserving task history.
+- **5-role R&D delegation and smooth conversational intake**: added `looper_delegate` for 1-turn typed handoffs to active peer Digital Employees with silent background intake when tasks start cleanly, expanded ACP MCP tool-prefix unwrapping, bridged owning employee Playbooks into `PlannerAgent`, added 5-role organizational badges in Roles settings, and collapsed verbose task/delegation chat receipts into a compact expandable `WorkDelegationCapsule`.
