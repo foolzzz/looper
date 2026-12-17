@@ -513,7 +513,8 @@ class RelayClient:
             try:
                 await ws.send(encode_data_frame(DATA_KIND_RES_BODY, 0x7FFFFFFF, b"", eos=True))
                 pong_waiter = await ws.ping()
-                await asyncio.wait_for(pong_waiter, timeout=min(5.0, self.config.connect_timeout_s))
+                async with asyncio.timeout(min(5.0, self.config.connect_timeout_s)):
+                    await pong_waiter
             except websockets.exceptions.ConnectionClosed as exc:
                 if exc.rcvd is not None and exc.rcvd.code == WS_CLOSE_REVOKED:
                     return WS_CLOSE_REVOKED
