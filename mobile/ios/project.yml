@@ -79,8 +79,11 @@ targets:
             CFBundleURLSchemes:
               - looper
         NSAppTransportSecurity:
+          # Keep NSAllowsArbitraryLoads without NSAllowsLocalNetworking: on iOS 10+,
+          # NSAllowsLocalNetworking causes ATS to ignore NSAllowsArbitraryLoads and block
+          # plaintext HTTP to non-RFC1918 private addresses (e.g. Tailscale CGNAT 100.64.0.0/10).
+          # Public HTTPS enforcement is still handled by LooperKit ServerProfile validation.
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
     entitlements:
       path: LooperApp/LooperApp.entitlements
       properties:

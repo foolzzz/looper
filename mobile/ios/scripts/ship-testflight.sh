@@ -182,6 +182,31 @@ if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
       exit 1
     fi
     echo "Verified ITSAppUsesNonExemptEncryption=false in archived Info.plist."
+
+    # On iOS 10+, setting NSAllowsLocalNetworking (or InWebContent/ForMedia) alongside
+    # NSAllowsArbitraryLoads causes ATS to ignore NSAllowsArbitraryLoads and reject
+    # plaintext HTTP to non-RFC1918 private addresses such as Tailscale CGNAT (100.64.0.0/10).
+    for PLIST_PATH in \
+      "${APP_BUNDLE}/Info.plist" \
+      "${APP_BUNDLE}/PlugIns/LooperShareExtension.appex/Info.plist"; do
+      if [[ ! -f "${PLIST_PATH}" ]]; then
+        echo "ERROR: Expected archived Info.plist at ${PLIST_PATH}" >&2
+        exit 1
+      fi
+      ALLOWS_ARB="$(/usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity:NSAllowsArbitraryLoads' "${PLIST_PATH}" 2>/dev/null || true)"
+      if [[ "${ALLOWS_ARB}" != "true" ]]; then
+        echo "ERROR: NSAppTransportSecurity:NSAllowsArbitraryLoads expected 'true' in ${PLIST_PATH}, got '${ALLOWS_ARB}'" >&2
+        exit 1
+      fi
+      for CONFLICT_KEY in NSAllowsLocalNetworking NSAllowsArbitraryLoadsInWebContent NSAllowsArbitraryLoadsForMedia; do
+        CONFLICT_VAL="$(/usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:${CONFLICT_KEY}" "${PLIST_PATH}" 2>/dev/null || true)"
+        if [[ -n "${CONFLICT_VAL}" ]]; then
+          echo "ERROR: ${CONFLICT_KEY} must not be set alongside NSAllowsArbitraryLoads in ${PLIST_PATH} (iOS 10+ ignores NSAllowsArbitraryLoads when ${CONFLICT_KEY} is present)" >&2
+          exit 1
+        fi
+      done
+    done
+    echo "Verified NSAppTransportSecurity has NSAllowsArbitraryLoads=true without conflicting ATS override keys."
   fi
   echo "Verification archive succeeded cleanly."
   exit 0
