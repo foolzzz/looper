@@ -153,15 +153,33 @@ struct TransportBadge: View {
 struct HostOfflineBanner: View {
     let slug: String?
     let message: String
+    let title: String?
+    let retryTitle: String
     let isRetrying: Bool
     let onRetry: () -> Void
+
+    init(
+        slug: String?,
+        message: String,
+        title: String? = nil,
+        retryTitle: String = "Retry",
+        isRetrying: Bool,
+        onRetry: @escaping () -> Void
+    ) {
+        self.slug = slug
+        self.message = message
+        self.title = title
+        self.retryTitle = retryTitle
+        self.isRetrying = isRetrying
+        self.onRetry = onRetry
+    }
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
                 .foregroundStyle(LooperTheme.warning)
             VStack(alignment: .leading, spacing: 2) {
-                Text(slug.map { "Host '\($0)' Offline" } ?? "Host Offline")
+                Text(title ?? (slug.map { "Host '\($0)' Offline" } ?? "Host Offline"))
                     .font(.caption.weight(.semibold))
                 Text(message)
                     .font(.caption2)
@@ -176,7 +194,7 @@ struct HostOfflineBanner: View {
                     ProgressView()
                         .controlSize(.mini)
                 } else {
-                    Text("Retry")
+                    Text(retryTitle)
                 }
             }
             .font(.caption.weight(.semibold))

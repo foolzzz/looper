@@ -385,6 +385,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
     public let status: String
     public let group: String
     public let phase: String?
+    public let projectId: String?
     public let projectName: String?
     public let managerId: String?
     public let managerName: String?
@@ -407,6 +408,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         case status
         case group
         case phase
+        case projectId = "project_id"
         case projectName = "project_name"
         case managerId = "manager_id"
         case managerName = "manager_name"
@@ -482,13 +484,15 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         changedFilesCount: Int? = nil,
         createdAt: String? = nil,
         updatedAt: String? = nil,
-        steps: [TaskStepSummary] = []
+        steps: [TaskStepSummary] = [],
+        projectId: String? = nil
     ) {
         self.taskId = taskId
         self.name = name
         self.status = status
         self.group = group
         self.phase = phase
+        self.projectId = projectId
         self.projectName = projectName
         self.managerId = managerId
         self.managerName = managerName
@@ -513,6 +517,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "running"
         self.group = try container.decodeIfPresent(String.self, forKey: .group) ?? "in_progress"
         self.phase = try container.decodeIfPresent(String.self, forKey: .phase)
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
         self.projectName = try container.decodeIfPresent(String.self, forKey: .projectName)
         self.managerId = try container.decodeIfPresent(String.self, forKey: .managerId)
         self.managerName = try container.decodeIfPresent(String.self, forKey: .managerName)
@@ -552,6 +557,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         try container.encode(status, forKey: .status)
         try container.encode(group, forKey: .group)
         try container.encodeIfPresent(phase, forKey: .phase)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
         try container.encodeIfPresent(projectName, forKey: .projectName)
         try container.encodeIfPresent(managerId, forKey: .managerId)
         try container.encodeIfPresent(managerName, forKey: .managerName)
@@ -576,6 +582,14 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         guard !steps.isEmpty else { return nil }
         let done = steps.filter { $0.status == "completed" || $0.status == "accepted" || $0.status == "skipped" }.count
         return Double(done) / Double(steps.count)
+    }
+
+    public static let archivableStatuses: Set<String> = [
+        "stopped", "draft", "init", "failed", "cancelled", "completed",
+    ]
+
+    public var isArchivable: Bool {
+        Self.archivableStatuses.contains(status.lowercased()) && !hasCostHold
     }
 }
 
@@ -1007,7 +1021,33 @@ public struct ChatHistoryMessage: Codable, Sendable, Equatable {
         case messageId = "message_id"
         case role
         case content
+        case text
         case createdAt = "created_at"
+    }
+
+    public init(messageId: String, role: String, content: String, createdAt: String) {
+        self.messageId = messageId
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.messageId = try container.decode(String.self, forKey: .messageId)
+        self.role = try container.decode(String.self, forKey: .role)
+        self.content = try container.decodeIfPresent(String.self, forKey: .content)
+            ?? container.decodeIfPresent(String.self, forKey: .text)
+            ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(messageId, forKey: .messageId)
+        try container.encode(role, forKey: .role)
+        try container.encode(content, forKey: .content)
+        try container.encode(createdAt, forKey: .createdAt)
     }
 }
 
@@ -1020,6 +1060,19 @@ public struct ChatHistoryResponse: Codable, Sendable, Equatable {
         case messages
         case hasMore = "has_more"
         case nextBefore = "next_before"
+    }
+
+    public init(messages: [ChatHistoryMessage], hasMore: Bool = false, nextBefore: String? = nil) {
+        self.messages = messages
+        self.hasMore = hasMore
+        self.nextBefore = nextBefore
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.messages = try container.decodeIfPresent([ChatHistoryMessage].self, forKey: .messages) ?? []
+        self.hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        self.nextBefore = try container.decodeIfPresent(String.self, forKey: .nextBefore)
     }
 }
 
@@ -1069,6 +1122,7 @@ public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
     public let enabled: Bool
     public let builtin: Bool
     public let routingMode: String
+    public let archived: Bool
     public let state: ManagerRuntimeState?
     public let spend: ManagerSpendSummary?
 
@@ -1079,8 +1133,21 @@ public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
         case enabled
         case builtin
         case routingMode = "routing_mode"
+        case archived
         case state
         case spend
+    }
+
+    public var isFrontDeskSecretary: Bool {
+        id == "manager" || routingMode == "global"
+    }
+
+    public var isBackOfficeEmployee: Bool {
+        !isFrontDeskSecretary
+    }
+
+    public var isActiveForSelection: Bool {
+        enabled && !archived
     }
 
     public init(
@@ -1091,7 +1158,8 @@ public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
         builtin: Bool = false,
         routingMode: String = "global",
         state: ManagerRuntimeState? = nil,
-        spend: ManagerSpendSummary? = nil
+        spend: ManagerSpendSummary? = nil,
+        archived: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -1099,6 +1167,7 @@ public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
         self.enabled = enabled
         self.builtin = builtin
         self.routingMode = routingMode
+        self.archived = archived
         self.state = state
         self.spend = spend
     }
@@ -1111,6 +1180,7 @@ public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.builtin = try container.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
         self.routingMode = try container.decodeIfPresent(String.self, forKey: .routingMode) ?? "global"
+        self.archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         self.state = try container.decodeIfPresent(ManagerRuntimeState.self, forKey: .state)
         self.spend = try container.decodeIfPresent(ManagerSpendSummary.self, forKey: .spend)
     }
@@ -3002,5 +3072,289 @@ public struct WebhooksListResponse: Codable, Sendable, Equatable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.webhooks = try container.decodeIfPresent([WebhookEndpointItem].self, forKey: .webhooks) ?? []
+    }
+}
+
+// MARK: - Employee Collaboration, Tasks Page & Task Archival
+
+/// Persisted inter-employee handoff or question request returned by `POST /api/v1/employee_collab/list`.
+public struct EmployeeCollabRequest: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { collabId }
+
+    public let collabId: String
+    public let fromManagerId: String
+    public let toManagerId: String
+    public let collabKind: String
+    public let callerTier: String
+    public let hopDepth: Int
+    public let subject: String
+    public let taskIds: [String]
+    public let effectiveCapabilities: [String]
+    public let state: String
+    public let responseText: String
+    public let createdAt: String?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case collabId = "collab_id"
+        case fromManagerId = "from_manager_id"
+        case toManagerId = "to_manager_id"
+        case collabKind = "collab_kind"
+        case callerTier = "caller_tier"
+        case hopDepth = "hop_depth"
+        case subject
+        case payload
+        case effectiveCapabilities = "effective_capabilities"
+        case state
+        case responseText = "response_text"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    private struct AnyCodableSkip: Decodable {}
+
+    private struct CollabPayloadEnvelope: Codable {
+        let taskIds: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case taskIds = "task_ids"
+        }
+
+        init(taskIds: [String]) {
+            self.taskIds = taskIds
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if var unkeyed = try? container.nestedUnkeyedContainer(forKey: .taskIds) {
+                var parsed: [String] = []
+                while !unkeyed.isAtEnd {
+                    if let value = try? unkeyed.decode(String.self) {
+                        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            parsed.append(trimmed)
+                        }
+                    } else {
+                        _ = try? unkeyed.decode(AnyCodableSkip.self)
+                    }
+                }
+                self.taskIds = parsed
+            } else {
+                self.taskIds = []
+            }
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(taskIds, forKey: .taskIds)
+        }
+    }
+
+    public init(
+        collabId: String,
+        fromManagerId: String = "manager",
+        toManagerId: String,
+        collabKind: String = "handoff",
+        callerTier: String = "front_desk",
+        hopDepth: Int = 0,
+        subject: String = "",
+        taskIds: [String] = [],
+        effectiveCapabilities: [String] = [],
+        state: String = "open",
+        responseText: String = "",
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.collabId = collabId
+        self.fromManagerId = fromManagerId
+        self.toManagerId = toManagerId
+        self.collabKind = collabKind
+        self.callerTier = callerTier
+        self.hopDepth = hopDepth
+        self.subject = subject
+        self.taskIds = taskIds
+        self.effectiveCapabilities = effectiveCapabilities
+        self.state = state
+        self.responseText = responseText
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.collabId = try container.decode(String.self, forKey: .collabId)
+        self.fromManagerId = try container.decodeIfPresent(String.self, forKey: .fromManagerId) ?? "manager"
+        self.toManagerId = try container.decodeIfPresent(String.self, forKey: .toManagerId) ?? ""
+        self.collabKind = try container.decodeIfPresent(String.self, forKey: .collabKind) ?? "handoff"
+        self.callerTier = try container.decodeIfPresent(String.self, forKey: .callerTier) ?? "front_desk"
+        self.hopDepth = try container.decodeIfPresent(Int.self, forKey: .hopDepth) ?? 0
+        self.subject = try container.decodeIfPresent(String.self, forKey: .subject) ?? ""
+        if let nested = try? container.decodeIfPresent(CollabPayloadEnvelope.self, forKey: .payload) {
+            self.taskIds = nested.taskIds
+        } else {
+            self.taskIds = []
+        }
+        self.effectiveCapabilities = try container.decodeIfPresent([String].self, forKey: .effectiveCapabilities) ?? []
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "open"
+        self.responseText = try container.decodeIfPresent(String.self, forKey: .responseText) ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(collabId, forKey: .collabId)
+        try container.encode(fromManagerId, forKey: .fromManagerId)
+        try container.encode(toManagerId, forKey: .toManagerId)
+        try container.encode(collabKind, forKey: .collabKind)
+        try container.encode(callerTier, forKey: .callerTier)
+        try container.encode(hopDepth, forKey: .hopDepth)
+        try container.encode(subject, forKey: .subject)
+        try container.encode(CollabPayloadEnvelope(taskIds: taskIds), forKey: .payload)
+        try container.encode(effectiveCapabilities, forKey: .effectiveCapabilities)
+        try container.encode(state, forKey: .state)
+        try container.encode(responseText, forKey: .responseText)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    }
+}
+
+public struct EmployeeCollabListResponse: Codable, Sendable, Equatable {
+    public let requests: [EmployeeCollabRequest]
+
+    public init(requests: [EmployeeCollabRequest] = []) {
+        self.requests = requests
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.requests = try container.decodeIfPresent([EmployeeCollabRequest].self, forKey: .requests) ?? []
+    }
+}
+
+public struct TasksPageResponse: Codable, Sendable, Equatable {
+    public let tasks: [TaskSummary]
+    public let counts: [String: Int]
+    public let nextBefore: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tasks
+        case counts
+        case nextBefore = "next_before"
+    }
+
+    public init(
+        tasks: [TaskSummary] = [],
+        counts: [String: Int] = [:],
+        nextBefore: String? = nil
+    ) {
+        self.tasks = tasks
+        self.counts = counts
+        self.nextBefore = nextBefore
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.tasks = try container.decodeIfPresent([TaskSummary].self, forKey: .tasks) ?? []
+        self.counts = try container.decodeIfPresent([String: Int].self, forKey: .counts) ?? [:]
+        self.nextBefore = try container.decodeIfPresent(String.self, forKey: .nextBefore)
+    }
+}
+
+public struct TaskArchiveResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let status: String
+    public let archived: Bool
+    public let archivedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case status
+        case archived
+        case archivedAt = "archived_at"
+    }
+
+    public init(
+        taskId: String,
+        status: String = "stopped",
+        archived: Bool = true,
+        archivedAt: String? = nil
+    ) {
+        self.taskId = taskId
+        self.status = status
+        self.archived = archived
+        self.archivedAt = archivedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try container.decode(String.self, forKey: .taskId)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        self.archived = try container.decodeIfPresent(Bool.self, forKey: .archived) ?? false
+        self.archivedAt = try container.decodeIfPresent(String.self, forKey: .archivedAt)
+    }
+}
+
+public struct ArchivedTaskItem: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { taskId }
+
+    public let taskId: String
+    public let title: String
+    public let projectId: String
+    public let projectName: String
+    public let status: String
+    public let archivedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case title
+        case projectId = "project_id"
+        case projectName = "project_name"
+        case status
+        case archivedAt = "archived_at"
+    }
+
+    public init(
+        taskId: String,
+        title: String = "",
+        projectId: String = "",
+        projectName: String = "",
+        status: String = "stopped",
+        archivedAt: String = ""
+    ) {
+        self.taskId = taskId
+        self.title = title
+        self.projectId = projectId
+        self.projectName = projectName
+        self.status = status
+        self.archivedAt = archivedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let taskId = try container.decode(String.self, forKey: .taskId)
+        self.taskId = taskId
+        self.title = try container.decodeIfPresent(String.self, forKey: .title) ?? taskId
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId) ?? ""
+        self.projectName = try container.decodeIfPresent(String.self, forKey: .projectName) ?? ""
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        self.archivedAt = try container.decodeIfPresent(String.self, forKey: .archivedAt) ?? ""
+    }
+}
+
+public struct ArchivedTasksListResponse: Codable, Sendable, Equatable {
+    public let items: [ArchivedTaskItem]
+    public let count: Int
+
+    public init(items: [ArchivedTaskItem] = [], count: Int? = nil) {
+        self.items = items
+        self.count = count ?? items.count
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let items = try container.decodeIfPresent([ArchivedTaskItem].self, forKey: .items) ?? []
+        self.items = items
+        self.count = try container.decodeIfPresent(Int.self, forKey: .count) ?? items.count
     }
 }

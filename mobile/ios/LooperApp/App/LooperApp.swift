@@ -22,16 +22,27 @@ struct LooperApp: App {
     }
 
     init() {
-        let tokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
-        let profileStore = UserDefaultsServerProfileStore()
+        #if targetEnvironment(simulator)
+        let simConfig = SimulatorLaunchConfig.parse(arguments: ProcessInfo.processInfo.arguments)
+        let useEphemeralSimStores = simConfig?.hasServerPairing == true
+        let tokenStore: any TokenStore = useEphemeralSimStores
+            ? InMemoryTokenStore()
+            : KeychainTokenStore(service: "dev.looper.ios.device-tokens")
+        let profileStore: any ServerProfileStore = useEphemeralSimStores
+            ? InMemoryServerProfileStore()
+            : UserDefaultsServerProfileStore()
+        #else
+        let tokenStore: any TokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
+        let profileStore: any ServerProfileStore = UserDefaultsServerProfileStore()
+        #endif
         let initialStore = LooperStore(
             tokenStore: tokenStore,
             profileStore: profileStore
         )
         var lockRequired = UserDefaults.standard.bool(forKey: "looper.ios.face_id_lock")
         #if targetEnvironment(simulator)
-        if let simConfig = SimulatorLaunchConfig.parse(arguments: ProcessInfo.processInfo.arguments) {
-            initialStore.applySimulatorLaunchConfig(simConfig)
+        if let simConfig {
+            _ = initialStore.applySimulatorLaunchConfig(simConfig)
             lockRequired = false
         }
         #endif
@@ -48,6 +59,7 @@ struct LooperApp: App {
 
                 if isLocked {
                     BiometricLockOverlay(
+                        store: store,
                         errorMessage: authErrorMessage,
                         onUnlock: { Task { await authenticateWithBiometrics() } }
                     )
@@ -120,11 +132,11 @@ struct LooperApp: App {
             )) { challenge in
                 ConfirmationChallengeSheet(challenge: challenge, store: store)
             }
-            .alert("Invalid Pairing Link", isPresented: Binding(
+            .alert(store.tx("无效的配对链接", "Invalid Pairing Link"), isPresented: Binding(
                 get: { incomingURLError != nil },
                 set: { if !$0 { incomingURLError = nil } }
             )) {
-                Button("OK", role: .cancel) {}
+                Button(store.tx("好", "OK"), role: .cancel) {}
             } message: {
                 Text(incomingURLError ?? "")
             }
@@ -146,10 +158,14 @@ struct LooperApp: App {
     private func authenticateWithBiometrics() async {
         let context = LAContext()
         var error: NSError?
-        let reason = "Unlock Looper to access your connected agents and approvals."
+        let reason = store.tx(
+            "解锁 Looper 以访问已连接的智能体与审批。",
+            "Unlock Looper to access your connected agents and approvals."
+        )
 
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            authErrorMessage = error?.localizedDescription ?? "Biometric authentication is unavailable."
+            authErrorMessage = error?.localizedDescription
+                ?? store.tx("当前设备不可用生物识别认证。", "Biometric authentication is unavailable.")
             return
         }
 
@@ -190,30 +206,36 @@ struct RootTabView: View {
         }
     }
 
+    private var activeWorkbenchBadgeCount: Int {
+        store.workbenchTasks.filter {
+            $0.group == "in_progress" || $0.group == "needs_you" || $0.hasCostHold
+        }.count
+    }
+
     private var compactTabShell: some View {
         TabView(selection: $store.selectedTab) {
             ManagerChatView(store: store)
                 .tabItem {
-                    Label("Manager", systemImage: "sparkles")
+                    Label(store.tx("秘书", "Secretary"), systemImage: "sparkles")
                 }
                 .tag(AppTab.managerChat)
 
             WorkbenchView(store: store)
                 .tabItem {
-                    Label("Workbench", systemImage: "hammer.fill")
+                    Label(store.tx("工作台", "Workbench"), systemImage: "hammer.fill")
                 }
                 .tag(AppTab.workbench)
 
             InboxView(store: store)
                 .tabItem {
-                    Label("Needs You", systemImage: "tray.full.fill")
+                    Label(store.tx("待你处理", "Needs You"), systemImage: "tray.full.fill")
                 }
                 .badge(store.inboxBadgeCount)
                 .tag(AppTab.inbox)
 
             ServersView(store: store, faceIDLockEnabled: $faceIDLockEnabled)
                 .tabItem {
-                    Label("Servers", systemImage: "server.rack")
+                    Label(store.tx("服务器", "Servers"), systemImage: "server.rack")
                 }
                 .tag(AppTab.servers)
         }
@@ -225,16 +247,16 @@ struct RootTabView: View {
                 get: { store.selectedTab },
                 set: { if let tab = $0 { store.selectedTab = tab } }
             )) {
-                Section("Workspace") {
+                Section(store.tx("工作区", "Workspace")) {
                     NavigationLink(value: AppTab.managerChat) {
-                        Label("Manager", systemImage: "sparkles")
+                        Label(store.tx("秘书", "Secretary"), systemImage: "sparkles")
                     }
                     NavigationLink(value: AppTab.workbench) {
                         HStack {
-                            Label("Workbench", systemImage: "hammer.fill")
+                            Label(store.tx("工作台", "Workbench"), systemImage: "hammer.fill")
                             Spacer()
-                            if let count = store.snapshot?.activeTasks.count, count > 0 {
-                                Text("\(count)")
+                            if activeWorkbenchBadgeCount > 0 {
+                                Text("\(activeWorkbenchBadgeCount)")
                                     .font(.caption2.monospacedDigit().weight(.semibold))
                                     .foregroundStyle(.secondary)
                             }
@@ -242,7 +264,7 @@ struct RootTabView: View {
                     }
                     NavigationLink(value: AppTab.inbox) {
                         HStack {
-                            Label("Needs You", systemImage: "tray.full.fill")
+                            Label(store.tx("待你处理", "Needs You"), systemImage: "tray.full.fill")
                             Spacer()
                             if store.inboxBadgeCount > 0 {
                                 Text("\(store.inboxBadgeCount)")
@@ -255,12 +277,12 @@ struct RootTabView: View {
                         }
                     }
                     NavigationLink(value: AppTab.servers) {
-                        Label("Servers", systemImage: "server.rack")
+                        Label(store.tx("服务器", "Servers"), systemImage: "server.rack")
                     }
                 }
 
                 if let activeServer = store.activeServer {
-                    Section("Connected Host") {
+                    Section(store.tx("当前连接主机", "Connected Host")) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(activeServer.name)
                                 .font(.subheadline.weight(.semibold))
@@ -298,13 +320,18 @@ struct RootTabView: View {
     @ViewBuilder
     private var connectionStatusBanner: some View {
         if case .reauthRequired(let message) = store.connectionState {
-            ReauthBanner(message: message) {
+            ReauthBanner(
+                message: message,
+                buttonTitle: store.tx("重新配对", "Re-pair")
+            ) {
                 store.selectedTab = .servers
             }
         } else if case .hostOffline(let slug, let message) = store.connectionState {
             HostOfflineBanner(
                 slug: slug,
                 message: message,
+                title: slug.map { store.tx("主机「\($0)」离线", "Host '\($0)' Offline") } ?? store.tx("主机离线", "Host Offline"),
+                retryTitle: store.tx("重试", "Retry"),
                 isRetrying: store.isRefreshing
             ) {
                 Task {
@@ -320,6 +347,7 @@ struct RootTabView: View {
 
 private struct ReauthBanner: View {
     let message: String
+    let buttonTitle: String
     let onOpenServers: () -> Void
 
     var body: some View {
@@ -330,7 +358,7 @@ private struct ReauthBanner: View {
                 .font(.caption)
                 .lineLimit(2)
             Spacer(minLength: 4)
-            Button("Re-pair", action: onOpenServers)
+            Button(buttonTitle, action: onOpenServers)
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
@@ -359,26 +387,29 @@ private struct IncomingPairingConfirmSheet: View {
                     .foregroundStyle(LooperTheme.accent)
                     .padding(.top, 12)
 
-                Text("Pair Looper Instance?")
+                Text(store.tx("配对此 Looper 实例？", "Pair Looper Instance?"))
                     .font(.title3.weight(.semibold))
 
                 VStack(alignment: .leading, spacing: 8) {
                     if let name = pairingURI.suggestedName {
-                        LabeledContent("Instance", value: name)
+                        LabeledContent(store.tx("实例名称", "Instance"), value: name)
                     }
-                    LabeledContent("Primary URL", value: pairingURI.serverURL.absoluteString)
+                    LabeledContent(store.tx("主地址", "Primary URL"), value: pairingURI.serverURL.absoluteString)
                         .lineLimit(1)
                     if !pairingURI.alternateURLs.isEmpty {
-                        LabeledContent("Alternates", value: "\(pairingURI.alternateURLs.count) endpoint(s)")
+                        LabeledContent(
+                            store.tx("备用端点", "Alternates"),
+                            value: store.tx("\(pairingURI.alternateURLs.count) 个端点", "\(pairingURI.alternateURLs.count) endpoint(s)")
+                        )
                     }
                     if let fpPrefix = pairingURI.endpoints.compactMap(\.fingerprintPrefix).first {
-                        LabeledContent("TLS Pin") {
+                        LabeledContent(store.tx("TLS 指纹", "TLS Pin")) {
                             Label("\(fpPrefix)…", systemImage: "checkmark.shield.fill")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(LooperTheme.success)
                         }
                     }
-                    LabeledContent("Pairing Code", value: pairingURI.code)
+                    LabeledContent(store.tx("配对码", "Pairing Code"), value: pairingURI.code)
                         .font(.footnote.monospaced())
                 }
                 .padding(14)
@@ -400,7 +431,7 @@ private struct IncomingPairingConfirmSheet: View {
                         if isPairing {
                             ProgressView()
                         } else {
-                            Label("Confirm & Pair", systemImage: "checkmark.circle.fill")
+                            Label(store.tx("确认并配对", "Confirm & Pair"), systemImage: "checkmark.circle.fill")
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -410,11 +441,11 @@ private struct IncomingPairingConfirmSheet: View {
                 .disabled(isPairing)
             }
             .padding(20)
-            .navigationTitle("Deep-Link Pairing")
+            .navigationTitle(store.tx("链接配对", "Deep-Link Pairing"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    Button(store.tx("取消", "Cancel")) {
                         store.pendingIncomingPairingURI = nil
                         dismiss()
                     }
@@ -456,6 +487,7 @@ private struct IncomingPairingConfirmSheet: View {
 }
 
 private struct BiometricLockOverlay: View {
+    let store: LooperStore
     let errorMessage: String?
     let onUnlock: () -> Void
 
@@ -465,7 +497,7 @@ private struct BiometricLockOverlay: View {
                 .font(.system(size: 52, weight: .light))
                 .foregroundStyle(LooperTheme.accent)
 
-            Text("Looper Locked")
+            Text(store.tx("Looper 已锁定", "Looper Locked"))
                 .font(.title2.weight(.semibold))
 
             if let errorMessage {
@@ -479,7 +511,7 @@ private struct BiometricLockOverlay: View {
             Button {
                 onUnlock()
             } label: {
-                Label("Unlock with Face ID", systemImage: "lock.open.fill")
+                Label(store.tx("使用面容 ID 解锁", "Unlock with Face ID"), systemImage: "lock.open.fill")
                     .font(.headline)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
