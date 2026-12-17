@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   Archive,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -23,6 +24,7 @@ import {
   type ChatSession,
 } from "@/lib/api";
 import { OPEN_IMPORT_SESSION_EVENT } from "@/lib/api-session-import";
+import { useWorkLocale } from "@/lib/i18n";
 import { newManagerSessionId } from "@/lib/use-work-manager-conversation";
 import { callV1, V1Error } from "@/lib/v1";
 import { FIND_UNAVAILABLE, formatWhen, type WorkSelection } from "@/lib/work";
@@ -32,18 +34,21 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 const ROW_ACTION_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 
-export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "数字员工";
+export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "前台秘书";
+export const DEFAULT_SECRETARY_NAME = DEFAULT_DIGITAL_EMPLOYEE_NAME;
 
-/** Resolves the primary Digital Employee display name: respects custom names, retires default "管家". */
+/** Resolves the built-in Front-Desk Secretary display name: respects custom names, normalizes generic defaults. */
 export function digitalEmployeeDisplayName(rawName?: string | null): string {
   const trimmed = rawName?.trim();
   const normalized = trimmed?.toLowerCase();
   if (
     !trimmed
     || trimmed === "管家"
+    || trimmed === "数字员工"
     || normalized === "manager"
     || normalized === "manager (管家)"
     || normalized === "manager(管家)"
+    || normalized === "digital employee"
   ) {
     return DEFAULT_DIGITAL_EMPLOYEE_NAME;
   }
@@ -84,20 +89,21 @@ interface ManagerSessionsListResponse {
   }[];
 }
 
-export function channelBadgeLabel(channel: string): string {
+export function channelBadgeLabel(channel: string, locale: "zh" | "en" = "zh"): string {
+  const en = locale === "en";
   switch (channel) {
     case "web":
-      return "网页";
+      return en ? "Web" : "网页";
     case "lark":
-      return "飞书";
+      return en ? "Lark" : "飞书";
     case "lark_bot":
-      return "飞书";
+      return en ? "Lark" : "飞书";
     case "telegram":
-      return "电报";
+      return en ? "Telegram" : "电报";
     case "api":
-      return "接口";
+      return en ? "API" : "接口";
     default:
-      return channel ? "外部" : "网页";
+      return channel ? (en ? "External" : "外部") : (en ? "Web" : "网页");
   }
 }
 
@@ -113,7 +119,7 @@ export async function fetchManagerRoster(signal?: AbortSignal): Promise<ManagerR
   if (managersRes.status === "fulfilled" && Array.isArray(managersRes.value)) {
     for (const m of managersRes.value) {
       if (!m?.id) continue;
-      if (m.enabled === false && m.id !== "manager") continue;
+      if ((m.enabled === false || m.archived) && m.id !== "manager") continue;
       const busy = m.state?.busy === true;
       byId.set(m.id, {
         id: m.id,
@@ -429,8 +435,10 @@ export function WorkAgentSessions({
   onSelectSession?: (managerId: string, sessionId: string) => void;
   onBeforeNavigate?: () => void;
 }) {
+  const { locale, tx } = useWorkLocale();
   const selectedSessionId = selection.kind === "manager" ? (selection.sessionId || activeManagerSessionId || "") : "";
   const selectedManagerId = selection.kind === "manager" ? (selection.managerId || "manager") : "";
+  const [roster, setRoster] = useState<ManagerRosterItem[]>([]);
   const [employeeName, setEmployeeName] = useState<string>(DEFAULT_DIGITAL_EMPLOYEE_NAME);
   const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
   const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
@@ -455,6 +463,7 @@ export function WorkAgentSessions({
     let live = true;
     fetchManagerRoster(ctrl.signal).then((items) => {
       if (!live) return;
+      setRoster(items);
       const primary = items.find((m) => m.id === "manager");
       if (primary) {
         setEmployeeName(digitalEmployeeDisplayName(primary.name));
@@ -488,6 +497,11 @@ export function WorkAgentSessions({
 
   const activeSessions = sessions.filter((s) => s.state !== "archived");
   const archivedSessions = sessions.filter((s) => s.state === "archived");
+  const backOfficeEmployees = roster.filter((m) => m.id !== "manager" && m.enabled);
+  const displayEmployeeName =
+    locale === "en" && employeeName === DEFAULT_DIGITAL_EMPLOYEE_NAME
+      ? "Front-Desk Secretary"
+      : employeeName;
 
   const handleNewSession = async () => {
     if (creating) return;
@@ -592,6 +606,7 @@ export function WorkAgentSessions({
 
   const isPrimarySelected =
     selection.kind === "manager"
+    && selectedManagerId === "manager"
     && !sessions.some((s) => s.sessionId === selectedSessionId && s.originManagerId === selectedManagerId);
 
   const renderSessionRow = (item: UnifiedManagerSession, archived: boolean) => {
@@ -707,12 +722,12 @@ export function WorkAgentSessions({
               </span>
             )}
             <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
-              {channelBadgeLabel(item.channel)}
+              {channelBadgeLabel(item.channel, locale)}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
             <span className="min-w-0 flex-1 truncate">
-              {item.preview || (item.messageCount > 0 ? `${item.messageCount} 条消息` : "空会话")}
+              {item.preview || (item.messageCount > 0 ? tx(`${item.messageCount} 条消息`, `${item.messageCount} messages`) : tx("空会话", "Empty session"))}
             </span>
             {item.lastActivityAt && (
               <span className="shrink-0 tabular-nums text-[10px]">{formatWhen(item.lastActivityAt)}</span>
@@ -722,8 +737,8 @@ export function WorkAgentSessions({
         <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100">
           <button
             type="button"
-            aria-label={`重命名会话 ${item.title}`}
-            title="重命名会话"
+            aria-label={tx(`重命名会话 ${item.title}`, `Rename session ${item.title}`)}
+            title={tx("重命名会话", "Rename session")}
             disabled={isBusy}
             onClick={() => beginRename(item)}
             className={ROW_ACTION_BTN}
@@ -733,8 +748,8 @@ export function WorkAgentSessions({
           {archived ? (
             <button
               type="button"
-              aria-label={`恢复会话 ${item.title}`}
-              title="恢复会话"
+              aria-label={tx(`恢复会话 ${item.title}`, `Restore session ${item.title}`)}
+              title={tx("恢复会话", "Restore session")}
               disabled={isBusy}
               onClick={() => void handleRestore(item)}
               className={ROW_ACTION_BTN}
@@ -744,8 +759,8 @@ export function WorkAgentSessions({
           ) : (
             <button
               type="button"
-              aria-label={`归档会话 ${item.title}`}
-              title="归档会话"
+              aria-label={tx(`归档会话 ${item.title}`, `Archive session ${item.title}`)}
+              title={tx("归档会话", "Archive session")}
               disabled={isBusy}
               onClick={() => void handleArchive(item)}
               className={ROW_ACTION_BTN}
@@ -762,8 +777,9 @@ export function WorkAgentSessions({
     <div data-work-agents="">
       <WorkCollapsibleSection
         id="sessions"
-        title="会话"
+        title={tx("会话", "Sessions")}
         count={activeSessions.length > 0 ? activeSessions.length : undefined}
+        summary={displayEmployeeName}
         defaultOpen={true}
         bodyClassName="px-2 pb-2"
         actions={
@@ -771,8 +787,8 @@ export function WorkAgentSessions({
             {onFind && (
               <button
                 type="button"
-                aria-label="查找会话或任务"
-                title={finderAvailable === false ? FIND_UNAVAILABLE : "查找会话或任务 (⌘K)"}
+                aria-label={tx("查找会话或任务", "Search sessions or tasks")}
+                title={finderAvailable === false ? FIND_UNAVAILABLE : tx("查找会话或任务 (⌘K)", "Search sessions or tasks (⌘K)")}
                 disabled={finderAvailable === false}
                 aria-describedby={finderAvailable === false ? "work-find-reason" : undefined}
                 onClick={() => { if (finderAvailable !== false) onFind(); }}
@@ -783,8 +799,8 @@ export function WorkAgentSessions({
             )}
             <button
               type="button"
-              aria-label="导入本机 CLI 会话"
-              title="导入本机 CLI 会话 (Claude / Codex / Agy)"
+              aria-label={tx("导入本机 CLI 会话", "Import local CLI session")}
+              title={tx("导入本机 CLI 会话 (Claude / Codex / Agy)", "Import local CLI session (Claude / Codex / Agy)")}
               onClick={() => setImportOpen(true)}
               className={HEADER_ICON_BTN}
             >
@@ -793,8 +809,8 @@ export function WorkAgentSessions({
             <button
               ref={newSessionButtonRef}
               type="button"
-              aria-label="新建会话"
-              title="新建会话 (N)"
+              aria-label={tx("新建会话", "New session")}
+              title={tx("新建会话 (N)", "New session (N)")}
               disabled={creating}
               onClick={() => void handleNewSession()}
               className={HEADER_ICON_BTN}
@@ -829,15 +845,19 @@ export function WorkAgentSessions({
             )}
           >
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-            <span className="min-w-0 flex-1 truncate">{employeeName}</span>
+            <span className="min-w-0 flex-1 truncate">{displayEmployeeName}</span>
             {employeeBusy && (
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-label="处理中" />
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                title={tx("处理中", "Busy")}
+                aria-label={tx("处理中", "Busy")}
+              />
             )}
           </a>
         ) : (
           <div
             data-agent-sessions="manager"
-            aria-label="会话记录"
+            aria-label={tx("会话记录", "Session history")}
             className="max-h-56 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5"
           >
             {isPrimarySelected && (
@@ -856,8 +876,8 @@ export function WorkAgentSessions({
                 )}
               >
                 <Sparkles className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
-                <span className="min-w-0 flex-1 truncate">{employeeName}</span>
-                <span className="shrink-0 text-[10px] text-muted-foreground">新对话</span>
+                <span className="min-w-0 flex-1 truncate">{displayEmployeeName}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">{tx("新对话", "New chat")}</span>
               </a>
             )}
             {activeSessions.slice(0, 30).map((item) => renderSessionRow(item, false))}
@@ -882,12 +902,12 @@ export function WorkAgentSessions({
                 <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
               )}
               <Archive className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
-              <span>已归档 ({archivedSessions.length})</span>
+              <span>{tx(`已归档 (${archivedSessions.length})`, `Archived (${archivedSessions.length})`)}</span>
             </button>
             {archivedOpen && (
               <div
                 data-archived-sessions-list=""
-                aria-label="已归档会话"
+                aria-label={tx("已归档会话", "Archived sessions")}
                 className="mt-0.5 max-h-40 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5"
               >
                 {archivedSessions.map((item) => renderSessionRow(item, true))}
@@ -896,6 +916,52 @@ export function WorkAgentSessions({
           </div>
         )}
       </WorkCollapsibleSection>
+      {backOfficeEmployees.length > 0 && (
+        <div data-work-backoffice-employees="">
+          <WorkCollapsibleSection
+            id="backoffice-employees"
+            title={tx("后台数字员工", "Digital Employees")}
+            count={backOfficeEmployees.length}
+            defaultOpen={true}
+            bodyClassName="px-2 pb-2"
+          >
+            <div className="space-y-0.5">
+              {backOfficeEmployees.map((emp) => {
+                const isSelected = selection.kind === "manager" && selectedManagerId === emp.id;
+                return (
+                  <button
+                    key={emp.id}
+                    type="button"
+                    data-backoffice-employee-id={emp.id}
+                    aria-current={isSelected ? "page" : undefined}
+                    onClick={() => {
+                      onBeforeNavigate?.();
+                      onOpenManager(emp.id);
+                    }}
+                    className={cn(
+                      "flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors pointer-coarse:min-h-11",
+                      FOCUS,
+                      isSelected
+                        ? "bg-muted/80 font-medium text-foreground"
+                        : "text-foreground/85 hover:bg-accent/75",
+                    )}
+                  >
+                    <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{emp.name}</span>
+                    {emp.busy && (
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                        title={tx("处理中", "Busy")}
+                        aria-label={tx("处理中", "Busy")}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </WorkCollapsibleSection>
+        </div>
+      )}
       <ImportSessionDialog
         open={importOpen}
         preferredProjectId={preferredProjectId}

@@ -356,6 +356,26 @@ CONSOLIDATION_RESULT_VIEW = _object(
     closed=True,
 )
 
+SPLIT_TO_BACKOFFICE_RESULT_VIEW = _object(
+    {
+        "dry_run": _BOOL,
+        "secretary_id": _STR,
+        "secretary_name": _STR,
+        "target_manager_id": _STR,
+        "target_name": _STR,
+        "reactivated_deleted": _BOOL,
+        "moved_templates": _array(_STR),
+        "moved_playbooks": _array(_STR),
+        "moved_chat_bindings": _INT,
+        "moved_routing_rules": _INT,
+        "moved_triggers": _INT,
+        "moved_watches": _INT,
+        "moved_ledger_items": _INT,
+        "delegation_enabled": _BOOL,
+    },
+    closed=True,
+)
+
 DEGRADED_SOURCE_VIEW = _object(
     {
         "source": _STR,
@@ -571,6 +591,7 @@ SCHEMAS = {
     "DigitalEmployeeTrustPolicy": TRUST_POLICY_VIEW,
     "DigitalEmployeeRoleTemplate": ROLE_TEMPLATE_VIEW,
     "DigitalEmployeeConsolidationResult": CONSOLIDATION_RESULT_VIEW,
+    "DigitalEmployeeSplitToBackofficeResult": SPLIT_TO_BACKOFFICE_RESULT_VIEW,
     "DigitalEmployeeWarRoomResult": WARROOM_RESULT_VIEW,
     "DigitalEmployeeMeetingBriefResult": MEETING_BRIEF_RESULT_VIEW,
     "DigitalEmployeeBlueprintExportResult": BLUEPRINT_EXPORT_VIEW,
@@ -925,6 +946,31 @@ OPERATIONS = (
             closed=True,
         ),
         CONSOLIDATION_RESULT_VIEW,
+    ),
+    _op(
+        "split_to_backoffice",
+        "Split domain workload from the default Manager into a back-office Digital Employee.",
+        (
+            "Resets id='manager' into the Built-in Front-Desk Secretary while atomically extracting "
+            "domain templates, Playbooks, chat bindings, routing rules, triggers, watches, and active "
+            "Work Ledger items into a dedicated explicit_only back-office Digital Employee. Operator only."
+        ),
+        _object(
+            {
+                "target_key": _NON_EMPTY,
+                "target_name": _NULL_STR,
+                "secretary_name": _STR,
+                "keep_template_keys": _array(_STR),
+                "move_templates": _BOOL,
+                "move_playbooks": _BOOL,
+                "move_bindings_and_rules": _BOOL,
+                "enable_delegation": _BOOL,
+                "dry_run": _BOOL,
+            },
+            ["target_key"],
+            closed=True,
+        ),
+        SPLIT_TO_BACKOFFICE_RESULT_VIEW,
     ),
     _op(
         "generate_warroom",
@@ -1358,6 +1404,33 @@ async def run(server, operation, arguments, principal, headers):
                     include_disabled=bool(arguments.get("include_disabled", True)),
                     rename_default_to=rename_default_to,
                     dry_run=dry_run,
+                    fleet=getattr(server, "_managers", None),
+                )
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+
+        if action == "split_to_backoffice":
+            keep_template_keys = (
+                arguments["keep_template_keys"]
+                if "keep_template_keys" in arguments
+                else ("bugfix",)
+            )
+            secretary_name = (
+                arguments["secretary_name"]
+                if "secretary_name" in arguments
+                else manager_consolidation.DEFAULT_SECRETARY_NAME
+            )
+            try:
+                return await manager_consolidation.split_to_backoffice(
+                    target_key=arguments["target_key"],
+                    target_name=arguments.get("target_name"),
+                    secretary_name=secretary_name,
+                    keep_template_keys=keep_template_keys,
+                    move_templates=bool(arguments.get("move_templates", True)),
+                    move_playbooks=bool(arguments.get("move_playbooks", True)),
+                    move_bindings_and_rules=bool(arguments.get("move_bindings_and_rules", True)),
+                    enable_delegation=bool(arguments.get("enable_delegation", True)),
+                    dry_run=bool(arguments.get("dry_run", False)),
                     fleet=getattr(server, "_managers", None),
                 )
             except LookupError as exc:

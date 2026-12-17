@@ -815,5 +815,65 @@ describe("Work page shell", () => {
     expect(host.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
     expect(host.querySelector('header[aria-label="工作台内嵌视图"]')).toBeNull();
   });
+
+  it("shows Front-Desk Secretary role badge, header chat switcher, 1-click return button, and hides archive for back-office employees", async () => {
+    handler = (url, method, body) => {
+      if (url.includes("/api/v1/managers/list")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              max_enabled: 4,
+              managers: [
+                { id: "manager", name: "管家", enabled: true, state: { running: true, busy: false, healthy: true, sync: "ok" } },
+                { id: "manager-ops", name: "运维专家", enabled: true, state: { running: true, busy: false, healthy: true, sync: "ok" } },
+              ],
+            },
+          },
+        };
+      }
+      return workHandler(url, method, body);
+    };
+
+    window.history.replaceState(null, "", "#work/manager");
+    await render(<App />);
+
+    const header = host.querySelector('header[aria-label="当前任务"]')!;
+    expect(header.querySelector("h1")?.textContent).toBe("前台秘书");
+    expect(header.querySelector('[data-work-manager-role="secretary"]')?.textContent).toBe("前台");
+    expect(header.querySelector("[data-return-to-secretary]")).toBeNull();
+
+    const switcher = header.querySelector<HTMLSelectElement>("[data-work-manager-switcher]")!;
+    expect(switcher).not.toBeNull();
+    expect(switcher.value).toBe("manager");
+    expect([...switcher.options].map((o) => [o.value, o.textContent])).toEqual([
+      ["manager", "前台秘书"],
+      ["manager-ops", "运维专家"],
+    ]);
+
+    // Switch to back-office Digital Employee via header switcher
+    await act(async () => {
+      switcher.value = "manager-ops";
+      switcher.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+
+    expect(window.location.hash).toBe("#work/manager/manager-ops");
+    const opsHeader = host.querySelector('header[aria-label="当前任务"]')!;
+    expect(opsHeader.querySelector("h1")?.textContent).toBe("运维专家");
+    expect(opsHeader.querySelector('[data-work-manager-role="backoffice"]')?.textContent).toBe("后台");
+    expect(opsHeader.querySelector('button[aria-label="归档会话"]')).toBeNull();
+
+    // 1-click return to Front-Desk Secretary
+    const returnBtn = opsHeader.querySelector<HTMLButtonElement>("[data-return-to-secretary]")!;
+    expect(returnBtn).not.toBeNull();
+    expect(returnBtn.textContent).toContain("返回前台秘书");
+    await act(async () => { returnBtn.click(); });
+    await settle();
+
+    expect(window.location.hash).toBe("#work/manager");
+    expect(host.querySelector('header[aria-label="当前任务"] [data-work-manager-role="secretary"]')).not.toBeNull();
+  });
 });
 

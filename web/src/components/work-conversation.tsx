@@ -673,7 +673,9 @@ export function WorkConversation(props: WorkConversationProps) {
             </Button>
           </div>
         )}
-        {loaded && props.earlier === undefined && <p className="text-center text-xs text-muted-foreground/75">{RECENT}</p>}
+        {loaded && props.earlier === undefined && (
+          <p className="text-center text-xs text-muted-foreground/75">{tx(RECENT, "Showing recent messages only")}</p>
+        )}
         {loaded && shown.length === 0 && <p role="status" className="text-center text-sm text-muted-foreground">{EMPTY}</p>}
         {props.task ? (
           <WorkActivityFeed

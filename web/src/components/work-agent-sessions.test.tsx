@@ -42,13 +42,17 @@ afterEach(() => {
 });
 
 describe("WorkAgentSessions", () => {
-  it("retires default 管家 label to 数字员工 while preserving explicit custom names", () => {
-    expect(digitalEmployeeDisplayName(undefined)).toBe("数字员工");
-    expect(digitalEmployeeDisplayName("")).toBe("数字员工");
-    expect(digitalEmployeeDisplayName("管家")).toBe("数字员工");
-    expect(digitalEmployeeDisplayName("Manager")).toBe("数字员工");
-    expect(digitalEmployeeDisplayName("Manager (管家)")).toBe("数字员工");
+  it("normalizes generic default labels to 前台秘书 while preserving explicit custom names", () => {
+    expect(digitalEmployeeDisplayName(undefined)).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("管家")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("Manager")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("Manager (管家)")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("Manager(管家)")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("数字员工")).toBe("前台秘书");
+    expect(digitalEmployeeDisplayName("Digital Employee")).toBe("前台秘书");
     expect(digitalEmployeeDisplayName("研发搭档")).toBe("研发搭档");
+    expect(digitalEmployeeDisplayName("小秘")).toBe("小秘");
   });
 
   it("separates active and archived sessions into a collapsible drawer, creates sessions via +, and restores archived operator sessions", async () => {
@@ -157,13 +161,18 @@ describe("WorkAgentSessions", () => {
     });
     await settle();
 
-    // Multi-manager roster is retired; unified 会话 section is rendered with active count = 1.
+    // Unified 会话 section holds Front-Desk Secretary sessions; active back-office Digital Employees appear underneath.
     expect(host.querySelector('[aria-label="其他数字员工"]')).toBeNull();
-    expect(host.textContent).not.toContain("运维助手");
     expect(host.textContent).not.toContain("管家");
     const section = host.querySelector('section[aria-label="会话"]')!;
     expect(section).not.toBeNull();
     expect(section.querySelector("button[aria-expanded]")?.textContent).toContain("1");
+    expect(section.textContent).not.toContain("运维助手");
+
+    const backOffice = host.querySelector("[data-work-backoffice-employees]")!;
+    expect(backOffice).not.toBeNull();
+    expect(backOffice.textContent).toContain("后台数字员工");
+    expect(backOffice.textContent).toContain("运维助手");
 
     // Active Lark session is visible in the main list; archived session is tucked into collapsed drawer.
     expect(host.textContent).toContain("告警已自动止损并生成复盘");
@@ -206,7 +215,7 @@ describe("WorkAgentSessions", () => {
     expect(onSelectSession).toHaveBeenCalledWith("manager", "lark:oc_unified_1");
   });
 
-  it("shows 数字员工 primary link when no sessions exist yet", async () => {
+  it("shows 前台秘书 primary link when no sessions exist yet", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: {} })));
     await act(async () => {
       root.render(
@@ -220,7 +229,69 @@ describe("WorkAgentSessions", () => {
     await settle();
     const link = host.querySelector<HTMLAnchorElement>('a[href="#work/manager"]')!;
     expect(link).not.toBeNull();
-    expect(link.textContent?.trim()).toBe("数字员工");
+    expect(link.textContent?.trim()).toBe("前台秘书");
+    expect(host.querySelector("[data-work-backoffice-employees]")).toBeNull();
+  });
+
+  it("renders active back-office Digital Employees, highlights selected employee exclusively, and opens chat on click", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/managers/list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            max_enabled: 6,
+            managers: [
+              { id: "manager", name: "前台秘书", enabled: true, state: { running: true, busy: false, healthy: true, sync: "ok" } },
+              { id: "manager-ops", name: "运维助手", enabled: true, state: { running: true, busy: true, healthy: true, sync: "ok" } },
+              { id: "manager-off", name: "已停用员工", enabled: false, state: { running: false, busy: false, healthy: true, sync: "ok" } },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/operator_chat/targets")) {
+        return Response.json({ status: "ok", result: { targets: [] } });
+      }
+      if (String(url).includes("/operator_chat/sessions")) {
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      if (String(url).includes("/manager_sessions/list")) {
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onOpenManager = vi.fn();
+    const onBeforeNavigate = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "manager", managerId: "manager-ops" }}
+          onOpenManager={onOpenManager}
+          onBeforeNavigate={onBeforeNavigate}
+        />,
+      );
+    });
+    await settle();
+
+    // Only enabled back-office employees render; disabled ones are omitted.
+    const backOffice = host.querySelector("[data-work-backoffice-employees]")!;
+    expect(backOffice).not.toBeNull();
+    expect(backOffice.querySelector('[data-backoffice-employee-id="manager-off"]')).toBeNull();
+
+    const opsBtn = backOffice.querySelector<HTMLButtonElement>('[data-backoffice-employee-id="manager-ops"]')!;
+    expect(opsBtn).not.toBeNull();
+    expect(opsBtn.textContent).toContain("运维助手");
+    expect(opsBtn.getAttribute("aria-current")).toBe("page");
+    expect(opsBtn.querySelector('[aria-label="处理中"]')).not.toBeNull();
+
+    // Front-Desk Secretary fallback link is NOT marked active when a back-office employee is selected.
+    const primaryLink = host.querySelector<HTMLAnchorElement>('a[href="#work/manager"]')!;
+    expect(primaryLink.getAttribute("aria-current")).toBeNull();
+
+    await act(async () => { opsBtn.click(); });
+    expect(onBeforeNavigate).toHaveBeenCalledTimes(1);
+    expect(onOpenManager).toHaveBeenCalledWith("manager-ops");
   });
 
   it("aggregates non-empty legacy scenario sessions with subtle badge, routes clicks to originManagerId, and creates new sessions on unified manager", async () => {

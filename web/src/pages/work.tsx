@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ChevronRight, Columns2, Layers, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
+import { Archive, ArrowLeft, ChevronRight, Columns2, Layers, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
 import { WorkArtifactsCanvas } from "@/components/work-artifacts-canvas";
@@ -7,10 +8,10 @@ import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation,
 import type { ArtifactGroup } from "@/lib/artifacts";
 import { WorkAttention } from "@/components/work-attention";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
+import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
 import {
   channelBadgeLabel,
   createNewAgentSession,
-  digitalEmployeeDisplayName,
   fetchManagerRoster,
   fetchUnifiedManagerSessions,
   restoreOperatorSession,
@@ -909,14 +910,16 @@ function WorkPageContent({
     });
   };
   const activeManagerInfo = managerRoster.find((m) => m.id === activeManagerId);
-  const activeManagerLabel = activeManagerId === "manager"
-    ? (locale === "en" && (!activeManagerInfo?.name?.trim() || activeManagerInfo.name.trim() === "管家" || activeManagerInfo.name.trim().toLowerCase() === "manager")
-      ? "Digital Employee"
-      : digitalEmployeeDisplayName(activeManagerInfo?.name))
-    : (activeManagerInfo?.name || activeManagerId);
+  const activeManagerLabel = formatEmployeeDisplayName(
+    { id: activeManagerId, name: activeManagerInfo?.name ?? "" },
+    locale,
+  );
+  const enabledRoster = managerRoster.filter((m) => m.enabled);
   const currentSessionMeta = activeSessions.find((s) => s.sessionId === activeManagerSessionId);
   const currentManagerSessionId = activeManagerSessionId || currentSessionMeta?.sessionId || "";
-  const canArchiveCurrentSession = Boolean(currentManagerSessionId && currentSessionMeta?.state !== "archived");
+  const canArchiveCurrentSession = Boolean(
+    activeManagerId === "manager" && currentManagerSessionId && currentSessionMeta?.state !== "archived",
+  );
   const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
   const plannerAgent = taskAgents.find((t) => t.kind === "planner");
   const selectedStepAgent = selectedTaskAgentId ? stepAgents.find((t) => t.id === selectedTaskAgentId) : undefined;
@@ -1287,11 +1290,62 @@ function WorkPageContent({
               <header aria-label={tx("当前任务", "Current work")} className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
                 {listButton}
                 <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <h1 className="truncate text-sm font-semibold text-foreground" title={activeManagerLabel}>{activeManagerLabel}</h1>
+                  {enabledRoster.length > 1 ? (
+                    <>
+                      <h1 className="sr-only">{activeManagerLabel}</h1>
+                      <select
+                        data-work-manager-switcher=""
+                        aria-label={tx("切换对话对象", "Switch chat target")}
+                        value={activeManagerId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          if (nextId && nextId !== activeManagerId) {
+                            openManager(nextId);
+                          }
+                        }}
+                        className="h-8 max-w-[14rem] shrink-0 rounded-md border border-transparent bg-transparent px-1.5 text-sm font-semibold text-foreground transition-colors hover:border-border hover:bg-muted/55 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-11"
+                      >
+                        {enabledRoster.map((item) => (
+                          <option key={item.id} value={item.id} className="bg-popover text-popover-foreground">
+                            {formatEmployeeDisplayName({ id: item.id, name: item.name }, locale)}
+                          </option>
+                        ))}
+                        {!enabledRoster.some((item) => item.id === activeManagerId) && (
+                          <option value={activeManagerId} className="bg-popover text-popover-foreground">
+                            {activeManagerLabel}
+                          </option>
+                        )}
+                      </select>
+                    </>
+                  ) : (
+                    <h1 className="truncate text-sm font-semibold text-foreground" title={activeManagerLabel}>{activeManagerLabel}</h1>
+                  )}
+                  {activeManagerId === "manager" ? (
+                    <Badge variant="secondary" data-work-manager-role="secretary" className="h-5 shrink-0 px-1.5 text-[10px]">
+                      {tx("前台", "Front-Desk")}
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" data-work-manager-role="backoffice" className="h-5 shrink-0 px-1.5 text-[10px]">
+                      {tx("后台", "Back-Office")}
+                    </Badge>
+                  )}
+                  {activeManagerId !== "manager" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-return-to-secretary=""
+                      onClick={() => openManager("manager")}
+                      className="h-7 shrink-0 gap-1 px-2 text-xs pointer-coarse:h-11"
+                    >
+                      <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                      <span>{tx("返回前台秘书", "Back to Secretary")}</span>
+                    </Button>
+                  )}
                   {currentSessionMeta && (
                     <span className="hidden items-center gap-1.5 truncate rounded-md bg-muted/55 px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex">
                       <span className="truncate max-w-[14rem]">{currentSessionMeta.title}</span>
-                      <span className="shrink-0 text-[10px] opacity-75">{channelBadgeLabel(currentSessionMeta.channel)}</span>
+                      <span className="shrink-0 text-[10px] opacity-75">{channelBadgeLabel(currentSessionMeta.channel, locale)}</span>
                     </span>
                   )}
                   {currentSessionMeta?.state === "archived" && activeManagerId === "manager" && (
@@ -1343,8 +1397,8 @@ function WorkPageContent({
                   <button
                     type="button"
                     onClick={() => setBrainstormOpen(true)}
-                    aria-label="多模型脑暴圆桌"
-                    title="多模型脑暴圆桌"
+                    aria-label={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
+                    title={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
                     className={ICON_BTN}
                   >
                     <Sparkles className="h-4 w-4" aria-hidden="true" />

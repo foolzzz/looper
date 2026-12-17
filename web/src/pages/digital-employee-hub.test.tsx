@@ -332,16 +332,26 @@ describe("DigitalEmployeeHubPage", () => {
     });
     await settle();
 
-    // Persistent left roster pane lists both employees; default manager is normalized from "管家" to "数字员工".
+    // Persistent left roster pane partitions Front-Desk Secretary vs Back-Office Digital Employees;
+    // default manager is normalized from "管家" to "前台秘书" with a "内置秘书" badge (never "主员工").
     const roster = host.querySelector("[data-employee-roster]")!;
     expect(roster).not.toBeNull();
-    const mgrBtn = roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager"]')!;
-    const opsBtn = roster.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager-ops"]')!;
+    const frontDeskPartition = roster.querySelector('[data-roster-partition="frontdesk"]')!;
+    const backOfficePartition = roster.querySelector('[data-roster-partition="backoffice"]')!;
+    expect(frontDeskPartition).not.toBeNull();
+    expect(backOfficePartition).not.toBeNull();
+    expect(frontDeskPartition.textContent).toContain("前台接待");
+    expect(backOfficePartition.textContent).toContain("后台数字员工");
+
+    const mgrBtn = frontDeskPartition.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager"]')!;
+    const opsBtn = backOfficePartition.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager-ops"]')!;
     expect(mgrBtn).not.toBeNull();
     expect(opsBtn).not.toBeNull();
     expect(mgrBtn.getAttribute("aria-selected")).toBe("true");
-    expect(mgrBtn.textContent).toContain("数字员工");
+    expect(mgrBtn.textContent).toContain("前台秘书");
+    expect(mgrBtn.querySelector("[data-employee-builtin-badge]")?.textContent).toBe("内置");
     expect(opsBtn.textContent).toContain("Ops Bot");
+    expect(opsBtn.querySelector("[data-employee-builtin-badge]")).toBeNull();
 
     // Search filter narrows the roster list.
     const searchInput = roster.querySelector<HTMLInputElement>("[data-employee-roster-search]")!;
@@ -374,7 +384,7 @@ describe("DigitalEmployeeHubPage", () => {
     // Default tab renders DigitalEmployeeStudio opened for selected manager.
     const studio = host.querySelector("[data-mock-studio]")!;
     expect(studio.getAttribute("data-manager-id")).toBe("manager");
-    expect(studio.getAttribute("data-manager-name")).toBe("数字员工");
+    expect(studio.getAttribute("data-manager-name")).toBe("前台秘书");
     expect(studio.getAttribute("data-default-open")).toBe("true");
 
     // Click manager-ops in left roster -> reloads counts and passes new managerId to Studio.
@@ -542,7 +552,10 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Governance & Noise");
     expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Intent Rules");
     const roster = host.querySelector("[data-employee-roster]")!;
-    expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Digital Employee");
+    expect(roster.querySelector('[data-roster-partition="frontdesk"]')?.textContent).toContain("Front-Desk Secretary");
+    expect(roster.querySelector('[data-roster-partition="backoffice"]')?.textContent).toContain("Digital Employees");
+    expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Front-Desk Secretary");
+    expect(roster.querySelector('[data-employee-roster-item="manager"] [data-employee-builtin-badge]')?.textContent).toBe("Built-in");
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[data-roster-orchestration="governance"]')!.click();

@@ -28,12 +28,24 @@ from ..db import (
     routing_rules as db_routing_rules,
 )
 from . import managers_api, playbooks
+from .ops import ErrorCode, PublicOpError
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MANAGER_ID = db_managers.DEFAULT_MANAGER_ID
 DEFAULT_UNIFIED_NAME = "数字员工"
+DEFAULT_SECRETARY_NAME = "前台秘书"
+DEFAULT_SECRETARY_DESCRIPTION = (
+    "内置前台秘书：默认统一接待日常对话，轻量问题直接回复，领域工作自动委派给对应的后台数字员工跟进。"
+)
+DEFAULT_SECRETARY_ROUTING_HINT = "默认前台接待秘书，负责综合问答与跨领域任务分派。"
+_DEFAULT_SECRETARY_ALIASES = ("秘书", "secretary", "前台")
+_GENERIC_FRONTDESK_ALIASES = frozenset({"管家", "main", "default", "秘书", "secretary", "前台"})
 DEFAULT_LEGACY_NAMES = frozenset({"", "管家", "manager", "manager (管家)", "manager(管家)"})
+_GENERIC_SECRETARY_NAMES = DEFAULT_LEGACY_NAMES | frozenset(
+    {"数字员工", "前台秘书", "front-desk secretary", "digital employee"}
+)
+_DELEGATION_SETTING_KEY = "manager.delegation.enabled"
 _ACTIVE_WORK_BUCKETS = frozenset({"open", "blocked", "waiting_external"})
 _TEMPLATE_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _HINT_PHRASE_SPLIT_RE = re.compile(r"[,，、;；|\n]+")
@@ -826,5 +838,564 @@ async def consolidate_managers(
                 await fleet.apply(mid)
             except Exception:
                 logger.exception("fleet.apply(%s) failed after consolidation commit", mid)
+
+    return result
+
+
+# --- Inverse operation: Split default Manager into Front-Desk Secretary + Back-Office Digital Employee ---
+
+
+def _normalize_split_target_key(target_key: str) -> tuple[str, str]:
+    if not isinstance(target_key, str):
+        raise PublicOpError(ErrorCode.INVALID, "target_key must be a string")
+    raw = target_key.strip().lower()
+    if raw == DEFAULT_MANAGER_ID:
+        raise PublicOpError(ErrorCode.INVALID, "target_key cannot be 'manager'")
+    clean_key = raw.removeprefix("manager-") if raw.startswith("manager-") else raw
+    if clean_key == DEFAULT_MANAGER_ID or not re.fullmatch(managers_api.MANAGER_KEY_PATTERN, clean_key):
+        raise PublicOpError(
+            ErrorCode.INVALID,
+            f"target_key must be 2 to 31 lowercase letters, digits, or '-' starting with a letter "
+            f"({managers_api.MANAGER_KEY_PATTERN})",
+        )
+    return clean_key, f"manager-{clean_key}"
+
+
+def _normalize_split_name(value: str | None, *, field: str, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise PublicOpError(ErrorCode.INVALID, f"{field} must be a string")
+    if "\n" in value or "\r" in value:
+        raise PublicOpError(ErrorCode.INVALID, f"{field} must be a single line")
+    cleaned = " ".join(value.split())
+    if not cleaned:
+        return default
+    if len(cleaned) > managers_api.NAME_MAX:
+        raise PublicOpError(ErrorCode.INVALID, f"{field} must be at most {managers_api.NAME_MAX} characters")
+    return cleaned
+
+
+def _normalize_keep_template_keys(keep_template_keys: Sequence[str]) -> set[str]:
+    if isinstance(keep_template_keys, (str, bytes)):
+        raise PublicOpError(ErrorCode.INVALID, "keep_template_keys must be a list of template keys")
+    keys: set[str] = set()
+    for item in keep_template_keys:
+        if not isinstance(item, str):
+            raise PublicOpError(ErrorCode.INVALID, "keep_template_keys entries must be strings")
+        token = item.strip()
+        if token:
+            keys.add(token)
+    return keys
+
+
+async def _reactivate_deleted_manager(
+    conn: asyncpg.Connection,
+    manager_id: str,
+    values: Mapping[str, Any],
+) -> None:
+    prepared = db_managers._scope_values(values)
+    names = [name for name in db_managers._FIELDS if name in prepared]
+    sets = ["deleted_at = NULL"] + [f"{name} = ${i}" for i, name in enumerate(names, 2)]
+    sets += ["updated_at = now()", "revision = revision + 1"]
+    await conn.execute(
+        f"UPDATE managers SET {', '.join(sets)} WHERE id = $1",
+        manager_id,
+        *(prepared[name] for name in names),
+    )
+
+
+async def _apply_split_chat_binding_updates(
+    conn: asyncpg.Connection,
+    *,
+    bindings: Sequence[Mapping[str, Any]],
+    target_manager_id: str,
+) -> None:
+    for binding in bindings:
+        channel_id = binding["channel_id"]
+        chat_id = binding["chat_id"]
+        pool_rows = list(binding.get("pool_managers") or ())
+        if binding["manager_id"] == DEFAULT_MANAGER_ID:
+            await conn.execute(
+                "UPDATE manager_chat_bindings SET manager_id = $3 WHERE channel_id = $1 AND chat_id = $2",
+                channel_id,
+                chat_id,
+                target_manager_id,
+            )
+            if any(pm["manager_id"] == target_manager_id for pm in pool_rows):
+                await conn.execute(
+                    "DELETE FROM chat_binding_managers "
+                    "WHERE channel_id = $1 AND chat_id = $2 AND manager_id = $3",
+                    channel_id,
+                    chat_id,
+                    target_manager_id,
+                )
+        elif any(pm["manager_id"] == DEFAULT_MANAGER_ID for pm in pool_rows):
+            if binding["manager_id"] == target_manager_id or any(
+                pm["manager_id"] == target_manager_id for pm in pool_rows
+            ):
+                await conn.execute(
+                    "DELETE FROM chat_binding_managers "
+                    "WHERE channel_id = $1 AND chat_id = $2 AND manager_id = $3",
+                    channel_id,
+                    chat_id,
+                    DEFAULT_MANAGER_ID,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE chat_binding_managers SET manager_id = $4 "
+                    "WHERE channel_id = $1 AND chat_id = $2 AND manager_id = $3",
+                    channel_id,
+                    chat_id,
+                    DEFAULT_MANAGER_ID,
+                    target_manager_id,
+                )
+
+
+async def _apply_split_ledger_updates(
+    conn: asyncpg.Connection,
+    *,
+    item_numbers: Sequence[int],
+    target_manager_id: str,
+) -> None:
+    if not item_numbers:
+        return
+    numbers = list(item_numbers)
+    await conn.execute(
+        "UPDATE ledger_items SET owner_ref = $2, updated_at = now() "
+        "WHERE id = ANY($1::bigint[]) AND owner_kind = 'manager' "
+        "AND owner_ref = ANY($3::text[])",
+        numbers,
+        target_manager_id,
+        [db_ledger.DEFAULT_MANAGER_SCOPE, DEFAULT_MANAGER_ID],
+    )
+    await conn.execute(
+        "UPDATE ledger_events SET manager_id = $2 "
+        "WHERE item_id = ANY($1::bigint[]) AND action = 'add' "
+        "AND (manager_id IS NULL OR manager_id = $3)",
+        numbers,
+        target_manager_id,
+        DEFAULT_MANAGER_ID,
+    )
+
+
+async def _split_and_optionally_apply(
+    reader: asyncpg.Pool | asyncpg.Connection,
+    *,
+    clean_key: str,
+    target_manager_id: str,
+    explicit_target_name: str | None,
+    resolved_secretary_name: str,
+    keep_keys: set[str],
+    move_templates: bool,
+    move_playbooks: bool,
+    move_bindings_and_rules: bool,
+    enable_delegation: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    if not dry_run:
+        await db_managers.lock_managers(reader)
+
+    all_managers_incl_deleted = await db_managers.list_managers(include_deleted=True, pool=reader)
+    all_by_id = {row["id"]: row for row in all_managers_incl_deleted}
+    active_managers = [row for row in all_managers_incl_deleted if row.get("deleted_at") is None]
+
+    default_row = all_by_id.get(DEFAULT_MANAGER_ID)
+    if default_row is None or default_row.get("deleted_at") is not None:
+        raise LookupError("default Manager 'manager' not found")
+
+    existing_target = all_by_id.get(target_manager_id)
+    if existing_target is not None and existing_target.get("deleted_at") is None:
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            f"back-office Digital Employee {target_manager_id!r} already exists",
+        )
+    reactivated_deleted = existing_target is not None and existing_target.get("deleted_at") is not None
+
+    enabled_count = sum(1 for row in active_managers if row.get("enabled"))
+    if enabled_count >= managers_api.MAX_ENABLED_MANAGERS:
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            f"at most {managers_api.MAX_ENABLED_MANAGERS} Managers can be enabled at once: disable one first",
+        )
+
+    current_name = " ".join(str(default_row.get("name") or "").split())
+    if explicit_target_name:
+        resolved_target_name = explicit_target_name
+    elif current_name and current_name.casefold() not in _GENERIC_SECRETARY_NAMES:
+        resolved_target_name = current_name
+    else:
+        resolved_target_name = clean_key
+
+    if resolved_target_name.casefold() == resolved_secretary_name.casefold():
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            f"target_name {resolved_target_name!r} cannot match secretary_name {resolved_secretary_name!r}",
+        )
+
+    for row in active_managers:
+        if row["id"] == DEFAULT_MANAGER_ID:
+            continue
+        other_name = " ".join(str(row.get("name") or "").split()).casefold()
+        if other_name == resolved_target_name.casefold():
+            raise PublicOpError(
+                ErrorCode.CONFLICT,
+                f"name {resolved_target_name!r} is already used by Digital Employee {row['id']!r}",
+            )
+        if other_name == resolved_secretary_name.casefold():
+            raise PublicOpError(
+                ErrorCode.CONFLICT,
+                f"secretary_name {resolved_secretary_name!r} is already used by Digital Employee {row['id']!r}",
+            )
+
+    other_active_aliases = {
+        str(a).strip().lstrip("#").strip().lower()
+        for row in active_managers
+        if row["id"] != DEFAULT_MANAGER_ID
+        for a in (row.get("routing_aliases") or ())
+        if isinstance(a, str) and str(a).strip()
+    }
+    moved_aliases: list[str] = []
+    seen_moved_aliases: set[str] = set()
+    for raw_alias in default_row.get("routing_aliases") or ():
+        if not isinstance(raw_alias, str):
+            continue
+        token = raw_alias.strip().lstrip("#").strip().lower()
+        if not token or token in _GENERIC_FRONTDESK_ALIASES:
+            continue
+        if not managers_api.ROUTING_ALIAS_PATTERN.fullmatch(token):
+            continue
+        if token in other_active_aliases or token in seen_moved_aliases:
+            continue
+        if len(moved_aliases) < managers_api.ROUTING_ALIASES_MAX:
+            seen_moved_aliases.add(token)
+            moved_aliases.append(token)
+
+    secretary_aliases = [
+        token
+        for token in _DEFAULT_SECRETARY_ALIASES
+        if token not in other_active_aliases and token not in seen_moved_aliases
+    ]
+
+    # 1. Templates to move off "manager" (excluding keep_keys)
+    templates_to_move: list[dict[str, Any]] = []
+    if move_templates:
+        default_templates = await db_managers.list_templates(DEFAULT_MANAGER_ID, pool=reader)
+        templates_to_move = [t for t in default_templates if str(t["key"]) not in keep_keys]
+    moved_templates = sorted(str(t["key"]) for t in templates_to_move)
+
+    # 2. Playbooks to move off "manager"
+    playbooks_to_move: list[dict[str, Any]] = []
+    if move_playbooks:
+        playbooks_to_move = await db_autonomy.list_playbooks(DEFAULT_MANAGER_ID, pool=reader)
+    moved_playbooks = sorted(str(pb["slug"]) for pb in playbooks_to_move)
+
+    # 3. Chat bindings, routing rules, triggers, watches, and active Work Ledger items
+    affected_bindings: list[Mapping[str, Any]] = []
+    moved_chat_bindings = 0
+    rule_writes: list[tuple[str, str, list[str] | None]] = []
+    triggers_to_move: list[dict[str, Any]] = []
+    watches_to_move: list[dict[str, Any]] = []
+    ledger_items_to_move: list[dict[str, Any]] = []
+
+    if move_bindings_and_rules:
+        all_bindings = await db_chat_bindings.list_bindings(pool=reader)
+        for binding in all_bindings:
+            pool_rows = list(binding.get("pool_managers") or ())
+            if binding["manager_id"] == DEFAULT_MANAGER_ID or any(
+                pm["manager_id"] == DEFAULT_MANAGER_ID for pm in pool_rows
+            ):
+                affected_bindings.append(binding)
+                moved_chat_bindings += 1
+
+        all_rules = await db_routing_rules.list_rules(pool=reader)
+        for rule in all_rules:
+            rule_action = rule["action"].value if hasattr(rule["action"], "value") else str(rule["action"])
+            if rule_action == db_routing_rules.RoutingRuleAction.ROUTE_TO.value:
+                if rule.get("target_manager_id") == DEFAULT_MANAGER_ID:
+                    rule_writes.append((rule["id"], rule_action, None))
+            elif rule_action == db_routing_rules.RoutingRuleAction.NARROW_POOL.value:
+                pool_ids = list(rule.get("pool_manager_ids") or ())
+                if DEFAULT_MANAGER_ID in pool_ids:
+                    new_pool: list[str] = []
+                    for mid in pool_ids:
+                        mapped = target_manager_id if mid == DEFAULT_MANAGER_ID else mid
+                        if mapped not in new_pool:
+                            new_pool.append(mapped)
+                    rule_writes.append((rule["id"], rule_action, new_pool))
+
+        triggers_to_move = await db_autonomy.list_owned_triggers(DEFAULT_MANAGER_ID, pool=reader)
+        watches_to_move = await db_autonomy.list_watches(DEFAULT_MANAGER_ID, pool=reader)
+        ledger_items_to_move = await _fetch_active_ledger_items(reader, [DEFAULT_MANAGER_ID])
+
+    result: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "secretary_id": DEFAULT_MANAGER_ID,
+        "secretary_name": resolved_secretary_name,
+        "target_manager_id": target_manager_id,
+        "target_name": resolved_target_name,
+        "reactivated_deleted": reactivated_deleted,
+        "moved_templates": moved_templates,
+        "moved_playbooks": moved_playbooks,
+        "moved_chat_bindings": moved_chat_bindings,
+        "moved_routing_rules": len(rule_writes),
+        "moved_triggers": len(triggers_to_move),
+        "moved_watches": len(watches_to_move),
+        "moved_ledger_items": len(ledger_items_to_move),
+        "delegation_enabled": bool(enable_delegation),
+    }
+
+    if dry_run:
+        return result
+
+    conn = reader
+    current_desc = str(default_row.get("description") or "").strip()[: managers_api.DESCRIPTION_MAX]
+    current_prompt = str(default_row.get("system_prompt") or "").strip()
+    target_system_prompt = (
+        current_prompt
+        or f"你是「{resolved_target_name}」，专注于本领域任务规划、执行与跟进的后台数字员工。"
+    )
+    current_routing_hint = str(default_row.get("routing_hint") or "").strip()
+    target_routing_hint = (current_routing_hint or current_desc)[: managers_api.ROUTING_HINT_MAX]
+    raw_policy = default_row.get("task_policy")
+    valid_policies = {p.value for p in managers_api.TaskPolicy}
+    current_task_policy = (
+        str(raw_policy) if raw_policy in valid_policies else managers_api.TaskPolicy.FREE.value
+    )
+
+    # Step 1: Reset "manager" into a clean Built-in Front-Desk Secretary FIRST so any domain
+    # name currently held on "manager" is freed before inserting/reactivating target_manager_id.
+    secretary_patch: dict[str, Any] = {
+        "name": resolved_secretary_name,
+        "description": DEFAULT_SECRETARY_DESCRIPTION,
+        "system_prompt": None,
+        "routing_mode": managers_api.ManagerRoutingMode.GLOBAL.value,
+        "routing_aliases": secretary_aliases,
+        "routing_hint": DEFAULT_SECRETARY_ROUTING_HINT,
+        "enabled": True,
+    }
+    await db_managers.update_manager(DEFAULT_MANAGER_ID, secretary_patch, conn=conn)
+
+    # Step 2: Insert or reactivate the dedicated back-office Digital Employee.
+    target_values: dict[str, Any] = {
+        "name": resolved_target_name,
+        "description": current_desc,
+        "system_prompt": target_system_prompt,
+        "profile_id": default_row.get("profile_id"),
+        "tools": managers_api.ManagerTools.ALL.value,
+        "task_scope": managers_api.TaskScope.ALL.value,
+        "scope_project_ids": [],
+        "task_policy": current_task_policy,
+        "enabled": True,
+        "idle_timeout_seconds": 1800,
+        "routing_mode": managers_api.ManagerRoutingMode.EXPLICIT_ONLY.value,
+        "routing_aliases": moved_aliases,
+        "routing_hint": target_routing_hint,
+    }
+    if reactivated_deleted:
+        await _reactivate_deleted_manager(conn, target_manager_id, target_values)
+    else:
+        await db_managers.insert_manager({"id": target_manager_id, **target_values}, conn=conn)
+
+    await managers_api._set_manager_archived(target_manager_id, False, conn=conn)
+
+    # Step 3: Migrate templates (upsert onto target, re-point any schedules using those keys, delete from secretary).
+    if templates_to_move:
+        for tpl in templates_to_move:
+            await db_managers.put_template(
+                target_manager_id,
+                str(tpl["key"]),
+                _normalize_template_payload(tpl),
+                conn=conn,
+            )
+        await conn.execute(
+            "UPDATE schedules SET manager_id = $2, updated_at = now() "
+            "WHERE manager_id = $1 AND template_key = ANY($3::text[])",
+            DEFAULT_MANAGER_ID,
+            target_manager_id,
+            moved_templates,
+        )
+        await conn.execute(
+            "DELETE FROM manager_task_templates WHERE manager_id = $1 AND key = ANY($2::text[])",
+            DEFAULT_MANAGER_ID,
+            moved_templates,
+        )
+
+    # Step 4: Migrate playbooks (clear any stale slug collisions on a reactivated target first).
+    if playbooks_to_move:
+        if reactivated_deleted:
+            await conn.execute(
+                "DELETE FROM manager_playbooks WHERE manager_id = $1 AND slug = ANY($2::text[])",
+                target_manager_id,
+                moved_playbooks,
+            )
+        await conn.execute(
+            "UPDATE manager_playbooks SET manager_id = $2, updated_at = now() WHERE manager_id = $1",
+            DEFAULT_MANAGER_ID,
+            target_manager_id,
+        )
+
+    # Step 5: Migrate chat bindings, routing rules, owned triggers, entity watches, and active Work Ledger items.
+    if affected_bindings:
+        await _apply_split_chat_binding_updates(
+            conn,
+            bindings=affected_bindings,
+            target_manager_id=target_manager_id,
+        )
+
+    for rule_id, rule_action, new_pool in rule_writes:
+        if rule_action == db_routing_rules.RoutingRuleAction.ROUTE_TO.value:
+            await conn.execute(
+                "UPDATE routing_rules SET target_manager_id = $2, updated_at = now() WHERE id = $1",
+                rule_id,
+                target_manager_id,
+            )
+        elif rule_action == db_routing_rules.RoutingRuleAction.NARROW_POOL.value and new_pool is not None:
+            await conn.execute(
+                "UPDATE routing_rules SET pool_manager_ids = $2::text[], updated_at = now() WHERE id = $1",
+                rule_id,
+                new_pool,
+            )
+
+    if triggers_to_move:
+        await conn.execute(
+            "UPDATE manager_owned_triggers SET manager_id = $2 WHERE binding_id = ANY($1::text[])",
+            [t["binding_id"] for t in triggers_to_move],
+            target_manager_id,
+        )
+
+    if watches_to_move:
+        if reactivated_deleted:
+            existing_target_watches = await db_autonomy.list_watches(target_manager_id, pool=conn)
+            moving_keys = {(w["entity_kind"], w["entity_ref"]) for w in watches_to_move}
+            conflicting_watch_ids = [
+                w["watch_id"]
+                for w in existing_target_watches
+                if (w["entity_kind"], w["entity_ref"]) in moving_keys
+            ]
+            if conflicting_watch_ids:
+                await conn.execute(
+                    "DELETE FROM entity_watches WHERE watch_id = ANY($1::text[])",
+                    conflicting_watch_ids,
+                )
+        await conn.execute(
+            "UPDATE entity_watches SET manager_id = $2, updated_at = now() WHERE watch_id = ANY($1::text[])",
+            [w["watch_id"] for w in watches_to_move],
+            target_manager_id,
+        )
+
+    if ledger_items_to_move:
+        await _apply_split_ledger_updates(
+            conn,
+            item_numbers=[item["number"] for item in ledger_items_to_move],
+            target_manager_id=target_manager_id,
+        )
+
+    # Step 6: Enable front-desk delegation setting if requested.
+    if enable_delegation:
+        await conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            _DELEGATION_SETTING_KEY,
+            "true",
+        )
+
+    return result
+
+
+async def split_to_backoffice(
+    *,
+    target_key: str,
+    target_name: str | None = None,
+    secretary_name: str = DEFAULT_SECRETARY_NAME,
+    keep_template_keys: Sequence[str] = ("bugfix",),
+    move_templates: bool = True,
+    move_playbooks: bool = True,
+    move_bindings_and_rules: bool = True,
+    enable_delegation: bool = True,
+    dry_run: bool = False,
+    fleet: Any = None,
+    pool: Any = None,
+) -> dict[str, Any]:
+    """Extract domain workload from ``manager`` into a back-office Digital Employee.
+
+    Resets ``id = "manager"`` into a clean Built-in Front-Desk Secretary
+    (``routing_mode = "global"``) while creating (or reactivating a soft-deleted)
+    back-office Digital Employee (``id = "manager-<target_key>"``,
+    ``routing_mode = "explicit_only"``) holding the migrated templates, playbooks,
+    chat bindings, routing rules, owned triggers, entity watches, and active Work
+    Ledger items.
+
+    - ``dry_run=True`` performs zero database writes and returns exact planned counts.
+    - ``dry_run=False`` executes all changes atomically in a single transaction and
+      refreshes ``fleet`` if supplied.
+    """
+    clean_key, target_manager_id = _normalize_split_target_key(target_key)
+    explicit_target_name = _normalize_split_name(target_name, field="target_name", default=None)
+    resolved_secretary_name = (
+        _normalize_split_name(secretary_name, field="secretary_name", default=DEFAULT_SECRETARY_NAME)
+        or DEFAULT_SECRETARY_NAME
+    )
+    keep_keys = _normalize_keep_template_keys(keep_template_keys)
+
+    db = pool or db_connection.get_pool()
+    if dry_run:
+        return await _split_and_optionally_apply(
+            db,
+            clean_key=clean_key,
+            target_manager_id=target_manager_id,
+            explicit_target_name=explicit_target_name,
+            resolved_secretary_name=resolved_secretary_name,
+            keep_keys=keep_keys,
+            move_templates=bool(move_templates),
+            move_playbooks=bool(move_playbooks),
+            move_bindings_and_rules=bool(move_bindings_and_rules),
+            enable_delegation=bool(enable_delegation),
+            dry_run=True,
+        )
+
+    try:
+        if hasattr(db, "acquire"):
+            async with db.acquire() as conn, conn.transaction():
+                result = await _split_and_optionally_apply(
+                    conn,
+                    clean_key=clean_key,
+                    target_manager_id=target_manager_id,
+                    explicit_target_name=explicit_target_name,
+                    resolved_secretary_name=resolved_secretary_name,
+                    keep_keys=keep_keys,
+                    move_templates=bool(move_templates),
+                    move_playbooks=bool(move_playbooks),
+                    move_bindings_and_rules=bool(move_bindings_and_rules),
+                    enable_delegation=bool(enable_delegation),
+                    dry_run=False,
+                )
+        else:
+            async with db.transaction():
+                result = await _split_and_optionally_apply(
+                    db,
+                    clean_key=clean_key,
+                    target_manager_id=target_manager_id,
+                    explicit_target_name=explicit_target_name,
+                    resolved_secretary_name=resolved_secretary_name,
+                    keep_keys=keep_keys,
+                    move_templates=bool(move_templates),
+                    move_playbooks=bool(move_playbooks),
+                    move_bindings_and_rules=bool(move_bindings_and_rules),
+                    enable_delegation=bool(enable_delegation),
+                    dry_run=False,
+                )
+    except asyncpg.UniqueViolationError:
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            f"back-office Digital Employee {target_manager_id!r} or name already exists",
+        ) from None
+
+    if fleet is not None:
+        for mid in (DEFAULT_MANAGER_ID, target_manager_id):
+            try:
+                await fleet.apply(mid)
+            except Exception:
+                logger.exception("fleet.apply(%s) failed after split_to_backoffice commit", mid)
 
     return result

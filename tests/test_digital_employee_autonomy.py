@@ -470,6 +470,7 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.scratchpad_tidy",
         "digital_employees.scratchpad_undo",
         "digital_employees.consolidate_managers",
+        "digital_employees.split_to_backoffice",
         "digital_employees.blueprint_import",
         "digital_employees.blueprint_rollback",
     }
