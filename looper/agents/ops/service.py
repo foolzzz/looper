@@ -79,7 +79,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import attention_ack as attention_ack_tools, client_policy, intents_recognize, optional_capabilities, prompt_fields
+from . import attention_ack as attention_ack_tools, client_policy, delegate as delegate_tools, intents_recognize, optional_capabilities, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -105,7 +105,7 @@ BINDINGS_KEPT = 64
 # The tools that put what a turn says into a task (``looper_task_update`` only with a new requirement): in a session
 # that found leads, the task they write is marked (RFC section 6.3).
 TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "looper_task_gate_reply",
-                            "looper_task_update"})
+                            "looper_task_update", delegate_tools.TOOL_NAME})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_TTL_SECONDS = 600
 CONFIRMATION_SECONDS = CONFIRMATION_TTL_SECONDS
@@ -194,7 +194,7 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
                                                     skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
-                                                    *attention_ack_tools.TOOLS)}
+                                                    *attention_ack_tools.TOOLS, delegate_tools.TOOL)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
                                               intents_recognize.TOOL, task_hold_tools.TOOL, *attention_ack_tools.TOOLS)}
@@ -391,6 +391,7 @@ class ManagerOps:
         scope = await self._with_operator_tools(scope)
         scope = await self._with_skill_proposal_tool(scope)
         scope = await self._with_memory_tool(scope)
+        scope = await self._with_delegate_tool(scope)
         if scope.revision < 0 or scope.manager_id == DEFAULT_MANAGER_ID:
             return scope
         try:
@@ -491,6 +492,19 @@ class ManagerOps:
             return scope
         kept = [tool for tool in scope.tools.values() if tool.name != memory_tools.TOOL_NAME]
         adjusted = replace(scope, tools=_tool_map([*kept, *((wanted,) if wanted is not None else ())]))
+        if self._scope is scope:
+            self._scope = adjusted
+        return adjusted
+
+    async def _with_delegate_tool(self, scope: OpsScope) -> OpsScope:
+        """Mount ``looper_delegate`` on the default Manager only while delegation is enabled and peer employees exist."""
+        if scope.manager_id != DEFAULT_MANAGER_ID or scope.tool_scope is not ManagerTools.ALL:
+            return scope
+        wanted = await delegate_tools.enabled()
+        if wanted == (delegate_tools.TOOL_NAME in scope.tools):
+            return scope
+        kept = [tool for tool in scope.tools.values() if tool.name != delegate_tools.TOOL_NAME]
+        adjusted = replace(scope, tools=_tool_map([*kept, *((delegate_tools.TOOL,) if wanted else ())]))
         if self._scope is scope:
             self._scope = adjusted
         return adjusted

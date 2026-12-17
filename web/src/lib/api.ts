@@ -6011,6 +6011,7 @@ export interface ManagerInfo {
   description: string;
   builtin: boolean;
   enabled: boolean;
+  archived?: boolean;
   tools: ManagerTools;
   task_scope: TaskScope;
   scope_project_ids: string[];
@@ -6051,6 +6052,7 @@ export interface ManagerFields {
   default_scope_id?: string | null;
   routing_priority?: number;
   enabled?: boolean;
+  archived?: boolean;
 }
 
 /** A token for an agent or script that uses Looper through loopercli; the token itself is never listed. */
@@ -6115,8 +6117,13 @@ export async function confirmManagerUpdate(confirmation: V1PendingConfirmation):
   return result;
 }
 
-export async function deleteManager(id: string): Promise<ManagersSnapshot> {
-  const result = await callV1<ManagersSnapshot>("/api/v1/managers/delete", { manager_id: id });
+export async function deleteManager(
+  id: string,
+  options?: { reassign_dependents?: boolean },
+): Promise<ManagersSnapshot> {
+  const payload: { manager_id: string; reassign_dependents?: boolean } = { manager_id: id };
+  if (options?.reassign_dependents) payload.reassign_dependents = true;
+  const result = await callV1<ManagersSnapshot>("/api/v1/managers/delete", payload);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

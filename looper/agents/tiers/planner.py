@@ -6719,8 +6719,10 @@ class PlannerAgent:
         # Compose the shared role guidance after resolving the launch; its runtime keeps its reading tools
         # and read-only controls, and a saved custom role prompt is still loaded unchanged.
         settings = await load_settings()
+        domain_playbooks = await self._load_domain_playbooks(plan)
         system_prompt = self._system_prompt(plan, settings, knowledge, launch.settings.harness,
-                                            custom_prompt=launch.profile.custom_prompt)
+                                            custom_prompt=launch.profile.custom_prompt,
+                                            domain_playbooks=domain_playbooks)
         await self._note_background(plan.project_background)
         try:
             prompt_file = system_prompt.write_file(self._runtime_root)
@@ -7682,14 +7684,65 @@ class PlannerAgent:
 
         return begin
 
+    async def _load_domain_playbooks(self, plan: TaskPlan) -> str:
+        """Load up to 3 relevant enabled Playbooks from the task's owning Digital Employee (fail-open)."""
+        try:
+            from ...db import digital_employee_autonomy as db_autonomy
+            from .. import playbooks as domain_playbooks
+
+            task_row = await db_tasks.get_task(self._task_id)
+            manager_id = str((task_row or {}).get("manager_id") or "").strip()
+            if not manager_id:
+                return ""
+            rows = await db_autonomy.list_playbooks(manager_id, enabled_only=True)
+            if not rows:
+                return ""
+            query = "\n".join(part for part in (plan.project_name, plan.requirement) if part)
+            selected = domain_playbooks.select_relevant_playbooks(rows, query, max_playbooks=3, max_chars=2400)
+            if not selected:
+                general = [
+                    domain_playbooks.Playbook.from_mapping(row)
+                    for row in rows
+                    if row.get("enabled", True) and not (row.get("trigger_keywords") or row.get("trigger_keywords_json"))
+                ]
+                if general:
+                    rendered_parts: list[str] = []
+                    budget = 2400
+                    for pb in general[:2]:
+                        part, _ = domain_playbooks._render_single_playbook(pb, budget)
+                        if not part:
+                            continue
+                        rendered_parts.append(part)
+                        budget -= len(part) + 2
+                        if budget < 120:
+                            break
+                    if rendered_parts:
+                        return f"## Domain Playbooks ({manager_id})\n" + "\n\n".join(rendered_parts)
+                return ""
+            block = domain_playbooks.render_playbook_injection(selected, max_chars=2400)
+            if not block:
+                return ""
+            return block.replace("## Active Playbooks\n", f"## Domain Playbooks ({manager_id})\n", 1)
+        except Exception:
+            logger.debug("planner %s: skipped domain playbooks bridge", self.agent_id, exc_info=True)
+            return ""
+
     def _system_prompt(self, plan: TaskPlan, settings: PlannerSettings, knowledge: AgentKnowledge,
-                       harness: Harness, *, custom_prompt: str = "") -> SystemPrompt:
+                       harness: Harness, *, custom_prompt: str = "", domain_playbooks: str = "") -> SystemPrompt:
         """The harness, the role prompt, the project background and knowledge index, the task, then the reply
         contract."""
         project = None
         if plan.project_id or plan.project_name or plan.project_background:
             project = {"id": plan.project_id, "name": plan.project_name, "background": plan.project_background,
                        "updated_at": plan.project_updated_at}
+        task_text = plan_task_section(
+            task_id=self._task_id, requirement=plan.requirement, project_name=plan.project_name,
+            project_description=_clip(plan.project_description, 300), work_dir=plan.work_dir,
+            template=self._template, workflow=self._workflow,
+            checks=self._execution.acceptance_checks is not AcceptanceChecksMode.OFF,
+        )
+        if domain_playbooks:
+            task_text = f"{task_text}\n\n{domain_playbooks}"
         return build_system_prompt(
             harness=harness,
             custom_prompt=custom_prompt,
@@ -7699,12 +7752,7 @@ class PlannerAgent:
             project=project,
             task_kind="plan",
             task_id=self._task_id,
-            task=plan_task_section(
-                task_id=self._task_id, requirement=plan.requirement, project_name=plan.project_name,
-                project_description=_clip(plan.project_description, 300), work_dir=plan.work_dir,
-                template=self._template, workflow=self._workflow,
-                checks=self._execution.acceptance_checks is not AcceptanceChecksMode.OFF,
-            ),
+            task=task_text,
             contract_name="REPLY_CONTRACT",
             # With its platform tools, how to use them follows the reply contract.
             contract=reply_contract(self._execution.step_retries,

@@ -80,7 +80,7 @@ from .. import admission, turn_admission, session_visibility, chat_scopes
 from ..session_visibility import Input as SessionInput
 from .. import failures
 from ..failures import FailureClass
-from .. import attention, chat_attachments, chat_commands, chat_settings, completion_events, gate_commands, ledger_routing, memory_routing, outbound_hook, status_card, turn_metrics
+from .. import attention, chat_attachments, chat_commands, chat_settings, completion_events, employee_collab, gate_commands, ledger_routing, memory_routing, outbound_hook, status_card, turn_metrics
 from ..turn_metrics import TurnDelivery, TurnTimes, AckKind, ChatKind, ProactiveSource
 from .. import delivery_guard_manager as delivery_guard
 from ..delivery_guard import GuardState
@@ -116,7 +116,7 @@ from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from .. import mid_turn_input
 from ..mid_turn_input import MidTurnInputs
-from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
+from ..ops import QuotingBlock, Turn, TurnOrigin, delegate as ops_delegate, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
 from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
@@ -645,8 +645,9 @@ def channel_line(envelope: MessageEnvelope, *, fence: bool = False) -> str:
     return f"Channel: {where}"
 
 
-# How a runtime names one of Looper's tools: Claude Code ``mcp__looper__<tool>``, Grok ``looper__<tool>``.
-_LOOPER_TOOL_PREFIXES = ("mcp__looper__", "looper__")
+# How a runtime names one of Looper's tools: Claude Code ``mcp__looper__<tool>``, Grok ``looper__<tool>``,
+# or ACP direct MCP prefixes (``mcp:looper:``, ``looper:``, ``looper/``, ``looper.``).
+_LOOPER_TOOL_PREFIXES = ("mcp__looper__", "looper__", "mcp:looper:", "looper:", "looper/", "looper.")
 # Grok's meta-tool that calls an MCP server's tool: ``{"tool_name": "<server>__<tool>", "tool_input": {...}}``.
 _USE_TOOL = "use_tool"
 # ACP wrapper tool for lazy-loaded MCP tools: ``{"ServerName": "looper", "ToolName": "...", "Arguments": {...}}``.
@@ -1929,7 +1930,16 @@ class ManagerAgent:
                     ephemeral=merged_notice,
                 )
 
+    @staticmethod
+    def _delegated_handoff(envelope: MessageEnvelope | None) -> Mapping[str, Any] | None:
+        if envelope is None or not isinstance(envelope.metadata, Mapping):
+            return None
+        meta = envelope.metadata.get("delegated_handoff")
+        return meta if isinstance(meta, Mapping) and meta.get("collab_id") else None
+
     async def _persist_user(self, envelope: MessageEnvelope, text: str) -> None:
+        if self._delegated_handoff(envelope) is not None:
+            return
         children = self._coalesced_children.get(envelope.message_id)
         if not children:
             self._persisted.add(envelope.message_id)
@@ -2145,8 +2155,17 @@ class ManagerAgent:
                                                details=reason_details)
                         return
                 hint = exc.hint() if isinstance(exc, ProfileUnavailable) else ""
+                handoff = self._delegated_handoff(envelope)
+                err_prefix = f"**[{self._definition.name or self.agent_id}]** " if handoff is not None else ""
+                if handoff is not None:
+                    await employee_collab.complete_delegation_intake(
+                        str(handoff["collab_id"]),
+                        response_text="",
+                        task_ids=tuple(turn.task_ids),
+                        failed_error=cause,
+                    )
                 await self._send_reply(
-                    envelope, _with_blocks(f"Manager 出错，没能完成这次回复：{cause}{hint}", turn.blocks),
+                    envelope, _with_blocks(f"{err_prefix}Manager 出错，没能完成这次回复：{cause}{hint}", turn.blocks),
                     error=cause, details=reason_details)
                 return
         if turn.refused:
@@ -2154,9 +2173,31 @@ class ManagerAgent:
             problem = "Looper 拒绝了管家工具的令牌"
             logger.error("%s: Looper refused the tools' token in the turn answering %s; Claude's reply was not "
                          "sent", self._log, envelope.message_id)
+            if (handoff := self._delegated_handoff(envelope)) is not None:
+                await employee_collab.complete_delegation_intake(
+                    str(handoff["collab_id"]),
+                    response_text="",
+                    task_ids=tuple(turn.task_ids),
+                    failed_error=problem,
+                )
             await self._send_reply(envelope, _with_blocks(tools_down_reply(problem), turn.blocks), error=problem)
             return
         asked = self.ops is not None and self.ops.asks_in(envelope.message_id)
+        if (handoff := self._delegated_handoff(envelope)) is not None:
+            created_ids = [tid for tid in turn.task_ids if isinstance(tid, str) and tid]
+            await employee_collab.complete_delegation_intake(
+                str(handoff["collab_id"]),
+                response_text=response,
+                task_ids=created_ids,
+            )
+            if created_ids and not asked:
+                return
+            prefix = f"**[{self._definition.name or self.agent_id}]** "
+            reply_body = f"{prefix}{response}" if response.strip() else prefix.rstrip()
+            await self._send_reply(envelope, _with_blocks(reply_body, turn.blocks),
+                                   outcome=ReplyOutcome.CONFIRM if asked else None, cards=turn.cards,
+                                   resident_session_id=self.current_session_id if not turn.blocks and not turn.cards else None)
+            return
         await self._send_reply(envelope, _with_blocks(response, turn.blocks),
                                outcome=ReplyOutcome.CONFIRM if asked else None, cards=turn.cards,
                                resident_session_id=self.current_session_id if not turn.blocks and not turn.cards else None)
@@ -2470,6 +2511,7 @@ class ManagerAgent:
         # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
         tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
         self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
+        self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
         self._memory_contract = ops_memory.contract_for(tools)
         self._attention_contract = ops_attention_ack.contract_for(tools)
         self._research = self._research_sources(tools, launch)
@@ -2501,7 +2543,8 @@ class ManagerAgent:
         has_sessions = any(t["name"] == ops_sessions.TOOL_NAME for t in tools)
         has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
         if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
-                or self._recognize_on or any(t["name"] == "looper_skill_propose" for t in tools)
+                or self._recognize_on or getattr(self, "_delegate_on", False)
+                or any(t["name"] == "looper_skill_propose" for t in tools)
                 or self._memory_contract is not None or self._attention_contract is not None
                 or self.agent_id != DEFAULT_MANAGER_ID):
             # The MCP tool list is read when the process starts: a changed one restarts it.
@@ -3470,6 +3513,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
             if (attention := getattr(self, "_attention_contract", None)):
                 contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
+            if getattr(self, "_delegate_on", False):
+                contract_name, contract = contract_name + "+DELEGATION_CONTRACT", contract + "\n" + ops_delegate.DELEGATION_CONTRACT
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
             contract_name += f"+{research_order.CONTRACT_NAME}"
             contract += "\n" + research_order.section(research)
@@ -4813,6 +4858,8 @@ class ManagerAgent:
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
         parts += await self._projects_section()
+        if self.agent_id == DEFAULT_MANAGER_ID and getattr(self, "_delegate_on", False):
+            parts += ops_delegate.format_domain_leaders_section(await ops_delegate.list_enabled_domain_leaders())
         parts += await self._templates_section()
         parts += await self._workflows_section()
         parts += await self._ready_tasks_section()
@@ -5131,7 +5178,7 @@ class ManagerAgent:
 
     async def _send_turn_started(self, original: MessageEnvelope, *, can_stop: bool, can_steer: bool) -> None:
         """Emit initial turn capabilities to the web reply stream so the UI knows immediately without polling."""
-        if self._bus is None:
+        if self._bus is None or self._delegated_handoff(original) is not None:
             return
         channel_context = original.payload.get("channel_context")
         if isinstance(channel_context, Mapping) and channel_context.get("client"):
@@ -5160,6 +5207,8 @@ class ManagerAgent:
         """A status of the turn answering ``original``: streamed text (``delta``), or a phase (``phase``) with what
         it is (``activity``: ``thinking`` or ``tool``, with the ``tool``'s name). ``steer``: what became of a
         per-message steer (``merged`` or ``queued``)."""
+        if self._delegated_handoff(original) is not None:
+            return
         assert self._bus is not None
         extra = {key: value for key, value in (("activity", activity), ("tool", tool), ("steer", steer)) if value}
         await self._bus.publish(MessageEnvelope.create(

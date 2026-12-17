@@ -506,6 +506,7 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
     except RequestError as exc:
         raise _request_error(exc) from None
     task_id, shown = result["task_id"], result["name"]
+    turn.task_ids.add(task_id)
     project, created = result["project"], result["project_created"]
     asked = arguments.get("start") is True
     held = None

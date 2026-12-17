@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   BellOff,
   BookMarked,
   Check,
@@ -13,11 +14,14 @@ import {
   Layers,
   Lightbulb,
   Loader2,
+  Pencil,
   Plug,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sliders,
   Sparkles,
+  Trash2,
   Users,
   X,
 } from "lucide-react";
@@ -51,7 +55,14 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { DEFAULT_DIGITAL_EMPLOYEE_NAME } from "@/components/work-agent-sessions";
-import { fetchManagers, type ManagerInfo } from "@/lib/api";
+import {
+  deleteManager,
+  fetchManagerPersona,
+  fetchManagers,
+  updateManager,
+  updateManagerPersona,
+  type ManagerInfo,
+} from "@/lib/api";
 import {
   decideLearningProposal,
   listEntityWatches,
@@ -102,6 +113,7 @@ function normalizeManager(raw: Partial<ManagerInfo> & { id: string; name?: strin
     scope_project_ids: raw.scope_project_ids ?? [],
     task_policy: raw.task_policy ?? "free",
     enabled: raw.enabled ?? true,
+    archived: Boolean(raw.archived),
     builtin,
     revision: raw.revision ?? 0,
     idle_timeout_seconds: raw.idle_timeout_seconds ?? 1800,
@@ -794,6 +806,106 @@ export function DigitalEmployeeHubPage({
   );
   const selectedName = formatEmployeeDisplayName(selectedManager, locale);
 
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [headerNameDraft, setHeaderNameDraft] = useState("");
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<ManagerInfo | null>(null);
+  const headerRenameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setHeaderRenaming(false);
+    setLifecycleError("");
+  }, [selectedManager.id]);
+
+  useEffect(() => {
+    if (headerRenaming) {
+      headerRenameInputRef.current?.focus();
+      headerRenameInputRef.current?.select();
+    }
+  }, [headerRenaming]);
+
+  const handleRenameEmployee = useCallback(
+    async (target: ManagerInfo, nextName: string) => {
+      const trimmed = nextName.trim();
+      if (!trimmed) return;
+      setLifecycleBusy(true);
+      setLifecycleError("");
+      try {
+        await updateManager(target.id, { name: trimmed });
+        if (target.id === "manager") {
+          try {
+            const persona = await fetchManagerPersona();
+            if (persona.name?.trim()) {
+              await updateManagerPersona({ ...persona, name: trimmed.slice(0, 20) });
+            }
+          } catch {
+            // Persona sync is best-effort; manager name is already saved.
+          }
+        }
+        await loadManagers();
+        setStudioRefreshToken((n) => n + 1);
+      } catch (err) {
+        setLifecycleError(errorText(err));
+        throw err;
+      } finally {
+        setLifecycleBusy(false);
+      }
+    },
+    [loadManagers],
+  );
+
+  const handleToggleArchiveEmployee = useCallback(
+    async (target: ManagerInfo, archived: boolean) => {
+      setLifecycleBusy(true);
+      setLifecycleError("");
+      try {
+        await updateManager(target.id, { archived });
+        await loadManagers();
+        setStudioRefreshToken((n) => n + 1);
+      } catch (err) {
+        setLifecycleError(errorText(err));
+      } finally {
+        setLifecycleBusy(false);
+      }
+    },
+    [loadManagers],
+  );
+
+  const handleConfirmDeleteEmployee = useCallback(async () => {
+    if (!deleteTarget) return;
+    setLifecycleBusy(true);
+    setLifecycleError("");
+    try {
+      await deleteManager(deleteTarget.id, { reassign_dependents: !deleteTarget.enabled });
+      const deletedId = deleteTarget.id;
+      setDeleteTarget(null);
+      await loadManagers();
+      if (selectedId === deletedId) {
+        selectEmployee("manager");
+      }
+      setStudioRefreshToken((n) => n + 1);
+    } catch (err) {
+      setLifecycleError(errorText(err));
+    } finally {
+      setLifecycleBusy(false);
+    }
+  }, [deleteTarget, loadManagers, selectEmployee, selectedId]);
+
+  const commitHeaderRename = async () => {
+    const trimmed = headerNameDraft.trim();
+    if (!trimmed || trimmed === selectedName) {
+      setHeaderRenaming(false);
+      return;
+    }
+    try {
+      await handleRenameEmployee(selectedManager, trimmed);
+      setHeaderRenaming(false);
+    } catch {
+      // Error already shown via lifecycleError
+    }
+  };
+
   const pendingProposalsById = useMemo(
     () =>
       counts.pendingProposals !== null
@@ -863,6 +975,12 @@ export function DigitalEmployeeHubPage({
         onToggleConsolidate={() => {
           setCreatingNew(false);
           setConsolidating((v) => !v);
+        }}
+        onRenameEmployee={handleRenameEmployee}
+        onToggleArchiveEmployee={handleToggleArchiveEmployee}
+        onRequestDeleteEmployee={(target) => {
+          setLifecycleError("");
+          setDeleteTarget(target);
         }}
       />
 
@@ -952,21 +1070,91 @@ export function DigitalEmployeeHubPage({
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <Sparkles className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-                  <h1 className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
-                    {selectedName}
-                  </h1>
+                  {headerRenaming ? (
+                    <div className="flex items-center gap-1">
+                      <Input
+                        ref={headerRenameInputRef}
+                        data-employee-header-rename-input=""
+                        value={headerNameDraft}
+                        maxLength={60}
+                        disabled={lifecycleBusy}
+                        onChange={(e) => setHeaderNameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void commitHeaderRename();
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setHeaderRenaming(false);
+                          }
+                        }}
+                        aria-label={tx("修改数字员工名称", "Edit Digital Employee name")}
+                        className="h-7 w-44 text-sm font-semibold"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={lifecycleBusy || !headerNameDraft.trim()}
+                        aria-label={tx("保存名称", "Save name")}
+                        onClick={() => void commitHeaderRename()}
+                        className="h-7 w-7 p-0 text-primary"
+                      >
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={lifecycleBusy}
+                        aria-label={tx("取消改名", "Cancel rename")}
+                        onClick={() => setHeaderRenaming(false)}
+                        className="h-7 w-7 p-0 text-muted-foreground"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <>
+                      <h1 className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
+                        {selectedName}
+                      </h1>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        data-employee-header-rename=""
+                        aria-label={tx("修改数字员工名称", "Rename Digital Employee")}
+                        title={tx("改名", "Rename")}
+                        onClick={() => {
+                          setHeaderNameDraft(selectedName);
+                          setHeaderRenaming(true);
+                        }}
+                        className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                    </>
+                  )}
                   <Badge variant="outline" className="font-mono text-[10px]">
                     {selectedManager.id}
                   </Badge>
-                  {selectedManager.builtin ? (
-                    <Badge variant="default" className="text-[10px]">
-                      {tx("默认主员工", "Default Employee")}
-                    </Badge>
-                  ) : (
-                    <Badge variant={selectedManager.enabled ? "success" : "outline"} className="text-[10px]">
-                      {selectedManager.enabled ? tx("已启用", "Enabled") : tx("已停用", "Disabled")}
-                    </Badge>
-                  )}
+                  <Badge
+                    variant={
+                      selectedManager.archived
+                        ? "outline"
+                        : selectedManager.enabled
+                          ? "success"
+                          : "outline"
+                    }
+                    className="text-[10px]"
+                  >
+                    {selectedManager.archived
+                      ? tx("已归档", "Archived")
+                      : selectedManager.enabled
+                        ? tx("已启用", "Enabled")
+                        : tx("已停用", "Disabled")}
+                  </Badge>
                   {selectedManager.profile_name && (
                     <Badge variant="outline" className="hidden text-[10px] sm:inline-flex">
                       {selectedManager.profile_name}
@@ -975,6 +1163,48 @@ export function DigitalEmployeeHubPage({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {!selectedManager.builtin && !selectedManager.enabled && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-employee-header-archive=""
+                        disabled={lifecycleBusy}
+                        onClick={() =>
+                          void handleToggleArchiveEmployee(selectedManager, !selectedManager.archived)
+                        }
+                        className="h-7 gap-1 text-xs"
+                      >
+                        {selectedManager.archived ? (
+                          <>
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{tx("恢复", "Restore")}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{tx("归档", "Archive")}</span>
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        data-employee-header-delete=""
+                        disabled={lifecycleBusy}
+                        onClick={() => {
+                          setLifecycleError("");
+                          setDeleteTarget(selectedManager);
+                        }}
+                        className="h-7 gap-1 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{tx("删除", "Delete")}</span>
+                      </Button>
+                    </>
+                  )}
                   {/* Dual Perspective Switcher: Configuration Center vs Prompt Assembly (SOUL.md) */}
                   <div
                     role="tablist"
@@ -1094,9 +1324,25 @@ export function DigitalEmployeeHubPage({
           )}
         </div>
 
-        {/* Main Scrollable Detail Body */}
+            {/* Main Scrollable Detail Body */}
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <div className="mx-auto flex max-w-5xl flex-col gap-4 p-4 sm:p-5">
+            {lifecycleError && !deleteTarget && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                <span className="min-w-0 break-words">{lifecycleError}</span>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误提示", "Dismiss error")}
+                  onClick={() => setLifecycleError("")}
+                  className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {/* Inline Create New Digital Employee Panel */}
             {creatingNew && (
               <Card data-employee-create-panel="" className="space-y-4 border-primary/30 p-4 sm:p-5">
@@ -1156,7 +1402,7 @@ export function DigitalEmployeeHubPage({
               <div data-employee-consolidate-panel="" className="space-y-2">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-foreground">
-                    {tx("归并场景数字员工至默认主员工", "Consolidate Scenario Employees")}
+                    {tx("归并停用员工配置", "Consolidate Employees")}
                   </h2>
                   <Button
                     type="button"
@@ -1438,6 +1684,64 @@ export function DigitalEmployeeHubPage({
           </div>
         </div>
       </div>
+      {deleteTarget && (
+        <ConfirmDialog
+          title={tx(
+            `确认删除数字员工「${formatEmployeeDisplayName(deleteTarget, locale)}」`,
+            `Delete Digital Employee "${formatEmployeeDisplayName(deleteTarget, locale)}"`,
+          )}
+          onClose={() => {
+            if (!lifecycleBusy) {
+              setDeleteTarget(null);
+              setLifecycleError("");
+            }
+          }}
+        >
+          <div className="space-y-3 text-xs">
+            <p className="text-muted-foreground">
+              {deleteTarget.enabled
+                ? tx(
+                    "删除后该员工不再出现在数字员工列表中，历史会话会保留且其 Key 不可复用。",
+                    "Its conversations remain stored, it will no longer appear in the roster, and its key cannot be reused.",
+                  )
+                : tx(
+                    "该停用员工的历史任务与定时计划（置为停用）将安全转挂至数字员工名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
+                    "Historical tasks and disabled schedules will be safely reassigned to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
+                  )}
+            </p>
+            {lifecycleError && (
+              <p role="alert" className="text-destructive">
+                {lifecycleError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                data-confirm-delete-employee=""
+                disabled={lifecycleBusy}
+                onClick={() => void handleConfirmDeleteEmployee()}
+              >
+                {lifecycleBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {tx("确认删除", "Confirm Delete")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={lifecycleBusy}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setLifecycleError("");
+                }}
+              >
+                {tx("取消", "Cancel")}
+              </Button>
+            </div>
+          </div>
+        </ConfirmDialog>
+      )}
     </div>
   );
 }

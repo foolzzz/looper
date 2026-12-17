@@ -891,4 +891,141 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
       ),
     ).toBe(true);
   });
+
+  it("renders peer employees without primary badges, supports inline rename, collapsed archived drawer, and reassign-delete", async () => {
+    let roster: Array<Record<string, unknown>> = [
+      { id: "manager", name: "Manager", enabled: true, builtin: true, archived: false },
+      { id: "manager-ops", name: "Ops Bot", enabled: true, builtin: false, archived: false },
+      { id: "manager-old", name: "Old Lead", enabled: false, builtin: false, archived: true },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        calls.push({ url, body });
+
+        if (url === "/api/v1/managers/list") {
+          return Response.json({ status: "ok", result: { max_enabled: 8, managers: roster } });
+        }
+        if (url === "/api/v1/managers/update") {
+          const mid = String(body.manager_id);
+          const fields = (body.fields ?? {}) as Record<string, unknown>;
+          roster = roster.map((m) => (m.id === mid ? { ...m, ...fields } : m));
+          const updated = roster.find((m) => m.id === mid);
+          return Response.json({ status: "ok", result: { manager: updated } });
+        }
+        if (url === "/api/v1/managers/delete") {
+          const mid = String(body.manager_id);
+          roster = roster.filter((m) => m.id !== mid);
+          return Response.json({ status: "ok", result: { max_enabled: 8, managers: roster } });
+        }
+        if (url === "/api/v1/manager_persona/get") {
+          return Response.json({ status: "ok", result: { name: "", address: "", tone: "", notes: "" } });
+        }
+        if (url === "/api/v1/digital_employees/playbooks_list") {
+          return Response.json({ status: "ok", result: { playbooks: [] } });
+        }
+        if (url === "/api/v1/digital_employees/watches_list") {
+          return Response.json({ status: "ok", result: { watches: [] } });
+        }
+        if (url === "/api/v1/learning_proposals/list") {
+          return Response.json({ status: "ok", result: { proposals: [] } });
+        }
+        if (url === "/api/v1/proactive_delivery/get") {
+          return Response.json({ status: "ok", result: { enabled: false } });
+        }
+        if (url === "/api/v1/triage_settings/get") {
+          return Response.json({ status: "ok", result: { enabled: false, max_turns_per_day: 10 } });
+        }
+        return Response.json({ status: "ok", result: {} });
+      }),
+    );
+
+    await act(async () => {
+      root.render(<DigitalEmployeeHubPage sub="" />);
+    });
+    await settle();
+
+    // No primary/default employee hierarchy badges anywhere
+    expect(host.textContent).not.toContain("主员工");
+    expect(host.textContent).not.toContain("默认主员工");
+    expect(host.textContent).not.toContain("Default Employee");
+
+    // Archived employee is collapsed by default inside the Archived drawer
+    expect(host.querySelector('[data-employee-roster-item="manager-old"]')).toBeNull();
+    const archivedToggle = host.querySelector<HTMLButtonElement>("[data-employee-archived-toggle]")!;
+    expect(archivedToggle).not.toBeNull();
+    expect(archivedToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // Header inline rename works on default employee ("manager")
+    const renameBtn = host.querySelector<HTMLButtonElement>("[data-employee-header-rename]")!;
+    expect(renameBtn).not.toBeNull();
+    await act(async () => {
+      renameBtn.click();
+    });
+    const renameInput = host.querySelector<HTMLInputElement>("[data-employee-header-rename-input]")!;
+    expect(renameInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(renameInput, "协同助手");
+      renameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveRenameBtn = host.querySelector<HTMLButtonElement>('button[aria-label="保存名称"]')!;
+    await act(async () => {
+      saveRenameBtn.click();
+    });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/managers/update"
+          && c.body.manager_id === "manager"
+          && (c.body.fields as Record<string, unknown>)?.name === "协同助手",
+      ),
+    ).toBe(true);
+
+    // Expand Archived drawer, restore and then delete disabled employee with reassign_dependents=true
+    await act(async () => {
+      archivedToggle.click();
+    });
+    await settle();
+    const oldItem = host.querySelector<HTMLElement>('[data-employee-roster-item="manager-old"]')!;
+    expect(oldItem).not.toBeNull();
+
+    const restoreBtn = host.querySelector<HTMLButtonElement>('[data-roster-archive-btn="manager-old"]')!;
+    await act(async () => {
+      restoreBtn.click();
+    });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/managers/update"
+          && c.body.manager_id === "manager-old"
+          && (c.body.fields as Record<string, unknown>)?.archived === false,
+      ),
+    ).toBe(true);
+
+    const deleteBtn = host.querySelector<HTMLButtonElement>('[data-roster-delete-btn="manager-old"]')!;
+    await act(async () => {
+      deleteBtn.click();
+    });
+    await settle();
+    const confirmDelete = host.querySelector<HTMLButtonElement>("[data-confirm-delete-employee]")!;
+    expect(confirmDelete).not.toBeNull();
+    await act(async () => {
+      confirmDelete.click();
+    });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/managers/delete"
+          && c.body.manager_id === "manager-old"
+          && c.body.reassign_dependents === true,
+      ),
+    ).toBe(true);
+  });
 });

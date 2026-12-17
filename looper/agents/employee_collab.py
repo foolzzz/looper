@@ -325,3 +325,40 @@ async def respond_collab_request(
     if updated is None:
         raise LookupError(f"collaboration request {cid!r} not found")
     return updated
+
+
+async def complete_delegation_intake(
+    collab_id: str,
+    *,
+    response_text: str = "",
+    task_ids: Iterable[str | None] = (),
+    failed_error: str | None = None,
+    pool=None,
+) -> dict[str, Any] | None:
+    """Record the outcome of a delegated handoff turn (``accepted`` with created ``task_ids`` or open error)."""
+    cid = (collab_id or "").strip()
+    if not cid:
+        return None
+    cleaned_task_ids = sorted({tid.strip() for tid in task_ids if isinstance(tid, str) and tid.strip()})
+    summary = (response_text or "").strip()
+    if len(summary) > 4000:
+        summary = summary[:3999] + "…"
+    patch: dict[str, Any] = {
+        "task_ids": cleaned_task_ids,
+        "intake_completed": failed_error is None,
+    }
+    if failed_error:
+        patch["intake_error"] = str(failed_error)[:500]
+        next_state = CollabState.OPEN.value
+    else:
+        next_state = CollabState.ACCEPTED.value
+    try:
+        return await db_collab.update_collab_resolution(
+            cid,
+            state=next_state,
+            response_text=summary,
+            payload_patch=patch,
+            pool=pool,
+        )
+    except Exception:
+        return None
