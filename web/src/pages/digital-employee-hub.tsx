@@ -10,7 +10,6 @@ import {
   Eye,
   FileCode2,
   Filter,
-  GitBranch,
   Layers,
   Lightbulb,
   Loader2,
@@ -18,11 +17,9 @@ import {
   Plug,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Sliders,
   Sparkles,
   Trash2,
-  Users,
   X,
 } from "lucide-react";
 import { CatalogCard } from "@/components/catalog-card";
@@ -773,10 +770,11 @@ export function DigitalEmployeeHubPage({
   }, []);
 
   useEffect(() => {
+    if (activeTab !== "governance") return;
     const controller = new AbortController();
     void loadGovernanceStatus(controller.signal);
     return () => controller.abort();
-  }, [loadGovernanceStatus]);
+  }, [activeTab, loadGovernanceStatus]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -789,16 +787,19 @@ export function DigitalEmployeeHubPage({
   const refreshAll = useCallback(async () => {
     setSummaryRefreshing(true);
     try {
-      await Promise.all([
+      const tasks: Promise<unknown>[] = [
         loadManagers(),
         loadEmployeeCounts(selectedId),
-        loadGovernanceStatus(),
-      ]);
+      ];
+      if (activeTab === "governance") {
+        tasks.push(loadGovernanceStatus());
+      }
+      await Promise.all(tasks);
       setStudioRefreshToken((n) => n + 1);
     } finally {
       setSummaryRefreshing(false);
     }
-  }, [loadManagers, loadEmployeeCounts, loadGovernanceStatus, selectedId]);
+  }, [activeTab, loadManagers, loadEmployeeCounts, loadGovernanceStatus, selectedId]);
 
   const selectedManager = useMemo(
     () => managers.find((item) => item.id === selectedId) ?? managers[0] ?? DEFAULT_FALLBACK_MANAGER,
@@ -937,12 +938,10 @@ export function DigitalEmployeeHubPage({
     [selectTab],
   );
 
-  const configTabs: Array<{ id: Exclude<HubTab, "soul">; zh: string; en: string; icon: React.ElementType; global?: boolean }> = [
+  const configTabs: Array<{ id: Exclude<EmployeeScopedTab, "soul">; zh: string; en: string; icon: React.ElementType }> = [
     { id: "studio", zh: "职责与自治", en: "Playbooks & Watches", icon: Sparkles },
     { id: "config", zh: "基础与模型", en: "Identity & Model", icon: Sliders },
     { id: "bindings", zh: "技能与渠道", en: "Skills & Channels", icon: Plug },
-    { id: "governance", zh: "主动治理与降噪", en: "Governance & Noise", icon: ShieldCheck, global: true },
-    { id: "intents", zh: "意图规则", en: "Intent Rules", icon: GitBranch, global: true },
   ];
 
   const isGlobalOrchestration = isOrchestrationTab(activeTab);
@@ -992,25 +991,12 @@ export function DigitalEmployeeHubPage({
             <>
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <Users className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                  <Sliders className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
                   <h1 className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
-                    {tx("角色与编排", "Roles & Workflows")}
+                    {tx("全局配置", "Global Configuration")}
                   </h1>
-                  <Badge variant="outline" className="text-[10px]">
-                    {tx("全局配置", "Global")}
-                  </Badge>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => selectTab(lastEmployeeTab)}
-                    className="h-7 gap-1 text-xs"
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                    <span>{selectedName}</span>
-                  </Button>
                   <Button
                     type="button"
                     size="sm"
@@ -1027,7 +1013,7 @@ export function DigitalEmployeeHubPage({
               </div>
               <div
                 role="tablist"
-                aria-label={tx("角色与编排分区", "Roles & Workflows sections")}
+                aria-label={tx("全局配置分区", "Global Configuration sections")}
                 className="mt-2.5 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap pt-0.5"
               >
                 {ORCHESTRATION_ITEMS.map(({ id: tabId, zh, en, icon: Icon }) => {
@@ -1052,17 +1038,6 @@ export function DigitalEmployeeHubPage({
                     </button>
                   );
                 })}
-                <button
-                  type="button"
-                  role="tab"
-                  data-hub-tab="studio"
-                  aria-selected={false}
-                  onClick={() => selectTab("studio")}
-                  className="ml-auto inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground"
-                >
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
-                  <span>{tx("职责与自治", "Playbooks & Watches")}</span>
-                </button>
               </div>
             </>
           ) : (
@@ -1276,7 +1251,7 @@ export function DigitalEmployeeHubPage({
                   aria-label={tx("数字员工中心分区", "Digital Employee Hub sections")}
                   className="mt-2.5 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap pt-0.5"
                 >
-                  {configTabs.map(({ id: tabId, zh, en, icon: Icon, global }) => {
+                  {configTabs.map(({ id: tabId, zh, en, icon: Icon }) => {
                     const active = activeTab === tabId;
                     return (
                       <button
@@ -1298,11 +1273,6 @@ export function DigitalEmployeeHubPage({
                       >
                         <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
                         <span>{tx(zh, en)}</span>
-                        {global && (
-                          <span className="rounded bg-muted px-1 py-0.5 text-[9px] text-muted-foreground">
-                            {tx("全局", "Global")}
-                          </span>
-                        )}
                         {tabId === "studio" && counts.pendingProposals !== null && counts.pendingProposals > 0 && (
                           <Badge
                             variant="warning"
@@ -1427,68 +1397,63 @@ export function DigitalEmployeeHubPage({
             {/* Selected Employee Overview & Live Status Summary Strip */}
             {!creatingNew && !consolidating && (
               <>
-                {(!isGlobalOrchestration || activeTab === "governance") && (
+                {!isGlobalOrchestration && (
                   <Card className="min-w-0 space-y-3 p-4">
-                    {!isGlobalOrchestration && (
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 space-y-1">
-                          <p className="text-xs text-muted-foreground">
-                            {selectedManager.description ||
-                              tx(
-                                "统一查看并编辑该数字员工的基座模型、核心提示词、人设、技能渠道、职责手册、实体盯防与 SOUL.md 启始组装状态。",
-                                "Inspect and configure this Digital Employee's model profile, SOUL prompt, persona, skills/channels, playbooks, watches, and SOUL.md startup assembly.",
-                              )}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                              {allTools ? tx("全工具权限", "All tools") : tx("仅任务工具", "Tasks only")}
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-xs text-muted-foreground">
+                          {selectedManager.description ||
+                            tx(
+                              "统一查看并编辑该数字员工的基座模型、核心提示词、人设、技能渠道、职责手册、实体盯防与 SOUL.md 启始组装状态。",
+                              "Inspect and configure this Digital Employee's model profile, SOUL prompt, persona, skills/channels, playbooks, watches, and SOUL.md startup assembly.",
+                            )}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                            {allTools ? tx("全工具权限", "All tools") : tx("仅任务工具", "Tasks only")}
+                          </Badge>
+                          <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                            {selectedManager.task_scope === "projects"
+                              ? tx(
+                                  `指定项目 (${selectedManager.scope_project_ids.length})`,
+                                  `Scoped projects (${selectedManager.scope_project_ids.length})`,
+                                )
+                              : selectedManager.builtin || selectedManager.task_scope === "all"
+                                ? tx("全部任务可见", "Every task")
+                                : tx("仅自身任务", "Own tasks")}
+                          </Badge>
+                          <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                            {selectedManager.routing_mode === "global"
+                              ? tx("全局自动路由", "Global routing")
+                              : selectedManager.routing_mode === "off"
+                                ? tx("路由关闭", "Routing off")
+                                : tx("显式 #别名路由", "Explicit routing")}
+                          </Badge>
+                          {(selectedManager.routing_aliases ?? []).map((alias) => (
+                            <Badge key={alias} variant="default" className="h-5 px-1.5 font-mono text-[10px]">
+                              #{alias}
                             </Badge>
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                              {selectedManager.task_scope === "projects"
-                                ? tx(
-                                    `指定项目 (${selectedManager.scope_project_ids.length})`,
-                                    `Scoped projects (${selectedManager.scope_project_ids.length})`,
-                                  )
-                                : selectedManager.builtin || selectedManager.task_scope === "all"
-                                  ? tx("全部任务可见", "Every task")
-                                  : tx("仅自身任务", "Own tasks")}
-                            </Badge>
-                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                              {selectedManager.routing_mode === "global"
-                                ? tx("全局自动路由", "Global routing")
-                                : selectedManager.routing_mode === "off"
-                                  ? tx("路由关闭", "Routing off")
-                                  : tx("显式 #别名路由", "Explicit routing")}
-                            </Badge>
-                            {(selectedManager.routing_aliases ?? []).map((alias) => (
-                              <Badge key={alias} variant="default" className="h-5 px-1.5 font-mono text-[10px]">
-                                #{alias}
-                              </Badge>
-                            ))}
-                          </div>
+                          ))}
                         </div>
-
-                        {!isSoulPerspective && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => selectTab("soul")}
-                            className="h-7 shrink-0 gap-1.5 text-xs"
-                          >
-                            <Layers className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
-                            {tx("查看启始状态 (SOUL.md)", "Inspect SOUL.md")}
-                          </Button>
-                        )}
                       </div>
-                    )}
+
+                      {!isSoulPerspective && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => selectTab("soul")}
+                          className="h-7 shrink-0 gap-1.5 text-xs"
+                        >
+                          <Layers className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                          {tx("查看启始状态 (SOUL.md)", "Inspect SOUL.md")}
+                        </Button>
+                      )}
+                    </div>
 
                     <div
                       aria-label={tx("数字员工状态总览", "Digital Employee status summary")}
-                      className={cn(
-                        "flex flex-wrap items-center gap-2",
-                        !isGlobalOrchestration && "border-t border-border/70 pt-3",
-                      )}
+                      className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-3"
                     >
                       <div
                         data-hub-stat="playbooks"
@@ -1523,36 +1488,6 @@ export function DigitalEmployeeHubPage({
                           className="h-5 px-1.5 font-mono text-[11px]"
                         >
                           {formatCount(counts.pendingProposals)}
-                        </Badge>
-                      </div>
-
-                      <div
-                        data-hub-stat="dnd"
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-                      >
-                        <BellOff className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                        <span className="text-muted-foreground">{tx("主动投递降噪", "Proactive DND")}</span>
-                        <Badge variant={delivery?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
-                          {delivery === null
-                            ? "–"
-                            : delivery.enabled
-                              ? tx("已开启", "On")
-                              : tx("未开启", "Off")}
-                        </Badge>
-                      </div>
-
-                      <div
-                        data-hub-stat="triage"
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
-                      >
-                        <Filter className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                        <span className="text-muted-foreground">{tx("事件分诊", "Event Triage")}</span>
-                        <Badge variant={triage?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
-                          {triage === null
-                            ? "–"
-                            : triage.enabled
-                              ? tx(`已开启 · ${triage.max_turns_per_day}/天`, `On · ${triage.max_turns_per_day}/day`)
-                              : tx("已关闭", "Off")}
                         </Badge>
                       </div>
                     </div>
@@ -1667,6 +1602,42 @@ export function DigitalEmployeeHubPage({
 
                   {activeTab === "governance" && (
                     <div className="space-y-5">
+                      <Card className="min-w-0 p-3.5">
+                        <div
+                          aria-label={tx("全局治理状态总览", "Global governance status summary")}
+                          className="flex flex-wrap items-center gap-2"
+                        >
+                          <div
+                            data-hub-stat="dnd"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+                          >
+                            <BellOff className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                            <span className="text-muted-foreground">{tx("主动投递降噪", "Proactive DND")}</span>
+                            <Badge variant={delivery?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
+                              {delivery === null
+                                ? "–"
+                                : delivery.enabled
+                                  ? tx("已开启", "On")
+                                  : tx("未开启", "Off")}
+                            </Badge>
+                          </div>
+
+                          <div
+                            data-hub-stat="triage"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2.5 py-1 text-xs"
+                          >
+                            <Filter className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                            <span className="text-muted-foreground">{tx("事件分诊", "Event Triage")}</span>
+                            <Badge variant={triage?.enabled ? "success" : "outline"} className="h-5 px-1.5 text-[11px]">
+                              {triage === null
+                                ? "–"
+                                : triage.enabled
+                                  ? tx(`已开启 · ${triage.max_turns_per_day}/天`, `On · ${triage.max_turns_per_day}/day`)
+                                  : tx("已关闭", "Off")}
+                            </Badge>
+                          </div>
+                        </div>
+                      </Card>
                       <ProactiveGovernanceCard onApplied={() => void loadGovernanceStatus()} />
                       <EventTriageCard
                         settings={triage}

@@ -209,7 +209,7 @@ export function DigitalEmployeeRosterPane({
   const selectedLabel = activeOrchestrationTab
     ? (() => {
         const found = ORCHESTRATION_ITEMS.find((i) => i.id === activeOrchestrationTab);
-        return found ? tx(found.zh, found.en) : tx("角色与编排", "Roles & Workflows");
+        return found ? tx(found.zh, found.en) : tx("全局配置", "Global Config");
       })()
     : selectedManager
       ? formatEmployeeDisplayName(selectedManager, locale)
@@ -529,11 +529,8 @@ export function DigitalEmployeeRosterPane({
       {!compact && (
         <div className="mb-1 flex items-center justify-between px-2 py-0.5">
           <span className="text-[11px] font-semibold tracking-tight text-muted-foreground">
-            {tx("角色与编排", "Roles & Workflows")}
+            {tx("全局配置", "Global Config")}
           </span>
-          <Badge variant="outline" className="h-4 px-1 py-0 text-[9px] leading-none">
-            {tx("全局", "Global")}
-          </Badge>
         </div>
       )}
       <div className={cn("space-y-0.5", compact && "flex flex-col items-center")}>

@@ -77,7 +77,7 @@
 
 ### M1 上下文隔离与可复现
 
-- **目标：** 四类 agent 只看到 LoopX 拼装的内容和项目仓库自己的 `CLAUDE.md`，不受运行它的机器上操作者个人配置的影响；每次运行都能从记录还原它的上下文。
+- **目标：** 四类 agent 只看到 Looper 拼装的内容和项目仓库自己的 `CLAUDE.md`，不受运行它的机器上操作者个人配置的影响；每次运行都能从记录还原它的上下文。
 - **范围：**
   - 先用真实 Claude 核实 Claude Code 会从用户级加载哪些东西：`~/.claude/CLAUDE.md`、用户设置、hook、个人 skill、插件、自定义 agent、输出风格等；再确定关闭它们而不影响登录和项目 `CLAUDE.md` 的参数组合；
   - 隔离参数集中在一处，Manager、Planner、Worker、Reviewer 共用；
