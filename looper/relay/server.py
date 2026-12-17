@@ -10,16 +10,18 @@ cancellation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http
 import ipaddress
 import json
 import logging
 import math
 import signal
+import ssl
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,15 +38,21 @@ from .protocol import (
     DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_STREAMS_PER_TUNNEL,
     DEFAULT_STREAM_WINDOW_BYTES,
+    HEADER_RELAY_GENERATION,
+    HEADER_RELAY_TOKEN,
     MAX_DATA_CHUNK_BYTES,
     WS_CLOSE_PROTOCOL_ERROR,
     WS_CLOSE_REVOKED,
     WS_CLOSE_SUPERSEDED,
+    DataFrame,
     ProtocolError,
     decode_control,
     decode_data_frame,
+    decode_http_envelope,
     encode_control,
     encode_data_frame,
+    encode_http_control_envelope,
+    encode_http_data_envelope,
     hash_secret,
     is_valid_slug,
     make_hello,
@@ -52,8 +60,11 @@ from .protocol import (
     make_req_head,
     make_stream_cancel,
     make_stream_window,
+    normalize_base_path,
+    normalize_endpoint_path,
     sanitize_request_headers,
     sanitize_response_headers,
+    validate_slug,
 )
 from .state import (
     InvalidJoinSecretError,
@@ -124,6 +135,18 @@ def _rightmost_forwarded_proto(headers_lower: dict[str, str]) -> str | None:
                     if cleaned:
                         return cleaned
     return None
+
+
+def _extract_relay_token(headers_lower: Mapping[str, str]) -> str:
+    """Extract the Looper relay tunnel token from ``X-Looper-Relay-Token`` or ``Authorization: Bearer``."""
+    direct = (headers_lower.get(HEADER_RELAY_TOKEN) or "").strip()
+    if direct:
+        return direct
+    auth_header = headers_lower.get("authorization", "")
+    scheme, _, token = auth_header.partition(" ")
+    if scheme.lower() == "bearer" and token.strip():
+        return token.strip()
+    return ""
 
 
 def _extract_client_ip(headers_lower: dict[str, str], peer_ip: str, *, trust_proxy_headers: bool) -> str:
@@ -202,6 +225,11 @@ class RelayServerConfig:
     control_host: str = ""
     listen_host: str = "127.0.0.1"
     listen_port: int = 8080
+    base_path: str = ""
+    tunnel_path: str = ""
+    enroll_path: str = ""
+    default_slug: str | None = None
+    ssl_context: ssl.SSLContext | None = None
     trust_proxy_headers: bool = True
     allow_insecure_http: bool = False
     max_streams_per_tunnel: int = DEFAULT_MAX_STREAMS_PER_TUNNEL
@@ -209,6 +237,7 @@ class RelayServerConfig:
     stream_window_bytes: int = DEFAULT_STREAM_WINDOW_BYTES
     ping_interval_s: float = 20.0
     pong_timeout_s: float = 10.0
+    http_keepalive_s: float = 15.0
     header_timeout_s: float = 15.0
     response_head_timeout_s: float = 60.0
     enroll_rate_limit_max: int = 10
@@ -222,6 +251,15 @@ class RelayServerConfig:
         object.__setattr__(self, "domain", norm_domain)
         norm_control = (self.control_host or f"relay.{norm_domain}").strip().lower().strip(".")
         object.__setattr__(self, "control_host", norm_control)
+        norm_base = normalize_base_path(self.base_path)
+        object.__setattr__(self, "base_path", norm_base)
+        norm_tunnel = normalize_endpoint_path(self.tunnel_path, default=f"{norm_base}/v1/tunnel")
+        object.__setattr__(self, "tunnel_path", norm_tunnel)
+        norm_enroll = normalize_endpoint_path(self.enroll_path, default=f"{norm_base}/v1/enroll")
+        object.__setattr__(self, "enroll_path", norm_enroll)
+        if self.default_slug is not None:
+            cleaned_slug = self.default_slug.strip().lower()
+            object.__setattr__(self, "default_slug", validate_slug(cleaned_slug) if cleaned_slug else None)
         if self.allow_insecure_http and not is_loopback_host(self.listen_host):
             raise ValueError(
                 f"--allow-insecure-http is permitted only on a loopback listen address, "
@@ -233,6 +271,40 @@ class RelayServerConfig:
             raise ValueError("max_body_bytes must be positive")
         if self.stream_window_bytes <= 0:
             raise ValueError("stream_window_bytes must be positive")
+        if self.http_keepalive_s <= 0:
+            raise ValueError("http_keepalive_s must be positive")
+
+    @property
+    def healthz_path(self) -> str:
+        return f"{self.base_path}/_relay/healthz"
+
+    @property
+    def tls_allow_path(self) -> str:
+        return f"{self.base_path}/_relay/tls-allow"
+
+    @property
+    def tunnel_stream_path(self) -> str:
+        return f"{self.tunnel_path}/stream"
+
+    @property
+    def tunnel_send_path(self) -> str:
+        return f"{self.tunnel_path}/send"
+
+    @property
+    def single_host_mode(self) -> bool:
+        return bool(self.control_host == self.domain or self.base_path or self.default_slug)
+
+    def public_url_for_slug(self, slug: str, *, host_header: str = "", scheme: str = "https") -> str:
+        if not self.single_host_mode:
+            return f"{scheme}://{slug}.{self.domain}"
+        authority = (host_header or "").strip()
+        if authority and not is_loopback_host(parse_host_header(authority)):
+            effective_host = authority
+        else:
+            effective_host = self.control_host or self.domain
+        if self.default_slug and slug == self.default_slug:
+            return f"{scheme}://{effective_host}{self.base_path}"
+        return f"{scheme}://{effective_host}{self.base_path}/s/{slug}"
 
 
 @dataclass
@@ -260,7 +332,7 @@ class _ActiveStream:
 
 
 class _TunnelSession:
-    """Single active WebSocket tunnel bound to one slug."""
+    """Single active WebSocket or HTTP/HTTPS SSE tunnel bound to one slug."""
 
     def __init__(
         self,
@@ -269,16 +341,20 @@ class _TunnelSession:
         token_sha256: str,
         generation: int,
         peer_ip: str,
-        proto: websockets.server.ServerProtocol,
         writer: asyncio.StreamWriter,
         max_streams: int,
         stream_window_bytes: int,
+        transport: str = "ws",
+        proto: websockets.server.ServerProtocol | None = None,
+        http_conn: h11.Connection | None = None,
     ) -> None:
         self.slug = slug
         self.token_sha256 = token_sha256
         self.generation = generation
         self.peer_ip = peer_ip
+        self.transport = transport
         self.proto = proto
+        self.http_conn = http_conn
         self.writer = writer
         self.max_streams = max_streams
         self.stream_window_bytes = stream_window_bytes
@@ -286,10 +362,13 @@ class _TunnelSession:
         self.streams: dict[int, _ActiveStream] = {}
         self.next_stream_id = 1
         self.closed = False
+        self.closed_event = asyncio.Event()
         self.connected_at = time.monotonic()
         self._pong_waiters: dict[bytes, asyncio.Event] = {}
 
     async def flush(self) -> None:
+        if self.proto is None:
+            return
         chunks = self.proto.data_to_send()
         if not chunks:
             return
@@ -298,27 +377,54 @@ class _TunnelSession:
                 self.writer.write(chunk)
         await self.writer.drain()
 
+    async def _send_sse_bytes_locked(self, payload: bytes) -> None:
+        assert self.http_conn is not None
+        self.writer.write(self.http_conn.send(h11.Data(data=payload)))
+        await self.writer.drain()
+
     async def send_control(self, frame: dict[str, Any]) -> None:
+        if self.transport == "http":
+            envelope = encode_http_control_envelope(frame)
+            chunk = f"data: {envelope}\n\n".encode("utf-8")
+            async with self.write_lock:
+                if self.closed:
+                    raise ConnectionError("tunnel closed")
+                await self._send_sse_bytes_locked(chunk)
+            return
         text = encode_control(frame)
         async with self.write_lock:
-            if self.closed:
+            if self.closed or self.proto is None:
                 raise ConnectionError("tunnel closed")
             self.proto.send_text(text.encode("utf-8"))
             await self.flush()
 
     async def send_data(self, kind: int, stream_id: int, payload: bytes, *, eos: bool = False) -> None:
+        if self.transport == "http":
+            envelope = encode_http_data_envelope(kind, stream_id, payload, eos=eos)
+            chunk = f"data: {envelope}\n\n".encode("utf-8")
+            async with self.write_lock:
+                if self.closed:
+                    raise ConnectionError("tunnel closed")
+                await self._send_sse_bytes_locked(chunk)
+            return
         encoded = encode_data_frame(kind, stream_id, payload, eos=eos)
         async with self.write_lock:
-            if self.closed:
+            if self.closed or self.proto is None:
                 raise ConnectionError("tunnel closed")
             self.proto.send_binary(encoded)
             await self.flush()
+
+    async def send_http_keepalive(self) -> None:
+        async with self.write_lock:
+            if self.closed:
+                raise ConnectionError("tunnel closed")
+            await self._send_sse_bytes_locked(b": keepalive\n\n")
 
     async def send_ping(self, payload: bytes) -> asyncio.Event:
         waiter = asyncio.Event()
         self._pong_waiters[payload] = waiter
         async with self.write_lock:
-            if self.closed:
+            if self.closed or self.proto is None:
                 self._pong_waiters.pop(payload, None)
                 raise ConnectionError("tunnel closed")
             self.proto.send_ping(payload)
@@ -353,6 +459,7 @@ class _TunnelSession:
         if self.closed:
             return
         self.closed = True
+        self.closed_event.set()
         for stream in list(self.streams.values()):
             stream.cancel(reason or "tunnel_closed")
         for waiter in list(self._pong_waiters.values()):
@@ -360,9 +467,16 @@ class _TunnelSession:
         self._pong_waiters.clear()
         try:
             async with self.write_lock:
-                if self.proto.state is websockets.protocol.State.OPEN:
-                    self.proto.send_close(code, reason)
-                    await self.flush()
+                if self.transport == "ws" and self.proto is not None:
+                    if self.proto.state is websockets.protocol.State.OPEN:
+                        self.proto.send_close(code, reason)
+                        await self.flush()
+                elif self.transport == "http" and self.http_conn is not None:
+                    if self.http_conn.our_state is h11.SEND_BODY:
+                        note = f": close {code} {reason}\n\n".encode("utf-8")
+                        self.writer.write(self.http_conn.send(h11.Data(data=note)))
+                        self.writer.write(self.http_conn.send(h11.EndOfMessage()))
+                        await self.writer.drain()
         except Exception:
             pass
         try:
@@ -441,6 +555,7 @@ class RelayServer:
             self._on_client_connected,
             host=self.config.listen_host,
             port=self.config.listen_port,
+            ssl=self.config.ssl_context,
         )
         sockets = self._server.sockets or ()
         if sockets:
@@ -448,11 +563,13 @@ class RelayServer:
         if self.state.mode == "volume" and self.config.state_watch_interval_s > 0:
             self._watch_task = asyncio.create_task(self._watch_volume_state(), name="relay-state-watch")
         logger.info(
-            "relay_server_started listen=%s:%d domain=%s control_host=%s mode=%s insecure_http=%s",
+            "relay_server_started listen=%s:%d tls=%s domain=%s control_host=%s base_path=%s mode=%s insecure_http=%s",
             self.config.listen_host,
             self._bound_port,
+            self.config.ssl_context is not None,
             self.config.domain,
             self.config.control_host,
+            self.config.base_path or "/",
             self.state.mode,
             self.config.allow_insecure_http,
         )
@@ -552,14 +669,15 @@ class RelayServer:
     async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, (tuple, list)) and peer else ""
+        is_tls = writer.get_extra_info("ssl_object") is not None
         try:
             initial = await self._read_initial_headers(reader)
             if initial is None:
                 return
             if _is_websocket_upgrade(initial):
-                await self._handle_websocket(reader, writer, peer_ip, initial)
+                await self._handle_websocket(reader, writer, peer_ip, initial, is_tls=is_tls)
             else:
-                await self._handle_http_connection(reader, writer, peer_ip, initial)
+                await self._handle_http_connection(reader, writer, peer_ip, initial, is_tls=is_tls)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -567,6 +685,9 @@ class RelayServer:
         finally:
             if not writer.is_closing():
                 try:
+                    if not is_tls and writer.can_write_eof():
+                        with contextlib.suppress(Exception):
+                            writer.write_eof()
                     writer.close()
                     await writer.wait_closed()
                 except Exception:
@@ -601,6 +722,8 @@ class RelayServer:
         writer: asyncio.StreamWriter,
         peer_ip: str,
         initial_bytes: bytes,
+        *,
+        is_tls: bool = False,
     ) -> None:
         proto = websockets.server.ServerProtocol(max_size=1024 * 1024)
         proto.receive_data(initial_bytes)
@@ -609,8 +732,10 @@ class RelayServer:
             return
         req = events[0]
         headers_lower = {k.lower(): v for k, v in req.headers.raw_items()}
-        host = parse_host_header(headers_lower.get("host", ""))
-        path_only = urllib.parse.urlsplit(req.path).path
+        raw_host = headers_lower.get("host", "")
+        host = parse_host_header(raw_host)
+        parsed_req = urllib.parse.urlsplit(req.path)
+        path_only = parsed_req.path or "/"
 
         async def _reject(status: int, body: dict[str, Any]) -> None:
             payload = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
@@ -631,24 +756,26 @@ class RelayServer:
                     writer.write(chunk)
             await writer.drain()
 
-        if host != self.config.control_host or path_only != "/v1/tunnel":
+        if not self._is_control_host(host, peer_ip) or path_only != self.config.tunnel_path:
             await _reject(404, {"error": "not_found"})
             return
 
-        effective_proto = self._resolve_effective_proto(headers_lower)
+        effective_proto = self._resolve_effective_proto(headers_lower, is_tls=is_tls)
         if effective_proto is None:
             await _reject(403, {"error": "https_required"})
             return
 
         slug = (headers_lower.get("x-looper-relay-slug") or "").strip().lower()
-        auth_header = headers_lower.get("authorization", "")
-        scheme, _, token = auth_header.partition(" ")
-        if scheme.lower() != "bearer" or not token.strip() or not slug:
+        if not slug and parsed_req.query:
+            q_slugs = urllib.parse.parse_qs(parsed_req.query, keep_blank_values=False).get("slug") or []
+            if q_slugs:
+                slug = q_slugs[0].strip().lower()
+        token = _extract_relay_token(headers_lower)
+        if not token or not slug:
             logger.warning("relay_tunnel_auth_failed slug=%s peer=%s reason=missing_credentials", slug or "-", peer_ip)
             await _reject(401, {"error": "unauthorized"})
             return
 
-        token = token.strip()
         if not self.state.authenticate_tunnel(slug, token):
             logger.warning("relay_tunnel_auth_failed slug=%s peer=%s reason=invalid_token", slug, peer_ip)
             await _reject(401, {"error": "unauthorized"})
@@ -668,6 +795,7 @@ class RelayServer:
             token_sha256=hash_secret(token),
             generation=generation,
             peer_ip=peer_ip,
+            transport="ws",
             proto=proto,
             writer=writer,
             max_streams=self.config.max_streams_per_tunnel,
@@ -691,8 +819,8 @@ class RelayServer:
             logger.debug("relay_touch_last_seen_failed slug=%s error=%s", slug, exc)
 
         public_scheme = "https" if effective_proto == "https" else "http"
-        public_url = f"{public_scheme}://{slug}.{self.config.domain}"
-        logger.info("relay_tunnel_connected slug=%s generation=%d peer=%s", slug, generation, peer_ip)
+        public_url = self.config.public_url_for_slug(slug, host_header=raw_host, scheme=public_scheme)
+        logger.info("relay_tunnel_connected transport=ws slug=%s generation=%d peer=%s", slug, generation, peer_ip)
 
         try:
             await session.send_control(
@@ -802,6 +930,32 @@ class RelayServer:
         except (ConnectionError, OSError, asyncio.CancelledError):
             return
 
+    def _apply_tunnel_control(self, session: _TunnelSession, ctrl: dict[str, Any]) -> None:
+        ftype = ctrl["type"]
+        if ftype == "res_head":
+            stream = session.streams.get(ctrl["stream_id"])
+            if stream is not None and not stream.cancelled:
+                stream.res_queue.put_nowait(("head", ctrl))
+        elif ftype == "res_end":
+            stream = session.streams.get(ctrl["stream_id"])
+            if stream is not None and not stream.cancelled:
+                stream.res_queue.put_nowait(("end", None))
+        elif ftype == "stream_cancel":
+            stream = session.streams.get(ctrl["stream_id"])
+            if stream is not None:
+                stream.cancel(str(ctrl.get("reason") or "remote_cancelled"))
+        elif ftype == "stream_window":
+            stream = session.streams.get(ctrl["stream_id"])
+            if stream is not None and not stream.cancelled:
+                stream.add_req_window(int(ctrl["delta"]))
+
+    def _apply_tunnel_binary(self, session: _TunnelSession, df: DataFrame) -> None:
+        if df.kind != DATA_KIND_RES_BODY:
+            raise ProtocolError(f"unexpected binary frame kind from tunnel client: 0x{df.kind:02x}")
+        stream = session.streams.get(df.stream_id)
+        if stream is not None and not stream.cancelled:
+            stream.res_queue.put_nowait(("body", (df.payload, df.eos)))
+
     async def _dispatch_tunnel_message(
         self,
         session: _TunnelSession,
@@ -810,32 +964,10 @@ class RelayServer:
     ) -> bool:
         try:
             if opcode is websockets.frames.OP_TEXT:
-                ctrl = decode_control(payload)
-                ftype = ctrl["type"]
-                if ftype == "res_head":
-                    stream = session.streams.get(ctrl["stream_id"])
-                    if stream is not None and not stream.cancelled:
-                        stream.res_queue.put_nowait(("head", ctrl))
-                elif ftype == "res_end":
-                    stream = session.streams.get(ctrl["stream_id"])
-                    if stream is not None and not stream.cancelled:
-                        stream.res_queue.put_nowait(("end", None))
-                elif ftype == "stream_cancel":
-                    stream = session.streams.get(ctrl["stream_id"])
-                    if stream is not None:
-                        stream.cancel(str(ctrl.get("reason") or "remote_cancelled"))
-                elif ftype == "stream_window":
-                    stream = session.streams.get(ctrl["stream_id"])
-                    if stream is not None and not stream.cancelled:
-                        stream.add_req_window(int(ctrl["delta"]))
+                self._apply_tunnel_control(session, decode_control(payload))
                 return True
             if opcode is websockets.frames.OP_BINARY:
-                df = decode_data_frame(payload)
-                if df.kind != DATA_KIND_RES_BODY:
-                    raise ProtocolError(f"unexpected binary frame kind from tunnel client: 0x{df.kind:02x}")
-                stream = session.streams.get(df.stream_id)
-                if stream is not None and not stream.cancelled:
-                    stream.res_queue.put_nowait(("body", (df.payload, df.eos)))
+                self._apply_tunnel_binary(session, decode_data_frame(payload))
                 return True
         except ProtocolError as exc:
             logger.warning("relay_tunnel_protocol_error slug=%s error=%s", session.slug, exc)
@@ -844,7 +976,7 @@ class RelayServer:
         return True
 
     # ------------------------------------------------------------------
-    # HTTP/1.1 connection loop (control plane + data plane)
+    # HTTP/1.1 connection loop (control plane + HTTP tunnel + data plane)
     # ------------------------------------------------------------------
 
     async def _handle_http_connection(
@@ -853,6 +985,8 @@ class RelayServer:
         writer: asyncio.StreamWriter,
         peer_ip: str,
         initial_bytes: bytes,
+        *,
+        is_tls: bool = False,
     ) -> None:
         conn = h11.Connection(h11.SERVER)
         pending = bytearray(initial_bytes)
@@ -899,12 +1033,17 @@ class RelayServer:
             client_wants_close = (http_version != b"1.1") or ("close" in [t.strip() for t in conn_hdr.split(",")])
 
             should_close = client_wants_close
+            is_ctrl_host = self._is_control_host(host, peer_ip)
 
-            if path_only == "/_relay/healthz":
+            if path_only == self.config.healthz_path or (
+                path_only == "/_relay/healthz" and (is_ctrl_host or is_private_or_loopback_ip(peer_ip))
+            ):
                 should_close = await self._handle_healthz(
                     conn, writer, _next_event, host=host, peer_ip=peer_ip, method=method, close=should_close
                 )
-            elif path_only == "/_relay/tls-allow":
+            elif path_only == self.config.tls_allow_path or (
+                path_only == "/_relay/tls-allow" and is_private_or_loopback_ip(peer_ip)
+            ):
                 should_close = await self._handle_tls_allow(
                     conn,
                     writer,
@@ -915,28 +1054,54 @@ class RelayServer:
                     method=method,
                     close=should_close,
                 )
-            elif host == self.config.control_host:
-                if path_only == "/v1/enroll" and method == "POST":
-                    should_close = await self._handle_enroll(
-                        conn,
-                        writer,
-                        _next_event,
-                        headers_lower=headers_lower,
-                        peer_ip=peer_ip,
-                        close=should_close,
-                    )
-                elif path_only == "/v1/tunnel":
-                    await self._send_json(conn, writer, 426, {"error": "upgrade_required"}, close=True)
-                    should_close = True
-                else:
-                    await self._drain_small_body(_next_event)
-                    await self._send_json(conn, writer, 404, {"error": "not_found"}, close=should_close)
+            elif is_ctrl_host and path_only == self.config.enroll_path and method == "POST":
+                should_close = await self._handle_enroll(
+                    conn,
+                    writer,
+                    _next_event,
+                    headers_lower=headers_lower,
+                    raw_host=raw_host,
+                    peer_ip=peer_ip,
+                    is_tls=is_tls,
+                    close=should_close,
+                )
+            elif is_ctrl_host and path_only == self.config.tunnel_path:
+                await self._send_json(conn, writer, 426, {"error": "upgrade_required"}, close=True)
+                should_close = True
+            elif is_ctrl_host and path_only == self.config.tunnel_stream_path:
+                should_close = await self._handle_http_tunnel_stream(
+                    conn=conn,
+                    reader=reader,
+                    writer=writer,
+                    next_event=_next_event,
+                    method=method,
+                    query=parsed_target.query,
+                    headers_lower=headers_lower,
+                    raw_host=raw_host,
+                    peer_ip=peer_ip,
+                    is_tls=is_tls,
+                )
+            elif is_ctrl_host and path_only == self.config.tunnel_send_path:
+                should_close = await self._handle_http_tunnel_send(
+                    conn=conn,
+                    writer=writer,
+                    next_event=_next_event,
+                    method=method,
+                    query=parsed_target.query,
+                    headers_lower=headers_lower,
+                    peer_ip=peer_ip,
+                    is_tls=is_tls,
+                    close=should_close,
+                )
             else:
-                slug = self._extract_data_slug(host)
-                if slug is None:
-                    await self._send_json(conn, writer, 404, {"error": "unknown_host"}, close=True)
+                routed = self._resolve_data_route(host, target)
+                if routed is None:
+                    await self._drain_small_body(_next_event)
+                    err = "not_found" if is_ctrl_host else "unknown_host"
+                    await self._send_json(conn, writer, 404, {"error": err}, close=True)
                     should_close = True
                 else:
+                    slug, forwarded_target = routed
                     should_close = await self._handle_data_plane(
                         conn=conn,
                         reader=reader,
@@ -945,12 +1110,13 @@ class RelayServer:
                         next_event=_next_event,
                         slug=slug,
                         method=method,
-                        target=target,
+                        target=forwarded_target,
                         http_version=http_version,
                         raw_headers=raw_headers,
                         headers_lower=headers_lower,
                         raw_host=raw_host,
                         peer_ip=peer_ip,
+                        is_tls=is_tls,
                         close=should_close,
                     )
 
@@ -961,6 +1127,14 @@ class RelayServer:
             except h11.LocalProtocolError:
                 return
 
+    def _is_control_host(self, host: str, peer_ip: str) -> bool:
+        if host == self.config.control_host:
+            return True
+        if self.config.single_host_mode:
+            if host == self.config.domain or not host or is_private_or_loopback_ip(peer_ip):
+                return True
+        return False
+
     def _extract_data_slug(self, host: str) -> str | None:
         suffix = f".{self.config.domain}"
         if not host.endswith(suffix):
@@ -970,7 +1144,49 @@ class RelayServer:
             return None
         return label
 
-    def _resolve_effective_proto(self, headers_lower: dict[str, str]) -> str | None:
+    def _resolve_data_route(self, host: str, target: str) -> tuple[str, str] | None:
+        """Resolve ``(slug, forwarded_target)`` from path prefix ``/s/<slug>``, subdomain, or ``default_slug``."""
+        parsed = urllib.parse.urlsplit(target)
+        path_only = parsed.path or "/"
+        query = parsed.query
+
+        def _rebuild(new_path: str) -> str:
+            clean = new_path if new_path.startswith("/") else f"/{new_path}"
+            return f"{clean}?{query}" if query else clean
+
+        # 1. Single-host path routing: <base_path>/s/<slug>[/...]
+        s_prefix = f"{self.config.base_path}/s/"
+        if path_only.startswith(s_prefix):
+            rest = path_only[len(s_prefix):]
+            cand, sep, remainder = rest.partition("/")
+            if cand:
+                forwarded = f"/{remainder}" if sep else "/"
+                return cand.strip().lower(), _rebuild(forwarded)
+
+        # 2. Subdomain routing: <slug>.<domain>
+        if host != self.config.control_host:
+            slug = self._extract_data_slug(host)
+            if slug is not None:
+                stripped = path_only
+                if self.config.base_path and (
+                    path_only == self.config.base_path or path_only.startswith(f"{self.config.base_path}/")
+                ):
+                    stripped = path_only[len(self.config.base_path):] or "/"
+                return slug, _rebuild(stripped)
+
+        # 3. Single-instance default slug routing under <base_path>/*
+        if self.config.default_slug:
+            if not self.config.base_path:
+                return self.config.default_slug, _rebuild(path_only)
+            if path_only == self.config.base_path or path_only.startswith(f"{self.config.base_path}/"):
+                stripped = path_only[len(self.config.base_path):] or "/"
+                return self.config.default_slug, _rebuild(stripped)
+
+        return None
+
+    def _resolve_effective_proto(self, headers_lower: dict[str, str], *, is_tls: bool = False) -> str | None:
+        if is_tls:
+            return "https"
         forwarded = _rightmost_forwarded_proto(headers_lower) if self.config.trust_proxy_headers else None
         if forwarded == "https":
             return "https"
@@ -1090,10 +1306,12 @@ class RelayServer:
         next_event: Callable[..., Any],
         *,
         headers_lower: dict[str, str],
+        raw_host: str = "",
         peer_ip: str,
+        is_tls: bool = False,
         close: bool,
     ) -> bool:
-        effective_proto = self._resolve_effective_proto(headers_lower)
+        effective_proto = self._resolve_effective_proto(headers_lower, is_tls=is_tls)
         if effective_proto is None:
             await self._send_json(conn, writer, 403, {"error": "https_required"}, close=True)
             return True
@@ -1152,6 +1370,8 @@ class RelayServer:
 
         ws_scheme = "wss" if effective_proto == "https" else "ws"
         http_scheme = "https" if effective_proto == "https" else "http"
+        ctrl_authority = raw_host.strip() if (raw_host and not is_loopback_host(parse_host_header(raw_host))) else self.config.control_host
+        public_url = self.config.public_url_for_slug(record.slug, host_header=raw_host, scheme=http_scheme)
         logger.info("relay_enrolled slug=%s client_ip=%s", record.slug, client_ip)
         await self._send_json(
             conn,
@@ -1161,11 +1381,238 @@ class RelayServer:
                 "ok": True,
                 "slug": record.slug,
                 "token": token,
-                "tunnel_url": f"{ws_scheme}://{self.config.control_host}/v1/tunnel",
-                "public_url": f"{http_scheme}://{record.slug}.{self.config.domain}",
+                "tunnel_url": f"{ws_scheme}://{ctrl_authority}{self.config.tunnel_path}",
+                "http_tunnel_url": f"{http_scheme}://{ctrl_authority}{self.config.tunnel_path}",
+                "public_url": public_url,
             },
             close=close,
         )
+        return close
+
+    # ------------------------------------------------------------------
+    # HTTP/HTTPS Long-Connection Tunnel: GET <tunnel_path>/stream & POST <tunnel_path>/send
+    # ------------------------------------------------------------------
+
+    async def _handle_http_tunnel_stream(
+        self,
+        *,
+        conn: h11.Connection,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        next_event: Callable[..., Any],
+        method: str,
+        query: str,
+        headers_lower: dict[str, str],
+        raw_host: str,
+        peer_ip: str,
+        is_tls: bool,
+    ) -> bool:
+        await self._drain_small_body(next_event)
+        if method != "GET":
+            await self._send_json(conn, writer, 405, {"error": "method_not_allowed"}, close=True)
+            return True
+
+        effective_proto = self._resolve_effective_proto(headers_lower, is_tls=is_tls)
+        if effective_proto is None:
+            await self._send_json(conn, writer, 403, {"error": "https_required"}, close=True)
+            return True
+
+        slug = (headers_lower.get("x-looper-relay-slug") or "").strip().lower()
+        if not slug and query:
+            q_slugs = urllib.parse.parse_qs(query, keep_blank_values=False).get("slug") or []
+            if q_slugs:
+                slug = q_slugs[0].strip().lower()
+        token = _extract_relay_token(headers_lower)
+        if not token or not slug:
+            logger.warning("relay_http_tunnel_auth_failed slug=%s peer=%s reason=missing_credentials", slug or "-", peer_ip)
+            await self._send_json(conn, writer, 401, {"error": "unauthorized"}, close=True)
+            return True
+
+        if not self.state.authenticate_tunnel(slug, token):
+            logger.warning("relay_http_tunnel_auth_failed slug=%s peer=%s reason=invalid_token", slug, peer_ip)
+            await self._send_json(conn, writer, 401, {"error": "unauthorized"}, close=True)
+            return True
+
+        generation = self._generations.get(slug, 0) + 1
+        self._generations[slug] = generation
+        session = _TunnelSession(
+            slug=slug,
+            token_sha256=hash_secret(token),
+            generation=generation,
+            peer_ip=peer_ip,
+            transport="http",
+            http_conn=conn,
+            writer=writer,
+            max_streams=self.config.max_streams_per_tunnel,
+            stream_window_bytes=self.config.stream_window_bytes,
+        )
+
+        previous = self._tunnels.get(slug)
+        self._tunnels[slug] = session
+        if previous is not None and previous is not session:
+            logger.info(
+                "relay_tunnel_superseded slug=%s old_generation=%d new_generation=%d",
+                slug,
+                previous.generation,
+                generation,
+            )
+            await previous.close(WS_CLOSE_SUPERSEDED, "superseded")
+
+        try:
+            self.state.touch_last_seen(slug)
+        except Exception as exc:
+            logger.debug("relay_touch_last_seen_failed slug=%s error=%s", slug, exc)
+
+        public_scheme = "https" if effective_proto == "https" else "http"
+        public_url = self.config.public_url_for_slug(slug, host_header=raw_host, scheme=public_scheme)
+        logger.info("relay_tunnel_connected transport=http slug=%s generation=%d peer=%s", slug, generation, peer_ip)
+
+        sse_headers = [
+            (b"content-type", b"text/event-stream; charset=utf-8"),
+            (b"cache-control", b"no-cache, no-transform"),
+            (b"x-accel-buffering", b"no"),
+            (b"transfer-encoding", b"chunked"),
+            (b"connection", b"close"),
+        ]
+        writer.write(conn.send(h11.Response(status_code=200, headers=sse_headers)))
+        await writer.drain()
+
+        async def _http_keepalive() -> None:
+            try:
+                while not session.closed:
+                    await asyncio.sleep(self.config.http_keepalive_s)
+                    if session.closed:
+                        return
+                    await session.send_http_keepalive()
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                return
+
+        async def _watch_eof() -> None:
+            try:
+                while not session.closed:
+                    data = await reader.read(1024)
+                    if not data:
+                        return
+            except (ConnectionError, OSError, asyncio.CancelledError):
+                return
+
+        keepalive_task = asyncio.create_task(_http_keepalive(), name=f"relay-http-keepalive-{slug}")
+        eof_task = asyncio.create_task(_watch_eof(), name=f"relay-http-eof-{slug}")
+        closed_task = asyncio.create_task(session.closed_event.wait(), name=f"relay-http-closed-{slug}")
+        try:
+            await session.send_control(
+                make_hello(
+                    slug=slug,
+                    generation=generation,
+                    max_streams=self.config.max_streams_per_tunnel,
+                    max_body_bytes=self.config.max_body_bytes,
+                    window_bytes=self.config.stream_window_bytes,
+                    public_url=public_url,
+                )
+            )
+            done, pending_tasks = await asyncio.wait(
+                {eof_task, closed_task, keepalive_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending_tasks:
+                t.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            for t in (keepalive_task, eof_task, closed_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(keepalive_task, eof_task, closed_task, return_exceptions=True)
+            if self._tunnels.get(slug) is session:
+                self._tunnels.pop(slug, None)
+            await session.close(1000, "disconnect")
+            logger.info("relay_tunnel_disconnected transport=http slug=%s generation=%d peer=%s", slug, generation, peer_ip)
+        return True
+
+    async def _handle_http_tunnel_send(
+        self,
+        *,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        next_event: Callable[..., Any],
+        method: str,
+        query: str,
+        headers_lower: dict[str, str],
+        peer_ip: str,
+        is_tls: bool,
+        close: bool,
+    ) -> bool:
+        if method != "POST":
+            await self._drain_small_body(next_event)
+            await self._send_json(conn, writer, 405, {"error": "method_not_allowed"}, close=close)
+            return close
+
+        effective_proto = self._resolve_effective_proto(headers_lower, is_tls=is_tls)
+        if effective_proto is None:
+            await self._send_json(conn, writer, 403, {"error": "https_required"}, close=True)
+            return True
+
+        slug = (headers_lower.get("x-looper-relay-slug") or "").strip().lower()
+        if not slug and query:
+            q_slugs = urllib.parse.parse_qs(query, keep_blank_values=False).get("slug") or []
+            if q_slugs:
+                slug = q_slugs[0].strip().lower()
+        token = _extract_relay_token(headers_lower)
+        if not token or not slug or not self.state.authenticate_tunnel(slug, token):
+            await self._drain_small_body(next_event)
+            await self._send_json(conn, writer, 401, {"error": "unauthorized"}, close=True)
+            return True
+
+        max_send_bytes = max(self.config.max_body_bytes, 2 * 1024 * 1024)
+        body = await self._drain_small_body(next_event, limit=max_send_bytes)
+        if body is None:
+            await self._send_json(conn, writer, 413, {"error": "payload_too_large"}, close=True)
+            return True
+
+        session = self._tunnels.get(slug)
+        if session is None or session.closed:
+            await self._send_json(conn, writer, 409, {"error": "tunnel_not_connected"}, close=close)
+            return close
+
+        gen_hdr = (headers_lower.get(HEADER_RELAY_GENERATION) or "").strip()
+        if gen_hdr:
+            try:
+                expected_gen = int(gen_hdr)
+            except ValueError:
+                await self._send_json(conn, writer, 400, {"error": "invalid_generation"}, close=close)
+                return close
+            if expected_gen != session.generation:
+                await self._send_json(
+                    conn,
+                    writer,
+                    409,
+                    {"error": "generation_mismatch", "expected": session.generation},
+                    close=close,
+                )
+                return close
+
+        processed = 0
+        try:
+            for raw_line in body.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                kind, obj = decode_http_envelope(line)
+                if kind == "control":
+                    assert isinstance(obj, dict)
+                    self._apply_tunnel_control(session, obj)
+                else:
+                    assert isinstance(obj, DataFrame)
+                    self._apply_tunnel_binary(session, obj)
+                processed += 1
+        except ProtocolError as exc:
+            logger.warning("relay_http_tunnel_protocol_error slug=%s error=%s", slug, exc)
+            await self._send_json(conn, writer, 400, {"error": "protocol_error", "detail": str(exc)}, close=True)
+            return True
+
+        await self._send_json(conn, writer, 200, {"ok": True, "processed": processed}, close=close)
         return close
 
     # ------------------------------------------------------------------
@@ -1188,9 +1635,10 @@ class RelayServer:
         headers_lower: dict[str, str],
         raw_host: str,
         peer_ip: str,
+        is_tls: bool = False,
         close: bool,
     ) -> bool:
-        effective_proto = self._resolve_effective_proto(headers_lower)
+        effective_proto = self._resolve_effective_proto(headers_lower, is_tls=is_tls)
         if effective_proto is None:
             await self._send_json(conn, writer, 403, {"error": "https_required"}, close=True)
             return True
@@ -1213,6 +1661,10 @@ class RelayServer:
                 return True
             if content_length > self.config.max_body_bytes:
                 await self._send_json(conn, writer, 413, {"error": "payload_too_large"}, close=True)
+                if not is_tls and writer.can_write_eof():
+                    with contextlib.suppress(Exception):
+                        writer.write_eof()
+                await asyncio.sleep(0.01)
                 return True
 
         stream = session.open_stream()
@@ -1347,6 +1799,10 @@ class RelayServer:
 
             if first_item == ("_body_too_large", None):
                 await self._send_json(conn, writer, 413, {"error": "payload_too_large"}, close=True)
+                if not is_tls and writer.can_write_eof():
+                    with contextlib.suppress(Exception):
+                        writer.write_eof()
+                await asyncio.sleep(0.01)
                 return True
             if first_item == ("_client_disconnected", None):
                 await self._send_stream_cancel(session, stream.stream_id, "client_disconnected")

@@ -41,6 +41,8 @@ from .protocol import (
     hash_secret,
     is_valid_secret_hash,
     is_valid_slug,
+    normalize_base_path,
+    normalize_endpoint_path,
     validate_slug,
     verify_secret_hash,
 )
@@ -104,6 +106,13 @@ class StaticRelayConfig:
     domain: str | None = None
     control_host: str | None = None
     listen: str | None = None
+    base_path: str = ""
+    tunnel_path: str | None = None
+    enroll_path: str | None = None
+    default_slug: str | None = None
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    tls_self_signed: bool = False
     trust_proxy_headers: bool | None = None
     max_streams_per_tunnel: int = DEFAULT_MAX_STREAMS_PER_TUNNEL
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
@@ -321,6 +330,28 @@ class RelayStateStore:
         domain = _normalize_domain(str(data["domain"])) if data.get("domain") else None
         control_host = _normalize_domain(str(data["control_host"])) if data.get("control_host") else None
         listen = str(data["listen"]).strip() if data.get("listen") else None
+        try:
+            base_path = normalize_base_path(str(data["base_path"])) if data.get("base_path") else ""
+            tunnel_path = (
+                normalize_endpoint_path(str(data["tunnel_path"]), default=f"{base_path}/v1/tunnel")
+                if data.get("tunnel_path")
+                else None
+            )
+            enroll_path = (
+                normalize_endpoint_path(str(data["enroll_path"]), default=f"{base_path}/v1/enroll")
+                if data.get("enroll_path")
+                else None
+            )
+            default_slug = validate_slug(str(data["default_slug"]).strip().lower()) if data.get("default_slug") else None
+        except ValueError as exc:
+            raise RelayStateError(f"relay YAML {path} has invalid path/slug setting: {exc}") from None
+
+        tls_cert = str(data["tls_cert"]).strip() if data.get("tls_cert") else None
+        tls_key = str(data["tls_key"]).strip() if data.get("tls_key") else None
+        tls_self_signed = data.get("tls_self_signed", False)
+        if not isinstance(tls_self_signed, bool):
+            raise RelayStateError("tls_self_signed must be a boolean")
+
         trust_proxy_headers: bool | None = None
         if "trust_proxy_headers" in data:
             if not isinstance(data["trust_proxy_headers"], bool):
@@ -341,6 +372,13 @@ class RelayStateStore:
             domain=domain,
             control_host=control_host,
             listen=listen,
+            base_path=base_path,
+            tunnel_path=tunnel_path,
+            enroll_path=enroll_path,
+            default_slug=default_slug,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            tls_self_signed=tls_self_signed,
             trust_proxy_headers=trust_proxy_headers,
             max_streams_per_tunnel=_pos_int("max_streams_per_tunnel", DEFAULT_MAX_STREAMS_PER_TUNNEL),
             max_body_bytes=_pos_int("max_body_bytes", DEFAULT_MAX_BODY_BYTES),

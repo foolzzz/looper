@@ -417,4 +417,15 @@ struct PairingURITests {
         )
         #expect(txtOnly.suggestedURL?.absoluteString == "http://192.168.1.88:8767")
     }
+
+    @Test("ServerProfile.endpointURL preserves custom base path prefixes and splits query parameters")
+    func endpointURLPreservesCustomPathAndQuery() {
+        let baseNoSlash = URL(string: "https://gateway.example.com/_apps/looper-relay/s/studio-mac")!
+        let pingURL = ServerProfile.endpointURL(baseURL: baseNoSlash, path: "/api/mobile/ping")
+        #expect(pingURL.absoluteString == "https://gateway.example.com/_apps/looper-relay/s/studio-mac/api/mobile/ping")
+
+        let baseWithSlash = URL(string: "https://gateway.example.com/_apps/looper-relay/s/studio-mac/")!
+        let sseURL = ServerProfile.endpointURL(baseURL: baseWithSlash, path: "/api/mobile/events?cursor=42&limit=10")
+        #expect(sseURL.absoluteString == "https://gateway.example.com/_apps/looper-relay/s/studio-mac/api/mobile/events?cursor=42&limit=10")
+    }
 }

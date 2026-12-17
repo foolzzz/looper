@@ -788,7 +788,7 @@ class AgentHTTPServer:
                             writer.close()
                             return
                         device, reject_reason = await db_mobile_devices.lookup_device_token(
-                            credential or "",
+                            mobile_auth.device_token(headers) or "",
                             ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host),
                         )
                         if device is None:
@@ -1833,7 +1833,7 @@ class AgentHTTPServer:
             )
             if transport_reason is not None:
                 return None, False, (HTTP_403, self._mobile_transport_error_payload(transport_reason))
-            token = operator_auth.bearer(headers) or ""
+            token = mobile_auth.device_token(headers) or ""
             device, reason = await db_mobile_devices.lookup_device_token(
                 token, ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host)
             )

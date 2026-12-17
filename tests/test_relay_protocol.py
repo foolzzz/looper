@@ -435,3 +435,81 @@ def test_cli_relay_admin_subcommands(tmp_path: Path, capsys: pytest.CaptureFixtu
         == 2
     )
     assert "loopback" in capsys.readouterr().err
+
+
+def test_http_envelope_codecs_and_path_normalization() -> None:
+    from looper.relay.client import _build_enroll_url, normalize_relay_transport
+    from looper.relay.protocol import (
+        DATA_KIND_RES_BODY,
+        HEADER_DEVICE_TOKEN,
+        HEADER_RELAY_GENERATION,
+        HEADER_RELAY_TOKEN,
+        decode_http_envelope,
+        encode_http_control_envelope,
+        encode_http_data_envelope,
+        make_res_head,
+        normalize_base_path,
+        normalize_endpoint_path,
+        sanitize_request_headers,
+    )
+
+    ctrl = make_res_head(stream_id=7, status=200, headers=[("content-type", "text/event-stream")])
+    encoded_ctrl = encode_http_control_envelope(ctrl)
+    kind, decoded_ctrl = decode_http_envelope(encoded_ctrl)
+    assert kind == "control"
+    assert decoded_ctrl["type"] == "res_head"
+    assert decoded_ctrl["stream_id"] == 7
+
+    raw_bytes = b"\x00\x01binary-chunk\xff"
+    encoded_data = encode_http_data_envelope(DATA_KIND_RES_BODY, 7, raw_bytes, eos=True)
+    dkind, df = decode_http_envelope(encoded_data)
+    assert dkind == "data"
+    assert df.kind == DATA_KIND_RES_BODY
+    assert df.stream_id == 7
+    assert df.eos is True
+    assert df.payload == raw_bytes
+
+    with pytest.raises(ProtocolError):
+        decode_http_envelope('{"f":"b","k":2,"s":1,"e":false,"p":"not-valid-base64!!!"}')
+
+    assert normalize_base_path(None) == ""
+    assert normalize_base_path("/") == ""
+    assert normalize_base_path("/_apps/looper-relay/") == "/_apps/looper-relay"
+    for bad in ("relative/path", "/a//b", "/a/../b", "/a?b=1", "/a#frag"):
+        with pytest.raises(ValueError):
+            normalize_base_path(bad)
+    assert normalize_endpoint_path(None, default="/custom/v1/tunnel") == "/custom/v1/tunnel"
+    assert normalize_endpoint_path("/my/tunnel/", default="/v1/tunnel") == "/my/tunnel"
+
+    # _build_enroll_url preserves custom path prefixes
+    assert _build_enroll_url("wss://gateway.example.test/_apps/relay/v1/tunnel") == "https://gateway.example.test/_apps/relay/v1/enroll"
+    assert _build_enroll_url("https://gateway.example.test/_apps/relay") == "https://gateway.example.test/_apps/relay/v1/enroll"
+    assert _build_enroll_url("https://gateway.example.test/_apps/relay/custom/tunnel") == "https://gateway.example.test/_apps/relay/custom/enroll"
+    assert _build_enroll_url("https://gateway.example.test") == "https://gateway.example.test/v1/enroll"
+
+    assert normalize_relay_transport("auto") == "auto"
+    assert normalize_relay_transport("wss") == "ws"
+    assert normalize_relay_transport("https") == "https"
+    assert normalize_relay_transport("http") == "https"
+    with pytest.raises(ValueError):
+        normalize_relay_transport("quic")
+
+    # sanitize_request_headers strips relay-internal headers while preserving X-Looper-Device-Token
+    cleaned = dict(
+        (k.lower(), v)
+        for k, v in sanitize_request_headers(
+            [
+                (HEADER_RELAY_TOKEN, "looper_rly_secret"),
+                (HEADER_RELAY_GENERATION, "3"),
+                (HEADER_DEVICE_TOKEN, "looper_dev_abc"),
+                ("Authorization", "Bearer gw_token"),
+            ],
+            forwarded_proto="https",
+            forwarded_for="203.0.113.9",
+            forwarded_host="gateway.example.test",
+        )
+    )
+    assert HEADER_RELAY_TOKEN not in cleaned
+    assert HEADER_RELAY_GENERATION not in cleaned
+    assert cleaned[HEADER_DEVICE_TOKEN] == "looper_dev_abc"
+    assert cleaned["authorization"] == "Bearer gw_token"
