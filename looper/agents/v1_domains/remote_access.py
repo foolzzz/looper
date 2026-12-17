@@ -47,7 +47,10 @@ RELAY_STATUS = _object(
         "url": _STR,
         "slug": _STR,
         "public_url": _STR,
+        "transport": {"type": "string", "enum": ["auto", "ws", "https"]},
+        "active_transport": {"type": ["string", "null"], "enum": ["ws", "https", None]},
         "has_token": _BOOL,
+        "has_extra_headers": _BOOL,
         "connected_since": _NULL_STR,
         "active_streams": _INT,
         "reconnect_count": _INT,
@@ -55,6 +58,12 @@ RELAY_STATUS = _object(
     },
     closed=True,
 )
+
+EXTRA_HEADERS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": {"type": "string", "maxLength": 4096},
+    "maxProperties": 32,
+}
 
 REMOTE_ACCESS_STATUS = _object(
     {
@@ -120,6 +129,8 @@ OPERATIONS = (
                 "slug": {"type": "string", "maxLength": 64},
                 "token": {"type": "string", "maxLength": 256},
                 "public_url": {"type": "string", "maxLength": 512},
+                "transport": {"type": "string", "enum": ["auto", "ws", "https"]},
+                "extra_headers": EXTRA_HEADERS_SCHEMA,
             },
             [],
             closed=True,
@@ -143,6 +154,8 @@ OPERATIONS = (
                 "relay_url": {"type": "string", "minLength": 1, "maxLength": 512},
                 "slug": {"type": "string", "minLength": 1, "maxLength": 64},
                 "join_secret": {"type": "string", "minLength": 1, "maxLength": 256},
+                "transport": {"type": "string", "enum": ["auto", "ws", "https"]},
+                "extra_headers": EXTRA_HEADERS_SCHEMA,
             },
             ["relay_url", "slug", "join_secret"],
             closed=True,
@@ -200,6 +213,8 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 slug=arguments.get("slug"),
                 token=arguments.get("token"),
                 public_url=arguments.get("public_url"),
+                transport=arguments.get("transport"),
+                extra_headers=arguments.get("extra_headers"),
             )
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
@@ -211,6 +226,8 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 relay_url=arguments["relay_url"],
                 slug=arguments["slug"],
                 join_secret=arguments["join_secret"],
+                transport=arguments.get("transport"),
+                extra_headers=arguments.get("extra_headers"),
             )
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None

@@ -1624,12 +1624,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     }
 
     private func endpointURL(baseURL: URL, path: String) -> URL {
-        let trimmed = path.hasPrefix("/") ? path : "/\(path)"
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            return baseURL.appendingPathComponent(trimmed)
-        }
-        components.path = components.path + trimmed
-        return components.url ?? baseURL.appendingPathComponent(trimmed)
+        ServerProfile.endpointURL(baseURL: baseURL, path: path)
     }
 
     // MARK: - SSE Reply Mapping

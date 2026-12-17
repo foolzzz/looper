@@ -2536,10 +2536,14 @@ class PlannerAgent:
             # error notice from the state the update actually committed. A gate already closed gets neither
             # an update nor a thread notice.
             failed_at = datetime.now(timezone.utc)
+            non_retryable_env = (
+                exc.failure is not None
+                and exc.failure.cls is failures.FailureClass.ENVIRONMENT
+            )
 
             def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
                 count = int(updated_row.get("failures") or 1)
-                if count <= len(GATE_RETRY_WAIT_SEC):
+                if not non_retryable_env and count <= len(GATE_RETRY_WAIT_SEC):
                     again = (f"it tries again in {max(1, round(GATE_RETRY_WAIT_SEC[count - 1] / 60))} min, "
                              "and your next message sends it again too.")
                 else:
@@ -2565,6 +2569,7 @@ class PlannerAgent:
                     step.gate = Gate.from_row(persisted)
                 return
             step.gate = Gate.from_row(updated)
+            step.gate.auto_retry = not non_retryable_env
             await self._activity("error", f"Planner could not take the messages in gate {step.label} "
                                           f"(failure {step.gate.failures}): {exc}"[:500],
                                  category=db_activity.ActivityCategory.PROGRESS)

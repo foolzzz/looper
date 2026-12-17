@@ -169,10 +169,26 @@ def is_private_lan_ip(host: str | None) -> bool:
     return any(addr in net for net in _PRIVATE_LAN_NETWORKS if addr.version == net.version)
 
 
-def is_device_bearer(headers: Mapping[str, str]) -> bool:
-    """True when ``Authorization: Bearer`` presents a ``looper_dev_`` token."""
+DEVICE_TOKEN_HEADER = "x-looper-device-token"
+
+
+def device_token(headers: Mapping[str, str]) -> str | None:
+    """Return a ``looper_dev_`` device token from ``X-Looper-Device-Token`` or ``Authorization: Bearer``.
+
+    Strictly accepts ``looper_dev_`` tokens only; never extracts operator or API-client credentials.
+    """
+    alt = (headers.get(DEVICE_TOKEN_HEADER) or "").strip()
+    if alt and alt.startswith(DEVICE_TOKEN_PREFIX):
+        return alt
     token = operator_auth.bearer(headers)
-    return bool(token and token.startswith(DEVICE_TOKEN_PREFIX))
+    if token and token.startswith(DEVICE_TOKEN_PREFIX):
+        return token
+    return None
+
+
+def is_device_bearer(headers: Mapping[str, str]) -> bool:
+    """True when request headers present a ``looper_dev_`` device token."""
+    return device_token(headers) is not None
 
 
 def _forwarded_proto(headers: Mapping[str, str]) -> str | None:

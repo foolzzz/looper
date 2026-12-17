@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import ssl
 import sys
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from .protocol import (
     DEFAULT_STREAM_WINDOW_BYTES,
     generate_relay_token,
     hash_secret,
+    normalize_base_path,
+    normalize_endpoint_path,
     validate_slug,
 )
 from .server import RelayServer, RelayServerConfig
@@ -49,12 +52,49 @@ def _default_data_dir() -> Path:
     return Path.home() / ".looper" / "relay"
 
 
-def _format_join_command(*, domain: str | None, control_host: str | None, slug: str, join_secret: str) -> str:
+def _format_join_command(
+    *,
+    domain: str | None,
+    control_host: str | None,
+    slug: str,
+    join_secret: str,
+    base_path: str = "",
+    tunnel_path: str | None = None,
+) -> str:
     host = control_host or (f"relay.{domain}" if domain else "relay.<your-domain>")
+    norm_base = normalize_base_path(base_path)
+    t_path = normalize_endpoint_path(tunnel_path, default=f"{norm_base}/v1/tunnel")
     return (
-        f"loopercli remote-access relay-join wss://{host}/v1/tunnel "
+        f"loopercli remote-access relay-join wss://{host}{t_path} "
         f"--slug {slug} --join-secret {join_secret}"
     )
+
+
+def _build_relay_ssl_context(
+    *,
+    tls_cert: str | None,
+    tls_key: str | None,
+    tls_self_signed: bool,
+    state_root: Path,
+) -> ssl.SSLContext | None:
+    if tls_self_signed and (tls_cert or tls_key):
+        raise ValueError("--tls-self-signed cannot be combined with --tls-cert / --tls-key")
+    if bool(tls_cert) != bool(tls_key):
+        raise ValueError("--tls-cert and --tls-key must be provided together")
+    if tls_cert and tls_key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        except (OSError, ssl.SSLError) as exc:
+            raise ValueError(f"failed to load relay TLS certificate/key: {exc}") from None
+        return ctx
+    if tls_self_signed:
+        from ..agents import direct_tls
+
+        tls_cfg = direct_tls.prepare_tls(runtime_root=state_root, tls_self_signed=True)
+        return tls_cfg.ssl_context
+    return None
 
 
 def _open_store_for_admin(args: argparse.Namespace, *, create_if_missing: bool = False) -> RelayStateStore:
@@ -92,16 +132,42 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             )
             static_cfg = None
 
+        control_host = args.control_host or (static_cfg.control_host if static_cfg else None) or ""
         domain = (
             args.domain
             or os.environ.get("RELAY_DOMAIN", "").strip()
             or (static_cfg.domain if static_cfg else None)
+            or control_host
         )
         if not domain:
-            print("error: --domain (or RELAY_DOMAIN env var / relay.yaml domain) is required", file=sys.stderr)
+            print("error: --domain (or --control-host / RELAY_DOMAIN env / relay.yaml domain) is required", file=sys.stderr)
             return 2
 
-        control_host = args.control_host or (static_cfg.control_host if static_cfg else None) or ""
+        base_path_raw = (
+            getattr(args, "base_path", None)
+            or os.environ.get("RELAY_BASE_PATH", "").strip()
+            or (static_cfg.base_path if static_cfg else "")
+        )
+        base_path = normalize_base_path(base_path_raw)
+        tunnel_path = getattr(args, "tunnel_path", None) or (static_cfg.tunnel_path if static_cfg else None) or ""
+        enroll_path = getattr(args, "enroll_path", None) or (static_cfg.enroll_path if static_cfg else None) or ""
+        default_slug = (
+            getattr(args, "default_slug", None)
+            or os.environ.get("RELAY_DEFAULT_SLUG", "").strip()
+            or (static_cfg.default_slug if static_cfg else None)
+            or None
+        )
+        tls_cert = getattr(args, "tls_cert", None) or (static_cfg.tls_cert if static_cfg else None)
+        tls_key = getattr(args, "tls_key", None) or (static_cfg.tls_key if static_cfg else None)
+        tls_self_signed = bool(getattr(args, "tls_self_signed", False) or (static_cfg.tls_self_signed if static_cfg else False))
+        state_root = Path(args.data_dir) if args.data_dir else (Path(args.config).parent if args.config else _default_data_dir())
+        ssl_context = _build_relay_ssl_context(
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            tls_self_signed=tls_self_signed,
+            state_root=state_root,
+        )
+
         listen_spec = args.listen or (static_cfg.listen if static_cfg else None) or "127.0.0.1:8080"
         listen_host, listen_port = _parse_listen(listen_spec)
 
@@ -119,6 +185,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             control_host=control_host,
             listen_host=listen_host,
             listen_port=listen_port,
+            base_path=base_path,
+            tunnel_path=tunnel_path,
+            enroll_path=enroll_path,
+            default_slug=default_slug,
+            ssl_context=ssl_context,
             trust_proxy_headers=trust_proxy,
             allow_insecure_http=bool(args.allow_insecure_http),
             max_streams_per_tunnel=max_streams,
@@ -136,6 +207,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             control_host=cfg.control_host,
             slug="<your-slug>",
             join_secret=initial_secret,
+            base_path=cfg.base_path,
+            tunnel_path=cfg.tunnel_path,
         )
         print(
             "\n".join([
@@ -216,7 +289,16 @@ def _cmd_rotate_join_secret(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     domain = args.domain or os.environ.get("RELAY_DOMAIN", "").strip() or None
-    cmd = _format_join_command(domain=domain, control_host=None, slug="<your-slug>", join_secret=new_secret)
+    base_path = getattr(args, "base_path", None) or os.environ.get("RELAY_BASE_PATH", "").strip() or ""
+    tunnel_path = getattr(args, "tunnel_path", None)
+    cmd = _format_join_command(
+        domain=domain,
+        control_host=None,
+        slug="<your-slug>",
+        join_secret=new_secret,
+        base_path=base_path,
+        tunnel_path=tunnel_path,
+    )
     if args.json:
         print(json.dumps({"ok": True, "join_secret": new_secret, "join_command": cmd}, indent=2))
     else:
@@ -237,6 +319,9 @@ def _cmd_join_command(args: argparse.Namespace) -> int:
         return 1
 
     domain = args.domain or os.environ.get("RELAY_DOMAIN", "").strip() or None
+    control_host = getattr(args, "control_host", None)
+    base_path = getattr(args, "base_path", None) or os.environ.get("RELAY_BASE_PATH", "").strip() or ""
+    tunnel_path = getattr(args, "tunnel_path", None)
     slug = (args.slug or "<your-slug>").strip()
     if args.rotate:
         secret = state.rotate_join_secret()
@@ -250,7 +335,14 @@ def _cmd_join_command(args: argparse.Namespace) -> int:
             secret = "<JOIN_SECRET>"
             secret_source = "placeholder"
 
-    cmd = _format_join_command(domain=domain, control_host=None, slug=slug, join_secret=secret)
+    cmd = _format_join_command(
+        domain=domain,
+        control_host=control_host,
+        slug=slug,
+        join_secret=secret,
+        base_path=base_path,
+        tunnel_path=tunnel_path,
+    )
     if args.json:
         print(json.dumps({"join_command": cmd, "secret_source": secret_source}, indent=2))
     else:

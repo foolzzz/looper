@@ -727,12 +727,28 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Equatable, Hashabl
     }
 
     /// Convenience for building an endpoint URL under any validated server `baseURL`.
+    /// Preserves custom base path prefixes (e.g. `/apps/relay/s/mac`) without double slashes
+    /// and cleanly splits optional `?query` suffixes passed inside `path`.
     public static func endpointURL(baseURL: URL, path: String) -> URL {
-        let trimmed = path.hasPrefix("/") ? path : "/\(path)"
+        let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let rawPath = String(parts[0])
+        let trimmed = rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)"
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             return baseURL.appendingPathComponent(trimmed)
         }
-        components.path = components.path + trimmed
+        var basePath = components.path
+        while basePath.hasSuffix("/") {
+            basePath.removeLast()
+        }
+        components.path = basePath + trimmed
+        if parts.count == 2 {
+            let querySuffix = String(parts[1])
+            if let existing = components.percentEncodedQuery, !existing.isEmpty {
+                components.percentEncodedQuery = "\(existing)&\(querySuffix)"
+            } else {
+                components.percentEncodedQuery = querySuffix
+            }
+        }
         return components.url ?? baseURL.appendingPathComponent(trimmed)
     }
 

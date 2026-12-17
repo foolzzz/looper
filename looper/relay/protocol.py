@@ -10,6 +10,8 @@ Frame layout:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -69,6 +71,15 @@ RESERVED_SLUGS = frozenset({"relay", "www", "api", "admin", "status", "health"})
 RELAY_TOKEN_PREFIX = "looper_rly_"
 JOIN_SECRET_PREFIX = "looper_join_"
 _SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# Gateway-safe Looper Relay & Mobile custom headers (lowercased)
+HEADER_RELAY_TOKEN = "x-looper-relay-token"
+HEADER_RELAY_GENERATION = "x-looper-relay-generation"
+HEADER_DEVICE_TOKEN = "x-looper-device-token"
+RELAY_INTERNAL_HEADERS = frozenset({
+    HEADER_RELAY_TOKEN,
+    HEADER_RELAY_GENERATION,
+})
 
 # RFC 9110 §7.6.1 hop-by-hop headers (lowercased)
 HOP_BY_HOP_HEADERS = frozenset({
@@ -325,6 +336,113 @@ def decode_data_frame(raw: bytes | bytearray | memoryview) -> DataFrame:
     return DataFrame(kind=kind, flags=flags, stream_id=stream_id, payload=payload)
 
 
+def encode_http_control_envelope(frame: Mapping[str, Any]) -> str:
+    """Validate and encode a control frame into a single-line JSON envelope for HTTP/SSE tunnels."""
+    # Reuse encode_control validation rules.
+    encode_control(frame)
+    return json.dumps({"f": "c", "d": dict(frame)}, separators=(",", ":"), ensure_ascii=True)
+
+
+def encode_http_data_envelope(
+    kind: int,
+    stream_id: int,
+    payload: bytes | bytearray | memoryview,
+    *,
+    eos: bool = False,
+) -> str:
+    """Validate and encode a binary data frame into a single-line JSON envelope for HTTP/SSE tunnels."""
+    if kind not in _VALID_DATA_KINDS:
+        raise ProtocolError(f"invalid data frame kind: {kind!r}")
+    sid = _validate_stream_id(stream_id)
+    body = bytes(payload)
+    if len(body) > MAX_DATA_CHUNK_BYTES:
+        raise ProtocolError(f"data frame payload {len(body)} exceeds max {MAX_DATA_CHUNK_BYTES} bytes")
+    b64 = base64.b64encode(body).decode("ascii")
+    return json.dumps(
+        {"f": "b", "k": kind, "s": sid, "e": bool(eos), "p": b64},
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
+
+def decode_http_envelope(raw: str | bytes) -> tuple[str, dict[str, Any] | DataFrame]:
+    """Decode and validate an HTTP/SSE tunnel JSON envelope into ``('control', dict)`` or ``('data', DataFrame)``."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProtocolError(f"HTTP tunnel envelope is not valid UTF-8: {exc}") from None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise ProtocolError(f"HTTP tunnel envelope must be str or bytes, got {type(raw).__name__}")
+    if len(text) > MAX_DATA_CHUNK_BYTES * 2 + 4096:
+        raise ProtocolError("HTTP tunnel envelope exceeds maximum allowed size")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ProtocolError(f"invalid HTTP tunnel envelope JSON: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ProtocolError("HTTP tunnel envelope must be a JSON object")
+    fmt = parsed.get("f")
+    if fmt == "c":
+        ctrl_raw = parsed.get("d")
+        if not isinstance(ctrl_raw, dict):
+            raise ProtocolError("HTTP control envelope missing object field 'd'")
+        return "control", decode_control(json.dumps(ctrl_raw, separators=(",", ":"), ensure_ascii=True))
+    if fmt == "b":
+        kind = parsed.get("k")
+        if isinstance(kind, bool) or not isinstance(kind, int) or kind not in _VALID_DATA_KINDS:
+            raise ProtocolError(f"invalid HTTP data envelope kind: {kind!r}")
+        sid = _validate_stream_id(parsed.get("s"))
+        eos = parsed.get("e", False)
+        if not isinstance(eos, bool):
+            raise ProtocolError("HTTP data envelope field 'e' must be a boolean")
+        p_b64 = parsed.get("p", "")
+        if not isinstance(p_b64, str):
+            raise ProtocolError("HTTP data envelope field 'p' must be a base64 string")
+        try:
+            payload = base64.b64decode(p_b64.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+            raise ProtocolError(f"invalid base64 payload in HTTP data envelope: {exc}") from None
+        if len(payload) > MAX_DATA_CHUNK_BYTES:
+            raise ProtocolError(f"data frame payload {len(payload)} exceeds max {MAX_DATA_CHUNK_BYTES} bytes")
+        flags = DATA_FLAG_EOS if eos else 0
+        return "data", DataFrame(kind=kind, flags=flags, stream_id=sid, payload=payload)
+    raise ProtocolError(f"unknown HTTP tunnel envelope format: {fmt!r}")
+
+
+def normalize_base_path(raw: str | None) -> str:
+    """Normalize an optional Relay base path prefix into ``''`` or ``'/segment[/segment...]'``."""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text or text == "/":
+        return ""
+    if not text.startswith("/"):
+        raise ValueError(f"base_path must start with '/', got {raw!r}")
+    if any(ch in text for ch in ("?", "#", "\\")) or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError(f"base_path contains invalid characters: {raw!r}")
+    cleaned = text.rstrip("/")
+    if not cleaned:
+        return ""
+    if "//" in cleaned:
+        raise ValueError(f"base_path must not contain empty segments ('//'): {raw!r}")
+    parts = cleaned.split("/")[1:]
+    if any(part in (".", "..") for part in parts):
+        raise ValueError(f"base_path must not contain dot segments: {raw!r}")
+    return cleaned
+
+
+def normalize_endpoint_path(raw: str | None, *, default: str) -> str:
+    """Normalize a custom Relay control endpoint path (e.g. ``/custom/tunnel``)."""
+    candidate = default if (raw is None or not str(raw).strip()) else raw
+    norm = normalize_base_path(candidate)
+    if not norm:
+        raise ValueError(f"endpoint path must be a non-root path, got {raw!r}")
+    return norm
+
+
 def validate_slug(slug: str) -> str:
     """Validate a relay tunnel slug against DNS-label and reserved-name rules."""
     if not isinstance(slug, str) or not slug:
@@ -388,7 +506,7 @@ def sanitize_request_headers(
     in ``X-Forwarded-Host``.
     """
     cleaned = strip_hop_by_hop_headers(headers)
-    drop = set(UNTRUSTED_FORWARDING_HEADERS)
+    drop = set(UNTRUSTED_FORWARDING_HEADERS) | set(RELAY_INTERNAL_HEADERS)
     if strip_host:
         drop.add("host")
     result = [(k, v) for k, v in cleaned if k.lower() not in drop]

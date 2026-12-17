@@ -556,8 +556,15 @@ def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
 
     serve_cmd = sub.add_parser("serve", allow_abbrev=False, help="Run the HTTP/1.1 + WebSocket relay server.")
     serve_cmd.add_argument("--domain", help="Base domain for <slug>.<domain> (or RELAY_DOMAIN env / relay.yaml).")
-    serve_cmd.add_argument("--control-host", help="Control-plane host (default: relay.<domain>).")
+    serve_cmd.add_argument("--control-host", help="Control-plane host (default: relay.<domain>; may equal --domain for single-host routing).")
+    serve_cmd.add_argument("--base-path", help="Optional custom URL path prefix, e.g. /relay (or RELAY_BASE_PATH env).")
+    serve_cmd.add_argument("--tunnel-path", help="Optional custom tunnel endpoint path (default: <base-path>/v1/tunnel).")
+    serve_cmd.add_argument("--enroll-path", help="Optional custom enroll endpoint path (default: <base-path>/v1/enroll).")
+    serve_cmd.add_argument("--default-slug", help="Optional default slug for single-host data routing under <base-path>/* (or RELAY_DEFAULT_SLUG env).")
     serve_cmd.add_argument("--listen", help="Bind HOST:PORT (default: 127.0.0.1:8080).")
+    serve_cmd.add_argument("--tls-cert", help="Path to TLS certificate PEM file for direct HTTPS/WSS termination.")
+    serve_cmd.add_argument("--tls-key", help="Path to TLS private key PEM file (must be paired with --tls-cert).")
+    serve_cmd.add_argument("--tls-self-signed", action="store_true", help="Generate/load a persistent self-signed TLS certificate for direct HTTPS/WSS termination.")
     serve_cmd.add_argument("--data-dir", help="Directory for zero-config relay-state.json (volume mode).")
     serve_cmd.add_argument("--config", help="Path to read-only declarative relay.yaml (static mode).")
     serve_cmd.add_argument(
@@ -600,6 +607,8 @@ def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
     )
     rotate_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
     rotate_cmd.add_argument("--domain", help="Relay domain for formatting the printed join command.")
+    rotate_cmd.add_argument("--base-path", help="Optional custom URL path prefix for formatting the printed join command.")
+    rotate_cmd.add_argument("--tunnel-path", help="Optional custom tunnel endpoint path for formatting the printed join command.")
     rotate_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
 
     join_cmd = sub.add_parser(
@@ -609,6 +618,9 @@ def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
     )
     join_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
     join_cmd.add_argument("--domain", help="Relay domain (default: RELAY_DOMAIN env).")
+    join_cmd.add_argument("--control-host", help="Optional control host (default: relay.<domain>).")
+    join_cmd.add_argument("--base-path", help="Optional custom URL path prefix (default: RELAY_BASE_PATH env).")
+    join_cmd.add_argument("--tunnel-path", help="Optional custom tunnel endpoint path.")
     join_cmd.add_argument("--slug", default="<your-slug>", help="Slug placeholder or target slug.")
     join_cmd.add_argument(
         "--rotate",

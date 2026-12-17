@@ -22,7 +22,13 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from ..relay.client import RelayClient, RelayClientConfig, RelayEnrollError, enroll_remote
+from ..relay.client import (
+    RelayClient,
+    RelayClientConfig,
+    RelayEnrollError,
+    enroll_remote,
+    normalize_relay_transport,
+)
 from ..relay.protocol import validate_slug
 from . import direct_tls
 from .bonjour import BonjourBroadcaster
@@ -33,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 CONFIG_FILE_NAME = "remote-access.json"
 RELAY_TOKEN_FILE_NAME = "relay-token"
+RELAY_HEADERS_FILE_NAME = "relay-headers.json"
 RELAY_DISCONNECT_WARN_SECONDS = 120.0
 
 PairingMode = Literal["both", "direct", "relay"]
@@ -79,8 +86,18 @@ def _validate_http_url(raw: str, *, field_name: str = "public_url") -> str:
     return url
 
 
+def _extract_relay_base_path(raw_path: str) -> str:
+    clean = (raw_path or "").rstrip("/")
+    for suffix in ("/v1/tunnel", "/v1/enroll", "/tunnel", "/enroll"):
+        if clean == suffix:
+            return ""
+        if clean.endswith(suffix):
+            return clean[: -len(suffix)]
+    return clean
+
+
 def normalize_relay_ws_url(raw: str) -> str:
-    """Normalize a user-supplied relay URL (http(s) or ws(s)) into ``ws(s)://<netloc>/v1/tunnel``."""
+    """Normalize a user-supplied relay URL (http(s) or ws(s)) into ``ws(s)://<netloc><path>``."""
     value = raw.strip()
     if not value:
         return ""
@@ -89,8 +106,37 @@ def normalize_relay_ws_url(raw: str) -> str:
     scheme = scheme_map.get(parsed.scheme.lower())
     if scheme is None or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"relay url must be a valid wss://, ws://, https://, or http:// URL, got {raw!r}")
-    path = parsed.path if parsed.path and parsed.path != "/" else "/v1/tunnel"
+    cleaned_path = parsed.path.rstrip("/") if parsed.path else ""
+    if not cleaned_path:
+        path = "/v1/tunnel"
+    elif cleaned_path == "/v1/enroll" or cleaned_path.endswith("/v1/enroll"):
+        path = cleaned_path[: -len("/v1/enroll")] + "/v1/tunnel"
+    elif cleaned_path == "/enroll" or cleaned_path.endswith("/enroll"):
+        path = cleaned_path[: -len("/enroll")] + "/tunnel"
+    else:
+        path = cleaned_path
     return urllib.parse.urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _validate_extra_headers(raw: Mapping[str, Any] | None) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("extra_headers must be a mapping of header names to strings")
+    cleaned: dict[str, str] = {}
+    if len(raw) > 32:
+        raise ValueError("extra_headers supports at most 32 headers")
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("extra_headers keys and values must be strings")
+        name = k.strip()
+        val = v.strip()
+        if not name or any(ch in name for ch in ("\r", "\n", ":", " ")):
+            raise ValueError(f"invalid header name: {k!r}")
+        if any(ch in val for ch in ("\r", "\n")):
+            raise ValueError(f"invalid header value for {name!r}")
+        cleaned[name] = val
+    return cleaned
 
 
 def _is_unspecified_bind(host: str) -> bool:
@@ -138,17 +184,19 @@ class RemoteAccessController:
         self._direct_public_url: str = ""
         self._direct_bonjour_enabled: bool = False
 
-        # Persisted relay settings (non-secret; token lives separately in relay-token)
+        # Persisted relay settings (non-secret; token & headers live separately in 0600 files)
         self._relay_enabled: bool = False
         self._relay_url: str = ""
         self._relay_slug: str = ""
         self._relay_public_url: str = ""
+        self._relay_transport: str = "auto"
         self._relay_token: str = ""
 
         # Runtime relay client + optional test/dev overrides
         self._relay_client: RelayClient | None = None
         self._relay_connect_host: str | None = None
         self._relay_connect_port: int | None = None
+        self._relay_verify: bool | ssl.SSLContext = True
         self._relay_extra_headers: dict[str, str] = {}
         self._relay_disconnected_since: float | None = None
         self._extra_public_hosts: set[str] = set()
@@ -164,6 +212,10 @@ class RemoteAccessController:
     @property
     def relay_token_path(self) -> Path | None:
         return (self._runtime_root / RELAY_TOKEN_FILE_NAME) if self._runtime_root is not None else None
+
+    @property
+    def relay_headers_path(self) -> Path | None:
+        return (self._runtime_root / RELAY_HEADERS_FILE_NAME) if self._runtime_root is not None else None
 
     @property
     def allow_private_lan_http(self) -> bool:
@@ -202,6 +254,10 @@ class RemoteAccessController:
                         self._relay_url = str(relay.get("url") or "").strip()
                         self._relay_slug = str(relay.get("slug") or "").strip().lower()
                         self._relay_public_url = str(relay.get("public_url") or "").strip().rstrip("/")
+                        try:
+                            self._relay_transport = normalize_relay_transport(relay.get("transport"))
+                        except ValueError:
+                            self._relay_transport = "auto"
             except Exception as exc:
                 logger.warning("remote_access_config_load_failed path=%s error=%s", cfg_path, exc)
 
@@ -211,6 +267,15 @@ class RemoteAccessController:
                 self._relay_token = tok_path.read_text(encoding="utf-8").strip()
             except OSError as exc:
                 logger.warning("relay_token_load_failed path=%s error=%s", tok_path, exc)
+
+        hdr_path = self.relay_headers_path
+        if hdr_path is not None and hdr_path.is_file():
+            try:
+                raw_hdrs = json.loads(hdr_path.read_text(encoding="utf-8"))
+                if isinstance(raw_hdrs, dict):
+                    self._relay_extra_headers = _validate_extra_headers(raw_hdrs)
+            except Exception as exc:
+                logger.warning("relay_headers_load_failed path=%s error=%s", hdr_path, exc)
 
     def _save_config_to_disk(self) -> None:
         cfg_path = self.config_path
@@ -227,6 +292,7 @@ class RemoteAccessController:
                 "url": self._relay_url,
                 "slug": self._relay_slug,
                 "public_url": self._relay_public_url,
+                "transport": self._relay_transport,
             },
         }
         _write_atomic_0600(cfg_path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -237,6 +303,17 @@ class RemoteAccessController:
         if tok_path is None:
             return
         _write_atomic_0600(tok_path, (self._relay_token + "\n").encode("utf-8"))
+
+    def _save_relay_headers_to_disk(self, headers: dict[str, str]) -> None:
+        self._relay_extra_headers = dict(headers)
+        hdr_path = self.relay_headers_path
+        if hdr_path is None:
+            return
+        if not headers:
+            with contextlib.suppress(FileNotFoundError):
+                hdr_path.unlink()
+            return
+        _write_atomic_0600(hdr_path, (json.dumps(headers, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
     def update_listener(
         self,
@@ -351,6 +428,8 @@ class RemoteAccessController:
             local_port=local_port,
             local_scheme=local_scheme,
             local_verify=local_verify,
+            relay_verify=self._relay_verify,
+            transport=self._relay_transport,
             public_url=self._relay_public_url or None,
             connect_host=self._relay_connect_host,
             connect_port=self._relay_connect_port,
@@ -459,7 +538,10 @@ class RemoteAccessController:
                 "url": self._relay_url,
                 "slug": self._relay_slug,
                 "public_url": self._relay_public_url,
+                "transport": self._relay_transport,
+                "active_transport": None,
                 "has_token": bool(self._relay_token),
+                "has_extra_headers": bool(self._relay_extra_headers),
                 "connected_since": None,
                 "active_streams": 0,
                 "reconnect_count": 0,
@@ -472,7 +554,10 @@ class RemoteAccessController:
                 "url": self._relay_url,
                 "slug": self._relay_slug,
                 "public_url": self._relay_public_url,
+                "transport": self._relay_transport,
+                "active_transport": None,
                 "has_token": bool(self._relay_token),
+                "has_extra_headers": bool(self._relay_extra_headers),
                 "connected_since": None,
                 "active_streams": 0,
                 "reconnect_count": 0,
@@ -493,7 +578,10 @@ class RemoteAccessController:
             "url": self._relay_url,
             "slug": self._relay_slug,
             "public_url": pub,
+            "transport": self._relay_transport,
+            "active_transport": snap.get("active_transport"),
             "has_token": bool(self._relay_token),
+            "has_extra_headers": bool(self._relay_extra_headers),
             "connected_since": snap.get("connected_since"),
             "active_streams": int(snap.get("active_streams") or 0),
             "reconnect_count": int(snap.get("reconnect_count") or 0),
@@ -580,8 +668,10 @@ class RemoteAccessController:
         slug: str | None = None,
         token: str | None = None,
         public_url: str | None = None,
+        transport: str | None = None,
         connect_host: str | None = None,
         connect_port: int | None = None,
+        relay_verify: bool | ssl.SSLContext | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Configure and hot-start/stop/reconnect the optional RelayClient without restarting ``looper serve``."""
@@ -592,6 +682,8 @@ class RemoteAccessController:
             new_slug = validate_slug(stripped_slug) if stripped_slug else ""
         new_public_url = _validate_http_url(public_url, field_name="public_url") if public_url is not None else None
         new_token = token.strip() if (token is not None and token.strip()) else None
+        new_transport = normalize_relay_transport(transport) if transport is not None else None
+        new_headers = _validate_extra_headers(extra_headers) if extra_headers is not None else None
 
         async with self._lock:
             next_enabled = self._relay_enabled if enabled is None else bool(enabled)
@@ -599,6 +691,7 @@ class RemoteAccessController:
             next_slug = self._relay_slug if new_slug is None else new_slug
             next_token = new_token if new_token is not None else self._relay_token
             next_public_url = self._relay_public_url if new_public_url is None else new_public_url
+            next_transport = self._relay_transport if new_transport is None else new_transport
 
             if next_enabled:
                 if not next_url:
@@ -613,12 +706,15 @@ class RemoteAccessController:
             self._relay_url = next_url
             self._relay_slug = next_slug
             self._relay_public_url = next_public_url
+            self._relay_transport = next_transport
             if connect_host is not None:
                 self._relay_connect_host = connect_host
             if connect_port is not None:
                 self._relay_connect_port = connect_port
-            if extra_headers is not None:
-                self._relay_extra_headers = dict(extra_headers)
+            if relay_verify is not None:
+                self._relay_verify = relay_verify
+            if new_headers is not None:
+                self._save_relay_headers_to_disk(new_headers)
             if new_token is not None:
                 self._save_relay_token_to_disk(new_token)
             self._save_config_to_disk()
@@ -631,11 +727,13 @@ class RemoteAccessController:
         slug: str,
         join_secret: str,
         *,
+        transport: str | None = None,
         connect_host: str | None = None,
         connect_port: int | None = None,
+        relay_verify: bool | ssl.SSLContext = True,
         extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Self-enroll with a Relay node via ``POST /v1/enroll``, save token ``0600``, and start tunnel."""
+        """Self-enroll with a Relay node via ``POST [<base_path>]/v1/enroll``, save token ``0600``, and start tunnel."""
         clean_url = relay_url.strip()
         if not clean_url:
             raise ValueError("relay_url is required")
@@ -644,42 +742,68 @@ class RemoteAccessController:
         clean_secret = join_secret.strip()
         if not clean_secret:
             raise ValueError("join_secret is required")
+        resolved_transport = normalize_relay_transport(transport) if transport is not None else self._relay_transport
+        validated_headers = _validate_extra_headers(extra_headers) if extra_headers is not None else None
 
         enroll_target = clean_url
         if connect_host is not None and connect_port is not None:
             parsed_in = urllib.parse.urlsplit(clean_url)
             http_scheme = "https" if parsed_in.scheme.lower() in ("https", "wss") else "http"
-            enroll_target = f"{http_scheme}://{_format_host_for_url(connect_host)}:{int(connect_port)}"
-            merged_headers = dict(extra_headers or {})
+            enroll_target = f"{http_scheme}://{_format_host_for_url(connect_host)}:{int(connect_port)}{parsed_in.path}"
+            merged_headers = dict(validated_headers or {})
             if parsed_in.hostname and not any(k.lower() == "host" for k in merged_headers):
                 merged_headers["Host"] = parsed_in.netloc
         else:
-            merged_headers = dict(extra_headers or {})
+            merged_headers = dict(validated_headers or {})
 
         enrolled = await enroll_remote(
             enroll_target,
             validated_slug,
             clean_secret,
             extra_headers=merged_headers or None,
+            verify=relay_verify,
         )
         token = str(enrolled["token"]).strip()
         public_url = str(enrolled.get("public_url") or "").strip().rstrip("/")
 
-        # Choose the tunnel WebSocket URL: preserve explicit ws:// / loopback port for local dev/tests.
+        # Choose the tunnel URL: preserve explicit ws:// / loopback port and custom base paths
+        # (both when the server uses --base-path and when an outer reverse proxy strips the prefix).
         parsed_in = urllib.parse.urlsplit(clean_url)
+        caller_base = _extract_relay_base_path(parsed_in.path)
         server_tunnel = str(enrolled.get("tunnel_url") or "").strip()
-        if parsed_in.scheme.lower() in ("ws", "http"):
-            # Caller explicitly targeted plaintext ws/http (e.g. local relay dev or test): keep ws://
-            # even when the relay server saw a simulated X-Forwarded-Proto: https header.
-            if connect_host is None and is_loopback(parsed_in.hostname or "") and parsed_in.port is not None:
-                tunnel_url = normalized_ws
-            elif server_tunnel:
-                parsed_srv = urllib.parse.urlsplit(normalize_relay_ws_url(server_tunnel))
-                tunnel_url = urllib.parse.urlunsplit(("ws", parsed_srv.netloc, parsed_srv.path, "", ""))
-            else:
-                tunnel_url = normalized_ws
+        if server_tunnel:
+            srv_parsed = urllib.parse.urlsplit(normalize_relay_ws_url(server_tunnel))
+            srv_path = srv_parsed.path or "/v1/tunnel"
         else:
-            tunnel_url = normalize_relay_ws_url(server_tunnel) if server_tunnel else normalized_ws
+            srv_parsed = None
+            srv_path = f"{caller_base}/v1/tunnel" if caller_base else "/v1/tunnel"
+
+        if caller_base and srv_path != caller_base and not srv_path.startswith(f"{caller_base}/"):
+            effective_path = f"{caller_base}{srv_path}"
+        else:
+            effective_path = srv_path
+
+        if parsed_in.scheme.lower() in ("ws", "http"):
+            ws_scheme = "ws"
+            if connect_host is None and is_loopback(parsed_in.hostname or "") and parsed_in.port is not None:
+                netloc = parsed_in.netloc
+            else:
+                netloc = (srv_parsed.netloc if (srv_parsed and srv_parsed.netloc) else parsed_in.netloc)
+        else:
+            ws_scheme = "wss"
+            netloc = (srv_parsed.netloc if (srv_parsed and srv_parsed.netloc) else parsed_in.netloc)
+        tunnel_url = urllib.parse.urlunsplit((ws_scheme, netloc, effective_path, "", ""))
+
+        if public_url and caller_base:
+            pub_parsed = urllib.parse.urlsplit(public_url)
+            if (
+                pub_parsed.netloc == parsed_in.netloc
+                and pub_parsed.path != caller_base
+                and not pub_parsed.path.startswith(f"{caller_base}/")
+            ):
+                public_url = urllib.parse.urlunsplit(
+                    (pub_parsed.scheme, pub_parsed.netloc, f"{caller_base}{pub_parsed.path}", "", "")
+                ).rstrip("/")
 
         return await self.configure_relay(
             enabled=True,
@@ -687,9 +811,11 @@ class RemoteAccessController:
             slug=validated_slug,
             token=token,
             public_url=public_url,
+            transport=resolved_transport,
             connect_host=connect_host,
             connect_port=connect_port,
-            extra_headers=extra_headers,
+            relay_verify=relay_verify,
+            extra_headers=validated_headers,
         )
 
     def build_pairing_uri(
@@ -802,6 +928,7 @@ __all__ = [
     "CONFIG_FILE_NAME",
     "EndpointKind",
     "PairingMode",
+    "RELAY_HEADERS_FILE_NAME",
     "RELAY_TOKEN_FILE_NAME",
     "RemoteAccessController",
     "RelayEnrollError",

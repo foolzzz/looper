@@ -623,3 +623,150 @@ def test_cli_flags_and_loopercli_remote_access_commands() -> None:
     ):
         parsed = cli_parser.parse_args(argv)
         assert parsed.command == "remote-access"
+
+
+def test_gateway_auth_coexistence_and_relay_headers_0600_persistence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Verify X-Looper-Device-Token authenticates looper_dev_ alongside an outer gateway Authorization
+    header, strictly rejects operator-token via X-Looper-Device-Token, and persists relay extra_headers
+    in a 0600 file with zero leak into remote-access.json or status_snapshot()."""
+    from looper.agents.remote_access import RELAY_HEADERS_FILE_NAME
+
+    dev_token = "looper_dev_" + "g" * 40
+    fake_device = {"device_id": "dev-gw1234567890", "scope": "full", "name": "Gateway iPhone"}
+
+    async def fake_lookup(token: str, *, ip_hint: str = "", pool: Any = None) -> tuple[dict[str, Any] | None, str | None]:
+        if token == dev_token:
+            return fake_device, None
+        return None, "invalid"
+
+    monkeypatch.setattr(db_mobile_devices, "lookup_device_token", fake_lookup)
+
+    async def scenario() -> None:
+        host_root = tmp_path / "host"
+        host_root.mkdir()
+        server = _make_server(host_root, host="127.0.0.1")
+        await server.start()
+        try:
+            gw_secret = "Bearer outer_gateway_super_secret_token_999"
+            await server._remote_access.configure_relay(
+                enabled=False,
+                url="https://gateway.example.test/_apps/looper-relay/v1/tunnel",
+                slug="studio-mac",
+                token="looper_rly_secret_tok_1234567890",
+                public_url="https://gateway.example.test/_apps/looper-relay/s/studio-mac",
+                transport="https",
+                extra_headers={"Authorization": gw_secret},
+            )
+            hdr_path = host_root / RELAY_HEADERS_FILE_NAME
+            cfg_path = host_root / CONFIG_FILE_NAME
+            assert hdr_path.is_file()
+            assert stat.S_IMODE(os.stat(hdr_path).st_mode) == 0o600
+            assert gw_secret not in cfg_path.read_text(encoding="utf-8")
+            snap = server._remote_access.status_snapshot()
+            assert gw_secret not in json.dumps(snap)
+            assert snap["relay"]["transport"] == "https"
+            assert snap["relay"]["has_extra_headers"] is True
+
+            # Mobile device authenticates via X-Looper-Device-Token while Authorization holds outer gateway token!
+            st, _, who = await _send(
+                server,
+                "GET /api/v1/whoami",
+                {
+                    "Host": "gateway.example.test",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "203.0.113.88",
+                    "Authorization": gw_secret,
+                    "X-Looper-Device-Token": dev_token,
+                },
+            )
+            assert st == 200, who
+            assert who["status"] == "ok"
+
+            st_ping, _, ping = await _send(
+                server,
+                "GET /api/mobile/ping",
+                {
+                    "Host": "gateway.example.test",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "203.0.113.88",
+                    "Authorization": gw_secret,
+                    "X-Looper-Device-Token": dev_token,
+                },
+            )
+            assert st_ping == 200 and ping["ok"] is True
+
+            # operator-token passed in X-Looper-Device-Token MUST be rejected (401)!
+            st_op, _, _ = await _send(
+                server,
+                "GET /api/v1/whoami",
+                {
+                    "Host": "gateway.example.test",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "203.0.113.88",
+                    "X-Looper-Device-Token": TOKEN,
+                },
+            )
+            assert st_op == 401
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_relay_join_and_configure_relay_with_custom_base_path_url_without_tunnel_suffix(
+    tmp_path: Path,
+) -> None:
+    """Passing a base URL with a custom prefix (without /v1/tunnel) to relay_join() preserves
+    <base_path>/v1/tunnel and connects cleanly in both https and auto modes."""
+
+    async def scenario() -> None:
+        state = RelayStateStore.open_volume(tmp_path / "relay-data")
+        join_secret = state.consume_initial_join_secret()
+        assert join_secret is not None
+
+        single_host = "gateway.example.test"
+        custom_base = "/_apps/looper-relay"
+        relay = RelayServer(
+            RelayServerConfig(
+                domain=single_host,
+                control_host=single_host,
+                base_path=custom_base,
+                listen_host="127.0.0.1",
+                listen_port=0,
+            ),
+            state,
+        )
+        host_root = tmp_path / "host"
+        host_root.mkdir()
+        server = _make_server(host_root, host="127.0.0.1")
+        await relay.start()
+        await server.start()
+        try:
+            # Join using ONLY the custom base URL (no /v1/tunnel or /v1/enroll suffix).
+            snap = await server._remote_access.relay_join(
+                relay_url=f"http://{single_host}{custom_base}",
+                slug="prefix-mac",
+                join_secret=join_secret,
+                transport="https",
+                connect_host="127.0.0.1",
+                connect_port=relay.bound_port,
+                extra_headers={"X-Forwarded-Proto": "https"},
+            )
+            assert snap["relay"]["url"] == f"ws://{single_host}{custom_base}/v1/tunnel"
+            assert snap["relay"]["public_url"] == f"https://{single_host}{custom_base}/s/prefix-mac"
+
+            client = server._remote_access.relay_client
+            assert client is not None
+            assert await client.wait_connected(timeout=5.0) is True
+            status = server._remote_access.status_snapshot()["relay"]
+            assert status["state"] == "connected"
+            assert status["active_transport"] == "https"
+            assert status["reconnect_count"] == 0
+        finally:
+            await server._remote_access.configure_relay(enabled=False)
+            await server.stop()
+            await relay.stop()
+
+    asyncio.run(scenario())

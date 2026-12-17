@@ -73,6 +73,22 @@ WHILE_WAITING = frozenset({MessageKind.OPENED, MessageKind.UPDATED, MessageKind.
 Poster = Callable[..., Awaitable[PostReceipt]]
 
 
+def _extract_error_reason(text: Any) -> str:
+    """Pull the concise failure reason from a gate error notice when present."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    prefix = "The Planner could not take this ("
+    if raw.startswith(prefix):
+        body = raw[len(prefix):]
+        end = body.rfind("); ")
+        if end > 0:
+            return body[:end].strip()
+        if body.endswith(")"):
+            return body[:-1].strip()
+    return raw
+
+
 def _clip(text: Any, limit: int) -> str:
     flat = " ".join(str(text or "").split())
     return flat if len(flat) <= limit else f"{flat[:limit - 1]}…"
@@ -166,7 +182,9 @@ def message_text(row: Mapping[str, Any], chat: GateChat, *, dashboard_url: str =
                          "你的下一条消息也会一起交给它。")
             else:
                 again = "你的下一条消息会把它一起交给规划者。"
-            lines = [f"⚠️ 规划者没能处理你的消息：{again}", *group]
+            reason = _extract_error_reason(row.get("text"))
+            reason_line = [f"原因：{_clip(reason, FINDINGS_CHARS)}"] if reason else []
+            lines = [f"⚠️ 规划者没能处理你的消息：{again}", *reason_line, *group]
         case MessageKind.LATE:
             lines = ["你在讨论结束时发的消息已作为补充说明交给规划者。"]
         case _:

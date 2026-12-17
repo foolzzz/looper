@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from looper.relay.protocol import (
 )
 from looper.relay.server import RelayServer, RelayServerConfig
 from looper.relay.state import RelayStateStore
+from tests.time_scale_support import time_scale
 
 DOMAIN = "relay-test.example"
 CONTROL_HOST = f"relay.{DOMAIN}"
@@ -448,9 +450,8 @@ def test_concurrent_streams_backpressure_and_413_limits(tmp_path: Path):
                 slow_tasks = [
                     asyncio.create_task(http.get(f"/slow/{i}", headers=data_headers)) for i in range(4)
                 ]
-                for _ in range(50):
-                    if server.active_streams == 4:
-                        break
+                deadline = time.monotonic() + 5.0 * time_scale()
+                while time.monotonic() < deadline and server.active_streams < 4:
                     await asyncio.sleep(0.02)
                 assert server.active_streams == 4
 
@@ -463,6 +464,7 @@ def test_concurrent_streams_backpressure_and_413_limits(tmp_path: Path):
                 assert [r.status_code for r in results] == [200, 200, 200, 200]
                 assert {r.json()["target"] for r in results} == {f"/slow/{i}" for i in range(4)}
         finally:
+            gate.set()
             await client.stop()
             await server.stop()
             await upstream.stop()
@@ -702,9 +704,8 @@ def test_client_enters_auth_failed_on_401_handshake(tmp_path: Path):
         )
         await client.start()
         try:
-            for _ in range(100):
-                if client.status_snapshot()["state"] == "auth_failed":
-                    break
+            deadline = time.monotonic() + 5.0 * time_scale()
+            while time.monotonic() < deadline and client.status_snapshot()["state"] != "auth_failed":
                 await asyncio.sleep(0.02)
             snap = client.status_snapshot()
             assert snap["state"] == "auth_failed"
@@ -713,5 +714,470 @@ def test_client_enters_auth_failed_on_401_handshake(tmp_path: Path):
         finally:
             await client.stop()
             await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_native_tls_https_long_connection_custom_path_and_sse_streaming(tmp_path: Path):
+    """Native TLS RelayServer with custom --base-path, single-host /s/<slug>/* routing,
+    pure HTTPS long-connection tunnel (GET /stream + POST /send), SSE streaming, and revocation."""
+    import time
+
+    from looper.agents import direct_tls
+
+    async def scenario() -> None:
+        tls_dir = tmp_path / "tls"
+        tls_dir.mkdir()
+        tls_cfg = direct_tls.prepare_tls(runtime_root=tls_dir, tls_self_signed=True)
+        assert tls_cfg.ssl_context is not None
+
+        state = RelayStateStore.open_volume(tmp_path / "data")
+        join_secret = state.consume_initial_join_secret()
+        assert join_secret is not None
+
+        custom_base = "/_apps/looper-relay"
+        single_host = "gateway.example.test"
+        server = RelayServer(
+            RelayServerConfig(
+                domain=single_host,
+                control_host=single_host,
+                base_path=custom_base,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                ssl_context=tls_cfg.ssl_context,
+                http_keepalive_s=1.0,
+            ),
+            state,
+        )
+
+        async def upstream_handler(
+            method: str,
+            target: str,
+            headers: dict[str, str],
+            body: bytes,
+            peer_ip: str,
+            writer: asyncio.StreamWriter,
+            conn: h11.Connection,
+        ) -> None:
+            if target.startswith("/api/echo"):
+                await _send_upstream_json(
+                    writer,
+                    conn,
+                    200,
+                    {
+                        "method": method,
+                        "target": target,
+                        "body": body.decode("utf-8"),
+                        "forwarded_proto": headers.get("x-forwarded-proto"),
+                        "device_token": headers.get("x-looper-device-token"),
+                        "relay_token_leaked": "x-looper-relay-token" in headers,
+                    },
+                )
+                return
+            if target == "/api/sse":
+                writer.write(
+                    conn.send(
+                        h11.Response(
+                            status_code=200,
+                            headers=[
+                                (b"content-type", b"text/event-stream"),
+                                (b"cache-control", b"no-cache"),
+                                (b"transfer-encoding", b"chunked"),
+                            ],
+                        )
+                    )
+                )
+                await writer.drain()
+                for idx in range(3):
+                    chunk = f"data: tick-{idx}\n\n".encode("utf-8")
+                    writer.write(conn.send(h11.Data(data=chunk)))
+                    await writer.drain()
+                    await asyncio.sleep(0.05)
+                writer.write(conn.send(h11.EndOfMessage()))
+                await writer.drain()
+                return
+            await _send_upstream_json(writer, conn, 404, {"error": "not_found"})
+
+        upstream = _LocalHTTPUpstream(upstream_handler)
+        await upstream.start()
+        await server.start()
+        try:
+            # 1. Native HTTPS enroll over self-signed TLS without X-Forwarded-Proto header!
+            enroll_base = f"https://127.0.0.1:{server.bound_port}{custom_base}/v1/tunnel"
+            enrolled = await enroll_remote(
+                enroll_base,
+                "studio-mac",
+                join_secret,
+                extra_headers={"Host": single_host},
+                verify=False,
+            )
+            token = enrolled["token"]
+            assert enrolled["public_url"] == f"https://{single_host}{custom_base}/s/studio-mac"
+            assert enrolled["http_tunnel_url"] == f"https://{single_host}{custom_base}/v1/tunnel"
+
+            # 2. Connect RelayClient using pure HTTPS long-connection transport + custom Authorization gateway token!
+            client = RelayClient(
+                RelayClientConfig(
+                    relay_url=f"https://{single_host}{custom_base}/v1/tunnel",
+                    slug="studio-mac",
+                    token=token,
+                    local_port=upstream.port,
+                    transport="https",
+                    relay_verify=False,
+                    connect_host="127.0.0.1",
+                    connect_port=server.bound_port,
+                    extra_headers={"Authorization": "Bearer outer_gateway_token_123"},
+                    backoff_initial_s=0.05,
+                    backoff_max_s=0.2,
+                )
+            )
+            await client.start()
+            try:
+                assert await client.wait_connected(timeout=5.0) is True
+                snap = client.status_snapshot()
+                assert snap["state"] == "connected"
+                assert snap["active_transport"] == "https"
+                assert snap["public_url"] == f"https://{single_host}{custom_base}/s/studio-mac"
+
+                async with httpx.AsyncClient(
+                    base_url=f"https://127.0.0.1:{server.bound_port}",
+                    verify=False,
+                    trust_env=False,
+                ) as http:
+                    # 3. Single-host path-based data request strips /_apps/looper-relay/s/studio-mac & preserves query!
+                    resp = await http.post(
+                        f"{custom_base}/s/studio-mac/api/echo?foo=bar",
+                        headers={
+                            "Host": single_host,
+                            "Authorization": "Bearer outer_gateway_token_123",
+                            "X-Looper-Device-Token": "looper_dev_demo_token_xyz",
+                        },
+                        content=b"hello-https-tunnel",
+                    )
+                    assert resp.status_code == 200, resp.text
+                    payload = resp.json()
+                    assert payload["method"] == "POST"
+                    assert payload["target"] == "/api/echo?foo=bar"
+                    assert payload["body"] == "hello-https-tunnel"
+                    assert payload["forwarded_proto"] == "https"
+                    assert payload["device_token"] == "looper_dev_demo_token_xyz"
+                    assert payload["relay_token_leaked"] is False
+
+                    # 4. Real-time SSE streaming over HTTPS long-connection tunnel (zero buffering).
+                    seen: list[tuple[str, float]] = []
+                    t0 = time.monotonic()
+                    async with http.stream(
+                        "GET",
+                        f"{custom_base}/s/studio-mac/api/sse",
+                        headers={"Host": single_host},
+                    ) as sse_resp:
+                        assert sse_resp.status_code == 200
+                        async for line in sse_resp.aiter_lines():
+                            if line.startswith("data: "):
+                                seen.append((line[6:], time.monotonic() - t0))
+                    assert [item[0] for item in seen] == ["tick-0", "tick-1", "tick-2"]
+                    assert seen[0][1] < 0.5
+
+                # 5. Revoke kicks HTTP SSE tunnel immediately and moves client to auth_failed.
+                await server.revoke_and_disconnect("studio-mac")
+                deadline = time.monotonic() + 5.0 * time_scale()
+                while time.monotonic() < deadline and client.status_snapshot()["state"] != "auth_failed":
+                    await asyncio.sleep(0.02)
+                assert client.status_snapshot()["state"] == "auth_failed"
+            finally:
+                await client.stop()
+        finally:
+            await server.stop()
+            await upstream.stop()
+
+    asyncio.run(scenario())
+
+
+def test_auto_transport_falls_back_to_https_when_gateway_blocks_ws_upgrade(tmp_path: Path):
+    """Simulate a corporate gateway that swallows Upgrade: websocket with 200 HTML while forwarding HTTPS /stream & /send."""
+
+    async def scenario() -> None:
+        state = RelayStateStore.open_volume(tmp_path / "data")
+        join_secret = state.consume_initial_join_secret()
+        assert join_secret is not None
+        _, token = state.enroll("box-mac", join_secret)
+
+        single_host = "proxy.example.test"
+        base_path = "/gw/relay"
+        server = RelayServer(
+            RelayServerConfig(
+                domain=single_host,
+                control_host=single_host,
+                base_path=base_path,
+                default_slug="box-mac",
+                listen_host="127.0.0.1",
+                listen_port=0,
+            ),
+            state,
+        )
+
+        async def upstream_handler(
+            method: str,
+            target: str,
+            headers: dict[str, str],
+            body: bytes,
+            peer_ip: str,
+            writer: asyncio.StreamWriter,
+            conn: h11.Connection,
+        ) -> None:
+            await _send_upstream_json(writer, conn, 200, {"ok": True, "path": target})
+
+        upstream = _LocalHTTPUpstream(upstream_handler)
+        await upstream.start()
+        await server.start()
+
+        # Lightweight TCP proxy that returns 200 text/html on Upgrade: websocket,
+        # and forwards all plain HTTP/HTTPS requests transparently to RelayServer!
+        ws_blocks = 0
+
+        async def proxy_conn(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+            nonlocal ws_blocks
+            buf = bytearray()
+            try:
+                while b"\r\n\r\n" not in buf:
+                    chunk = await c_reader.read(8192)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                if b"upgrade: websocket" in bytes(buf).lower():
+                    ws_blocks += 1
+                    html = b"<html><body>WebSocket blocked by gateway</body></html>"
+                    c_writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+                        + str(len(html)).encode()
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + html
+                    )
+                    await c_writer.drain()
+                    return
+                u_reader, u_writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
+                u_writer.write(bytes(buf))
+                await u_writer.drain()
+
+                async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                    try:
+                        while True:
+                            data = await src.read(65536)
+                            if not data:
+                                break
+                            dst.write(data)
+                            await dst.drain()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            dst.close()
+                        except Exception:
+                            pass
+
+                await asyncio.gather(_pipe(c_reader, u_writer), _pipe(u_reader, c_writer))
+            finally:
+                try:
+                    c_writer.close()
+                except Exception:
+                    pass
+
+        proxy = await asyncio.start_server(proxy_conn, "127.0.0.1", 0)
+        proxy_port = int(proxy.sockets[0].getsockname()[1])
+
+        client = RelayClient(
+            RelayClientConfig(
+                relay_url=f"ws://{single_host}{base_path}/v1/tunnel",
+                slug="box-mac",
+                token=token,
+                local_port=upstream.port,
+                transport="auto",
+                connect_host="127.0.0.1",
+                connect_port=proxy_port,
+                extra_headers={"X-Forwarded-Proto": "https"},
+                backoff_initial_s=0.05,
+                backoff_max_s=0.2,
+            )
+        )
+        await client.start()
+        try:
+            assert await client.wait_connected(timeout=5.0) is True
+            assert ws_blocks == 1
+            snap = client.status_snapshot()
+            assert snap["state"] == "connected"
+            assert snap["active_transport"] == "https"
+            # default_slug advertises <base_path> directly!
+            assert snap["public_url"] == f"https://{single_host}{base_path}"
+
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy_port}", trust_env=False) as http:
+                r = await http.get(
+                    f"{base_path}/api/mobile/ping",
+                    headers={"Host": single_host, "X-Forwarded-Proto": "https"},
+                )
+                assert r.status_code == 200, r.text
+                assert r.json() == {"ok": True, "path": "/api/mobile/ping"}
+        finally:
+            await client.stop()
+            proxy.close()
+            await proxy.wait_closed()
+            await server.stop()
+            await upstream.stop()
+
+    asyncio.run(scenario())
+
+
+def test_auto_transport_falls_back_to_https_when_waf_rejects_client_ws_frames(tmp_path: Path):
+    """Simulate an L7 WAF proxy that completes WS 101 + server hello, then rejects client WS frames
+    with a WAF JSON error frame + CLOSE 1000 while forwarding HTTPS /stream and /send normally."""
+    import websockets.frames
+
+    async def scenario() -> None:
+        state = RelayStateStore.open_volume(tmp_path / "data")
+        join_secret = state.consume_initial_join_secret()
+        assert join_secret is not None
+        _, token = state.enroll("waf-mac", join_secret)
+
+        single_host = "waf.example.test"
+        base_path = "/apps/looper-relay"
+        server = RelayServer(
+            RelayServerConfig(
+                domain=single_host,
+                control_host=single_host,
+                base_path=base_path,
+                listen_host="127.0.0.1",
+                listen_port=0,
+            ),
+            state,
+        )
+
+        async def upstream_handler(
+            method: str,
+            target: str,
+            headers: dict[str, str],
+            body: bytes,
+            peer_ip: str,
+            writer: asyncio.StreamWriter,
+            conn: h11.Connection,
+        ) -> None:
+            await _send_upstream_json(writer, conn, 200, {"ok": True, "path": target})
+
+        upstream = _LocalHTTPUpstream(upstream_handler)
+        await upstream.start()
+        await server.start()
+
+        ws_frame_blocks = 0
+
+        async def waf_proxy_conn(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter) -> None:
+            nonlocal ws_frame_blocks
+            buf = bytearray()
+            try:
+                while b"\r\n\r\n" not in buf:
+                    chunk = await c_reader.read(8192)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                u_reader, u_writer = await asyncio.open_connection("127.0.0.1", server.bound_port)
+                u_writer.write(bytes(buf))
+                await u_writer.drain()
+
+                if b"upgrade: websocket" in bytes(buf).lower():
+                    # Forward server 101 handshake + server hello frame to client, then block the first
+                    # client->server WebSocket frame with a WAF JSON text frame + CLOSE 1000.
+                    srv_buf = bytearray()
+                    while b"\r\n\r\n" not in srv_buf:
+                        chunk = await u_reader.read(8192)
+                        if not chunk:
+                            return
+                        srv_buf.extend(chunk)
+                    c_writer.write(bytes(srv_buf))
+                    await c_writer.drain()
+                    # Also forward server's hello WS frame if not already in srv_buf.
+                    sep_idx = srv_buf.index(b"\r\n\r\n") + 4
+                    if len(srv_buf) == sep_idx:
+                        hello_chunk = await u_reader.read(8192)
+                        if hello_chunk:
+                            c_writer.write(hello_chunk)
+                            await c_writer.drain()
+                    # Wait for the client's first WS frame (the auto-mode probe), then inject WAF rejection!
+                    first_client_frame = await c_reader.read(4096)
+                    if first_client_frame:
+                        ws_frame_blocks += 1
+                        waf_msg = websockets.frames.Frame(
+                            websockets.frames.OP_TEXT,
+                            b'{"Message":"request rejected by WAF: invalid JSON schema"}',
+                        ).serialize(mask=False)
+                        close_frame = websockets.frames.Frame(
+                            websockets.frames.OP_CLOSE,
+                            b"\x03\xe8disconnect",
+                        ).serialize(mask=False)
+                        c_writer.write(waf_msg + close_frame)
+                        await c_writer.drain()
+                    u_writer.close()
+                    return
+
+                async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                    try:
+                        while True:
+                            data = await src.read(65536)
+                            if not data:
+                                break
+                            dst.write(data)
+                            await dst.drain()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            dst.close()
+                        except Exception:
+                            pass
+
+                await asyncio.gather(_pipe(c_reader, u_writer), _pipe(u_reader, c_writer))
+            finally:
+                try:
+                    c_writer.close()
+                except Exception:
+                    pass
+
+        proxy = await asyncio.start_server(waf_proxy_conn, "127.0.0.1", 0)
+        proxy_port = int(proxy.sockets[0].getsockname()[1])
+
+        # Also test base-URL-only (without /v1/tunnel suffix) auto-resolution through WAF!
+        client = RelayClient(
+            RelayClientConfig(
+                relay_url=f"ws://{single_host}{base_path}",
+                slug="waf-mac",
+                token=token,
+                local_port=upstream.port,
+                transport="auto",
+                connect_host="127.0.0.1",
+                connect_port=proxy_port,
+                extra_headers={"X-Forwarded-Proto": "https"},
+                backoff_initial_s=0.05,
+                backoff_max_s=0.2,
+            )
+        )
+        await client.start()
+        try:
+            assert await client.wait_connected(timeout=5.0 * time_scale()) is True
+            assert ws_frame_blocks == 1
+            snap = client.status_snapshot()
+            assert snap["state"] == "connected"
+            assert snap["active_transport"] == "https"
+            assert snap["reconnect_count"] == 0
+            assert snap["public_url"] == f"https://{single_host}{base_path}/s/waf-mac"
+
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{proxy_port}", trust_env=False) as http:
+                r = await http.get(
+                    f"{base_path}/s/waf-mac/api/mobile/ping",
+                    headers={"Host": single_host, "X-Forwarded-Proto": "https"},
+                )
+                assert r.status_code == 200, r.text
+                assert r.json() == {"ok": True, "path": "/api/mobile/ping"}
+        finally:
+            await client.stop()
+            proxy.close()
+            await proxy.wait_closed()
+            await server.stop()
+            await upstream.stop()
 
     asyncio.run(scenario())
