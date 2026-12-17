@@ -125,6 +125,7 @@ MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
     ("launch", "looper/agents/tiers/background_side_run.py", "run_turn", 0, "Launch"): ("manager.background",),
     ("launch", "looper/agents/tiers/gate_side_run.py", "ask_gate", 0, "Launch"): ("gate",),
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._prepare_turn", 0, "Launch"): MANAGER_IDS,
+    ("launch", "looper/agents/tiers/manager.py", "ManagerAgent.prime_session_warm_standby", 0, "Launch"): ("manager",),
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_new_session", 0, "Launch"): ("manager",),
     ("launch", "looper/agents/tiers/manager.py", "ManagerAgent._record_profile_choice", 0, "Launch"): ("manager",),
     ("launch", "looper/agents/tiers/planner.py", "PlannerAgent._run_turn", 0, "Launch"): ("gate", "planner"),

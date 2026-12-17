@@ -53,7 +53,7 @@ from ..drain import DrainState
 from ..bus import MessageBus, Settlement
 from ..channels import lark_quote
 from ..channels.chat_history import CHAT_RECORD, chat_record
-from ..supervisor import cancel_and_wait
+from ..supervisor import cancel_and_wait, cancel_tasks
 from ..agent_settings import (
     Access, AgentSettings, AgentType, Harness, Launch, Layer, filter_supported_kwargs, load_agent_settings,
 )
@@ -1638,12 +1638,10 @@ class ManagerAgent:
         handling = ([self._handling] if self._handling is not None else []) + self._router.handling()
         pending = [(e, "") for e in handling] + [(t.envelope, t.partial) for t in tokens if t.envelope is not None]
         self.stopped_in_flight = tuple({e.message_id: (e, partial) for e, partial in pending}.values())
-        if self._prime_tasks:
+        if getattr(self, "_prime_tasks", None):
             pending_primes = list(self._prime_tasks)
             self._prime_tasks.clear()
-            for task in pending_primes:
-                task.cancel()
-            await asyncio.gather(*pending_primes, return_exceptions=True)
+            await cancel_tasks(pending_primes)
         if self._bus is not None:
             self._bus.unsubscribe_topic(MessageType.USER_MESSAGE.value, self._receive)
         if self._task:

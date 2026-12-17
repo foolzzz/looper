@@ -231,7 +231,7 @@ class ManagerFleet:
         await asyncio.gather(
             cancel_tasks([idle], again_after=RECANCEL_SEC),
             cancel_tasks(retries),
-            *(ops.close_probe() for ops in self._ops.values()),
+            *(ops.close_probe() for ops in getattr(self, "_ops", {}).values()),
         )
         self._retries.clear()
 
