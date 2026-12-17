@@ -435,7 +435,7 @@ export function CommandPalette({
         groupId: "sessions",
         group: groupSessions,
         title: entry.session.title,
-        subtitle: `${entry.managerName} · ${channelBadgeLabel(entry.session.channel)} · ${tx(
+        subtitle: `${entry.managerName} · ${channelBadgeLabel(entry.session.channel, locale)} · ${tx(
           `${entry.session.messageCount} 条`,
           `${entry.session.messageCount} ${entry.session.messageCount === 1 ? "msg" : "msgs"}`,
         )}`,

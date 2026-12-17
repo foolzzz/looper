@@ -1188,3 +1188,43 @@ export async function fetchEmployeeSoulAssembly(
     ),
   );
 }
+
+export interface SplitToBackofficeRequest {
+  target_key: string;
+  target_name?: string;
+  secretary_name?: string;
+  keep_template_keys?: string[];
+  move_templates?: boolean;
+  move_playbooks?: boolean;
+  move_bindings_and_rules?: boolean;
+  enable_delegation?: boolean;
+  dry_run?: boolean;
+}
+
+export interface SplitToBackofficeResult {
+  dry_run: boolean;
+  secretary_id: string;
+  secretary_name: string;
+  target_manager_id: string;
+  target_name: string;
+  reactivated_deleted: boolean;
+  moved_templates: string[];
+  moved_playbooks: string[];
+  moved_chat_bindings: number;
+  moved_routing_rules: number;
+  moved_triggers: number;
+  moved_watches: number;
+  moved_ledger_items: number;
+  delegation_enabled: boolean;
+}
+
+export async function splitToBackoffice(
+  req: SplitToBackofficeRequest,
+): Promise<SplitToBackofficeResult> {
+  return unwrap(
+    await callV1<SplitToBackofficeResult>(
+      "/api/v1/digital_employees/split_to_backoffice",
+      req,
+    ),
+  );
+}

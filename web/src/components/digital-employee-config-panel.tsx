@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  GitFork,
   Loader2,
   Plug,
   RotateCcw,
@@ -44,6 +45,15 @@ import {
   type ManagerPersona,
   type RoleConfig,
 } from "@/lib/api";
+import {
+  DEFAULT_DIGITAL_EMPLOYEE_NAME,
+  DEFAULT_SECRETARY_NAME,
+  digitalEmployeeDisplayName,
+} from "@/components/work-agent-sessions";
+import {
+  splitToBackoffice,
+  type SplitToBackofficeResult,
+} from "@/lib/api-digital-employees";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { profileLabel, useRegistry } from "@/lib/use-registry";
@@ -52,7 +62,7 @@ import type { Binding } from "@/lib/chat-bindings-api";
 
 const PERSONA_TOTAL = 600;
 const PERSONA_FIELDS = [
-  { key: "name", labelZh: "名字", labelEn: "Name", placeholderZh: "数字员工", placeholderEn: "Digital Employee", limit: 20 },
+  { key: "name", labelZh: "名字", labelEn: "Name", placeholderZh: "前台秘书", placeholderEn: "Front-Desk Secretary", limit: 20 },
   { key: "address", labelZh: "对你的称呼", labelEn: "How to address you", placeholderZh: "你", placeholderEn: "you", limit: 20 },
   { key: "tone", labelZh: "语气风格", labelEn: "Tone", placeholderZh: "简洁、直接、结论先行", placeholderEn: "Concise, direct", limit: 200 },
   { key: "notes", labelZh: "补充人设说明", labelEn: "Additional notes", placeholderZh: "工作习惯、输出风格等补充说明…", placeholderEn: "Working habits, formatting notes…", limit: 400 },
@@ -552,6 +562,360 @@ function DefaultRoleProfileAndPromptCard({
   );
 }
 
+/** Collapsible maintenance card to split domain assets from builtin secretary into a back-office employee. */
+function SplitToBackofficeCard({
+  manager,
+  reloadManagers,
+  onSaved,
+}: {
+  manager: ManagerInfo;
+  reloadManagers: () => Promise<void>;
+  onSaved: () => void;
+}) {
+  const id = useId();
+  const { locale, tx } = useWorkLocale();
+  const initialCustomName =
+    digitalEmployeeDisplayName(manager.name) !== DEFAULT_DIGITAL_EMPLOYEE_NAME
+      ? manager.name.trim()
+      : "";
+  const [open, setOpen] = useState(false);
+  const [targetKey, setTargetKey] = useState("");
+  const [targetName, setTargetName] = useState(initialCustomName);
+  const [secretaryName, setSecretaryName] = useState(
+    locale === "en" ? "Front-Desk Secretary" : DEFAULT_SECRETARY_NAME,
+  );
+  const [moveTemplates, setMoveTemplates] = useState(true);
+  const [movePlaybooks, setMovePlaybooks] = useState(true);
+  const [moveBindingsAndRules, setMoveBindingsAndRules] = useState(true);
+  const [enableDelegation, setEnableDelegation] = useState(true);
+  const [preview, setPreview] = useState<SplitToBackofficeResult | null>(null);
+  const [busyMode, setBusyMode] = useState<"preview" | "confirm" | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    const custom =
+      digitalEmployeeDisplayName(manager.name) !== DEFAULT_DIGITAL_EMPLOYEE_NAME
+        ? manager.name.trim()
+        : "";
+    setTargetName(custom);
+    setPreview(null);
+  }, [manager.id, manager.name]);
+
+  const invalidatePreview = () => {
+    setPreview(null);
+    setError("");
+    setNotice("");
+  };
+
+  const buildPayload = (dryRun: boolean) => ({
+    target_key: targetKey.trim(),
+    ...(targetName.trim() ? { target_name: targetName.trim() } : {}),
+    ...(secretaryName.trim() ? { secretary_name: secretaryName.trim() } : {}),
+    move_templates: moveTemplates,
+    move_playbooks: movePlaybooks,
+    move_bindings_and_rules: moveBindingsAndRules,
+    enable_delegation: enableDelegation,
+    dry_run: dryRun,
+  });
+
+  const handlePreview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!targetKey.trim()) {
+      setError(tx("请先填写目标后台数字员工 Key（例如 domain-ops）。", "Please enter a target employee key (e.g. domain-ops)."));
+      return;
+    }
+    setBusyMode("preview");
+    setError("");
+    setNotice("");
+    try {
+      const res = await splitToBackoffice(buildPayload(true));
+      setPreview(res);
+    } catch (err) {
+      setPreview(null);
+      setError(errorText(err));
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleConfirm = async () => {
+    if (!preview || !targetKey.trim()) return;
+    setBusyMode("confirm");
+    setError("");
+    setNotice("");
+    try {
+      const res = await splitToBackoffice(buildPayload(false));
+      setPreview(null);
+      setTargetKey("");
+      setNotice(
+        tx(
+          `已完成拆分：后台数字员工「${res.target_name}」(${res.target_manager_id}) 已就绪，前台秘书已恢复为「${res.secretary_name}」。`,
+          `Split complete: back-office employee "${res.target_name}" (${res.target_manager_id}) is ready, and front-desk secretary is "${res.secretary_name}".`,
+        ),
+      );
+      await reloadManagers();
+      onSaved();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  return (
+    <Card data-config-section="split_to_backoffice" className="p-3 sm:p-4">
+      <button
+        type="button"
+        data-split-backoffice-toggle=""
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+      >
+        <span className="inline-flex min-w-0 items-center gap-2">
+          <GitFork className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span className="truncate font-semibold text-foreground">
+            {tx("拆分为后台数字员工（恢复内置前台秘书）", "Split Domain Work to Back-Office Employee")}
+          </span>
+        </span>
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        )}
+      </button>
+
+      {open && (
+        <div
+          data-split-backoffice-panel=""
+          className="mt-3 space-y-3 border-t border-border/60 pt-3"
+        >
+          <p className="text-xs text-muted-foreground">
+            {tx(
+              "将当前内置实例中积累的垂直领域模板、职责手册、群聊绑定、路由规则、触发器、盯防与账本迁移至独立的后台数字员工，并恢复轻量、通用的内置前台秘书身份。",
+              "Migrate domain-specific templates, playbooks, chat bindings, routing rules, triggers, watches, and ledger items into a dedicated back-office Digital Employee while restoring the built-in Front-Desk Secretary.",
+            )}
+          </p>
+
+          <form onSubmit={handlePreview} className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <label htmlFor={`${id}-target-key`} className="text-xs font-medium text-muted-foreground">
+                  {tx("目标员工 Key", "Target Key")}
+                </label>
+                <Input
+                  id={`${id}-target-key`}
+                  data-split-target-key=""
+                  value={targetKey}
+                  disabled={busyMode !== null}
+                  placeholder="domain-ops"
+                  onChange={(e) => {
+                    setTargetKey(e.target.value);
+                    invalidatePreview();
+                  }}
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${id}-target-name`} className="text-xs font-medium text-muted-foreground">
+                  {tx("目标显示名称", "Target Display Name")}
+                </label>
+                <Input
+                  id={`${id}-target-name`}
+                  data-split-target-name=""
+                  value={targetName}
+                  disabled={busyMode !== null}
+                  placeholder={tx("留空沿用 Key", "Defaults to key")}
+                  onChange={(e) => {
+                    setTargetName(e.target.value);
+                    invalidatePreview();
+                  }}
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${id}-secretary-name`} className="text-xs font-medium text-muted-foreground">
+                  {tx("前台秘书名称", "Secretary Name")}
+                </label>
+                <Input
+                  id={`${id}-secretary-name`}
+                  data-split-secretary-name=""
+                  value={secretaryName}
+                  disabled={busyMode !== null}
+                  placeholder={tx(DEFAULT_SECRETARY_NAME, "Front-Desk Secretary")}
+                  onChange={(e) => {
+                    setSecretaryName(e.target.value);
+                    invalidatePreview();
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-2 rounded-md border border-border/70 bg-muted/20 p-3 sm:grid-cols-2">
+              <label className="flex items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={moveTemplates}
+                  disabled={busyMode !== null}
+                  onChange={(e) => {
+                    setMoveTemplates(e.target.checked);
+                    invalidatePreview();
+                  }}
+                  className="h-3.5 w-3.5 rounded border-input accent-primary"
+                />
+                <span>{tx("迁移任务模板 (Templates)", "Move task templates")}</span>
+              </label>
+              <label className="flex items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={movePlaybooks}
+                  disabled={busyMode !== null}
+                  onChange={(e) => {
+                    setMovePlaybooks(e.target.checked);
+                    invalidatePreview();
+                  }}
+                  className="h-3.5 w-3.5 rounded border-input accent-primary"
+                />
+                <span>{tx("迁移职责手册 (Playbooks)", "Move playbooks")}</span>
+              </label>
+              <label className="flex items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={moveBindingsAndRules}
+                  disabled={busyMode !== null}
+                  onChange={(e) => {
+                    setMoveBindingsAndRules(e.target.checked);
+                    invalidatePreview();
+                  }}
+                  className="h-3.5 w-3.5 rounded border-input accent-primary"
+                />
+                <span>{tx("迁移群聊绑定、路由规则与盯防", "Move chat bindings, rules & watches")}</span>
+              </label>
+              <label className="flex items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  checked={enableDelegation}
+                  disabled={busyMode !== null}
+                  onChange={(e) => {
+                    setEnableDelegation(e.target.checked);
+                    invalidatePreview();
+                  }}
+                  className="h-3.5 w-3.5 rounded border-input accent-primary"
+                />
+                <span>{tx("启用前台委派 (looper_delegate)", "Enable delegation (looper_delegate)")}</span>
+              </label>
+            </div>
+
+            {error && (
+              <div role="alert" className="flex items-start justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+                <span className="min-w-0 break-words">{error}</span>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误提示", "Dismiss error")}
+                  onClick={() => setError("")}
+                  className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            {notice && (
+              <p role="status" className="text-xs text-success">
+                {notice}
+              </p>
+            )}
+
+            {preview && (
+              <div
+                data-split-preview-summary=""
+                className="space-y-2 rounded-md border border-primary/30 bg-primary/5 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">
+                    {tx("拆分预览（Dry-run）", "Split Preview (Dry-run)")}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {preview.target_manager_id}
+                    </Badge>
+                    {preview.reactivated_deleted && (
+                      <Badge variant="warning" className="text-[10px]">
+                        {tx("将重新激活已删除 Key", "Will reactivate deleted key")}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <p className="text-muted-foreground">
+                  {tx(
+                    `目标员工：「${preview.target_name}」 · 前台秘书：「${preview.secretary_name}」 · 委派：${preview.delegation_enabled ? "开启" : "保持原状"}`,
+                    `Target: "${preview.target_name}" · Secretary: "${preview.secretary_name}" · Delegation: ${preview.delegation_enabled ? "Enabled" : "Unchanged"}`,
+                  )}
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-4">
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("模板", "Templates")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_templates.length}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("职责手册", "Playbooks")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_playbooks.length}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("群聊绑定", "Bindings")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_chat_bindings}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("路由规则", "Rules")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_routing_rules}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("触发器", "Triggers")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_triggers}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("实体盯防", "Watches")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_watches}</span>
+                  </div>
+                  <div className="rounded border border-border/60 bg-background px-2 py-1">
+                    <span className="text-muted-foreground">{tx("账本条目", "Ledger")}: </span>
+                    <span className="font-mono font-medium">{preview.moved_ledger_items}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                type="submit"
+                size="sm"
+                variant="outline"
+                data-split-preview-btn=""
+                disabled={busyMode !== null || !targetKey.trim()}
+                className="gap-1.5 text-xs"
+              >
+                {busyMode === "preview" && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                {tx("预览拆分", "Preview Split")}
+              </Button>
+              {preview && (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-split-confirm-btn=""
+                  disabled={busyMode !== null}
+                  onClick={() => void handleConfirm()}
+                  className="gap-1.5 text-xs"
+                >
+                  {busyMode === "confirm" && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {tx("确认拆分", "Confirm Split")}
+                </Button>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 /** Unified Configuration tab: Identity, Routing, Scope, Persona, Base Profile & Prompt, Task Templates. */
 export function DigitalEmployeeConfigPanel({
   manager,
@@ -709,6 +1073,11 @@ export function DigitalEmployeeConfigPanel({
           <DefaultRoleProfileAndPromptCard
             highlightedProfile={focusSection === "profile"}
             highlightedPrompt={focusSection === "prompt"}
+            onSaved={onConfigSaved}
+          />
+          <SplitToBackofficeCard
+            manager={manager}
+            reloadManagers={reloadManagers}
             onSaved={onConfigSaved}
           />
         </>

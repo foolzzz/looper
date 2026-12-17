@@ -54,8 +54,8 @@ export function formatEmployeeDisplayName(
 ): string {
   const normalized =
     item.id === "manager" ? digitalEmployeeDisplayName(item.name) : item.name.trim() || item.id;
-  if (locale === "en" && normalized === DEFAULT_DIGITAL_EMPLOYEE_NAME) {
-    return "Digital Employee";
+  if (item.id === "manager" && normalized === DEFAULT_DIGITAL_EMPLOYEE_NAME) {
+    return locale === "en" ? "Front-Desk Secretary" : DEFAULT_DIGITAL_EMPLOYEE_NAME;
   }
   return normalized;
 }
@@ -162,6 +162,14 @@ export function DigitalEmployeeRosterPane({
     () => filtered.filter((m) => !m.archived || m.builtin),
     [filtered],
   );
+  const frontDeskEmployees = useMemo(
+    () => visibleEmployees.filter((m) => m.builtin || m.id === "manager"),
+    [visibleEmployees],
+  );
+  const backOfficeEmployees = useMemo(
+    () => visibleEmployees.filter((m) => !m.builtin && m.id !== "manager"),
+    [visibleEmployees],
+  );
   const archivedEmployees = useMemo(
     () => filtered.filter((m) => Boolean(m.archived) && !m.builtin),
     [filtered],
@@ -213,7 +221,7 @@ export function DigitalEmployeeRosterPane({
       })()
     : selectedManager
       ? formatEmployeeDisplayName(selectedManager, locale)
-      : tx(DEFAULT_DIGITAL_EMPLOYEE_NAME, "Digital Employee");
+      : tx(DEFAULT_DIGITAL_EMPLOYEE_NAME, "Front-Desk Secretary");
 
   const handleSelect = (id: string) => {
     onSelect(id);
@@ -365,6 +373,15 @@ export function DigitalEmployeeRosterPane({
                   {pendingCount > 99 ? "99+" : pendingCount}
                 </Badge>
               )}
+              {(m.builtin || m.id === "manager") && (
+                <Badge
+                  variant="secondary"
+                  data-employee-builtin-badge=""
+                  className="h-4 px-1.5 py-0 text-[10px] leading-none"
+                >
+                  {tx("内置", "Built-in")}
+                </Badge>
+              )}
               {m.archived ? (
                 <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] leading-none">
                   {tx("已归档", "Archived")}
@@ -486,7 +503,34 @@ export function DigitalEmployeeRosterPane({
         </div>
       ) : (
         <>
-          {visibleEmployees.map((m) => renderEmployeeRow(m, compact))}
+          {compact ? (
+            visibleEmployees.map((m) => renderEmployeeRow(m, true))
+          ) : (
+            <>
+              {frontDeskEmployees.length > 0 && (
+                <div data-roster-partition="frontdesk" className="space-y-1">
+                  <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {tx("前台接待", "Front-Desk")}
+                  </div>
+                  {frontDeskEmployees.map((m) => renderEmployeeRow(m, false))}
+                </div>
+              )}
+              {backOfficeEmployees.length > 0 && (
+                <div
+                  data-roster-partition="backoffice"
+                  className={cn(
+                    "space-y-1",
+                    frontDeskEmployees.length > 0 && "mt-2 border-t border-border/50 pt-2",
+                  )}
+                >
+                  <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {tx("后台数字员工", "Digital Employees")}
+                  </div>
+                  {backOfficeEmployees.map((m) => renderEmployeeRow(m, false))}
+                </div>
+              )}
+            </>
+          )}
           {!compact && archivedEmployees.length > 0 && (
             <div data-employee-archived-drawer="" className="mt-2 border-t border-border/60 pt-2">
               <button

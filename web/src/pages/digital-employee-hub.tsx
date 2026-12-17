@@ -1222,7 +1222,7 @@ export function DigitalEmployeeHubPage({
                   </div>
 
                   <a
-                    href="#work"
+                    href={selectedManager.id === "manager" ? "#work" : `#work/manager/${encodeURIComponent(selectedManager.id)}`}
                     className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                   >
                     <span>{tx("去对话", "Chat")}</span>
