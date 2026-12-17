@@ -236,6 +236,12 @@ export function displayFeed(rows: WorkFeedRow[], showAll: boolean): FeedDisplay[
 export function openWorkGate(step: string, scope: ParentNode = document): boolean {
   const anchor = [...scope.querySelectorAll<HTMLElement>("[id]")].find(node => node.id === gateAnchor(step));
   if (!anchor) return false;
+  const hiddenWrap = anchor.closest<HTMLElement>("[data-now-gates-wrap]");
+  if (hiddenWrap?.classList.contains("hidden")) {
+    const toggle = hiddenWrap.closest("[data-now]")?.querySelector<HTMLButtonElement>('[data-now-resolved-gates][aria-expanded="false"]');
+    toggle?.click();
+    hiddenWrap.classList.remove("hidden");
+  }
   if (anchor instanceof HTMLDetailsElement) anchor.open = true;
   anchor.scrollIntoView?.({ block: "nearest" });
   const target = anchor.querySelector<HTMLElement>("textarea") ?? anchor.querySelector<HTMLElement>("summary, h2") ?? anchor;

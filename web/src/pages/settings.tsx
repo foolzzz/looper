@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Languages, Search, X } from "lucide-react";
 import { EngineSettingsSection } from "@/components/engine-settings";
 import { CostGuardSettingsSection } from "@/components/cost-guard-settings";
+import { TokenSpendAnalytics } from "@/components/token-spend-analytics";
 import { WorkflowsSection } from "@/components/workflows";
 import { LlmrecSettingsSection } from "@/components/llmrec-settings";
 import { GatewaySettingsSection } from "@/components/gateway-settings";
@@ -303,7 +304,12 @@ export function SettingsPage({ sub }: { sub: string }) {
         <ProcessConfinementSettings />
       </>)}
       {page === "browser" && <BrowserSettingsSection />}
-      {page === "cost" && <CostGuardSettingsSection />}
+      {page === "cost" && (
+        <div className="space-y-6">
+          <TokenSpendAnalytics defaultPeriod="7d" />
+          <CostGuardSettingsSection />
+        </div>
+      )}
       {page === "scheduler" && <SchedulerSection />}
       {page === "vault" && <><VaultSettingsSection /><MemorySettingsSection /></>}
       {page === "recording" && <LlmrecSettingsSection />}

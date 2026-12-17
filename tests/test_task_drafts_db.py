@@ -485,7 +485,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "smart_routing.get", "smart_routing.preview", "smart_routing.update",
         # Multi-Repo Workspace Groups (W14-B): operator-only companion repo config, atomic worktrees, status & cleanup; no Manager tool.
         "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
-        "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees"}
+        "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees",
+        # Read-only token & budget spend analytics by time range, project, and task; no Manager tool.
+        "cost_analytics"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

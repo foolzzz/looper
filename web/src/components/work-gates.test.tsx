@@ -105,10 +105,12 @@ describe("Work gate summaries", () => {
       const anchor = host.querySelector(`[id="${gateAnchor("decision")}"]`) as HTMLDetailsElement;
       expect(anchor).toBeInstanceOf(HTMLDetailsElement);
       expect(anchor.open).toBe(false);
-      expect((host.querySelector("#gate-later") as HTMLDetailsElement).open).toBe(true);
+      expect((host.querySelector("#gate-later") as HTMLDetailsElement).open).toBe(false);
+      expect(host.querySelector("[data-now-resolved-gates]")?.textContent).toContain("已处理 2 个关卡");
       await click(button("展开任务详情")); scroll.mockClear();
       await click(host.querySelector('[aria-label="关卡"] button'));
       expect(anchor.open).toBe(true);
+      expect(host.querySelector("[data-now-gates-wrap]")?.className).not.toContain("hidden");
       expect(scroll.mock.contexts).toEqual([anchor]);
       expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
       expect(document.activeElement).toBe(anchor.querySelector("summary"));

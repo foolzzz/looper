@@ -643,18 +643,33 @@ function ClosedGate({
  * oldest first and collapsed, but for the latest while none waits. Nothing while no gate has opened. `onChanged`
  * gets a gate as the server answered a message in it.
  */
-export function TaskGates({ task, onChanged, language }: { task: TaskDetail; onChanged: (gate: UserGate) => void } & GateLanguage) {
+export function TaskGates({
+  task,
+  onChanged,
+  language,
+  compactClosed = false,
+  onDraftPresenceChange,
+}: {
+  task: TaskDetail;
+  onChanged: (gate: UserGate) => void;
+  compactClosed?: boolean;
+  onDraftPresenceChange?: (hasDraft: boolean) => void;
+} & GateLanguage) {
   // The text in each gate's answer box, by its step: kept here, so that a gate that closes before it is sent still
   // shows it.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const setDraft = (step: string) => (text: string) => setDrafts((all) => ({ ...all, [step]: text }));
+  const hasDraft = Object.values(drafts).some((value) => value.trim().length > 0);
+  useEffect(() => {
+    onDraftPresenceChange?.(hasDraft);
+  }, [hasDraft, onDraftPresenceChange]);
   const gates = (task.gates ?? []).filter(isGateShown);
   if (gates.length === 0) return null;
   const waiting = gates.filter(isGateWaiting);
   const closed = gates
     .filter((gate) => !isGateWaiting(gate))
     .sort((a, b) => Date.parse(a.closed_at ?? "") - Date.parse(b.closed_at ?? "") || 0);
-  const latest = waiting.length === 0 ? closed[closed.length - 1] : undefined;
+  const latest = !compactClosed && waiting.length === 0 ? closed[closed.length - 1] : undefined;
   return (
     <div className="space-y-3">
       {waiting.map((gate) => (

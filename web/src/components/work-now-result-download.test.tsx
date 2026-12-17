@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkNow } from "@/components/work-now";
-import type { TaskDetail } from "@/lib/api";
+import type { TaskDetail, UserGate } from "@/lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -96,5 +96,110 @@ describe("WorkNow result file download", () => {
     expect(createUrl).toHaveBeenCalledTimes(1);
     expect(click).toHaveBeenCalledTimes(1);
     expect(revokeUrl).toHaveBeenCalledWith("blob:work-result");
+  });
+
+  it("collapses resolved gates into a single-line pill by default and expands on click", () => {
+    const closedGate = (step: string, closedAt: string): UserGate => ({
+      step,
+      step_id: `step-${step}`,
+      state: "passed",
+      topic: `Resolved gate ${step}`,
+      findings: "",
+      summary: { decisions: [`Decision for ${step}`], assumptions: [], open: [] },
+      resolution: "",
+      agenda: [],
+      ended_by_user: false,
+      plan_change: null,
+      depends_on: [],
+      waiting_on: null,
+      not_delivered: 0,
+      retry_at: null,
+      turns: 1,
+      reminders: 0,
+      opened_at: "2026-12-12T00:00:00Z",
+      first_reply_at: "2026-12-12T00:01:00Z",
+      closed_at: closedAt,
+      channel_posts: null,
+    });
+    const task = completedTask({
+      status: "running",
+      phase: "executing",
+      gates: [
+        closedGate("g1", "2026-12-12T00:02:00Z"),
+        closedGate("g2", "2026-12-12T00:03:00Z"),
+        closedGate("g3", "2026-12-12T00:04:00Z"),
+      ],
+    });
+
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => {
+      root!.render(<WorkNow task={task} messages={[]} onGateChanged={vi.fn()} />);
+    });
+
+    const toggle = host.querySelector<HTMLButtonElement>("[data-now-resolved-gates]");
+    expect(toggle).not.toBeNull();
+    expect(toggle?.textContent).toContain("已处理 3 个关卡");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(host.textContent).not.toContain("需要你做什么");
+
+    const wrap = host.querySelector<HTMLElement>("[data-now-gates-wrap]");
+    expect(wrap?.className).toContain("hidden");
+    const details = [...host.querySelectorAll<HTMLDetailsElement>("details[id^='gate-']")];
+    expect(details).toHaveLength(3);
+    expect(details.every((el) => !el.open)).toBe(true);
+
+    act(() => {
+      toggle!.click();
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(wrap?.className).not.toContain("hidden");
+    expect(host.textContent).toContain("已处理关卡（3）");
+  });
+
+  it("keeps waiting gates immediately visible without hiding behind resolved toggle", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { messages: [] } })));
+    const waitingGate: UserGate = {
+      step: "confirm",
+      step_id: "step-confirm",
+      state: "open",
+      topic: "Approve deployment?",
+      findings: "Ready to ship",
+      summary: null,
+      resolution: "",
+      agenda: [{ id: "q1", question: "Proceed now?", options: ["Yes", "No"], status: "open", answer: "" }],
+      ended_by_user: false,
+      plan_change: null,
+      depends_on: [],
+      waiting_on: "user",
+      not_delivered: 0,
+      retry_at: null,
+      turns: 0,
+      reminders: 0,
+      opened_at: "2026-12-12T00:05:00Z",
+      first_reply_at: null,
+      closed_at: null,
+      channel_posts: null,
+    };
+    const task = completedTask({
+      status: "waiting_user",
+      phase: "waiting_user",
+      gates: [waitingGate],
+    });
+
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<WorkNow task={task} messages={[]} onGateChanged={vi.fn()} />);
+    });
+
+    expect(host.querySelector("[data-now-resolved-gates]")).toBeNull();
+    expect(host.textContent).toContain("需要你做什么");
+    expect(host.textContent).toContain("Approve deployment?");
+    const wrap = host.querySelector<HTMLElement>("[data-now-gates-wrap]");
+    expect(wrap?.className).not.toContain("hidden");
+    vi.unstubAllGlobals();
   });
 });

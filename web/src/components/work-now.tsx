@@ -167,9 +167,13 @@ export function WorkNow({ task, messages, onGateChanged }: {
   const copy = nowCopy(task, messages);
   const shown = (task.gates ?? []).filter(isGateShown);
   const waiting = shown.some(isGateWaiting);
+  const closedCount = shown.filter((gate) => !isGateWaiting(gate)).length;
   const fullResult = fullResultMarkdown(task);
   const fileNotice = fileDeliveryDegradationText(task.delivery);
   const [open, setOpen] = useState(false);
+  const [showResolvedGates, setShowResolvedGates] = useState(false);
+  const [hasUnsentDraft, setHasUnsentDraft] = useState(false);
+  const showGatesBlock = waiting || open || showResolvedGates || hasUnsentDraft;
   // Default collapsed into a compact bar across all widths so the conversation keeps vertical space.
   // Open gates stay outside the collapsible narrative and uncapped so the question and answer box are never clipped.
   return (
@@ -185,16 +189,36 @@ export function WorkNow({ task, messages, onGateChanged }: {
             <Markdown>{copy.state}</Markdown>
           </div>
         )}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="ml-auto shrink-0"
-          aria-expanded={open}
-          onClick={() => setOpen((value) => !value)}
-        >
-          {open ? "收起" : "展开"}
-        </Button>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {!waiting && !open && closedCount > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-now-resolved-gates=""
+              aria-expanded={showResolvedGates}
+              onClick={() => setShowResolvedGates((value) => !value)}
+              className={cn(
+                "h-7 shrink-0 px-2 text-xs",
+                showResolvedGates
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              已处理 {closedCount} 个关卡
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? "收起" : "展开"}
+          </Button>
+        </div>
       </div>
       {open && (
         <div
@@ -239,12 +263,25 @@ export function WorkNow({ task, messages, onGateChanged }: {
           <Markdown>{copy.conclusion}</Markdown>
         </div>
       </div>
-      {(shown.length > 0 || open) && (
+      {(waiting || open) ? (
         <h3 className="text-xs font-medium text-muted-foreground">需要你做什么</h3>
+      ) : (
+        showResolvedGates && closedCount > 0 && (
+          <h3 className="text-xs font-medium text-muted-foreground">已处理关卡（{closedCount}）</h3>
+        )
       )}
       {/* One TaskGates for the whole life of the block, so a reply still being typed survives the gate closing. */}
       {shown.length > 0 && onGateChanged && (
-        <TaskGates key="now-gates" task={task} onChanged={onGateChanged} language="zh-CN" />
+        <div data-now-gates-wrap="" className={cn(!showGatesBlock && "hidden")}>
+          <TaskGates
+            key="now-gates"
+            task={task}
+            onChanged={onGateChanged}
+            language="zh-CN"
+            compactClosed
+            onDraftPresenceChange={setHasUnsentDraft}
+          />
+        </div>
       )}
       {!waiting && <p data-now-idle className={cn("text-xs text-muted-foreground", !open && "hidden")}>不需要你操作</p>}
     </section>

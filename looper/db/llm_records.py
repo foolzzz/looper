@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -925,6 +925,274 @@ async def task_spend(since: datetime | None, until: datetime | None = None, *, p
                                                           requirement=row["requirement"], task_id=row["task_id"]),
              **{key: row[key] for key in row.keys() if key not in ("task_id", "title", "goal_id", "requirement")}}
             for row in rows]
+
+
+_RUN_CACHE_USAGE_REPORTED = (
+    "(r.input_tokens IS NOT NULL AND r.cache_read_tokens IS NOT NULL AND r.cache_creation_tokens IS NOT NULL)"
+)
+_ANALYTICS_TOTAL_TOKENS = (
+    "(COALESCE(sum(r.input_tokens), 0)::bigint"
+    " + COALESCE(sum(r.output_tokens), 0)::bigint"
+    " + COALESCE(sum(r.cache_read_tokens), 0)::bigint"
+    " + COALESCE(sum(r.cache_creation_tokens), 0)::bigint)"
+)
+_ANALYTICS_METRICS = f"""count(*) AS runs,
+               count(*) FILTER (WHERE r.status = 'running') AS running,
+               count(*) FILTER (WHERE r.status <> 'running' AND r.cost_usd IS NULL) AS unpriced_runs,
+               COALESCE(sum(r.cost_usd) FILTER (WHERE NOT {_RUN_EQUIVALENT}), 0)::float8 AS provider_priced_usd,
+               COALESCE(sum(r.cost_usd) FILTER (WHERE {_RUN_EQUIVALENT}), 0)::float8 AS equivalent_usd,
+               COALESCE(sum(r.input_tokens), 0)::bigint AS input_tokens,
+               COALESCE(sum(r.output_tokens), 0)::bigint AS output_tokens,
+               COALESCE(sum(r.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(sum(r.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+               count(*) FILTER (WHERE {_RUN_CACHE_USAGE_REPORTED}) AS cache_reported_runs,
+               COALESCE(sum(r.input_tokens::bigint + r.cache_read_tokens + r.cache_creation_tokens)
+                   FILTER (WHERE {_RUN_CACHE_USAGE_REPORTED}), 0)::bigint AS cache_hit_prompt_tokens,
+               COALESCE(sum(r.cache_read_tokens) FILTER (WHERE {_RUN_CACHE_USAGE_REPORTED}), 0)::bigint
+                   AS cache_hit_read_tokens"""
+_ANALYTICS_TASK_ORDERS = {
+    "cost": "COALESCE(sum(r.cost_usd), 0) DESC, max(r.created_at) DESC, r.task_id ASC",
+    "tokens": f"{_ANALYTICS_TOTAL_TOKENS} DESC, COALESCE(sum(r.cost_usd), 0) DESC, r.task_id ASC",
+    "runs": "count(*) DESC, COALESCE(sum(r.cost_usd), 0) DESC, r.task_id ASC",
+    "recent": "max(r.created_at) DESC, COALESCE(sum(r.cost_usd), 0) DESC, r.task_id ASC",
+}
+
+
+def _analytics_metrics(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize one analytics aggregate row into JSON-safe int/float metrics."""
+    if row is None:
+        return {
+            "runs": 0,
+            "running": 0,
+            "unpriced_runs": 0,
+            "cost_status": CostStatus.KNOWN.value,
+            "provider_priced_usd": 0.0,
+            "equivalent_usd": 0.0,
+            "total_usd": 0.0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "total_tokens": 0,
+            "cache_reported_runs": 0,
+            "cache_hit_prompt_tokens": 0,
+            "cache_hit_read_tokens": 0,
+        }
+    runs = int(row["runs"] or 0)
+    running = int(row["running"] or 0)
+    unpriced_runs = int(row["unpriced_runs"] or 0)
+    provider_priced_usd = round(float(row["provider_priced_usd"] or 0), 6)
+    equivalent_usd = round(float(row["equivalent_usd"] or 0), 6)
+    input_tokens = int(row["input_tokens"] or 0)
+    output_tokens = int(row["output_tokens"] or 0)
+    cache_read_tokens = int(row["cache_read_tokens"] or 0)
+    cache_creation_tokens = int(row["cache_creation_tokens"] or 0)
+    return {
+        "runs": runs,
+        "running": running,
+        "unpriced_runs": unpriced_runs,
+        "cost_status": (CostStatus.UNKNOWN if unpriced_runs > 0 else CostStatus.KNOWN).value,
+        "provider_priced_usd": provider_priced_usd,
+        "equivalent_usd": equivalent_usd,
+        "total_usd": round(provider_priced_usd + equivalent_usd, 6),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_creation_tokens": cache_creation_tokens,
+        "total_tokens": input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens,
+        "cache_reported_runs": int(row["cache_reported_runs"] or 0),
+        "cache_hit_prompt_tokens": int(row["cache_hit_prompt_tokens"] or 0),
+        "cache_hit_read_tokens": int(row["cache_hit_read_tokens"] or 0),
+    }
+
+
+def _analytics_like(text: str) -> str:
+    """Escape ``text`` as an ILIKE substring pattern."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+async def spend_analytics(
+    since: datetime | None,
+    until: datetime | None = None,
+    *,
+    project_id: str | None = None,
+    manager_id: str | None = None,
+    search: str | None = None,
+    sort_by: str = "cost",
+    limit: int = 50,
+    offset: int = 0,
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any]:
+    """Token and spend analytics over [``since``, ``until``), rolled up globally, by project, unassigned, and by task.
+
+    When ``project_id`` is None, ``sum(projects) + unassigned == total``. When ``project_id`` is given, ``total`` and
+    ``projects`` cover only that project's task spend runs and ``unassigned`` is zeroed. Each returned task includes
+    its all-time spend (``all_time_spent_usd``) alongside its effective and own budget caps so budget utilization bars
+    stay accurate for narrow time windows.
+    """
+    from .tasks import task_name
+
+    pool = pool or get_pool()
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    order_by = _ANALYTICS_TASK_ORDERS.get(sort_by, _ANALYTICS_TASK_ORDERS["cost"])
+    by_manager, manager_args = (
+        ("", ()) if manager_id is None else (" AND (r.agent_id = $4 OR t.manager_id = $4)", (manager_id,))
+    )
+
+    total_row = await pool.fetchrow(
+        f"""
+        SELECT {_ANALYTICS_METRICS}
+        FROM llm_records r
+        LEFT JOIN tasks t ON t.id = r.task_id
+        WHERE {_IN_RANGE}{by_manager}
+        """,
+        since, until, project_id, *manager_args,
+    )
+
+    project_rows = await pool.fetch(
+        f"""
+        SELECT t.project_id, p.name AS project_name, p.task_budget_usd AS project_task_budget_usd,
+               count(DISTINCT r.task_id) AS tasks_count,
+               {_ANALYTICS_METRICS}
+        FROM llm_records r
+        LEFT JOIN tasks t ON t.id = r.task_id
+        LEFT JOIN projects p ON p.id = t.project_id
+        WHERE {_IN_RANGE}{by_manager}
+          AND {_RUN_SPEND_ROLE} IS NOT NULL
+          AND r.task_id IS NOT NULL
+          AND t.project_id IS NOT NULL
+        GROUP BY t.project_id, p.name, p.task_budget_usd
+        ORDER BY COALESCE(sum(r.cost_usd), 0) DESC, {_ANALYTICS_TOTAL_TOKENS} DESC, COALESCE(p.name, '') ASC
+        """,
+        since, until, project_id, *manager_args,
+    )
+
+    if project_id is None:
+        unassigned_row = await pool.fetchrow(
+            f"""
+            SELECT {_ANALYTICS_METRICS}
+            FROM llm_records r
+            LEFT JOIN tasks t ON t.id = r.task_id
+            WHERE {_IN_RANGE}{by_manager}
+              AND (r.task_id IS NULL OR t.project_id IS NULL OR {_RUN_SPEND_ROLE} IS NULL)
+            """,
+            since, until, project_id, *manager_args,
+        )
+        unassigned = _analytics_metrics(unassigned_row)
+    else:
+        unassigned = _analytics_metrics(None)
+
+    task_params: list[Any] = [since, until, project_id, *manager_args]
+    search_clause = ""
+    search_term = (search or "").strip()
+    if search_term:
+        search_idx = len(task_params) + 1
+        search_clause = (
+            f" AND (t.id ILIKE ${search_idx} OR COALESCE(t.title, '') ILIKE ${search_idx} "
+            f"OR COALESCE(t.goal_id, '') ILIKE ${search_idx} OR COALESCE(t.requirement, '') ILIKE ${search_idx} "
+            f"OR COALESCE(p.name, '') ILIKE ${search_idx})"
+        )
+        task_params.append(_analytics_like(search_term))
+    task_where = f"{_IN_RANGE}{by_manager} AND {_RUN_SPEND_ROLE} IS NOT NULL{search_clause}"
+
+    total_tasks = int(
+        await pool.fetchval(
+            f"""
+            SELECT count(DISTINCT r.task_id)
+            FROM llm_records r
+            JOIN tasks t ON t.id = r.task_id
+            LEFT JOIN projects p ON p.id = t.project_id
+            WHERE {task_where}
+            """,
+            *task_params,
+        )
+        or 0
+    )
+
+    task_rows: Sequence[Mapping[str, Any]] = ()
+    if total_tasks > offset:
+        limit_idx = len(task_params) + 1
+        offset_idx = limit_idx + 1
+        task_rows = await pool.fetch(
+            f"""
+            SELECT r.task_id, t.title, t.goal_id, t.requirement, t.status, t.project_id,
+                   p.name AS project_name, max(r.created_at) AS last_run_at,
+                   COALESCE(t.budget_usd, p.task_budget_usd) AS task_budget_usd,
+                   t.budget_usd AS own_budget_usd,
+                   {_ANALYTICS_METRICS}
+            FROM llm_records r
+            JOIN tasks t ON t.id = r.task_id
+            LEFT JOIN projects p ON p.id = t.project_id
+            WHERE {task_where}
+            GROUP BY r.task_id, t.title, t.goal_id, t.requirement, t.status, t.project_id,
+                     p.name, t.budget_usd, p.task_budget_usd
+            ORDER BY {order_by}
+            LIMIT ${limit_idx} OFFSET ${offset_idx}
+            """,
+            *task_params, limit, offset,
+        )
+
+    all_time_by_task: dict[str, float] = {}
+    if task_rows:
+        page_task_ids = [row["task_id"] for row in task_rows]
+        spent_rows = await pool.fetch(
+            f"""
+            SELECT task_id, COALESCE(sum(cost_usd), 0)::float8 AS spent_usd
+            FROM llm_records
+            WHERE task_id = ANY($1::text[]) AND {TASK_SPEND}
+            GROUP BY task_id
+            """,
+            page_task_ids,
+        )
+        all_time_by_task = {
+            row["task_id"]: round(float(row["spent_usd"] or 0), 6)
+            for row in spent_rows
+        }
+
+    projects = [
+        {
+            "project_id": row["project_id"],
+            "project_name": row["project_name"],
+            "project_task_budget_usd": (
+                float(row["project_task_budget_usd"]) if row["project_task_budget_usd"] is not None else None
+            ),
+            "tasks_count": int(row["tasks_count"] or 0),
+            **_analytics_metrics(row),
+        }
+        for row in project_rows
+    ]
+
+    tasks = []
+    for row in task_rows:
+        last_run = row["last_run_at"]
+        tasks.append({
+            "task_id": row["task_id"],
+            "name": task_name(
+                title=row["title"],
+                goal_id=row["goal_id"],
+                requirement=row["requirement"],
+                task_id=row["task_id"],
+            ),
+            "status": row["status"],
+            "project_id": row["project_id"],
+            "project_name": row["project_name"],
+            "last_run_at": last_run.isoformat() if hasattr(last_run, "isoformat") else last_run,
+            "task_budget_usd": float(row["task_budget_usd"]) if row["task_budget_usd"] is not None else None,
+            "own_budget_usd": float(row["own_budget_usd"]) if row["own_budget_usd"] is not None else None,
+            "all_time_spent_usd": all_time_by_task.get(row["task_id"], 0.0),
+            **_analytics_metrics(row),
+        })
+
+    return {
+        "total": _analytics_metrics(total_row),
+        "unassigned": unassigned,
+        "projects": projects,
+        "tasks": tasks,
+        "total_tasks": total_tasks,
+        "more_tasks": max(0, total_tasks - (offset + len(tasks))),
+    }
 
 
 async def failure_stats(since: datetime, *, pool: asyncpg.Pool | None = None) -> dict[str, Any]:

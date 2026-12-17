@@ -23,8 +23,8 @@ import { txStatic, useLocale, type Locale } from "@/lib/i18n";
 import { fetchManagerMetrics, type ManagerMetrics as Metrics } from "@/lib/manager-metrics";
 import { RUN_STATUS } from "@/lib/schedules";
 import { historyHref } from "@/pages/agent-history";
-import { CostGuardSummary } from "@/components/cost-guard-summary";
-import { formatTpm, formatUsd } from "@/lib/usage";
+import { TokenSpendAnalytics } from "@/components/token-spend-analytics";
+import { formatTpm } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** The groups always counted; "Needs you", "Cancelled" and "Other" show only when they hold a task. */
@@ -514,38 +514,27 @@ function Schedules({ schedules }: { schedules: OverviewSchedules }) {
   );
 }
 
-function Spend({ spend }: { spend: Overview["spend_today"] }) {
+function Spend({
+  spend,
+  onNavigate,
+}: {
+  spend: Overview["spend_today"];
+  onNavigate?: (target: string) => void;
+}) {
   const { tx } = useLocale();
+  const [period, setPeriod] = useState<string>("today");
   return (
     <Section
-      title={tx("今日花费", "Today's spend")}
-      meta={<span title={spend.since}>{tx("自服务器时间今日零点起启动的运行", "runs started since midnight, server time")}</span>}
+      title={period === "today" ? tx("今日花费", "Today's spend") : tx("Token 与花费", "Token & spend")}
+      meta={<span title={spend.since}>{tx("Token 与预算花费 · 按项目 / 任务 / 时间段汇总", "Token & budget spend by project, task & period")}</span>}
     >
-      <p className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
-        <span>
-          <span className="text-lg font-semibold tabular-nums">{formatUsd(spend.provider_priced_usd)}</span>{" "}
-          <span className="text-muted-foreground">{tx("按量计费", "provider-priced")}</span>
-        </span>
-        <span>
-          <span className="text-lg font-semibold tabular-nums">{formatUsd(spend.equivalent_usd)}</span>{" "}
-          <span className="text-muted-foreground">{tx("订阅折算", "subscription equivalent")}</span>
-        </span>
-      </p>
-      <p className="mt-2 text-xs text-muted-foreground">
-        {tx(
-          "按量计费为实际支出：使用 API Key 运行并按供应商价格计费。订阅折算为运行时自带登录消耗按 API 单价折算的参考值，不计入实际账单。",
-          "Provider-priced is money: API-key runs at their provider's prices. The subscription equivalent is what a runtime's own login used, at API prices; it is not billed.",
-        )}
-      </p>
-      {spend.unpriced_runs > 0 && (
-        <p className="mt-1 text-xs text-warning">
-          {tx(
-            `未计价运行：${spend.unpriced_runs} 次（结束时未记录花费：无结果或该模型暂无价格）`,
-            `Unpriced runs: ${spend.unpriced_runs} (ended without a cost: no result, or no price for their model)`,
-          )}
-        </p>
-      )}
-      <CostGuardSummary />
+      <TokenSpendAnalytics
+        defaultPeriod="today"
+        fallbackTodaySpend={spend}
+        showCostGuard
+        onNavigate={onNavigate}
+        onPeriodChange={setPeriod}
+      />
     </Section>
   );
 }
@@ -868,7 +857,7 @@ function ManagerMetricsSection() {
   );
 }
 
-export function DashboardPage() {
+export function DashboardPage({ onNavigate }: { onNavigate?: (target: string) => void } = {}) {
   const { locale, tx } = useLocale();
   const waitingGates = useWaitingGates();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -926,7 +915,7 @@ export function DashboardPage() {
         <TaskQualitySection />
         <Concurrency projects={overview.projects} idle={overview.idle_projects} />
         {overview.schedules.total > 0 && <Schedules schedules={overview.schedules} />}
-        <Spend spend={overview.spend_today} />
+        <Spend spend={overview.spend_today} onNavigate={onNavigate} />
       </>}
     </div>
   );

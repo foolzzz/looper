@@ -14,6 +14,7 @@ import { ProjectSettingsForm } from "@/components/project-settings";
 import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
 import { ProjectWorkspaceGroupCard } from "@/components/project-workspace-group-card";
 import { TabStrip } from "@/components/tab-strip";
+import { TokenSpendAnalytics } from "@/components/token-spend-analytics";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import {
   fetchKnowledge,
@@ -76,6 +77,7 @@ async function fetchArchivedProjectTasks(signal?: AbortSignal): Promise<TaskInfo
 
 const TABS = [
   { id: "overview", label: "Overview", zhLabel: "概览" },
+  { id: "usage", label: "Usage & Spend", zhLabel: "Token 与花费" },
   { id: "knowledge", label: "Knowledge", zhLabel: "知识库" },
   { id: "skills", label: "Skills", zhLabel: "技能" },
   { id: AGENT_PROFILE.slug, label: AGENT_PROFILE.plural, zhLabel: "智能体配置" },
@@ -881,6 +883,14 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
 
       <div id="project-tabpanel" role="tabpanel" aria-labelledby={`project-tab-${tab}`}>
         {tab === "overview" && <Overview project={project} onTab={openTab} />}
+        {tab === "usage" && (
+          <TokenSpendAnalytics
+            key={project.project_id}
+            fixedProjectId={project.project_id}
+            fixedProjectName={project.name}
+            defaultPeriod="7d"
+          />
+        )}
         {tab === "knowledge" && <ProjectKnowledgeSection projectId={project.project_id} openDraftId={focus} />}
         {tab === "skills" && <ProjectSkillsSection projectId={project.project_id} />}
         {tab === AGENT_PROFILE.slug && (

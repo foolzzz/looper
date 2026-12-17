@@ -99,6 +99,7 @@
  "connector_vault.delete": "inside",
  "connector_vault.list": "inside",
  "connector_vault.upsert": "inside",
+ "cost_analytics": "inside",
  "cost_guard.get": "inside",
  "cost_guard.update": "inside",
  "cost_holds.decide": "inside",
