@@ -209,3 +209,23 @@ def test_status_schema_accepts_records_and_their_windows() -> None:
     api_v1.validate_arguments(schema, channel)
     with pytest.raises(Exception):
         api_v1.validate_arguments(schema, {**channel, "catchup": {**channel["catchup"], "unhandled": [{**record, "reason": "other"}]}})
+
+
+def test_discovery_unhandled_record_labels_chat_discovery_not_unknown_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.channels.registry import ChannelRegistry
+
+    records = [
+        {"record_id": "r-disc", "chat_id": "", "chat_name": "", "message_count": None,
+         "oldest": 100.0, "newest": 200.0, "reason": "boundary_expired", "detail": "boundary_expired"},
+        {"record_id": "r-large", "chat_id": "", "chat_name": "", "message_count": None,
+         "oldest": 100.0, "newest": 200.0, "reason": "failure", "detail": "too_large"},
+    ]
+    registry = ChannelRegistry(MessageBus(runtime_root=tmp_path))
+    monkeypatch.setattr(registry, "list_channels", lambda: [
+        {"channel_id": "channel-lark", "catchup": {"windows": [], "unhandled": records}}])
+    by_id = {check["id"]: check for check in registry.catchup_checks()}
+    assert by_id["lark_catchup:channel-lark:record:r-disc"]["detail"].startswith("Chat discovery:")
+    assert "Unknown chat" not in by_id["lark_catchup:channel-lark:record:r-disc"]["detail"]
+    assert by_id["lark_catchup:channel-lark:record:r-large"]["detail"].startswith("Unknown chat:")

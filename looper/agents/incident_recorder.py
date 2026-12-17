@@ -35,13 +35,18 @@ def is_non_actionable_advisory_check(check: Mapping[str, Any]) -> bool:
     """Return ``True`` for advisory ``warn`` checks that should not open incidents.
 
     Unused saved profiles emit a ``warn`` status check explaining that no active
-    role, manager, or task uses the profile, or checks may explicitly set
-    ``advisory: True``. Failures (``status == "fail"``) are never suppressed.
+    role, manager, or task uses the profile, age-skipped or auto-retrying
+    ``lark_catchup:*`` checks emit ``warn`` (while real catch-up failures emit
+    ``fail``), or checks may explicitly set ``advisory: True``. Failures
+    (``status == "fail"``) are never suppressed.
     """
     status = str(check.get("status") or "").strip().lower()
     if status != "warn":
         return False
     if check.get("advisory") is True:
+        return True
+    check_id = str(check.get("id") or "").strip()
+    if check_id.startswith("lark_catchup:"):
         return True
     detail = str(check.get("detail") or "").lower()
     segments = [part.strip() for part in detail.split(";") if part.strip()]
