@@ -1198,6 +1198,8 @@ class ManagerAgent:
         self._late_turns: set[asyncio.Task[Any]] = set()
         # Retired runtimes' tree cleanup, separate from turns that can ignore cancellation indefinitely.
         self._runtime_cleanups: set[asyncio.Task[None]] = set()
+        # Advisory background warm-standby priming tasks (cancelled cleanly on stop).
+        self._prime_tasks: set[asyncio.Task[Any]] = set()
         # Looper's platform tools (set by ``serve``): what Claude's calls in a turn act through.
         self.ops: ManagerOps | None = None
         # The envelope the message loop is handling, and the ones a stop found unfinished (the fleet settles or
@@ -1636,6 +1638,12 @@ class ManagerAgent:
         handling = ([self._handling] if self._handling is not None else []) + self._router.handling()
         pending = [(e, "") for e in handling] + [(t.envelope, t.partial) for t in tokens if t.envelope is not None]
         self.stopped_in_flight = tuple({e.message_id: (e, partial) for e, partial in pending}.values())
+        if self._prime_tasks:
+            pending_primes = list(self._prime_tasks)
+            self._prime_tasks.clear()
+            for task in pending_primes:
+                task.cancel()
+            await asyncio.gather(*pending_primes, return_exceptions=True)
         if self._bus is not None:
             self._bus.unsubscribe_topic(MessageType.USER_MESSAGE.value, self._receive)
         if self._task:
@@ -4092,6 +4100,112 @@ class ManagerAgent:
         finally:
             self._current.reset(token)
 
+    async def prime_session_warm_standby(
+        self, key: session_routing.SessionKey | None = None,
+    ) -> asyncio.Task[None] | None:
+        """Pre-warm an ACP warm-pool standby matching a fresh session's exact launch fingerprint.
+
+        Does not start or mutate ``self._claude`` so ``_render_state`` and stop-matrix invariants
+        remain untouched. Advisory only: any non-cancellation error is logged at debug level.
+        """
+        target = key or session_routing.MAIN_KEY
+        session = (
+            self._sessions[MAIN_SESSION]
+            if target.kind is session_routing.SessionKind.MAIN
+            else self._router.session(target)
+        )
+        tok = self._current.set(session)
+        try:
+            if self._turned_off or session.claude.started:
+                return None
+            await self._load_db_config()
+            if self._turned_off:
+                return None
+            if not self._session_loaded:
+                await self._load_session_state()
+            if session.session_id or self._launches_restricted():
+                return None
+            agent_settings = await self._load_agent_settings(fallback=False)
+            if agent_settings.error or agent_settings.profile_error:
+                return None
+            await self._read_templates()
+            library = await load_installed(
+                self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id,
+            )
+            library = await self._library_with_server(library)
+            launch = Launch(agent_settings, library, role=AgentType.MANAGER, use_id="manager")
+            if self.ops is not None and await outbound_hook.enabled():
+                if not launch.runtime.tool_hook:
+                    return None
+                launch = replace(
+                    launch,
+                    tool_hook=self.ops.tool_hook(
+                        self._runtime_root, self._config.claude_bin, launch.library,
+                        session_key=self._session_now().key,
+                    ),
+                )
+            launch = await llmrec.attach(
+                launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir(),
+            )
+            if manager_shell_sandbox.applies(self.agent_id, key=self._session_now().route):
+                if manager_shell_sandbox.unsupported(launch):
+                    return None
+                launch = await manager_shell_sandbox.attach(
+                    launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),
+                    config_file=self._config.ops_file,
+                )
+            tools = await self.ops.current_listing(None) if self.ops is not None else []
+            self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
+            self._memory_contract = ops_memory.contract_for(tools)
+            self._attention_contract = ops_attention_ack.contract_for(tools)
+            self._research = self._research_sources(tools, launch)
+            system_prompt = self._composed_prompt(agent_settings)
+            if launch.shell_sandbox is not None:
+                system_prompt = await asyncio.to_thread(
+                    manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir(),
+                )
+            prompt_file = system_prompt.write_file(self._session_root())
+            command = await asyncio.to_thread(self._claude_command, prompt_file, launch, resume=False)
+            probe = launch.runtime.resident_session(self._resident_label())
+            if not hasattr(probe, "prime_warm_standby"):
+                return None
+            await probe.start(
+                command,
+                cwd=str(self._session_work_dir()),
+                signature=None,
+                env=self._session_environment(launch),
+                **manager_shell_sandbox.start_options(launch),
+            )
+            return await probe.prime_warm_standby()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("%s: warm standby prewarm skipped for %s: %s", self._log, target.text, exc)
+            return None
+        finally:
+            self._current.reset(tok)
+
+    def schedule_prime_session(
+        self, key: session_routing.SessionKey | None = None,
+    ) -> asyncio.Task[Any] | None:
+        """Fire-and-forget wrapper around ``prime_session_warm_standby`` gated by ``warm_pool_enabled()``."""
+        from ..runtimes.warm_pool import warm_pool_enabled
+
+        if not warm_pool_enabled():
+            return None
+        task = asyncio.create_task(self.prime_session_warm_standby(key))
+        self._prime_tasks.add(task)
+
+        def _done(finished: asyncio.Task[Any]) -> None:
+            self._prime_tasks.discard(finished)
+            if not finished.cancelled():
+                exc = finished.exception()
+                if exc is not None:
+                    logger.debug("%s: scheduled warm standby prime failed: %s", self._log, exc)
+
+        task.add_done_callback(_done)
+        return task
+
     def _matches_session_pin_key(self, session: ManagerSession, session_key: str) -> bool:
         target = (session_key or "").strip()
         if not target:
@@ -4771,24 +4885,32 @@ class ManagerAgent:
             if policy is session_visibility.CLIENT_ALLOWLIST:
                 # An API client names a task's project, template or workflow: those lists, not the operator's
                 # profile, ready tasks, open gates or goals.
-                for item, section in ((SessionInput.PROJECTS, self._projects_section),
-                                      (SessionInput.TEMPLATES, self._templates_section),
-                                      (SessionInput.WORKFLOWS, self._workflows_section)):
-                    if item in policy.inputs:
-                        parts += await section()
+                coros = [
+                    section()
+                    for item, section in ((SessionInput.PROJECTS, self._projects_section),
+                                          (SessionInput.TEMPLATES, self._templates_section),
+                                          (SessionInput.WORKFLOWS, self._workflows_section))
+                    if item in policy.inputs
+                ]
+                for chunk in await asyncio.gather(*coros) if coros else ():
+                    parts += chunk
             return parts
         scope = self._session_now().scope
         if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
             inputs = session_visibility.inputs_for(scope).inputs
             parts: list[str] = []
-            for item, section in ((SessionInput.PROJECTS, self._projects_section),
-                                  (SessionInput.TEMPLATES, self._templates_section),
-                                  (SessionInput.WORKFLOWS, self._workflows_section),
-                                  (SessionInput.READY_TASKS, self._ready_tasks_section)):
-                if item in inputs:
-                    parts += await section()
+            coros = [
+                section()
+                for item, section in ((SessionInput.PROJECTS, self._projects_section),
+                                      (SessionInput.TEMPLATES, self._templates_section),
+                                      (SessionInput.WORKFLOWS, self._workflows_section),
+                                      (SessionInput.READY_TASKS, self._ready_tasks_section))
+                if item in inputs
+            ]
             if SessionInput.OPEN_GATES in inputs:
-                parts += await self._open_gates_section(envelope)
+                coros.append(self._open_gates_section(envelope))
+            for chunk in await asyncio.gather(*coros) if coros else ():
+                parts += chunk
             if SessionInput.GOALS in inputs and (active_goals := active_goal_snapshots(self._goal_snapshots)):
                 parts += ["当前活跃目标:", *(f"  - [{snap.status}] {snap.title or gid}: {snap.progress}"
                                             for gid, snap in active_goals), ""]
@@ -4812,11 +4934,14 @@ class ManagerAgent:
                     profile = ""
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
-        parts += await self._projects_section()
-        parts += await self._templates_section()
-        parts += await self._workflows_section()
-        parts += await self._ready_tasks_section()
-        parts += await self._open_gates_section(envelope)
+        for chunk in await asyncio.gather(
+            self._projects_section(),
+            self._templates_section(),
+            self._workflows_section(),
+            self._ready_tasks_section(),
+            self._open_gates_section(envelope),
+        ):
+            parts += chunk
 
         if active_goals := active_goal_snapshots(self._goal_snapshots):
             parts.append("当前活跃目标:")

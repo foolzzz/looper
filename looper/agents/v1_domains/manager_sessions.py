@@ -236,6 +236,8 @@ async def run(server, operation, arguments, principal, headers):
     elif key.kind is not SessionKind.MAIN and await db_manager_sessions.get(agent.agent_id, key.text) is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     await agent.reset_named_session(key)
+    if hasattr(agent, "schedule_prime_session"):
+        agent.schedule_prime_session(key)
     rows = await _rows(agent)
     found = next((row for row in rows if row["key"] == key.text), None)
     if found is None:
@@ -292,6 +294,8 @@ async def _operate(agent: Any, operation_id: str, arguments: dict[str, Any]) -> 
                 await agent._selectable_profile(arguments["profile_id"])
             row = await db_operator_sessions.create(
                 manager_id, new_operator_thread_id(), name, name_key, arguments.get("profile_id"), limit=limit)
+            if hasattr(agent, "schedule_prime_session"):
+                agent.schedule_prime_session(operator_key(row["thread_id"]))
             return await _operator_row(agent, row)
         if operation_id == "manager_sessions.rename":
             name, name_key = normalize_name(arguments["name"])
