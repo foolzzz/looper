@@ -125,7 +125,7 @@ describe("Work plan on the page", () => {
     const later = document.getElementById("gate-ask/later") as HTMLDetailsElement;
     expect(earlier).toBeInstanceOf(HTMLDetailsElement);
     expect(earlier.open).toBe(false);
-    expect(later.open).toBe(true);
+    expect(later.open).toBe(false);
     expect(document.querySelectorAll('[id="gate-ask/earlier"]')).toHaveLength(1);
 
     const button = host.querySelector('[data-step-key="ask/earlier"] button') as HTMLButtonElement;

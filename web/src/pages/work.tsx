@@ -1473,7 +1473,7 @@ function WorkPageContent({
                     <AgentHistoryPage sub={selection.sub} query={selection.query} />
                   )}
                   {selection.page === "dashboard" && (
-                    <div className="p-6"><DashboardPage /></div>
+                    <div className="p-6"><DashboardPage onNavigate={onNavigate} /></div>
                   )}
                   {selection.page === "messages" && (
                     <div className="p-6"><MessageStreamPage query={selection.query} /></div>
@@ -1508,7 +1508,7 @@ function WorkPageContent({
             </div>
           ) : (
             <>
-              <header aria-label={tx("当前任务", "Current task")} className="shrink-0 space-y-1.5 border-b border-border/70 px-3 py-2">
+              <header aria-label={tx("当前任务", "Current task")} className="shrink-0 space-y-1 border-b border-border/70 px-4 py-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {listButton}
                   <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={heading}>{heading}</h1>
@@ -1592,9 +1592,13 @@ function WorkPageContent({
                     <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                   </div>
                 </div>
-                {selected.project_name && <p className="truncate text-xs text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    {selected.project_name && (
+                      <p className="max-w-[14rem] truncate text-xs text-muted-foreground" title={selected.project_name}>
+                        {selected.project_name}
+                      </p>
+                    )}
                     <a
                       className={`${LINK} block max-w-full truncate`}
                       title={`#tasks/${taskId}`}
@@ -1750,13 +1754,13 @@ function WorkPageContent({
                   )}
                 </div>
                 {stepAgents.length > 0 && (splitOpen || taskCenterTab === "conversation") && (
-                  <div role="tablist" aria-label={tx("任务智能体会话", "Task agent sessions")} className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <div role="tablist" aria-label={tx("任务智能体会话", "Task agent sessions")} className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pt-0.5 [scrollbar-width:thin]">
                     <button
                       type="button"
                       role="tab"
                       aria-selected={!selectedStepAgent}
                       onClick={() => openTaskAgent(taskId)}
-                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
+                      className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                     >
                       {tx("规划者会话", "Planner session")}
                     </button>
@@ -1769,7 +1773,7 @@ function WorkPageContent({
                           role="tab"
                           aria-selected={activeTab}
                           onClick={() => openTaskAgent(taskId, agent.id)}
-                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${activeTab ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
+                          className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${activeTab ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                         >
                           {taskAgentShortLabel(agent)}
                         </button>
@@ -1784,7 +1788,7 @@ function WorkPageContent({
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
                 disabled={draftSaving} compact onResult={onControlResult} onDeleted={() => { bumpTasks(); openManager("manager"); }} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
-                <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
+                <div data-work-now="" className="shrink-0 max-h-[36dvh] overflow-y-auto empty:hidden border-b border-border px-4" />
                 {(() => {
                   const conversationPane = selectedStepAgent ? (
                     <WorkAgentTranscript
