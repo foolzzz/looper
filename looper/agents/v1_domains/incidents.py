@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from datetime import datetime, timezone
+
 import asyncpg
 
+from ...db import attention_acks as db_acks
 from ...db import system_incidents as db_incidents
 from ...db.connection import PoolFencedError, PoolNotInitializedError
 from .. import incident_recorder
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _INT, _NULL_STR, _STR, _array, _object
 from ..ops import ErrorCode, PublicOpError
+
+logger = logging.getLogger(__name__)
 
 _SEVERITY = {"type": "string", "enum": sorted(db_incidents.VALID_SEVERITIES)}
 _STATE = {"type": "string", "enum": sorted(db_incidents.VALID_STATES)}
@@ -168,6 +175,7 @@ async def run(server, operation, arguments, principal, headers):
         )
         if row is None:
             raise PublicOpError(ErrorCode.NOT_FOUND, "incident not found")
+        await _settle_resolved_lark_catchup_ack(row, actor=str(principal.client_name or principal.key or "operator"))
         return {"incident": incident_recorder.serialize_incident(row)}
     except PublicOpError:
         raise
@@ -177,3 +185,36 @@ async def run(server, operation, arguments, principal, headers):
         raise PublicOpError(ErrorCode.INVALID, str(exc)) from None
     except (PoolNotInitializedError, PoolFencedError, asyncpg.PostgresError):
         raise PublicOpError(ErrorCode.UNAVAILABLE, "incident ledger database is unavailable") from None
+
+
+async def _settle_resolved_lark_catchup_ack(row: dict[str, object], *, actor: str) -> None:
+    """Best-effort: resolving a fail-grade ``lark_catchup:*`` incident also acknowledges it in Needs you
+    so ``attention.settle_catchup_checks`` stops re-opening the static dropped-window record on the next poll."""
+    try:
+        payload = json.loads(str(row.get("detail_json") or "{}"))
+    except ValueError:
+        return
+    if not isinstance(payload, dict):
+        return
+    check_id = str(payload.get("check_id") or "").strip()
+    if not check_id.startswith("lark_catchup:") or str(payload.get("status") or "").strip().lower() != "fail":
+        return
+    detail = str(payload.get("detail") or "").strip()
+    try:
+        await db_acks.upsert(
+            [
+                {
+                    "item_key": check_id,
+                    "kind": "deliveries",
+                    "fingerprint": {"detail": detail},
+                    "title": (detail or check_id)[:240],
+                    "acked_at": datetime.now(timezone.utc),
+                    "operator": actor,
+                    "via": "incidents.resolve",
+                    "batch_id": str(row.get("incident_id") or check_id),
+                    "filter": None,
+                }
+            ]
+        )
+    except Exception:
+        logger.debug("incidents.resolve: could not persist delivery ack for %s", check_id, exc_info=True)

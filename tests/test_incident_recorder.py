@@ -340,3 +340,65 @@ def test_reconcile_ignores_unused_profile_advisory_and_auto_resolves_legacy_inci
         assert refreshed["status_checks:channel-bot:channel_down"]["occurrences"] == 2
 
     asyncio.run(scenario())
+
+
+def test_reconcile_suppresses_lark_catchup_advisory_warns_and_auto_resolves_legacy() -> None:
+    pool = _MemoryIncidentsPool()
+    t0 = datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc)
+
+    boundary_warn = {
+        "id": "lark_catchup:channel-lark:record:202fc272cfdd",
+        "label": "Lark catch-up skipped (boundary_expired)",
+        "status": "warn",
+        "detail": (
+            "Chat discovery: an unknown number of messages not handled, "
+            "2026-12-15T23:26:30+00:00 – 2026-12-15T23:54:47+00:00; boundary_expired"
+        ),
+        "fix": "Forward any messages you still need to Looper.",
+    }
+    pending_warn = {
+        "id": "lark_catchup:channel-lark:::1797487088.8:pending:None",
+        "label": "Lark catch-up pending retry",
+        "status": "warn",
+        "detail": "Chat discovery: 2026-12-17T05:00:00+00:00 – 2026-12-17T05:01:00+00:00; pending; attempts=1;",
+        "fix": "Looper will retry this window automatically.",
+    }
+    perm_fail = {
+        "id": "lark_catchup:channel-lark:record:fail99",
+        "label": "Lark catch-up dropped (permission)",
+        "status": "fail",
+        "detail": "Ops Group: an unknown number of messages not handled; failure (permission)",
+        "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
+    }
+
+    assert incident_recorder.is_non_actionable_advisory_check(boundary_warn)
+    assert incident_recorder.is_non_actionable_advisory_check(pending_warn)
+    assert not incident_recorder.is_non_actionable_advisory_check(perm_fail)
+
+    async def scenario() -> None:
+        legacy = await db_incidents.record_or_bump_incident(
+            dedup_key="status_checks:channel-lark:record:202fc272cfdd:lark_catchup",
+            source=incident_recorder.DEFAULT_SOURCE,
+            component="channel-lark:record:202fc272cfdd",
+            severity="warn",
+            summary="Lark catch-up skipped (boundary_expired)",
+            detail_json='{"check_id":"lark_catchup:channel-lark:record:202fc272cfdd","status":"warn"}',
+            remediation="Forward any messages you still need to Looper.",
+            now=t0,
+            pool=pool,
+        )
+        assert legacy["state"] == "open"
+
+        result = await incident_recorder.reconcile_status_checks(
+            [boundary_warn, pending_warn, perm_fail],
+            pool=pool,
+        )
+        assert result == {"recorded": 1, "resolved": 1, "skipped": False}
+
+        by_key = {row["dedup_key"]: row for row in await db_incidents.list_incidents(pool=pool)}
+        assert by_key["status_checks:channel-lark:record:202fc272cfdd:lark_catchup"]["state"] == "resolved"
+        assert "status_checks:channel-lark:::1797487088.8:pending:None:lark_catchup" not in by_key
+        assert by_key["status_checks:channel-lark:record:fail99:lark_catchup"]["state"] == "open"
+        assert by_key["status_checks:channel-lark:record:fail99:lark_catchup"]["severity"] == "error"
+
+    asyncio.run(scenario())

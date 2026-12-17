@@ -662,3 +662,56 @@ def test_v1_incidents_operations_and_status_hook(monkeypatch: pytest.MonkeyPatch
         assert not_found_err.value.code is ErrorCode.NOT_FOUND
 
     asyncio.run(scenario())
+
+
+def test_resolving_lark_catchup_fail_incident_writes_delivery_ack_to_prevent_resurrection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents import attention
+    from looper.db import attention_acks as db_acks
+
+    pool = _FakeIncidentsPool()
+    monkeypatch.setattr(db_incidents, "get_pool", lambda: pool)
+    acked_rows: list[dict[str, Any]] = []
+
+    async def fake_upsert(rows: list[dict[str, Any]], *, db: Any = None) -> None:
+        acked_rows.extend(rows)
+
+    async def fake_active(*, kinds: Any = None, db: Any = None) -> list[dict[str, Any]]:
+        return list(acked_rows)
+
+    monkeypatch.setattr(db_acks, "upsert", fake_upsert)
+    monkeypatch.setattr(db_acks, "active", fake_active)
+
+    check = {
+        "id": "lark_catchup:channel-lark:record:fail42",
+        "label": "Lark catch-up dropped (permission)",
+        "status": "fail",
+        "detail": "Ops Group: an unknown number of messages not handled, 2026-12-16T00:00:00+00:00 – 2026-12-16T00:05:00+00:00; failure (permission)",
+        "fix": "Forward any you still need to Looper, then acknowledge this item in Needs you.",
+    }
+
+    async def scenario() -> None:
+        await incident_recorder.reconcile_status_checks([check], pool=pool)
+        active = await db_incidents.list_incidents(state="active", pool=pool)
+        assert len(active) == 1
+        inc = active[0]
+
+        resolve_op = api_v1.find("POST", "/api/v1/incidents/resolve")
+        assert resolve_op is not None
+        res = await incidents_domain.run(
+            None, resolve_op, {"incident_id": inc["incident_id"], "note": "checked"}, api_v1.OPERATOR, {}
+        )
+        assert res["incident"]["state"] == "resolved"
+        assert len(acked_rows) == 1
+        assert acked_rows[0]["item_key"] == check["id"]
+        assert acked_rows[0]["kind"] == "deliveries"
+
+        # Next status poll settles the catch-up check to ok, so reconciliation does NOT reopen it.
+        settled = await attention.settle_catchup_checks([check])
+        assert settled[0]["status"] == "ok"
+        reconciled = await incident_recorder.reconcile_status_checks(settled, pool=pool)
+        assert reconciled["recorded"] == 0
+        assert await db_incidents.list_incidents(state="active", pool=pool) == []
+
+    asyncio.run(scenario())

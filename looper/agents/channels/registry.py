@@ -149,11 +149,20 @@ class ChannelRegistry:
                 record_detail = str(record.get("detail") or "")
                 status, label, fix = _catchup_record_grade(reason, record_detail)
                 reason_text = f"{reason} ({record_detail})" if record_detail and record_detail != reason else reason
+                unknown_chat = record_detail in (
+                    CatchupDropReason.TOO_LARGE.value,
+                    CatchupDropReason.FETCH_FAILED.value,
+                )
+                chat_label = (
+                    record["chat_name"]
+                    or record["chat_id"]
+                    or ("Unknown chat" if unknown_chat else "Chat discovery")
+                )
                 checks.append({
                     "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
                     "label": label,
                     "status": status,
-                    "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
+                    "detail": f"{chat_label}: "
                               f"{'an unknown number of' if count is None else count} messages not handled, "
                               f"{times[0]} – {times[1]}; {reason_text}",
                     "fix": fix,
