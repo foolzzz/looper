@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
+  Archive,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -34,6 +35,7 @@ import {
   fetchManagerPersona,
   fetchRoleConfigs,
   resetRolePrompt,
+  updateManager,
   updateManagerPersona,
   updateRoleConfig,
   updateRoleSettings,
@@ -154,8 +156,8 @@ function DefaultPersonaCard({
       </div>
       <p className="text-xs text-muted-foreground">
         {tx(
-          "控制默认主员工对你的称呼、回复语气与补充人设；在共享群聊中自动仅保留名称并隔离私密字段。",
-          "Configures how the default digital employee addresses you and communicates; private fields are automatically omitted in shared group chats.",
+          "控制该数字员工对你的称呼、回复语气与补充人设；在共享群聊中自动仅保留名称并隔离私密字段。",
+          "Configures how this digital employee addresses you and communicates; private fields are automatically omitted in shared group chats.",
         )}
       </p>
 
@@ -394,7 +396,7 @@ function DefaultRoleProfileAndPromptCard({
           >
             <div className="flex items-center justify-between gap-2">
               <label htmlFor={`${id}-role-profile`} className="text-xs font-medium text-foreground">
-                {tx("默认主员工 Agent Profile", "Default Employee Agent Profile")}
+                {tx("数字员工 Agent Profile", "Digital Employee Agent Profile")}
               </label>
               {savingProfile && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
             </div>
@@ -525,8 +527,8 @@ function DefaultRoleProfileAndPromptCard({
           <div className="space-y-3 text-xs">
             <p className="text-muted-foreground">
               {tx(
-                "将覆盖当前自定义的主员工系统提示词并恢复为 Looper 推荐默认版本。",
-                "This replaces your customized Manager system prompt with Looper's recommended default.",
+                "将覆盖当前自定义的数字员工系统提示词并恢复为 Looper 推荐默认版本。",
+                "This replaces your customized system prompt with Looper's recommended default.",
               )}
             </p>
             <div className="flex gap-2">
@@ -568,6 +570,7 @@ export function DigitalEmployeeConfigPanel({
   const containerRef = useRef<HTMLDivElement>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const [savedNotice, setSavedNotice] = useState("");
   const [formResetNonce, setFormResetNonce] = useState(0);
@@ -585,11 +588,25 @@ export function DigitalEmployeeConfigPanel({
     }
   }, [focusSection, manager.id, manager.builtin]);
 
+  const handleToggleArchive = async () => {
+    setArchiving(true);
+    setDeleteError("");
+    try {
+      await updateManager(manager.id, { archived: !manager.archived });
+      await reloadManagers();
+      onConfigSaved();
+    } catch (err) {
+      setDeleteError(errorText(err));
+    } finally {
+      setArchiving(false);
+    }
+  };
+
   const handleDelete = async () => {
     setDeleting(true);
     setDeleteError("");
     try {
-      await deleteManager(manager.id);
+      await deleteManager(manager.id, { reassign_dependents: !manager.enabled });
       setConfirmDelete(false);
       await reloadManagers();
       onDeleted();
@@ -626,16 +643,37 @@ export function DigitalEmployeeConfigPanel({
             </Badge>
           </div>
           {!manager.builtin && (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              onClick={() => setConfirmDelete(true)}
-              className="h-7 gap-1 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              {tx("删除员工", "Delete")}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {!manager.enabled && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={archiving}
+                  onClick={() => void handleToggleArchive()}
+                  className="h-7 gap-1 text-xs"
+                >
+                  {archiving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : manager.archived ? (
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {manager.archived ? tx("恢复员工", "Restore") : tx("归档员工", "Archive")}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setConfirmDelete(true)}
+                className="h-7 gap-1 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                {tx("删除员工", "Delete")}
+              </Button>
+            </div>
           )}
         </div>
 
@@ -731,10 +769,15 @@ export function DigitalEmployeeConfigPanel({
         >
           <div className="space-y-3 text-xs">
             <p className="text-muted-foreground">
-              {tx(
-                "删除后该员工不再出现在数字员工列表中，历史会话数据会保留且其 Key 不可复用。",
-                "Its conversations remain stored but it will no longer appear in the roster, and its key cannot be reused.",
-              )}
+              {manager.enabled
+                ? tx(
+                    "删除后该员工不再出现在数字员工列表中，历史会话数据会保留且其 Key 不可复用。",
+                    "Its conversations remain stored but it will no longer appear in the roster, and its key cannot be reused.",
+                  )
+                : tx(
+                    "该停用员工的历史任务与定时计划（置为停用）将安全转挂至数字员工名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
+                    "Historical tasks and disabled schedules will be safely reassigned to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
+                  )}
             </p>
             {deleteError && (
               <p role="alert" className="text-destructive">

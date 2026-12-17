@@ -28,6 +28,7 @@ import {
   type SettingWarning,
 } from "@/lib/api";
 import { SettingWarnings } from "@/components/setting-warnings";
+import { useWorkLocale } from "@/lib/i18n";
 import { profileCannotRun, roleLabel } from "@/lib/runtime-catalog";
 import { historyHref, isHistoryRole } from "@/pages/agent-history";
 import { useCollapsibleRows } from "@/lib/use-collapsible-rows";
@@ -367,6 +368,14 @@ function RoleConfigForm({
 
 // --- The page ---
 
+const ROLE_ARCHETYPES: Readonly<Record<string, { zh: string; en: string }>> = {
+  manager: { zh: "前台接待与统筹", en: "Secretary & Coordinator" },
+  planner: { zh: "技术骨干", en: "Tech Backbone" },
+  advisor: { zh: "资深架构师", en: "Principal Architect" },
+  worker: { zh: "研发工程师", en: "Engineer" },
+  reviewer: { zh: "代码评审", en: "Reviewer" },
+};
+
 /** What each role does, in a few words, on its row. */
 const ROLE_JOBS: Record<string, string> = {
   manager: "talks with you and creates tasks",
@@ -441,6 +450,7 @@ export function cannotRun(role: string, effective: EffectiveSettings, registry: 
  * (#settings/roles/<role>, or /shared) opens one and scrolls it into view.
  */
 export function RolesSection({ sub }: { sub: string }) {
+  const { tx } = useWorkLocale();
   const [configs, setConfigs] = useState<RoleConfig[]>([]);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   // What the last save of a role's profile told: where the next runs of its subscriptions go.
@@ -588,6 +598,23 @@ export function RolesSection({ sub }: { sub: string }) {
               Its runs
             </a>
           );
+          const archetype = ROLE_ARCHETYPES[config.role];
+          const rowMarks = (archetype || (!layerOnly && !config.enabled)) ? (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              {archetype && (
+                <Badge
+                  variant="outline"
+                  data-role-archetype={config.role}
+                  className="shrink-0 text-[10px] font-normal text-muted-foreground"
+                >
+                  {tx(archetype.zh, archetype.en)}
+                </Badge>
+              )}
+              {!layerOnly && !config.enabled && (
+                <Badge variant="outline" className="shrink-0">Disabled</Badge>
+              )}
+            </span>
+          ) : undefined;
           return (
             <CollapsibleRow
               key={config.role}
@@ -596,7 +623,7 @@ export function RolesSection({ sub }: { sub: string }) {
               name={name}
               detail={config.display_name && config.display_name !== name ? config.display_name : undefined}
               summary={layer ? roleSummary(config.role, layer.effective, registry) : ""}
-              marks={!layerOnly && !config.enabled && <Badge variant="outline" className="shrink-0">Disabled</Badge>}
+              marks={rowMarks}
             >
               {(marks) => (
                 <>
