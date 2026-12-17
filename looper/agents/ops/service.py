@@ -497,10 +497,10 @@ class ManagerOps:
         return adjusted
 
     async def _with_delegate_tool(self, scope: OpsScope) -> OpsScope:
-        """Mount ``looper_delegate`` on the default Manager only while enabled non-archived peer employees exist."""
+        """Mount ``looper_delegate`` on the default Manager only while delegation is enabled and peer employees exist."""
         if scope.manager_id != DEFAULT_MANAGER_ID or scope.tool_scope is not ManagerTools.ALL:
             return scope
-        wanted = await delegate_tools.has_enabled_domain_leaders()
+        wanted = await delegate_tools.enabled()
         if wanted == (delegate_tools.TOOL_NAME in scope.tools):
             return scope
         kept = [tool for tool in scope.tools.values() if tool.name != delegate_tools.TOOL_NAME]

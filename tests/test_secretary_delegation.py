@@ -64,6 +64,10 @@ def test_with_delegate_tool_mounts_only_when_non_archived_peer_enabled(monkeypat
         {"id": "manager-retired", "name": "Retired", "enabled": False, "task_scope": "own"},
     ]
     monkeypatch.setattr("looper.db.managers.list_managers", AsyncMock(return_value=rows))
+    monkeypatch.setattr(
+        "looper.db.system_settings.get_settings",
+        AsyncMock(return_value={ops_delegate.SETTING_KEY: "true"}),
+    )
     monkeypatch.setattr("looper.agents.ops.delegate.list_archived_manager_ids", AsyncMock(return_value=frozenset()))
     monkeypatch.setattr("looper.db.workflows.list_workflows", AsyncMock(return_value=[]))
     monkeypatch.setattr("looper.db.ledger.enabled", AsyncMock(return_value=False))
@@ -326,3 +330,21 @@ def test_manager_view_clears_archived_when_enabled_or_builtin() -> None:
     assert managers_api.manager_view(base, [], archived=True)["archived"] is True
     assert managers_api.manager_view({**base, "enabled": True}, [], archived=True)["archived"] is False
     assert managers_api.manager_view({**base, "id": "manager"}, [], archived=True)["archived"] is False
+
+
+def test_delegate_tool_stays_off_by_default_until_setting_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ops_delegate, "has_enabled_domain_leaders", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        "looper.db.system_settings.get_settings",
+        AsyncMock(return_value={}),
+    )
+    assert asyncio.run(ops_delegate.enabled()) is False
+
+    monkeypatch.setattr(
+        "looper.db.system_settings.get_settings",
+        AsyncMock(return_value={ops_delegate.SETTING_KEY: "true"}),
+    )
+    assert asyncio.run(ops_delegate.enabled()) is True
+
+    monkeypatch.setattr(ops_delegate, "has_enabled_domain_leaders", AsyncMock(return_value=False))
+    assert asyncio.run(ops_delegate.enabled()) is False

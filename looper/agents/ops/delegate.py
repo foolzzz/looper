@@ -24,6 +24,7 @@ from dataclasses import replace
 from typing import Any
 
 from ...db import managers as db_managers
+from ...db import system_settings as db_system_settings
 from .. import employee_collab
 from ..employee_collab import CallerTier, CollabError, CollabKind
 from ..managers_api import DEFAULT_MANAGER_ID, list_archived_manager_ids
@@ -33,6 +34,7 @@ from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "looper_delegate"
+SETTING_KEY = "manager.delegation.enabled"
 REFUSAL = "delegation to peer Digital Employees is only available in the operator's own direct chat or dashboard"
 
 DELEGATION_CONTRACT = """\
@@ -70,6 +72,37 @@ async def list_enabled_domain_leaders(*, pool: Any = None) -> list[dict[str, Any
 
 async def has_enabled_domain_leaders(*, pool: Any = None) -> bool:
     return bool(await list_enabled_domain_leaders(pool=pool))
+
+
+def _setting_truthy(raw: Any) -> bool:
+    if raw is True:
+        return True
+    if not isinstance(raw, str):
+        return False
+    text = raw.strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text.startswith("{"):
+        import json
+
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return False
+        return isinstance(parsed, Mapping) and parsed.get("enabled") is True
+    return False
+
+
+async def enabled(*, pool: Any = None) -> bool:
+    """Whether ``looper_delegate`` is active on the default Manager (opt-in setting + enabled peer employees)."""
+    try:
+        stored = await db_system_settings.get_settings((SETTING_KEY,), pool=pool)
+    except Exception:
+        logger.debug("could not read %s setting; delegation stays off", SETTING_KEY, exc_info=True)
+        return False
+    if not _setting_truthy(stored.get(SETTING_KEY)):
+        return False
+    return await has_enabled_domain_leaders(pool=pool)
 
 
 def format_domain_leaders_section(leaders: Sequence[Mapping[str, Any]]) -> list[str]:
