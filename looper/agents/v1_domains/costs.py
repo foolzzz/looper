@@ -133,8 +133,9 @@ OPERATIONS = (
         "POST",
         "/api/v1/costs/analytics",
         "Read token usage and spend analytics by time range, project, and task.",
-        "Read token usage and spend analytics over a preset period or custom [since, until) window, "
-        "broken down by total, unassigned runs, projects, and tasks with all-time task budget progress.",
+        "Read token usage and spend analytics by time range, project, and task. "
+        "Aggregates over a preset period or custom [since, until) window, broken down by total, "
+        "unassigned runs, projects, and tasks with all-time task budget progress.",
         ANALYTICS_REQUEST,
         ANALYTICS_RESULT,
         risk="read",
