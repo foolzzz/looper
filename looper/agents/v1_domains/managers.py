@@ -45,15 +45,16 @@ _VIEW_FIELDS = {
     "id": _STR, **_MANAGER_FIELDS, "builtin": _BOOL, "profile_name": _NULL_STR,
     "templates": _array(TASK_TEMPLATE), "revision": _INT, "created_at": _STR, "updated_at": _STR,
 }
-MANAGER_VIEW = _object({**_VIEW_FIELDS,
+MANAGER_VIEW = _object({**_VIEW_FIELDS, "archived": _BOOL,
     "state": _object({"running": _BOOL, "busy": _BOOL, "healthy": _BOOL, "sync": _enum("ok", "pending"),
                       "sync_error": _STR}, ["running", "busy", "healthy", "sync"]),
     "spend": _object({"today_usd": {"type": "number"}, "last_7d_usd": {"type": "number"}, "runs_today": _INT,
                       "cost_status": {"type": "string", "enum": ["known", "unknown"]}, "unpriced_runs": _INT}),
 }, list(_VIEW_FIELDS))
 MANAGERS = _object({"managers": _array(MANAGER_VIEW), "max_enabled": _INT})
-_PATCH = {**_object(_MANAGER_FIELDS, [], closed=True),
-          "anyOf": [{"required": [field]} for field in _MANAGER_FIELDS]}
+_PATCH_FIELDS = {**_MANAGER_FIELDS, "archived": _BOOL}
+_PATCH = {**_object(_PATCH_FIELDS, [], closed=True),
+          "anyOf": [{"required": [field]} for field in _PATCH_FIELDS]}
 # The service supplies omitted template/input defaults, just as the dashboard does today.
 _TEMPLATE_REQUEST = {**_TEMPLATE_FIELDS, "inputs": _array(_object(_INPUT_FIELDS, ["key", "label"], closed=True))}
 
@@ -73,7 +74,7 @@ OPERATIONS = (
         _object({"manager_id": _ID, "fields": _PATCH}, closed=True), _object({"manager": MANAGER_VIEW}),
         client_confirm=OPERATOR()),
     _op("managers.delete", "Retire a scenario Manager without tasks or bots.",
-        _object({"manager_id": _ID}, closed=True), MANAGERS),
+        _object({"manager_id": _ID, "reassign_dependents": _BOOL}, ["manager_id"], closed=True), MANAGERS),
     _op("manager_templates.put", "Create or replace a Manager's task template.",
         _object({"manager_id": _ID, "key": _STR, **_TEMPLATE_REQUEST},
                 ["manager_id", "key", "name"], closed=True), MANAGERS, client_confirm=OPERATOR()),
@@ -123,6 +124,10 @@ async def impact(server, operation, arguments, principal, headers, confirmation=
                 "The supplied definition, tool/task permissions and enabled state apply to its runtime; "
                 "existing tasks and threads keep their attribution.")
     if name == "managers.delete":
+        if arguments.get("reassign_dependents"):
+            return (f"Retire disabled Manager {manager_id}, stop its runtime, remove its task templates and chat bindings, "
+                    "and reassign its historical tasks and schedules (disabled) to the default Digital Employee? "
+                    "Its key stays reserved; active tasks or channel bots still block deletion.")
         return (f"Retire Manager {manager_id}, stop its runtime and remove all its task templates? "
                 "Its key stays reserved and existing threads keep their owner; tasks or bots block deletion.")
     key = arguments["key"]
@@ -143,7 +148,11 @@ async def run(server, operation, arguments, principal, headers, confirmation=Non
         return await answered(managers_api.update_manager(manager_id, arguments["fields"],
             expected_open_chats=(confirmation or {}).get("open_chats")))
     if name == "managers.delete":
-        return await answered(managers_api.delete_manager(manager_id, fleet=server._managers))
+        return await answered(managers_api.delete_manager(
+            manager_id,
+            fleet=server._managers,
+            reassign_dependents=bool(arguments.get("reassign_dependents", False)),
+        ))
     if name == "manager_templates.put":
         return await answered(managers_api.put_template(manager_id, arguments["key"],
                               {k: v for k, v in arguments.items() if k not in ("manager_id", "key")}))

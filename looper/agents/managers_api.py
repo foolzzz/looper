@@ -8,6 +8,7 @@ two requests enabling the 8th and the 9th queue on that lock and the second coun
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -18,7 +19,7 @@ from typing import Any
 import asyncpg
 
 from ..db import connection as db_connection, llm_records as db_llm_records, managers as db_managers, projects as db_projects
-from ..db import role_templates as db_role_templates
+from ..db import role_templates as db_role_templates, system_settings as db_system_settings
 from ..db.tasks import TaskFilter
 from . import projects, task_templates
 from .profile_registry import RegistryError, check_selection
@@ -32,6 +33,8 @@ MANAGER_KEY_PATTERN = r"^[a-z][a-z0-9-]{1,30}$"
 MANAGER_FIELDS = ("key", "name", "description", "system_prompt", "profile_id", "tools", "task_scope", "task_policy",
                   "enabled", "idle_timeout_seconds", "scope_project_ids", "routing_aliases", "routing_hint",
                   "routing_mode", "access_scope", "default_scope_id", "routing_priority")
+UPDATE_MANAGER_FIELDS = (*MANAGER_FIELDS, "archived")
+ARCHIVED_MANAGERS_KEY = "managers.archived_ids"
 TEMPLATE_FIELDS = ("name", "description", "project_id", "work_dir", "workspace_mode", "requirement",
                    "planner_instructions", "profiles", "role_templates", "inputs")
 SYSTEM_PROMPT_MAX = 20_000
@@ -395,14 +398,60 @@ def template_view(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def manager_view(row: Mapping[str, Any], templates: list[Mapping[str, Any]]) -> dict[str, Any]:
+def _parse_archived_ids(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return sorted({item.strip() for item in parsed if isinstance(item, str) and item.strip() and item.strip() != DEFAULT_MANAGER_ID})
+
+
+async def list_archived_manager_ids(*, pool: Any = None) -> frozenset[str]:
+    """Archived disabled Manager ids stored in ``system_settings``; fails open when storage is unavailable."""
+    try:
+        stored = await db_system_settings.get_settings([ARCHIVED_MANAGERS_KEY], pool=pool)
+    except Exception:
+        return frozenset()
+    return frozenset(_parse_archived_ids(stored.get(ARCHIVED_MANAGERS_KEY)))
+
+
+async def _set_manager_archived(manager_id: str, archived: bool, *, conn: asyncpg.Connection) -> None:
+    if manager_id == DEFAULT_MANAGER_ID:
+        return
+    raw = await conn.fetchval(
+        "SELECT value FROM system_settings WHERE key = $1 FOR UPDATE",
+        ARCHIVED_MANAGERS_KEY,
+    )
+    ids = set(_parse_archived_ids(raw))
+    if archived:
+        ids.add(manager_id)
+    else:
+        ids.discard(manager_id)
+    if not ids:
+        await conn.execute("DELETE FROM system_settings WHERE key = $1", ARCHIVED_MANAGERS_KEY)
+    else:
+        await conn.execute(
+            "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            ARCHIVED_MANAGERS_KEY,
+            json.dumps(sorted(ids)),
+        )
+
+
+def manager_view(row: Mapping[str, Any], templates: list[Mapping[str, Any]], *, archived: bool = False) -> dict[str, Any]:
     default_rm = ManagerRoutingMode.GLOBAL.value if row["id"] == DEFAULT_MANAGER_ID else ManagerRoutingMode.EXPLICIT_ONLY.value
+    is_archived = bool(archived and not row["enabled"] and row["id"] != DEFAULT_MANAGER_ID)
     return {
         "id": row["id"], "name": row["name"], "description": row["description"],
         "system_prompt": row["system_prompt"], "profile_id": row["profile_id"],
         "profile_name": row.get("profile_name"), "tools": row["tools"], "task_scope": row["task_scope"],
         "scope_project_ids": list(row.get("scope_project_ids") or []),
-        "task_policy": row["task_policy"], "enabled": row["enabled"], "builtin": row["id"] == DEFAULT_MANAGER_ID,
+        "task_policy": row["task_policy"], "enabled": row["enabled"], "archived": is_archived,
+        "builtin": row["id"] == DEFAULT_MANAGER_ID,
         "idle_timeout_seconds": row.get("idle_timeout_seconds", 0 if row["id"] == DEFAULT_MANAGER_ID else 1800),
         "routing_aliases": list(row.get("routing_aliases") or []),
         "routing_hint": row.get("routing_hint") or "",
@@ -419,7 +468,8 @@ async def _one_view(manager_id: str, extra: Callable[[str], Mapping[str, Any]] |
     row = await db_managers.get_manager(manager_id)
     if row is None:
         raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
-    view = manager_view(row, await db_managers.list_templates(manager_id))
+    archived_ids = await list_archived_manager_ids()
+    view = manager_view(row, await db_managers.list_templates(manager_id), archived=manager_id in archived_ids)
     if extra is not None:
         view["state"] = extra(manager_id)
     return view
@@ -432,9 +482,10 @@ async def managers_view(extra: Callable[[str], Mapping[str, Any]] | None = None)
     from .overview import local_midnight  # overview imports the Manager tier, which imports this module's users
 
     rows = await db_managers.list_managers()
+    archived_ids = await list_archived_manager_ids()
     spend = await db_llm_records.manager_spend([row["id"] for row in rows], since=local_midnight())
     for row in rows:
-        view = manager_view(row, await db_managers.list_templates(row["id"]))
+        view = manager_view(row, await db_managers.list_templates(row["id"]), archived=row["id"] in archived_ids)
         view["spend"] = spend[row["id"]]
         if extra is not None:
             view["state"] = extra(row["id"])
@@ -537,15 +588,24 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
         raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
     if "key" in data:
         raise _refuse("a Manager's key cannot change")
-    _fields(data, MANAGER_FIELDS)
+    _fields(data, UPDATE_MANAGER_FIELDS)
     if not data:
-        raise _refuse(f"nothing to change; the fields are {', '.join(f for f in MANAGER_FIELDS if f != 'key')}")
-    if manager_id == DEFAULT_MANAGER_ID and set(data) - {
-        "name", "description", "idle_timeout_seconds", "routing_aliases", "routing_hint",
-        "routing_mode", "access_scope", "default_scope_id", "routing_priority",
-    }:
-        raise _refuse(_DEFAULT_ONLY)
-    checked = await checked_values(data, own_id=manager_id)
+        raise _refuse(f"nothing to change; the fields are {', '.join(f for f in UPDATE_MANAGER_FIELDS if f != 'key')}")
+    archived_requested: bool | None = None
+    if "archived" in data:
+        if not isinstance(data["archived"], bool):
+            raise _refuse("archived must be true or false")
+        archived_requested = data["archived"]
+    if manager_id == DEFAULT_MANAGER_ID:
+        if archived_requested is True:
+            raise _refuse("the default Manager cannot be archived")
+        if set(data) - {
+            "name", "description", "idle_timeout_seconds", "routing_aliases", "routing_hint",
+            "routing_mode", "access_scope", "default_scope_id", "routing_priority", "archived",
+        }:
+            raise _refuse(_DEFAULT_ONLY)
+    column_data = {k: v for k, v in data.items() if k != "archived"}
+    checked = await checked_values(column_data, own_id=manager_id)
     values = dict(checked)
     scope, ids = final_scope(row, values)
     try:
@@ -566,12 +626,22 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
                 raise _refuse("Open chats changed; submit the Manager update again", HTTP_409)
             values = dict(checked)
             scope, ids = final_scope(current, values)
+            effective_enabled = values.get("enabled", current["enabled"])
+            if archived_requested is True and effective_enabled:
+                raise _refuse("disable the Manager before archiving it", HTTP_409)
             if values.get("enabled") is True and not current["enabled"]:
                 if await db_managers.count_enabled(conn=conn) >= MAX_ENABLED_MANAGERS:
                     raise _too_many()
-            if await db_managers.update_manager(manager_id, values, conn=conn,
-                                                only_if_changed="scope_project_ids" in values) is None:
-                raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
+            if values:
+                if await db_managers.update_manager(manager_id, values, conn=conn,
+                                                    only_if_changed="scope_project_ids" in values) is None:
+                    raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
+            elif archived_requested is not None:
+                await db_managers._bump(conn, manager_id)
+            if archived_requested is not None:
+                await _set_manager_archived(manager_id, archived_requested, conn=conn)
+            elif values.get("enabled") is True:
+                await _set_manager_archived(manager_id, False, conn=conn)
             if scope is TaskScope.PROJECTS:
                 await _check_scope_templates(manager_id, ids, conn=conn)
     except asyncpg.UniqueViolationError:
@@ -586,21 +656,39 @@ def _has_tasks(row: Mapping[str, Any]) -> RequestError:
     return _refuse(f"Manager {row['name']} has tasks: disable it instead", HTTP_409)
 
 
-async def delete_manager(manager_id: str, *, fleet: Any = None) -> dict[str, Any]:
-    """Delete (soft) a scenario Manager that has no task: its templates go, its id stays taken. 409 for the
-    default Manager, an active one, or one with tasks, schedules, bots or chat bindings; 404 when absent."""
+async def delete_manager(manager_id: str, *, fleet: Any = None, reassign_dependents: bool = False) -> dict[str, Any]:
+    """Delete (soft) a scenario Manager: its templates go, its id stays taken. 409 for the
+    default Manager, an active one, or one with tasks, schedules, bots or chat bindings; 404 when absent.
+    When ``reassign_dependents`` is True, a disabled Manager with no active tasks or channel bots can be
+    deleted directly by reassigning its historical tasks and schedules (disabled) to the default Manager and
+    clearing its chat bindings."""
     if manager_id == DEFAULT_MANAGER_ID:
         raise _refuse("the default Manager cannot be deleted", HTTP_409)
     row = await db_managers.get_manager(manager_id)
     if row is None:
         raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
-    if await db_managers.has_tasks(manager_id):  # early, for the message; delete_manager decides
-        raise _has_tasks(row)
-    result = await (fleet.delete_manager(manager_id) if fleet is not None
-                    else db_managers.delete_manager(manager_id))
+    if reassign_dependents:
+        if row["enabled"]:
+            raise _refuse(f"Manager {row['name']} is enabled: disable it before deleting", HTTP_409)
+        if fleet is not None:
+            try:
+                result = await fleet.delete_manager(manager_id, reassign_dependents=True)
+            except TypeError:
+                result = await fleet.delete_manager(manager_id)
+        else:
+            result = await db_managers.delete_manager(manager_id, reassign_dependents=True)
+    else:
+        if await db_managers.has_tasks(manager_id):  # early, for the message; delete_manager decides
+            raise _has_tasks(row)
+        result = await (fleet.delete_manager(manager_id) if fleet is not None
+                        else db_managers.delete_manager(manager_id))
     if result == "busy":
         raise _refuse(f"Manager {row['name']} is active: retry after its work finishes, or stop it and wait before deleting",
                       HTTP_409)
+    if result == "still_enabled":
+        raise _refuse(f"Manager {row['name']} is enabled: disable it before deleting", HTTP_409)
+    if result == "has_active_tasks":
+        raise _refuse(f"Manager {row['name']} has active tasks: stop them before deleting", HTTP_409)
     if result == "has_tasks":
         raise _has_tasks(row)
     if result == "has_schedules":
@@ -612,6 +700,11 @@ async def delete_manager(manager_id: str, *, fleet: Any = None) -> dict[str, Any
         raise _refuse(f"Manager {row['name']} has chat bindings: unbind them first", HTTP_409)
     if result == "missing":
         raise _refuse(f"no Manager {manager_id!r}", HTTP_404)
+    try:
+        async with db_connection.transaction() as conn:
+            await _set_manager_archived(manager_id, False, conn=conn)
+    except Exception:
+        logger.debug("could not remove deleted Manager %s from archived set", manager_id, exc_info=True)
     await _on_change(manager_id)
     return await managers_view()
 
