@@ -194,23 +194,34 @@ async def _reference(pool, pid, kind):
         await pool.execute(f"INSERT INTO {table} (task_id,role,profile_id) VALUES ('task-example','worker',$1)", pid)
 
 
-@pytest.mark.parametrize("kind", ["builtin", "session", "manager", "template", "task", "planner-choice"])
-def test_builtin_and_every_live_reference_block_profile_deletion(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["session", "manager", "template", "task", "planner-choice"])
+def test_every_live_reference_blocks_profile_deletion(tmp_path, monkeypatch, kind):
     async def run(pool):
         async with _api(tmp_path, pool) as call:
             pid = (await _create(call))["profile_id"]
-            if kind == "builtin":
-                pid = await pool.fetchval("SELECT id FROM agent_profiles WHERE builtin LIMIT 1")
-            else:
-                await _reference(pool, pid, kind)
+            await _reference(pool, pid, kind)
             status, answer = await call("profiles.delete", {"profile_id": pid})
-            assert status == (400 if kind == "builtin" else 409), answer
-            assert answer["error"]["code"] == ("invalid" if kind == "builtin" else "conflict")
+            assert status == 409, answer
+            assert answer["error"]["code"] == "conflict"
             assert await db.get_profile(pid) is not None and "confirmation_id" not in answer
             # A client is refused by the policy first, whatever references the Profile.
             status, answer = await call("profiles.delete", {"profile_id": pid}, client=True)
             assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
             assert await db.get_profile(pid) is not None and "confirmation_id" not in answer
+    run_with_models(run, monkeypatch)
+
+
+def test_unused_builtin_profile_is_deletable_by_operator_and_refused_for_client(tmp_path, monkeypatch):
+    async def run(pool):
+        async with _api(tmp_path, pool) as call:
+            pid = await pool.fetchval("SELECT id FROM agent_profiles WHERE builtin LIMIT 1")
+            assert pid is not None
+            status, answer = await call("profiles.delete", {"profile_id": pid}, client=True)
+            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
+            assert await db.get_profile(pid) is not None
+            status, answer = await call("profiles.delete", {"profile_id": pid})
+            assert status == 200 and answer["result"] == {"deleted": pid}, answer
+            assert await db.get_profile(pid) is None
     run_with_models(run, monkeypatch)
 
 

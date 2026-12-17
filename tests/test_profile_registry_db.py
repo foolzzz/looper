@@ -386,6 +386,7 @@ def test_the_builtin_profile_is_read_only_for_updates_and_deletable_when_unused(
         assert status == 400 and "built-in profile" in payload["error"]
 
         # An active/bound built-in profile is protected (409), while an unused one is deleted and tombstoned.
+        await _ok("PUT", "/api/agent-settings/roles/worker", {"profile_id": "agent-claude-code-sonnet-5-5"})
         status, payload = await _call("DELETE", "/api/agent-profiles/agent-claude-code-sonnet-5-5")
         assert status == 409, payload
 
