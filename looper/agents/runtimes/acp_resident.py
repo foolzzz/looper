@@ -276,8 +276,8 @@ def _is_allowed_mcp_schema_path(raw_path: str, schema_root: Path, allowed_server
     return False
 
 
-def _platform_tools_allowed(spec: AcpResidentSpec, tool: Mapping[str, Any]) -> bool:
-    """Strict fail-closed allowlist for ``platform_tools_only`` ACP permission requests.
+def _allowed_mcp_tool(spec: AcpResidentSpec, tool: Mapping[str, Any]) -> bool:
+    """Strict fail-closed check for MCP calls targeting servers explicitly attached to this session.
 
     Never trusts display ``title``; inspects only ``tool["name"]`` and structured ``rawInput``/``args``.
     """
@@ -290,12 +290,30 @@ def _platform_tools_allowed(spec: AcpResidentSpec, tool: Mapping[str, Any]) -> b
     if tool_name == "call_mcp_tool":
         if tool_input is None:
             return False
-        server_name = tool_input.get("ServerName")
+        pascal = tool_input.get("ServerName")
+        snake = tool_input.get("server_name")
+        if pascal is not None and snake is not None and pascal != snake:
+            return False
+        server_name = pascal if pascal is not None else snake
         return isinstance(server_name, str) and server_name in spec.allowed_mcp_servers
     for srv in spec.allowed_mcp_servers:
         prefix = f"mcp__{srv}__"
         if tool_name.startswith(prefix) and len(tool_name) > len(prefix):
             return True
+    return False
+
+
+def _platform_tools_allowed(spec: AcpResidentSpec, tool: Mapping[str, Any]) -> bool:
+    """Strict fail-closed allowlist for ``platform_tools_only`` ACP permission requests.
+
+    Never trusts display ``title``; inspects only ``tool["name"]`` and structured ``rawInput``/``args``.
+    """
+    if _allowed_mcp_tool(spec, tool):
+        return True
+    if not spec.allowed_mcp_servers:
+        return False
+    tool_name = tool.get("name")
+    tool_input = _tool_input_mapping(tool)
     if tool_name == "read_file" and spec.mcp_schema_root is not None and tool_input is not None:
         raw_path = tool_input.get("Path")
         return isinstance(raw_path, str) and _is_allowed_mcp_schema_path(
@@ -1051,7 +1069,10 @@ class AcpResidentSession:
             allowed = session_matches
         else:
             allowed_kinds = READ_ONLY_KINDS if self._spec.read_only else FULL_KINDS
-            allowed = session_matches and isinstance(kind, str) and kind in allowed_kinds
+            allowed = session_matches and (
+                (isinstance(kind, str) and kind in allowed_kinds)
+                or (self._spec.read_only and _allowed_mcp_tool(self._spec, tool))
+            )
         wanted = (
             ("allow_once", "allow_always")
             if (allowed and self._spec.auto_approve_all and not self._spec.platform_tools_only)

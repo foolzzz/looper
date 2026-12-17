@@ -551,7 +551,7 @@ def parse_resident_command(
     deduped_dirs = () if platform_tools_only else tuple(dict.fromkeys(directories))
     allowed_mcp_servers = (
         frozenset(s["name"] for s in servers if isinstance(s.get("name"), str) and s["name"])
-        if platform_tools_only
+        if (platform_tools_only or read_only)
         else frozenset()
     )
     mcp_schema_root = (home / "antigravity-cli" / "mcp") if platform_tools_only else None

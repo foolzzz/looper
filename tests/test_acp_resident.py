@@ -1414,5 +1414,165 @@ def test_turn_flushes_zero_arg_tool_on_completion_and_finish() -> None:
     assert turn2.responses == 1
 
 
+def test_read_only_session_allows_attached_mcp_servers_and_denies_other_execute(tmp_path: Path) -> None:
+    """Read-only Planner sessions must permit MCP tools on servers explicitly attached to the
+    session (e.g. ``looper``) while still denying shell execute, edits, and unattached MCP servers."""
+    script_file = tmp_path / "ro_mcp_script.json"
+    turns = [
+        [
+            {
+                "op": "request_permission",
+                "id": "perm-looper-pascal",
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"ServerName": "looper", "ToolName": "looper_task_role_set", "Arguments": {}},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-looper-snake",
+                "toolCall": {
+                    "toolCallId": "tc-2",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"server_name": "looper", "tool_name": "looper_task_roles", "arguments": {}},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-looper-eager",
+                "toolCall": {
+                    "toolCallId": "tc-3",
+                    "name": "mcp__looper__looper_task_concurrency",
+                    "kind": "other",
+                    "rawInput": {},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-read",
+                "toolCall": {
+                    "toolCallId": "tc-4",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": "/tmp/foo"},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-other-mcp",
+                "toolCall": {
+                    "toolCallId": "tc-5",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"ServerName": "obs", "ToolName": "obs_read", "Arguments": {}},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-mismatched-server-key",
+                "toolCall": {
+                    "toolCallId": "tc-6",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"ServerName": "looper", "server_name": "obs", "ToolName": "x"},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-shell",
+                "toolCall": {
+                    "toolCallId": "tc-7",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": "rm -rf /"},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-edit",
+                "toolCall": {
+                    "toolCallId": "tc-8",
+                    "name": "write_file",
+                    "kind": "edit",
+                    "rawInput": {"Path": "/tmp/x"},
+                },
+                "complete_if_allowed": True,
+            },
+            {"op": "finish", "text": "done"},
+        ]
+    ]
+    script_file.write_text(json.dumps({"turns": turns}), encoding="utf-8")
+    executable, trace = _executable(tmp_path, f"script:{script_file}")
+    gemini_dir = tmp_path / "ro-session"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(
+            executable,
+            gemini_dir,
+            read_only=True,
+            allowed_mcp_servers=frozenset({"looper"}),
+        ),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn
+
+    turn = _go(run())
+    traced = _traced(trace)
+    assert not turn.result_event["is_error"]
+    for req_id in ("perm-looper-pascal", "perm-looper-snake", "perm-looper-eager", "perm-read"):
+        reply = next(r for r in traced if r.get("id") == req_id)
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "yes"}, req_id
+    for req_id in ("perm-other-mcp", "perm-mismatched-server-key", "perm-shell", "perm-edit"):
+        reply = next(r for r in traced if r.get("id") == req_id)
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}, req_id
+
+
+def test_agy_parse_resident_command_populates_allowed_mcp_for_read_only(tmp_path: Path) -> None:
+    from looper.agents.runtimes.agy import parse_resident_command
+
+    prompt_file = tmp_path / ".local" / "prompt.txt"
+    prompt_file.parent.mkdir(parents=True)
+    prompt_file.write_text("system prompt\n", encoding="utf-8")
+    mcp_cfg = tmp_path / "mcp.json"
+    mcp_cfg.write_text(
+        json.dumps({"mcpServers": {"looper": {"type": "http", "url": "http://127.0.0.1:8767/mcp"}}}),
+        encoding="utf-8",
+    )
+
+    ro_spec = parse_resident_command(
+        ["agy", "acp", "--prompt-file", str(prompt_file), "--mcp-config", str(mcp_cfg), "--read-only"],
+        label="planner-test",
+        cwd=str(tmp_path),
+    )
+    assert ro_spec.read_only is True
+    assert ro_spec.platform_tools_only is False
+    assert ro_spec.allowed_mcp_servers == frozenset({"looper"})
+
+    rw_spec = parse_resident_command(
+        ["agy", "acp", "--prompt-file", str(prompt_file), "--mcp-config", str(mcp_cfg)],
+        label="worker-test",
+        cwd=str(tmp_path),
+    )
+    assert rw_spec.read_only is False
+    assert rw_spec.allowed_mcp_servers == frozenset()
+
+
+
 
 
