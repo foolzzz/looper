@@ -374,12 +374,25 @@ def test_the_builtin_providers_are_read_only(monkeypatch: pytest.MonkeyPatch, me
     run_db(_test, monkeypatch)
 
 
-@pytest.mark.parametrize(("method", "body"), [("PUT", {"effort": "low"}), ("DELETE", None)])
-def test_the_builtin_profile_is_read_only(monkeypatch: pytest.MonkeyPatch, method: str, body: Any) -> None:
-    async def _test(_pool: Any) -> None:
-        status, payload = await _call(method, "/api/agent-profiles/agent-claude-code-opus", body)
+def test_the_builtin_profile_is_read_only_for_updates_and_deletable_when_unused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.db import profile_registry as db
+    from looper.db.connection import ensure_schema
+
+    async def _test(pool: Any) -> None:
+        status, payload = await _call("PUT", "/api/agent-profiles/agent-claude-code-opus", {"effort": "low"})
         # Profile operations retain diagnostics; only credential operations redact service errors.
         assert status == 400 and "built-in profile" in payload["error"]
+
+        # An active/bound built-in profile is protected (409), while an unused one is deleted and tombstoned.
+        status, payload = await _call("DELETE", "/api/agent-profiles/agent-claude-code-sonnet-5-5")
+        assert status == 409, payload
+
+        status, payload = await _call("DELETE", "/api/agent-profiles/agent-claude-code-opus")
+        assert status == 200 and payload == {"deleted": "agent-claude-code-opus"}
+        await ensure_schema(pool)
+        assert await db.get_profile("agent-claude-code-opus") is None
 
     run_db(_test, monkeypatch)
 
