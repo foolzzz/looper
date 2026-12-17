@@ -623,37 +623,72 @@ class RelayClient:
             "X-Looper-Relay-Generation": str(self._generation),
         }
 
+        post_timeout = httpx.Timeout(connect=10.0, read=15.0, write=15.0, pool=10.0)
+
         async def _uplink_loop() -> None:
+            parsed_send = urllib.parse.urlsplit(send_url)
+            send_trust_env = not is_loopback_host(parsed_send.hostname or "")
             try:
-                while True:
-                    first = await uplink_queue.get()
-                    if first is None:
-                        return
-                    batch = [first]
-                    batch_bytes = len(first) + 1
-                    while len(batch) < 64 and batch_bytes < 512 * 1024:
-                        try:
-                            nxt = uplink_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                        if nxt is None:
-                            break
-                        batch.append(nxt)
-                        batch_bytes += len(nxt) + 1
-                    body = ("\n".join(batch) + "\n").encode("utf-8")
-                    post_resp = await tunnel_http.post(send_url, headers=send_headers, content=body)
-                    if post_resp.status_code in (401, 403):
-                        uplink_error.append(_HttpTunnelAuthError(post_resp.status_code))
-                        return
-                    if post_resp.status_code >= 400:
-                        uplink_error.append(
-                            ConnectionError(f"HTTP tunnel send failed ({post_resp.status_code})")
-                        )
-                        return
+                async with httpx.AsyncClient(
+                    verify=self.config.relay_verify,
+                    trust_env=send_trust_env,
+                    follow_redirects=True,
+                    timeout=post_timeout,
+                ) as uplink_http:
+                    while True:
+                        first = await uplink_queue.get()
+                        if first is None:
+                            return
+                        batch = [first]
+                        batch_bytes = len(first) + 1
+                        while len(batch) < 64 and batch_bytes < 512 * 1024:
+                            try:
+                                nxt = uplink_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                            if nxt is None:
+                                break
+                            batch.append(nxt)
+                            batch_bytes += len(nxt) + 1
+                        body = ("\n".join(batch) + "\n").encode("utf-8")
+                        post_resp: httpx.Response | None = None
+                        for attempt in range(2):
+                            req_headers = send_headers if attempt == 0 else {**send_headers, "Connection": "close"}
+                            try:
+                                post_resp = await uplink_http.post(
+                                    send_url, headers=req_headers, content=body, timeout=post_timeout
+                                )
+                                break
+                            except (
+                                httpx.RemoteProtocolError,
+                                httpx.ReadError,
+                                httpx.WriteError,
+                                httpx.ConnectError,
+                                httpx.TimeoutException,
+                            ):
+                                if attempt == 0:
+                                    continue
+                                raise
+                        assert post_resp is not None
+                        if post_resp.status_code in (401, 403):
+                            uplink_error.append(_HttpTunnelAuthError(post_resp.status_code))
+                            return
+                        if post_resp.status_code >= 400:
+                            uplink_error.append(
+                                ConnectionError(f"HTTP tunnel send failed ({post_resp.status_code})")
+                            )
+                            return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                logger.warning("relay_http_uplink_error slug=%s error=%s", self.config.slug, exc or type(exc).__name__)
                 uplink_error.append(exc)
+            finally:
+                if uplink_error:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
 
         uplink_task = asyncio.create_task(_uplink_loop(), name=f"relay-http-uplink-{self.config.slug}")
         try:
