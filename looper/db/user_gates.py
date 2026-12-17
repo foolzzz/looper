@@ -385,6 +385,7 @@ async def record_failure(
     failed_through: int,
     failed_at: datetime,
     build_message: Callable[[dict[str, Any]], Mapping[str, Any]],
+    min_failures: int = 1,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any] | None:
     """Atomically advance a waiting gate's failure counters and insert its error notice.
@@ -393,19 +394,24 @@ async def record_failure(
     statement guarded by the gate still being open/discussing, then builds and inserts the
     error notice from the returned state in the same transaction. Returns None without inserting
     any notice if the gate row does not exist or is already closed.
+
+    ``min_failures`` lets callers (such as deterministic environment/profile errors) advance
+    ``failures`` directly past automatic timed-retry thresholds so the gate does not spam
+    periodic retries that cannot succeed without a configuration change.
     """
+    floor = max(1, int(min_failures))
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             f"UPDATE task_user_gates "
             f"SET state = CASE WHEN state = 'open' THEN 'discussing' ELSE state END, "
-            f"    failures = CASE WHEN $2 <= failed_through THEN failures + 1 ELSE 1 END, "
+            f"    failures = GREATEST($4::int, CASE WHEN $2 <= failed_through THEN failures + 1 ELSE 1 END), "
             f"    failed_through = GREATEST(failed_through, $2), "
             f"    failed_at = GREATEST(COALESCE(failed_at, $3), $3), "
             f"    updated_at = now() "
             f"WHERE step_id = $1 AND state IN {WAITING!r} "
             f"RETURNING *",
-            step_id, failed_through, failed_at,
+            step_id, failed_through, failed_at, floor,
         )
         if row is None:
             return None

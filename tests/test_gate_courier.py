@@ -96,3 +96,95 @@ def test_a_scheduled_gates_chat_prefers_its_notify_target_then_the_dashboard(
     assert gate_chat(configured, TELEGRAM) == GateChat(NotifyChannel(channel), NotifyTarget(kind, target))
     assert gate_chat(task, TELEGRAM) == TELEGRAM
     assert gate_chat(task, None) is None
+
+
+def test_error_notice_surfaces_planner_reason_when_present() -> None:
+    raw = (
+        "The Planner could not take this "
+        "(Agent Profile 'claude-code/opus' cannot run: provider 'example' is disabled); "
+        "your message is kept, and your next message sends it again."
+    )
+    rendered = message_text(_row("error", text=raw, failures=3), GROUP)
+    assert rendered == (
+        "⚠️ 规划者没能处理你的消息：你的下一条消息会把它一起交给规划者。\n"
+        "原因：Agent Profile 'claude-code/opus' cannot run: provider 'example' is disabled\n"
+        f"{GROUP_LINE}"
+    )
+
+
+def test_gate_turn_skips_timed_retries_on_environment_profile_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents import failures
+    from looper.agents.tiers import planner as planner_mod
+    from looper.agents.tiers.planner import PlanStep, TaskPlan
+    from looper.agents.user_gates import Gate, GateState
+    from looper.db import user_gates as db_user_gates
+
+    recorded_min_failures: list[int] = []
+
+    async def fake_record_failure(
+        step_id: str,
+        task_id: str,
+        *,
+        failed_through: int,
+        failed_at: Any,
+        build_message: Any,
+        min_failures: int = 1,
+        pool: Any = None,
+    ) -> dict[str, Any]:
+        recorded_min_failures.append(min_failures)
+        updated = {
+            "step_id": step_id,
+            "state": "discussing",
+            "topic": "t",
+            "agenda": [],
+            "findings": "",
+            "failures": max(1, min_failures),
+            "failed_through": failed_through,
+            "failed_at": failed_at,
+        }
+        build_message(updated)
+        return updated
+
+    async def scenario() -> None:
+        monkeypatch.setattr(planner_mod, "load_override_settings", AsyncMock(return_value=None))
+        monkeypatch.setattr(db_user_gates, "record_failure", fake_record_failure)
+
+        step = PlanStep(step_id="step-g1", index=0, instruction="gate", key="g1", status="waiting_user")
+        step.gate = Gate(state=GateState.OPEN, topic="t", agenda=())
+        plan = TaskPlan(
+            plan_id="plan-env-err", goal_id="goal-env-err", requirement="r",
+            work_dir=str(tmp_path), status="executing", steps=[step],
+        )
+
+        p = planner_mod.PlannerAgent(task_id="task-env-err", runtime_root=tmp_path)
+        p._plan = plan
+        monkeypatch.setattr(p, "_read_run_deadline", AsyncMock(return_value=None))
+        monkeypatch.setattr(p, "_activity", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            p,
+            "_ask",
+            AsyncMock(
+                side_effect=planner_mod.PlannerTurnError(
+                    "Agent Profile 'x' cannot run: provider is disabled",
+                    failure=failures.Failure(failures.FailureCause.PROFILE),
+                )
+            ),
+        )
+
+        await p._gate_turn(plan, step, [{"id": 10, "kind": "message", "text": "retry"}])
+        assert recorded_min_failures == [len(planner_mod.GATE_RETRY_WAIT_SEC) + 1]
+        assert step.gate is not None
+        assert step.gate.retry_at(planner_mod.GATE_RETRY_WAIT_SEC) is None
+
+        # Transient error without FailureClass.ENVIRONMENT keeps normal 1-min / 5-min retry backoff.
+        monkeypatch.setattr(p, "_ask", AsyncMock(side_effect=planner_mod.PlannerTurnError("temporary timeout")))
+        await p._gate_turn(plan, step, [{"id": 11, "kind": "message", "text": "retry2"}])
+        assert recorded_min_failures[-1] == 1
+        assert step.gate.retry_at(planner_mod.GATE_RETRY_WAIT_SEC) is not None
+
+    asyncio.run(scenario())

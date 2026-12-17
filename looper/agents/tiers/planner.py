@@ -2536,6 +2536,11 @@ class PlannerAgent:
             # error notice from the state the update actually committed. A gate already closed gets neither
             # an update nor a thread notice.
             failed_at = datetime.now(timezone.utc)
+            non_retryable_env = (
+                exc.failure is not None
+                and exc.failure.cls is failures.FailureClass.ENVIRONMENT
+            )
+            min_failures = (len(GATE_RETRY_WAIT_SEC) + 1) if non_retryable_env else 1
 
             def build_error_message(updated_row: Mapping[str, Any]) -> dict[str, Any]:
                 count = int(updated_row.get("failures") or 1)
@@ -2551,6 +2556,7 @@ class PlannerAgent:
                     step.step_id, self._task_id,
                     failed_through=newest, failed_at=failed_at,
                     build_message=build_error_message,
+                    min_failures=min_failures,
                 )
             except Exception:
                 logger.exception("failed to record gate failure for task %s gate %s", self._task_id, step.label)
