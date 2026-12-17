@@ -192,6 +192,13 @@ async def _safe_optional_contracts(builtin: bool) -> list[tuple[str, str]]:
     except Exception:
         pass
     try:
+        from .ops.delegate import DELEGATION_CONTRACT, has_enabled_domain_leaders
+
+        if await has_enabled_domain_leaders():
+            extras.append(("DELEGATION_CONTRACT", DELEGATION_CONTRACT))
+    except Exception:
+        pass
+    try:
         if chat_settings.turn_context_enabled():
             extras.append(("TURN_CONTEXT_CONTRACT", TURN_CONTEXT_CONTRACT))
     except Exception:
@@ -386,7 +393,7 @@ def _build_soul_markdown(
         "",
         "## 5. Identity, Routing & Persona (Turn-1 Context)",
         "",
-        f"- **Employee ID**: `{employee['manager_id']}` ({'Default unified employee' if employee['builtin'] else 'Scenario employee'})",
+        f"- **Employee ID**: `{employee['manager_id']}` ({'Digital Employee' if employee['builtin'] else 'Domain Digital Employee'})",
         f"- **Status**: {'Enabled' if employee['enabled'] else 'Disabled'}",
         f"- **Routing**: mode=`{employee['routing_mode']}`, priority=`{employee['routing_priority']}`"
         + (f", aliases=`{', '.join('#' + a for a in employee['routing_aliases'])}`" if employee["routing_aliases"] else ""),
@@ -713,8 +720,8 @@ async def assemble_employee_soul(
                 p_reason_zh = "API 客户端会话自动隔离私密人设与操作者画像。"
     else:
         p_status = "omitted"
-        p_reason_en = "Scenario digital employees define identity directly in their Responsibility Prompt (SOUL); default Manager persona does not apply."
-        p_reason_zh = "场景数字员工的身份直接定义在其核心职责提示词中，不继承默认主员工的 Persona。"
+        p_reason_en = "This digital employee defines identity directly in its Responsibility Prompt (SOUL); shared manager.persona does not apply."
+        p_reason_zh = "该数字员工的身份直接定义在其核心职责提示词中，不继承 manager.persona。"
 
     layer_persona = _layer(
         layer_id="persona_profile",
@@ -750,6 +757,20 @@ async def assemble_employee_soul(
         ws_lines.append(f"\nTask templates ({len(templates)}):")
         for tpl in templates[:12]:
             ws_lines.append(f"  - {tpl.get('name') or tpl.get('key')} (`{tpl.get('key')}`)")
+    if builtin:
+        try:
+            from .ops import delegate as ops_delegate
+
+            peer_leaders = await ops_delegate.list_enabled_domain_leaders()
+            if peer_leaders:
+                ws_lines.append(f"\nPeer Digital Employees available for delegation ({len(peer_leaders)}):")
+                for leader in peer_leaders[:12]:
+                    lid = leader.get("id") or ""
+                    lname = leader.get("name") or lid
+                    lhint = str(leader.get("routing_hint") or leader.get("description") or "").strip()
+                    ws_lines.append(f"  - {lname} (`{lid}`)" + (f" — {lhint[:120]}" if lhint else ""))
+        except Exception:
+            pass
     if routing_aliases or routing_hint:
         ws_lines.append(
             f"\nRouting: mode={routing_mode}, priority={routing_priority}, "

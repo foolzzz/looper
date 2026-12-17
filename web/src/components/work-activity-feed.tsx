@@ -2,6 +2,10 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { createPortal } from "react-dom";
 import { GitFork } from "lucide-react";
 import { Markdown, type MarkdownArtifactRef } from "@/components/markdown";
+import {
+  WorkDelegationCapsules,
+  extractDelegationCapsules,
+} from "@/components/work-delegation-capsule";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
 import type { ArtifactVersion } from "@/lib/artifacts";
@@ -260,6 +264,12 @@ export function WorkMessageRow({
 }) {
   const known = message.role === "user" || message.role === "assistant";
   const showFork = Boolean(onFork && known && !message.streaming);
+  const extracted =
+    message.role === "assistant" && !message.streaming
+      ? extractDelegationCapsules(message.content)
+      : null;
+  const assistantBody = extracted ? extracted.prose : message.content;
+  const assistantCapsules = extracted ? extracted.capsules : [];
   return (
     <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
       className={cn("group flex flex-col", message.role === "user" ? "items-end" : "items-start")}>
@@ -272,9 +282,14 @@ export function WorkMessageRow({
             : "text-xs text-muted-foreground",
       )}>
         {message.role === "assistant" ? (
-          <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
-            {message.content}
-          </Markdown>
+          <>
+            {assistantBody && (
+              <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
+                {assistantBody}
+              </Markdown>
+            )}
+            <WorkDelegationCapsules capsules={assistantCapsules} />
+          </>
         ) : <p className="whitespace-pre-wrap">{message.content}</p>}
         {message.steerState && (
           <p role="status" className={cn("mt-1.5 text-xs",

@@ -148,38 +148,79 @@ async def lock_installs(manager_id: str, *, conn: asyncpg.Connection) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('manager_installs:' || $1, 0))", manager_id)
 
 
-async def delete_manager(manager_id: str, *, before_delete: Callable[[], Awaitable[None]] | None = None) -> Literal[
-        "deleted", "missing", "has_tasks", "has_schedules", "has_bots", "has_bindings"]:
+async def delete_manager(
+    manager_id: str,
+    *,
+    before_delete: Callable[[], Awaitable[None]] | None = None,
+    reassign_dependents: bool = False,
+) -> Literal[
+    "deleted",
+    "missing",
+    "has_tasks",
+    "has_schedules",
+    "has_bots",
+    "has_bindings",
+    "still_enabled",
+    "has_active_tasks",
+]:
     """Soft-delete a scenario Manager in one transaction that holds its row lock: ``"has_tasks"`` (nothing written)
     when a task belongs to it, ``"has_schedules"`` when a schedule does, ``"has_bots"`` when a channel bot does,
     ``"has_bindings"`` when a chat is explicitly bound to it; ``"missing"`` for the default Manager, an unknown
-    or a deleted one. Its templates and its session (including API history) go, its profile is let go;
-    its chat threads and messages stay. ``before_delete`` drains the resident process only after all refusal
-    checks. An install lock spans the transaction, including the drain; the row lock is taken only after the
-    drain so a turn can finish work needing this row. The checks run again under the row lock before deletion,
-    excluding new dependents; bus messages must wait for the delete to commit."""
+    or a deleted one. When ``reassign_dependents`` is True, the Manager must already be disabled
+    (``"still_enabled"`` otherwise) and have no active tasks (``"has_active_tasks"``): its historical tasks and
+    schedules (disabled, with template cleared) are reassigned to the default Manager and its chat bindings are
+    removed before soft deletion (channel bots still refuse with ``"has_bots"``). Its templates and its session
+    (including API history) go, its profile is let go; its chat threads and messages stay. ``before_delete``
+    drains the resident process only after all refusal checks. An install lock spans the transaction, including
+    the drain; the row lock is taken only after the drain so a turn can finish work needing this row. The checks
+    run again under the row lock before deletion, excluding new dependents; bus messages must wait for the delete
+    to commit."""
+    from .tasks import ACTIVE_STATUSES
+
     pool = get_pool()
     async with pool.acquire() as conn, conn.transaction():
         await lock_installs(manager_id, conn=conn)
         while True:
             row_lock = " FOR UPDATE" if before_delete is None else ""
-            deleted_at = await conn.fetchrow(
-                "SELECT deleted_at FROM managers WHERE id = $1 AND id <> 'manager'" + row_lock, manager_id)
-            if deleted_at is None or deleted_at["deleted_at"] is not None:
+            row = await conn.fetchrow(
+                "SELECT deleted_at, enabled FROM managers WHERE id = $1 AND id <> 'manager'" + row_lock, manager_id)
+            if row is None or row["deleted_at"] is not None:
                 return "missing"
-            if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM tasks WHERE manager_id = $1)", manager_id):
-                return "has_tasks"
-            if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schedules WHERE manager_id = $1)", manager_id):
-                return "has_schedules"
-            if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM channel_configs WHERE manager_id = $1)", manager_id):
-                return "has_bots"
-            if await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM manager_chat_bindings WHERE manager_id = $1) "
-                "OR EXISTS (SELECT 1 FROM chat_binding_managers WHERE manager_id = $1)",
-                manager_id,
-            ):
-                return "has_bindings"
+            if reassign_dependents:
+                if row["enabled"]:
+                    return "still_enabled"
+                if await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM tasks WHERE manager_id = $1 AND status = ANY($2::text[]))",
+                    manager_id,
+                    list(ACTIVE_STATUSES),
+                ):
+                    return "has_active_tasks"
+                if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM channel_configs WHERE manager_id = $1)", manager_id):
+                    return "has_bots"
+            else:
+                if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM tasks WHERE manager_id = $1)", manager_id):
+                    return "has_tasks"
+                if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schedules WHERE manager_id = $1)", manager_id):
+                    return "has_schedules"
+                if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM channel_configs WHERE manager_id = $1)", manager_id):
+                    return "has_bots"
+                if await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM manager_chat_bindings WHERE manager_id = $1) "
+                    "OR EXISTS (SELECT 1 FROM chat_binding_managers WHERE manager_id = $1)",
+                    manager_id,
+                ):
+                    return "has_bindings"
             if before_delete is None:
+                if reassign_dependents:
+                    await conn.execute("UPDATE tasks SET manager_id = 'manager' WHERE manager_id = $1", manager_id)
+                    await conn.execute(
+                        "UPDATE schedules SET manager_id = 'manager', template_key = NULL, "
+                        "template_inputs = '{}'::jsonb, enabled = false, next_fire_at = NULL, updated_at = now() "
+                        "WHERE manager_id = $1",
+                        manager_id,
+                    )
+                    await conn.execute("DELETE FROM chat_binding_managers WHERE manager_id = $1", manager_id)
+                    await conn.execute("DELETE FROM manager_chat_bindings WHERE manager_id = $1", manager_id)
                 await conn.execute("DELETE FROM manager_task_templates WHERE manager_id = $1", manager_id)
                 await conn.execute("DELETE FROM manager_library_installs WHERE manager_id = $1", manager_id)
                 session = await conn.fetchrow(

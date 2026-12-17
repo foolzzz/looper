@@ -482,7 +482,7 @@ class ManagerFleet:
 
     # --- Retiring ---
 
-    async def delete_manager(self, manager_id: str) -> str:
+    async def delete_manager(self, manager_id: str, *, reassign_dependents: bool = False) -> str:
         """Refuse first, drain without holding the fleet or row lock, then settle only after commit."""
         async with self._delete_lock:
             agent = None
@@ -508,7 +508,11 @@ class ManagerFleet:
                     self._drop(manager_id)
 
             try:
-                result = await db_managers.delete_manager(manager_id, before_delete=stop)
+                result = await (
+                    db_managers.delete_manager(manager_id, before_delete=stop, reassign_dependents=True)
+                    if reassign_dependents
+                    else db_managers.delete_manager(manager_id, before_delete=stop)
+                )
                 if result == "deleted" and agent is not None:
                     async with self._lock:
                         await self._settle_retired(manager_id, agent)

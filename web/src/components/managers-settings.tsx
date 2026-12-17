@@ -21,11 +21,13 @@ import {
   createManager,
   deleteManager,
   deleteManagerTemplate,
+  fetchManagerPersona,
   fetchManagers,
   fetchProjects,
   fetchRoleTemplates,
   putManagerTemplate,
   updateManager,
+  updateManagerPersona,
   type ManagerAccessScope,
   type ManagerFields,
   type ManagerInfo,
@@ -44,6 +46,7 @@ import { ManagerCleanup } from "@/components/manager-cleanup";
 import { ManagerInstalls } from "@/components/manager-installs";
 import { DigitalEmployeeStudio } from "@/components/digital-employee-studio";
 import { PromptDietWizard } from "@/components/prompt-diet-wizard";
+import { digitalEmployeeDisplayName } from "@/components/work-agent-sessions";
 import { listCapabilitySets, type Binding, type CapabilitySet } from "@/lib/chat-bindings-api";
 import { MANAGER_EXAMPLE } from "@/lib/manager-example";
 import { settingsHref } from "@/lib/settings-pages";
@@ -90,9 +93,14 @@ function parseAliases(raw: string): string[] {
 }
 
 function draftOf(manager: ManagerInfo | null): ManagerDraft {
+  const initialName = manager
+    ? manager.id === "manager"
+      ? digitalEmployeeDisplayName(manager.name)
+      : manager.name
+    : "";
   return {
     key: "",
-    name: manager?.name ?? "",
+    name: initialName,
     description: manager?.description ?? "",
     system_prompt: manager?.system_prompt ?? "",
     profile_id: manager?.profile_id ?? null,
@@ -210,6 +218,16 @@ export function ManagerForm({
           if (draft.default_scope_id !== (manager.default_scope_id ?? null)) changes.default_scope_id = draft.default_scope_id;
           if (routingPriority !== (manager.routing_priority ?? 100)) changes.routing_priority = routingPriority;
           await updateManager(manager.id, changes);
+          if (name && name !== manager.name) {
+            try {
+              const persona = await fetchManagerPersona();
+              if (persona.name?.trim()) {
+                await updateManagerPersona({ ...persona, name: name.slice(0, 20) });
+              }
+            } catch {
+              // Persona sync is best-effort; manager name update already succeeded.
+            }
+          }
         } else {
           const changes: ManagerFields = {};
           if (name !== manager.name) changes.name = name;

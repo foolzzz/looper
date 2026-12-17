@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   Bot,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   GitBranch,
   GitMerge,
+  Pencil,
   Plus,
   Puzzle,
+  RotateCcw,
   Search,
   ShieldCheck,
-  Sparkles,
+  Trash2,
   Users,
   Workflow,
   X,
@@ -80,6 +84,9 @@ export function DigitalEmployeeRosterPane({
   onSelectOrchestration,
   onToggleCreate,
   onToggleConsolidate,
+  onRenameEmployee,
+  onToggleArchiveEmployee,
+  onRequestDeleteEmployee,
 }: {
   managers: ManagerInfo[];
   selectedId: string;
@@ -91,9 +98,17 @@ export function DigitalEmployeeRosterPane({
   onSelectOrchestration: (tab: OrchestrationTabId) => void;
   onToggleCreate: () => void;
   onToggleConsolidate: () => void;
+  onRenameEmployee?: (manager: ManagerInfo, newName: string) => Promise<void>;
+  onToggleArchiveEmployee?: (manager: ManagerInfo, archived: boolean) => Promise<void>;
+  onRequestDeleteEmployee?: (manager: ManagerInfo) => void;
 }) {
   const { locale, tx } = useWorkLocale();
   const [query, setQuery] = useState("");
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(COLLAPSE_STORAGE_KEY) === "1";
@@ -111,7 +126,22 @@ export function DigitalEmployeeRosterPane({
     }
   }, [collapsed]);
 
-  const hasScenarios = useMemo(() => managers.some((m) => !m.builtin), [managers]);
+  useEffect(() => {
+    if (editingId) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [editingId]);
+
+  const hasScenarios = useMemo(
+    () => managers.some((m) => !m.builtin && !m.archived),
+    [managers],
+  );
+
+  const visibleCount = useMemo(
+    () => managers.filter((m) => !m.archived || m.builtin).length,
+    [managers],
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -128,7 +158,54 @@ export function DigitalEmployeeRosterPane({
     });
   }, [managers, query, locale]);
 
+  const visibleEmployees = useMemo(
+    () => filtered.filter((m) => !m.archived || m.builtin),
+    [filtered],
+  );
+  const archivedEmployees = useMemo(
+    () => filtered.filter((m) => Boolean(m.archived) && !m.builtin),
+    [filtered],
+  );
+
   const selectedManager = managers.find((m) => m.id === selectedId) ?? managers[0];
+  const isArchivedSectionExpanded =
+    archivedOpen ||
+    Boolean(query.trim()) ||
+    Boolean(selectedManager?.archived && !selectedManager.builtin);
+
+  const startInlineRename = (m: ManagerInfo) => {
+    setEditingId(m.id);
+    setEditingName(formatEmployeeDisplayName(m, locale));
+  };
+
+  const commitInlineRename = async (m: ManagerInfo) => {
+    const trimmed = editingName.trim();
+    if (!trimmed || !onRenameEmployee) {
+      setEditingId(null);
+      return;
+    }
+    if (trimmed === formatEmployeeDisplayName(m, locale)) {
+      setEditingId(null);
+      return;
+    }
+    setBusyActionId(m.id);
+    try {
+      await onRenameEmployee(m, trimmed);
+      setEditingId(null);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const triggerArchiveToggle = async (m: ManagerInfo, archived: boolean) => {
+    if (!onToggleArchiveEmployee) return;
+    setBusyActionId(m.id);
+    try {
+      await onToggleArchiveEmployee(m, archived);
+    } finally {
+      setBusyActionId(null);
+    }
+  };
   const selectedLabel = activeOrchestrationTab
     ? (() => {
         const found = ORCHESTRATION_ITEMS.find((i) => i.id === activeOrchestrationTab);
@@ -148,6 +225,252 @@ export function DigitalEmployeeRosterPane({
     setMobileOpen(false);
   };
 
+  const renderEmployeeRow = (m: ManagerInfo, compact: boolean) => {
+    const active =
+      m.id === selectedId && !creatingNew && !consolidating && activeOrchestrationTab === null;
+    const displayName = formatEmployeeDisplayName(m, locale);
+    const pendingCount = pendingProposalsById?.[m.id] ?? 0;
+    const aliases = m.routing_aliases ?? [];
+    const allTools = m.builtin || m.tools === "all";
+    const isEditing = editingId === m.id;
+    const isBusy = busyActionId === m.id;
+    const isDisabledPeer = !m.builtin && !m.enabled;
+
+    if (compact) {
+      const titleText =
+        pendingCount > 0
+          ? `${displayName} (${m.id}) · ${tx(`${pendingCount} 条待审提案`, `${pendingCount} pending`)}`
+          : `${displayName} (${m.id})`;
+      return (
+        <button
+          key={m.id}
+          type="button"
+          role="option"
+          aria-selected={active}
+          data-employee-roster-item={m.id}
+          title={titleText}
+          onClick={() => handleSelect(m.id)}
+          className={cn(
+            "relative flex h-10 w-10 items-center justify-center rounded-lg border text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            active
+              ? "border-primary/40 bg-primary/15 text-foreground"
+              : "border-transparent bg-transparent text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+          )}
+        >
+          <span>{initialsOf(displayName)}</span>
+          {pendingCount > 0 && (
+            <span
+              aria-hidden="true"
+              className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-warning ring-2 ring-background"
+            />
+          )}
+          <span
+            aria-hidden="true"
+            className={cn(
+              "absolute bottom-1 right-1 h-2 w-2 rounded-full ring-2 ring-background",
+              statusDotClass(m),
+            )}
+          />
+        </button>
+      );
+    }
+
+    return (
+      <div
+        key={m.id}
+        role="option"
+        tabIndex={0}
+        aria-selected={active}
+        data-employee-roster-item={m.id}
+        onClick={() => {
+          if (!isEditing) handleSelect(m.id);
+        }}
+        onKeyDown={(e) => {
+          if (!isEditing && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            handleSelect(m.id);
+          }
+        }}
+        className={cn(
+          "group flex w-full cursor-pointer flex-col gap-1.5 rounded-lg border px-2.5 py-2 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          active
+            ? "border-primary/35 bg-primary/10 text-foreground shadow-sm"
+            : "border-transparent bg-transparent text-foreground hover:border-border/70 hover:bg-muted/60",
+          m.archived && "opacity-75",
+        )}
+      >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              aria-hidden="true"
+              className={cn("h-2 w-2 shrink-0 rounded-full", statusDotClass(m))}
+            />
+            {isEditing ? (
+              <div
+                className="flex min-w-0 flex-1 items-center gap-1"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <Input
+                  ref={renameInputRef}
+                  data-roster-rename-input={m.id}
+                  value={editingName}
+                  maxLength={60}
+                  disabled={isBusy}
+                  onChange={(e) => setEditingName(e.target.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void commitInlineRename(m);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingId(null);
+                    }
+                  }}
+                  aria-label={tx("输入新名称", "New employee name")}
+                  className="h-6 min-w-0 flex-1 px-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={isBusy || !editingName.trim()}
+                  aria-label={tx("保存名称", "Save name")}
+                  onClick={() => void commitInlineRename(m)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-primary hover:bg-accent disabled:opacity-45"
+                >
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  aria-label={tx("取消改名", "Cancel rename")}
+                  onClick={() => setEditingId(null)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <span className="truncate text-xs font-semibold leading-tight">
+                {displayName}
+              </span>
+            )}
+          </div>
+          {!isEditing && (
+            <div className="flex shrink-0 items-center gap-1">
+              {pendingCount > 0 && (
+                <Badge
+                  variant="warning"
+                  className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+                >
+                  {pendingCount > 99 ? "99+" : pendingCount}
+                </Badge>
+              )}
+              {m.archived ? (
+                <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] leading-none">
+                  {tx("已归档", "Archived")}
+                </Badge>
+              ) : !m.enabled ? (
+                <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] leading-none">
+                  {tx("已停用", "Off")}
+                </Badge>
+              ) : null}
+              <div
+                className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {onRenameEmployee && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    data-roster-rename-btn={m.id}
+                    aria-label={tx(`重命名 ${displayName}`, `Rename ${displayName}`)}
+                    title={tx("改名", "Rename")}
+                    onClick={() => startInlineRename(m)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
+                {isDisabledPeer && onToggleArchiveEmployee && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    data-roster-archive-btn={m.id}
+                    aria-label={
+                      m.archived
+                        ? tx(`恢复 ${displayName}`, `Restore ${displayName}`)
+                        : tx(`归档 ${displayName}`, `Archive ${displayName}`)
+                    }
+                    title={m.archived ? tx("恢复", "Restore") : tx("归档", "Archive")}
+                    onClick={() => void triggerArchiveToggle(m, !m.archived)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    {m.archived ? (
+                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    ) : (
+                      <Archive className="h-3 w-3" aria-hidden="true" />
+                    )}
+                  </button>
+                )}
+                {isDisabledPeer && onRequestDeleteEmployee && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    data-roster-delete-btn={m.id}
+                    aria-label={tx(`删除 ${displayName}`, `Delete ${displayName}`)}
+                    title={tx("删除", "Delete")}
+                    onClick={() => onRequestDeleteEmployee(m)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                  >
+                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-4 text-[11px] text-muted-foreground">
+          <span className="truncate font-mono text-[10px]">{m.id}</span>
+          <span aria-hidden="true">·</span>
+          <span>{allTools ? tx("全工具", "All tools") : tx("任务工具", "Tasks")}</span>
+          {m.profile_name && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="truncate max-w-[7rem]">{m.profile_name}</span>
+            </>
+          )}
+        </div>
+
+        {(aliases.length > 0 || (m.spend?.today_usd ?? 0) > 0 || m.state?.sync === "pending") && (
+          <div className="flex flex-wrap items-center gap-1 pl-4">
+            {aliases.slice(0, 2).map((alias) => (
+              <span
+                key={alias}
+                className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
+              >
+                #{alias}
+              </span>
+            ))}
+            {aliases.length > 2 && (
+              <span className="text-[10px] text-muted-foreground">+{aliases.length - 2}</span>
+            )}
+            {(m.spend?.today_usd ?? 0) > 0 && (
+              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                {formatUsd(m.spend.today_usd)}
+              </span>
+            )}
+            {m.state?.sync === "pending" && (
+              <Badge variant="warning" className="h-4 px-1 py-0 text-[10px] leading-none">
+                {tx("同步中", "Syncing")}
+              </Badge>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderRosterItems = (compact: boolean, scrollable: boolean) => (
     <div
       role="listbox"
@@ -157,148 +480,43 @@ export function DigitalEmployeeRosterPane({
         scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain",
       )}
     >
-      {filtered.length === 0 ? (
+      {visibleEmployees.length === 0 && archivedEmployees.length === 0 ? (
         <div className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
           {tx("没有匹配的数字员工", "No matching digital employees")}
         </div>
       ) : (
-        filtered.map((m) => {
-          const active =
-            m.id === selectedId && !creatingNew && !consolidating && activeOrchestrationTab === null;
-          const displayName = formatEmployeeDisplayName(m, locale);
-          const pendingCount = pendingProposalsById?.[m.id] ?? 0;
-          const aliases = m.routing_aliases ?? [];
-          const allTools = m.builtin || m.tools === "all";
-
-          if (compact) {
-            const titleText =
-              pendingCount > 0
-                ? `${displayName} (${m.id}) · ${tx(`${pendingCount} 条待审提案`, `${pendingCount} pending`)}`
-                : `${displayName} (${m.id})`;
-            return (
+        <>
+          {visibleEmployees.map((m) => renderEmployeeRow(m, compact))}
+          {!compact && archivedEmployees.length > 0 && (
+            <div data-employee-archived-drawer="" className="mt-2 border-t border-border/60 pt-2">
               <button
-                key={m.id}
                 type="button"
-                role="option"
-                aria-selected={active}
-                data-employee-roster-item={m.id}
-                title={titleText}
-                onClick={() => handleSelect(m.id)}
-                className={cn(
-                  "relative flex h-10 w-10 items-center justify-center rounded-lg border text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  active
-                    ? "border-primary/40 bg-primary/15 text-foreground"
-                    : "border-transparent bg-transparent text-muted-foreground hover:bg-muted/70 hover:text-foreground",
-                )}
+                data-employee-archived-toggle=""
+                aria-expanded={isArchivedSectionExpanded}
+                onClick={() => setArchivedOpen((v) => !v)}
+                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                {m.builtin ? (
-                  <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
-                ) : (
-                  <span>{initialsOf(displayName)}</span>
-                )}
-                {pendingCount > 0 && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-warning ring-2 ring-background"
-                  />
-                )}
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "absolute bottom-1 right-1 h-2 w-2 rounded-full ring-2 ring-background",
-                    statusDotClass(m),
+                <span className="inline-flex items-center gap-1.5">
+                  {isArchivedSectionExpanded ? (
+                    <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" aria-hidden="true" />
                   )}
-                />
+                  <Archive className="h-3 w-3" aria-hidden="true" />
+                  <span>{tx("已归档", "Archived")}</span>
+                </span>
+                <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px] leading-none tabular-nums">
+                  {archivedEmployees.length}
+                </Badge>
               </button>
-            );
-          }
-
-          return (
-            <button
-              key={m.id}
-              type="button"
-              role="option"
-              aria-selected={active}
-              data-employee-roster-item={m.id}
-              onClick={() => handleSelect(m.id)}
-              className={cn(
-                "group flex w-full flex-col gap-1.5 rounded-lg border px-2.5 py-2 pointer-coarse:min-h-11 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                active
-                  ? "border-primary/35 bg-primary/10 text-foreground shadow-sm"
-                  : "border-transparent bg-transparent text-foreground hover:border-border/70 hover:bg-muted/60",
-              )}
-            >
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span
-                    aria-hidden="true"
-                    className={cn("h-2 w-2 shrink-0 rounded-full", statusDotClass(m))}
-                  />
-                  <span className="truncate text-xs font-semibold leading-tight">
-                    {displayName}
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {pendingCount > 0 && (
-                    <Badge
-                      variant="warning"
-                      className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
-                    >
-                      {pendingCount > 99 ? "99+" : pendingCount}
-                    </Badge>
-                  )}
-                  {m.builtin ? (
-                    <Badge variant="default" className="h-4 px-1.5 py-0 text-[10px] leading-none">
-                      {tx("主员工", "Default")}
-                    </Badge>
-                  ) : !m.enabled ? (
-                    <Badge variant="outline" className="h-4 px-1.5 py-0 text-[10px] leading-none">
-                      {tx("已停用", "Off")}
-                    </Badge>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-4 text-[11px] text-muted-foreground">
-                <span className="truncate font-mono text-[10px]">{m.id}</span>
-                <span aria-hidden="true">·</span>
-                <span>{allTools ? tx("全工具", "All tools") : tx("任务工具", "Tasks")}</span>
-                {m.profile_name && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate max-w-[7rem]">{m.profile_name}</span>
-                  </>
-                )}
-              </div>
-
-              {(aliases.length > 0 || (m.spend?.today_usd ?? 0) > 0 || m.state?.sync === "pending") && (
-                <div className="flex flex-wrap items-center gap-1 pl-4">
-                  {aliases.slice(0, 2).map((alias) => (
-                    <span
-                      key={alias}
-                      className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
-                    >
-                      #{alias}
-                    </span>
-                  ))}
-                  {aliases.length > 2 && (
-                    <span className="text-[10px] text-muted-foreground">+{aliases.length - 2}</span>
-                  )}
-                  {(m.spend?.today_usd ?? 0) > 0 && (
-                    <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                      {formatUsd(m.spend.today_usd)}
-                    </span>
-                  )}
-                  {m.state?.sync === "pending" && (
-                    <Badge variant="warning" className="h-4 px-1 py-0 text-[10px] leading-none">
-                      {tx("同步中", "Syncing")}
-                    </Badge>
-                  )}
+              {isArchivedSectionExpanded && (
+                <div className="mt-1 space-y-1">
+                  {archivedEmployees.map((m) => renderEmployeeRow(m, false))}
                 </div>
               )}
-            </button>
-          );
-        })
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -381,7 +599,7 @@ export function DigitalEmployeeRosterPane({
               <Bot className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
               <span className="truncate">{selectedLabel}</span>
               <Badge variant="outline" className="h-4 px-1.5 text-[10px] tabular-nums">
-                {managers.length}
+                {visibleCount}
               </Badge>
             </span>
             <ChevronDown
@@ -460,7 +678,7 @@ export function DigitalEmployeeRosterPane({
                 {tx("数字员工", "Digital Employees")}
               </span>
               <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px] leading-none tabular-nums">
-                {managers.length}
+                {visibleCount}
               </Badge>
             </div>
           )}
@@ -486,8 +704,8 @@ export function DigitalEmployeeRosterPane({
                     size="sm"
                     variant={consolidating ? "outline" : "ghost"}
                     data-employee-consolidate-btn=""
-                    aria-label={tx("归并场景员工", "Consolidate scenario employees")}
-                    title={tx("归并场景员工至主员工", "Consolidate scenario employees")}
+                    aria-label={tx("归并员工配置", "Consolidate employees")}
+                    title={tx("归并停用或冗余员工配置", "Consolidate employees")}
                     onClick={onToggleConsolidate}
                     className="h-7 w-7 p-0"
                   >

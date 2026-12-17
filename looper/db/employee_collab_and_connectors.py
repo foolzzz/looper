@@ -227,6 +227,37 @@ async def update_collab_response(
     return _collab_dict(row) if row is not None else None
 
 
+async def update_collab_resolution(
+    collab_id: str,
+    *,
+    state: str,
+    response_text: str = "",
+    payload_patch: Mapping[str, Any] | None = None,
+    pool=None,
+) -> dict[str, Any] | None:
+    """Update collaboration state, response summary and merge structured metadata into ``payload_json``."""
+    if state not in VALID_COLLAB_STATES:
+        raise ValueError(f"unsupported collab state: {state!r}")
+    pool = pool or get_pool()
+    patch_json = json.dumps(dict(payload_patch or {}), ensure_ascii=False)
+    row = await pool.fetchrow(
+        f"""
+        UPDATE employee_collab_requests
+        SET state = $2,
+            response_text = $3,
+            payload_json = COALESCE(payload_json, '{{}}'::jsonb) || $4::jsonb,
+            updated_at = now()
+        WHERE collab_id = $1
+        RETURNING {_COLLAB_COLUMNS}
+        """,
+        collab_id,
+        state,
+        response_text,
+        patch_json,
+    )
+    return _collab_dict(row) if row is not None else None
+
+
 # --- Host-Managed Connector Credential Vault ---
 
 
