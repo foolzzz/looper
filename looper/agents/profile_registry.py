@@ -2236,12 +2236,11 @@ async def update_profile(profile_id: str, data: Any, *, manager_id: str | None =
 
 
 async def deletable_profile(profile_id: str) -> dict[str, Any]:
-    """The profile, when nothing keeps it from being deleted: not built in, and selected nowhere
-    (``RegistryConflict`` says where it is)."""
+    """The profile, when nothing keeps it from being deleted: selected nowhere
+    (``RegistryConflict`` says where it is). Built-in profiles may be deleted once unused."""
     from ..db import profile_registry as db
 
     row = await _existing_profile(profile_id)
-    _not_builtin(row, "profile")
     if any(row.get("fallback_profile_id") == profile_id for row in await db.list_profiles()):
         raise RegistryConflict("this Agent Profile is a fallback target: remove those references first")
     used_by = (await db.profile_usage(profile_id)).get(profile_id)

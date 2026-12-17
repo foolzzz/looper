@@ -93,15 +93,17 @@ export function EditDelete({
   name: string;
   editing: boolean;
   busy: boolean;
-  onEdit: () => void;
+  onEdit?: () => void;
   onDelete: () => void;
   deleteBlocked?: string;
 }) {
   return (
     <>
-      <Button type="button" variant="ghost" size="sm" onClick={onEdit} aria-expanded={editing} aria-label={`Edit ${what} ${name}`}>
-        <Pencil className="h-3.5 w-3.5" /> Edit
-      </Button>
+      {onEdit && (
+        <Button type="button" variant="ghost" size="sm" onClick={onEdit} aria-expanded={editing} aria-label={`Edit ${what} ${name}`}>
+          <Pencil className="h-3.5 w-3.5" /> Edit
+        </Button>
+      )}
       <Button
         type="button"
         variant="ghost"

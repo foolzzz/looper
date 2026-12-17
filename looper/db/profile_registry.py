@@ -553,13 +553,46 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
     return uses
 
 
+_DELETED_BUILTIN_PROFILES_KEY = "registry.deleted_builtin_profiles"
+
+
+async def _record_deleted_builtin_profile(conn: asyncpg.Connection, profile_id: str) -> None:
+    """Persist a tombstone so future ``seeds.sql`` replays do not resurrect a deleted built-in profile."""
+    raw = await conn.fetchval(
+        "SELECT value FROM system_settings WHERE key = $1 FOR UPDATE",
+        _DELETED_BUILTIN_PROFILES_KEY,
+    )
+    items: list[str] = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                items = [item for item in parsed if isinstance(item, str)]
+        except ValueError:
+            items = []
+    if profile_id not in items:
+        items.append(profile_id)
+        items.sort()
+    await conn.execute(
+        "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        _DELETED_BUILTIN_PROFILES_KEY,
+        json.dumps(items),
+    )
+
+
 async def _delete_profile(conn: asyncpg.Connection, profile_id: str) -> bool:
     from .workflows import profile_references
 
     # Preset JSON has no FK. The caller holds FOR UPDATE, paired with put's KEY SHARE.
     if await profile_references(profile_id, pool=conn):
         raise asyncpg.ForeignKeyViolationError("an Agent Profile is still selected by a workflow")
-    return await conn.execute("DELETE FROM agent_profiles WHERE id = $1", profile_id) == "DELETE 1"
+    deleted = await conn.fetchrow("DELETE FROM agent_profiles WHERE id = $1 RETURNING builtin", profile_id)
+    if deleted is None:
+        return False
+    if deleted["builtin"]:
+        await _record_deleted_builtin_profile(conn, profile_id)
+    return True
 
 
 async def delete_profile_unchosen(profile_id: str, statuses: list[str], *, pool: asyncpg.Pool | None = None,

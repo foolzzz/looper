@@ -14,7 +14,7 @@ export function isUnstartedTask(status: string | undefined): boolean {
 }
 
 /** Non-running statuses that can be archived directly from Work surfaces. */
-export const ARCHIVABLE_TASK_STATUSES = new Set(["draft", "init", "stopped", "failed", "cancelled"]);
+export const ARCHIVABLE_TASK_STATUSES = new Set(["draft", "init", "stopped", "failed", "cancelled", "completed"]);
 
 export function isArchivableTaskStatus(status: string | undefined): boolean {
   return Boolean(status && ARCHIVABLE_TASK_STATUSES.has(status));
