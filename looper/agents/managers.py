@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 import os
 import time
@@ -228,10 +229,15 @@ class ManagerFleet:
         retries = list(self._retries.values())
         # The idle close can take longer than a second and may be reaping a session, so it uses the process-class
         # interval. Retries are ordinary service tasks. They run at the same time, so the two waits overlap.
+        close_probes = [
+            close()
+            for ops in getattr(self, "_ops", {}).values()
+            if inspect.iscoroutinefunction(close := getattr(ops, "close_probe", None))
+        ]
         await asyncio.gather(
             cancel_tasks([idle], again_after=RECANCEL_SEC),
             cancel_tasks(retries),
-            *(ops.close_probe() for ops in getattr(self, "_ops", {}).values()),
+            *close_probes,
         )
         self._retries.clear()
 

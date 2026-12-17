@@ -4978,22 +4978,27 @@ class ManagerAgent:
                     profile = ""
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
-        leader_coro = (
-            ops_delegate.list_enabled_domain_leaders()
-            if self.agent_id == DEFAULT_MANAGER_ID and getattr(self, "_delegate_on", False)
-            else asyncio.sleep(0, result=[])
-        )
-        proj_chunk, leaders, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
-            self._projects_section(),
-            leader_coro,
-            self._templates_section(),
-            self._workflows_section(),
-            self._ready_tasks_section(),
-            self._open_gates_section(envelope),
-        )
-        parts += proj_chunk
-        if leaders:
-            parts += ops_delegate.format_domain_leaders_section(leaders)
+        if self.agent_id == DEFAULT_MANAGER_ID and getattr(self, "_delegate_on", False):
+            proj_chunk, leaders, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
+                self._projects_section(),
+                ops_delegate.list_enabled_domain_leaders(),
+                self._templates_section(),
+                self._workflows_section(),
+                self._ready_tasks_section(),
+                self._open_gates_section(envelope),
+            )
+            parts += proj_chunk
+            if leaders:
+                parts += ops_delegate.format_domain_leaders_section(leaders)
+        else:
+            proj_chunk, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
+                self._projects_section(),
+                self._templates_section(),
+                self._workflows_section(),
+                self._ready_tasks_section(),
+                self._open_gates_section(envelope),
+            )
+            parts += proj_chunk
         parts += tmpl_chunk + wf_chunk + ready_chunk + gates_chunk
 
         if active_goals := active_goal_snapshots(self._goal_snapshots):
