@@ -356,12 +356,20 @@ describe("DigitalEmployeeHubPage", () => {
       searchInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    // Compact summary strip reflects active counts & governance states.
+    // Compact summary strip reflects ONLY employee-scoped counts (no global DND/triage or global tabs in Employee Mode).
     expect(host.querySelector('[data-hub-stat="playbooks"]')?.textContent).toContain("2");
     expect(host.querySelector('[data-hub-stat="watches"]')?.textContent).toContain("1");
     expect(host.querySelector('[data-hub-stat="proposals"]')?.textContent).toContain("1");
-    expect(host.querySelector('[data-hub-stat="dnd"]')?.textContent).toContain("已开启");
-    expect(host.querySelector('[data-hub-stat="triage"]')?.textContent).toContain("已关闭");
+    expect(host.querySelector('[data-hub-stat="dnd"]')).toBeNull();
+    expect(host.querySelector('[data-hub-stat="triage"]')).toBeNull();
+    expect(host.querySelector('button[data-hub-tab="governance"]')).toBeNull();
+    expect(host.querySelector('button[data-hub-tab="intents"]')).toBeNull();
+    const employeeTabList = host.querySelector('[role="tablist"][aria-label="数字员工中心分区"]')!;
+    expect([...employeeTabList.querySelectorAll('button[role="tab"]')].map((b) => b.getAttribute("data-hub-tab"))).toEqual([
+      "studio",
+      "config",
+      "bindings",
+    ]);
 
     // Default tab renders DigitalEmployeeStudio opened for selected manager.
     const studio = host.querySelector("[data-mock-studio]")!;
@@ -424,23 +432,36 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector("[data-mock-bindings-panel]")?.getAttribute("data-manager-id")).toBe("manager");
   });
 
-  it("switches across all 3 tabs and updates Event Triage settings (including confirmation flow)", async () => {
+  it("opens global Governance & Intent Rules from the bottom Global Config nav and updates Event Triage settings (including confirmation flow)", async () => {
     requireConfirmForTriage = true;
     await act(async () => {
       root.render(<DigitalEmployeeHubPage />);
     });
     await settle();
 
-    // Tab 2: Governance & Noise
-    const govTab = host.querySelector<HTMLButtonElement>('button[data-hub-tab="governance"]')!;
+    // Global governance and intent tabs must NOT appear inside a selected Digital Employee's config tabs.
+    expect(host.querySelector('button[data-hub-tab="governance"]')).toBeNull();
+    expect(host.querySelector('button[data-hub-tab="intents"]')).toBeNull();
+
+    // Enter Global Config -> Governance & Noise via the bottom left-rail nav.
+    const govNavBtn = host.querySelector<HTMLButtonElement>('button[data-roster-orchestration="governance"]')!;
     await act(async () => {
-      govTab.click();
+      govNavBtn.click();
     });
     await settle();
+
+    // In Global Config mode, no employee row is selected and no employee stats or studio tab leak into the right pane.
+    expect(host.querySelector('[data-employee-roster-item="manager"]')?.getAttribute("aria-selected")).toBe("false");
+    expect(host.querySelector('[data-employee-roster-item="manager-ops"]')?.getAttribute("aria-selected")).toBe("false");
+    expect(host.querySelector("h1")?.textContent).toBe("全局配置");
+    expect(host.querySelector('button[data-hub-tab="studio"]')).toBeNull();
+    expect(host.querySelector('[data-hub-stat="playbooks"]')).toBeNull();
+    expect(host.querySelector('[data-hub-stat="dnd"]')?.textContent).toContain("已开启");
+    expect(host.querySelector('[data-hub-stat="triage"]')?.textContent).toContain("已关闭");
     expect(host.textContent).toContain("数字员工主动治理预设");
     expect(host.querySelector("[data-event-triage-card]")).not.toBeNull();
 
-    // Toggle Event Triage switch -> opens confirmation dialog -> confirm updates summary strip.
+    // Toggle Event Triage switch -> opens confirmation dialog -> confirm updates global governance summary strip.
     const triageSwitch = host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="启用事件分诊"]')!;
     expect(triageSwitch.getAttribute("aria-checked")).toBe("false");
     await act(async () => {
@@ -483,7 +504,7 @@ describe("DigitalEmployeeHubPage", () => {
     });
     expect(host.querySelector("[data-event-triage-card] [role=alert]")?.textContent).toContain("1 到 100");
 
-    // Tab 3: Intent Rules
+    // Switch to Intent Rules within Global Config.
     const intentsTab = host.querySelector<HTMLButtonElement>('button[data-hub-tab="intents"]')!;
     await act(async () => {
       intentsTab.click();
@@ -502,8 +523,9 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.textContent).toContain("基础与模型");
     expect(host.textContent).toContain("技能与渠道");
     expect(host.textContent).toContain("Prompt 组装 (SOUL.md)");
-    expect(host.textContent).toContain("主动治理与降噪");
-    expect(host.textContent).toContain("意图规则");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("全局配置");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("主动治理与降噪");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("意图规则");
 
     await act(async () => {
       applyLocale("en");
@@ -512,26 +534,29 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.textContent).toContain("Active Playbooks");
     expect(host.textContent).toContain("Active Watches");
     expect(host.textContent).toContain("Pending Proposals");
-    expect(host.textContent).toContain("Proactive DND");
-    expect(host.textContent).toContain("Event Triage");
     expect(host.textContent).toContain("Playbooks & Watches");
     expect(host.textContent).toContain("Identity & Model");
     expect(host.textContent).toContain("Skills & Channels");
     expect(host.textContent).toContain("Prompt Assembly (SOUL.md)");
-    expect(host.textContent).toContain("Governance & Noise");
-    expect(host.textContent).toContain("Intent Rules");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Global Config");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Governance & Noise");
+    expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Intent Rules");
     const roster = host.querySelector("[data-employee-roster]")!;
     expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Digital Employee");
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[data-hub-tab="governance"]')!.click();
+      host.querySelector<HTMLButtonElement>('button[data-roster-orchestration="governance"]')!.click();
     });
+    await settle();
+    expect(host.querySelector("h1")?.textContent).toBe("Global Configuration");
+    expect(host.textContent).toContain("Proactive DND");
+    expect(host.textContent).toContain("Event Triage");
     expect(host.textContent).toContain("Enable Event Triage");
     expect(host.textContent).toContain("Max turns / day");
     expect(host.textContent).toContain("Save cap");
   });
 
-  it("syncs L2 top tabs and selected employee with URL sub/query via onNavigate", async () => {
+  it("syncs Global Config tabs and selected employee with URL sub/query via onNavigate", async () => {
     const onNavigate = vi.fn();
     await act(async () => {
       root.render(<DigitalEmployeeHubPage sub="governance" query="" onNavigate={onNavigate} />);
@@ -539,6 +564,7 @@ describe("DigitalEmployeeHubPage", () => {
     await settle();
 
     expect(host.querySelector('button[data-hub-tab="governance"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector('button[data-hub-tab="studio"]')).toBeNull();
     expect(host.querySelector("[data-event-triage-card]")).not.toBeNull();
 
     await act(async () => {
@@ -547,9 +573,9 @@ describe("DigitalEmployeeHubPage", () => {
     expect(onNavigate).toHaveBeenCalledWith("intents", "");
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[data-hub-tab="studio"]')!.click();
+      host.querySelector<HTMLElement>('[data-employee-roster-item="manager"]')!.click();
     });
-    expect(onNavigate).toHaveBeenCalledWith("", "");
+    expect(onNavigate).toHaveBeenCalledWith("", "", false);
   });
 
   it("renders prominent Learning Proposal Diff Banner above Studio with syntax diff and 1-click Approve/Reject", async () => {

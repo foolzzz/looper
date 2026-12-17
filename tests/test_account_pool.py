@@ -635,7 +635,7 @@ def test_check_profile_settings_refuses_new_session_when_pool_or_unpooled_exceed
     from looper.agents import agent_settings
     from looper.agents.profile_registry import AuthKind
 
-    now = datetime(2026, 12, 16, 3, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     provider = dc_replace(
         agent_settings.BUILTIN_SETTINGS.profile.provider,
         id="prov-agy-login",
