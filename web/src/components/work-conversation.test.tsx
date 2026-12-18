@@ -4,8 +4,11 @@ import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  appendThinkingDelta,
   clearWorkComposerMemory,
+  MAX_THINKING_CHARS,
   PlannerWorkConversation,
+  settleLiveTools,
   taskConversationAddress,
   taskConversationHint,
   WorkConversation,
@@ -1194,6 +1197,37 @@ describe("work conversation", () => {
     });
     expect(container.querySelectorAll('[data-live-tool="tu-2"]')).toHaveLength(1);
     expect(container.querySelector('[data-live-tool="tu-2"]')?.getAttribute("data-live-tool-status")).toBe("error");
+    expect(container.querySelector('[data-live-tool="tu-2"]')?.className).toContain("pointer-coarse:min-h-11");
+  });
+
+  it("settles zero-output running tools on turn end and bounds thinking stream length while ignoring empty deltas", async () => {
+    await show(<TaskPane taskId="t1" />);
+    await say("run silent cmd");
+
+    // Empty thinking delta does not render a blank strip
+    await fire("answer.thinking", { delta: "" });
+    expect(container.querySelector("[data-thinking-strip]")).toBeNull();
+
+    // Zero-output tool stays running until turn finishes, then settles to completed on answer.final
+    await fire("agent.tool.start", { tool_use_id: "tu-silent", name: "Bash", label: "touch file" });
+    await fire("agent.tool", { tool_use_id: "tu-silent", name: "Bash", args: "{}", result: "", is_error: false });
+    expect(container.querySelector('[data-live-tool="tu-silent"]')?.getAttribute("data-live-tool-status")).toBe("running");
+
+    await fire("answer.final", { text: "All set.", outcome: "answered" });
+    expect(container.querySelector('[data-live-tool="tu-silent"]')?.getAttribute("data-live-tool-status")).toBe("completed");
+
+    // Helper unit invariants: settleLiveTools keeps error untouched and appendThinkingDelta caps to MAX_THINKING_CHARS
+    const settled = settleLiveTools([
+      { tool_use_id: "a", name: "Bash", label: "a", status: "running" },
+      { tool_use_id: "b", name: "Read", label: "b", status: "error" },
+    ]);
+    expect(settled.map((t) => t.status)).toEqual(["completed", "error"]);
+
+    const huge = appendThinkingDelta("x".repeat(MAX_THINKING_CHARS), "TAIL_MARKER");
+    expect(huge.length).toBe(MAX_THINKING_CHARS);
+    expect(huge.startsWith("…\n")).toBe(true);
+    expect(huge.endsWith("TAIL_MARKER")).toBe(true);
+    expect(appendThinkingDelta("abc", "")).toBe("abc");
   });
 });
 

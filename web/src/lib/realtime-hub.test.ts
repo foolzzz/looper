@@ -206,6 +206,11 @@ describe("RealtimeHub", () => {
     });
     expect(resyncs).toEqual([{ reason: "cursor_expired", server_epoch: "ep2", seq: 99 }]);
     expect(hub.getLastEventId()).toBe("ep2:99");
+
+    // resync_required without a new cursor clears stale lastEventId instead of preserving it
+    FakeEventSource.instances[0].emitEvent("resync_required", { reason: "epoch_reset" });
+    expect(hub.getLastEventId()).toBeNull();
+
     unsub();
     hub.destroy();
 

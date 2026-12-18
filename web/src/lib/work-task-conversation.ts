@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkFeedRecord } from "@/components/work-activity-feed";
 import {
+  appendThinkingDelta,
   mergeLiveToolResult,
+  settleLiveTools,
   upsertLiveToolStart,
   type LiveToolCall,
   type WorkConversationDetail,
@@ -767,11 +769,12 @@ export function useWorkTaskConversation({
         if (current.taskId !== taskId) return current;
         const folded = foldLive(current.records, current.eventKeys, event.kind, event.payload);
         const ended = folded.stopped && !sending.current;
-        const liveTools = event.kind === "agent.tool.start"
+        const nextTools = event.kind === "agent.tool.start"
           ? upsertLiveToolStart(current.liveTools, event.payload)
           : event.kind === "agent.tool"
             ? mergeLiveToolResult(current.liveTools, event.payload)
             : current.liveTools;
+        const liveTools = folded.stopped ? settleLiveTools(nextTools) : nextTools;
         return {
           ...current,
           records: folded.records,
@@ -865,11 +868,12 @@ export function useWorkTaskConversation({
   const applyStream = (current: Live, event: SSEEvent, assistantId: string): Live => {
     if (event.kind === "agent.tool.start" || event.kind === "agent.tool" || event.kind === "task.event") {
       const folded = foldLive(current.records, current.eventKeys, event.kind, event.payload);
-      const liveTools = event.kind === "agent.tool.start"
+      const nextTools = event.kind === "agent.tool.start"
         ? upsertLiveToolStart(current.liveTools, event.payload)
         : event.kind === "agent.tool"
           ? mergeLiveToolResult(current.liveTools, event.payload)
           : current.liveTools;
+      const liveTools = folded.stopped ? settleLiveTools(nextTools) : nextTools;
       return {
         ...current,
         records: folded.records,
@@ -882,9 +886,12 @@ export function useWorkTaskConversation({
       };
     }
     if (event.kind === "answer.thinking") {
-      const delta = String(event.payload.delta ?? event.payload.text ?? "");
-      if (!delta) return current;
-      return { ...current, thinking: current.thinking + delta };
+      const nextThinking = appendThinkingDelta(current.thinking, event.payload.delta ?? event.payload.text);
+      if (nextThinking === current.thinking) return current;
+      return { ...current, thinking: nextThinking };
+    }
+    if (event.kind === "turn.completed" || event.kind === "turn.failed") {
+      return { ...current, liveTools: settleLiveTools(current.liveTools) };
     }
     if (event.kind === "answer.delta") {
       const chunk = String(event.payload.text ?? "");
@@ -964,6 +971,7 @@ export function useWorkTaskConversation({
             replying: false,
             canSteer: false,
             stopping: false,
+            liveTools: settleLiveTools(current.liveTools),
             notice: current.notice === STOPPING ? "" : current.notice,
             messages: current.messages.map((message) => message.id === assistantId ? {
               ...message,
@@ -993,6 +1001,7 @@ export function useWorkTaskConversation({
             canSteer: false,
             stopping: false,
             phase: "",
+            liveTools: settleLiveTools(current.liveTools),
             notice: current.notice === STOPPING ? "" : current.notice,
             messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
           }));
@@ -1008,6 +1017,7 @@ export function useWorkTaskConversation({
             replying: false,
             stopping: false,
             phase: "",
+            liveTools: settleLiveTools(current.liveTools),
             notice: STREAM_LOST,
             messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
           });

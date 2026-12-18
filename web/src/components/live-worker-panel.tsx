@@ -48,7 +48,19 @@ import { formatWhen } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 const DISCONNECTED_FALLBACK_POLL_MS = 10_000;
+export const MAX_LIVE_WORKER_EVENTS = 200;
+export const MAX_LIVE_WORKER_EVENT_CHARS = 32_768;
+export const MAX_LIVE_WORKER_ROOM_MESSAGES = 200;
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+function capStreamingText(text: string): string {
+  if (text.length <= MAX_LIVE_WORKER_EVENT_CHARS) return text;
+  return `…\n${text.slice(-(MAX_LIVE_WORKER_EVENT_CHARS - 2))}`;
+}
+
+function capEvents(events: LiveWorkerEvent[]): LiveWorkerEvent[] {
+  return events.length > MAX_LIVE_WORKER_EVENTS ? events.slice(-MAX_LIVE_WORKER_EVENTS) : events;
+}
 
 function nextEventSeq(events: LiveWorkerEvent[]): number {
   let max = 0;
@@ -67,27 +79,28 @@ export function applyLiveWorkerDelta(
   const text = typeof delta.text === "string" ? delta.text : "";
 
   if (delta.kind === "assistant" || delta.kind === "thinking") {
+    if (!text) return events;
     const last = events[events.length - 1];
     if (last && last.kind === delta.kind && last.metadata?.live_stream === true) {
       const next = events.slice();
       next[next.length - 1] = {
         ...last,
-        text: last.text + text,
+        text: capStreamingText(last.text + text),
         created_at: ts,
         metadata: { ...last.metadata, ...(meta ?? {}), live_stream: true },
       };
       return next;
     }
-    return [
+    return capEvents([
       ...events,
       {
         seq: nextEventSeq(events),
         kind: delta.kind,
-        text,
+        text: capStreamingText(text),
         created_at: ts,
         metadata: { ...(meta ?? {}), live_stream: true },
       },
-    ];
+    ]);
   }
 
   if (delta.kind === "tool_start" || delta.kind === "tool_end") {
@@ -98,7 +111,7 @@ export function applyLiveWorkerDelta(
       : typeof meta?.name === "string" && meta.name
         ? meta.name
         : "";
-    const resolvedText = text || fallbackLabel;
+    const resolvedText = capStreamingText(text || fallbackLabel);
     if (toolUseId) {
       const idx = events.findIndex(
         (ev) => ev.kind === "tool" && ev.metadata?.tool_use_id === toolUseId,
@@ -120,7 +133,7 @@ export function applyLiveWorkerDelta(
         return next;
       }
     }
-    return [
+    return capEvents([
       ...events,
       {
         seq: nextEventSeq(events),
@@ -129,23 +142,23 @@ export function applyLiveWorkerDelta(
         created_at: ts,
         metadata: { ...(meta ?? {}), running },
       },
-    ];
+    ]);
   }
 
   const mappedKind: LiveWorkerEventKind =
     delta.kind === "steer" || delta.kind === "done" || delta.kind === "error"
       ? delta.kind
       : "assistant";
-  return [
+  return capEvents([
     ...events,
     {
       seq: nextEventSeq(events),
       kind: mappedKind,
-      text,
+      text: capStreamingText(text),
       created_at: ts,
       ...(meta ? { metadata: meta } : {}),
     },
-  ];
+  ]);
 }
 
 export function applyLiveWorkerState(
@@ -714,7 +727,7 @@ export function LiveWorkerPanel({
           if (Number.isFinite(numericId) && numericId > 0 && body && sender) {
             setRoomMessages((prev) => {
               if (prev.some((m) => m.id === numericId)) return prev;
-              return [
+              const next = [
                 ...prev,
                 {
                   id: numericId,
@@ -724,6 +737,9 @@ export function LiveWorkerPanel({
                   created_at: typeof ev.ts === "string" ? ev.ts : ev.message?.at ?? new Date().toISOString(),
                 },
               ];
+              return next.length > MAX_LIVE_WORKER_ROOM_MESSAGES
+                ? next.slice(-MAX_LIVE_WORKER_ROOM_MESSAGES)
+                : next;
             });
           }
         }

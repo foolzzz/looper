@@ -357,6 +357,9 @@ export class RealtimeHub {
       if (this.source !== es) return;
       const msg = ev as MessageEvent;
       const data = parseJsonObject(msg.data);
+      // Clear any stale cursor before recording the resync payload's cursor so a
+      // payload without a new event ID cannot leave an expired cursor behind.
+      this.lastEventId = null;
       this.recordEventId(msg.lastEventId, data);
       const payload: ResyncRequiredEvent = {
         reason: typeof data.reason === "string" ? data.reason : "resync",

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  appendThinkingDelta,
   mergeLiveToolResult,
+  settleLiveTools,
   upsertLiveToolStart,
   type LiveToolCall,
   type WorkConversationProps,
@@ -472,8 +474,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
           if (!current()) return;
           if (event.kind === "answer.delta") updateReply(message => ({ ...message, content: message.content + String(event.payload.text || "") }));
           else if (event.kind === "answer.thinking") {
-            const delta = String(event.payload.delta ?? event.payload.text ?? "");
-            if (delta) thread.thinking += delta;
+            thread.thinking = appendThinkingDelta(thread.thinking, event.payload.delta ?? event.payload.text);
           } else if (event.kind === "agent.tool.start") {
             thread.liveTools = upsertLiveToolStart(thread.liveTools, event.payload);
           } else if (event.kind === "agent.tool") {
@@ -492,7 +493,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
             const outcome = String(event.payload.outcome || "answered");
             updateReply(message => ({ ...message, content: String(event.payload.text || message.content || "已完成。"),
               streaming: false, outcome: outcome === "stopped" ? "stopped" : undefined }));
-            thread.sending = false; thread.phase = ""; clearTimeout(capabilityTimer);
+            thread.sending = false; thread.phase = ""; thread.liveTools = settleLiveTools(thread.liveTools); clearTimeout(capabilityTimer);
             onMessageActivityRef.current?.();
             const staged = thread.staged;
             if (staged.length) {
@@ -501,12 +502,13 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
             }
           } else if (event.kind === "turn.completed" || event.kind === "turn.failed") {
             updateReply(message => ({ ...message, streaming: false })); thread.sending = false; thread.phase = "";
+            thread.liveTools = settleLiveTools(thread.liveTools);
           }
           publish();
         },
         onDone: () => {
           if (!current()) return;
-          thread.sending = false; thread.phase = ""; clearTimeout(capabilityTimer);
+          thread.sending = false; thread.phase = ""; thread.liveTools = settleLiveTools(thread.liveTools); clearTimeout(capabilityTimer);
           updateReply(message => ({ ...message, streaming: false }));
           if (!finalSeen) followTurn([id]);
           publish();

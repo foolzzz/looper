@@ -261,6 +261,21 @@ function fromDb(rows: DbChatMessage[]): WorkPaneMessage[] {
   }));
 }
 
+export const MAX_THINKING_CHARS = 32_000;
+
+export function appendThinkingDelta(current: string, delta: unknown): string {
+  const chunk = typeof delta === "string" ? delta : "";
+  if (!chunk) return current;
+  const combined = current + chunk;
+  if (combined.length <= MAX_THINKING_CHARS) return combined;
+  return `…\n${combined.slice(-(MAX_THINKING_CHARS - 2))}`;
+}
+
+export function settleLiveTools(tools: LiveToolCall[]): LiveToolCall[] {
+  if (!tools.some((tool) => tool.status === "running")) return tools;
+  return tools.map((tool) => (tool.status === "running" ? { ...tool, status: "completed" } : tool));
+}
+
 export function upsertLiveToolStart(tools: LiveToolCall[], payload: Record<string, unknown>): LiveToolCall[] {
   const id = typeof payload.tool_use_id === "string" ? payload.tool_use_id.trim() : "";
   if (!id) return tools;
@@ -359,7 +374,7 @@ function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): {
       const row = streaming();
       row.content += String(event.payload.text ?? "");
     } else if (event.kind === "answer.thinking") {
-      thinking += String(event.payload.delta ?? event.payload.text ?? "");
+      thinking = appendThinkingDelta(thinking, event.payload.delta ?? event.payload.text);
     } else if (event.kind === "agent.tool.start") {
       liveTools = upsertLiveToolStart(liveTools, event.payload);
     } else if (event.kind === "agent.tool") {
@@ -371,6 +386,9 @@ function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): {
       row.streaming = false;
       row.outcome = event.payload.outcome === "stopped" ? "stopped" : undefined;
       phase = "";
+      liveTools = settleLiveTools(liveTools);
+    } else if (event.kind === "turn.completed" || event.kind === "turn.failed") {
+      liveTools = settleLiveTools(liveTools);
     } else if (event.kind === "agent.phase") {
       phase = String(event.payload.label ?? "");
     }
@@ -911,7 +929,7 @@ export function WorkConversation(props: WorkConversationProps) {
                       if (!hasDetails) return;
                       setExpandedToolId((prev) => (prev === tool.tool_use_id ? null : tool.tool_use_id));
                     }}
-                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default ${
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default pointer-coarse:min-h-11 ${
                       isRunning
                         ? "border-primary/35 bg-primary/10 text-foreground"
                         : isError
@@ -1452,9 +1470,9 @@ export function PlannerWorkConversation({
               : message),
           }));
         } else if (event.kind === "answer.thinking") {
-          const delta = String(event.payload.delta ?? event.payload.text ?? "");
-          if (delta) {
-            setLive((current) => ({ ...current, thinking: current.thinking + delta }));
+          const delta = event.payload.delta ?? event.payload.text;
+          if (typeof delta === "string" && delta.length > 0) {
+            setLive((current) => ({ ...current, thinking: appendThinkingDelta(current.thinking, delta) }));
           }
         } else if (event.kind === "agent.tool.start") {
           setLive((current) => ({ ...current, liveTools: upsertLiveToolStart(current.liveTools, event.payload) }));
@@ -1462,6 +1480,8 @@ export function PlannerWorkConversation({
           setLive((current) => ({ ...current, liveTools: mergeLiveToolResult(current.liveTools, event.payload) }));
         } else if (event.kind === "agent.phase") {
           setLive((current) => ({ ...current, phase: String(event.payload.label ?? "") }));
+        } else if (event.kind === "turn.completed" || event.kind === "turn.failed") {
+          setLive((current) => ({ ...current, liveTools: settleLiveTools(current.liveTools) }));
         } else if (event.kind === "answer.final") {
           finalSeen.current = true;
           const finalText = String(event.payload.text ?? "");
@@ -1471,6 +1491,7 @@ export function PlannerWorkConversation({
             phase: "",
             replying: false,
             canSteer: false,
+            liveTools: settleLiveTools(current.liveTools),
             messages: current.messages.map((message) => message.id === assistantId ? {
               ...message,
               content: finalText || message.content || "已完成。",
@@ -1494,6 +1515,7 @@ export function PlannerWorkConversation({
           replying: false,
           canSteer: false,
           phase: "",
+          liveTools: settleLiveTools(current.liveTools),
           notice: disconnected ? STREAM_LOST : current.notice,
           messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
         }));

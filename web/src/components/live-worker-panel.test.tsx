@@ -2,7 +2,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LiveWorkerPanel } from "@/components/live-worker-panel";
+import {
+  applyLiveWorkerDelta,
+  LiveWorkerPanel,
+  MAX_LIVE_WORKER_EVENT_CHARS,
+  MAX_LIVE_WORKER_EVENTS,
+  MAX_LIVE_WORKER_ROOM_MESSAGES,
+} from "@/components/live-worker-panel";
 import type { LiveWorkerDetail, LiveWorkerSummary } from "@/lib/api-live-workers";
 import { createRealtimeHub } from "@/lib/realtime-hub";
 
@@ -310,6 +316,99 @@ describe("LiveWorkerPanel realtime SSE push", () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(reads).toBe(2);
+
+    hub.destroy();
+  });
+
+  it("ignores empty streaming deltas and bounds events, streaming text length, and room messages", async () => {
+    // Empty assistant / thinking deltas do not append blank cards
+    let evs = applyLiveWorkerDelta([], {
+      type: "live_worker.delta",
+      task_id: "task-1",
+      dispatch_id: "dw-1",
+      seat_key: "worker-a",
+      kind: "assistant",
+      text: "",
+    });
+    evs = applyLiveWorkerDelta(evs, {
+      type: "live_worker.delta",
+      task_id: "task-1",
+      dispatch_id: "dw-1",
+      seat_key: "worker-a",
+      kind: "thinking",
+      text: "",
+    });
+    expect(evs).toHaveLength(0);
+
+    // Merged streaming text is capped to MAX_LIVE_WORKER_EVENT_CHARS with "…\n" prefix
+    evs = applyLiveWorkerDelta(evs, {
+      type: "live_worker.delta",
+      task_id: "task-1",
+      dispatch_id: "dw-1",
+      seat_key: "worker-a",
+      kind: "assistant",
+      text: "a".repeat(MAX_LIVE_WORKER_EVENT_CHARS),
+    });
+    evs = applyLiveWorkerDelta(evs, {
+      type: "live_worker.delta",
+      task_id: "task-1",
+      dispatch_id: "dw-1",
+      seat_key: "worker-a",
+      kind: "assistant",
+      text: "END_CHUNK",
+    });
+    expect(evs).toHaveLength(1);
+    expect(evs[0].text.length).toBe(MAX_LIVE_WORKER_EVENT_CHARS);
+    expect(evs[0].text.startsWith("…\n")).toBe(true);
+    expect(evs[0].text.endsWith("END_CHUNK")).toBe(true);
+
+    // Event buffer is bounded to MAX_LIVE_WORKER_EVENTS
+    let bounded = evs;
+    for (let i = 0; i < MAX_LIVE_WORKER_EVENTS + 35; i += 1) {
+      bounded = applyLiveWorkerDelta(bounded, {
+        type: "live_worker.delta",
+        task_id: "task-1",
+        dispatch_id: "dw-1",
+        seat_key: "worker-a",
+        kind: "steer",
+        text: `msg-${i}`,
+      });
+    }
+    expect(bounded).toHaveLength(MAX_LIVE_WORKER_EVENTS);
+    expect(bounded[bounded.length - 1].text).toBe(`msg-${MAX_LIVE_WORKER_EVENTS + 34}`);
+
+    // Room messages pushed via SSE are bounded to MAX_LIVE_WORKER_ROOM_MESSAGES
+    const worker = makeWorker();
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ status: "ok", result: { worker, events: [], room_messages: [] } }), { status: 200 }),
+    ));
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={worker} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emitOpen();
+      for (let i = 1; i <= MAX_LIVE_WORKER_ROOM_MESSAGES + 15; i += 1) {
+        es.emit("room.message", {
+          type: "room.message",
+          task_id: "task-1",
+          message_id: i,
+          sender: "peer-1",
+          kind: "info",
+          body: `room-msg-${i}`,
+        });
+      }
+    });
+    expect(host.querySelectorAll("[data-live-worker-room-messages] li")).toHaveLength(MAX_LIVE_WORKER_ROOM_MESSAGES);
+    expect(host.textContent).toContain(`room-msg-${MAX_LIVE_WORKER_ROOM_MESSAGES + 15}`);
+    expect(host.textContent).not.toContain("room-msg-1\n");
 
     hub.destroy();
   });
