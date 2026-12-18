@@ -1,0 +1,759 @@
+import http from "node:http";
+import https from "node:https";
+import type { PeerCertificate, TLSSocket } from "node:tls";
+import { computeDerSha256Hex, normalizeCertFingerprint } from "../core/tls-pinning";
+
+export const SSE_BACKOFF_SCHEDULE_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
+export const TRAY_REFRESH_TOPICS = new Set<string>([
+  "attention.changed",
+  "gate.changed",
+  "task.changed",
+  "desktop_approval.changed",
+  "system.changed",
+  "resync_required",
+  "activity",
+]);
+
+export const RENDERER_FORWARD_TOPICS = new Set<string>([
+  "live_worker.delta",
+  "live_worker.state",
+  "room.message",
+  "resync_required",
+]);
+
+export interface SseFrame {
+  id: string | null;
+  event: string;
+  data: string;
+  retryMs: number | null;
+}
+
+export interface DesktopRealtimeEvent {
+  type: string;
+  event: string;
+  id: string | null;
+  data: Record<string, unknown>;
+}
+
+export interface SseTargetAuth {
+  baseUrl: string;
+  bearerToken?: string | null;
+  cookieHeader?: string | null;
+  pinnedSha256?: string | null;
+  topics?: string[];
+}
+
+export function computeSseBackoffMs(
+  attempt: number,
+  schedule: readonly number[] = SSE_BACKOFF_SCHEDULE_MS,
+): number {
+  if (schedule.length === 0) return 1_000;
+  const idx = Math.max(0, Math.min(Math.floor(attempt) - 1, schedule.length - 1));
+  return schedule[idx];
+}
+
+/**
+ * Incremental RFC 8895 / WHATWG EventSource parser operating on raw UTF-8 byte
+ * buffers so multi-byte characters split across TCP chunks never corrupt.
+ */
+export class SseFrameParser {
+  private lineChunks: Buffer[] = [];
+  private trailingCR = false;
+  private currentEvent: string | null = null;
+  private currentDataLines: string[] = [];
+  private currentId: string | null = null;
+  private currentRetryMs: number | null = null;
+  private hasIdField = false;
+  public lastEventId: string | null;
+
+  constructor(initialLastEventId: string | null = null) {
+    this.lastEventId = initialLastEventId;
+  }
+
+  feed(input: Buffer | string): SseFrame[] {
+    const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+    if (buf.length === 0) return [];
+
+    const frames: SseFrame[] = [];
+    let index = 0;
+
+    if (this.trailingCR) {
+      this.trailingCR = false;
+      if (buf[0] === 0x0a) {
+        index = 1;
+      }
+    }
+
+    let segStart = index;
+    while (index < buf.length) {
+      const byte = buf[index];
+      if (byte === 0x0d || byte === 0x0a) {
+        if (segStart < index) {
+          this.lineChunks.push(buf.subarray(segStart, index));
+        }
+        index += 1;
+        if (byte === 0x0d) {
+          if (index < buf.length && buf[index] === 0x0a) {
+            index += 1;
+          } else if (index === buf.length) {
+            this.trailingCR = true;
+          }
+        }
+        const line =
+          this.lineChunks.length === 0
+            ? ""
+            : Buffer.concat(this.lineChunks).toString("utf8");
+        this.lineChunks = [];
+        const emitted = this.processLine(line);
+        if (emitted) {
+          frames.push(emitted);
+        }
+        segStart = index;
+      } else {
+        index += 1;
+      }
+    }
+
+    if (segStart < buf.length) {
+      this.lineChunks.push(Buffer.from(buf.subarray(segStart)));
+    }
+    return frames;
+  }
+
+  finish(): SseFrame[] {
+    this.trailingCR = false;
+    const frames: SseFrame[] = [];
+    if (this.lineChunks.length > 0) {
+      const line = Buffer.concat(this.lineChunks).toString("utf8");
+      this.lineChunks = [];
+      const emitted = this.processLine(line);
+      if (emitted) {
+        frames.push(emitted);
+      }
+    }
+    const trailing = this.dispatchCurrentFrame();
+    if (trailing) {
+      frames.push(trailing);
+    }
+    return frames;
+  }
+
+  private processLine(line: string): SseFrame | null {
+    if (line.length === 0) {
+      return this.dispatchCurrentFrame();
+    }
+    // Comments / keepalive pings (e.g. ": ping")
+    if (line.startsWith(":")) {
+      return null;
+    }
+
+    let field: string;
+    let value: string;
+    const colonIdx = line.indexOf(":");
+    if (colonIdx >= 0) {
+      field = line.slice(0, colonIdx);
+      value = line.slice(colonIdx + 1);
+      if (value.startsWith(" ")) {
+        value = value.slice(1);
+      }
+    } else {
+      field = line;
+      value = "";
+    }
+
+    switch (field) {
+      case "event":
+        this.currentEvent = value;
+        break;
+      case "data":
+        this.currentDataLines.push(value);
+        break;
+      case "id":
+        if (!value.includes("\0")) {
+          this.currentId = value;
+          this.hasIdField = true;
+        }
+        break;
+      case "retry":
+        if (/^\d+$/.test(value)) {
+          this.currentRetryMs = Number.parseInt(value, 10);
+        }
+        break;
+      default:
+        break;
+    }
+    return null;
+  }
+
+  private dispatchCurrentFrame(): SseFrame | null {
+    const eventName = this.currentEvent && this.currentEvent.length > 0 ? this.currentEvent : "message";
+    const dataLines = this.currentDataLines;
+    const frameId = this.hasIdField ? this.currentId : this.lastEventId;
+    const retryMs = this.currentRetryMs;
+
+    if (this.hasIdField) {
+      this.lastEventId = this.currentId;
+    }
+
+    this.currentEvent = null;
+    this.currentDataLines = [];
+    this.currentId = null;
+    this.currentRetryMs = null;
+    this.hasIdField = false;
+
+    if (dataLines.length === 0) {
+      return null;
+    }
+
+    return {
+      id: frameId,
+      event: eventName,
+      data: dataLines.join("\n"),
+      retryMs,
+    };
+  }
+}
+
+export function parseRealtimeEvent(frame: SseFrame): DesktopRealtimeEvent {
+  let parsed: Record<string, unknown> = {};
+  if (frame.data.trim().length > 0) {
+    try {
+      const candidate = JSON.parse(frame.data) as unknown;
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      } else {
+        parsed = { value: candidate };
+      }
+    } catch {
+      parsed = { raw: frame.data };
+    }
+  }
+  const jsonType = typeof parsed.type === "string" && parsed.type.trim() ? parsed.type.trim() : null;
+  const resolvedType =
+    frame.event && frame.event !== "message" ? frame.event : jsonType || frame.event || "message";
+  return {
+    type: resolvedType,
+    event: frame.event || resolvedType,
+    id: frame.id,
+    data: parsed,
+  };
+}
+
+export function shouldRefreshTrayForEvent(eventType: string): boolean {
+  return TRAY_REFRESH_TOPICS.has(eventType);
+}
+
+export function shouldForwardEventToRenderers(eventType: string): boolean {
+  return RENDERER_FORWARD_TOPICS.has(eventType);
+}
+
+export function buildSseStreamUrl(baseUrl: string, topics?: string[]): string {
+  const origin = new URL(baseUrl).origin;
+  const cleanedTopics = (topics ?? [])
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  if (cleanedTopics.length === 0) {
+    return `${origin}/api/v1/events/stream`;
+  }
+  const params = new URLSearchParams({ topics: cleanedTopics.join(",") });
+  return `${origin}/api/v1/events/stream?${params.toString()}`;
+}
+
+interface StreamingRequestOptions {
+  url: string;
+  method: "GET" | "POST";
+  headers: Record<string, string>;
+  body?: string;
+  pinnedSha256?: string | null;
+  connectTimeoutMs?: number;
+  onResponse: (res: http.IncomingMessage) => void;
+  onError: (err: Error) => void;
+}
+
+function openStreamingHttpRequest(opts: StreamingRequestOptions): { abort: () => void } {
+  const parsed = new URL(opts.url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    opts.onError(new Error(`Unsupported SSE protocol: ${parsed.protocol}`));
+    return { abort: () => {} };
+  }
+
+  let normalizedPin: string | null = null;
+  if (opts.pinnedSha256 && opts.pinnedSha256.trim()) {
+    try {
+      normalizedPin = normalizeCertFingerprint(opts.pinnedSha256);
+    } catch (err) {
+      opts.onError(err instanceof Error ? err : new Error(String(err)));
+      return { abort: () => {} };
+    }
+  }
+
+  const reqHeaders: Record<string, string> = {
+    Accept: "text/event-stream",
+    "Cache-Control": "no-cache",
+    ...opts.headers,
+  };
+  if (opts.body !== undefined && !("Content-Length" in reqHeaders)) {
+    reqHeaders["Content-Length"] = String(Buffer.byteLength(opts.body, "utf8"));
+  }
+
+  const commonOpts: http.RequestOptions = {
+    protocol: parsed.protocol,
+    hostname: parsed.hostname,
+    port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+    path: `${parsed.pathname}${parsed.search}`,
+    method: opts.method,
+    headers: reqHeaders,
+    agent: false,
+  };
+
+  let aborted = false;
+  let connectTimer: NodeJS.Timeout | null = null;
+  let activeResponse: http.IncomingMessage | null = null;
+
+  const clearConnectTimer = () => {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+
+  const handleResponse = (res: http.IncomingMessage) => {
+    clearConnectTimer();
+    activeResponse = res;
+    if (aborted) {
+      res.destroy();
+      return;
+    }
+    opts.onResponse(res);
+  };
+
+  let req: http.ClientRequest;
+  if (parsed.protocol === "https:") {
+    const httpsOpts: https.RequestOptions = {
+      ...commonOpts,
+      rejectUnauthorized: normalizedPin ? false : true,
+      checkServerIdentity: normalizedPin
+        ? (_host: string, cert: PeerCertificate) => {
+            if (!cert || !cert.raw || cert.raw.length === 0) {
+              return new Error("Missing server certificate DER bytes");
+            }
+            const actual = computeDerSha256Hex(cert.raw);
+            if (actual !== normalizedPin) {
+              return new Error(`TLS certificate pin mismatch (got sha256:${actual})`);
+            }
+            return undefined;
+          }
+        : undefined,
+    };
+    req = https.request(httpsOpts, handleResponse);
+    if (normalizedPin) {
+      req.on("socket", (socket) => {
+        socket.on("secureConnect", () => {
+          const tlsSocket = socket as TLSSocket;
+          const peerCert = tlsSocket.getPeerCertificate(false);
+          if (!peerCert || !peerCert.raw || peerCert.raw.length === 0) {
+            req.destroy(new Error("Missing peer certificate for pinned TLS verification"));
+            return;
+          }
+          const actual = computeDerSha256Hex(peerCert.raw);
+          if (actual !== normalizedPin) {
+            req.destroy(new Error(`TLS certificate pin mismatch (got sha256:${actual})`));
+          }
+        });
+      });
+    }
+  } else {
+    req = http.request(commonOpts, handleResponse);
+  }
+
+  req.on("error", (err) => {
+    clearConnectTimer();
+    if (!aborted) {
+      opts.onError(err);
+    }
+  });
+
+  const timeoutMs = opts.connectTimeoutMs ?? 10_000;
+  if (timeoutMs > 0) {
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (!aborted) {
+        req.destroy(new Error(`SSE connect timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+  }
+
+  if (opts.body !== undefined) {
+    req.write(opts.body);
+  }
+  req.end();
+
+  return {
+    abort: () => {
+      if (aborted) return;
+      aborted = true;
+      clearConnectTimer();
+      try {
+        activeResponse?.destroy();
+      } catch {
+        // Ignore teardown errors
+      }
+      try {
+        req.destroy();
+      } catch {
+        // Ignore teardown errors
+      }
+    },
+  };
+}
+
+export interface MainSseClientOptions {
+  getTarget: () => Promise<SseTargetAuth | null>;
+  onEvent: (event: DesktopRealtimeEvent) => void;
+  onConnectionChange?: (connected: boolean) => void;
+  backoffScheduleMs?: readonly number[];
+  connectTimeoutMs?: number;
+}
+
+/**
+ * Persistent Electron main-process SSE client subscribed to `GET /api/v1/events/stream`.
+ * Tracks `Last-Event-ID`, performs exponential reconnect backoff (`1s -> 2s -> 4s -> 8s -> 15s`),
+ * handles `connected` and `resync_required`, and notifies connection-state transitions so
+ * fallback polling runs only while disconnected.
+ */
+export class MainSseClient {
+  private readonly getTarget: MainSseClientOptions["getTarget"];
+  private readonly onEvent: MainSseClientOptions["onEvent"];
+  private readonly onConnectionChange?: MainSseClientOptions["onConnectionChange"];
+  private readonly backoffScheduleMs: readonly number[];
+  private readonly connectTimeoutMs: number;
+
+  private running = false;
+  private connected = false;
+  private generation = 0;
+  private attempt = 0;
+  private lastEventId: string | null = null;
+  private activeAbort: (() => void) | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+
+  constructor(options: MainSseClientOptions) {
+    this.getTarget = options.getTarget;
+    this.onEvent = options.onEvent;
+    this.onConnectionChange = options.onConnectionChange;
+    this.backoffScheduleMs = options.backoffScheduleMs ?? SSE_BACKOFF_SCHEDULE_MS;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getLastEventId(): string | null {
+    return this.lastEventId;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.generation += 1;
+    void this.connectLoop(this.generation);
+  }
+
+  stop(): void {
+    this.running = false;
+    this.generation += 1;
+    this.clearReconnectTimer();
+    this.abortActive();
+    this.setConnected(false);
+  }
+
+  restart(resetCursor = false): void {
+    if (resetCursor) {
+      this.lastEventId = null;
+    }
+    this.attempt = 0;
+    this.clearReconnectTimer();
+    this.abortActive();
+    this.setConnected(false);
+    this.running = true;
+    this.generation += 1;
+    void this.connectLoop(this.generation);
+  }
+
+  private setConnected(next: boolean): void {
+    if (this.connected === next) return;
+    this.connected = next;
+    this.onConnectionChange?.(next);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private abortActive(): void {
+    const abort = this.activeAbort;
+    this.activeAbort = null;
+    if (abort) {
+      abort();
+    }
+  }
+
+  private scheduleReconnect(gen: number, immediate = false): void {
+    if (!this.running || gen !== this.generation) return;
+    this.clearReconnectTimer();
+    this.setConnected(false);
+
+    let delayMs: number;
+    if (immediate) {
+      this.attempt = 0;
+      delayMs = 50;
+    } else {
+      this.attempt += 1;
+      delayMs = computeSseBackoffMs(this.attempt, this.backoffScheduleMs);
+    }
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.running || gen !== this.generation) return;
+      void this.connectLoop(gen);
+    }, delayMs);
+  }
+
+  private async connectLoop(gen: number): Promise<void> {
+    if (!this.running || gen !== this.generation) return;
+
+    let target: SseTargetAuth | null;
+    try {
+      target = await this.getTarget();
+    } catch {
+      this.scheduleReconnect(gen);
+      return;
+    }
+
+    if (!this.running || gen !== this.generation) return;
+    if (!target || !target.baseUrl) {
+      this.scheduleReconnect(gen);
+      return;
+    }
+
+    let streamUrl: string;
+    try {
+      streamUrl = buildSseStreamUrl(target.baseUrl, target.topics);
+    } catch {
+      this.scheduleReconnect(gen);
+      return;
+    }
+
+    const headers: Record<string, string> = {};
+    if (target.bearerToken && target.bearerToken.trim()) {
+      headers.Authorization = `Bearer ${target.bearerToken.trim()}`;
+    } else if (target.cookieHeader && target.cookieHeader.trim()) {
+      headers.Cookie = target.cookieHeader.trim();
+    }
+    if (this.lastEventId) {
+      headers["Last-Event-ID"] = this.lastEventId;
+    }
+
+    let settled = false;
+    const finishAndReconnect = (immediate = false) => {
+      if (settled) return;
+      settled = true;
+      this.activeAbort = null;
+      this.scheduleReconnect(gen, immediate);
+    };
+
+    const parser = new SseFrameParser(this.lastEventId);
+
+    const handle = openStreamingHttpRequest({
+      url: streamUrl,
+      method: "GET",
+      headers,
+      pinnedSha256: target.pinnedSha256,
+      connectTimeoutMs: this.connectTimeoutMs,
+      onResponse: (res) => {
+        if (!this.running || gen !== this.generation) {
+          res.destroy();
+          return;
+        }
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          res.resume();
+          finishAndReconnect(false);
+          return;
+        }
+
+        this.attempt = 0;
+        this.setConnected(true);
+
+        const processFrames = (frames: SseFrame[]): boolean => {
+          for (const frame of frames) {
+            if (!this.running || gen !== this.generation) return true;
+            if (frame.id !== null) {
+              this.lastEventId = frame.id;
+            }
+            const parsedEvent = parseRealtimeEvent(frame);
+            if (parsedEvent.type === "connected") {
+              const connectedId =
+                typeof parsedEvent.data.event_id === "string" && parsedEvent.data.event_id.trim()
+                  ? parsedEvent.data.event_id.trim()
+                  : null;
+              if (connectedId) {
+                this.lastEventId = connectedId;
+                parser.lastEventId = connectedId;
+              }
+              this.attempt = 0;
+              this.setConnected(true);
+              this.onEvent(parsedEvent);
+              continue;
+            }
+            if (parsedEvent.type === "resync_required") {
+              this.lastEventId = null;
+              parser.lastEventId = null;
+              this.onEvent(parsedEvent);
+              res.destroy();
+              finishAndReconnect(true);
+              return true;
+            }
+            this.onEvent(parsedEvent);
+          }
+          return false;
+        };
+
+        res.on("data", (chunk: Buffer | string) => {
+          if (!this.running || gen !== this.generation) return;
+          const frames = parser.feed(chunk);
+          processFrames(frames);
+        });
+
+        res.on("end", () => {
+          if (!this.running || gen !== this.generation) return;
+          const trailing = parser.finish();
+          if (!processFrames(trailing)) {
+            finishAndReconnect(false);
+          }
+        });
+
+        res.on("close", () => {
+          if (!this.running || gen !== this.generation) return;
+          finishAndReconnect(false);
+        });
+
+        res.on("error", () => {
+          if (!this.running || gen !== this.generation) return;
+          finishAndReconnect(false);
+        });
+      },
+      onError: () => {
+        finishAndReconnect(false);
+      },
+    });
+
+    this.activeAbort = handle.abort;
+  }
+}
+
+export interface ReplyEventStreamParams {
+  baseUrl: string;
+  correlationId: string;
+  bearerToken?: string | null;
+  cookieHeader?: string | null;
+  pinnedSha256?: string | null;
+  connectTimeoutMs?: number;
+  onEvent: (event: DesktopRealtimeEvent) => void;
+  onError?: (error: Error) => void;
+  onEnd?: () => void;
+}
+
+/**
+ * Streams a single Quick Ask / operator chat reply from
+ * `POST /api/v1/operator_chat/reply_events` with full support for
+ * `answer.thinking`, `agent.tool.start`, `agent.tool`, `answer.delta`, `answer.final`,
+ * `turn.started`, `agent.phase`, `task.event`, `system.event`, and `heartbeat`.
+ */
+export function streamOperatorReplyEvents(params: ReplyEventStreamParams): { abort: () => void } {
+  const origin = new URL(params.baseUrl).origin;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (params.bearerToken && params.bearerToken.trim()) {
+    headers.Authorization = `Bearer ${params.bearerToken.trim()}`;
+  } else if (params.cookieHeader && params.cookieHeader.trim()) {
+    headers.Cookie = params.cookieHeader.trim();
+  }
+
+  let finished = false;
+  const parser = new SseFrameParser();
+
+  const emitEnd = () => {
+    if (finished) return;
+    finished = true;
+    params.onEnd?.();
+  };
+
+  const emitError = (err: Error) => {
+    if (finished) return;
+    finished = true;
+    params.onError?.(err);
+  };
+
+  const handle = openStreamingHttpRequest({
+    url: `${origin}/api/v1/operator_chat/reply_events`,
+    method: "POST",
+    headers,
+    body: JSON.stringify({ correlation_id: params.correlationId }),
+    pinnedSha256: params.pinnedSha256,
+    connectTimeoutMs: params.connectTimeoutMs ?? 10_000,
+    onResponse: (res) => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer | string) => {
+          chunks.push(typeof c === "string" ? Buffer.from(c) : c);
+        });
+        res.on("end", () => {
+          const snippet = Buffer.concat(chunks).toString("utf8").slice(0, 200);
+          emitError(new Error(`Reply event stream failed with HTTP ${status}${snippet ? `: ${snippet}` : ""}`));
+        });
+        res.on("error", (err) => emitError(err));
+        return;
+      }
+
+      res.on("data", (chunk: Buffer | string) => {
+        if (finished) return;
+        for (const frame of parser.feed(chunk)) {
+          params.onEvent(parseRealtimeEvent(frame));
+        }
+      });
+
+      res.on("end", () => {
+        if (finished) return;
+        for (const frame of parser.finish()) {
+          params.onEvent(parseRealtimeEvent(frame));
+        }
+        emitEnd();
+      });
+
+      res.on("close", () => {
+        emitEnd();
+      });
+
+      res.on("error", (err) => {
+        emitError(err);
+      });
+    },
+    onError: (err) => {
+      emitError(err);
+    },
+  });
+
+  return {
+    abort: () => {
+      finished = true;
+      handle.abort();
+    },
+  };
+}

@@ -125,9 +125,17 @@ import {
   formatContextSnapBlock,
   readMacFrontmostApp,
 } from "../core/context-snap";
+import {
+  type DesktopRealtimeEvent,
+  MainSseClient,
+  shouldForwardEventToRenderers,
+  shouldRefreshTrayForEvent,
+  streamOperatorReplyEvents,
+} from "./sse-client";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
+const SSE_TRAY_REFRESH_DEBOUNCE_MS = 250;
 const OFFLINE_RETRY_MS = 3_000;
 const WINDOW_STATE_SAVE_DEBOUNCE_MS = 250;
 const QUICK_ASK_WIDTH = 680;
@@ -185,6 +193,10 @@ let shortcutManager: GlobalShortcutManager | null = null;
 let isQuitting = false;
 let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
+let trayRefreshDebounceTimer: NodeJS.Timeout | null = null;
+let mainSseClient: MainSseClient | null = null;
+let activeQuickAskReplyStream: { runId: string; abort: () => void } | null = null;
+let quickAskReplyStreamSeq = 0;
 let offlineRetryTimer: NodeJS.Timeout | null = null;
 let windowStateSaveTimer: NodeJS.Timeout | null = null;
 let lastNormalMainBounds: { x: number; y: number; width: number; height: number } | null = null;
@@ -1120,6 +1132,98 @@ function clearOfflineRetry(): void {
   }
 }
 
+function stopFallbackPolling(): void {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function ensureFallbackPolling(): void {
+  if (IS_HEADLESS_MODE || isQuitting || pollTimer) return;
+  if (mainSseClient?.isConnected()) return;
+  pollTimer = setInterval(() => {
+    void pollSummaryNow();
+  }, POLL_INTERVAL_MS);
+}
+
+function clearTrayRefreshDebounce(): void {
+  if (trayRefreshDebounceTimer) {
+    clearTimeout(trayRefreshDebounceTimer);
+    trayRefreshDebounceTimer = null;
+  }
+}
+
+function scheduleTraySummaryRefresh(): void {
+  if (IS_HEADLESS_MODE || isQuitting) return;
+  clearTrayRefreshDebounce();
+  trayRefreshDebounceTimer = setTimeout(() => {
+    trayRefreshDebounceTimer = null;
+    void pollSummaryNow();
+  }, SSE_TRAY_REFRESH_DEBOUNCE_MS);
+}
+
+function stopQuickAskReplyStream(): void {
+  const current = activeQuickAskReplyStream;
+  activeQuickAskReplyStream = null;
+  if (current) {
+    current.abort();
+  }
+}
+
+function forwardRealtimeEventToRenderers(event: DesktopRealtimeEvent): void {
+  if (
+    quickAskWindow &&
+    !quickAskWindow.isDestroyed() &&
+    !quickAskWindow.webContents.isDestroyed()
+  ) {
+    quickAskWindow.webContents.send("looper-shell:realtime-event", event);
+  }
+  for (const win of popOutWindows) {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send("looper-desktop:realtime-event", event);
+    }
+  }
+}
+
+function ensureMainSseClientStarted(resetCursor = false): void {
+  if (IS_HEADLESS_MODE || isQuitting || !serverStore) return;
+  if (!mainSseClient) {
+    mainSseClient = new MainSseClient({
+      getTarget: async () => {
+        if (!serverStore) return null;
+        const auth = await getActiveServerAuthParams();
+        return {
+          baseUrl: auth.baseUrl,
+          bearerToken: auth.bearerToken,
+          cookieHeader: auth.cookieHeader,
+          pinnedSha256: auth.pinnedSha256,
+        };
+      },
+      onConnectionChange: (connected) => {
+        if (connected) {
+          stopFallbackPolling();
+        } else {
+          ensureFallbackPolling();
+        }
+      },
+      onEvent: (ev) => {
+        if (shouldRefreshTrayForEvent(ev.type)) {
+          scheduleTraySummaryRefresh();
+        }
+        if (shouldForwardEventToRenderers(ev.type)) {
+          forwardRealtimeEventToRenderers(ev);
+        }
+      },
+    });
+  }
+  if (resetCursor) {
+    mainSseClient.restart(true);
+  } else {
+    mainSseClient.start();
+  }
+}
+
 function defaultWorkLandingUrl(baseUrl: string): string {
   const parsed = new URL(baseUrl);
   return parsed.hash ? parsed.toString() : `${parsed.origin}/#work`;
@@ -1154,6 +1258,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
           await view.webContents.loadURL(landingUrl);
         }
         await pollSummaryNow();
+        ensureMainSseClientStarted(true);
         return { loadedUrl: view.webContents.getURL(), authenticated: true };
       } catch {
         // Check if server is unreachable vs token rejected.
@@ -1176,6 +1281,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
     try {
       await view.webContents.loadURL(landingUrl);
       await pollSummaryNow();
+      ensureMainSseClientStarted(true);
       return { loadedUrl: view.webContents.getURL(), authenticated: false };
     } catch {
       await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
@@ -1192,6 +1298,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
 
   await view.webContents.loadURL(landingUrl);
   await pollSummaryNow();
+  ensureMainSseClientStarted(true);
   return { loadedUrl: view.webContents.getURL(), authenticated: true };
 }
 
@@ -1865,6 +1972,7 @@ function showOrCreateQuickAskWindow(): void {
   });
 
   quickAskWindow.on("hide", () => {
+    stopQuickAskReplyStream();
     pendingQuickAskFrontmostApp = null;
     if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
       quickAskWindow.webContents.send("looper-shell:quick-ask-hidden");
@@ -1876,6 +1984,7 @@ function showOrCreateQuickAskWindow(): void {
     }
   });
   quickAskWindow.on("closed", () => {
+    stopQuickAskReplyStream();
     pendingQuickAskFrontmostApp = null;
     quickAskWindow = null;
   });
@@ -2989,12 +3098,96 @@ function registerIpcHandlers(): void {
           ok: true,
           sessionId: sendRes.sessionId || effectiveSessionId || null,
           messageId: sendRes.messageId || null,
+          correlationId: sendRes.correlationId || null,
         };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
   );
+
+  ipcMain.handle(
+    "looper-shell:quick-ask-watch-reply",
+    async (event, input: { correlationId?: string }) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-watch-reply");
+      }
+      const correlationId =
+        typeof input?.correlationId === "string" ? input.correlationId.trim() : "";
+      if (!correlationId) {
+        return { ok: false, error: "Missing correlationId" };
+      }
+      stopQuickAskReplyStream();
+      const runId = `qa-stream-${++quickAskReplyStreamSeq}`;
+      const sender = event.sender;
+      try {
+        const auth = await getActiveServerAuthParams();
+        let streamAbort: (() => void) | null = null;
+        let abortedBeforeReady = false;
+        activeQuickAskReplyStream = {
+          runId,
+          abort: () => {
+            abortedBeforeReady = true;
+            streamAbort?.();
+          },
+        };
+        const emit = (payload: Record<string, unknown>) => {
+          if (activeQuickAskReplyStream?.runId !== runId) return;
+          if (!sender.isDestroyed()) {
+            sender.send("looper-shell:quick-ask-reply-event", { runId, ...payload });
+          }
+        };
+        const stream = streamOperatorReplyEvents({
+          baseUrl: auth.baseUrl,
+          correlationId,
+          bearerToken: auth.bearerToken,
+          cookieHeader: auth.cookieHeader,
+          pinnedSha256: auth.pinnedSha256,
+          onEvent: (ev) => {
+            emit({
+              type: ev.type,
+              event: ev.event,
+              id: ev.id,
+              data: ev.data,
+            });
+          },
+          onError: (err) => {
+            emit({
+              type: "stream.error",
+              event: "stream.error",
+              error: err.message,
+            });
+            if (activeQuickAskReplyStream?.runId === runId) {
+              activeQuickAskReplyStream = null;
+            }
+          },
+          onEnd: () => {
+            emit({
+              type: "stream.end",
+              event: "stream.end",
+            });
+            if (activeQuickAskReplyStream?.runId === runId) {
+              activeQuickAskReplyStream = null;
+            }
+          },
+        });
+        streamAbort = stream.abort;
+        if (abortedBeforeReady) {
+          stream.abort();
+        }
+        return { ok: true, runId };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle("looper-shell:quick-ask-stop-watch", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:quick-ask-stop-watch");
+    }
+    stopQuickAskReplyStream();
+  });
 
   ipcMain.handle(
     "looper-shell:quick-ask-live-workers",
@@ -3286,10 +3479,13 @@ app.on("before-quit", () => {
     }
   }
   clearOfflineRetry();
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+  clearTrayRefreshDebounce();
+  stopQuickAskReplyStream();
+  if (mainSseClient) {
+    mainSseClient.stop();
+    mainSseClient = null;
   }
+  stopFallbackPolling();
   shortcutManager?.dispose();
   globalShortcut.unregisterAll();
 });
@@ -3450,7 +3646,6 @@ app.whenReady().then(async () => {
     await attachActiveServer();
   }
 
-  pollTimer = setInterval(() => {
-    void pollSummaryNow();
-  }, POLL_INTERVAL_MS);
+  ensureMainSseClientStarted(false);
+  ensureFallbackPolling();
 });
