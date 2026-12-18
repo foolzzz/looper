@@ -882,3 +882,81 @@ def test_http_keep_alive_exception_after_headers_does_not_inject_500_frame(tmp_p
             await server.stop()
 
     asyncio.run(run())
+
+
+def test_bus_leader_cancelled_mid_commit_resolves_all_queued_followers_without_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    async def run() -> None:
+        bus = MessageBus(tmp_path / "cancel-leader-bus")
+        await bus.start()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        real_fsync = os.fsync
+        first_blocked = False
+
+        def block_first_fsync(fd: int) -> None:
+            nonlocal first_blocked
+            if not first_blocked:
+                first_blocked = True
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5), "test did not release leader fsync"
+            real_fsync(fd)
+
+        leader_env = MessageEnvelope.create(
+            source=channel_address("web"),
+            target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "leader"},
+        )
+        follower_envs = [
+            MessageEnvelope.create(
+                source=channel_address("web"),
+                target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE,
+                payload={"text": f"follower-{i}"},
+            )
+            for i in range(5)
+        ]
+        handoff_env = MessageEnvelope.create(
+            source=channel_address("web"),
+            target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "handoff-follower"},
+        )
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", block_first_fsync)
+                leader_task = asyncio.create_task(bus.publish(leader_env))
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+                follower_tasks = [asyncio.create_task(bus.publish(env)) for env in follower_envs]
+                await asyncio.sleep(0)
+                assert len(bus._pending_publishes) == 5
+
+                # Cancel the leader while its fsync is in flight and 5 followers are queued.
+                leader_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await leader_task
+
+                # Leader handoff MUST keep _publish_leader_active=True until drainer finishes.
+                assert bus._publish_leader_active is True
+                handoff_task = asyncio.create_task(bus.publish(handoff_env))
+                await asyncio.sleep(0)
+
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*follower_tasks, handoff_task), timeout=5.0)
+
+            expected_ids = [env.message_id for env in (*follower_envs, handoff_env)]
+            delivered_ids = [bus.get_queue("manager").get_nowait().message_id for _ in expected_ids]
+            assert delivered_ids == expected_ids
+            assert bus.get_queue("manager").empty()
+            assert bus._publish_leader_active is False
+        finally:
+            release.set()
+            await bus.shutdown()
+
+    asyncio.run(run())

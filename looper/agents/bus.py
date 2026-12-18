@@ -799,8 +799,11 @@ class MessageBus:
                     fut.set_result(None)
 
     async def _drain_pending_publishes(self) -> None:
-        """Fallback drainer if a leader publisher was cancelled while followers were still queued."""
-        self._publish_leader_active = True
+        """Bus-owned WAL group-commit drainer for queued follower publishes.
+
+        Because this task is owned by the bus rather than any caller coroutine, cancelling a
+        leader publisher can never strand queued followers or leave their futures unresolved.
+        """
         try:
             while self._pending_publishes:
                 async with self._journal_lock:
@@ -816,12 +819,15 @@ class MessageBus:
                         continue
                     await self._deliver_followers(batch)
         finally:
-            self._publish_leader_active = False
             if self._publish_drainer is asyncio.current_task():
                 self._publish_drainer = None
             if self._pending_publishes and self._publish_drainer is None:
+                # Keep _publish_leader_active=True across the handoff so no concurrent publish
+                # enters as a second leader before the new drainer starts.
                 self._publish_drainer = asyncio.create_task(
                     self._drain_pending_publishes(), name="bus-publish-commit")
+            else:
+                self._publish_leader_active = False
 
     async def publish(self, envelope: MessageEnvelope) -> None:
         """Publish a message with inline leader-follower WAL group-commit (a status is not journaled: ``_TRANSIENT``)."""
@@ -835,41 +841,21 @@ class MessageBus:
             return
         self._publish_leader_active = True
         try:
-            # The lock also keeps replay/compaction from racing a write, including
-            # a write whose publisher was cancelled while fsync was in flight.
+            # Uncontended publishes commit and deliver inline in the caller's coroutine (zero
+            # extra event-loop ticks). Followers arriving while fsync is in flight stay in
+            # _pending_publishes and are handed off cleanly to the bus-owned drainer on exit,
+            # so cancelling the leader can never strand any follower future.
             async with self._journal_lock:
-                followers = self._pop_live_pending_publishes()
-                if not followers:
-                    await self._journal_io(self._journal.append, envelope)
-                    await self._deliver(envelope, journaled=True)
-                else:
-                    try:
-                        await self._commit_envelopes([envelope, *(env for env, _ in followers)])
-                    except Exception as exc:
-                        for _, fut in followers:
-                            if not fut.done():
-                                fut.set_exception(exc)
-                        raise
-                    await self._deliver(envelope, journaled=True)
-                    await self._deliver_followers(followers)
-                # Batch-commit any followers that arrived while our fsync was running off-loop.
-                while True:
-                    more = self._pop_live_pending_publishes()
-                    if not more:
-                        break
-                    try:
-                        await self._commit_envelopes([env for env, _ in more])
-                    except Exception as exc:
-                        for _, fut in more:
-                            if not fut.done():
-                                fut.set_exception(exc)
-                        continue
-                    await self._deliver_followers(more)
+                await self._journal_io(self._journal.append, envelope)
+                await self._deliver(envelope, journaled=True)
         finally:
-            self._publish_leader_active = False
-            if self._pending_publishes and (self._publish_drainer is None or self._publish_drainer.done()):
-                self._publish_drainer = asyncio.create_task(
-                    self._drain_pending_publishes(), name="bus-publish-commit")
+            if self._pending_publishes:
+                # Keep _publish_leader_active=True across the handoff into the drainer task.
+                if self._publish_drainer is None or self._publish_drainer.done():
+                    self._publish_drainer = asyncio.create_task(
+                        self._drain_pending_publishes(), name="bus-publish-commit")
+            else:
+                self._publish_leader_active = False
 
     async def _deliver(
         self,
