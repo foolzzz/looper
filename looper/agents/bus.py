@@ -140,7 +140,12 @@ class MessageJournal:
     def has_pending_flush(self) -> bool:
         return self._dirty_writes > 0
 
+    def maybe_needs_compaction(self) -> bool:
+        """Lock-free integer fast-path check safe to call from the event loop thread."""
+        return self._total_lines >= self._compact_min_lines
+
     def needs_compaction(self) -> bool:
+        """Check whether the journal should be compacted (run off-loop serialized with journal mutations)."""
         if self._total_lines < self._compact_min_lines:
             return False
         live = sum(1 for mid in self._live_meta if mid not in self._delivered)
@@ -428,7 +433,7 @@ class MessageJournal:
         if stored_meta is not None:
             delta = json.dumps({"_delta": "claim_notice", "message_id": envelope.message_id, "notice": notice},
                                ensure_ascii=False)
-            self._append_journal((delta + "\n").encode("utf-8"))
+            self._append_journal((delta + "\n").encode("utf-8"), sync=True)
             stored_meta["notice_claims"] = list(claims)
             self._total_lines += 1
         envelope.metadata["notice_claims"] = claims
@@ -449,7 +454,7 @@ class MessageJournal:
             else:
                 delta = json.dumps({"_delta": "checkpoint_answer", "message_id": envelope.message_id, "state": state},
                                    ensure_ascii=False)
-                self._append_journal((delta + "\n").encode("utf-8"))
+                self._append_journal((delta + "\n").encode("utf-8"), sync=True)
                 stored_meta["answer_delivery"] = copy.deepcopy(state)
                 self._total_lines += 1
         envelope.metadata["answer_delivery"] = state
@@ -462,7 +467,7 @@ class MessageJournal:
             return False
         delta = json.dumps({"_delta": "mark_consumed", "message_id": message_id, "turn_id": turn_id},
                            ensure_ascii=False)
-        self._append_journal((delta + "\n").encode("utf-8"))
+        self._append_journal((delta + "\n").encode("utf-8"), sync=True)
         stored_meta[CONSUMED_INTO] = turn_id
         self._total_lines += 1
         return True
@@ -499,7 +504,7 @@ class MessageJournal:
                 self._apply_delta(metadata, delta)
                 lines.append(json.dumps(delta, ensure_ascii=False) + "\n")
         if lines:
-            self._append_journal("".join(lines).encode("utf-8"))
+            self._append_journal("".join(lines).encode("utf-8"), sync=True)
             self._total_lines += len(lines)
 
 
@@ -721,10 +726,10 @@ class MessageBus:
                         await self._journal_io(self._journal.flush_journal)
                     except Exception:
                         logger.warning("periodic journal flush failed", exc_info=True)
-                if self._journal.needs_compaction():
+                if self._journal.maybe_needs_compaction():
                     try:
                         async with self._journal_lock:
-                            if self._journal.needs_compaction():
+                            if await self._journal.run_exclusive(self._journal.needs_compaction):
                                 await self._journal.run_exclusive(self._journal.compact)
                     except Exception:
                         logger.warning("periodic journal compaction failed", exc_info=True)

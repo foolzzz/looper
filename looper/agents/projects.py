@@ -1133,6 +1133,10 @@ SELECT
        LEFT JOIN projects p ON p.id = t.project_id
        LEFT JOIN managers m ON m.id = COALESCE(t.manager_id, 'manager')
        WHERE t.id = $1) AS parent_sig,
+    (SELECT count(*) || ':' || COALESCE(max(failure_id), 0) || ':' || COALESCE(max(reminded_at)::text, '')
+       FROM step_holds WHERE task_id = $1) AS hold_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(max(state), '') || ':' || count(ended_at)
+       FROM task_network_pauses WHERE task_id = $1) AS net_pause_row_sig,
     (SELECT COALESCE(value, '') FROM system_settings WHERE key = 'engine.network_pause.enabled') AS net_pause_sig
 """
 
@@ -1173,6 +1177,8 @@ def _task_detail_fingerprint(raw: Mapping[str, Any]) -> tuple[Any, ...]:
             s.get("updated_at"),
             s.get("instruction"),
             s.get("role_key"),
+            json.dumps(s.get("ready_when"), sort_keys=True, default=str) if s.get("ready_when") is not None else None,
+            json.dumps(s.get("accept_when"), sort_keys=True, default=str) if s.get("accept_when") is not None else None,
             json.dumps(s.get("result"), sort_keys=True, default=str) if s.get("result") is not None else None,
         )
         for s in steps
@@ -1192,7 +1198,18 @@ def _task_detail_fingerprint(raw: Mapping[str, Any]) -> tuple[Any, ...]:
         raw.get("work_dir"),
         raw.get("project_id"),
         raw.get("manager_id"),
+        raw.get("advisor_profile_state"),
+        raw.get("advisor_profile_id"),
+        raw.get("advisor_profile_code"),
+        raw.get("advisor_profile_reason"),
+        raw.get("advice_check_profile_id"),
+        raw.get("budget_usd"),
+        raw.get("task_budget_usd"),
+        raw.get("coordinator_mode"),
+        json.dumps(raw.get("config"), sort_keys=True, default=str) if raw.get("config") is not None else None,
+        json.dumps(raw.get("process_record"), sort_keys=True, default=str) if raw.get("process_record") is not None else None,
         len(journal),
+        sum(1 for entry in journal if entry.get("delivered_at") is not None),
         journal[-1].get("created_at") if journal else None,
         step_sig,
     )

@@ -931,9 +931,13 @@ class AgentHTTPServer:
         ssl_obj = writer.get_extra_info("ssl_object")
         is_tls = isinstance(ssl_obj, (ssl.SSLObject, ssl.SSLSocket))
         sign_in_headers = None
+        req_writer: _HTTPResponseWriter | None = None
+        raw_stream_started = False
         try:
             for request_index in range(KEEP_ALIVE_MAX_REQUESTS):
                 sign_in_headers = None
+                req_writer = None
+                raw_stream_started = False
                 if request_index > 0:
                     self._idle_handlers.add(connection_task)
                 try:
@@ -1105,6 +1109,7 @@ class AgentHTTPServer:
                     await writer.drain()
                     return
                 if streamed:
+                    raw_stream_started = True
                     if headers.get("expect", "").lower() == "100-continue":
                         writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                         await writer.drain()
@@ -1146,6 +1151,7 @@ class AgentHTTPServer:
                             req_writer.write(_json_response(status, answer, headers=V1_HEADERS))
                             await req_writer.drain()
                         else:
+                            raw_stream_started = True
                             stream = asyncio.create_task(self._v1_events_stream(query, v1_headers, principal, writer))
                             device_id = principal.device_id if principal is not None else None
                             if device_id:
@@ -1163,6 +1169,7 @@ class AgentHTTPServer:
                             return
                     elif method == "POST" and path in ("/api/v1/tasks/activity_stream",
                             "/api/v1/operator_chat/reply_events", "/api/v1/operator_chat/thread_events"):
+                        raw_stream_started = True
                         stream = asyncio.create_task(self._handle_v1(method, path, query, v1_headers, body, writer, principal))
                         device_id = principal.device_id if principal is not None else None
                         if device_id:
@@ -1195,11 +1202,15 @@ class AgentHTTPServer:
             pass
         except Exception:
             logger.exception("error handling HTTP request")
-            try:
-                writer.write(_json_response(HTTP_500, {"error": "internal server error"}, headers=sign_in_headers))
-                await writer.drain()
-            except Exception:
-                pass
+            if req_writer is not None:
+                req_writer.keep_alive = False
+            # Never inject a fallback 500 frame after headers/bytes were already sent on the wire.
+            if not raw_stream_started and (req_writer is None or getattr(req_writer, "_first_write", True)):
+                try:
+                    writer.write(_json_response(HTTP_500, {"error": "internal server error"}, headers=sign_in_headers))
+                    await writer.drain()
+                except Exception:
+                    pass
         finally:
             self._idle_handlers.discard(connection_task)
             try:

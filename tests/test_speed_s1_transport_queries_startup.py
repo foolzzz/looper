@@ -606,7 +606,7 @@ def test_bus_journal_wal_group_commit_and_append_only_deltas(
     assert fsync_calls == 1
     assert not journal.has_pending_flush()
 
-    # Metadata updates append delta lines instead of rewriting the whole file or fsyncing per delta.
+    # Metadata updates append delta lines instead of rewriting the whole file, and durably fsync each barrier.
     assert journal.claim_notice(envs[0], "started") is True
     assert journal.claim_notice(envs[0], "started") is False
     journal.checkpoint_answer(envs[0], {"card_index": 1, "next_part": 2})
@@ -616,8 +616,9 @@ def test_bus_journal_wal_group_commit_and_append_only_deltas(
     assert journal.mark_consumed("missing-id", "turn-99") is False
     journal.save_reply_parts({envs[2].message_id: {"part-a"}}, {envs[2].message_id: {"part-b": "sending"}})
     assert replace_calls == 0
-    assert fsync_calls == 1
-    assert journal.has_pending_flush()
+    # 1 (append_batch) + 1 (claim_notice) + 1 (checkpoint_answer) + 1 (mark_consumed) + 1 (save_reply_parts) = 5.
+    assert fsync_calls == 5
+    assert not journal.has_pending_flush()
 
     # Fresh journal folds all append-only deltas accurately.
     reloaded = MessageJournal(tmp_path / "delta-bus")
@@ -628,13 +629,9 @@ def test_bus_journal_wal_group_commit_and_append_only_deltas(
     assert by_id[envs[2].message_id].metadata["delivered_reply_parts"] == ["part-a"]
     assert by_id[envs[2].message_id].metadata["reply_part_stages"] == {"part-b": "sending"}
 
-    # Explicit group-commit flush runs exactly one fsync for all buffered deltas.
-    journal.flush_journal()
-    assert fsync_calls == 2
-    assert not journal.has_pending_flush()
-
     # Compaction threshold + delta folding into clean envelope lines.
     journal._compact_min_lines = 5
+    assert journal.maybe_needs_compaction() is True
     for env in envs[3:]:
         journal.mark_delivered(env.message_id)
     assert journal.needs_compaction() is True
@@ -840,5 +837,48 @@ def test_migration_conn_serves_schema_migrations_checks_from_single_query(monkey
         assert await db_connection.schema_change_pending(conn2) is False  # type: ignore[arg-type]
         assert conn2.fetch_queries == ["SELECT name FROM schema_migrations"]
         assert conn2.fetchval_queries == []
+
+    asyncio.run(run())
+
+
+def test_http_keep_alive_exception_after_headers_does_not_inject_500_frame(tmp_path: Path) -> None:
+    async def run() -> None:
+        server = AgentHTTPServer(
+            port=0,
+            operator_token=TOKEN,
+            runtime_root=tmp_path,
+            static_dir=tmp_path,
+            web_adapter=SimpleNamespace(),
+            task_router=SimpleNamespace(),
+            supervisor=SimpleNamespace(),
+        )
+
+        async def exploding_v1(method, path, query, headers, body, req_writer, principal):
+            req_writer.write(http_server._json_response(http_server.HTTP_200, {"ok": True}))
+            await req_writer.drain()
+            raise RuntimeError("boom after response headers sent")
+
+        server._handle_v1 = exploding_v1  # type: ignore[method-assign]
+        await server.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", server._port)
+            try:
+                writer.write(
+                    (
+                        f"GET /api/v1/whoami HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{server._port}\r\n"
+                        f"Authorization: Bearer {TOKEN}\r\n\r\n"
+                    ).encode("utf-8")
+                )
+                await writer.drain()
+                raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+                assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
+                assert b"HTTP/1.1 500" not in raw
+                assert b"internal server error" not in raw
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            await server.stop()
 
     asyncio.run(run())
