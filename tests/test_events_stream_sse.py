@@ -199,7 +199,18 @@ def test_v1_change_topics_and_config_revision_mapping() -> None:
     assert _v1_bumps_config_revision("/api/v1/profiles/update", "profiles.update") is True
     assert _v1_bumps_config_revision("/api/v1/outbound_review/update", "outbound_review.update") is True
     assert _v1_bumps_config_revision("/api/v1/catalog/install", "catalog.install") is True
+    assert _v1_bumps_config_revision("/api/v1/roles/update", "roles.update") is True
+    assert _v1_bumps_config_revision("/api/v1/agent_settings/update_role", "agent_settings.update_role") is True
+    assert _v1_bumps_config_revision("/api/v1/installs/create", "installs.create") is True
+    assert _v1_bumps_config_revision("/api/v1/knowledge_vault/update", "knowledge_vault.update") is True
+    assert _v1_bumps_config_revision("/api/v1/provider_accounts/update", "provider_accounts.update") is True
+    assert _v1_bumps_config_revision("/api/v1/llmrec_settings/update", "llmrec_settings.update") is True
+    assert _v1_bumps_config_revision("/api/v1/session_routing/update", "session_routing.update") is True
+    assert _v1_bumps_config_revision("/api/v1/mid_turn_input/update", "mid_turn_input.update") is True
+    assert _v1_bumps_config_revision("/api/v1/operator_chat/send", "operator_chat.send") is False
     assert _v1_bumps_config_revision("/api/v1/ops/tasks/list", "tasks.list") is False
+    assert _v1_bumps_config_revision("/api/v1/live_workers/steer", "live_workers.steer") is False
+    assert _v1_bumps_config_revision("/api/v1/ops/gates/reply", "gates.reply") is False
 
     # AgentHTTPServer._on_v1_mutation publishes topic and bumps config_revision
     bc = Broadcaster(epoch="mut1")
@@ -497,3 +508,165 @@ def test_live_worker_start_or_reuse_seat_preserves_session_with_assignment_updat
         bc.unsubscribe_events(sub)
 
     asyncio.run(_run())
+
+
+def test_live_worker_stream_event_tool_call_start_user_tool_result_dedup_and_steer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _on_event handles:
+    - stream_event.tool_call_start -> immediate tool_start (deduped against assistant tool_use)
+    - user message tool_result blocks -> tool_end (no bogus empty assistant event)
+    - streamed thinking/text not duplicated by final assistant block, and reset across multi-tool turns
+    - steer events skipped without bogus empty assistant event or double steer delta"""
+    stored_rows: dict[str, dict[str, Any]] = {}
+
+    class _StreamSession:
+        runtime_type = "claude-code"
+        transport_mode = "stdio"
+        can_steer = False
+        session_id = "sid-stream"
+
+        async def run_turn(self, _prompt: str, on_event: Any, **_kw: Any) -> Any:
+            # Round 1: streamed thinking + stream_event.tool_call_start + repeated assistant block
+            await on_event({
+                "type": "stream_event",
+                "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Thinking R1"}},
+            })
+            await on_event({
+                "type": "stream_event",
+                "event": {"type": "tool_call_start", "tool_use_id": "tu-1", "name": "Bash", "label": "Running tests"},
+            })
+            await on_event({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "Thinking R1"},
+                        {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {}},
+                    ]
+                },
+            })
+            # Tool result wrapped inside Anthropic user message
+            await on_event({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu-1", "name": "Bash", "content": "passed", "is_error": False}
+                    ]
+                },
+            })
+            # Steer marker emitted by runtime adapter -> must be a no-op
+            await on_event({"type": "steer", "text": "hurry up"})
+            # Round 2 (non-streamed assistant block after multi-tool reset): must emit thinking & text once
+            await on_event({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "Thinking R2"},
+                        {"type": "text", "text": "All green!"},
+                    ]
+                },
+            })
+            return live_workers_mod.LiveTurnResult(outcome="done", summary="All green!", session_id="sid-stream")
+
+        async def stop(self, **_kw: Any) -> None:
+            return None
+
+    async def _fake_upsert(row: dict[str, Any]) -> dict[str, Any]:
+        merged = {**stored_rows.get(row["id"], {}), **row}
+        stored_rows[row["id"]] = merged
+        return dict(merged)
+
+    async def _fake_update(dispatch_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        merged = {**stored_rows.get(dispatch_id, {"id": dispatch_id}), **fields}
+        stored_rows[dispatch_id] = merged
+        return dict(merged)
+
+    async def _fake_get(dispatch_id: str) -> dict[str, Any] | None:
+        row = stored_rows.get(dispatch_id)
+        return dict(row) if row is not None else None
+
+    async def _fake_ttl() -> int:
+        return 300
+
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "upsert_dispatch", _fake_upsert)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "update_dispatch", _fake_update)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "get_dispatch", _fake_get)
+    monkeypatch.setattr(live_workers_mod, "default_idle_ttl_seconds", _fake_ttl)
+
+    async def _run() -> None:
+        bc = Broadcaster(epoch="evstream")
+        sub = bc.subscribe_events("*")
+        pool = LiveWorkerPool(runtime_root=tmp_path, session_factory=lambda _s: _StreamSession(), broadcaster=bc)
+        monkeypatch.setattr(pool, "_dispatch_async_review_if_configured", lambda *_a, **_kw: asyncio.sleep(0))
+        task = {"id": "task-stream", "project_id": "proj-1", "work_dir": str(tmp_path)}
+        item = {
+            "seat_key": "backend@stream",
+            "role_kind": "work",
+            "role_key": "backend",
+            "role_charter": "Run tests",
+            "title": "Backend",
+            "spec": "Check tests",
+            "profile_id": None,
+            "worktree_mode": "shared",
+            "work_dir": str(tmp_path),
+            "owned_paths": [],
+            "keep_open": True,
+            "reuse_existing": True,
+            "fresh_session": False,
+            "review_mode": "off",
+        }
+        row, _ = await pool._start_or_reuse_seat(
+            task=task, manager_id="manager", coordinator_session_key="task:task-stream", item=item, existing=None
+        )
+        handle = pool._handles[row["id"]]
+        assert handle.turn_task is not None
+        await handle.turn_task
+        await asyncio.sleep(0.05)  # allow 30ms coalescer flush
+
+        deltas = []
+        while not sub.empty():
+            _, _, ev = sub.get_nowait()
+            if ev.get("type") == "live_worker.delta":
+                deltas.append(ev)
+
+        thinking = [d["text"] for d in deltas if d["kind"] == "thinking"]
+        assert thinking == ["Thinking R1", "Thinking R2"]
+
+        tool_starts = [d for d in deltas if d["kind"] == "tool_start"]
+        assert len(tool_starts) == 1
+        assert tool_starts[0]["text"] == "Running tests"
+        assert tool_starts[0]["meta"]["tool_use_id"] == "tu-1"
+        assert tool_starts[0]["meta"]["name"] == "Bash"
+
+        tool_ends = [d for d in deltas if d["kind"] == "tool_end"]
+        assert len(tool_ends) == 1
+        assert tool_ends[0]["text"] == "passed"
+        assert tool_ends[0]["meta"] == {"tool_use_id": "tu-1", "is_error": False, "name": "Bash"}
+
+        assistants = [d["text"] for d in deltas if d["kind"] == "assistant"]
+        assert assistants == ["All green!"]
+        assert not any(d["kind"] == "steer" for d in deltas)
+        # Handle log must not have empty assistant entries from user/steer events
+        assert not any(e.get("kind") == "assistant" and not e.get("text") for e in handle.events)
+
+        await pool.stop_all()
+        bc.unsubscribe_events(sub)
+
+    asyncio.run(_run())
+
+
+def test_broadcaster_task_rings_lru_bounded() -> None:
+    bc = Broadcaster(ring_size=2, max_task_rings=2, epoch="lru1")
+    bc.publish("t1", {"n": 1})
+    bc.publish("t1", {"n": 2})
+    bc.publish("t1", {"n": 3})  # triggers _task_evicted_seq["t1"]
+    bc.publish("t2", {"n": 1})
+    # Touch t1 so t2 becomes LRU, then add t3 -> t2 evicted, t1 retained
+    bc.publish("t1", {"n": 4})
+    bc.publish("t3", {"n": 1})
+    assert set(bc._task_rings.keys()) == {"t1", "t3"}
+    assert "t2" not in bc._task_evicted_seq
+    # Add t4 -> t1 evicted along with its _task_evicted_seq entry
+    bc.publish("t4", {"n": 1})
+    assert set(bc._task_rings.keys()) == {"t3", "t4"}
+    assert "t1" not in bc._task_evicted_seq

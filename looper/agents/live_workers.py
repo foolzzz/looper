@@ -1706,12 +1706,16 @@ class LiveWorkerPool:
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
 
             streamed_text = False
+            streamed_thinking = False
+            tool_starts_announced: set[str] = set()
 
             async def _on_event(event: dict[str, Any]) -> None:
-                nonlocal streamed_text
+                nonlocal streamed_text, streamed_thinking
                 etype = str(event.get("type") or "assistant")
                 text = ""
                 ev_kind = "assistant"
+                if etype == "steer":
+                    return
                 if etype == "stream_event":
                     inner = event.get("event")
                     delta = inner.get("delta") if isinstance(inner, Mapping) else None
@@ -1733,6 +1737,7 @@ class LiveWorkerPool:
                         if dtype == "thinking_delta":
                             chunk = str(delta.get("thinking") or delta.get("text") or delta.get("delta") or "")
                             if chunk:
+                                streamed_thinking = True
                                 self._publish_delta(
                                     task_id=handle.task_id,
                                     dispatch_id=handle.dispatch_id,
@@ -1745,20 +1750,42 @@ class LiveWorkerPool:
                     if isinstance(inner, Mapping) and inner.get("type") == "content_block_start":
                         block = inner.get("content_block")
                         if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                            tuid = str(block.get("id") or "")
                             tname = str(block.get("name") or "tool")
+                            if not tuid or tuid not in tool_starts_announced:
+                                if tuid:
+                                    tool_starts_announced.add(tuid)
+                                self._publish_delta(
+                                    task_id=handle.task_id,
+                                    dispatch_id=handle.dispatch_id,
+                                    seat_key=handle.seat_key,
+                                    kind="tool_start",
+                                    text=tname,
+                                    meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                )
+                            return
+                    if isinstance(inner, Mapping) and inner.get("type") == "tool_call_start":
+                        tuid = str(inner.get("tool_use_id") or inner.get("id") or "")
+                        tname = str(inner.get("name") or "tool")
+                        label = str(inner.get("label") or tname)
+                        if not tuid or tuid not in tool_starts_announced:
+                            if tuid:
+                                tool_starts_announced.add(tuid)
                             self._publish_delta(
                                 task_id=handle.task_id,
                                 dispatch_id=handle.dispatch_id,
                                 seat_key=handle.seat_key,
                                 kind="tool_start",
-                                text=tname,
-                                meta={"tool_use_id": str(block.get("id") or ""), "name": tname},
+                                text=label,
+                                meta={"tool_use_id": tuid, "name": tname, "label": label},
                             )
-                            return
+                        handle.append_event("tool", label[:1000], {"raw_type": "tool_call_start"})
+                        return
                     return
                 if etype == "thinking_delta":
                     chunk = str(event.get("delta") or event.get("thinking") or event.get("text") or "")
                     if chunk:
+                        streamed_thinking = True
                         self._publish_delta(
                             task_id=handle.task_id,
                             dispatch_id=handle.dispatch_id,
@@ -1769,16 +1796,53 @@ class LiveWorkerPool:
                         )
                     return
                 if etype == "tool_call_start":
+                    tuid = str(event.get("tool_use_id") or event.get("id") or "")
                     tname = str(event.get("name") or "tool")
-                    self._publish_delta(
-                        task_id=handle.task_id,
-                        dispatch_id=handle.dispatch_id,
-                        seat_key=handle.seat_key,
-                        kind="tool_start",
-                        text=str(event.get("label") or tname),
-                        meta={"tool_use_id": str(event.get("tool_use_id") or event.get("id") or ""), "name": tname},
-                    )
-                    handle.append_event("tool", tname[:1000], {"raw_type": etype})
+                    label = str(event.get("label") or tname)
+                    if not tuid or tuid not in tool_starts_announced:
+                        if tuid:
+                            tool_starts_announced.add(tuid)
+                        self._publish_delta(
+                            task_id=handle.task_id,
+                            dispatch_id=handle.dispatch_id,
+                            seat_key=handle.seat_key,
+                            kind="tool_start",
+                            text=label,
+                            meta={"tool_use_id": tuid, "name": tname, "label": label},
+                        )
+                    handle.append_event("tool", label[:1000], {"raw_type": etype})
+                    return
+                if etype == "user":
+                    msg = event.get("message")
+                    blocks = msg.get("content") if isinstance(msg, Mapping) else None
+                    if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
+                        for b in blocks:
+                            if not isinstance(b, Mapping) or b.get("type") != "tool_result":
+                                continue
+                            tuid = str(b.get("tool_use_id") or "")
+                            tname = str(b.get("name") or "")
+                            is_err = bool(b.get("is_error", False))
+                            raw_content = b.get("content")
+                            if isinstance(raw_content, list):
+                                res_text = "\n".join(
+                                    str(part.get("text") or "")
+                                    for part in raw_content
+                                    if isinstance(part, Mapping) and part.get("text")
+                                )
+                            else:
+                                res_text = str(raw_content or b.get("result") or "")
+                            meta: dict[str, Any] = {"tool_use_id": tuid, "is_error": is_err}
+                            if tname:
+                                meta["name"] = tname
+                            self._publish_delta(
+                                task_id=handle.task_id,
+                                dispatch_id=handle.dispatch_id,
+                                seat_key=handle.seat_key,
+                                kind="tool_end",
+                                text=res_text[:1000],
+                                meta=meta,
+                            )
+                            handle.append_event("tool", res_text[:1000], {"raw_type": "tool_result", **meta})
                     return
                 if etype == "assistant":
                     msg = event.get("message")
@@ -1801,27 +1865,35 @@ class LiveWorkerPool:
                                     )
                             elif b.get("type") == "thinking" and (b.get("thinking") or b.get("text")):
                                 chunk = str(b.get("thinking") or b.get("text") or "")
-                                self._publish_delta(
-                                    task_id=handle.task_id,
-                                    dispatch_id=handle.dispatch_id,
-                                    seat_key=handle.seat_key,
-                                    kind="thinking",
-                                    text=chunk,
-                                    meta={"raw_type": etype},
-                                )
+                                if not streamed_thinking:
+                                    self._publish_delta(
+                                        task_id=handle.task_id,
+                                        dispatch_id=handle.dispatch_id,
+                                        seat_key=handle.seat_key,
+                                        kind="thinking",
+                                        text=chunk,
+                                        meta={"raw_type": etype},
+                                    )
                             elif b.get("type") == "tool_use":
                                 ev_kind = "tool"
+                                tuid = str(b.get("id") or "")
                                 tname = str(b.get("name") or "tool")
                                 parts.append(tname)
-                                self._publish_delta(
-                                    task_id=handle.task_id,
-                                    dispatch_id=handle.dispatch_id,
-                                    seat_key=handle.seat_key,
-                                    kind="tool_start",
-                                    text=tname,
-                                    meta={"tool_use_id": str(b.get("id") or ""), "name": tname},
-                                )
+                                if not tuid or tuid not in tool_starts_announced:
+                                    if tuid:
+                                        tool_starts_announced.add(tuid)
+                                    self._publish_delta(
+                                        task_id=handle.task_id,
+                                        dispatch_id=handle.dispatch_id,
+                                        seat_key=handle.seat_key,
+                                        kind="tool_start",
+                                        text=tname,
+                                        meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                    )
                         text = "\n".join(parts)
+                    # Reset per-segment streaming trackers for multi-tool turns.
+                    streamed_text = False
+                    streamed_thinking = False
                 elif etype == "result":
                     ev_kind = "error" if event.get("is_error") else "done"
                     text = str(event.get("result") or "")
@@ -1835,16 +1907,20 @@ class LiveWorkerPool:
                     )
                 elif etype == "tool_use":
                     ev_kind = "tool"
+                    tuid = str(event.get("id") or "")
                     tname = str(event.get("name") or "tool")
                     text = tname
-                    self._publish_delta(
-                        task_id=handle.task_id,
-                        dispatch_id=handle.dispatch_id,
-                        seat_key=handle.seat_key,
-                        kind="tool_start",
-                        text=tname,
-                        meta={"tool_use_id": str(event.get("id") or ""), "name": tname},
-                    )
+                    if not tuid or tuid not in tool_starts_announced:
+                        if tuid:
+                            tool_starts_announced.add(tuid)
+                        self._publish_delta(
+                            task_id=handle.task_id,
+                            dispatch_id=handle.dispatch_id,
+                            seat_key=handle.seat_key,
+                            kind="tool_start",
+                            text=tname,
+                            meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                        )
                 elif etype == "tool_result":
                     ev_kind = "tool"
                     text = str(event.get("content") or event.get("result") or "")

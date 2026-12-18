@@ -1322,6 +1322,7 @@ async def _run_agent_system_watched(
         from .llmrec.control import install
         from .ops import optional_capabilities
         from .room import stop_run_session_sweep
+        from .runtimes.warm_pool import default_warm_pool
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
@@ -1370,6 +1371,7 @@ async def _run_agent_system_watched(
         await stop_component(live_workers, "stop_all")
         await stop_component(fleet)
         await stop_component(supervisor, "stop_all")
+        await default_warm_pool().shutdown()
         for runner_supervisor in runner_supervisors:
             await runner_supervisor.stop()
         await admission.stop()
@@ -1398,9 +1400,14 @@ async def _run_agent_system_watched(
         from .llmrec.control import install
         from .ops import optional_capabilities
         from .room import stop_run_session_sweep
+        from .runtimes.warm_pool import default_warm_pool
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
+        try:
+            await default_warm_pool().shutdown()
+        except Exception:
+            logger.warning("warm ACP pool shutdown failed during startup cleanup", exc_info=True)
         stop_run_session_sweep()
         managers_api.set_change_listener(None)
         install(None)
@@ -1818,7 +1825,7 @@ async def _run_agent_system_watched(
             from .ops.service import Platform
             from . import managers_api
             from .managers import ManagerFleet
-            live_workers = LiveWorkerPool(runtime_root=runtime_root, bus=bus)
+            live_workers = LiveWorkerPool(runtime_root=runtime_root, bus=bus, broadcaster=broadcaster)
             if ownership is not None:
                 ownership.push_async_callback(live_workers.stop_all)
             platform = Platform(bus=bus, task_router=task_router, worker_pool=worker_pool, manager=None,

@@ -18,12 +18,13 @@ from looper.agents import http_mcp
 from looper.agents.channels.web import WebChannelAdapter
 from looper.agents.http_server import AgentHTTPServer
 from looper.agents.library import AgentLibrary
-from looper.agents.ops import ErrorCode, OpError, Risk, Tool
+from looper.agents.ops import Audience, ErrorCode, OpError, RestrictedTool, Risk, Tool
 from looper.agents.ops.room import RoomOps
 from looper.agents.ops.service import (
     MCP_TRANSPORT_ENV,
     ManagerOps,
     Platform,
+    Turn,
     http_mcp_enabled,
     http_server_config,
     library_with_server,
@@ -419,5 +420,115 @@ def test_http_mcp_library_config_and_transport_selection(tmp_path: Path, monkeyp
         room_loaded = json.loads(Path(room_lib.mcp_config).read_text(encoding="utf-8"))
         assert room_loaded["mcpServers"]["looper"]["url"] == "http://127.0.0.1:8767/api/agent/v1/mcp"
         assert room_loaded["mcpServers"]["looper"]["headers"]["Authorization"] == f"Bearer {token}"
+
+    asyncio.run(_run())
+
+
+def test_http_mcp_manager_published_binding_fallback_non_main_session() -> None:
+    """Real HTTP MCP clients do not send X-Looper-Turn; the server must fall back to
+    ManagerOps.published_binding(session_key) so write and Audience.OPERATOR tools succeed
+    on non-main sessions (e.g. operator:t1) during an active turn and fail once cleared."""
+    async def _write_tool(call: Any) -> dict[str, Any]:
+        return {"written": call.arguments.get("value", "")}
+
+    async def _operator_tool(call: Any) -> dict[str, Any]:
+        return {"op_only": call.arguments.get("flag", True)}
+
+    tools = [
+        Tool(
+            name="looper_write_sample",
+            description="Write sample",
+            schema={"type": "object", "properties": {"value": {"type": "string"}}},
+            risk=Risk.WRITE,
+            run=_write_tool,
+        ),
+        RestrictedTool(
+            name="looper_operator_sample",
+            description="Operator-only write tool",
+            schema={"type": "object", "properties": {"flag": {"type": "boolean"}}},
+            risk=Risk.WRITE,
+            audience=Audience.OPERATOR,
+            refusal="operator only",
+            run=_operator_tool,
+        ),
+    ]
+    manager_ops = ManagerOps(
+        Platform(bus=None, task_router=None),
+        url="http://127.0.0.1:1",
+        token="mgr-main-token",
+        tools=tools,
+    )
+    from looper.agents import session_routing
+
+    route = session_routing.operator_key("op-" + "a" * 32)
+    session_key = route.text
+    manager_ops.bind_route(route)
+    session_token = manager_ops.http_mcp_config(session_key=session_key)["headers"]["Authorization"].split(" ", 1)[1]
+    turn = Turn(channel="web", chat="web-op-1", message_id="m-op-1")
+    binding = "turn-binding-op-1"
+    manager_ops.begin_turn(turn, binding, session_key=session_key)
+    manager_ops.publish_binding(binding, session_key=session_key)
+    assert manager_ops.published_binding(session_key) == binding
+
+    async def _run() -> None:
+        server, base_url = await _start_server(manager_ops=manager_ops)
+        mcp_url = f"{base_url}/api/agent/v1/mcp"
+        headers = {"Authorization": f"Bearer {session_token}", "Content-Type": "application/json"}
+        try:
+            # 1) Manager write tool on non-main session WITHOUT X-Looper-Turn succeeds via published_binding fallback
+            status, _, raw = await asyncio.to_thread(
+                _http_call,
+                mcp_url,
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "looper_write_sample", "arguments": {"value": "ok-write"}},
+                }).encode(),
+                headers=headers,
+            )
+            assert status == 200
+            resp1 = json.loads(raw)["result"]
+            assert resp1["isError"] is False
+            assert json.loads(resp1["content"][0]["text"]) == {"status": "ok", "result": {"written": "ok-write"}}
+
+            # 2) Audience.OPERATOR tool on non-main session WITHOUT X-Looper-Turn succeeds
+            status, _, raw = await asyncio.to_thread(
+                _http_call,
+                mcp_url,
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "looper_operator_sample", "arguments": {"flag": True}},
+                }).encode(),
+                headers=headers,
+            )
+            assert status == 200
+            resp2 = json.loads(raw)["result"]
+            assert resp2["isError"] is False
+            assert json.loads(resp2["content"][0]["text"]) == {"status": "ok", "result": {"op_only": True}}
+
+            # 3) After clearing the published binding & ending the turn, write tool fails with needs_user_turn
+            manager_ops.clear_binding(binding, session_key=session_key)
+            manager_ops.end_turn(turn)
+            assert manager_ops.published_binding(session_key) is None
+            status, _, raw = await asyncio.to_thread(
+                _http_call,
+                mcp_url,
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {"name": "looper_write_sample", "arguments": {"value": "after-end"}},
+                }).encode(),
+                headers=headers,
+            )
+            assert status == 200
+            resp3 = json.loads(raw)["result"]
+            assert resp3["isError"] is True
+            assert json.loads(resp3["content"][0]["text"])["error"]["code"] == ErrorCode.NEEDS_USER_TURN.value
+        finally:
+            await server.stop()
 
     asyncio.run(_run())

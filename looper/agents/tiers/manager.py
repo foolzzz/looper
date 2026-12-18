@@ -3074,6 +3074,7 @@ class ManagerAgent:
                        if isinstance(self._claude, ResidentClaude) else None)
         if native_text is not None:
             run.state = None  # the native turn never received the state prepared at claim time
+            run.sections_snapshot = None
         elif prepared.state is not None:
             run.state, run.state_generation = (self._render_state(
                 prepared.state, launch, prepared.switch, persona_scope=run.persona_scope),
@@ -4023,6 +4024,18 @@ class ManagerAgent:
                                 await self._send_tool_start(
                                     context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
                                 )
+                elif top_level and isinstance(event, dict) and event.get("type") == "tool_call_start":
+                    thinking_announced = False
+                    tool_use_id = str(event.get("tool_use_id") or event.get("id") or "")
+                    tool_name = str(event.get("name") or "tool")
+                    label = str(event.get("label") or f"正在使用工具: {tool_name}")
+                    if not tool_use_id or tool_use_id not in tool_starts_announced:
+                        if tool_use_id:
+                            tool_starts_announced.add(tool_use_id)
+                        if not token.cancel.requested and not quiet:
+                            await self._send_tool_start(
+                                context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
+                            )
 
             elif event_type == "assistant":
                 msg = payload.get("message")
@@ -4489,7 +4502,9 @@ class ManagerAgent:
             library = await load_installed(
                 self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id,
             )
-            library = await self._library_with_server(library)
+            standby_rt = getattr(getattr(getattr(agent_settings, "profile", None), "runtime", None), "type", None)
+            lib_extra = filter_supported_kwargs(self._library_with_server, {"runtime_type": standby_rt})
+            library = await self._library_with_server(library, **lib_extra)
             launch = Launch(agent_settings, library, role=AgentType.MANAGER, use_id="manager")
             if self.ops is not None and await outbound_hook.enabled():
                 if not launch.runtime.tool_hook:

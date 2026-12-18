@@ -1651,6 +1651,10 @@ class ManagerOps:
             tmp.unlink(missing_ok=True)
             raise
 
+    def published_binding(self, session_key: str | None = None) -> str | None:
+        """The turn binding currently published for ``session_key``, or ``None`` when idle."""
+        return self._published_bindings.get(session_key or MAIN_SESSION)
+
     def clear_binding(self, binding: str, *, session_key: str = MAIN_SESSION) -> None:
         """Clear only this turn's published binding; a later turn may already own the bridge."""
         if self._published_bindings.get(session_key) == binding:

@@ -110,12 +110,9 @@ def dashboard(static_dashboard):
                 result = {"accounts": []}
             elif path == "/api/v1/events/stream":
                 route.fulfill(
-                    status=200,
-                    headers={
-                        "Content-Type": "text/event-stream",
-                        "Cache-Control": "no-store",
-                    },
-                    body='id: test:0\nevent: connected\ndata: {"server_epoch":"test","seq":0,"event_id":"test:0"}\n\n',
+                    status=503,
+                    content_type="application/json",
+                    body='{"error":"sse unavailable in browser fixture"}',
                 )
                 return
             elif path in ("/api/v1/operator_chat/targets", "/api/v1/operator_chat/sessions",

@@ -1152,7 +1152,7 @@ class AgentHTTPServer:
             return outcome  # A failed export stays visibly truncated; never send a second response.
         if operation is not None and operation.stream and refused is None and answer.get("status") == "ok":
             return outcome  # the stream is written
-        if method == "POST" and answer.get("status") == "ok":
+        if method in ("POST", "PUT", "PATCH", "DELETE") and answer.get("status") == "ok":
             self._on_v1_mutation(path, operation, answer)
         writer.write(_json_response(status, answer, headers=V1_HEADERS))
         await writer.drain()
@@ -2844,7 +2844,11 @@ class AgentHTTPServer:
                 body,
                 list_tools=lambda: ops.current_listing(session_key=session_key),
                 call_tool=lambda name, args, binding, call_id: ops.call(
-                    name, args, binding=binding, call_id=call_id, session_key=session_key
+                    name,
+                    args,
+                    binding=binding or ops.published_binding(session_key),
+                    call_id=call_id,
+                    session_key=session_key,
                 ),
             )
         elif path == f"{AGENT_API}tools" and method == "GET":
@@ -3866,49 +3870,48 @@ _V1_CHANGE_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
       "/api/v1/ops/concurrency/", "/api/v1/config/", "/api/v1/confirm"), "system.changed"),
 )
 
-_CONFIG_REVISION_PREFIXES: tuple[str, ...] = (
-    "/api/v1/settings/",
-    "/api/v1/profiles/",
-    "/api/v1/model_uses/",
-    "/api/v1/model_modes/",
-    "/api/v1/models/",
-    "/api/v1/providers/",
-    "/api/v1/provider_pool/",
-    "/api/v1/managers/",
-    "/api/v1/manager_",
-    "/api/v1/digital_employees/",
-    "/api/v1/catalog/",
-    "/api/v1/catalog_sources/",
-    "/api/v1/project_skills/",
-    "/api/v1/project_roles/",
-    "/api/v1/project_settings/",
-    "/api/v1/project_admin/",
-    "/api/v1/projects/",
-    "/api/v1/workflows/",
-    "/api/v1/outbound_review/",
-    "/api/v1/chat_settings/",
-    "/api/v1/chat_bindings/",
-    "/api/v1/chat_scopes/",
-    "/api/v1/stable_context_settings/",
-    "/api/v1/turn_context_settings/",
-    "/api/v1/untrusted_fence/",
-    "/api/v1/operator_profile/",
-    "/api/v1/profile/",
-    "/api/v1/attention/settings",
-    "/api/v1/reminders_settings/",
-    "/api/v1/leads_search_settings/",
-    "/api/v1/intents/settings",
-    "/api/v1/memory/",
-    "/api/v1/ledger/",
-    "/api/v1/system/capability_settings",
-    "/api/v1/config/",
-    "/api/v1/confirm",
-    "/api/v1/ops/settings/",
-    "/api/v1/ops/agent_profiles/",
-    "/api/v1/ops/providers/",
-    "/api/v1/ops/models/",
-    "/api/v1/ops/projects/",
-    "/api/v1/ops/concurrency/",
+# Mutating /api/v1/* requests default-bump config_revision so no settings/profile/role/vault/install
+# endpoint can ever leave Manager's prepared-config snapshot stale; only pure runtime/ephemeral
+# chat, task, worker, gate, wait, room, auth, device, and telemetry domains are excluded.
+_CONFIG_REVISION_EXCLUDED_PREFIXES: tuple[str, ...] = (
+    "/api/v1/operator_chat/",
+    "/api/v1/chat/",
+    "/api/v1/tasks/",
+    "/api/v1/live_workers/",
+    "/api/v1/ops/tasks/",
+    "/api/v1/ops/task_",
+    "/api/v1/ops/gates/",
+    "/api/v1/gates/",
+    "/api/v1/waits/",
+    "/api/v1/room/",
+    "/api/v1/auth/",
+    "/api/v1/mobile/",
+    "/api/v1/devices/",
+    "/api/v1/desktop/",
+    "/api/v1/desktop_approvals/",
+    "/api/v1/telemetry/",
+    "/api/v1/manager_metrics/",
+    "/api/v1/events/",
+)
+_CONFIG_REVISION_READ_SUFFIXES: tuple[str, ...] = (
+    "/list",
+    "/get",
+    "/read",
+    "/status",
+    "/summary",
+    "/search",
+    "/inspect",
+    "/preview",
+)
+_CONFIG_REVISION_READ_OP_SUFFIXES: tuple[str, ...] = (
+    ".list",
+    ".get",
+    ".read",
+    ".status",
+    ".summary",
+    ".search",
+    ".inspect",
+    ".preview",
 )
 
 
@@ -3922,5 +3925,12 @@ def _v1_change_topics(path: str, op_id: str) -> tuple[str, ...]:
 
 
 def _v1_bumps_config_revision(path: str, op_id: str) -> bool:
-    del op_id
-    return any(path.startswith(prefix) for prefix in _CONFIG_REVISION_PREFIXES)
+    if not path.startswith("/api/v1/"):
+        return False
+    if any(path.startswith(prefix) for prefix in _CONFIG_REVISION_EXCLUDED_PREFIXES):
+        return False
+    if any(path.endswith(suffix) for suffix in _CONFIG_REVISION_READ_SUFFIXES):
+        return False
+    if op_id and any(op_id.endswith(suffix) for suffix in _CONFIG_REVISION_READ_OP_SUFFIXES):
+        return False
+    return True

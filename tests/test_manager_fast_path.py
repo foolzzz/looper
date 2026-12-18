@@ -448,13 +448,24 @@ def test_manager_converse_forwards_thinking_delta_and_tool_call_start(
                 },
                 # Top-level tool_call_start
                 {"type": "tool_call_start", "tool_use_id": "tu-200", "name": "looper_gates", "label": "Inspecting gates"},
-                # Final assistant message repeating tu-100 and thinking (must NOT duplicate tool_start or thinking_delta)
+                # Nested stream_event tool_call_start (ACP / Codex steer runtime format)
+                {
+                    "type": "stream_event",
+                    "event": {
+                        "type": "tool_call_start",
+                        "tool_use_id": "tu-300",
+                        "name": "looper_room_post",
+                        "label": "Posting to room",
+                    },
+                },
+                # Final assistant message repeating tu-100, tu-300, and thinking (must NOT duplicate)
                 {
                     "type": "assistant",
                     "message": {
                         "content": [
                             {"type": "thinking", "thinking": "Step 1...Step 2..."},
                             {"type": "tool_use", "id": "tu-100", "name": "looper_tasks", "input": {}},
+                            {"type": "tool_use", "id": "tu-300", "name": "looper_room_post", "input": {}},
                             {"type": "text", "text": "Done!"},
                         ]
                     },
@@ -545,9 +556,10 @@ def test_manager_converse_forwards_thinking_delta_and_tool_call_start(
         assert thinking_deltas == ["Step 1...", "Step 2..."]
 
         tool_starts = [ev["payload"] for ev in sse_events if ev["kind"] == "agent.tool.start"]
-        assert len(tool_starts) == 2
+        assert len(tool_starts) == 3
         assert tool_starts[0]["tool_use_id"] == "tu-100"
         assert tool_starts[0]["name"] == "looper_tasks"
         assert tool_starts[1] == {"tool_use_id": "tu-200", "name": "looper_gates", "label": "Inspecting gates"}
+        assert tool_starts[2] == {"tool_use_id": "tu-300", "name": "looper_room_post", "label": "Posting to room"}
 
     asyncio.run(_run())
