@@ -89,6 +89,44 @@ async def run(server, operation, arguments, principal, headers):
     return {"activity": [_event(row) for row in window.pop("rows")], **window}
 
 
+_TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped", "cancelled"})
+
+
+def _is_topic_only(ev: dict) -> bool:
+    """Non-activity broadcaster topics (e.g. live_worker.delta, room.message) that do not correspond to activity rows."""
+    return isinstance(ev.get("type"), str)
+
+
+def _is_structured_activity(ev: dict, task_id: str) -> bool:
+    """True when a broadcaster payload already carries a complete ActivityEvent row (zero PG re-read needed)."""
+    return (
+        "type" not in ev
+        and isinstance(ev.get("seq"), int)
+        and not isinstance(ev.get("seq"), bool)
+        and ev["seq"] > 0
+        and isinstance(ev.get("kind"), str)
+        and isinstance(ev.get("created_at"), str)
+        and ev.get("task_id", task_id) == task_id
+    )
+
+
+def _normalize_structured_activity(ev: dict, task_id: str) -> dict:
+    row = {
+        "seq": ev["seq"],
+        "task_id": ev.get("task_id") or task_id,
+        "worker": ev.get("worker"),
+        "kind": ev["kind"],
+        "summary": ev.get("summary"),
+        "metadata": ev.get("metadata"),
+        "input_tokens": ev.get("input_tokens"),
+        "output_tokens": ev.get("output_tokens"),
+        "created_at": ev["created_at"],
+    }
+    if "detail" in ev:
+        row["detail"] = ev["detail"]
+    return _event(row)
+
+
 async def stream(server, operation, arguments, principal, headers, writer):
     task_id, cursor = arguments["task_id"], arguments.get("since", 0)
     await _task(task_id)
@@ -106,10 +144,11 @@ async def stream(server, operation, arguments, principal, headers, writer):
     sub = server._broadcaster.subscribe(task_id, device_id=device_id)
     started = False
     try:
-        # Subscribe before reading: notifications during replay remain queued. Use
-        # the database for live payloads too: bus notifications can be thin rows.
+        # Subscribe before reading: notifications during replay remain queued.
+        # Live structured activity payloads stream directly from memory with 0 PG queries;
+        # DB catch-up runs only on initial connect, resync, overflow, or legacy thin wakeups.
         rows = [] if epoch_mode and not resync_required else await activity.list_activity(task_id, since_seq=cursor, limit=500)
-        terminal = (await _task(task_id))["status"] in {"completed", "failed", "stopped", "cancelled"}
+        terminal = (await _task(task_id))["status"] in _TERMINAL_TASK_STATUSES
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                      b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
         started = True
@@ -119,6 +158,8 @@ async def stream(server, operation, arguments, principal, headers, writer):
             await writer.drain()
         elif replayed_events:
             for eid, _, ev in replayed_events:
+                if _is_topic_only(ev):
+                    continue
                 if isinstance(ev.get("seq"), int):
                     cursor = max(cursor, ev["seq"])
                 writer.write(f"id: {eid}\nevent: activity\ndata: {json.dumps(_event(ev))}\n\n".encode())
@@ -126,6 +167,8 @@ async def stream(server, operation, arguments, principal, headers, writer):
         while True:
             while rows:
                 for row in rows:
+                    if row["seq"] <= cursor:
+                        continue
                     cursor = row["seq"]
                     writer.write(f"id: {cursor}\nevent: activity\ndata: {json.dumps(_event(row))}\n\n".encode())
                     await writer.drain()
@@ -136,12 +179,35 @@ async def stream(server, operation, arguments, principal, headers, writer):
                 return
             try:
                 event = await asyncio.wait_for(sub.get(), timeout=20)
-                terminal = event is None
             except asyncio.TimeoutError:
                 writer.write(b": ping\n\n")
                 await writer.drain()
+                if server._broadcaster.consume_overflow(sub):
+                    rows = await activity.list_activity(task_id, since_seq=cursor, limit=500)
+                terminal = (await _task(task_id))["status"] in _TERMINAL_TASK_STATUSES
+                continue
+            if event is None:
+                if server._broadcaster.consume_overflow(sub):
+                    rows = await activity.list_activity(task_id, since_seq=cursor, limit=500)
+                terminal = True
+                continue
+            if server._broadcaster.consume_overflow(sub):
+                rows = await activity.list_activity(task_id, since_seq=cursor, limit=500)
+                terminal = terminal or (await _task(task_id))["status"] in _TERMINAL_TASK_STATUSES
+                continue
+            if not isinstance(event, dict) or _is_topic_only(event):
+                continue
+            if _is_structured_activity(event, task_id):
+                if event["seq"] <= cursor:
+                    continue
+                cursor = event["seq"]
+                normalized = _normalize_structured_activity(event, task_id)
+                writer.write(f"id: {cursor}\nevent: activity\ndata: {json.dumps(normalized)}\n\n".encode())
+                await writer.drain()
+                continue
+            # Legacy thin broadcaster wakeup without seq/created_at: fall back to DB catch-up.
             rows = await activity.list_activity(task_id, since_seq=cursor, limit=500)
-            terminal = terminal or (await _task(task_id))["status"] in {"completed", "failed", "stopped", "cancelled"}
+            terminal = terminal or (await _task(task_id))["status"] in _TERMINAL_TASK_STATUSES
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:

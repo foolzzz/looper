@@ -189,6 +189,22 @@ async def older_messages(session_id: str, *, before: int | None = None, limit: i
     return page, has_more, next_id
 
 
+async def get_message(
+    session_id: str,
+    message_id: str,
+    *,
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
+    """Read one full chat message by ``(session_id, message_id)``."""
+    row = await (pool or get_pool()).fetchrow(
+        "SELECT message_id, role, content, channel, created_at, delivery_failure, delivery_error "
+        "FROM chat_messages WHERE session_id = $1 AND message_id = $2",
+        session_id,
+        message_id,
+    )
+    return dict(row) if row is not None else None
+
+
 # The web chat keeps each task's Planner thread under that Planner's agent id, ``planner-<task_id>``
 # (web/src/pages/chat.tsx ``sessionFor``); every other chat session is a conversation with the Manager.
 PLANNER_THREAD_PREFIX = "planner-"

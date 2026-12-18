@@ -51,6 +51,8 @@ class Broadcaster:
         self._evicted_seq = 0
         self._task_rings: OrderedDict[str, deque[tuple[str, int, dict[str, Any]]]] = OrderedDict()
         self._task_evicted_seq: dict[str, int] = {}
+        # Queues that dropped at least one event due to backpressure, so consumers know to catch up from DB.
+        self._overflowed: set[asyncio.Queue[Any]] = set()
 
     @property
     def server_epoch(self) -> str:
@@ -95,6 +97,13 @@ class Broadcaster:
         self._register_device_queue(device_id, q)
         return q
 
+    def consume_overflow(self, q: asyncio.Queue[Any]) -> bool:
+        """Return True (and clear the flag) if ``q`` dropped any event since the last check."""
+        if q in self._overflowed:
+            self._overflowed.discard(q)
+            return True
+        return False
+
     def unsubscribe(
         self,
         task_id: str,
@@ -107,6 +116,7 @@ class Broadcaster:
             subs.discard(q)
             if not subs:
                 del self._subs[task_id]
+        self._overflowed.discard(q)
         self._unregister_device_queue(device_id, q)
 
     def subscribe_events(
@@ -166,6 +176,7 @@ class Broadcaster:
                 try:
                     q.put_nowait(event)
                 except asyncio.QueueFull:
+                    self._overflowed.add(q)
                     logger.debug("dropping event for slow subscriber on task %s", task_id)
 
         envelope = (event_id, task_id, snapshot)
@@ -178,7 +189,14 @@ class Broadcaster:
                 try:
                     q.put_nowait(envelope)
                 except asyncio.QueueFull:
+                    self._overflowed.add(q)
                     logger.debug("dropping event %s for slow subscriber on %s", event_id, key)
+        if task_id != "*":
+            try:
+                from . import projects as _projects
+                _projects.invalidate_task_detail_cache(task_id)
+            except Exception:
+                pass
         return event_id
 
     def publish_topic(self, topic: str, payload: dict[str, Any], *, task_id: str = "*") -> str:
@@ -223,6 +241,11 @@ class Broadcaster:
 
     def close_task(self, task_id: str) -> None:
         """Signal all subscribers for a task that the stream is done."""
+        try:
+            from . import projects as _projects
+            _projects.invalidate_task_detail_cache(task_id)
+        except Exception:
+            pass
         subs = self._subs.pop(task_id, None)
         if subs:
             for q in subs:
