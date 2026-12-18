@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ArrowLeft, ChevronRight, Columns2, Layers, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
+import { Archive, ArrowLeft, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -19,6 +19,12 @@ import {
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
+import {
+  LiveWorkerPanel,
+  LiveWorkerReviewToggle,
+  liveWorkerStateDotClass,
+  liveWorkerStateLabel,
+} from "@/components/live-worker-panel";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
@@ -48,6 +54,7 @@ import { WorkControls, type WorkControlResult } from "@/components/work-controls
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
 import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
+import { listLiveWorkers, stopLiveWorker, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
@@ -297,6 +304,16 @@ function WorkPageContent({
   const [archivingSession, setArchivingSession] = useState(false);
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
+  const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
+  const [liveWorkersCoordinatorMode, setLiveWorkersCoordinatorMode] = useState<"employee" | "planner" | null>(null);
+  const [liveWorkersReviewEnabled, setLiveWorkersReviewEnabled] = useState(false);
+  const [liveWorkersGlobalReviewEnabled, setLiveWorkersGlobalReviewEnabled] = useState(false);
+  const [selectedLiveWorkerId, setSelectedLiveWorkerId] = useState<string | null>(null);
+  const [liveWorkersRefreshToken, setLiveWorkersRefreshToken] = useState(0);
+  const [releasingIdleWorkers, setReleasingIdleWorkers] = useState(false);
+  const [liveWorkersNotice, setLiveWorkersNotice] = useState<string | null>(null);
+  const [liveWorkersError, setLiveWorkersError] = useState<string | null>(null);
+  const pendingLiveWorkerRef = useRef<{ taskId: string; worker: LiveWorkerSummary } | null>(null);
   const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | WorkSplitInspectorTab>("conversation");
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitTab, setSplitTab] = useState<WorkSplitInspectorTab>("files");
@@ -435,6 +452,21 @@ function WorkPageContent({
     setTaskArtifacts([]);
     setFocusedTaskArtifact(null);
     setTerminalOpen(false);
+    const pending = pendingLiveWorkerRef.current;
+    if (pending && pending.taskId === taskId) {
+      pendingLiveWorkerRef.current = null;
+      setSelectedLiveWorkerId(pending.worker.dispatch_id);
+      setLiveWorkers([pending.worker]);
+      setLiveWorkersCoordinatorMode("employee");
+    } else {
+      setSelectedLiveWorkerId(null);
+      setLiveWorkers([]);
+      setLiveWorkersCoordinatorMode(null);
+      setLiveWorkersReviewEnabled(false);
+      setLiveWorkersGlobalReviewEnabled(false);
+    }
+    setLiveWorkersNotice(null);
+    setLiveWorkersError(null);
   }, [taskId]);
   useEffect(() => {
     setManagerArtifacts([]);
@@ -661,6 +693,32 @@ function WorkPageContent({
     return () => { live = false; ctrl.abort(); };
   }, [taskId]);
 
+  const shouldLoadLiveWorkers = Boolean(
+    taskId && (selected?.coordinator_mode === "employee" || selectedLiveWorkerId !== null),
+  );
+  useEffect(() => {
+    if (!shouldLoadLiveWorkers || !taskId) return;
+    const ctrl = new AbortController();
+    let live = true;
+    listLiveWorkers(taskId, ctrl.signal).then((res) => {
+      if (!live || ctrl.signal.aborted) return;
+      setLiveWorkers(res.workers);
+      setLiveWorkersCoordinatorMode(res.coordinator_mode);
+      setLiveWorkersReviewEnabled(res.review_enabled === true);
+      setLiveWorkersGlobalReviewEnabled(res.global_review_enabled === true);
+      setLiveWorkersError(null);
+      setSelectedLiveWorkerId((current) =>
+        current && res.workers.length > 0 && !res.workers.some((w) => w.dispatch_id === current)
+          ? null
+          : current,
+      );
+    }).catch((err: unknown) => {
+      if (!live || ctrl.signal.aborted) return;
+      setLiveWorkersError(errorText(err));
+    });
+    return () => { live = false; ctrl.abort(); };
+  }, [taskId, shouldLoadLiveWorkers, liveWorkersRefreshToken]);
+
   const openTask = useCallback((id: string) => {
     onNavigate(`task/${encodeURIComponent(id)}`);
   }, [onNavigate]);
@@ -748,12 +806,12 @@ function WorkPageContent({
     setRestoringSession(true);
     setSessionActionError(null);
     try {
-      const ok = await restoreOperatorSession(sid);
+      const ok = await restoreOperatorSession(sid, activeManagerId);
       if (ok) bumpSessions();
     } finally {
       setRestoringSession(false);
     }
-  }, [restoringSession, bumpSessions]);
+  }, [restoringSession, activeManagerId, bumpSessions]);
   const handleArchiveHeaderSession = useCallback(async (sid: string) => {
     if (archivingSession || !sid) return;
     setArchivingSession(true);
@@ -917,12 +975,76 @@ function WorkPageContent({
   const enabledRoster = managerRoster.filter((m) => m.enabled);
   const currentSessionMeta = activeSessions.find((s) => s.sessionId === activeManagerSessionId);
   const currentManagerSessionId = activeManagerSessionId || currentSessionMeta?.sessionId || "";
+  const bumpLiveWorkers = useCallback(() => {
+    setLiveWorkersRefreshToken((n) => n + 1);
+  }, []);
+  const handleSelectLiveWorker = useCallback((targetTaskId: string, worker: LiveWorkerSummary) => {
+    if (targetTaskId === taskId) {
+      setSelectedLiveWorkerId(worker.dispatch_id);
+      setLiveWorkers((prev) =>
+        prev.some((w) => w.dispatch_id === worker.dispatch_id) ? prev : [...prev, worker],
+      );
+      if (!splitOpen && taskCenterTab !== "conversation") {
+        setTaskCenterTab("conversation");
+      }
+      return;
+    }
+    pendingLiveWorkerRef.current = { taskId: targetTaskId, worker };
+    openTask(targetTaskId);
+  }, [taskId, splitOpen, taskCenterTab, openTask]);
+  const handleReviewChanged = useCallback((res: SetLiveWorkerReviewResponse) => {
+    setLiveWorkersReviewEnabled(res.review_enabled);
+    setLiveWorkersGlobalReviewEnabled(res.global_review_enabled);
+    setLiveWorkersRefreshToken((n) => n + 1);
+  }, []);
+  const handleReleaseIdleWorkers = useCallback(async () => {
+    if (!taskId || releasingIdleWorkers) return;
+    const idleWorkers = liveWorkers.filter((w) => w.state === "idle");
+    if (idleWorkers.length === 0) return;
+    setReleasingIdleWorkers(true);
+    setLiveWorkersError(null);
+    setLiveWorkersNotice(null);
+    try {
+      const results = await Promise.allSettled(
+        idleWorkers.map((w) =>
+          stopLiveWorker({ task_id: taskId, dispatch_id: w.dispatch_id, action: "release" }),
+        ),
+      );
+      const releasedCount = results.filter((r) => r.status === "fulfilled").length;
+      const failedCount = results.length - releasedCount;
+      if (releasedCount > 0) {
+        setLiveWorkersNotice(
+          tx(
+            `已释放 ${releasedCount} 个空闲席位。`,
+            `Released ${releasedCount} idle worker${releasedCount === 1 ? "" : "s"}.`,
+          ),
+        );
+      }
+      if (failedCount > 0) {
+        setLiveWorkersError(
+          tx(
+            `有 ${failedCount} 个席位释放失败，请重试。`,
+            `Failed to release ${failedCount} worker${failedCount === 1 ? "" : "s"}.`,
+          ),
+        );
+      }
+      setLiveWorkersRefreshToken((n) => n + 1);
+    } finally {
+      setReleasingIdleWorkers(false);
+    }
+  }, [taskId, releasingIdleWorkers, liveWorkers, tx]);
+
   const canArchiveCurrentSession = Boolean(
     activeManagerId === "manager" && currentManagerSessionId && currentSessionMeta?.state !== "archived",
   );
   const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
   const plannerAgent = taskAgents.find((t) => t.kind === "planner");
   const selectedStepAgent = selectedTaskAgentId ? stepAgents.find((t) => t.id === selectedTaskAgentId) : undefined;
+  const isEmployeeMode = selected?.coordinator_mode === "employee" || liveWorkersCoordinatorMode === "employee";
+  const selectedLiveWorker = selectedLiveWorkerId
+    ? liveWorkers.find((w) => w.dispatch_id === selectedLiveWorkerId) ?? null
+    : null;
+  const idleLiveWorkerCount = liveWorkers.filter((w) => w.state === "idle").length;
   const rootPx = rootRem();
   // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
   const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
@@ -1113,17 +1235,21 @@ function WorkPageContent({
       ? formatUsd(selected.cost.cost_usd)
       : null;
 
+    const hideEmptyLegacySteps = isEmployeeMode && steps.length === 0;
+
     return (
       <div className="divide-y divide-border/60">
-        <WorkCollapsibleSection
-          id="detail-steps"
-          title={tx("执行步骤", "Steps")}
-          summary={stepsSummary}
-          defaultOpen={isActiveTask(selected) || steps.length > 0}
-          className="border-b-0"
-        >
-          <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
-        </WorkCollapsibleSection>
+        {!hideEmptyLegacySteps && (
+          <WorkCollapsibleSection
+            id="detail-steps"
+            title={tx("执行步骤", "Steps")}
+            summary={stepsSummary}
+            defaultOpen={isActiveTask(selected) || steps.length > 0}
+            className="border-b-0"
+          >
+            <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
+          </WorkCollapsibleSection>
+        )}
 
         <WorkCollapsibleSection
           id="detail-gates"
@@ -1262,9 +1388,11 @@ function WorkPageContent({
           sessionRefreshToken={sessionRefreshToken}
           taskRefreshToken={taskRefreshToken}
           preferredProjectId={preferredProjectId}
+          selectedLiveWorkerDispatchId={selectedLiveWorkerId}
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
+          onSelectLiveWorker={handleSelectLiveWorker}
           onOpenProject={openProject}
           onOpenGates={openGatesInWork}
           onCollapseLeft={listInFlow ? () => collapseLeft(true) : undefined}
@@ -1348,7 +1476,7 @@ function WorkPageContent({
                       <span className="shrink-0 text-[10px] opacity-75">{channelBadgeLabel(currentSessionMeta.channel, locale)}</span>
                     </span>
                   )}
-                  {currentSessionMeta?.state === "archived" && activeManagerId === "manager" && (
+                  {currentSessionMeta?.state === "archived" && (
                     <Button
                       type="button"
                       variant="outline"
@@ -1807,6 +1935,119 @@ function WorkPageContent({
                     </div>
                   )}
                 </div>
+                {(isEmployeeMode || liveWorkers.length > 0) && (splitOpen || taskCenterTab === "conversation") && (
+                  <div
+                    data-live-workers-strip=""
+                    aria-label={tx("活 Worker 席位", "Live Worker seats")}
+                    className="flex flex-wrap items-center gap-1.5 pt-1"
+                  >
+                    {selectedLiveWorker && (
+                      <button
+                        type="button"
+                        data-live-worker-back-thread=""
+                        onClick={() => setSelectedLiveWorkerId(null)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-muted/45 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <ArrowLeft className="h-3 w-3" aria-hidden="true" />
+                        <span>{tx("主对话", "Main thread")}</span>
+                      </button>
+                    )}
+                    {liveWorkers.map((worker) => {
+                      const activeSeat = selectedLiveWorker?.dispatch_id === worker.dispatch_id;
+                      const pillStatus =
+                        worker.role_kind === "review" && worker.review_mode === "async"
+                          ? tx("异步跟审", "Async Shadow")
+                          : liveWorkerStateLabel(worker.state, locale);
+                      return (
+                        <button
+                          key={worker.dispatch_id}
+                          type="button"
+                          data-live-worker-pill={worker.seat_key}
+                          aria-pressed={activeSeat}
+                          onClick={() =>
+                            setSelectedLiveWorkerId((prev) =>
+                              prev === worker.dispatch_id ? null : worker.dispatch_id,
+                            )
+                          }
+                          className={cn(
+                            "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                            activeSeat
+                              ? "border-primary/40 bg-primary/12 text-primary"
+                              : "border-border/70 bg-card/60 text-foreground/85 hover:bg-accent hover:text-foreground",
+                          )}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn("h-1.5 w-1.5 shrink-0 rounded-full", liveWorkerStateDotClass(worker.state))}
+                          />
+                          <Cpu className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
+                          <span className="font-mono">{worker.seat_key}</span>
+                          <span aria-hidden="true" className="text-muted-foreground">·</span>
+                          <span className="text-muted-foreground">{pillStatus}</span>
+                        </button>
+                      );
+                    })}
+                    <LiveWorkerReviewToggle
+                      taskId={taskId}
+                      reviewEnabled={liveWorkersReviewEnabled}
+                      globalReviewEnabled={liveWorkersGlobalReviewEnabled}
+                      onReviewChanged={handleReviewChanged}
+                      onNotice={setLiveWorkersNotice}
+                      onError={setLiveWorkersError}
+                    />
+                    {idleLiveWorkerCount > 0 && (
+                      <button
+                        type="button"
+                        data-release-idle-workers=""
+                        disabled={releasingIdleWorkers}
+                        onClick={() => void handleReleaseIdleWorkers()}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-background px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-destructive disabled:opacity-45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <OctagonX className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          {tx(
+                            `释放空闲 (${idleLiveWorkerCount})`,
+                            `Release idle (${idleLiveWorkerCount})`,
+                          )}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+                {liveWorkersError && (
+                  <div
+                    role="alert"
+                    data-live-workers-error=""
+                    className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-xs text-destructive"
+                  >
+                    <span className="[overflow-wrap:anywhere]">{liveWorkersError}</span>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭错误", "Dismiss error")}
+                      onClick={() => setLiveWorkersError(null)}
+                      className="rounded p-0.5 hover:bg-destructive/15"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+                {liveWorkersNotice && (
+                  <div
+                    role="status"
+                    data-live-workers-notice=""
+                    className="flex items-center justify-between gap-2 rounded-md border border-primary/25 bg-primary/10 px-2.5 py-1 text-xs text-foreground"
+                  >
+                    <span className="[overflow-wrap:anywhere]">{liveWorkersNotice}</span>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭提示", "Dismiss notice")}
+                      onClick={() => setLiveWorkersNotice(null)}
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
                 {stepAgents.length > 0 && (splitOpen || taskCenterTab === "conversation") && (
                   <div role="tablist" aria-label={tx("任务智能体会话", "Task agent sessions")} className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pt-0.5 [scrollbar-width:thin]">
                     <button
@@ -1844,7 +2085,23 @@ function WorkPageContent({
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 max-h-[36dvh] overflow-y-auto empty:hidden border-b border-border px-4" />
                 {(() => {
-                  const conversationPane = selectedStepAgent ? (
+                  const conversationPane = selectedLiveWorker ? (
+                    <LiveWorkerPanel
+                      key={selectedLiveWorker.dispatch_id}
+                      taskId={taskId}
+                      worker={selectedLiveWorker}
+                      reviewEnabled={liveWorkersReviewEnabled}
+                      globalReviewEnabled={liveWorkersGlobalReviewEnabled}
+                      onReviewChanged={handleReviewChanged}
+                      onBack={() => setSelectedLiveWorkerId(null)}
+                      onWorkerUpdated={(updated) => {
+                        setLiveWorkers((prev) =>
+                          prev.map((w) => (w.dispatch_id === updated.dispatch_id ? updated : w)),
+                        );
+                      }}
+                      onWorkersChanged={bumpLiveWorkers}
+                    />
+                  ) : selectedStepAgent ? (
                     <WorkAgentTranscript
                       taskId={taskId}
                       agent={selectedStepAgent}

@@ -373,6 +373,8 @@ export interface TaskInfo {
   /** The Manager the task belongs to ("manager" is the default one) and its name (null if gone). */
   manager_id?: string;
   manager_name?: string | null;
+  /** Coordinator mode: "employee" (Live Worker workbench) or "planner" (legacy step DAG). */
+  coordinator_mode?: "employee" | "planner" | string | null;
   continues_schedule_session: boolean;
   /** Required checks whose current evidence failed. Present only on an attention row, and only when one did. */
   failed_checks?: string[];

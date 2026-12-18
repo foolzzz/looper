@@ -5,7 +5,9 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cpu,
   FolderInput,
+  Loader2,
   MessageSquare,
   Pencil,
   Plus,
@@ -15,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { ImportSessionDialog } from "@/components/import-session-dialog";
+import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import { isPlainClick } from "@/components/work-row";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -23,11 +26,13 @@ import {
   fetchManagers,
   type ChatSession,
 } from "@/lib/api";
+import { listLiveWorkers, type LiveWorkerSummary } from "@/lib/api-live-workers";
 import { OPEN_IMPORT_SESSION_EVENT } from "@/lib/api-session-import";
 import { useWorkLocale } from "@/lib/i18n";
+import { errorText } from "@/lib/use-action";
 import { newManagerSessionId } from "@/lib/use-work-manager-conversation";
 import { callV1, V1Error } from "@/lib/v1";
-import { FIND_UNAVAILABLE, formatWhen, type WorkSelection } from "@/lib/work";
+import { FIND_UNAVAILABLE, formatWhen, workStatusLabel, type WorkSelection } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -76,6 +81,19 @@ export interface UnifiedManagerSession {
   resident: boolean;
 }
 
+export interface UnifiedTaskSession {
+  key: string;
+  taskId: string;
+  managerId: string;
+  title: string;
+  taskStatus: string | null;
+  coordinatorMode: string | null;
+  activeWorkerCount: number;
+  totalWorkerCount: number;
+  resident: boolean;
+  lastActivityAt: string | null;
+}
+
 interface ManagerSessionsListResponse {
   sessions?: {
     key: string;
@@ -86,6 +104,11 @@ interface ManagerSessionsListResponse {
     session_id?: string;
     state?: "active" | "archived";
     created_at?: string;
+    task_id?: string;
+    task_status?: string | null;
+    coordinator_mode?: string | null;
+    active_worker_count?: number;
+    total_worker_count?: number;
   }[];
 }
 
@@ -157,10 +180,18 @@ function summarizeSessionTitle(session: ChatSession, namedTitle?: string | null)
   return `会话 ${session.session_id.slice(-6)}`;
 }
 
-export async function fetchUnifiedManagerSessions(
+function extractTaskSessionId(row: NonNullable<ManagerSessionsListResponse["sessions"]>[number]): string {
+  if (typeof row.task_id === "string" && row.task_id.trim()) return row.task_id.trim();
+  const keyMatch = /^task:[^:]+:(.+)$/.exec(row.key || "");
+  if (keyMatch?.[1]) return keyMatch[1].trim();
+  if (typeof row.session_id === "string" && row.session_id.trim()) return row.session_id.trim();
+  return "";
+}
+
+export async function fetchManagerSessionBundle(
   managerId = "manager",
   signal?: AbortSignal,
-): Promise<UnifiedManagerSession[]> {
+): Promise<{ sessions: UnifiedManagerSession[]; taskSessions: UnifiedTaskSession[] }> {
   const [chatRes, runtimeRes, managersRes, targetsRes] = await Promise.allSettled([
     fetchChatSessions(managerId, signal),
     callV1<ManagerSessionsListResponse>(
@@ -179,6 +210,7 @@ export async function fetchUnifiedManagerSessions(
       : [];
 
   const operatorMeta = new Map<string, { name: string; state: "active" | "archived"; resident: boolean; lastActiveAt: string | null }>();
+  const taskSessionsById = new Map<string, UnifiedTaskSession>();
   for (const row of runtimeSessions) {
     if (row.kind === "operator" && row.session_id) {
       operatorMeta.set(row.session_id, {
@@ -186,6 +218,21 @@ export async function fetchUnifiedManagerSessions(
         state: row.state === "archived" ? "archived" : "active",
         resident: row.resident === true,
         lastActiveAt: row.last_active_at ?? row.created_at ?? null,
+      });
+    } else if (row.kind === "task") {
+      const taskId = extractTaskSessionId(row);
+      if (!taskId) continue;
+      taskSessionsById.set(taskId, {
+        key: row.key,
+        taskId,
+        managerId,
+        title: row.name?.trim() || taskId,
+        taskStatus: row.task_status ?? null,
+        coordinatorMode: row.coordinator_mode ?? null,
+        activeWorkerCount: typeof row.active_worker_count === "number" ? row.active_worker_count : 0,
+        totalWorkerCount: typeof row.total_worker_count === "number" ? row.total_worker_count : 0,
+        resident: row.resident === true,
+        lastActivityAt: row.last_active_at ?? row.created_at ?? null,
       });
     }
   }
@@ -275,11 +322,27 @@ export async function fetchUnifiedManagerSessions(
     }
   }
 
-  return [...merged.values()].sort((a, b) => {
+  const sessions = [...merged.values()].sort((a, b) => {
     const ta = a.lastActivityAt ? Date.parse(a.lastActivityAt) || 0 : 0;
     const tb = b.lastActivityAt ? Date.parse(b.lastActivityAt) || 0 : 0;
     return tb - ta;
   });
+
+  const taskSessions = [...taskSessionsById.values()].sort((a, b) => {
+    const ta = a.lastActivityAt ? Date.parse(a.lastActivityAt) || 0 : 0;
+    const tb = b.lastActivityAt ? Date.parse(b.lastActivityAt) || 0 : 0;
+    return tb - ta;
+  });
+
+  return { sessions, taskSessions };
+}
+
+export async function fetchUnifiedManagerSessions(
+  managerId = "manager",
+  signal?: AbortSignal,
+): Promise<UnifiedManagerSession[]> {
+  const bundle = await fetchManagerSessionBundle(managerId, signal);
+  return bundle.sessions;
 }
 
 function defaultSessionName(): string {
@@ -288,25 +351,31 @@ function defaultSessionName(): string {
   return `会话 ${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
 }
 
+function managerSessionPayload<T extends Record<string, unknown>>(managerId: string, body: T): T & { manager_id?: string } {
+  return managerId === "manager" ? body : { manager_id: managerId, ...body };
+}
+
 export async function createNewAgentSession(managerId = "manager"): Promise<string> {
-  if (managerId === "manager") {
-    try {
-      const res = await callV1<{ session_id?: string }>("/api/v1/manager_sessions/create", {
-        name: defaultSessionName(),
-      });
-      if (res && !("status" in res) && typeof res.session_id === "string" && res.session_id) {
-        return res.session_id;
-      }
-    } catch {
-      // Fall back to a lightweight web thread id if operator_sessions is unavailable or at cap.
+  try {
+    const res = await callV1<{ session_id?: string }>(
+      "/api/v1/manager_sessions/create",
+      managerSessionPayload(managerId, { name: defaultSessionName() }),
+    );
+    if (res && !("status" in res) && typeof res.session_id === "string" && res.session_id) {
+      return res.session_id;
     }
+  } catch {
+    // Fall back to a lightweight web thread id if operator_sessions is unavailable or at cap.
   }
   return newManagerSessionId();
 }
 
-export async function restoreOperatorSession(sessionId: string): Promise<boolean> {
+export async function restoreOperatorSession(sessionId: string, managerId = "manager"): Promise<boolean> {
   try {
-    const res = await callV1<{ state?: string }>("/api/v1/manager_sessions/restore", { session_id: sessionId });
+    const res = await callV1<{ state?: string }>(
+      "/api/v1/manager_sessions/restore",
+      managerSessionPayload(managerId, { session_id: sessionId }),
+    );
     return Boolean(res && !("status" in res) && res.state === "active");
   } catch {
     return false;
@@ -314,7 +383,7 @@ export async function restoreOperatorSession(sessionId: string): Promise<boolean
 }
 
 function usesNamedOperatorApi(item: UnifiedManagerSession): boolean {
-  return item.isNamedOperator && item.originManagerId === "manager";
+  return item.isNamedOperator;
 }
 
 function formatSessionRenameError(err: unknown): string {
@@ -350,10 +419,13 @@ export async function renameUnifiedSession(
   }
   try {
     if (usesNamedOperatorApi(item)) {
-      const res = await callV1<{ name?: string }>("/api/v1/manager_sessions/rename", {
-        session_id: item.sessionId,
-        name: trimmed,
-      });
+      const res = await callV1<{ name?: string }>(
+        "/api/v1/manager_sessions/rename",
+        managerSessionPayload(item.originManagerId, {
+          session_id: item.sessionId,
+          name: trimmed,
+        }),
+      );
       if (res && !("status" in res)) {
         return { ok: true, title: res.name?.trim() || trimmed };
       }
@@ -375,9 +447,12 @@ export async function renameUnifiedSession(
 export async function archiveUnifiedSession(item: UnifiedManagerSession): Promise<boolean> {
   try {
     if (usesNamedOperatorApi(item)) {
-      const res = await callV1<{ state?: string }>("/api/v1/manager_sessions/archive", {
-        session_id: item.sessionId,
-      });
+      const res = await callV1<{ state?: string }>(
+        "/api/v1/manager_sessions/archive",
+        managerSessionPayload(item.originManagerId, {
+          session_id: item.sessionId,
+        }),
+      );
       return Boolean(res && !("status" in res) && res.state === "archived");
     }
     const res = await callV1<{ state?: string }>("/api/v1/operator_chat/update_session", {
@@ -393,9 +468,12 @@ export async function archiveUnifiedSession(item: UnifiedManagerSession): Promis
 export async function restoreUnifiedSession(item: UnifiedManagerSession): Promise<boolean> {
   try {
     if (usesNamedOperatorApi(item)) {
-      const res = await callV1<{ state?: string }>("/api/v1/manager_sessions/restore", {
-        session_id: item.sessionId,
-      });
+      const res = await callV1<{ state?: string }>(
+        "/api/v1/manager_sessions/restore",
+        managerSessionPayload(item.originManagerId, {
+          session_id: item.sessionId,
+        }),
+      );
       return Boolean(res && !("status" in res) && res.state === "active");
     }
     const res = await callV1<{ state?: string }>("/api/v1/operator_chat/update_session", {
@@ -412,6 +490,35 @@ function sessionRowKey(item: Pick<UnifiedManagerSession, "originManagerId" | "se
   return `${item.originManagerId}:${item.sessionId}`;
 }
 
+interface TaskWorkersEntry {
+  loading: boolean;
+  loaded: boolean;
+  workers: LiveWorkerSummary[];
+  error: string | null;
+}
+
+function taskSessionStatusDotClass(status: string | null): string {
+  switch (status) {
+    case "running":
+    case "executing":
+    case "planning":
+    case "assigned":
+    case "verifying":
+      return "bg-primary";
+    case "waiting_user":
+    case "awaiting_budget":
+    case "waiting":
+    case "pending":
+      return "bg-warning";
+    case "completed":
+      return "bg-success";
+    case "failed":
+      return "bg-destructive";
+    default:
+      return "bg-muted-foreground/70";
+  }
+}
+
 export function WorkAgentSessions({
   selection,
   activeManagerSessionId,
@@ -419,9 +526,12 @@ export function WorkAgentSessions({
   refreshToken = 0,
   finderAvailable,
   newSessionButtonRef,
+  selectedLiveWorkerDispatchId = null,
   onFind,
   onOpenManager,
+  onOpenTask,
   onSelectSession,
+  onSelectLiveWorker,
   onBeforeNavigate,
 }: {
   selection: WorkSelection;
@@ -430,18 +540,27 @@ export function WorkAgentSessions({
   refreshToken?: number;
   finderAvailable?: boolean;
   newSessionButtonRef?: RefObject<HTMLButtonElement | null>;
+  selectedLiveWorkerDispatchId?: string | null;
   onFind?: () => void;
   onOpenManager: (managerId?: string) => void;
+  onOpenTask?: (taskId: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
+  onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
   onBeforeNavigate?: () => void;
 }) {
   const { locale, tx } = useWorkLocale();
   const selectedSessionId = selection.kind === "manager" ? (selection.sessionId || activeManagerSessionId || "") : "";
   const selectedManagerId = selection.kind === "manager" ? (selection.managerId || "manager") : "";
+  const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
   const [roster, setRoster] = useState<ManagerRosterItem[]>([]);
   const [employeeName, setEmployeeName] = useState<string>(DEFAULT_DIGITAL_EMPLOYEE_NAME);
   const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
   const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
+  const [taskSessions, setTaskSessions] = useState<UnifiedTaskSession[]>([]);
+  const [backOfficeSessions, setBackOfficeSessions] = useState<UnifiedManagerSession[]>([]);
+  const [backOfficeTaskSessions, setBackOfficeTaskSessions] = useState<UnifiedTaskSession[]>([]);
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [taskWorkers, setTaskWorkers] = useState<Record<string, TaskWorkersEntry>>({});
   const [creating, setCreating] = useState<boolean>(false);
   const [importOpen, setImportOpen] = useState<boolean>(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -473,10 +592,32 @@ export function WorkAgentSessions({
     return () => { live = false; ctrl.abort(); };
   }, [refreshToken]);
 
+  const backOfficeEmployees = roster.filter((m) => m.id !== "manager" && m.enabled);
+  const activeEmployeeId =
+    selection.kind === "manager"
+    && selectedManagerId
+    && backOfficeEmployees.some((m) => m.id === selectedManagerId)
+      ? selectedManagerId
+      : "manager";
+
   const loadSessions = useCallback((signal?: AbortSignal) => {
-    fetchUnifiedManagerSessions("manager", signal).then((rows) => {
+    fetchManagerSessionBundle("manager", signal).then((bundle) => {
       if (signal?.aborted) return;
-      setSessions(rows);
+      setSessions(bundle.sessions);
+      setTaskSessions(bundle.taskSessions);
+    }).catch(() => {});
+  }, []);
+
+  const loadBackOfficeSessions = useCallback((managerId: string, signal?: AbortSignal) => {
+    if (!managerId || managerId === "manager") {
+      setBackOfficeSessions([]);
+      setBackOfficeTaskSessions([]);
+      return;
+    }
+    fetchManagerSessionBundle(managerId, signal).then((bundle) => {
+      if (signal?.aborted) return;
+      setBackOfficeSessions(bundle.sessions);
+      setBackOfficeTaskSessions(bundle.taskSessions);
     }).catch(() => {});
   }, []);
 
@@ -485,6 +626,17 @@ export function WorkAgentSessions({
     loadSessions(ctrl.signal);
     return () => ctrl.abort();
   }, [refreshToken, loadSessions]);
+
+  useEffect(() => {
+    if (activeEmployeeId === "manager") {
+      setBackOfficeSessions([]);
+      setBackOfficeTaskSessions([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    loadBackOfficeSessions(activeEmployeeId, ctrl.signal);
+    return () => ctrl.abort();
+  }, [activeEmployeeId, refreshToken, loadBackOfficeSessions]);
 
   useEffect(() => {
     if (!editingKey) return;
@@ -497,23 +649,84 @@ export function WorkAgentSessions({
 
   const activeSessions = sessions.filter((s) => s.state !== "archived");
   const archivedSessions = sessions.filter((s) => s.state === "archived");
-  const backOfficeEmployees = roster.filter((m) => m.id !== "manager" && m.enabled);
+  const activeBackOfficeSessions = backOfficeSessions.filter((s) => s.state !== "archived");
   const displayEmployeeName =
     locale === "en" && employeeName === DEFAULT_DIGITAL_EMPLOYEE_NAME
       ? "Front-Desk Secretary"
       : employeeName;
 
-  const handleNewSession = async () => {
+  const refreshActiveBundles = useCallback(() => {
+    loadSessions();
+    if (activeEmployeeId !== "manager") {
+      loadBackOfficeSessions(activeEmployeeId);
+    }
+  }, [loadSessions, loadBackOfficeSessions, activeEmployeeId]);
+
+  const handleNewSession = async (targetManagerId = activeEmployeeId) => {
     if (creating) return;
     setCreating(true);
     try {
-      const nextId = await createNewAgentSession("manager");
+      const nextId = await createNewAgentSession(targetManagerId);
       onBeforeNavigate?.();
-      if (onSelectSession) onSelectSession("manager", nextId);
-      else onOpenManager("manager");
-      loadSessions();
+      if (onSelectSession) onSelectSession(targetManagerId, nextId);
+      else onOpenManager(targetManagerId);
+      refreshActiveBundles();
     } finally {
       setCreating(false);
+    }
+  };
+
+  const loadWorkersForTask = useCallback(async (taskId: string) => {
+    setTaskWorkers((prev) => ({
+      ...prev,
+      [taskId]: {
+        loading: true,
+        loaded: prev[taskId]?.loaded ?? false,
+        workers: prev[taskId]?.workers ?? [],
+        error: null,
+      },
+    }));
+    try {
+      const res = await listLiveWorkers(taskId);
+      setTaskWorkers((prev) => ({
+        ...prev,
+        [taskId]: {
+          loading: false,
+          loaded: true,
+          workers: res.workers,
+          error: null,
+        },
+      }));
+    } catch (err) {
+      setTaskWorkers((prev) => ({
+        ...prev,
+        [taskId]: {
+          loading: false,
+          loaded: false,
+          workers: prev[taskId]?.workers ?? [],
+          error: errorText(err),
+        },
+      }));
+    }
+  }, []);
+
+  const toggleTaskSessionExpand = (taskId: string) => {
+    const nextExpanded = !expandedTaskIds[taskId];
+    setExpandedTaskIds((prev) => ({ ...prev, [taskId]: nextExpanded }));
+    if (nextExpanded) {
+      const entry = taskWorkers[taskId];
+      if (!entry?.loaded && !entry?.loading) {
+        void loadWorkersForTask(taskId);
+      }
+    }
+  };
+
+  const navigateToTask = (taskId: string) => {
+    onBeforeNavigate?.();
+    if (onOpenTask) {
+      onOpenTask(taskId);
+    } else {
+      window.location.hash = `work/task/${encodeURIComponent(taskId)}`;
     }
   };
 
@@ -540,15 +753,16 @@ export function WorkAgentSessions({
         return;
       }
       const nextTitle = res.title || draftTitle.trim();
-      setSessions((prev) =>
+      const applyTitle = (prev: UnifiedManagerSession[]) =>
         prev.map((row) =>
           sessionRowKey(row) === sessionRowKey(item) ? { ...row, title: nextTitle } : row,
-        ),
-      );
+        );
+      setSessions(applyTitle);
+      setBackOfficeSessions(applyTitle);
       setEditingKey(null);
       setDraftTitle("");
       setRenameError(null);
-      loadSessions();
+      refreshActiveBundles();
     } finally {
       setSavingRename(false);
     }
@@ -562,11 +776,15 @@ export function WorkAgentSessions({
     try {
       const ok = await archiveUnifiedSession(item);
       if (!ok) return;
-      const remainingActive = activeSessions.filter((s) => sessionRowKey(s) !== rowKey);
-      setSessions((prev) =>
-        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "archived" } : row)),
-      );
-      loadSessions();
+      const sourceActive = item.originManagerId === activeEmployeeId && activeEmployeeId !== "manager"
+        ? activeBackOfficeSessions
+        : activeSessions;
+      const remainingActive = sourceActive.filter((s) => sessionRowKey(s) !== rowKey);
+      const applyArchived = (prev: UnifiedManagerSession[]) =>
+        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "archived" as const } : row));
+      setSessions(applyArchived);
+      setBackOfficeSessions(applyArchived);
+      refreshActiveBundles();
       const isCurrent =
         selection.kind === "manager"
         && selectedSessionId === item.sessionId
@@ -576,7 +794,7 @@ export function WorkAgentSessions({
         if (remainingActive.length > 0 && onSelectSession) {
           onSelectSession(remainingActive[0].originManagerId, remainingActive[0].sessionId);
         } else {
-          onOpenManager("manager");
+          onOpenManager(item.originManagerId === "manager" ? "manager" : item.originManagerId);
         }
       }
     } finally {
@@ -592,16 +810,198 @@ export function WorkAgentSessions({
     try {
       const ok = await restoreUnifiedSession(item);
       if (!ok) return;
-      setSessions((prev) =>
-        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "active" } : row)),
-      );
-      loadSessions();
+      const applyActive = (prev: UnifiedManagerSession[]) =>
+        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "active" as const } : row));
+      setSessions(applyActive);
+      setBackOfficeSessions(applyActive);
+      refreshActiveBundles();
       onBeforeNavigate?.();
       if (onSelectSession) onSelectSession(item.originManagerId, item.sessionId);
       else onOpenManager(item.originManagerId);
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const renderTaskSessionsGroup = (ownerManagerId: string, items: UnifiedTaskSession[]) => {
+    if (items.length === 0) return null;
+    return (
+      <div
+        data-task-sessions-group={ownerManagerId}
+        className="mt-1.5 border-t border-border/40 pt-1.5"
+      >
+        <div className="flex items-center justify-between px-2 pb-1 text-[10px] font-medium tracking-wide text-muted-foreground">
+          <span>{tx("任务会话", "Task Sessions")}</span>
+          <span className="tabular-nums">{items.length}</span>
+        </div>
+        <div className="space-y-0.5">
+          {items.map((ts) => {
+            const expanded = Boolean(expandedTaskIds[ts.taskId]);
+            const entry = taskWorkers[ts.taskId];
+            const isCurrentTask = selectedTaskId === ts.taskId;
+            const statusText = ts.taskStatus ? workStatusLabel(ts.taskStatus, locale) : "";
+            return (
+              <div key={ts.key} data-task-session-id={ts.taskId}>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-task-session-expand={ts.taskId}
+                    aria-expanded={expanded}
+                    aria-label={
+                      expanded
+                        ? tx(`收起任务 ${ts.title} 的活 Worker`, `Collapse live workers for ${ts.title}`)
+                        : tx(`展开任务 ${ts.title} 的活 Worker`, `Expand live workers for ${ts.title}`)
+                    }
+                    title={expanded ? tx("收起活 Worker", "Collapse live workers") : tx("展开活 Worker", "Expand live workers")}
+                    onClick={() => toggleTaskSessionExpand(ts.taskId)}
+                    className={cn(
+                      "flex h-6 w-5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-8",
+                      FOCUS,
+                    )}
+                  >
+                    {expanded ? (
+                      <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-task-session-select={ts.taskId}
+                    aria-current={isCurrentTask && !selectedLiveWorkerDispatchId ? "page" : undefined}
+                    onClick={() => navigateToTask(ts.taskId)}
+                    className={cn(
+                      "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-xs transition-colors pointer-coarse:min-h-11",
+                      FOCUS,
+                      isCurrentTask
+                        ? "bg-muted/80 font-medium text-foreground"
+                        : "text-foreground/85 hover:bg-accent/75",
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      title={statusText || undefined}
+                      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", taskSessionStatusDotClass(ts.taskStatus))}
+                    />
+                    <span className="min-w-0 flex-1 truncate" title={ts.title}>
+                      {ts.title}
+                    </span>
+                    {(ts.activeWorkerCount > 0 || ts.totalWorkerCount > 0) && (
+                      <span
+                        data-task-session-worker-count={ts.taskId}
+                        title={tx(
+                          `${ts.activeWorkerCount} 个活跃席位 / 共 ${ts.totalWorkerCount} 个`,
+                          `${ts.activeWorkerCount} active / ${ts.totalWorkerCount} total workers`,
+                        )}
+                        className={cn(
+                          "shrink-0 rounded px-1 py-0 text-[10px] font-medium tabular-nums",
+                          ts.activeWorkerCount > 0
+                            ? "bg-primary/15 text-primary"
+                            : "bg-muted/80 text-muted-foreground",
+                        )}
+                      >
+                        {ts.activeWorkerCount > 0
+                          ? tx(`${ts.activeWorkerCount} 活`, `${ts.activeWorkerCount} live`)
+                          : `${ts.totalWorkerCount}W`}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {expanded && (
+                  <div
+                    data-task-session-workers={ts.taskId}
+                    className="ml-2.5 mt-0.5 space-y-0.5 border-l border-border/55 pl-3"
+                  >
+                    {entry?.loading ? (
+                      <div className="flex items-center gap-1.5 px-1.5 py-1 text-[11px] text-muted-foreground">
+                        <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                        <span>{tx("加载活 Worker…", "Loading live workers…")}</span>
+                      </div>
+                    ) : entry?.error ? (
+                      <div
+                        role="alert"
+                        className="flex items-center justify-between gap-1 rounded px-1.5 py-1 text-[11px] text-destructive"
+                      >
+                        <span className="min-w-0 truncate">{entry.error}</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void loadWorkersForTask(ts.taskId)}
+                            className={cn("underline-offset-2 hover:underline", FOCUS)}
+                          >
+                            {tx("重试", "Retry")}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={tx("关闭错误", "Dismiss error")}
+                            onClick={() =>
+                              setTaskWorkers((prev) => ({
+                                ...prev,
+                                [ts.taskId]: { ...prev[ts.taskId], error: null },
+                              }))
+                            }
+                            className={cn("rounded p-0.5 hover:bg-accent", FOCUS)}
+                          >
+                            <X className="h-2.5 w-2.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : !entry?.workers || entry.workers.length === 0 ? (
+                      <p className="px-1.5 py-1 text-[11px] text-muted-foreground">
+                        {tx("暂无活 Worker 席位", "No live workers")}
+                      </p>
+                    ) : (
+                      entry.workers.map((worker) => {
+                        const isSelectedWorker = selectedLiveWorkerDispatchId === worker.dispatch_id;
+                        const roleHint =
+                          worker.role_kind === "review" && worker.review_mode === "async"
+                            ? tx("跟审", "Shadow")
+                            : liveWorkerStateLabel(worker.state, locale);
+                        return (
+                          <button
+                            key={worker.dispatch_id}
+                            type="button"
+                            data-live-worker-seat={worker.seat_key}
+                            data-live-worker-dispatch={worker.dispatch_id}
+                            aria-current={isSelectedWorker ? "true" : undefined}
+                            onClick={() => {
+                              onBeforeNavigate?.();
+                              if (onSelectLiveWorker) onSelectLiveWorker(ts.taskId, worker);
+                              else navigateToTask(ts.taskId);
+                            }}
+                            className={cn(
+                              "flex w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] transition-colors pointer-coarse:min-h-11",
+                              FOCUS,
+                              isSelectedWorker
+                                ? "bg-primary/12 font-medium text-primary"
+                                : "text-foreground/85 hover:bg-accent/70",
+                            )}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "h-1.5 w-1.5 shrink-0 rounded-full",
+                                liveWorkerStateDotClass(worker.state),
+                              )}
+                            />
+                            <Cpu className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
+                            <span className="min-w-0 flex-1 truncate font-mono">{worker.seat_key}</span>
+                            <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
+                              {roleHint}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   const isPrimarySelected =
@@ -884,6 +1284,8 @@ export function WorkAgentSessions({
           </div>
         )}
 
+        {renderTaskSessionsGroup("manager", taskSessions)}
+
         {archivedSessions.length > 0 && (
           <div className="mt-1.5 border-t border-border/40 pt-1">
             <button
@@ -929,33 +1331,62 @@ export function WorkAgentSessions({
               {backOfficeEmployees.map((emp) => {
                 const isSelected = selection.kind === "manager" && selectedManagerId === emp.id;
                 return (
-                  <button
-                    key={emp.id}
-                    type="button"
-                    data-backoffice-employee-id={emp.id}
-                    aria-current={isSelected ? "page" : undefined}
-                    onClick={() => {
-                      onBeforeNavigate?.();
-                      onOpenManager(emp.id);
-                    }}
-                    className={cn(
-                      "flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors pointer-coarse:min-h-11",
-                      FOCUS,
-                      isSelected
-                        ? "bg-muted/80 font-medium text-foreground"
-                        : "text-foreground/85 hover:bg-accent/75",
+                  <div key={emp.id}>
+                    <div className="group flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        data-backoffice-employee-id={emp.id}
+                        aria-current={isSelected ? "page" : undefined}
+                        onClick={() => {
+                          onBeforeNavigate?.();
+                          onOpenManager(emp.id);
+                        }}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors pointer-coarse:min-h-11",
+                          FOCUS,
+                          isSelected
+                            ? "bg-muted/80 font-medium text-foreground"
+                            : "text-foreground/85 hover:bg-accent/75",
+                        )}
+                      >
+                        <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <span className="min-w-0 flex-1 truncate">{emp.name}</span>
+                        {emp.busy && (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                            title={tx("处理中", "Busy")}
+                            aria-label={tx("处理中", "Busy")}
+                          />
+                        )}
+                      </button>
+                      {isSelected && (
+                        <button
+                          type="button"
+                          data-backoffice-new-session={emp.id}
+                          aria-label={tx(`为 ${emp.name} 新建会话`, `New session for ${emp.name}`)}
+                          title={tx(`为 ${emp.name} 新建会话`, `New session for ${emp.name}`)}
+                          disabled={creating}
+                          onClick={() => void handleNewSession(emp.id)}
+                          className={ROW_ACTION_BTN}
+                        >
+                          <Plus className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                    {isSelected && (activeBackOfficeSessions.length > 0 || backOfficeTaskSessions.length > 0) && (
+                      <div
+                        data-agent-sessions={emp.id}
+                        className="ml-2.5 mt-1 space-y-1 border-l border-border/55 pl-2"
+                      >
+                        {activeBackOfficeSessions.length > 0 && (
+                          <div className="space-y-0.5">
+                            {activeBackOfficeSessions.slice(0, 15).map((item) => renderSessionRow(item, false))}
+                          </div>
+                        )}
+                        {renderTaskSessionsGroup(emp.id, backOfficeTaskSessions)}
+                      </div>
                     )}
-                  >
-                    <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">{emp.name}</span>
-                    {emp.busy && (
-                      <span
-                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
-                        title={tx("处理中", "Busy")}
-                        aria-label={tx("处理中", "Busy")}
-                      />
-                    )}
-                  </button>
+                  </div>
                 );
               })}
             </div>
