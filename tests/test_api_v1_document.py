@@ -21,7 +21,7 @@ def test_operator_history_paging_is_closed_and_has_no_model_tool():
     assert operation.operator_only and operation.tool is None
     assert operation.request["additionalProperties"] is False
     assert operation.result["additionalProperties"] is False
-    assert set(operation.request["properties"]) == {"session_id", "manager", "before", "limit"}
+    assert set(operation.request["properties"]) == {"session_id", "manager", "before", "limit", "wire_diet"}
     assert set(operation.result["properties"]) == {"messages", "has_more", "next_before", "turn_state"}
     assert operation.result["required"] == ["messages", "has_more", "next_before"]
 

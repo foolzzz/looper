@@ -20,12 +20,15 @@ roles, and how many of its Workers or Reviewers run at once.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -1084,87 +1087,306 @@ async def task_readiness(task: dict[str, Any], *, compact: bool = False) -> list
     return waits
 
 
-async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
+_TASK_DETAIL_CACHE_TTL = 2.0
+_TASK_DETAIL_CACHE_MAX = 128
+# Bounded short-TTL LRU projection cache: task_id -> (expires_at, fingerprint, projected_dict)
+_task_detail_cache: OrderedDict[str, tuple[float, tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+
+# Single-roundtrip child-table watermark executed in parallel with get_task_with_steps() so the 2s
+# projection cache never returns stale data even when a child table (cost, gates, concurrency, room,
+# overrides, layers, workspaces, advisor) is mutated directly without bumping tasks.updated_at.
+_TASK_DETAIL_WATERMARK_SQL = """
+SELECT
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(sum(cost_usd), 0)
+            || ':' || count(finished_at) || ':' || count(*) FILTER (WHERE status = 'running')
+       FROM llm_records WHERE task_id = $1) AS llm_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM task_user_gates WHERE task_id = $1) AS gate_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(sum(post_attempts), 0)
+            || ':' || count(*) FILTER (WHERE post_state = 'sent')
+            || ':' || count(*) FILTER (WHERE post_state = 'failed')
+            || ':' || COALESCE(max(post_error), '')
+       FROM task_user_gate_messages WHERE task_id = $1) AS gate_msg_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM task_waits WHERE task_id = $1) AS wait_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+            || ':' || COALESCE(sum(max_concurrency), 0)
+       FROM agent_setting_layers) AS layer_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM agent_profiles) AS profile_sig,
+    (SELECT COALESCE(string_agg(role || '=' || profile_id, ',' ORDER BY role), '')
+       FROM task_profile_overrides WHERE task_id = $1) AS override_sig,
+    (SELECT COALESCE(string_agg(role || '=' || max_concurrency::text, ',' ORDER BY role), '')
+       FROM task_concurrency_limits WHERE task_id = $1) AS concurrency_sig,
+    (SELECT COALESCE(string_agg(role || '=' || system_prompt_mode, ',' ORDER BY role), '')
+       FROM task_system_prompt_modes WHERE task_id = $1) AS prompt_mode_sig,
+    (SELECT COALESCE(string_agg(COALESCE(step_id, '') || ':' || role || '=' || profile_id, ',' ORDER BY step_id NULLS FIRST, role), '')
+       FROM task_planner_profiles WHERE task_id = $1) AS planner_profile_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || count(*) FILTER (WHERE planner_pending)
+       FROM room_messages WHERE task_id = $1) AS room_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || count(*) FILTER (WHERE state = 'running')
+            || ':' || count(finished_at)
+       FROM room_consults WHERE task_id = $1) AS room_consult_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0)
+       FROM manager_actions WHERE task_id = $1) AS action_sig,
+    (SELECT count(*) || ':' || COALESCE(max(version), 0) || ':' || count(delivered_at)
+       FROM task_requirement_versions WHERE task_id = $1) AS req_sig,
+    (SELECT count(*) || ':' || COALESCE(max(spawn_id), 0) || ':' || count(advice)
+            || ':' || count(adopted_at) || ':' || count(unlocked_at)
+       FROM advisor_advice WHERE task_id = $1) AS advisor_sig,
+    (SELECT count(*) || ':' || COALESCE(max(version), 0)
+       FROM task_roles WHERE task_id = $1) AS role_sig,
+    (SELECT COALESCE(state, '') || ':' || COALESCE(result_commit, '') || ':' || COALESCE(removed_at::text, '')
+       FROM task_worktrees WHERE task_id = $1) AS worktree_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM step_workspaces WHERE task_id = $1) AS step_ws_sig,
+    (SELECT COALESCE(md5(row_to_json(p)::text), '') || ':' || COALESCE(md5(row_to_json(m)::text), '')
+            || ':' || COALESCE(t.delivery::text, '')
+       FROM tasks t
+       LEFT JOIN projects p ON p.id = t.project_id
+       LEFT JOIN managers m ON m.id = COALESCE(t.manager_id, 'manager')
+       WHERE t.id = $1) AS parent_sig,
+    (SELECT count(*) || ':' || COALESCE(max(failure_id), 0) || ':' || COALESCE(max(reminded_at)::text, '')
+       FROM step_holds WHERE task_id = $1) AS hold_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(max(state), '') || ':' || count(ended_at)
+       FROM task_network_pauses WHERE task_id = $1) AS net_pause_row_sig,
+    (SELECT COALESCE(value, '') FROM system_settings WHERE key = 'engine.network_pause.enabled') AS net_pause_sig
+"""
+
+
+async def _task_detail_watermark(task_id: str) -> tuple[Any, ...] | None:
+    """Fetch a single-roundtrip freshness watermark across all child tables read by ``task_detail``.
+
+    Returns ``("no_pool",)`` when no PG pool is initialized (mocked unit tests) so fingerprint-based
+    caching remains testable without a database, or ``None`` if a partial/migrating schema cannot
+    answer the query (which safely bypasses the cache).
+    """
+    try:
+        pool = db_connection.get_pool()
+    except db_connection.PoolNotInitializedError:
+        return ("no_pool",)
+    try:
+        row = await pool.fetchrow(_TASK_DETAIL_WATERMARK_SQL, task_id)
+    except Exception:
+        return None
+    return tuple(row.values()) if row is not None else None
+
+
+def invalidate_task_detail_cache(task_id: str | None = None) -> None:
+    """Drop cached ``task_detail`` projections for ``task_id`` (or all tasks when ``None`` / ``'*'``)."""
+    if task_id is None or task_id == "*":
+        _task_detail_cache.clear()
+        return
+    _task_detail_cache.pop(task_id, None)
+
+
+def _task_detail_fingerprint(raw: Mapping[str, Any]) -> tuple[Any, ...]:
+    steps = raw.get("steps") or ()
+    journal = raw.get("journal") or ()
+    step_sig = tuple(
+        (
+            s.get("id"),
+            s.get("status"),
+            s.get("updated_at"),
+            s.get("instruction"),
+            s.get("role_key"),
+            json.dumps(s.get("ready_when"), sort_keys=True, default=str) if s.get("ready_when") is not None else None,
+            json.dumps(s.get("accept_when"), sort_keys=True, default=str) if s.get("accept_when") is not None else None,
+            json.dumps(s.get("result"), sort_keys=True, default=str) if s.get("result") is not None else None,
+        )
+        for s in steps
+    )
+    return (
+        raw.get("status"),
+        raw.get("phase"),
+        raw.get("updated_at"),
+        raw.get("completed_at"),
+        raw.get("attempt_ended_at"),
+        raw.get("run_no"),
+        raw.get("requirement"),
+        raw.get("title"),
+        raw.get("result_summary"),
+        raw.get("error"),
+        raw.get("fail_kind"),
+        raw.get("work_dir"),
+        raw.get("project_id"),
+        raw.get("manager_id"),
+        raw.get("advisor_profile_state"),
+        raw.get("advisor_profile_id"),
+        raw.get("advisor_profile_code"),
+        raw.get("advisor_profile_reason"),
+        raw.get("advice_check_profile_id"),
+        raw.get("budget_usd"),
+        raw.get("task_budget_usd"),
+        raw.get("coordinator_mode"),
+        json.dumps(raw.get("config"), sort_keys=True, default=str) if raw.get("config") is not None else None,
+        json.dumps(raw.get("process_record"), sort_keys=True, default=str) if raw.get("process_record") is not None else None,
+        len(journal),
+        sum(1 for entry in journal if entry.get("delivered_at") is not None),
+        journal[-1].get("created_at") if journal else None,
+        step_sig,
+    )
+
+
+async def _const(value: Any) -> Any:
+    return value
+
+
+async def task_detail(task_id: str, *, compact: bool = False, use_cache: bool = True) -> dict[str, Any]:
     """A task's detail for the console, or its compact Manager view with the same tool contract."""
-    raw = await db_tasks.get_task_with_steps(task_id)
+    if compact:
+        raw = await db_tasks.get_task_with_steps(task_id)
+        if raw is None:
+            raise RequestError(HTTP_404, "task not found")
+        costs, agents, waits = await asyncio.gather(
+            db_llm_records.task_costs([task_id]),
+            agents_view(raw),
+            task_readiness(raw, compact=True),
+        )
+        return await _compact_task_detail(raw, cost=costs.get(task_id), agents=agents, waits=waits)
+
+    if use_cache:
+        raw, watermark = await asyncio.gather(
+            db_tasks.get_task_with_steps(task_id),
+            _task_detail_watermark(task_id),
+        )
+    else:
+        raw = await db_tasks.get_task_with_steps(task_id)
+        watermark = None
     if raw is None:
         raise RequestError(HTTP_404, "task not found")
-    cost = (await db_llm_records.task_costs([task_id])).get(task_id)
-    agents = await agents_view(raw)
-    waits = await task_readiness(raw, compact=compact)
-    if compact:
-        return await _compact_task_detail(raw, cost=cost, agents=agents, waits=waits)
+
+    from . import admission
+
+    fingerprint = (_task_detail_fingerprint(raw), watermark) if (use_cache and watermark is not None) else None
+    if use_cache and fingerprint is not None:
+        entry = _task_detail_cache.get(task_id)
+        now_mono = time.monotonic()
+        if entry is not None:
+            expires_at, cached_fp, cached_view = entry
+            if now_mono <= expires_at and cached_fp == fingerprint:
+                _task_detail_cache.move_to_end(task_id)
+                result = copy.deepcopy(cached_view)
+                # In-memory usage_hold can toggle without touching PG; always overlay fresh state.
+                usage_hold = admission.task_hold(task_id)
+                if usage_hold is not None:
+                    result["usage_hold"] = usage_hold.view()
+                else:
+                    result.pop("usage_hold", None)
+                return result
+            _task_detail_cache.pop(task_id, None)
 
     from ..db import api_clients as db_api_clients, managers as db_managers
     from ..db.agent_setting_layers import profile_overrides
+    from ..db.advisor_advice import consults_view, summary_line
     from ..db.llm_records import list_task_runs
     from ..db.manager_actions import for_task as manager_actions
     from ..db.task_changes import requirement_versions
-    from . import gate_service, profile_registry
+    from ..db import network_pauses, task_delivery as db_task_delivery
+    from . import gate_service, network_pause_settings, profile_registry
+    from .delivery_state import DeliveryRecord, delivery_status_view
+    from .failure_handling import get_service
+    from .room import task_view as room_task_view
     from .task_roles import roles_view, run_roles
     from .tiers.journal import progress_notes
 
-    ran_as = run_roles(await list_task_runs([task_id]), raw.get("steps", []))
-    from ..db.advisor_advice import consults_view, summary_line
-
-    consults = await consults_view(task_id)
-    consult_line = await summary_line(task_id) if consults else None
-    overrides = await profile_overrides(task_id)
-    versions = await requirement_versions(task_id)
-    actions = await manager_actions(task_id)
-    owner = await db_managers.get_manager(raw.get("manager_id") or "manager", include_deleted=True)
+    steps = raw.get("steps", [])
     client_id = raw.get("client_id")
-    client_name = (await db_api_clients.names([client_id])).get(client_id) if client_id else None
-    roles = await roles_view(task_id, raw.get("steps", []))
-    gates = await gate_service.gates_view(task_id)
-    by_id = {step["id"]: step for step in raw.get("steps", []) if "id" in step}
+    failure_service = get_service()
+
+    async def _safe_room() -> Any:
+        try:
+            return await room_task_view(task_id, limit=1)
+        except Exception:
+            # The room's numbers are help on the page: without them, the task still shows.
+            logger.warning("cannot read the room of task %s", task_id, exc_info=True)
+            return None
+
+    async def _safe_delivery() -> Any:
+        try:
+            return await db_task_delivery.read_delivery(task_id)
+        except Exception:
+            logger.debug("cannot read delivery state for task %s", task_id, exc_info=True)
+            return None
+
+    # Batch 1: all independent read-only views depending only on the primary task row.
+    (
+        costs,
+        agents,
+        waits,
+        task_runs,
+        consults,
+        overrides,
+        versions,
+        actions,
+        owner,
+        client_names,
+        roles,
+        gates,
+        task_workspace,
+        room,
+        failure_holds,
+        net_pause_cfg,
+        raw_delivery,
+    ) = await asyncio.gather(
+        db_llm_records.task_costs([task_id]),
+        agents_view(raw),
+        task_readiness(raw, compact=False),
+        list_task_runs([task_id]),
+        consults_view(task_id),
+        profile_overrides(task_id),
+        requirement_versions(task_id),
+        manager_actions(task_id),
+        db_managers.get_manager(raw.get("manager_id") or "manager", include_deleted=True),
+        db_api_clients.names([client_id]) if client_id else _const({}),
+        roles_view(task_id, steps),
+        gate_service.gates_view(task_id),
+        task_workspace_view(raw),
+        _safe_room(),
+        failure_service.holds_view(task_id) if failure_service is not None else _const(None),
+        network_pause_settings.load(),
+        _safe_delivery(),
+    )
+
+    # Batch 2: reads that depend on Batch 1 results (consults, workspace mode, pause toggle, overrides).
+    consult_line, workspaces, current_pause, profile_override_views = await asyncio.gather(
+        summary_line(task_id) if consults else _const(None),
+        step_workspaces_view(task_id, steps, in_worktree=bool(task_workspace["worktree"])),
+        network_pauses.get_with_task(task_id) if net_pause_cfg.enabled else _const(None),
+        profile_registry.profile_views(overrides),
+    )
+
+    cost = costs.get(task_id)
+    ran_as = run_roles(task_runs, steps)
+    client_name = client_names.get(client_id) if client_id else None
+    by_id = {step["id"]: step for step in steps if "id" in step}
     for gate in gates:
         step = by_id.get(gate["step_id"], {})
         gate.update({key: step.get(key) for key in ("ready_when", "ready_state")})
-    task_workspace = await task_workspace_view(raw)
-    workspaces = await step_workspaces_view(task_id, raw.get("steps", []),
-                                            in_worktree=bool(task_workspace["worktree"]))
-    try:
-        from .room import task_view
-        room = await task_view(task_id, limit=1)
-    except Exception:
-        # The room's numbers are help on the page: without them, the task still shows.
-        logger.warning("cannot read the room of task %s", task_id, exc_info=True)
-        room = None
-    from .failure_handling import get_service
-    failure_service = get_service()
-    failure_holds = await failure_service.holds_view(task_id) if failure_service is not None else None
     if failure_holds is not None:
         from .v1_domains.task_failures import hold_view
         failure_holds = [hold_view(row) for row in failure_holds]
-    from ..db import network_pauses
-    from . import network_pause_settings
     status = raw.get("status", "pending")
     phase = raw.get("phase", "pending")
     network_pause = None
-    if (await network_pause_settings.load()).enabled:
-        # One statement: the pause can land while this request still holds the pre-start task row.
-        current = await network_pauses.get_with_task(task_id)
-        if current is not None and current["pause"] is not None:
-            network_pause = current["pause"]
-            status = current["status"]
-            phase = current["phase"]
-            if status in db_tasks.ACTIVE_STATUSES:
-                # The pause is durable before the TaskRouter consumes the Planner's status message.
-                phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
-    from . import admission
-    from ..db import task_delivery as db_task_delivery
-    from .delivery_state import DeliveryRecord, delivery_status_view
+    if current_pause is not None and current_pause["pause"] is not None:
+        network_pause = current_pause["pause"]
+        status = current_pause["status"]
+        phase = current_pause["phase"]
+        if status in db_tasks.ACTIVE_STATUSES:
+            # The pause is durable before the TaskRouter consumes the Planner's status message.
+            phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
     # A turn of this task that account admission holds for usage now: typed, beside the activity text.
     usage_hold = admission.task_hold(task_id)
     delivery_view = None
-    try:
-        delivery_record = DeliveryRecord.from_json(await db_task_delivery.read_delivery(task_id))
-        if delivery_record is not None and delivery_record.run_no == raw.get("run_no"):
-            delivery_view = delivery_status_view(delivery_record)
-    except Exception:
-        logger.debug("cannot read delivery state for task %s", task_id, exc_info=True)
-    return {
+    if raw_delivery is not None:
+        try:
+            delivery_record = DeliveryRecord.from_json(raw_delivery)
+            if delivery_record is not None and delivery_record.run_no == raw.get("run_no"):
+                delivery_view = delivery_status_view(delivery_record)
+        except Exception:
+            logger.debug("cannot decode delivery state for task %s", task_id, exc_info=True)
+    projected = {
         **({"holds": failure_holds} if failure_holds is not None else {}),
         **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
         **({"usage_hold": usage_hold.view()} if usage_hold is not None else {}),
@@ -1200,7 +1422,7 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
         "work_dir": raw.get("work_dir", ""),
         "config": raw.get("config", {}),
         # The Agent Profile the task chose for some of its roles, over the layers (agent_settings.Layer.TASK).
-        "profile_overrides": await profile_registry.profile_views(overrides),
+        "profile_overrides": profile_override_views,
         # Each task role's Agent Profile, and its Workers' and Reviewers' concurrency, with where each comes from;
         # the task's own choices are source "task" (projects.agents_view).
         "agents": agents,
@@ -1251,7 +1473,7 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
         "updated_at": raw.get("updated_at"),
         "completed_at": raw.get("completed_at"),
         "attempt_ended_at": raw.get("attempt_ended_at"),
-        "steps": raw.get("steps", []),
+        "steps": steps,
         # The task journal, oldest first: an entry per accepted step with its summary and learnings.
         "journal": raw.get("journal", []),
         # The Planner's progress notes (journal kind progress), newest first: done, now, next, risks, estimate, at.
@@ -1259,6 +1481,12 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
         # What the task spent: the total, by role (room consults included), and the run count.
         "cost": cost,
     }
+    if use_cache and fingerprint is not None and not net_pause_cfg.enabled and failure_holds is None:
+        _task_detail_cache[task_id] = (time.monotonic() + _TASK_DETAIL_CACHE_TTL, fingerprint, copy.deepcopy(projected))
+        _task_detail_cache.move_to_end(task_id)
+        while len(_task_detail_cache) > _TASK_DETAIL_CACHE_MAX:
+            _task_detail_cache.popitem(last=False)
+    return projected
 
 
 def step_condition_view(step: Mapping[str, Any], labels: Mapping[str, str]) -> dict[str, Any]:
@@ -1311,12 +1539,19 @@ async def _compact_task_detail(task: dict[str, Any], *, cost: dict[str, Any] | N
     supplements = [entry for entry in journal if entry.get("kind") == db_changes.SUPPLEMENT]
     progress = [entry for entry in journal if entry.get("kind") == "progress"]
     result = task.get("result_summary") or ""
-    if result and (await db_projects.get_task_project(task_id) or {}).get("advisor") != "on":
+    project_row, current_roles, task_gates = await asyncio.gather(
+        db_projects.get_task_project(task_id) if result else _const(None),
+        db_roles.current(task_id),
+        db_user_gates.list_for_task(task_id),
+    )
+    if result and (project_row or {}).get("advisor") != "on":
         # What the model sees leaves out the advisor while its project has it off (the advisor RFC, section 13);
         # the task's page keeps its history.
         from ..db.advisor_advice import without_summary
 
         result = without_summary(result)
+    roles = [{"id": r["role_key"], "kind": r["kind"], "version": r["version"]} for r in current_roles]
+    gates = [task_gate_view(g) for g in task_gates if g.get("state") != "pending"]
     return {
         **task_listed(task),
         "workflow": task.get("workflow"),
@@ -1336,8 +1571,7 @@ async def _compact_task_detail(task: dict[str, Any], *, cost: dict[str, Any] | N
                   for s in task.get("steps") or []],
         "waits": waits,
         # The roles the task's Planner defined, when it has any (task_roles).
-        **({"roles": roles} if (roles := [{"id": r["role_key"], "kind": r["kind"], "version": r["version"]}
-                                          for r in await db_roles.current(task_id)]) else {}),
+        **({"roles": roles} if roles else {}),
         "supplements": [{"text": clip(entry["summary"], 300), "delivered": entry.get("delivered_at") is not None}
                         for entry in supplements],
         "latest_progress": progress[-1]["summary"] if progress else None,
@@ -1351,8 +1585,7 @@ async def _compact_task_detail(task: dict[str, Any], *, cost: dict[str, Any] | N
         "concurrency": {role: view["concurrency"] for role, view in agents["roles"].items()
                         if "concurrency" in view},
         # Its user gates (looper_task_gate_reply answers one that waits for the user), when it has any.
-        **({"gates": gates} if (gates := [task_gate_view(g) for g in await db_user_gates.list_for_task(task_id)
-                                          if g.get("state") != "pending"]) else {}),
+        **({"gates": gates} if gates else {}),
     }
 
 

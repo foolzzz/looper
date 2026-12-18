@@ -693,15 +693,15 @@ def test_answer_receipt_survives_a_concurrent_journal_checkpoint(
         loop = asyncio.get_running_loop()
         sending, snapshot_read, accept, accepted = (asyncio.Event() for _ in range(4))
         release = threading.Event()
-        replace = bus.journal._replace
+        append_journal = bus.journal._append_journal
 
-        def pause_checkpoint(path: Path, contents: str) -> None:
-            if '"other_checkpoint": true' in contents and not release.is_set():
+        def pause_checkpoint(data: bytes, *, sync: bool = False) -> None:
+            if b'"other_checkpoint": true' in data and not release.is_set():
                 loop.call_soon_threadsafe(snapshot_read.set)
                 assert release.wait(5)
-            replace(path, contents)
+            append_journal(data, sync=sync)
 
-        monkeypatch.setattr(bus.journal, "_replace", pause_checkpoint)
+        monkeypatch.setattr(bus.journal, "_append_journal", pause_checkpoint)
 
         async def send(formatted: bool) -> None:
             sending.set()

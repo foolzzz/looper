@@ -1286,6 +1286,7 @@ async def _run_agent_system_watched(
     intent_rule_service = intent_push_service = reminder_service = None
     idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
     entity_watch_poller: EntityWatchPoller | None = None
+    lazy_starters: list[asyncio.Task[Any]] = []
     explorers = consults = end_explorers = proxy_checks = channel_checks = None
 
     def prepare_stop(sig: int, *, during_startup: bool) -> None:
@@ -1330,7 +1331,7 @@ async def _run_agent_system_watched(
         runner_turn.begin_service_shutdown()
         stop_run_session_sweep()
         await stop_component(task_managers, "shutdown")
-        await cancel_tasks([manifest_prewarm, runtime_warm])
+        await cancel_tasks([manifest_prewarm, runtime_warm, *lazy_starters])
         await stop_advisory_checks(advisory_checks)
         if mode is ShutdownMode.DETACH_KEPT:
             await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
@@ -1341,6 +1342,7 @@ async def _run_agent_system_watched(
             task_rows.task_ended_listeners.remove(end_explorers)
         logger.info("shutting down agent system...")
         await cancel_tasks(delayed_carry_on)
+        await cancel_tasks(lazy_starters)
         if mode is not ShutdownMode.DETACH_KEPT:
             await stop_component(explorers)
         await stop_component(consults)
@@ -1417,7 +1419,7 @@ async def _run_agent_system_watched(
                 await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
             except Exception:
                 logger.warning("request recording proxy shutdown failed", exc_info=True)
-        await cancel_tasks([manifest_prewarm, runtime_warm])
+        await cancel_tasks([manifest_prewarm, runtime_warm, *lazy_starters])
         if advisory_checks is not None:
             await stop_advisory_checks(advisory_checks)
         try:
@@ -2087,6 +2089,42 @@ async def _run_agent_system_watched(
             await http_server.stop()
             raise
 
+        # Start optional background loops lazily when their feature/config is currently empty or off,
+        # waking immediately on the first matching v1 configuration mutation instead of polling DB while idle.
+        def _start_on_wake(name: str, service: Any, prefixes: tuple[str, ...]) -> None:
+            wake = asyncio.Event()
+
+            def _on_mutation(path: str, op_id: str) -> None:
+                if any(path.startswith(prefix) for prefix in prefixes):
+                    wake.set()
+
+            http_server.add_mutation_listener(_on_mutation)
+
+            async def _wait_and_start() -> None:
+                try:
+                    await wake.wait()
+                    await service.start()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.warning("lazy start of %s failed", name, exc_info=True)
+
+            lazy_starters.append(asyncio.create_task(_wait_and_start(), name=f"lazy-start-{name}"))
+
+        async def _sources_configured() -> bool:
+            from ..db import message_stream as db_message_stream, message_stream_alerts as db_stream_alerts
+            try:
+                return bool(await db_message_stream.list_sources()) or await db_stream_alerts.configured(pool)
+            except Exception:
+                return True
+
+        async def _ledger_configured() -> bool:
+            from ..db import ledger as db_ledger
+            try:
+                return bool(await db_ledger.enabled())
+            except Exception:
+                return True
+
         # Its first pass handles the fires missed while the server was down.
         await scheduler.start()
         check_starting()
@@ -2098,8 +2136,14 @@ async def _run_agent_system_watched(
         # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
         await completion_service.start()
         check_starting()
-        # Sources that are off (the default) cost one query per tick.
-        await source_service.start()
+        if not hasattr(http_server, "add_mutation_listener") or await _sources_configured():
+            await source_service.start()
+        else:
+            _start_on_wake(
+                "source-service",
+                source_service,
+                ("/api/v1/message_stream/", "/api/v1/message_collection/", "/api/v1/config/"),
+            )
         check_starting()
         await intent_rule_service.start()
         check_starting()
@@ -2122,7 +2166,10 @@ async def _run_agent_system_watched(
         check_starting()
         await metrics_alert_service.start()
         check_starting()
-        await ledger_reconciler.start()  # idle while the ledger is off
+        if not hasattr(http_server, "add_mutation_listener") or await _ledger_configured():
+            await ledger_reconciler.start()
+        else:
+            _start_on_wake("ledger-reconciler", ledger_reconciler, ("/api/v1/ledger/", "/api/v1/system/", "/api/v1/config/"))
         check_starting()
         await gate_courier.start()
         check_starting()

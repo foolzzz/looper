@@ -48,6 +48,7 @@ async def _http_post(
             "Host": f"127.0.0.1:{port}",
             "Content-Type": "application/json",
             "Content-Length": str(len(body)),
+            "Connection": "close",
             **(headers or {}),
         }
         raw_head = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"

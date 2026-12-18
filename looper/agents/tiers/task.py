@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -835,22 +836,38 @@ class TaskRouter:
                 body=completed_name[:120],
             )
 
+        activity_seq: int | None = None
+        activity_summary = envelope.payload.get("summary", status)
         try:
-            await db_activity.insert_activity(
+            activity_seq = await db_activity.insert_activity(
                 task_id=task_id,
                 worker="planner",
                 kind="phase", category=_STATUS_CATEGORY.get(status, db_activity.ActivityCategory.PROGRESS),
-                summary=envelope.payload.get("summary", status),
+                summary=activity_summary,
             )
         except Exception:
             logger.exception("failed to record status activity for task %s", task_id)
 
         if self._broadcaster:
-            self._broadcaster.publish(task_id, {
+            published_event: dict[str, Any] = {
                 "kind": "phase",
-                "summary": envelope.payload.get("summary", status),
+                "summary": activity_summary,
                 "worker": "planner",
-            })
+            }
+            activity_row = (
+                {
+                    **published_event,
+                    "seq": activity_seq,
+                    "task_id": task_id,
+                    "metadata": None,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if isinstance(activity_seq, int) and activity_seq > 0
+                else None
+            )
+            self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
 
         payload = envelope.payload
         if ends_task(status) and (notice := self._notice(
@@ -981,14 +998,28 @@ class TaskRouter:
             finished = await self._finish_task_workspace(task_id, task.get("workspace_mode"), pool=conn)
             await db_tasks.update_task_status(task_id, "completed", pool=conn, notify=False)
             summary = "Completed by the operator in direct mode"
-            await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary,
-                                              pool=conn)
+            activity_seq = await db_activity.insert_activity(task_id=task_id, worker="operator", kind="phase", category=db_activity.ActivityCategory.PROGRESS, summary=summary,
+                                                             pool=conn)
         loaded = self._tasks.get(task_id)
         if loaded is not None:
             loaded.status = "completed"
         await db_tasks._task_ended(task_id)
         if self._broadcaster is not None:
-            self._broadcaster.publish(task_id, {"kind": "phase", "summary": summary, "worker": "operator"})
+            published_event: dict[str, Any] = {"kind": "phase", "summary": summary, "worker": "operator"}
+            activity_row = (
+                {
+                    **published_event,
+                    "seq": activity_seq,
+                    "task_id": task_id,
+                    "metadata": None,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if isinstance(activity_seq, int) and activity_seq > 0
+                else None
+            )
+            self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
         await cost_guard.release_queued(task_id)
         return DirectDone("completed", True, branch_line=finished.branch_line, warning=finished.warning)
 

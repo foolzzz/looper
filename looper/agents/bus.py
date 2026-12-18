@@ -7,11 +7,13 @@ developer tool — an in-process asyncio bus is the right fit.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence, TypeVar
@@ -34,6 +36,12 @@ _TRANSIENT = frozenset({MessageType.STATUS_UPDATE.value})
 # Metadata key on a stored message: the id of the turn whose running Claude process already took the message
 # as input. A restart does not replay such a message; it would be answered and its tools run a second time.
 CONSUMED_INTO = "consumed_into_turn"
+
+JOURNAL_FLUSH_INTERVAL_SECONDS = 0.1
+JOURNAL_FLUSH_BATCH_THRESHOLD = 64
+JOURNAL_COMPACT_MIN_LINES = 2000
+JOURNAL_COMPACT_LIVE_RATIO = 0.4
+_DELTA_OPS = frozenset({"claim_notice", "checkpoint_answer", "mark_consumed", "reply_parts"})
 
 
 class _WriteRate:
@@ -80,6 +88,14 @@ class MessageJournal:
         self._journal_path = self._dir / "journal.jsonl"
         self._delivered: set[str] = set()
         self._delivered_fd: int | None = None
+        self._journal_fd: int | None = None
+        self._journal_io_lock = threading.Lock()
+        self._dirty_writes = 0
+        self._total_lines = 0
+        self._live_meta: dict[str, dict[str, Any]] = {}
+        self._index_loaded = False
+        self._compact_min_lines = JOURNAL_COMPACT_MIN_LINES
+        self._compact_live_ratio = JOURNAL_COMPACT_LIVE_RATIO
         self._load_delivered()
 
     def _delivered_path(self) -> Path:
@@ -95,8 +111,86 @@ class MessageJournal:
             except OSError:
                 pass
 
+    def close_journal(self, *, flush: bool = True) -> None:
+        """Optionally fsync pending writes and close the kept append descriptor for ``journal.jsonl``."""
+        with self._journal_io_lock:
+            fd = self._journal_fd
+            dirty = self._dirty_writes
+            self._journal_fd = None
+            self._dirty_writes = 0
+            if fd is not None:
+                try:
+                    if flush and dirty > 0:
+                        os.fsync(fd)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def flush_journal(self) -> None:
+        """Group-commit any buffered journal writes with a single ``os.fsync``."""
+        with self._journal_io_lock:
+            fd = self._journal_fd
+            if fd is not None and self._dirty_writes > 0:
+                os.fsync(fd)
+                self._dirty_writes = 0
+
+    def has_pending_flush(self) -> bool:
+        return self._dirty_writes > 0
+
+    def maybe_needs_compaction(self) -> bool:
+        """Lock-free integer fast-path check safe to call from the event loop thread."""
+        return self._total_lines >= self._compact_min_lines
+
+    def needs_compaction(self) -> bool:
+        """Check whether the journal should be compacted (run off-loop serialized with journal mutations)."""
+        if self._total_lines < self._compact_min_lines:
+            return False
+        live = sum(1 for mid in self._live_meta if mid not in self._delivered)
+        return (live / self._total_lines) < self._compact_live_ratio
+
     def __del__(self) -> None:
         self.close_delivered()
+        self.close_journal(flush=False)
+
+    def _append_journal(self, data: bytes, *, sync: bool = False) -> None:
+        """Append ``data`` to ``journal.jsonl`` via a kept ``O_APPEND`` descriptor.
+
+        When ``sync=True`` (used by ``append`` and WAL group-commit ``append_batch``), durability is
+        committed with ``os.fsync()`` before returning. Metadata deltas use ``sync=False`` so bytes
+        land in the OS page cache immediately and are group-flushed periodically or on shutdown.
+        """
+        with self._journal_io_lock:
+            fd = self._journal_fd
+            if fd is None:
+                fd = self._journal_fd = os.open(
+                    self._journal_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            view = memoryview(data)
+            written = 0
+            try:
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to journal.jsonl")
+                    written += n
+                if sync:
+                    os.fsync(fd)
+                    self._dirty_writes = 0
+                else:
+                    self._dirty_writes += 1
+                    if self._dirty_writes >= JOURNAL_FLUSH_BATCH_THRESHOLD:
+                        os.fsync(fd)
+                        self._dirty_writes = 0
+            except OSError:
+                self._journal_fd = None
+                self._dirty_writes = 0
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
 
     def _append_delivered(self, data: bytes) -> None:
         """Append ``data`` to ``delivered.txt`` via a kept ``O_APPEND`` descriptor so each batch avoids a per-call
@@ -124,11 +218,23 @@ class MessageJournal:
 
     def append(self, envelope: MessageEnvelope) -> None:
         line = json.dumps(envelope.to_dict(), ensure_ascii=False)
-        with open(self._journal_path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        self._append_journal((line + "\n").encode("utf-8"), sync=True)
+        self._live_meta[envelope.message_id] = copy.deepcopy(envelope.metadata)
+        self._total_lines += 1
         WRITES.record("append")
+
+    def append_batch(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """WAL group-commit several envelopes in one ``os.write`` + one ``os.fsync``."""
+        if not envelopes:
+            return
+        payload = "".join(
+            json.dumps(envelope.to_dict(), ensure_ascii=False) + "\n" for envelope in envelopes
+        ).encode("utf-8")
+        self._append_journal(payload, sync=True)
+        for envelope in envelopes:
+            self._live_meta[envelope.message_id] = copy.deepcopy(envelope.metadata)
+            WRITES.record("append")
+        self._total_lines += len(envelopes)
 
     def mark_delivered(self, message_id: str) -> None:
         """Blocking: durable first, visible second. Code on the event loop uses ``mark_delivered_async``."""
@@ -167,15 +273,71 @@ class MessageJournal:
         read cannot observe a mark whose write is still queued."""
         await self.run_exclusive(lambda: None)
 
+    @staticmethod
+    def _apply_delta(metadata: dict[str, Any], delta: dict[str, Any]) -> None:
+        op = delta["_delta"]
+        if op == "claim_notice":
+            notice = delta["notice"]
+            claims = list(metadata.get("notice_claims", []))
+            if notice not in claims:
+                claims.append(notice)
+                metadata["notice_claims"] = claims
+        elif op == "checkpoint_answer":
+            state = delta["state"]
+            previous = metadata.get("answer_delivery", {})
+            position = (state.get("card_index", -1), state.get("next_part", 0))
+            stored = (previous.get("card_index", -1), previous.get("next_part", 0))
+            if position >= stored:
+                metadata["answer_delivery"] = copy.deepcopy(state)
+        elif op == "mark_consumed":
+            metadata[CONSUMED_INTO] = delta["turn_id"]
+        elif op == "reply_parts":
+            sent = set(delta.get("sent") or ())
+            updates = delta.get("stages") or {}
+            completed = sent.union(metadata.get("delivered_reply_parts", ()))
+            if completed:
+                metadata["delivered_reply_parts"] = sorted(completed)
+            progress = {**metadata.get("reply_part_stages", {}), **updates}
+            for part in sent:
+                progress.pop(part, None)
+            if progress:
+                metadata["reply_part_stages"] = progress
+            else:
+                metadata.pop("reply_part_stages", None)
+
     def _entries(self) -> list[tuple[int, dict[str, Any]]]:
         if not self._journal_path.exists():
+            self._live_meta = {}
+            self._total_lines = 0
+            self._index_loaded = True
             return []
-        result = []
+        folded: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+        line_count = 0
         for number, line in enumerate(self._journal_path.read_text(encoding="utf-8").split("\n"), 1):
             if not line.strip():
                 continue
+            line_count += 1
             try:
                 raw = json.loads(line)
+                if isinstance(raw, dict) and "_delta" in raw:
+                    op = raw.get("_delta")
+                    message_id = raw.get("message_id")
+                    if op not in _DELTA_OPS or not isinstance(message_id, str) or not message_id:
+                        raise ValueError("malformed journal delta record")
+                    if op == "claim_notice" and not isinstance(raw.get("notice"), str):
+                        raise ValueError("claim_notice delta requires string notice")
+                    if op == "checkpoint_answer" and not isinstance(raw.get("state"), dict):
+                        raise ValueError("checkpoint_answer delta requires dict state")
+                    if op == "mark_consumed" and not isinstance(raw.get("turn_id"), str):
+                        raise ValueError("mark_consumed delta requires string turn_id")
+                    if op == "reply_parts" and (
+                        not isinstance(raw.get("sent", []), list) or not isinstance(raw.get("stages", {}), dict)
+                    ):
+                        raise ValueError("reply_parts delta requires list sent and dict stages")
+                    existing = folded.get(message_id)
+                    if existing is not None:
+                        self._apply_delta(existing[1]["metadata"], raw)
+                    continue
                 envelope = MessageEnvelope.from_dict(raw)
                 for value in (envelope.message_id, envelope.correlation_id, envelope.timestamp,
                               envelope.source.agent_type, envelope.source.agent_id,
@@ -191,10 +353,19 @@ class MessageJournal:
                     raise ValueError("reply_to must be a string or null")
             except (TypeError, AttributeError, json.JSONDecodeError, KeyError, ValueError) as exc:
                 raise ValueError(f"invalid journal envelope at {self._journal_path}:{number}: {exc}") from exc
-            result.append((number, raw))
-        return result
+            folded[envelope.message_id] = (number, raw)
+        self._live_meta = {mid: copy.deepcopy(raw["metadata"]) for mid, (_, raw) in folded.items()}
+        self._total_lines = line_count
+        self._index_loaded = True
+        return list(folded.values())
+
+    def _ensure_index(self) -> None:
+        if not self._index_loaded:
+            self._entries()
 
     def _replace(self, path: Path, text: str) -> None:
+        if path == self._journal_path:
+            self.close_journal(flush=False)
         temporary = path.with_name(path.name + ".tmp")
         try:
             with temporary.open("w", encoding="utf-8") as stream:
@@ -245,98 +416,96 @@ class MessageJournal:
                         raise ValueError(f"invalid journal notice at {self._journal_path}:{number}: {exc}") from exc
             kept.append(json.dumps(raw, ensure_ascii=False) + "\n")
         self._replace(self._journal_path, "".join(kept))
+        self._total_lines = len(kept)
         self._replace(marker, "complete\n")
 
     def undelivered(self) -> list[MessageEnvelope]:
         return [MessageEnvelope.from_dict(raw) for _, raw in self._entries() if raw["message_id"] not in self._delivered]
 
     def claim_notice(self, envelope: MessageEnvelope, notice: str) -> bool:
-        """Checkpoint an at-most-once notice with the held message; compaction retains its claim on replay."""
-        entries = self._entries()
-        claims = list(envelope.metadata.get("notice_claims", []))
-        for _, raw in entries:
-            if raw["message_id"] == envelope.message_id:
-                claims = list(raw["metadata"].get("notice_claims", []))
-                break
+        """Checkpoint an at-most-once notice with the held message via an append-only delta."""
+        self._ensure_index()
+        stored_meta = self._live_meta.get(envelope.message_id)
+        claims = list((stored_meta if stored_meta is not None else envelope.metadata).get("notice_claims", []))
         if notice in claims:
             return False
         claims.append(notice)
-        found = False
-        for _, raw in entries:
-            if raw["message_id"] == envelope.message_id:
-                raw["metadata"]["notice_claims"] = claims
-                found = True
-        if found:
-            self._replace(self._journal_path, "".join(json.dumps(raw, ensure_ascii=False) + "\n"
-                                                     for _, raw in entries))
+        if stored_meta is not None:
+            delta = json.dumps({"_delta": "claim_notice", "message_id": envelope.message_id, "notice": notice},
+                               ensure_ascii=False)
+            self._append_journal((delta + "\n").encode("utf-8"), sync=True)
+            stored_meta["notice_claims"] = list(claims)
+            self._total_lines += 1
         envelope.metadata["notice_claims"] = claims
         return True
 
     def checkpoint_answer(self, envelope: MessageEnvelope, state: dict) -> None:
-        entries = self._entries()
-        for _, raw in entries:
-            if raw["message_id"] == envelope.message_id:
-                previous = raw["metadata"].get("answer_delivery", {})
-                # A new card starts its text parts at zero. Within the same body or card,
-                # a snapshot taken before a receipt cannot replace the accepted progress.
-                position = (state.get("card_index", -1), state.get("next_part", 0))
-                stored = (previous.get("card_index", -1), previous.get("next_part", 0))
-                if position < stored:
-                    state = previous
-                    break
-                raw["metadata"]["answer_delivery"] = state
-                self._replace(self._journal_path, "".join(json.dumps(item, ensure_ascii=False) + "\n"
-                                                         for _, item in entries))
-                break
+        """Checkpoint answer delivery progress via an append-only delta."""
+        self._ensure_index()
+        stored_meta = self._live_meta.get(envelope.message_id)
+        if stored_meta is not None:
+            previous = stored_meta.get("answer_delivery", {})
+            # A new card starts its text parts at zero. Within the same body or card,
+            # a snapshot taken before a receipt cannot replace the accepted progress.
+            position = (state.get("card_index", -1), state.get("next_part", 0))
+            stored = (previous.get("card_index", -1), previous.get("next_part", 0))
+            if position < stored:
+                state = previous
+            else:
+                delta = json.dumps({"_delta": "checkpoint_answer", "message_id": envelope.message_id, "state": state},
+                                   ensure_ascii=False)
+                self._append_journal((delta + "\n").encode("utf-8"), sync=True)
+                stored_meta["answer_delivery"] = copy.deepcopy(state)
+                self._total_lines += 1
         envelope.metadata["answer_delivery"] = state
 
     def mark_consumed(self, message_id: str, turn_id: str) -> bool:
         """Record that ``message_id`` was consumed natively into turn ``turn_id``; False when it is not stored."""
-        entries = self._entries()
-        found = False
-        for _, raw in entries:
-            if raw["message_id"] == message_id:
-                raw["metadata"][CONSUMED_INTO] = turn_id
-                found = True
-        if found:
-            self._replace(self._journal_path, "".join(json.dumps(raw, ensure_ascii=False) + "\n"
-                                                     for _, raw in entries))
-        return found
+        self._ensure_index()
+        stored_meta = self._live_meta.get(message_id)
+        if stored_meta is None:
+            return False
+        delta = json.dumps({"_delta": "mark_consumed", "message_id": message_id, "turn_id": turn_id},
+                           ensure_ascii=False)
+        self._append_journal((delta + "\n").encode("utf-8"), sync=True)
+        stored_meta[CONSUMED_INTO] = turn_id
+        self._total_lines += 1
+        return True
 
     def compact(self) -> None:
-        """Remove delivered entries only after validating the complete journal."""
+        """Remove delivered entries and fold append-only deltas after validating the complete journal."""
         if not self._journal_path.exists():
             return
-        kept = [json.dumps(raw, ensure_ascii=False) + "\n" for _, raw in self._entries()
-                if raw["message_id"] not in self._delivered]
+        entries = self._entries()
+        kept_rows = [raw for _, raw in entries if raw["message_id"] not in self._delivered]
+        kept = [json.dumps(raw, ensure_ascii=False) + "\n" for raw in kept_rows]
         self._replace(self._journal_path, "".join(kept))
         self._delivered.clear()
         self.close_delivered()
         self._delivered_path().unlink(missing_ok=True)
+        self._live_meta = {raw["message_id"]: copy.deepcopy(raw["metadata"]) for raw in kept_rows}
+        self._total_lines = len(kept_rows)
+        self._index_loaded = True
 
     def save_reply_parts(self, parts: dict[str, set[str]], stages: dict[str, dict[str, str]]) -> None:
-        """Keep receipts and interrupted send stages on the remaining envelopes."""
-        entries = self._entries()
-        changed = False
-        for _, raw in entries:
-            sent = parts.get(raw["message_id"], set())
-            updates = stages.get(raw["message_id"], {})
+        """Keep receipts and interrupted send stages on the remaining envelopes via append-only deltas."""
+        self._ensure_index()
+        lines: list[str] = []
+        for message_id, metadata in self._live_meta.items():
+            sent = parts.get(message_id, set())
+            updates = stages.get(message_id, {})
             if sent or updates:
-                metadata = raw["metadata"]
-                completed = sent.union(metadata.get("delivered_reply_parts", ()))
-                if completed:
-                    metadata["delivered_reply_parts"] = sorted(completed)
-                progress = {**metadata.get("reply_part_stages", {}), **updates}
-                for part in sent:
-                    progress.pop(part, None)
-                if progress:
-                    metadata["reply_part_stages"] = progress
-                else:
-                    metadata.pop("reply_part_stages", None)
-                changed = True
-        if changed:
-            self._replace(self._journal_path, "".join(
-                json.dumps(raw, ensure_ascii=False) + "\n" for _, raw in entries))
+                delta = {
+                    "_delta": "reply_parts",
+                    "message_id": message_id,
+                    "sent": sorted(sent),
+                    "stages": dict(updates),
+                }
+                self._apply_delta(metadata, delta)
+                lines.append(json.dumps(delta, ensure_ascii=False) + "\n")
+        if lines:
+            self._append_journal("".join(lines).encode("utf-8"), sync=True)
+            self._total_lines += len(lines)
 
 
 class Settlement:
@@ -399,6 +568,10 @@ class MessageBus:
         self._reply_parts: dict[str, set[str]] = {}
         self._reply_part_stages: dict[str, dict[str, str]] = {}
         self._save_reply_parts = False
+        self._flush_task: asyncio.Task[None] | None = None
+        self._pending_publishes: list[tuple[MessageEnvelope, asyncio.Future[None]]] = []
+        self._publish_leader_active = False
+        self._publish_drainer: asyncio.Task[None] | None = None
 
     @property
     def journal(self) -> MessageJournal:
@@ -540,6 +713,28 @@ class MessageBus:
         await journal.run_exclusive(journal.compact)
         self._started = True
         self._queued_before_start.clear()
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = asyncio.create_task(self._journal_flush_loop(), name="bus-journal-flush")
+
+    async def _journal_flush_loop(self) -> None:
+        """Periodically group-commit buffered journal writes and run bounded compaction."""
+        try:
+            while True:
+                await asyncio.sleep(JOURNAL_FLUSH_INTERVAL_SECONDS)
+                if self._journal.has_pending_flush():
+                    try:
+                        await self._journal_io(self._journal.flush_journal)
+                    except Exception:
+                        logger.warning("periodic journal flush failed", exc_info=True)
+                if self._journal.maybe_needs_compaction():
+                    try:
+                        async with self._journal_lock:
+                            if await self._journal.run_exclusive(self._journal.needs_compaction):
+                                await self._journal.run_exclusive(self._journal.compact)
+                    except Exception:
+                        logger.warning("periodic journal compaction failed", exc_info=True)
+        except asyncio.CancelledError:
+            pass
 
     async def claim_message_notice(self, envelope: MessageEnvelope, notice: str) -> bool:
         """Durably claim a notice before sending it, serialized with journal append and compaction."""
@@ -570,19 +765,105 @@ class MessageBus:
         async with self._journal_lock:
             await self._journal_io(self._journal.mark_consumed, envelope.message_id, turn_id)
 
+    def _pop_live_pending_publishes(self) -> list[tuple[MessageEnvelope, asyncio.Future[None]]]:
+        if not self._pending_publishes:
+            return []
+        queued = self._pending_publishes
+        self._pending_publishes = []
+        return [(env, fut) for env, fut in queued if not fut.cancelled()]
+
+    async def _commit_envelopes(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        if len(envelopes) == 1:
+            await self._journal_io(self._journal.append, envelopes[0])
+        elif "append" in self._journal.__dict__:
+            for env in envelopes:
+                await self._journal_io(self._journal.append, env)
+        else:
+            await self._journal_io(self._journal.append_batch, envelopes)
+
+    async def _deliver_followers(self, followers: Sequence[tuple[MessageEnvelope, asyncio.Future[None]]]) -> None:
+        for env, fut in followers:
+            if fut.cancelled():
+                continue
+            try:
+                await self._deliver(
+                    env,
+                    journaled=True,
+                    on_delivered=lambda f=fut: (None if f.done() else f.set_result(None)),
+                )
+            except Exception as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+            else:
+                if not fut.done():
+                    fut.set_result(None)
+
+    async def _drain_pending_publishes(self) -> None:
+        """Bus-owned WAL group-commit drainer for queued follower publishes.
+
+        Because this task is owned by the bus rather than any caller coroutine, cancelling a
+        leader publisher can never strand queued followers or leave their futures unresolved.
+        """
+        try:
+            while self._pending_publishes:
+                async with self._journal_lock:
+                    batch = self._pop_live_pending_publishes()
+                    if not batch:
+                        continue
+                    try:
+                        await self._commit_envelopes([env for env, _ in batch])
+                    except Exception as exc:
+                        for _, fut in batch:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        continue
+                    await self._deliver_followers(batch)
+        finally:
+            if self._publish_drainer is asyncio.current_task():
+                self._publish_drainer = None
+            if self._pending_publishes and self._publish_drainer is None:
+                # Keep _publish_leader_active=True across the handoff so no concurrent publish
+                # enters as a second leader before the new drainer starts.
+                self._publish_drainer = asyncio.create_task(
+                    self._drain_pending_publishes(), name="bus-publish-commit")
+            else:
+                self._publish_leader_active = False
+
     async def publish(self, envelope: MessageEnvelope) -> None:
-        """Publish a message. Journaled before delivery for crash recovery (a status is not: ``_TRANSIENT``)."""
-        journaled = _journaled(envelope)
-        if journaled:
-            # The lock also keeps replay/compaction from racing a write, including
-            # a write whose publisher was cancelled while fsync was in flight.
+        """Publish a message with inline leader-follower WAL group-commit (a status is not journaled: ``_TRANSIENT``)."""
+        if not _journaled(envelope):
+            await self._deliver(envelope)
+            return
+        if self._publish_leader_active:
+            committed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._pending_publishes.append((envelope, committed))
+            await committed
+            return
+        self._publish_leader_active = True
+        try:
+            # Uncontended publishes commit and deliver inline in the caller's coroutine (zero
+            # extra event-loop ticks). Followers arriving while fsync is in flight stay in
+            # _pending_publishes and are handed off cleanly to the bus-owned drainer on exit,
+            # so cancelling the leader can never strand any follower future.
             async with self._journal_lock:
                 await self._journal_io(self._journal.append, envelope)
                 await self._deliver(envelope, journaled=True)
-        else:
-            await self._deliver(envelope)
+        finally:
+            if self._pending_publishes:
+                # Keep _publish_leader_active=True across the handoff into the drainer task.
+                if self._publish_drainer is None or self._publish_drainer.done():
+                    self._publish_drainer = asyncio.create_task(
+                        self._drain_pending_publishes(), name="bus-publish-commit")
+            else:
+                self._publish_leader_active = False
 
-    async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
+    async def _deliver(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        journaled: bool = False,
+        on_delivered: Callable[[], None] | None = None,
+    ) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
         consumed = self._hand_to_consumer(envelope, msg_type)
         if not consumed:
@@ -592,11 +873,13 @@ class MessageBus:
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
 
-        # Resolve any pending request-reply futures
-        if envelope.reply_to and envelope.reply_to in self._reply_futures:
-            future = self._reply_futures.pop(envelope.reply_to)
-            if not future.done():
-                future.set_result(envelope)
+        # Pop any pending request-reply future now; resolve it after ``on_delivered`` so the publisher's
+        # wakeup runs on the event loop before the waiter (matching inline publish->_deliver tick order).
+        reply_future = (
+            self._reply_futures.pop(envelope.reply_to, None)
+            if envelope.reply_to and envelope.reply_to in self._reply_futures
+            else None
+        )
 
         # Notify topic subscribers
         for callback in self._topic_subscribers.get(msg_type, []):
@@ -608,6 +891,11 @@ class MessageBus:
         # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
         if consumed and journaled:
             await self._journal.mark_delivered_async(envelope.message_id)
+
+        if on_delivered is not None:
+            on_delivered()
+        if reply_future is not None and not reply_future.done():
+            reply_future.set_result(envelope)
 
     def has_pending_task_start(self, task_id: str) -> bool:
         """Whether the router still has a queued or in-flight start for the task."""
@@ -734,6 +1022,14 @@ class MessageBus:
 
     async def shutdown(self) -> None:
         """Graceful shutdown: compact journal."""
+        if self._flush_task is not None:
+            task, self._flush_task = self._flush_task, None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # Wait for any queued WAL group-commit publishes to finish before compacting/closing.
+        while self._publish_drainer is not None:
+            drainer = self._publish_drainer
+            await asyncio.gather(asyncio.shield(drainer), return_exceptions=True)
         # Receipt tasks need the journal lock, even when their sender has already been cancelled.
         if self._answer_checkpoints:
             await asyncio.gather(*(asyncio.shield(task) for task in self._answer_checkpoints), return_exceptions=True)
@@ -768,6 +1064,7 @@ class MessageBus:
                 self._reply_parts.clear()
                 self._reply_part_stages.clear()
                 await self._journal.run_exclusive(self._journal.close_delivered)
+                await self._journal.run_exclusive(self._journal.close_journal)
             finally:
                 if self._journal_executor is not None:
                     executor = self._journal_executor

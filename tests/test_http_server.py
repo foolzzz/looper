@@ -247,8 +247,11 @@ def test_shutdown_cleanup_counts_tracked_handlers_when_the_listener_tracks_nothi
     asyncio.run(run())
 
 
-def test_keepalive_client_is_told_when_the_server_closes(tmp_path: Path) -> None:
+def test_keepalive_client_is_told_when_the_server_closes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persistent HTTP/1.1 connections reuse a single socket up to ``KEEP_ALIVE_MAX_REQUESTS`` and send
+    ``Connection: close`` on the final response so keep-alive clients never race a closed socket."""
     async def run() -> None:
+        monkeypatch.setattr(http_server, "KEEP_ALIVE_MAX_REQUESTS", 2)
         server = AgentHTTPServer(
             port=0, operator_token=TOKEN, runtime_root=tmp_path,
             web_adapter=SimpleNamespace(), task_router=SimpleNamespace(), supervisor=SimpleNamespace(),
@@ -265,7 +268,7 @@ def test_keepalive_client_is_told_when_the_server_closes(tmp_path: Path) -> None
             await AgentHTTPServer._handle_connection(server, reader, writer)
 
         def close(self: asyncio.StreamWriter) -> None:
-            # Hold the first close until the client has either reused the socket or opened another.
+            # Hold the first close (after max keep-alive requests) until the client opens a fresh socket.
             if not delayed:
                 delayed.append(self)
                 return
@@ -289,34 +292,21 @@ def test_keepalive_client_is_told_when_the_server_closes(tmp_path: Path) -> None
             ) as client:
                 first = await client.post("/api/v1/whoami", json={})
                 assert first.status_code == 405, first.text
-                assert delayed, "the server did not close after the response"
-                reader = delayed[0].transport.get_protocol()._stream_reader
-                assert not reader._buffer
+                assert first.headers.get("connection", "").lower() == "keep-alive"
+                assert "timeout=30" in first.headers.get("keep-alive", "")
+                assert not delayed, "the server closed a keep-alive connection before max requests"
 
-                second_task = asyncio.create_task(client.post("/api/v1/whoami", json={}))
-                reused = False
-                deadline = asyncio.get_running_loop().time() + 2
-                while asyncio.get_running_loop().time() < deadline:
-                    pending = bytes(reader._buffer)
-                    if pending.startswith((b"POST", b"GET ")):
-                        reused = True
-                        break
-                    if accepts >= 2 or second_task.done():
-                        break
-                    await asyncio.sleep(0.01)
-                if reused:
-                    # The server already finished the request. Dropping the socket now is the
-                    # interleaving a keep-alive client loses: the next request has no response.
-                    original_close(delayed[0])
-                    release.set()
-                    with pytest.raises(httpx.RemoteProtocolError, match="Server disconnected"):
-                        await second_task
-                    raise AssertionError(
-                        "client reused a connection the server closed without Connection: close")
-                second = await second_task
+                # Second request reuses the exact same TCP connection (accepts stays 1) and hits max=2 -> Connection: close.
+                second = await client.post("/api/v1/whoami", json={})
                 assert second.status_code == 405, second.text
+                assert accepts == 1
+                assert second.headers.get("connection", "").lower() == "close"
+                assert delayed, "the server did not close after reaching KEEP_ALIVE_MAX_REQUESTS"
+
+                # Third request sees Connection: close and cleanly opens a second socket without racing.
+                third = await client.post("/api/v1/whoami", json={})
+                assert third.status_code == 405, third.text
                 assert accepts >= 2
-                assert first.headers.get("connection", "").lower() == "close"
         finally:
             asyncio.StreamWriter.close = original_close  # type: ignore[method-assign]
             asyncio.StreamWriter.wait_closed = original_wait_closed  # type: ignore[method-assign]

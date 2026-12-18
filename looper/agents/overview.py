@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from datetime import date, datetime, time, timezone
 from typing import Any
@@ -125,6 +126,10 @@ async def _fleet_managers(fleet: Any) -> list[dict[str, Any]]:
     return out
 
 
+async def _const(value: Any) -> Any:
+    return value
+
+
 async def build_overview(
     *,
     task_router: TaskRouter,
@@ -137,24 +142,43 @@ async def build_overview(
 ) -> dict[str, Any]:
     """The overview, read now; raises when the database cannot be read. With ``manager_id``, the same keys for that
     Manager's tasks, its and its tasks' spend, and its own component only (no schedules)."""
-    try:
-        archived = await db_task_archive.archived_ids()
-    except PoolNotInitializedError:
-        archived = set()
-    if archived:
-        rows = await db_tasks.status_counts(
-            manager_id=None if project_ids is not None else manager_id,
-            project_ids=project_ids,
-            exclude_ids=sorted(archived),
-            exclude_statuses=_ARCHIVED_OVERVIEW_STATUSES,
-        )
-    else:
-        rows = await db_tasks.status_counts(
-            manager_id=None if project_ids is not None else manager_id,
-            project_ids=project_ids,
-        )
     since = local_midnight()
-    spend = await db_llm_records.spend_since(since, manager_id=manager_id, project_ids=project_ids)
+    raw_planners = task_router.running_planners()
+    runs = sorted(worker_pool.runs() if worker_pool else [], key=lambda r: (r["state"] != "running", r["since"]))
+    counted = live_runs.counted()
+    live_tasks = {run.task_id for run in counted if run.task_id}
+
+    async def _load_status_counts() -> list[dict[str, Any]]:
+        try:
+            archived = await db_task_archive.archived_ids()
+        except PoolNotInitializedError:
+            archived = set()
+        if archived:
+            return await db_tasks.status_counts(
+                manager_id=None if project_ids is not None else manager_id,
+                project_ids=project_ids,
+                exclude_ids=sorted(archived),
+                exclude_statuses=_ARCHIVED_OVERVIEW_STATUSES,
+            )
+        return await db_tasks.status_counts(
+            manager_id=None if project_ids is not None else manager_id,
+            project_ids=project_ids,
+        )
+
+    owner_task_ids = (
+        {p["task_id"] for p in raw_planners} | {r["task_id"] for r in runs} | live_tasks
+        if project_ids is None and manager_id is not None
+        else None
+    )
+
+    rows, spend, current_tasks, owners, fleet, schedules = await asyncio.gather(
+        _load_status_counts(),
+        db_llm_records.spend_since(since, manager_id=manager_id, project_ids=project_ids),
+        db_tasks.names_and_projects_of({r["task_id"] for r in runs} | live_tasks),
+        db_tasks.manager_of(owner_task_ids) if owner_task_ids is not None else _const(None),
+        _fleet_managers(managers) if managers is not None else _const(None),
+        schedule_overview(since) if manager_id is None else _const(empty_schedule_overview()),
+    )
 
     names = {row["project_id"]: row["project_name"] for row in rows if row["project_id"] is not None}
     by_project: dict[str, dict[TaskGroup, int]] = {}
@@ -168,21 +192,16 @@ async def build_overview(
     planners = [
         {"agent_id": p["planner_id"], "task_id": p["task_id"], "project_id": p["project_id"],
          "project_name": names.get(p["project_id"]), "requirement": p["requirement"], "name": p["name"]}
-        for p in task_router.running_planners()
+        for p in raw_planners
     ]
-    runs = sorted(worker_pool.runs() if worker_pool else [], key=lambda r: (r["state"] != "running", r["since"]))
-    counted = live_runs.counted()
-    live_tasks = {run.task_id for run in counted if run.task_id}
     # A task can move while its Workers run; dispatch-time project IDs are no longer its scope.
-    current_tasks = await db_tasks.names_and_projects_of({r["task_id"] for r in runs} | live_tasks)
     current_projects = {task_id: task["project_id"] for task_id, task in current_tasks.items()}
     runs = [{**r, "project_id": current_projects.get(r["task_id"], r["project_id"])} for r in runs]
     if project_ids is not None:
         planners = [p for p in planners if p["project_id"] in project_ids]
         runs = [r for r in runs if current_projects.get(r["task_id"]) in project_ids]
         counted = [run for run in counted if current_projects.get(run.task_id or "") in project_ids]
-    elif manager_id is not None:
-        owners = await db_tasks.manager_of({p["task_id"] for p in planners} | {r["task_id"] for r in runs} | live_tasks)
+    elif manager_id is not None and owners is not None:
         own = {task_id for task_id, owner in owners.items() if owner == manager_id}
         planners = [p for p in planners if p["task_id"] in own]
         runs = [r for r in runs if r["task_id"] in own]
@@ -198,7 +217,6 @@ async def build_overview(
         for r in runs
     ]
 
-    fleet = await _fleet_managers(managers) if managers is not None else None
     manager_names = {m["agent_id"]: m["name"] for m in fleet or []} or \
         ({manager.agent_id: "Manager"} if manager else {})
     processes = _processes(counted, step_runs, current_tasks, names, manager_names, now)
@@ -231,7 +249,7 @@ async def build_overview(
         "projects": projects,
         "idle_projects": len(set(names) - active),
         "spend_today": {"since": since.isoformat(), **spend},
-        "schedules": await schedule_overview(since) if manager_id is None else empty_schedule_overview(),
+        "schedules": schedules,
         # Every component not simply running: down and being restarted, or crash-looping (up or down now).
         "health": {"unhealthy": [
             {"name": name, **{key: entry[key] for key in ("state", "up", "restart_count", "last_crash_at",

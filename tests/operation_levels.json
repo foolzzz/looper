@@ -377,6 +377,7 @@
  "no_progress.evaluate": "inside",
  "openapi": "inside",
  "operator_chat.fork_session": "inside",
+ "operator_chat.message_detail": "inside",
  "operator_chat.messages": "inside",
  "operator_chat.reply_events": "inside",
  "operator_chat.save_message": "inside",

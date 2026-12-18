@@ -215,6 +215,105 @@ async def run(server, operation, arguments, principal, headers):
         **({"delivery": delivery} if delivery is not None else {}))
 
 
+_DELTA_COALESCE_FIELDS = {"answer.delta": "text", "answer.thinking": "delta"}
+_SSE_COALESCE_WINDOW_SECONDS = 0.030
+_SSE_COALESCE_MAX_CHARS = 256
+
+
+async def _coalesce_reply_events(
+    events,
+    *,
+    window: float = _SSE_COALESCE_WINDOW_SECONDS,
+    max_chars: int = _SSE_COALESCE_MAX_CHARS,
+):
+    """Coalesce adjacent ``answer.delta`` / ``answer.thinking`` events up to ``window`` or ``max_chars``.
+
+    Uses a persistent ``anext`` task with ``asyncio.wait(..., timeout=...)`` so flushing after
+    the coalescing window never cancels the underlying async generator. Any non-delta barrier
+    (tool start, final answer, phase, heartbeat, error, or kind switch) flushes immediately.
+    """
+    loop = asyncio.get_running_loop()
+    pending_kind: str | None = None
+    pending_field: str | None = None
+    pending_chunks: list[str] = []
+    pending_len = 0
+    flush_deadline = 0.0
+    next_task: asyncio.Task | None = None
+
+    def take_pending() -> dict | None:
+        nonlocal pending_kind, pending_field, pending_chunks, pending_len
+        if pending_kind is None or pending_field is None:
+            return None
+        ev = {"kind": pending_kind, "payload": {pending_field: "".join(pending_chunks)}}
+        pending_kind = None
+        pending_field = None
+        pending_chunks = []
+        pending_len = 0
+        return ev
+
+    try:
+        while True:
+            if next_task is None:
+                next_task = asyncio.create_task(anext(events))
+            if pending_kind is None:
+                try:
+                    event = await next_task
+                except StopAsyncIteration:
+                    return
+                finally:
+                    next_task = None
+            else:
+                remaining = max(0.0, flush_deadline - loop.time())
+                done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                if not done:
+                    flushed = take_pending()
+                    if flushed is not None:
+                        yield flushed
+                    continue
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    flushed = take_pending()
+                    if flushed is not None:
+                        yield flushed
+                    return
+                finally:
+                    next_task = None
+
+            kind = event.get("kind") if isinstance(event, dict) else None
+            field = _DELTA_COALESCE_FIELDS.get(kind) if isinstance(kind, str) else None
+            payload = event.get("payload") if isinstance(event, dict) else None
+            chunk = payload.get(field) if field and isinstance(payload, dict) else None
+            if field is not None and isinstance(chunk, str):
+                if pending_kind is not None and pending_kind != kind:
+                    flushed = take_pending()
+                    if flushed is not None:
+                        yield flushed
+                if pending_kind is None:
+                    pending_kind = kind
+                    pending_field = field
+                    pending_chunks = [chunk]
+                    pending_len = len(chunk)
+                    flush_deadline = loop.time() + window
+                else:
+                    pending_chunks.append(chunk)
+                    pending_len += len(chunk)
+                if window <= 0 or pending_len >= max_chars:
+                    flushed = take_pending()
+                    if flushed is not None:
+                        yield flushed
+                continue
+
+            flushed = take_pending()
+            if flushed is not None:
+                yield flushed
+            yield event
+    finally:
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            await asyncio.gather(next_task, return_exceptions=True)
+
+
 async def stream(server, operation, arguments, principal, headers, writer):
     correlation_id = arguments.get("correlation_id")
     if correlation_id is None:
@@ -225,9 +324,10 @@ async def stream(server, operation, arguments, principal, headers, writer):
                  b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
     events = (server._web_adapter.iter_chat_events(session_id) if correlation_id is None
               else server._web_adapter.iter_sse_events(correlation_id))
+    source = events if correlation_id is None else _coalesce_reply_events(events)
     try:
         # Enter the generator before the first await so cancellation always runs its unsubscribe finally.
-        async for event in events:
+        async for event in source:
             payload = json.dumps(event.get("payload", {}), ensure_ascii=False)
             writer.write(f"event: {event.get('kind', 'message')}\ndata: {payload}\n\n".encode("utf-8"))
             await writer.drain()
@@ -235,6 +335,8 @@ async def stream(server, operation, arguments, principal, headers, writer):
     except ConnectionError:
         pass
     finally:
+        if source is not events:
+            await source.aclose()
         await events.aclose()
         if correlation_id is not None:
             server._web_adapter.close_sse_stream(correlation_id)

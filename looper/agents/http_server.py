@@ -9,6 +9,7 @@ Pure stdlib asyncio — zero external dependencies. Serves:
 from __future__ import annotations
 
 import asyncio
+import gzip
 import html
 import json
 import logging
@@ -78,6 +79,11 @@ API_LATENCY_SAMPLES = 20_000
 # Leave most of serve's 15-second shutdown deadline for agents and the database.
 HTTP_SHUTDOWN_GRACE_SECONDS = 1.0
 HTTP_SHUTDOWN_CLEANUP_SECONDS = 1.0
+KEEP_ALIVE_IDLE_TIMEOUT = 30.0
+KEEP_ALIVE_MAX_REQUESTS = 200
+GZIP_MIN_BYTES = 1024
+GZIP_COMPRESS_LEVEL = 5
+_GZIP_CONTENT_TYPES = frozenset({"application/json", "application/javascript", "image/svg+xml"})
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -249,6 +255,193 @@ def _no_content() -> bytes:
     return b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 
+def _accepts_gzip(headers: Mapping[str, str]) -> bool:
+    raw = headers.get("accept-encoding", "")
+    if not raw:
+        return False
+    for part in raw.split(","):
+        token, *params = part.strip().lower().split(";")
+        if token.strip() == "gzip":
+            q = 1.0
+            for param in params:
+                key, sep, val = param.strip().partition("=")
+                if sep and key.strip() == "q":
+                    try:
+                        q = float(val.strip())
+                    except ValueError:
+                        q = 0.0
+            return q > 0.0
+    return False
+
+
+def _is_compressible_type(content_type: str) -> bool:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return mime.startswith("text/") or mime in _GZIP_CONTENT_TYPES
+
+
+def _wants_keep_alive(http_version: str, headers: Mapping[str, str]) -> bool:
+    if http_version != "HTTP/1.1":
+        return False
+    if "transfer-encoding" in headers or "upgrade" in headers:
+        return False
+    tokens = {t.strip().lower() for t in headers.get("connection", "").split(",") if t.strip()}
+    return "close" not in tokens and "upgrade" not in tokens
+
+
+def _transform_http_response(
+    raw: bytes,
+    *,
+    keep_alive: bool,
+    allow_gzip: bool,
+    remaining_requests: int,
+) -> tuple[bytes, bool]:
+    """Apply optional gzip compression and HTTP/1.1 keep-alive framing to a complete response.
+
+    Returns ``(wire_bytes, kept_alive)``. Streaming, upgraded, 1xx, or length-mismatch payloads
+    are returned unchanged with ``kept_alive=False``.
+    """
+    if not raw.startswith(b"HTTP/1.") or b"\r\n\r\n" not in raw:
+        return raw, False
+    head_bytes, _, body = raw.partition(b"\r\n\r\n")
+    head_text = head_bytes.decode("latin-1")
+    lines = head_text.split("\r\n")
+    status_line = lines[0]
+    status_parts = status_line.split(" ", 2)
+    if len(status_parts) < 2:
+        return raw, False
+    try:
+        status_code = int(status_parts[1])
+    except ValueError:
+        return raw, False
+    if status_code < 200:
+        return raw, False
+
+    parsed_headers: list[tuple[str, str]] = []
+    content_length: int | None = None
+    content_type = ""
+    content_encoding: str | None = None
+    transfer_encoding: str | None = None
+    upgrade: str | None = None
+    for line in lines[1:]:
+        if ":" not in line:
+            return raw, False
+        key, val = line.split(":", 1)
+        val = val.strip()
+        parsed_headers.append((key, val))
+        low = key.lower()
+        if low == "content-length":
+            try:
+                content_length = int(val)
+            except ValueError:
+                return raw, False
+        elif low == "content-type":
+            content_type = val
+        elif low == "content-encoding":
+            content_encoding = val
+        elif low == "transfer-encoding":
+            transfer_encoding = val
+        elif low == "upgrade":
+            upgrade = val
+
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if (
+        mime == "text/event-stream"
+        or transfer_encoding is not None
+        or upgrade is not None
+        or content_length is None
+        or len(body) != content_length
+    ):
+        return raw, False
+
+    compressed = False
+    if (
+        allow_gzip
+        and status_code not in (204, 304)
+        and content_encoding is None
+        and len(body) > GZIP_MIN_BYTES
+        and _is_compressible_type(content_type)
+    ):
+        body = gzip.compress(body, compresslevel=GZIP_COMPRESS_LEVEL)
+        compressed = True
+
+    out_headers: list[tuple[str, str]] = []
+    has_vary_ae = False
+    vary_idx: int | None = None
+    for key, val in parsed_headers:
+        low = key.lower()
+        if low in ("connection", "keep-alive"):
+            continue
+        if low == "content-length":
+            out_headers.append(("Content-Length", str(len(body))))
+            continue
+        if low == "vary":
+            vary_idx = len(out_headers)
+            if "accept-encoding" in {t.strip().lower() for t in val.split(",")}:
+                has_vary_ae = True
+        out_headers.append((key, val))
+
+    if compressed:
+        out_headers.append(("Content-Encoding", "gzip"))
+        if not has_vary_ae:
+            if vary_idx is not None:
+                k, v = out_headers[vary_idx]
+                out_headers[vary_idx] = (k, f"{v}, Accept-Encoding" if v else "Accept-Encoding")
+            else:
+                out_headers.append(("Vary", "Accept-Encoding"))
+
+    kept = keep_alive and remaining_requests > 0
+    if kept:
+        out_headers.append(("Connection", "keep-alive"))
+        out_headers.append(("Keep-Alive", f"timeout={int(KEEP_ALIVE_IDLE_TIMEOUT)}, max={remaining_requests}"))
+    else:
+        out_headers.append(("Connection", "close"))
+
+    rebuilt_head = f"{status_line}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out_headers) + "\r\n"
+    return rebuilt_head.encode("latin-1") + body, kept
+
+
+class _HTTPResponseWriter:
+    """Per-request StreamWriter proxy that applies gzip compression and keep-alive framing."""
+
+    def __init__(
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        can_keep_alive: Callable[[], bool],
+        allow_gzip: bool,
+        remaining_requests: int,
+    ) -> None:
+        self._writer = writer
+        self._can_keep_alive = can_keep_alive
+        self._allow_gzip = allow_gzip
+        self._remaining_requests = remaining_requests
+        self._first_write = True
+        self.keep_alive = False
+
+    def write(self, data: bytes) -> None:
+        if self._first_write and data:
+            self._first_write = False
+            transformed, kept = _transform_http_response(
+                data,
+                keep_alive=self._can_keep_alive(),
+                allow_gzip=self._allow_gzip,
+                remaining_requests=self._remaining_requests,
+            )
+            self.keep_alive = kept
+            self._writer.write(transformed)
+            return
+        if data:
+            self.keep_alive = False
+        self._writer.write(data)
+
+    def close(self) -> None:
+        # Connection lifetime is owned by _handle_connection's keep-alive loop.
+        self.keep_alive = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._writer, name)
+
+
 def _with_run_role(record: dict[str, Any]) -> dict[str, Any]:
     """An ``llm_records`` row with ``task_role`` (``{id, kind, version}``) when its run ran as a role its task's
     Planner defined; a built-in role's run is as it was."""
@@ -384,6 +577,9 @@ class AgentHTTPServer:
         self._config_imports = config_imports.ConfigImports(runtime_root) if runtime_root else None
         self._server: asyncio.Server | None = None
         self._handlers: dict[asyncio.Task, asyncio.StreamWriter] = {}
+        self._idle_handlers: set[asyncio.Task[Any]] = set()
+        self._stopping = False
+        self._mutation_listeners: list[Callable[[str, str], None]] = []
         self._address_publication: Publication | None = None
         self._components: components.Manifest | None = None
         # One accepted task message per (task_id, message_id). A retry waits for that turn instead of starting another.
@@ -425,6 +621,11 @@ class AgentHTTPServer:
             room_obj = getattr(ops_obj, "room", None) if ops_obj is not None else None
             if room_obj is not None and getattr(room_obj, "broadcaster", None) is None:
                 room_obj.broadcaster = self._broadcaster
+
+    def add_mutation_listener(self, listener: Callable[[str, str], None]) -> None:
+        """Register a synchronous callback ``(path, op_id)`` fired after successful v1 mutations."""
+        if listener not in self._mutation_listeners:
+            self._mutation_listeners.append(listener)
 
     @property
     def listening(self) -> bool:
@@ -481,6 +682,7 @@ class AgentHTTPServer:
         # server, so a second start is a no-op rather than binding the port twice.
         if self.listening:
             return
+        self._stopping = False
         from .. import components
 
         # Snapshot the loaded installation once, before accepting requests.
@@ -580,6 +782,7 @@ class AgentHTTPServer:
             self._address_publication = None
 
     async def stop(self) -> None:
+        self._stopping = True
         attention.use_status_checks(None, owner=self._checks_now)
         remote_access = getattr(self, "_remote_access", None)
         if remote_access is not None:
@@ -592,6 +795,18 @@ class AgentHTTPServer:
             self._summary_task = None
         if self._server:
             self._server.close()
+        # Close idle keep-alive sockets immediately so shutdown never stalls waiting on their idle timer.
+        idle = list(getattr(self, "_idle_handlers", ()))
+        for task in idle:
+            writer = getattr(self, "_handlers", {}).get(task)
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            task.cancel()
+        if idle:
+            await asyncio.wait(idle, timeout=HTTP_SHUTDOWN_CLEANUP_SECONDS)
         handlers = dict(self._handlers)
         if handlers:
             _, pending = await asyncio.wait(handlers, timeout=HTTP_SHUTDOWN_GRACE_SECONDS)
@@ -716,213 +931,246 @@ class AgentHTTPServer:
         ssl_obj = writer.get_extra_info("ssl_object")
         is_tls = isinstance(ssl_obj, (ssl.SSLObject, ssl.SSLSocket))
         sign_in_headers = None
+        req_writer: _HTTPResponseWriter | None = None
+        raw_stream_started = False
         try:
-            request_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
-            if not request_line:
-                writer.close()
-                return
-
-            request_str = request_line.decode("utf-8", errors="replace").strip()
-            parts = request_str.split(" ")
-            if len(parts) < 2:
-                writer.write(_json_response(HTTP_400, {"error": "bad request"}))
-                await writer.drain()
-                writer.close()
-                return
-
-            method = parts[0].upper()
-            raw_path = parts[1]
-
-            headers = await self._read_headers(reader)
-            parsed = urllib.parse.urlparse(raw_path)
-            path = parsed.path
-            streamed = method == "POST" and path == "/api/v1/config/import_upload"
-
-            # From this machine itself, no proxy in between: the only place an operator or agent token is taken from.
-            local = operator_auth.direct_local(headers, peer_host=peer_host, listen_host=listen_host,
-                                               bind_host=self._host)
-            area = operator_auth.access(path)
-            sign_in_headers = SIGN_IN_HEADERS if area is operator_auth.Access.SIGN_IN else None
-
-            # Refused before its body is read: another site's page cannot even upload.
-            effective_allowed_hosts = (
-                *self._allowed_hosts,
-                *(self._remote_access.extra_allowed_hosts() if self._remote_access is not None else ()),
-            )
-            refused = request_guard.refusal(headers, bind_host=self._host, public_host=self._public_host,
-                                            allowed_hosts=effective_allowed_hosts)
-            if refused:
-                logger.warning("refused %s %s: %s", method, path, refused)
-                status, answer = (api_v1.error(ErrorCode.FORBIDDEN, refused) if streamed
-                                  else (HTTP_403, {"error": refused}))
-                writer.write(_json_response(status, answer, headers=sign_in_headers))
-                await writer.drain()
-                writer.close()
-                return
-
-            # While the database is unreachable only liveness and the file-based dashboard paths work;
-            # every database-backed API is refused with one typed 503 before token validation (which needs the database).
-            if await self._handle_degraded(method, path, writer):
-                return
-
-            if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
-                credential = operator_auth.presented(headers, port=self._port)
-                reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
-                if (credential is not None and not local
-                        and operator_auth.is_operator(headers, token=self._operator_token)):
-                    reason = operator_auth.NOT_LOCAL
-                logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
-                               " matched (one was presented)" if credential is not None else " was presented")
-                writer.write(_json_response(HTTP_401, {"error": reason},
-                                            headers={"WWW-Authenticate": 'Bearer realm="looper"'}))
-                await writer.drain()
-                writer.close()
-                return
-
-            if area is operator_auth.Access.AGENT and not local:
-                logger.warning("refused %s %s from %s: agent tokens are taken from this machine only", method, path,
-                               peer_host)
-                writer.write(_json_response(HTTP_401, {"error": operator_auth.NOT_LOCAL}))
-                await writer.drain()
-                writer.close()
-                return
-
-            principal = None
-            if area is operator_auth.Access.CLIENT:
+            for request_index in range(KEEP_ALIVE_MAX_REQUESTS):
+                sign_in_headers = None
+                req_writer = None
+                raw_stream_started = False
+                if request_index > 0:
+                    self._idle_handlers.add(connection_task)
                 try:
-                    credential = operator_auth.bearer(headers)
-                    token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
-                             if self._runtime_root and credential and credential.startswith("lmr_") else None)
-                    if mobile_auth.is_device_bearer(headers):
-                        transport_reason = self._mobile_transport_rejection(
-                            headers, peer_host=peer_host, is_tls=is_tls, path=path
-                        )
-                        if transport_reason is not None:
-                            status, answer = self._mobile_v1_transport_error(transport_reason)
-                            writer.write(_json_response(status, answer, headers=V1_HEADERS))
-                            await writer.drain()
-                            writer.close()
-                            return
-                        device, reject_reason = await db_mobile_devices.lookup_device_token(
-                            mobile_auth.device_token(headers) or "",
-                            ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host),
-                        )
-                        if device is None:
-                            mobile_auth.log_auth_rejected(
-                                reason=reject_reason or "invalid", path=path, peer_host=peer_host
+                    request_line = await asyncio.wait_for(reader.readline(), timeout=KEEP_ALIVE_IDLE_TIMEOUT)
+                finally:
+                    self._idle_handlers.discard(connection_task)
+                if not request_line:
+                    return
+
+                request_str = request_line.decode("utf-8", errors="replace").strip()
+                parts = request_str.split(" ")
+                if len(parts) < 2:
+                    writer.write(_json_response(HTTP_400, {"error": "bad request"}))
+                    await writer.drain()
+                    return
+
+                method = parts[0].upper()
+                raw_path = parts[1]
+                http_version = parts[2].upper() if len(parts) >= 3 else "HTTP/1.0"
+
+                headers = await self._read_headers(reader)
+                parsed = urllib.parse.urlparse(raw_path)
+                path = parsed.path
+                streamed = method == "POST" and path == "/api/v1/config/import_upload"
+                allow_gzip = _accepts_gzip(headers)
+                remaining_requests = KEEP_ALIVE_MAX_REQUESTS - request_index
+                wants_keep_alive = (
+                    (request_index + 1 < KEEP_ALIVE_MAX_REQUESTS)
+                    and _wants_keep_alive(http_version, headers)
+                )
+
+                # From this machine itself, no proxy in between: the only place an operator or agent token is taken from.
+                local = operator_auth.direct_local(headers, peer_host=peer_host, listen_host=listen_host,
+                                                   bind_host=self._host)
+                area = operator_auth.access(path)
+                sign_in_headers = SIGN_IN_HEADERS if area is operator_auth.Access.SIGN_IN else None
+
+                # Refused before its body is read: another site's page cannot even upload.
+                effective_allowed_hosts = (
+                    *self._allowed_hosts,
+                    *(self._remote_access.extra_allowed_hosts() if self._remote_access is not None else ()),
+                )
+                refused = request_guard.refusal(headers, bind_host=self._host, public_host=self._public_host,
+                                                allowed_hosts=effective_allowed_hosts)
+                if refused:
+                    logger.warning("refused %s %s: %s", method, path, refused)
+                    status, answer = (api_v1.error(ErrorCode.FORBIDDEN, refused) if streamed
+                                      else (HTTP_403, {"error": refused}))
+                    writer.write(_json_response(status, answer, headers=sign_in_headers))
+                    await writer.drain()
+                    return
+
+                # While the database is unreachable only liveness and the file-based dashboard paths work;
+                # every database-backed API is refused with one typed 503 before token validation (which needs the database).
+                if await self._handle_degraded(method, path, writer):
+                    return
+
+                if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
+                    credential = operator_auth.presented(headers, port=self._port)
+                    reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
+                    if (credential is not None and not local
+                            and operator_auth.is_operator(headers, token=self._operator_token)):
+                        reason = operator_auth.NOT_LOCAL
+                    logger.warning("refused %s %s from %s: no operator credential%s", method, path, peer_host,
+                                   " matched (one was presented)" if credential is not None else " was presented")
+                    writer.write(_json_response(HTTP_401, {"error": reason},
+                                                headers={"WWW-Authenticate": 'Bearer realm="looper"'}))
+                    await writer.drain()
+                    return
+
+                if area is operator_auth.Access.AGENT and not local:
+                    logger.warning("refused %s %s from %s: agent tokens are taken from this machine only", method, path,
+                                   peer_host)
+                    writer.write(_json_response(HTTP_401, {"error": operator_auth.NOT_LOCAL}))
+                    await writer.drain()
+                    return
+
+                principal = None
+                if area is operator_auth.Access.CLIENT:
+                    try:
+                        credential = operator_auth.bearer(headers)
+                        token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
+                                 if self._runtime_root and credential and credential.startswith("lmr_") else None)
+                        if mobile_auth.is_device_bearer(headers):
+                            transport_reason = self._mobile_transport_rejection(
+                                headers, peer_host=peer_host, is_tls=is_tls, path=path
                             )
-                            status, answer = api_v1.error(ErrorCode.UNAUTHORIZED, "invalid or revoked device token")
-                            writer.write(_json_response(status, answer, headers={
-                                **V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}))
-                            await writer.drain()
-                            writer.close()
-                            return
-                        principal = api_v1.Principal(
-                            "operator", device_id=device["device_id"], device_scope=device["scope"]
-                        )
-                    elif operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
-                                                  listen_host=listen_host, bind_host=self._host):
-                        # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
-                        # caller-supplied client label to restrict an unrestricted operator credential.
-                        if (method, path) not in operator_auth.RETRIEVAL_READS:
-                            status, answer = api_v1.error(ErrorCode.FORBIDDEN,
-                                "the memory credential allows only the three retrieval reads")
-                            writer.write(_json_response(status, answer, headers=V1_HEADERS))
-                            await writer.drain()
-                            return
-                        principal = api_v1.OPERATOR
-                    else:
-                        principal = await self._client_principal(headers, local=local)
-                except Exception:
-                    logger.warning("could not check an API client token for %s %s from %s", method, path, peer_host,
-                                   exc_info=True)
-                    status, answer = api_v1.error(
-                        ErrorCode.UNAVAILABLE, "Looper could not check the token now; try again")
-                    writer.write(_json_response(status, answer, headers=V1_HEADERS))
-                    await writer.drain()
-                    writer.close()
-                    return
-                if principal is None:
-                    logger.warning("refused %s %s from %s: no valid API client token%s", method, path, peer_host,
-                                   " (one was presented)" if operator_auth.bearer(headers) is not None
-                                   else " (none was presented)")
-                    status, answer = api_v1.error(
-                        ErrorCode.UNAUTHORIZED,
-                        "a valid API client token is required: create one in Settings → API clients, "
-                        "then run `loopercli login`")
-                    writer.write(_json_response(status, answer, headers={
-                        **V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}))
-                    await writer.drain()
-                    writer.close()
-                    return
-
-            query = dict(urllib.parse.parse_qsl(
-                parsed.query, keep_blank_values=area is operator_auth.Access.DASHBOARD))
-            cap = (config_imports.UPLOAD_MAX_BYTES if streamed or path == "/api/v1/config/import_preview"
-                   else REQUEST_BODY_MAX_BYTES)
-            if area is operator_auth.Access.SIGN_IN:
-                cap = 4096
-            elif area is operator_auth.Access.WEBHOOK:
-                cap = webhooks.WEBHOOK_BODY_MAX_BYTES
-            body = b""
-            try:
-                content_length = int(headers.get("content-length", "0"))
-            except ValueError:
-                content_length = -1
-            if content_length < 0:
-                status, answer = (api_v1.error(ErrorCode.INVALID, "bad Content-Length") if streamed
-                                  else (HTTP_400, {"error": "bad Content-Length"}))
-                writer.write(_json_response(status, answer, headers=V1_HEADERS if streamed else sign_in_headers))
-                await writer.drain()
-                return
-            if content_length > cap:
-                message = (f"the request body has {content_length} bytes; "
-                           f"{'a configuration import' if streamed else 'the server'} takes at most "
-                           f"{cap // (1024 * 1024)} MiB ({cap} bytes)")
-                status, answer = (api_v1.error(ErrorCode.INVALID, message, status=HTTP_413) if streamed
-                                  else (HTTP_413, {"error": message}))
-                writer.write(_json_response(status, answer, headers=V1_HEADERS if streamed else sign_in_headers))
-                await writer.drain()
-                return
-            if streamed:
-                if headers.get("expect", "").lower() == "100-continue":
-                    writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
-                    await writer.drain()
-                await self._handle_v1(method, path, query, headers, b"", writer, principal,
-                                      upload=(reader, content_length))
-                return
-            if content_length > 0:
-                body = await asyncio.wait_for(
-                    reader.readexactly(content_length), timeout=30.0
-                )
-
-            if method == "OPTIONS" and area is operator_auth.Access.DASHBOARD:
-                writer.write(_no_content())
-                await writer.drain()
-                writer.close()
-                return
-
-            if area is operator_auth.Access.SIGN_IN:
-                await self._handle_sign_in(method, path, query, headers, body, peer_host, writer)
-            elif area is operator_auth.Access.MOBILE:
-                await self._handle_mobile_api(
-                    method, path, query, headers, body, peer_host, local, reader, writer, is_tls=is_tls
-                )
-            elif area is operator_auth.Access.WEBHOOK:
-                await self._handle_webhook_api(method, path, headers, body, writer)
-            elif area is operator_auth.Access.AGENT:
-                await self._handle_agent_api(method, path, headers, body, writer)
-            elif area is operator_auth.Access.CLIENT:
-                v1_headers = headers
-                if "last-event-id" not in headers and query.get("last_event_id"):
-                    v1_headers = {**headers, "last-event-id": query["last_event_id"]}
-                if method == "GET" and path == "/api/v1/events/stream":
-                    if principal.kind != "operator":
-                        status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+                            if transport_reason is not None:
+                                status, answer = self._mobile_v1_transport_error(transport_reason)
+                                writer.write(_json_response(status, answer, headers=V1_HEADERS))
+                                await writer.drain()
+                                return
+                            device, reject_reason = await db_mobile_devices.lookup_device_token(
+                                mobile_auth.device_token(headers) or "",
+                                ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host),
+                            )
+                            if device is None:
+                                mobile_auth.log_auth_rejected(
+                                    reason=reject_reason or "invalid", path=path, peer_host=peer_host
+                                )
+                                status, answer = api_v1.error(ErrorCode.UNAUTHORIZED, "invalid or revoked device token")
+                                writer.write(_json_response(status, answer, headers={
+                                    **V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}))
+                                await writer.drain()
+                                return
+                            principal = api_v1.Principal(
+                                "operator", device_id=device["device_id"], device_scope=device["scope"]
+                            )
+                        elif operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
+                                                      listen_host=listen_host, bind_host=self._host):
+                            # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
+                            # caller-supplied client label to restrict an unrestricted operator credential.
+                            if (method, path) not in operator_auth.RETRIEVAL_READS:
+                                status, answer = api_v1.error(ErrorCode.FORBIDDEN,
+                                    "the memory credential allows only the three retrieval reads")
+                                writer.write(_json_response(status, answer, headers=V1_HEADERS))
+                                await writer.drain()
+                                return
+                            principal = api_v1.OPERATOR
+                        else:
+                            principal = await self._client_principal(headers, local=local)
+                    except Exception:
+                        logger.warning("could not check an API client token for %s %s from %s", method, path, peer_host,
+                                       exc_info=True)
+                        status, answer = api_v1.error(
+                            ErrorCode.UNAVAILABLE, "Looper could not check the token now; try again")
                         writer.write(_json_response(status, answer, headers=V1_HEADERS))
                         await writer.drain()
-                    else:
-                        stream = asyncio.create_task(self._v1_events_stream(query, v1_headers, principal, writer))
+                        return
+                    if principal is None:
+                        logger.warning("refused %s %s from %s: no valid API client token%s", method, path, peer_host,
+                                       " (one was presented)" if operator_auth.bearer(headers) is not None
+                                       else " (none was presented)")
+                        status, answer = api_v1.error(
+                            ErrorCode.UNAUTHORIZED,
+                            "a valid API client token is required: create one in Settings → API clients, "
+                            "then run `loopercli login`")
+                        writer.write(_json_response(status, answer, headers={
+                            **V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}))
+                        await writer.drain()
+                        return
+
+                query = dict(urllib.parse.parse_qsl(
+                    parsed.query, keep_blank_values=area is operator_auth.Access.DASHBOARD))
+                cap = (config_imports.UPLOAD_MAX_BYTES if streamed or path == "/api/v1/config/import_preview"
+                       else REQUEST_BODY_MAX_BYTES)
+                if area is operator_auth.Access.SIGN_IN:
+                    cap = 4096
+                elif area is operator_auth.Access.WEBHOOK:
+                    cap = webhooks.WEBHOOK_BODY_MAX_BYTES
+                body = b""
+                try:
+                    content_length = int(headers.get("content-length", "0"))
+                except ValueError:
+                    content_length = -1
+                if content_length < 0:
+                    status, answer = (api_v1.error(ErrorCode.INVALID, "bad Content-Length") if streamed
+                                      else (HTTP_400, {"error": "bad Content-Length"}))
+                    writer.write(_json_response(status, answer, headers=V1_HEADERS if streamed else sign_in_headers))
+                    await writer.drain()
+                    return
+                if content_length > cap:
+                    message = (f"the request body has {content_length} bytes; "
+                               f"{'a configuration import' if streamed else 'the server'} takes at most "
+                               f"{cap // (1024 * 1024)} MiB ({cap} bytes)")
+                    status, answer = (api_v1.error(ErrorCode.INVALID, message, status=HTTP_413) if streamed
+                                      else (HTTP_413, {"error": message}))
+                    writer.write(_json_response(status, answer, headers=V1_HEADERS if streamed else sign_in_headers))
+                    await writer.drain()
+                    return
+                if streamed:
+                    raw_stream_started = True
+                    if headers.get("expect", "").lower() == "100-continue":
+                        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                        await writer.drain()
+                    await self._handle_v1(method, path, query, headers, b"", writer, principal,
+                                          upload=(reader, content_length))
+                    return
+                if content_length > 0:
+                    body = await asyncio.wait_for(
+                        reader.readexactly(content_length), timeout=30.0
+                    )
+
+                req_writer = _HTTPResponseWriter(
+                    writer,
+                    can_keep_alive=lambda: wants_keep_alive and not self._stopping,
+                    allow_gzip=allow_gzip,
+                    remaining_requests=remaining_requests,
+                )
+
+                if method == "OPTIONS" and area is operator_auth.Access.DASHBOARD:
+                    req_writer.write(_no_content())
+                    await req_writer.drain()
+                elif area is operator_auth.Access.SIGN_IN:
+                    await self._handle_sign_in(method, path, query, headers, body, peer_host, req_writer)
+                elif area is operator_auth.Access.MOBILE:
+                    await self._handle_mobile_api(
+                        method, path, query, headers, body, peer_host, local, reader, req_writer, is_tls=is_tls
+                    )
+                elif area is operator_auth.Access.WEBHOOK:
+                    await self._handle_webhook_api(method, path, headers, body, req_writer)
+                elif area is operator_auth.Access.AGENT:
+                    await self._handle_agent_api(method, path, headers, body, req_writer)
+                elif area is operator_auth.Access.CLIENT:
+                    v1_headers = headers
+                    if "last-event-id" not in headers and query.get("last_event_id"):
+                        v1_headers = {**headers, "last-event-id": query["last_event_id"]}
+                    if method == "GET" and path == "/api/v1/events/stream":
+                        if principal.kind != "operator":
+                            status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+                            req_writer.write(_json_response(status, answer, headers=V1_HEADERS))
+                            await req_writer.drain()
+                        else:
+                            raw_stream_started = True
+                            stream = asyncio.create_task(self._v1_events_stream(query, v1_headers, principal, writer))
+                            device_id = principal.device_id if principal is not None else None
+                            if device_id:
+                                self._register_device_stream(device_id, stream, writer)
+                            disconnected = asyncio.create_task(reader.read())
+                            try:
+                                await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                            finally:
+                                if device_id:
+                                    self._unregister_device_stream(device_id, stream, writer)
+                                for task in (stream, disconnected):
+                                    if not task.done():
+                                        task.cancel()
+                                await asyncio.gather(stream, disconnected, return_exceptions=True)
+                            return
+                    elif method == "POST" and path in ("/api/v1/tasks/activity_stream",
+                            "/api/v1/operator_chat/reply_events", "/api/v1/operator_chat/thread_events"):
+                        raw_stream_started = True
+                        stream = asyncio.create_task(self._handle_v1(method, path, query, v1_headers, body, writer, principal))
                         device_id = principal.device_id if principal is not None else None
                         if device_id:
                             self._register_device_stream(device_id, stream, writer)
@@ -936,41 +1184,35 @@ class AgentHTTPServer:
                                 if not task.done():
                                     task.cancel()
                             await asyncio.gather(stream, disconnected, return_exceptions=True)
-                elif method == "POST" and path in ("/api/v1/tasks/activity_stream",
-                        "/api/v1/operator_chat/reply_events", "/api/v1/operator_chat/thread_events"):
-                    stream = asyncio.create_task(self._handle_v1(method, path, query, v1_headers, body, writer, principal))
-                    device_id = principal.device_id if principal is not None else None
-                    if device_id:
-                        self._register_device_stream(device_id, stream, writer)
-                    disconnected = asyncio.create_task(reader.read())
-                    try:
-                        await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        if device_id:
-                            self._unregister_device_stream(device_id, stream, writer)
-                        for task in (stream, disconnected):
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(stream, disconnected, return_exceptions=True)
+                        return
+                    else:
+                        await self._handle_v1(method, path, query, v1_headers, body, req_writer, principal)
+                elif path == operator_auth.SIGN_IN_LINK_PATH:
+                    await self._sign_in_link(method, headers, peer_host, req_writer)
+                elif area is operator_auth.Access.OPERATOR:
+                    await self._route_api(method, path, query, body, req_writer, headers)
                 else:
-                    await self._handle_v1(method, path, query, v1_headers, body, writer, principal)
-            elif path == operator_auth.SIGN_IN_LINK_PATH:
-                await self._sign_in_link(method, headers, peer_host, writer)
-            elif area is operator_auth.Access.OPERATOR:
-                await self._route_api(method, path, query, body, writer, headers)
-            else:
-                await self._serve_static(path, writer, headers=headers, query=query, local=local)
+                    await self._serve_static(path, req_writer, headers=headers, query=query, local=local)
+
+                is_closing = getattr(writer, "is_closing", None)
+                if not req_writer.keep_alive or self._stopping or (callable(is_closing) and is_closing()):
+                    return
 
         except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
             pass
         except Exception:
             logger.exception("error handling HTTP request")
-            try:
-                writer.write(_json_response(HTTP_500, {"error": "internal server error"}, headers=sign_in_headers))
-                await writer.drain()
-            except Exception:
-                pass
+            if req_writer is not None:
+                req_writer.keep_alive = False
+            # Never inject a fallback 500 frame after headers/bytes were already sent on the wire.
+            if not raw_stream_started and (req_writer is None or getattr(req_writer, "_first_write", True)):
+                try:
+                    writer.write(_json_response(HTTP_500, {"error": "internal server error"}, headers=sign_in_headers))
+                    await writer.drain()
+                except Exception:
+                    pass
         finally:
+            self._idle_handlers.discard(connection_task)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -1182,6 +1424,15 @@ class AgentHTTPServer:
                 )
         if _v1_bumps_config_revision(path, op_id):
             config_revision.bump(op_id)
+        if topics and "task.changed" in topics:
+            projects.invalidate_task_detail_cache(None if task_id == "*" else task_id)
+        elif _v1_bumps_config_revision(path, op_id) or path.startswith(("/api/v1/tasks/", "/api/v1/ops/gates/", "/api/v1/ops/tasks/", "/api/v1/projects/")):
+            projects.invalidate_task_detail_cache(None)
+        for listener in list(self._mutation_listeners):
+            try:
+                listener(path, op_id)
+            except Exception:
+                logger.debug("mutation listener failed for %s", op_id, exc_info=True)
 
     @staticmethod
     def _v1_body(body: bytes) -> dict[str, Any] | None:
