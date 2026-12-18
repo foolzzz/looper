@@ -1282,7 +1282,8 @@ class SpecialistMemoryDistillService:
         if timeout is None:
             await self._queue.join()
         else:
-            await asyncio.wait_for(self._queue.join(), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self._queue.join()
 
     async def _default_distill(self, payload: DistillInput) -> model_call.CallResult[DistillReply]:
         return await distill_with_model(
