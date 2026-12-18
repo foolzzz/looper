@@ -1305,3 +1305,106 @@ def test_live_worker_hardening_profile_failfast_steers_guard_review_non_resurrec
         assert coord_after is not None and coord_after["coordinator_mode"] == "planner"
 
     run_db(check, monkeypatch, timeout=60)
+
+
+def test_reviewed_sha_rejects_git_option_injection_and_midturn_review_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # _git_incremental_diff ignores option-like since_sha and passes --end-of-options for valid hex SHAs
+    captured_args: list[tuple[str, ...]] = []
+
+    def _fake_git_run(directory, *args, **kwargs):
+        captured_args.append(tuple(args))
+        if args[:2] == ("rev-parse", "HEAD"):
+            return SimpleNamespace(returncode=0, stdout="deadbeef12345678\n")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(live_workers_mod.git_safe, "run", _fake_git_run)
+    live_workers_mod._git_incremental_diff(str(tmp_path), "--output=evil.txt")
+    assert ("diff",) in captured_args
+    assert not any("--output=evil.txt" in arg for call in captured_args for arg in call)
+
+    captured_args.clear()
+    live_workers_mod._git_incremental_diff(str(tmp_path), "0123abcd")
+    assert ("diff", "--end-of-options", "0123abcd..HEAD") in captured_args
+
+    async def check(pool):
+        proj = await db_projects.create_project(name="dedup-proj", work_dir=str(tmp_path))
+        proj_id = proj["id"]
+        gate = asyncio.Event()
+        turn_entered = asyncio.Event()
+        scheduled_calls: list[tuple[str, int | None]] = []
+
+        class _GatedSession(_FakeLiveSession):
+            async def run_turn(self, prompt, on_event=None):
+                turn_entered.set()
+                await gate.wait()
+                return await super().run_turn(prompt, on_event=on_event)
+
+        lw_pool = LiveWorkerPool(
+            runtime_root=tmp_path,
+            session_factory=lambda spec: _GatedSession(spec) if spec.role_kind == "work" else _FakeLiveSession(spec),
+        )
+        orig_schedule = lw_pool._maybe_schedule_async_review
+
+        def _spy_schedule(task_id: str, work_dispatch_id: str, *, turn_count: int | None = None) -> None:
+            before = len(lw_pool._scheduled_reviews)
+            orig_schedule(task_id, work_dispatch_id, turn_count=turn_count)
+            if len(lw_pool._scheduled_reviews) > before:
+                scheduled_calls.append((work_dispatch_id, turn_count))
+
+        monkeypatch.setattr(lw_pool, "_maybe_schedule_async_review", _spy_schedule)
+        try:
+            started = await lw_pool.start_workers(
+                title="Mid-turn dedup & SHA check",
+                project=proj_id,
+                review_enabled=True,
+                workers=[{"seat_key": "dev@w1", "spec": "Build"}],
+            )
+            tid = started["task_id"]
+            work = next(w for w in started["workers"] if w["role_kind"] == "work")
+            did = work["dispatch_id"]
+            await asyncio.wait_for(turn_entered.wait(), timeout=2.0)
+
+            # Option-like reviewed_sha must be rejected by record_worker_done
+            with pytest.raises(OpError) as sha_exc:
+                await lw_pool.record_worker_done(
+                    task_id=tid,
+                    seat_key="reviewer@review",
+                    outcome="succeeded",
+                    verdict="approved",
+                    reviewed_sha="--output=evil.txt",
+                )
+            assert sha_exc.value.code is ErrorCode.INVALID
+
+            # Calling record_worker_done mid-turn (turn 1) records dedup key (did, 1)
+            await lw_pool.record_worker_done(
+                task_id=tid,
+                seat_key="dev@w1",
+                outcome="succeeded",
+                summary="Turn 1 done mid-turn",
+            )
+            gate.set()
+            await _wait_for_state(did, "idle")
+            # Turn 1 completion MUST NOT dispatch a duplicate second review for turn 1
+            assert scheduled_calls == [(did, 1)]
+
+            # Starting turn 2 MUST schedule a fresh review keyed at turn 2
+            turn_entered.clear()
+            gate.clear()
+            await lw_pool.send_to_worker(task_id=tid, to=did, body="Follow-up turn 2")
+            await asyncio.wait_for(turn_entered.wait(), timeout=2.0)
+            await lw_pool.record_worker_done(
+                task_id=tid,
+                seat_key="dev@w1",
+                outcome="succeeded",
+                summary="Turn 2 done mid-turn",
+            )
+            gate.set()
+            await _wait_for_state(did, "idle")
+            assert scheduled_calls == [(did, 1), (did, 2)]
+        finally:
+            gate.set()
+            await lw_pool.stop_all()
+
+    run_db(check, monkeypatch, timeout=60)

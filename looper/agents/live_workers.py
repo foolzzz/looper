@@ -54,6 +54,7 @@ MAX_FAST_FIX_ROUNDS = 2
 EVENT_RING_SIZE = 200
 
 _SEAT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 _CANONICAL_EVENT_KINDS = frozenset({
     "turn_start",
     "assistant",
@@ -411,9 +412,11 @@ def _git_head_sha(work_dir: str) -> str | None:
 
 def _git_incremental_diff(work_dir: str, since_sha: str | None) -> tuple[str, str | None]:
     head_sha = _git_head_sha(work_dir)
+    clean_since = since_sha.strip() if isinstance(since_sha, str) else ""
+    valid_since = clean_since if (clean_since and _GIT_SHA_RE.fullmatch(clean_since) is not None) else None
     diff_args = (
-        ("diff", f"{since_sha}..HEAD")
-        if (since_sha and head_sha and since_sha != head_sha)
+        ("diff", "--end-of-options", f"{valid_since}..HEAD")
+        if (valid_since and head_sha and valid_since != head_sha)
         else ("diff",)
     )
     try:
@@ -1953,6 +1956,15 @@ class LiveWorkerPool:
 
         result_extra: dict[str, Any] = {}
         if row["role_kind"] == "review":
+            clean_reviewed_sha: str | None = None
+            if reviewed_sha is not None and str(reviewed_sha).strip():
+                cand = str(reviewed_sha).strip()
+                if _GIT_SHA_RE.fullmatch(cand) is None:
+                    raise OpError(
+                        ErrorCode.INVALID,
+                        f"reviewed_sha must be a 4-64 character hex git commit SHA (got {reviewed_sha!r})",
+                    )
+                clean_reviewed_sha = cand
             eff_verdict = verdict if verdict in ("approved", "changes_requested") else (
                 "approved" if outcome == "succeeded" else "changes_requested"
             )
@@ -1960,7 +1972,7 @@ class LiveWorkerPool:
             if eff_verdict == "approved":
                 # Supersede any stale async review tasks queued before this explicit approval.
                 self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
-                sha = reviewed_sha or await asyncio.to_thread(_git_head_sha, str(row["work_dir"]))
+                sha = clean_reviewed_sha or await asyncio.to_thread(_git_head_sha, str(row["work_dir"]))
                 if sha:
                     updates["last_reviewed_sha"] = sha
                 updates["fast_fix_rounds"] = 0
@@ -2007,7 +2019,10 @@ class LiveWorkerPool:
             updated = await db_live_workers.update_dispatch(did, updates)
             if outcome == "succeeded":
                 turn_no = int((updated or row).get("turn_count") or 0)
-                self._maybe_schedule_async_review(task_id, did, turn_count=turn_no)
+                # When called mid-turn (handle.state == "working"), DB turn_count has not yet been
+                # incremented by _run_turn_loop, which will record turn_no + 1 upon turn completion.
+                effective_turn = (turn_no + 1) if (handle is not None and handle.state == "working") else turn_no
+                self._maybe_schedule_async_review(task_id, did, turn_count=effective_turn)
                 result_extra["async_review_triggered"] = True
 
         return {
