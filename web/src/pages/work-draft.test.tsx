@@ -20,7 +20,10 @@ const writes: { url: string; body: Record<string, unknown> }[] = [];
 const settle = async () => { for (let n = 0; n < 15; n++) await act(async () => { await Promise.resolve(); }); };
 const button = (label: string) => [...host.querySelectorAll("button")].find(item => item.textContent === label)!;
 const input = () => host.querySelector('textarea')!;
-const autoStartToggle = () => host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+const autoStartToggle = () =>
+  [...host.querySelectorAll("label")]
+    .find(label => label.textContent?.includes("发送后立即开始"))
+    ?.querySelector('input[type="checkbox"]') as HTMLInputElement;
 async function setAutoStart(checked: boolean) {
   if (autoStartToggle().checked === checked) return;
   act(() => autoStartToggle().click());

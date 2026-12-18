@@ -1,0 +1,3 @@
+### Changed
+
+- **Background project task tree 3-day filter, archived exclusion, and priority sorting**: added a persisted `仅近 3 天` / `Last 3 days` checkbox (checked by default) to the Work sidebar's `Background` header, excluded archived tasks in SQL before `LIMIT` on `/api/v1/tasks/page` so projects always show up to 50 non-archived tasks, added optional `since_days`, `sort: "priority"`, and `include_archived` parameters with composite keyset pagination, sorted project tasks strictly by status priority (anomalous -> in progress -> waiting/pending -> completed, then most recently updated descending), and aligned sidebar project count badges with non-archived / filtered counts.
