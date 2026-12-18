@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildSplitRows,
+  clearWorkDiffCache,
+  diffCommentsStorageKey,
+  diffDraftStorageKey,
   diffFileSignature,
   diffViewedStorageKey,
   formatReviewFeedback,
@@ -23,6 +26,7 @@ async function settle() {
 }
 
 beforeEach(() => {
+  clearWorkDiffCache();
   window.sessionStorage.clear();
   window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   host = document.createElement("div");
@@ -33,6 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  clearWorkDiffCache();
   window.sessionStorage.clear();
   window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   vi.unstubAllGlobals();
@@ -386,5 +391,175 @@ describe("WorkDiffViewer", () => {
     expect(onSent).not.toHaveBeenCalled();
     expect(host.textContent).toContain("已暂存 1 条行级评审意见");
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("Service unavailable");
+  });
+
+  it("defaults to Combined Continuous Multi-File view with sticky filter/jump bar and single-file filter click", async () => {
+    const fileA = makeFile({ path: "src/app.ts" });
+    const fileB = makeFile({ path: "src/utils.ts", additions: 1, deletions: 0, patch: SECOND_PATCH });
+
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      status: "ok",
+      result: {
+        task_id: "t-combined",
+        kind: "ok",
+        scope: "task_branch",
+        truncated: false,
+        reason: null,
+        files: [fileA, fileB],
+      },
+    })));
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-combined" />);
+    });
+    await settle();
+
+    // Combined multi-file view renders both changed files simultaneously.
+    expect(host.querySelector('[data-diff-scope]')?.getAttribute("data-diff-scope")).toBe("all");
+    expect(host.querySelectorAll("[data-diff-file-section]")).toHaveLength(2);
+    expect(host.textContent).toContain("const c = 4;");
+    expect(host.textContent).toContain("export function ok()");
+
+    // Sticky file filter narrows continuous stream cleanly.
+    const filterInput = host.querySelector<HTMLInputElement>('input[aria-label="筛选改动文件"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(filterInput, "utils");
+      filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(host.querySelectorAll("[data-diff-file-section]")).toHaveLength(1);
+    expect(host.querySelector('[data-diff-file-section="src/utils.ts"]')).not.toBeNull();
+
+    // Clicking a single file in the sidebar filters to single-file mode; clicking All restores combined view.
+    const fileAButton = [...host.querySelectorAll<HTMLButtonElement>("aside button")].find((b) => b.textContent?.includes("src/app.ts"))!;
+    await act(async () => { fileAButton.click(); });
+    expect(host.querySelector('[data-diff-scope]')?.getAttribute("data-diff-scope")).toBe("single");
+    expect(host.querySelectorAll("[data-diff-file-section]")).toHaveLength(1);
+    expect(host.querySelector('[data-diff-file-section="src/app.ts"]')).not.toBeNull();
+
+    const allFilesBtn = host.querySelector<HTMLButtonElement>("[data-diff-scope-all]")!;
+    await act(async () => { allFilesBtn.click(); });
+    expect(host.querySelector('[data-diff-scope]')?.getAttribute("data-diff-scope")).toBe("all");
+    expect(host.querySelectorAll("[data-diff-file-section]")).toHaveLength(2);
+  });
+
+  it("renders cached diff immediately via SWR cache without blanking to a spinner on revisit", async () => {
+    let resolveSecond: ((res: Response) => void) | null = null;
+    let callCount = 0;
+
+    vi.stubGlobal("fetch", vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve(Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-swr",
+            kind: "ok",
+            scope: "task_branch",
+            truncated: false,
+            reason: null,
+            files: [makeFile()],
+          },
+        }));
+      }
+      return new Promise<Response>((resolve) => {
+        resolveSecond = resolve;
+      });
+    }));
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-swr" />);
+    });
+    await settle();
+    expect(host.textContent).toContain("const c = 4;");
+
+    // Unmount and remount for the same taskId while revalidation fetch is still pending.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-swr" />);
+    });
+
+    // Cached diff renders on frame 0 with zero loading spinner.
+    expect(host.textContent).toContain("const c = 4;");
+    expect(host.textContent).not.toContain("正在读取代码改动");
+
+    // Resolve background revalidation with updated patch.
+    await act(async () => {
+      resolveSecond?.(Response.json({
+        status: "ok",
+        result: {
+          task_id: "t-swr",
+          kind: "ok",
+          scope: "task_branch",
+          truncated: false,
+          reason: null,
+          files: [makeFile({ patch: `${SAMPLE_PATCH}+const swrUpdated = true;\n` })],
+        },
+      }));
+    });
+    await settle();
+    expect(host.textContent).toContain("const swrUpdated = true;");
+  });
+
+  it("persists unsent line draftBody and staged comments in sessionStorage across task switches", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as { task_id?: string } : {};
+      return Response.json({
+        status: "ok",
+        result: {
+          task_id: body.task_id ?? "t-draft",
+          kind: "ok",
+          scope: "task_branch",
+          truncated: false,
+          reason: null,
+          files: [makeFile()],
+        },
+      });
+    }));
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-draft" />);
+    });
+    await settle();
+
+    // Save one staged comment on line 2.
+    const addLine2 = host.querySelector<HTMLButtonElement>('button[aria-label="在 src/app.ts 第 2 行添加评审意见"]')!;
+    await act(async () => { addLine2.click(); });
+    let textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "已暂存意见");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "保存意见")!;
+    await act(async () => { saveBtn.click(); });
+    expect(window.sessionStorage.getItem(diffCommentsStorageKey("t-draft"))).toContain("已暂存意见");
+
+    // Start typing an unsent draft on line 3 without clicking Save.
+    const addLine3 = host.querySelector<HTMLButtonElement>('button[aria-label="在 src/app.ts 第 3 行添加评审意见"]')!;
+    await act(async () => { addLine3.click(); });
+    textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "未提交草稿内容");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(window.sessionStorage.getItem(diffDraftStorageKey("t-draft", "src/app.ts", 3))).toBe("未提交草稿内容");
+
+    // Switch to another task, then switch back to t-draft.
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-other" />);
+    });
+    await settle();
+    expect(host.textContent).not.toContain("已暂存意见");
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-draft" />);
+    });
+    await settle();
+
+    // Both the staged comment AND the unsent in-progress draftBody are restored cleanly.
+    expect(host.textContent).toContain("已暂存 1 条行级评审意见");
+    const restoredTextarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
+    expect(restoredTextarea).not.toBeNull();
+    expect(restoredTextarea.value).toBe("未提交草稿内容");
   });
 });
