@@ -67,6 +67,7 @@ _GEMINI_BY_USE: Mapping[str, str] = MappingProxyType({
     "outbound_check": GEMINI_CARBON_PROFILE_NAME,
     "memory_draft": GEMINI_CARBON_PROFILE_NAME,
     "memory_retro": GEMINI_CARBON_PROFILE_NAME,
+    "specialist_memory_distill": GEMINI_CARBON_PROFILE_NAME,
     "chat_router": GEMINI_HYDROGEN_PROFILE_NAME,
     "leads_check": GEMINI_HYDROGEN_PROFILE_NAME,
     "processor.subscription": GEMINI_HYDROGEN_PROFILE_NAME,
@@ -709,6 +710,14 @@ async def _apply_mode_assignments(conn, assignments: Mapping[str, str | None]) -
         else:
             roles[use.role] = profile_id
     for role, use_map in independent_by_role.items():
+        if role in roles:
+            role_profile = roles[role]
+            for use_id, profile_id in use_map.items():
+                if profile_id is None or profile_id == role_profile:
+                    await model_use_profiles.clear_profile(use_id, conn=conn)
+                else:
+                    await model_use_profiles.set_profile(use_id, profile_id, conn=conn)
+            continue
         distinct = set(use_map.values())
         if len(distinct) == 1:
             roles[role] = next(iter(distinct))

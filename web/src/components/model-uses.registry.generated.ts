@@ -32,5 +32,6 @@ export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "outbound_check", role: "outbound_check", group: "review_advice", follows: null, setting_scope: "role" },
   { id: "memory_draft", role: "memory_draft", group: "memory", follows: null, setting_scope: "role" },
   { id: "memory_retro", role: "memory_retro", group: "memory", follows: null, setting_scope: "role" },
+  { id: "specialist_memory_distill", role: "memory_retro", group: "memory", follows: null, setting_scope: "use" },
   { id: "gate", role: "planner", group: "task_execution", follows: "planner", setting_scope: "use" },
 ];
