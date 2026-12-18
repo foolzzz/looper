@@ -60,6 +60,14 @@ const ENDED: Record<string, { items: WorkTask[]; next_cursor: string | null }> =
   c2: { items: [task({ task_id: "e5" })], next_cursor: null },
 };
 
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+}
+
+function daysAgo(days: number): string {
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
 const PROJECT_TASKS_PAGE_1 = [
   {
     task_id: "pt-done",
@@ -71,8 +79,9 @@ const PROJECT_TASKS_PAGE_1 = [
     phase: "done",
     planner_id: null,
     correlation_id: "c-1",
-    created_at: "2026-11-24T03:00:00Z",
-    completed_at: "2026-11-24T04:00:00Z",
+    created_at: hoursAgo(1),
+    updated_at: hoursAgo(1),
+    completed_at: hoursAgo(1),
     project_id: "p-beta",
     project_name: "Beta",
     work_dir: "/repo/beta",
@@ -90,7 +99,8 @@ const PROJECT_TASKS_PAGE_1 = [
     phase: "executing",
     planner_id: null,
     correlation_id: "c-2",
-    created_at: "2026-11-24T02:00:00Z",
+    created_at: hoursAgo(2),
+    updated_at: hoursAgo(2),
     completed_at: null,
     project_id: "p-beta",
     project_name: "Beta",
@@ -109,7 +119,8 @@ const PROJECT_TASKS_PAGE_1 = [
     phase: "gate",
     planner_id: null,
     correlation_id: "c-3",
-    created_at: "2026-11-24T01:00:00Z",
+    created_at: hoursAgo(3),
+    updated_at: hoursAgo(3),
     completed_at: null,
     project_id: "p-beta",
     project_name: "Beta",
@@ -131,8 +142,9 @@ const PROJECT_TASKS_PAGE_2 = [
     phase: "done",
     planner_id: null,
     correlation_id: "c-4",
-    created_at: "2026-11-23T12:00:00Z",
-    completed_at: "2026-11-23T13:00:00Z",
+    created_at: hoursAgo(12),
+    updated_at: hoursAgo(12),
+    completed_at: hoursAgo(12),
     project_id: "p-beta",
     project_name: "Beta",
     work_dir: "/repo/beta",
@@ -354,11 +366,11 @@ describe("Work list V3", () => {
 
     const group = projectsSection.querySelector('[role="group"][aria-label="Beta 的任务"]')!;
     expect(group).not.toBeNull();
-    // Sorted: needs_you first, then active, then completed.
+    // Sorted by strict priority: in progress (running) before waiting (waiting_user) before completed.
     const childLinks = [...group.querySelectorAll<HTMLAnchorElement>("a")];
     expect(childLinks.map((a) => a.getAttribute("href"))).toEqual([
-      "#work/task/pt-wait",
       "#work/task/pt-run",
+      "#work/task/pt-wait",
       "#work/task/pt-done",
     ]);
 
@@ -650,10 +662,163 @@ describe("Work list V3", () => {
     await show();
     expect(host.textContent).toContain("Collaboration");
     expect(host.textContent).toContain("Background");
+    expect(host.textContent).toContain("Last 3 days");
     expect(host.textContent).toContain("Projects");
     expect(host.textContent).toContain("User Gates");
     expect(host.textContent).toContain("Background tasks");
     expect(host.textContent).toContain("Unstarted drafts · 1");
     expect(host.textContent).toContain("Recently completed");
+  });
+
+  it("defaults '仅近 3 天' checkbox to checked, persists toggle, sends since_days/sort to tasks/page, and enforces strict 4-tier priority order", async () => {
+    const baseHandler = handler;
+    const allProjectTasks = [
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-done-new", name: "Completed newest", status: "completed", group: "completed", created_at: hoursAgo(1), updated_at: hoursAgo(1) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-cancel", name: "Cancelled task", status: "cancelled", group: "cancelled", created_at: hoursAgo(2), updated_at: hoursAgo(2) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-wait-user", name: "Waiting user", status: "waiting_user", group: "needs_you", created_at: hoursAgo(3), updated_at: hoursAgo(3) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-init", name: "Init task", status: "init", group: "ready", created_at: hoursAgo(4), updated_at: hoursAgo(4) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-exec", name: "Executing task", status: "executing", group: "in_progress", created_at: hoursAgo(5), updated_at: hoursAgo(5) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-run-old", name: "Running older", status: "running", group: "in_progress", created_at: hoursAgo(10), updated_at: hoursAgo(10) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-failed", name: "Failed task", status: "failed", group: "attention", created_at: hoursAgo(20), updated_at: hoursAgo(20) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-stopped", name: "Stopped newer", status: "stopped", group: "attention", created_at: hoursAgo(6), updated_at: hoursAgo(6) },
+      { ...PROJECT_TASKS_PAGE_1[0], task_id: "pt-old-5d", name: "Old 5d task", status: "completed", group: "completed", created_at: daysAgo(5), updated_at: daysAgo(5) },
+    ];
+    handler = (url, method, body) => {
+      if (url.includes("tasks/page")) {
+        const sinceDays = typeof body.since_days === "number" ? body.since_days : null;
+        const cutoff = sinceDays ? Date.now() - sinceDays * 24 * 60 * 60 * 1000 : 0;
+        const rows = sinceDays
+          ? allProjectTasks.filter((t) => Date.parse(t.updated_at) >= cutoff)
+          : allProjectTasks;
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              tasks: rows,
+              next_before: null,
+              counts: { completed: rows.length },
+              hidden_scheduled: 0,
+            },
+          },
+        };
+      }
+      return baseHandler(url, method, body);
+    };
+
+    vi.mocked(useProjects).mockReturnValue({
+      projects: [{ project_id: "p-beta", name: "Beta", work_dir: "/repo/beta", task_count: 953, active_count: 0 } as never],
+      projectsRoot: "",
+      error: "",
+      reload: vi.fn(),
+    });
+    window.localStorage.setItem("looper.work.expandedProjects", JSON.stringify(["p-beta"]));
+
+    await show();
+
+    // Checkbox is checked by default.
+    const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(checkbox).not.toBeNull();
+    expect(checkbox.checked).toBe(true);
+    expect(host.textContent).toContain("仅近 3 天");
+
+    // First tasks/page request carries limit: 50, sort: "priority", since_days: 3.
+    const firstPageCall = calls.find((c) => c.url.includes("tasks/page"));
+    expect(firstPageCall?.body).toMatchObject({
+      project_id: "p-beta",
+      limit: 50,
+      sort: "priority",
+      since_days: 3,
+    });
+
+    // Strict 4-tier priority order: anomalous -> in progress -> waiting/pending -> completed; >3d hidden.
+    const tree = host.querySelector('[role="group"][aria-label="Beta 的任务"]')!;
+    expect([...tree.querySelectorAll<HTMLAnchorElement>("a")].map((a) => a.getAttribute("href"))).toEqual([
+      "#work/task/pt-stopped",
+      "#work/task/pt-failed",
+      "#work/task/pt-exec",
+      "#work/task/pt-run-old",
+      "#work/task/pt-wait-user",
+      "#work/task/pt-init",
+      "#work/task/pt-done-new",
+      "#work/task/pt-cancel",
+    ]);
+    expect(tree.querySelector('a[href="#work/task/pt-old-5d"]')).toBeNull();
+
+    // Project count badge reflects the filtered non-archived count (8) instead of raw 953.
+    const projLink = host.querySelector<HTMLAnchorElement>('a[href="#work/project/p-beta"]')!;
+    expect(projLink.textContent).toContain("8");
+    expect(projLink.textContent).not.toContain("953");
+
+    // Unchecking persists to localStorage, omits since_days, and reveals the 5-day-old task.
+    calls.length = 0;
+    await click(checkbox);
+    expect(checkbox.checked).toBe(false);
+    expect(window.localStorage.getItem("looper.work.bgRecent3Days")).toBe("false");
+    const uncheckedCall = calls.find((c) => c.url.includes("tasks/page"));
+    expect(uncheckedCall?.body).toMatchObject({ project_id: "p-beta", limit: 50, sort: "priority" });
+    expect(uncheckedCall?.body.since_days).toBeUndefined();
+    expect(tree.querySelector('a[href="#work/task/pt-old-5d"]')).not.toBeNull();
+    expect(projLink.textContent).toContain("9");
+
+    // Persisted unchecked state survives remount.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await show();
+    expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  });
+
+  it("subtracts archived tasks from collapsed project badge and displays all 50 unarchived tasks", async () => {
+    const baseHandler = handler;
+    const fiftyTasks = Array.from({ length: 50 }, (_, idx) => ({
+      ...PROJECT_TASKS_PAGE_1[0],
+      task_id: `pt-live-${idx}`,
+      name: `Live task ${idx}`,
+      status: "completed",
+      group: "completed",
+      created_at: hoursAgo(1 + idx * 0.1),
+      updated_at: hoursAgo(1 + idx * 0.1),
+    }));
+    const archivedRows = Array.from({ length: 10 }, (_, idx) =>
+      task({ task_id: `pt-arch-${idx}`, title: `Archived ${idx}`, project_id: "p-beta", project_name: "Beta", status: "completed", group: "archived" }),
+    );
+    handler = (url, method, body) => {
+      if (url.includes("tasks/archived_list")) {
+        return { status: 200, body: { status: "ok", result: { items: archivedRows } } };
+      }
+      if (url.includes("tasks/page")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              tasks: fiftyTasks,
+              next_before: null,
+              counts: { completed: 50 },
+              hidden_scheduled: 0,
+            },
+          },
+        };
+      }
+      return baseHandler(url, method, body);
+    };
+    vi.mocked(useProjects).mockReturnValue({
+      projects: [{ project_id: "p-beta", name: "Beta", work_dir: "/repo/beta", task_count: 60, active_count: 0 } as never],
+      projectsRoot: "",
+      error: "",
+      reload: vi.fn(),
+    });
+
+    await show();
+
+    // Collapsed project badge subtracts the 10 archived tasks (60 - 10 = 50).
+    const projLink = host.querySelector<HTMLAnchorElement>('a[href="#work/project/p-beta"]')!;
+    expect(projLink.textContent).toContain("50");
+    expect(projLink.textContent).not.toContain("60");
+
+    // Expanding shows all 50 non-archived tasks.
+    await click(projLink);
+    const tree = host.querySelector('[role="group"][aria-label="Beta 的任务"]')!;
+    expect(tree.querySelectorAll("a")).toHaveLength(50);
   });
 });

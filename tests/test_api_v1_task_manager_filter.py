@@ -38,7 +38,7 @@ def test_discovery_extends_only_requests_and_keeps_result_shapes():
     compact = api_v1.find("POST", "/api/v1/ops/tasks/list")
     assert set(page.request["properties"]) == {
         "project_id", "schedule_id", "group", "status", "statuses", "before", "limit", "query",
-        "manager_id", "exclude_scheduled"}
+        "manager_id", "exclude_scheduled", "include_archived", "since_days", "sort"}
     assert set(compact.request["properties"]) == {"task_id", "query", "group", "project", "limit", "manager_id"}
     assert set(page.result["properties"]) == {"tasks", "counts", "next_before", "hidden_scheduled"}
     assert set(compact.result["properties"]) == {"tasks", "more"}

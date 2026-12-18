@@ -26,7 +26,7 @@ _TEMPLATE = _object({"key": _STR, "name": _STR, "updated_at": _STR,
 TASK_INFO = _object({
     **dict.fromkeys(("task_id", "requirement", "name", "goal_id", "status", "phase", "correlation_id",
                      "project_id", "project_name", "work_dir", "manager_id", "created_at"), _STR),
-    **dict.fromkeys(("planner_id", "completed_at", "schedule_id", "schedule_name", "manager_name"), _NULL_STR),
+    **dict.fromkeys(("planner_id", "updated_at", "completed_at", "schedule_id", "schedule_name", "manager_name"), _NULL_STR),
     "group": _GROUP, "continues_schedule_session": _BOOL, "cost": _nullable(TASK_COST),
     "workflow": _nullable(_OBJ), "template": _nullable(_TEMPLATE)}, closed=True)
 # Optional, and only on a tasks.page row: adding them to TASK_INFO would make them required there and on
@@ -179,7 +179,14 @@ OPERATIONS = (
             "before": _STR,
             "limit": {"type": "integer", "minimum": 1, "maximum": projects.TASKS_PAGE_MAX}, "query": _STR,
             "exclude_scheduled": {"type": "boolean", "description":
-                "Leave out tasks an agent schedule created (default false); not with schedule_id."}},
+                "Leave out tasks an agent schedule created (default false); not with schedule_id."},
+            "since_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description":
+                "Only include tasks updated or created within the last N days."},
+            "sort": {"type": "string", "enum": ["recent", "priority"], "description":
+                "Sort order: 'recent' (default, newest created_at first) or 'priority' (anomalous -> in progress -> "
+                "waiting/pending -> completed, then most recently updated descending)."},
+            "include_archived": {"type": "boolean", "description":
+                "Include archived tasks in the page and counts (default false)."}},
             [], closed=True),
         _object({"tasks": _array(_TASK_LIST), "counts": {"type": "object", "additionalProperties": _INT,
                  "description": "Counts by status filter; each task counted once. Unknown statuses keep their keys."},

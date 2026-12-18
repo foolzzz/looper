@@ -360,6 +360,7 @@ export interface TaskInfo {
   planner_id: string | null;
   correlation_id: string;
   created_at: string;
+  updated_at?: string | null;
   completed_at: string | null;
   /** Every task belongs to exactly one project. */
   project_id: string;
@@ -759,6 +760,8 @@ export interface TasksPage {
   hidden_scheduled: number;
 }
 
+export type TasksPageSort = "recent" | "priority";
+
 /** A page of tasks: `limit` (default 50, at most 200) of them older than the task `before`, filtered by project,
  * group, schedule, Manager, query and status. `statuses` is the union of several status filters. */
 export async function fetchTasks(
@@ -775,6 +778,12 @@ export async function fetchTasks(
     query?: string;
     /** Leave out the tasks an agent schedule created (never together with `scheduleId`). */
     excludeScheduled?: boolean;
+    /** Only include tasks updated/created within the last N days. */
+    sinceDays?: number;
+    /** Sort order: 'recent' (default) or 'priority' (anomalous -> in progress -> waiting -> completed). */
+    sort?: TasksPageSort;
+    /** Include archived tasks (default false). */
+    includeArchived?: boolean;
   } = {},
 ): Promise<TasksPage> {
   const result = await callV1<TasksPage>("/api/v1/tasks/page", {
@@ -788,6 +797,9 @@ export async function fetchTasks(
     ...(filters.limit ? { limit: filters.limit } : {}),
     ...(filters.query ? { query: filters.query } : {}),
     ...(filters.excludeScheduled ? { exclude_scheduled: true } : {}),
+    ...(filters.sinceDays !== undefined ? { since_days: filters.sinceDays } : {}),
+    ...(filters.sort ? { sort: filters.sort } : {}),
+    ...(filters.includeArchived ? { include_archived: true } : {}),
   });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
