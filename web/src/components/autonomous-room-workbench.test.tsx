@@ -319,10 +319,21 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
     });
     await settle();
 
-    // Consensus badge renders in header
+    // Consensus badge renders in header and exactly ONE promote button exists
     expect(host.querySelector("[data-consensus-badge]")).not.toBeNull();
+    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(1);
 
-    // Open Promote modal
+    // Open Promote modal & verify Escape closes it cleanly
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-live-worker-promote]")!.click();
+    });
+    expect(document.body.querySelector("[data-promote-specialist-modal]")).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector("[data-promote-specialist-modal]")).toBeNull();
+
+    // Re-open Promote modal, switch scope to Global, and submit
     await act(async () => {
       host.querySelector<HTMLButtonElement>("[data-live-worker-promote]")!.click();
     });
@@ -347,5 +358,63 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
     });
     expect(onPromoted).toHaveBeenCalledTimes(1);
     expect(host.querySelector("[data-live-worker-notice]")?.textContent).toContain("@backend");
+  });
+
+  it("omits broadcast to=['all'] when @mention targets a specific seat and keeps single promote button on error", async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url.endsWith("/api/v1/tasks/room")) {
+        return new Response(JSON.stringify({ status: "ok", result: makeRoomView([]) }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/tasks/room_post")) {
+        sentPayloads.push(body);
+        return new Response(JSON.stringify({ status: "ok", result: { id: 99 } }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/live_workers/read")) {
+        return new Response(JSON.stringify({ status: "error", error: { message: "boom" } }), { status: 500 });
+      }
+      return new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 });
+    }));
+
+    await act(async () => {
+      root.render(
+        <WorkRoomPanel
+          taskId="task-mention-route"
+          task={{ status: "running", coordinator_mode: "employee" }}
+        />,
+      );
+    });
+    await settle();
+
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="协作室指令内容"]')!;
+    await act(async () => {
+      setTextarea(textarea, "请 @backend 先跑一遍单测");
+    });
+    const sendBtn = Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find(
+      (btn) => btn.textContent?.includes("发送指令") || btn.textContent?.includes("Send"),
+    )!;
+    await act(async () => {
+      sendBtn.click();
+    });
+    await settle();
+
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).not.toHaveProperty("to");
+    expect(sentPayloads[0]).toMatchObject({ task_id: "task-mention-route", body: "请 @backend 先跑一遍单测" });
+
+    // Even when LiveWorkerPanel renders an error alert, only ONE promote button exists
+    await act(async () => {
+      root.render(
+        <LiveWorkerPanel
+          taskId="task-auto-1"
+          projectId="proj-1"
+          worker={makeWorker()}
+        />,
+      );
+    });
+    await settle();
+    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(1);
   });
 });
