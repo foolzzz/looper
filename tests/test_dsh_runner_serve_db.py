@@ -359,6 +359,7 @@ def test_dsh_runner_manager_turn_stop_and_restart(isolated_dsh, tmp_path):
 
     os.kill(pid, signal.SIGKILL)
     wait_until(lambda: dsh_runner_processes(tmp_path, stopping=pid), lambda pids: pid not in pids, timeout=10)
+    wait_until(lambda: not (tmp_path / f"runtime/.local/agent-processes/{pid}.json").exists(), timeout=10)
     # A replacement starts on demand, when the next message needs a lease.
     send(api, "restarted", "Continue after runner restart")
     assert FACT in reply(api, "restarted")

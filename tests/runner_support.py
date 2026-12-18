@@ -174,6 +174,7 @@ def serving(*, database_url: str, runtime_root: Path, home: Path, work_dir: Path
     guard = ROOT / "tests/runtime_root_guard"
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home),
            "PYTHONPATH": os.pathsep.join((str(guard), str(ROOT))), "PYTHONUNBUFFERED": "1",
+           "LOOPER_DEFAULT_COORDINATOR_MODE": "planner",
            **{k: v for k, v in os.environ.items() if k.startswith("PYTEST_LOOPER_")}}
     if runner in {"pi", "dsh"}:
         if runner == "pi":
