@@ -46,6 +46,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_delegate": INSIDE,  # typed peer Digital Employee handoff inside Looper
     "looper_worker_start": INSIDE, "looper_worker_send": INSIDE, "looper_worker_list": INSIDE,
     "looper_worker_read": INSIDE, "looper_worker_stop": INSIDE, "looper_task_finish": INSIDE,
+    "looper_specialist_list": INSIDE,
     "looper_worker_done": INSIDE,
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE, "looper_reminder_create": OPERATOR, "looper_reminder_cancel": OPERATOR,
