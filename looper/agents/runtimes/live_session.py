@@ -8,6 +8,7 @@ provider-neutral ``LiveChatSession`` interface.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -21,6 +22,174 @@ from .channel import DeliveryResult
 from .codex_steer import CodexAppServerSession
 
 logger = logging.getLogger(__name__)
+
+LiveEventCallback = (
+    Callable[[dict[str, Any]], Awaitable[None]]
+    | Callable[[str, str, dict[str, Any]], Awaitable[None]]
+)
+
+
+@dataclass
+class LiveStreamState:
+    """Per-turn deduplication and tool-name tracking for canonical live streaming events."""
+
+    tool_names: dict[str, str] = field(default_factory=dict)
+    started_tools: set[str] = field(default_factory=set)
+    streamed_thinking: bool = False
+    streamed_text: bool = False
+
+
+def extract_canonical_events(
+    event: Mapping[str, Any],
+    *,
+    state: LiveStreamState | None = None,
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Normalize a raw runtime event dict into canonical ``(kind, text, meta)`` tuples.
+
+    Canonical kinds:
+    - ``thinking_delta``: incremental reasoning text chunk
+    - ``assistant_delta``: incremental assistant output text chunk
+    - ``tool_start``: ``{"tool_use_id", "name", "label"}`` emitted as soon as tool invocation begins
+    - ``tool_end``: ``{"tool_use_id", "name", "is_error"}`` emitted when tool completes
+    - ``steer``: mid-turn steer delivery event
+    """
+    st = state if state is not None else LiveStreamState()
+    etype = event.get("type")
+    out: list[tuple[str, str, dict[str, Any]]] = []
+
+    if etype == "steer":
+        text = str(event.get("text") or "")
+        meta = dict(event.get("metadata") or {}) if isinstance(event.get("metadata"), Mapping) else {}
+        return [("steer", text, meta)]
+
+    if etype == "stream_event":
+        inner = event.get("event")
+        if not isinstance(inner, Mapping):
+            return out
+        inner_type = inner.get("type")
+        if inner_type == "content_block_delta":
+            delta = inner.get("delta")
+            if isinstance(delta, Mapping):
+                dtype = delta.get("type")
+                if dtype == "thinking_delta":
+                    chunk = delta.get("thinking")
+                    if isinstance(chunk, str) and chunk:
+                        st.streamed_thinking = True
+                        out.append(("thinking_delta", chunk, {"raw_type": "stream_event"}))
+                elif dtype == "text_delta":
+                    chunk = delta.get("text")
+                    if isinstance(chunk, str) and chunk:
+                        st.streamed_text = True
+                        out.append(("assistant_delta", chunk, {"raw_type": "stream_event"}))
+        elif inner_type == "tool_call_start":
+            tid = str(inner.get("tool_use_id") or "")
+            name = str(inner.get("name") or "tool")
+            label = str(inner.get("label") or name)
+            if not tid or tid not in st.started_tools:
+                if tid:
+                    st.started_tools.add(tid)
+                    st.tool_names[tid] = name
+                out.append(("tool_start", label, {"tool_use_id": tid, "name": name, "label": label}))
+        elif inner_type == "content_block_start":
+            cb = inner.get("content_block")
+            if isinstance(cb, Mapping) and cb.get("type") == "tool_use":
+                tid = str(cb.get("id") or "")
+                name = str(cb.get("name") or "tool")
+                label = str(cb.get("title") or name)
+                if not tid or tid not in st.started_tools:
+                    if tid:
+                        st.started_tools.add(tid)
+                        st.tool_names[tid] = name
+                    out.append(("tool_start", label, {"tool_use_id": tid, "name": name, "label": label}))
+        return out
+
+    if etype == "assistant":
+        msg = event.get("message")
+        if isinstance(msg, Mapping):
+            for block in msg.get("content") or ():
+                if not isinstance(block, Mapping):
+                    continue
+                btype = block.get("type")
+                if btype == "thinking":
+                    chunk = block.get("thinking")
+                    if isinstance(chunk, str) and chunk and not st.streamed_thinking:
+                        out.append(("thinking_delta", chunk, {"raw_type": "assistant"}))
+                elif btype == "text":
+                    chunk = block.get("text")
+                    if isinstance(chunk, str) and chunk and not st.streamed_text:
+                        out.append(("assistant_delta", chunk, {"raw_type": "assistant"}))
+                elif btype == "tool_use":
+                    tid = str(block.get("id") or "")
+                    name = str(block.get("name") or "tool")
+                    label = str(block.get("title") or name)
+                    if tid:
+                        st.tool_names[tid] = name
+                    if not tid or tid not in st.started_tools:
+                        if tid:
+                            st.started_tools.add(tid)
+                        out.append(("tool_start", label, {"tool_use_id": tid, "name": name, "label": label}))
+        # Reset per-message delta guards for the next assistant segment after a tool call.
+        st.streamed_thinking = False
+        st.streamed_text = False
+        return out
+
+    if etype == "user":
+        msg = event.get("message")
+        if isinstance(msg, Mapping):
+            for block in msg.get("content") or ():
+                if not isinstance(block, Mapping) or block.get("type") != "tool_result":
+                    continue
+                tid = str(block.get("tool_use_id") or "")
+                name = st.tool_names.get(tid) or str(block.get("name") or "tool")
+                is_error = bool(block.get("is_error", False))
+                content = block.get("content")
+                text = content if isinstance(content, str) else ""
+                out.append(("tool_end", text, {"tool_use_id": tid, "name": name, "is_error": is_error}))
+        return out
+
+    return out
+
+
+def _accepts_canonical_triple(callback: Callable[..., Awaitable[None]]) -> bool:
+    """True when ``callback`` accepts ``(kind, text, meta)`` instead of a single raw event dict."""
+    try:
+        sig = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional) >= 3
+
+
+class _LiveEventEmitter:
+    """Dispatches events to either ``on_event(kind, text, meta)`` or legacy ``on_event(event_dict)``."""
+
+    def __init__(self, on_event: LiveEventCallback, *, runtime_type: str) -> None:
+        self._on_event = on_event
+        self._runtime_type = runtime_type
+        self._triple = _accepts_canonical_triple(on_event)
+        self._state = LiveStreamState()
+
+    async def emit_raw(self, event: dict[str, Any]) -> None:
+        if self._triple:
+            cb: Any = self._on_event
+            for kind, text, meta in extract_canonical_events(event, state=self._state):
+                await cb(kind, text, meta)
+        else:
+            cb_dict: Any = self._on_event
+            await cb_dict(event)
+
+    async def emit_steer(self, text: str) -> None:
+        meta = {"runtime": self._runtime_type, "delivery": "accepted"}
+        if self._triple:
+            cb: Any = self._on_event
+            await cb("steer", text, meta)
+        else:
+            cb_dict: Any = self._on_event
+            await cb_dict({"type": "steer", "kind": "steer", "text": text, "metadata": meta})
 
 
 @dataclass
@@ -54,7 +223,7 @@ class LiveChatSession(Protocol):
     async def run_turn(
         self,
         prompt: str,
-        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        on_event: LiveEventCallback,
     ) -> LiveTurnResult: ...
 
     async def steer(self, text: str) -> DeliveryResult: ...
@@ -72,6 +241,7 @@ def _extract_tokens(event: Mapping[str, Any]) -> tuple[int, int]:
     cached = int(
         usage.get("cache_read_input_tokens")
         or usage.get("cached_input_tokens")
+        or usage.get("cachedInputTokens")
         or usage.get("cachedReadTokens")
         or 0
     )
@@ -79,6 +249,7 @@ def _extract_tokens(event: Mapping[str, Any]) -> tuple[int, int]:
     cache_create = int(
         usage.get("cache_creation_input_tokens")
         or usage.get("cache_write_input_tokens")
+        or usage.get("cacheWriteInputTokens")
         or usage.get("cachedWriteTokens")
         or 0
     )
@@ -120,6 +291,7 @@ class ClaudeLiveSession:
         self._resume_session_id = resume_session_id
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
+        self._active_emitter: _LiveEventEmitter | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -138,12 +310,14 @@ class ClaudeLiveSession:
     async def run_turn(
         self,
         prompt: str,
-        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
         cached_tokens = 0
         total_tokens = 0
         last_text = ""
+        emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
+        self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
             nonlocal cached_tokens, total_tokens, last_text
@@ -160,9 +334,13 @@ class ClaudeLiveSession:
                     for block in msg.get("content") or ():
                         if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                             last_text = block["text"]
-            await on_event(event)
+            await emitter.emit_raw(event)
 
-        turn = await self._resident.run_turn(prompt, _collect)
+        try:
+            turn = await self._resident.run_turn(prompt, _collect)
+        finally:
+            if self._active_emitter is emitter:
+                self._active_emitter = None
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
@@ -191,9 +369,14 @@ class ClaudeLiveSession:
     async def steer(self, text: str) -> DeliveryResult:
         if not self._resident.started:
             return DeliveryResult.REJECTED
+        emitter = self._active_emitter
         try:
             merged = await self._resident.write_mid_turn(text)
-            return DeliveryResult.ACCEPTED if merged else DeliveryResult.REJECTED
+            if merged:
+                if emitter is not None:
+                    await emitter.emit_steer(text)
+                return DeliveryResult.ACCEPTED
+            return DeliveryResult.REJECTED
         except Exception:
             logger.debug("ClaudeLiveSession mid-turn steer failed", exc_info=True)
             return DeliveryResult.REJECTED
@@ -216,6 +399,7 @@ class CodexLiveSession:
     def __init__(self, app_session: CodexAppServerSession, *, runtime_type: str = "codex") -> None:
         self._app = app_session
         self.runtime_type = runtime_type
+        self._active_emitter: _LiveEventEmitter | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -231,7 +415,7 @@ class CodexLiveSession:
     async def run_turn(
         self,
         prompt: str,
-        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         cached_tokens = 0
         total_tokens = 0
@@ -239,28 +423,34 @@ class CodexLiveSession:
         is_error = False
         err_msg: str | None = None
         interrupted = False
+        emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
+        self._active_emitter = emitter
 
-        async for event in self._app.run_turn(prompt):
-            c, t = _extract_tokens(event)
-            if t > 0:
-                cached_tokens = max(cached_tokens, c)
-                total_tokens = max(total_tokens, t)
-            if event.get("type") == "assistant":
-                msg = event.get("message")
-                if isinstance(msg, Mapping):
-                    for block in msg.get("content") or ():
-                        if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                            last_text = block["text"]
-            elif event.get("type") == "result":
-                is_error = bool(event.get("is_error"))
-                if res_text := _extract_result_text(event):
-                    last_text = res_text
-                errors = event.get("errors")
-                if isinstance(errors, list) and errors:
-                    err_msg = "; ".join(str(e) for e in errors)
-                    if "interrupted" in err_msg.lower():
-                        interrupted = True
-            await on_event(event)
+        try:
+            async for event in self._app.run_turn(prompt):
+                c, t = _extract_tokens(event)
+                if t > 0:
+                    cached_tokens = max(cached_tokens, c)
+                    total_tokens = max(total_tokens, t)
+                if event.get("type") == "assistant":
+                    msg = event.get("message")
+                    if isinstance(msg, Mapping):
+                        for block in msg.get("content") or ():
+                            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                                last_text = block["text"]
+                elif event.get("type") == "result":
+                    is_error = bool(event.get("is_error"))
+                    if res_text := _extract_result_text(event):
+                        last_text = res_text
+                    errors = event.get("errors")
+                    if isinstance(errors, list) and errors:
+                        err_msg = "; ".join(str(e) for e in errors)
+                        if "interrupted" in err_msg.lower():
+                            interrupted = True
+                await emitter.emit_raw(event)
+        finally:
+            if self._active_emitter is emitter:
+                self._active_emitter = None
 
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
@@ -273,7 +463,11 @@ class CodexLiveSession:
         )
 
     async def steer(self, text: str) -> DeliveryResult:
-        return await self._app.steer(text)
+        emitter = self._active_emitter
+        res = await self._app.steer(text)
+        if res is DeliveryResult.ACCEPTED and emitter is not None:
+            await emitter.emit_steer(text)
+        return res
 
     async def interrupt(self) -> bool:
         return await self._app.interrupt()
@@ -308,6 +502,7 @@ class AcpLiveSession:
         self._resume_session_id = resume_session_id
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
+        self._active_emitter: _LiveEventEmitter | None = None
 
     @property
     def _acp(self) -> AcpResidentSession | None:
@@ -337,12 +532,14 @@ class AcpLiveSession:
     async def run_turn(
         self,
         prompt: str,
-        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
         cached_tokens = 0
         total_tokens = 0
         last_text = ""
+        emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
+        self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
             nonlocal cached_tokens, total_tokens, last_text
@@ -359,9 +556,13 @@ class AcpLiveSession:
                     for block in msg.get("content") or ():
                         if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                             last_text = block["text"]
-            await on_event(event)
+            await emitter.emit_raw(event)
 
-        turn = await self._resident.run_turn(prompt, _collect)
+        try:
+            turn = await self._resident.run_turn(prompt, _collect)
+        finally:
+            if self._active_emitter is emitter:
+                self._active_emitter = None
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
@@ -387,7 +588,11 @@ class AcpLiveSession:
         acp = self._acp
         if acp is None or not acp.can_steer:
             return DeliveryResult.REJECTED
-        return await acp.steer(text)
+        emitter = self._active_emitter
+        res = await acp.steer(text)
+        if res is DeliveryResult.ACCEPTED and emitter is not None:
+            await emitter.emit_steer(text)
+        return res
 
     async def interrupt(self) -> bool:
         stopped = await self._resident.interrupt()
@@ -395,6 +600,9 @@ class AcpLiveSession:
 
     async def stop(self) -> None:
         await self._resident.stop()
+
+
+AgyLiveSession = AcpLiveSession
 
 
 class ResidentFallbackLiveSession:
@@ -423,6 +631,7 @@ class ResidentFallbackLiveSession:
         self._resume_session_id = resume_session_id
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
+        self._active_emitter: _LiveEventEmitter | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -441,12 +650,14 @@ class ResidentFallbackLiveSession:
     async def run_turn(
         self,
         prompt: str,
-        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
         cached_tokens = 0
         total_tokens = 0
         last_text = ""
+        emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
+        self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
             nonlocal cached_tokens, total_tokens, last_text
@@ -463,9 +674,13 @@ class ResidentFallbackLiveSession:
                     for block in msg.get("content") or ():
                         if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                             last_text = block["text"]
-            await on_event(event)
+            await emitter.emit_raw(event)
 
-        turn = await self._resident.run_turn(prompt, _collect)
+        try:
+            turn = await self._resident.run_turn(prompt, _collect)
+        finally:
+            if self._active_emitter is emitter:
+                self._active_emitter = None
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
@@ -489,7 +704,11 @@ class ResidentFallbackLiveSession:
 
     async def steer(self, text: str) -> DeliveryResult:
         if self.can_steer:
-            return await self._resident.steer(text)
+            emitter = self._active_emitter
+            res = await self._resident.steer(text)
+            if res is DeliveryResult.ACCEPTED and emitter is not None:
+                await emitter.emit_steer(text)
+            return res
         return DeliveryResult.REJECTED
 
     async def interrupt(self) -> bool:

@@ -68,6 +68,7 @@ from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, P
                ReadOnly, ReadOnlyNotEnforced, ResidentTransport, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
 from .per_turn import session_dir_name
+from .warm_pool import WarmProcessKey
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
@@ -477,6 +478,121 @@ def owner_gemini_dir(
     return home
 
 
+_WARM_KEY_FLAGS_WITH_VALUE = frozenset({
+    "--gemini-dir",
+    "--log-file",
+    "--prompt-file",
+    "--model",
+    "--mcp-config",
+    "--add-dir",
+    "--max-turns",
+    "--resume",
+    "--session",
+    "--session-id",
+    "--pool-relpath",
+    "--pool-slot",
+})
+
+
+def warm_process_key(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    account_key: str | None = None,
+    permission_mode: str | None = None,
+) -> WarmProcessKey:
+    """Derive a generic Option-A ``WarmProcessKey`` from Agy launch args and env.
+
+    Strips session-specific flags (``--gemini-dir``, ``--log-file``, ``--prompt-file``,
+    ``--model``, ``--mcp-config``, ``--add-dir``, ``--max-turns``, ``--resume``,
+    ``--pool-relpath``, ``--pool-slot``) while preserving executable, subcommand,
+    customization/permission flags, account identity, and permission mode.
+    """
+    items = [str(a) for a in argv]
+    executable = items[0] if items else DEFAULT_EXECUTABLE
+    pool_relpath: str | None = None
+    pool_slot: str | None = None
+    read_only = False
+    platform_tools_only = False
+    kept: list[str] = []
+
+    i = 1
+    while i < len(items):
+        token = items[i]
+        if token in _WARM_KEY_FLAGS_WITH_VALUE:
+            value = items[i + 1] if i + 1 < len(items) else ""
+            if token == "--pool-relpath":
+                pool_relpath = value
+            elif token == "--pool-slot":
+                pool_slot = value
+            i += 2
+            continue
+        matched_eq = False
+        for flag in _WARM_KEY_FLAGS_WITH_VALUE:
+            prefix = f"{flag}="
+            if token.startswith(prefix):
+                value = token[len(prefix):]
+                if flag == "--pool-relpath":
+                    pool_relpath = value
+                elif flag == "--pool-slot":
+                    pool_slot = value
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        if token == "--read-only":
+            read_only = True
+            i += 1
+            continue
+        if token == "--platform-tools-only":
+            platform_tools_only = True
+            i += 1
+            continue
+        kept.append(token)
+        i += 1
+
+    if platform_tools_only:
+        for flag in NO_TOOLS_FLAGS:
+            if flag not in kept:
+                # Insert before ARGV_TAIL for canonical ordering matching spawned argv.
+                kept.append(flag)
+
+    # Canonicalize ordering: subcommand ("acp") first, then non-tail flags, then ARGV_TAIL.
+    subcmd = [t for t in kept if t == "acp"]
+    non_tail = [t for t in kept if t != "acp" and t not in ARGV_TAIL]
+    tail = [t for t in ARGV_TAIL if t in kept]
+    base_argv = tuple(dict.fromkeys([*subcmd, *non_tail, *tail]))
+
+    if account_key is None:
+        if pool_relpath:
+            resolved_account = f"pool:{pool_relpath}:{pool_slot or 'legacy'}"
+        elif env and env.get("AGY_ACCOUNT"):
+            resolved_account = f"env:{env['AGY_ACCOUNT']}"
+        elif env and env.get("LOOPER_ACCOUNT_ID"):
+            resolved_account = f"pool:{env['LOOPER_ACCOUNT_ID']}"
+        else:
+            resolved_account = "default"
+    else:
+        resolved_account = account_key
+
+    if permission_mode is None:
+        if platform_tools_only or read_only or any(f in base_argv for f in NO_TOOLS_FLAGS):
+            resolved_perm = "default"
+        else:
+            resolved_perm = "bypassPermissions"
+    else:
+        resolved_perm = permission_mode
+
+    return WarmProcessKey(
+        runtime_name="agy",
+        executable=executable,
+        base_argv=base_argv,
+        account_key=resolved_account,
+        permission_mode=resolved_perm,
+    )
+
+
 def parse_resident_command(
     command: list[str],
     *,
@@ -572,17 +688,27 @@ def parse_resident_command(
         else:
             agy_login.note_run_succeeded()
 
+    resolved_argv = [
+        executable,
+        "acp",
+        "--gemini-dir",
+        str(home),
+        "--log-file",
+        str(home / "cli.log"),
+        *(NO_TOOLS_FLAGS if platform_tools_only else ()),
+        *ARGV_TAIL,
+    ]
+    resolved_perm = "default" if (read_only or platform_tools_only) else "bypassPermissions"
+    account_id = f"pool:{pool_relpath}:{pool_slot or 'legacy'}" if pool_relpath else None
+    key = warm_process_key(
+        resolved_argv,
+        env=visible,
+        account_key=account_id,
+        permission_mode=resolved_perm,
+    )
+
     return AcpResidentSpec(
-        argv=[
-            executable,
-            "acp",
-            "--gemini-dir",
-            str(home),
-            "--log-file",
-            str(home / "cli.log"),
-            *(NO_TOOLS_FLAGS if platform_tools_only else ()),
-            *ARGV_TAIL,
-        ],
+        argv=resolved_argv,
         runtime_name="agy",
         executable=executable,
         session_id=session_id,
@@ -610,7 +736,21 @@ def parse_resident_command(
         on_error_hook=classify_acp_error,
         on_success_hook=_on_success,
         prompt_steers=True,
+        warm_key=key,
     )
+
+
+def _acp_http_headers(raw_headers: Any) -> list[dict[str, str]]:
+    """Normalize HTTP MCP server headers into ACP's ``[{"name": ..., "value": ...}]`` list."""
+    if isinstance(raw_headers, Mapping):
+        return [{"name": str(key), "value": str(value)} for key, value in raw_headers.items()]
+    if isinstance(raw_headers, Sequence) and not isinstance(raw_headers, (str, bytes)):
+        out: list[dict[str, str]] = []
+        for item in raw_headers:
+            if isinstance(item, Mapping) and "name" in item and "value" in item:
+                out.append({"name": str(item["name"]), "value": str(item["value"])})
+        return out
+    return []
 
 
 def acp_mcp_servers(library: Any, visible: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -625,10 +765,13 @@ def acp_mcp_servers(library: Any, visible: Mapping[str, str] | None = None) -> t
     skipped: list[str] = []
     for name, server in sorted(servers.items()):
         transport = server.get("type") or ("stdio" if server.get("command") else "")
-        if transport == "http":
-            passed.append({"type": "http", "name": name, "url": server["url"],
-                           "headers": [{"name": key, "value": str(value)}
-                                       for key, value in (server.get("headers") or {}).items()]})
+        if transport in ("http", "streamable-http", "streamable_http"):
+            passed.append({
+                "type": "http",
+                "name": name,
+                "url": server["url"],
+                "headers": _acp_http_headers(server.get("headers")),
+            })
         elif transport == "stdio":
             env = {**restored, **(server.get("env") or {})}
             passed.append({"name": name, "command": server["command"], "args": list(server.get("args") or []),

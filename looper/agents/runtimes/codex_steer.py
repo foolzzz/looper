@@ -13,7 +13,7 @@ from typing import Any
 
 from ..claude_cli import iter_lines
 from .channel import DeliveryAttempt, DeliveryResult, RoomSteerWindow, delivery_attempt
-from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream
+from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call
 
 logger = logging.getLogger(__name__)
 _REQUEST_TIMEOUT_SEC = 4.0
@@ -84,6 +84,65 @@ def exec_events(method: str, params: Mapping[str, Any], usage: Mapping[str, Any]
         info = {"codex_error_info": error["codexErrorInfo"], "will_retry": params.get("willRetry") is True} \
             if error.get("codexErrorInfo") is not None else {}
         return [{"type": "error", "message": error.get("message"), **info}]
+    return []
+
+
+def codex_stream_events(method: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Translate fine-grained Codex app-server streaming notifications into canonical ``stream_event``s.
+
+    Used by ``CodexAppServerSession`` so live workers receive incremental ``text_delta``,
+    ``thinking_delta``, and immediate ``tool_call_start`` events without altering ``exec_events``.
+    """
+    if method == "item/agentMessage/delta":
+        delta = params.get("delta")
+        if isinstance(delta, str) and delta:
+            return [{
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": delta},
+                },
+            }]
+        return []
+    if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+        delta = params.get("delta")
+        if isinstance(delta, str) and delta:
+            return [{
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": delta},
+                },
+            }]
+        return []
+    if method == "item/started":
+        raw_item = params.get("item")
+        if not isinstance(raw_item, Mapping):
+            return []
+        item = exec_item(raw_item)
+        if item is None:
+            return []
+        call = _tool_call(item)
+        if call is None:
+            return []
+        name, tool_input = call
+        item_id = str(item.get("id") or "")
+        label = str(
+            tool_input.get("command")
+            or tool_input.get("query")
+            or name
+        )
+        return [{
+            "type": "stream_event",
+            "event": {
+                "type": "tool_call_start",
+                "tool_use_id": item_id,
+                "name": name,
+                "label": label,
+            },
+        }]
     return []
 
 
@@ -589,6 +648,7 @@ class CodexAppServerSession:
                         continue
                     translated: list[dict[str, Any]] = []
                     try:
+                        translated.extend(codex_stream_events(method, params))
                         for raw in exec_events(method, params, self._last_usage):
                             item = raw.get("item") or {}
                             if item.get("type") == "user_message":

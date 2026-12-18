@@ -53,9 +53,12 @@ from .per_turn import PerTurnSession, stderr_tail
 from .warm_pool import (
     WarmAcpHandle,
     WarmAcpPool,
+    WarmInitializedHandle,
+    WarmProcessKey,
     async_spec_fingerprint,
     default_warm_pool,
     spawn_warm_handle,
+    supports_antigravity_system_prompt_append,
     warm_pool_enabled,
 )
 
@@ -175,6 +178,14 @@ class _SetupFatalError(Exception):
         self.extra = dict(extra)
 
 
+class _PromptFileError(Exception):
+    """Raised when ``spec.prompt_file`` cannot be read during ``session/new`` native systemPrompt setup."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 def _is_missing_session(error: Any, spec: AcpResidentSpec) -> bool:
     """Whether a ``session/load`` error means the session does not exist."""
     if spec.is_missing_session is not None and spec.is_missing_session(error):
@@ -228,6 +239,7 @@ class AcpResidentSpec:
     on_success_hook: Callable[[], None] | None = None
     on_new_session: Callable[[str], None] | None = None
     prompt_steers: bool = False
+    warm_key: WarmProcessKey | None = None
 
     @property
     def resolved_executable(self) -> str:
@@ -401,6 +413,7 @@ class AcpResidentTurn:
         self._blocks: list[dict[str, Any]] = []
         self._open: tuple[str, list[str]] | None = None
         self._tools: set[str] = set()
+        self._started_tools: set[str] = set()
         self._pending_tools: dict[str, dict[str, Any]] = {}
         self._messages = 0
         self._runtime_usd: float | None = None
@@ -461,7 +474,7 @@ class AcpResidentTurn:
                         ]
                 else:
                     self._stream_text("thinking", text)
-                    if self._stream_deltas and not self._thought_announced:
+                    if self._stream_deltas:
                         self._thought_announced = True
                         return [
                             {
@@ -480,8 +493,37 @@ class AcpResidentTurn:
                 return []
             events: list[dict[str, Any]] = []
             terminal = update.get("status") in {"completed", "failed"}
+            merged = (
+                _merge_tool_update(self._pending_tools.get(ident), update)
+                if ident not in self._tools
+                else update
+            )
+            if self._stream_deltas and ident not in self._started_tools:
+                self._started_tools.add(ident)
+                tool_name = str(
+                    merged.get("name")
+                    or merged.get("title")
+                    or merged.get("kind")
+                    or f"{self.runtime_name} tool"
+                )
+                tool_label = str(
+                    merged.get("title")
+                    or merged.get("name")
+                    or merged.get("kind")
+                    or tool_name
+                )
+                events.append(
+                    {
+                        "type": "stream_event",
+                        "event": {
+                            "type": "tool_call_start",
+                            "tool_use_id": ident,
+                            "name": tool_name,
+                            "label": tool_label,
+                        },
+                    }
+                )
             if ident not in self._tools:
-                merged = _merge_tool_update(self._pending_tools.get(ident), update)
                 if _has_raw_input(merged) or terminal:
                     self._pending_tools.pop(ident, None)
                     self._tools.add(ident)
@@ -719,6 +761,9 @@ class AcpResidentSession:
         self._new_session = False
         self._can_load = False
         self._can_add_directories = False
+        self._can_append_system_prompt = False
+        self._native_system_prompt_sent = False
+        self._capabilities: dict[str, Any] = {}
         self._denials: list[dict[str, str]] = []
         self._approved_tool_calls: set[str] = set()
 
@@ -803,6 +848,9 @@ class AcpResidentSession:
         self._ended = False
         self._active = False
         self._new_session = False
+        self._can_append_system_prompt = False
+        self._native_system_prompt_sent = False
+        self._capabilities = {}
         self._warm_adopted = False
         self._denials = []
         self._approved_tool_calls = set()
@@ -822,6 +870,9 @@ class AcpResidentSession:
         self._signature = None
         self._session = None
         self._ended = False
+        self._can_append_system_prompt = False
+        self._native_system_prompt_sent = False
+        self._capabilities = {}
         self._warm_adopted = False
         self._denials = []
         self._approved_tool_calls = set()
@@ -892,6 +943,76 @@ class AcpResidentSession:
         task = asyncio.create_task(_refill())
         task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
+    def _warm_process_key(self, spec: AcpResidentSpec) -> WarmProcessKey:
+        if spec.warm_key is not None:
+            return spec.warm_key
+        stripped: list[str] = []
+        skip_flags = {
+            "--gemini-dir",
+            "--log-file",
+            "--prompt-file",
+            "--model",
+            "--mcp-config",
+            "--add-dir",
+            "--max-turns",
+            "--resume",
+            "--session",
+            "--session-id",
+            "--pool-relpath",
+            "--pool-slot",
+        }
+        argv = list(spec.argv)
+        i = 1
+        while i < len(argv):
+            tok = str(argv[i])
+            if tok in skip_flags:
+                i += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in skip_flags):
+                i += 1
+                continue
+            stripped.append(tok)
+            i += 1
+        return WarmProcessKey(
+            runtime_name=spec.runtime_name,
+            executable=spec.resolved_executable,
+            base_argv=tuple(stripped),
+            account_key="default",
+            permission_mode=spec.resolved_permission_mode,
+        )
+
+    async def _adopt_initialized_handle(self, handle: WarmInitializedHandle) -> None:
+        process = handle.process
+        self._inbox = asyncio.Queue()
+        self._process = process
+        self._can_load = handle.can_load
+        self._can_add_directories = handle.can_add_directories
+        self._can_append_system_prompt = handle.can_append_system_prompt
+        self._capabilities = dict(handle.capabilities)
+        self._native_system_prompt_sent = False
+        self._requests = handle.requests_sent
+        self._active = False
+        self._warm_adopted = True
+        self._tree = proc_tree.track(process, label=self._label)
+        self._tree.start_ticker()
+        stdout = handle.reader if handle.reader is not None else process.stdout
+        assert stdout is not None
+        inbox = self._inbox
+        self._tasks = [
+            asyncio.create_task(self._read(stdout)),
+            asyncio.create_task(self._watch(process, inbox)),
+        ]
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
+        elif process.stderr is not None:
+            self._stderr = asyncio.create_task(stderr_tail(process.stderr))
+        logger.info(
+            "%s adopted blank-initialized %s ACP process (pid=%s)",
+            self._label,
+            self.runtime_label,
+            process.pid,
+        )
+
     async def _adopt_warm_handle(self, handle: WarmAcpHandle) -> None:
         process = handle.process
         self._inbox = asyncio.Queue()
@@ -900,6 +1021,9 @@ class AcpResidentSession:
         self._new_session = True
         self._can_load = handle.can_load
         self._can_add_directories = handle.can_add_directories
+        self._can_append_system_prompt = handle.can_append_system_prompt
+        self._native_system_prompt_sent = handle.native_system_prompt_sent
+        self._capabilities = dict(handle.capabilities)
         self._requests = handle.requests_sent
         self._active = True
         self._warm_adopted = True
@@ -1168,14 +1292,14 @@ class AcpResidentSession:
         assert self._spec is not None
         spec = self._spec
         if self._process is None or self._process.returncode is not None or not self._active:
+            already_initialized = False
             if self._process is None or self._process.returncode is not None:
                 await self._end_process()
-                if self._can_use_warm_pool():
+                pool = self._effective_warm_pool()
+                if self._can_use_warm_pool() and pool is not None:
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
-                    pool = self._effective_warm_pool()
-                    assert pool is not None
-                    handle = await pool.acquire(spec, env=self._env, cwd=self._cwd)
+                    handle = await pool.acquire(spec, env=self._env, cwd=self._cwd, record_miss=False)
                     if handle is not None:
                         await self._adopt_warm_handle(handle)
                         if self._warm_pool is None and warm_pool_enabled():
@@ -1183,43 +1307,58 @@ class AcpResidentSession:
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
                         return
-                await self._spawn()
-                if self._turn_cancel is not None and self._turn_cancel.requested:
-                    raise ConnectionError("the user stopped the turn")
-            try:
-                init = await self._request(
-                    "initialize",
-                    {
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "clientCapabilities": {},
-                        "clientInfo": {"name": "looper", "version": "1"},
-                    },
-                    timeout=INIT_TIMEOUT_SEC,
+                if pool is not None:
+                    if self._turn_cancel is not None and self._turn_cancel.requested:
+                        raise ConnectionError("the user stopped the turn")
+                    warm_key = self._warm_process_key(spec)
+                    init_handle = await pool.adopt_initialized(warm_key)
+                    if init_handle is not None:
+                        await self._adopt_initialized_handle(init_handle)
+                        already_initialized = True
+                        if self._turn_cancel is not None and self._turn_cancel.requested:
+                            raise ConnectionError("the user stopped the turn")
+                if not already_initialized:
+                    await self._spawn()
+                    if self._turn_cancel is not None and self._turn_cancel.requested:
+                        raise ConnectionError("the user stopped the turn")
+            if not already_initialized:
+                try:
+                    init = await self._request(
+                        "initialize",
+                        {
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "clientCapabilities": {},
+                            "clientInfo": {"name": "looper", "version": "1"},
+                        },
+                        timeout=INIT_TIMEOUT_SEC,
+                    )
+                except AcpError as exc:
+                    extra = self._classify_error({"error": exc.error}, "initialize")
+                    if extra.get("login_required") or extra.get("api_error_status") == 429:
+                        raise _SetupFatalError("initialize", {"error": exc.error}, extra) from None
+                    raise AcpUnavailable(f"initialize failed: {exc}{await self._stderr_note()}") from None
+                except (ConnectionError, TimeoutError) as exc:
+                    raise AcpUnavailable(
+                        f"initialize failed: {exc or type(exc).__name__}{await self._stderr_note()}"
+                    ) from None
+
+                if (
+                    not isinstance(init, Mapping)
+                    or type(init.get("protocolVersion")) is not int
+                    or init.get("protocolVersion") != PROTOCOL_VERSION
+                ):
+                    raise AcpUnavailable(f"{self.runtime_label} does not speak ACP protocol version {PROTOCOL_VERSION}")
+
+                capabilities = init.get("agentCapabilities")
+                self._capabilities = dict(capabilities) if isinstance(capabilities, Mapping) else {}
+                sessions = capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
+                self._can_load = bool(
+                    isinstance(capabilities, Mapping)
+                    and (capabilities.get("loadSession") or (isinstance(sessions, Mapping) and "load" in sessions))
                 )
-            except AcpError as exc:
-                extra = self._classify_error({"error": exc.error}, "initialize")
-                if extra.get("login_required") or extra.get("api_error_status") == 429:
-                    raise _SetupFatalError("initialize", {"error": exc.error}, extra) from None
-                raise AcpUnavailable(f"initialize failed: {exc}{await self._stderr_note()}") from None
-            except (ConnectionError, TimeoutError) as exc:
-                raise AcpUnavailable(
-                    f"initialize failed: {exc or type(exc).__name__}{await self._stderr_note()}"
-                ) from None
+                self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
+                self._can_append_system_prompt = supports_antigravity_system_prompt_append(capabilities)
 
-            if (
-                not isinstance(init, Mapping)
-                or type(init.get("protocolVersion")) is not int
-                or init.get("protocolVersion") != PROTOCOL_VERSION
-            ):
-                raise AcpUnavailable(f"{self.runtime_label} does not speak ACP protocol version {PROTOCOL_VERSION}")
-
-            capabilities = init.get("agentCapabilities")
-            sessions = capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
-            self._can_load = bool(
-                isinstance(capabilities, Mapping)
-                and (capabilities.get("loadSession") or (isinstance(sessions, Mapping) and "load" in sessions))
-            )
-            self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
             if spec.directories and spec.require_additional_dirs and not self._can_add_directories:
                 raise AcpUnavailable(
                     f"{spec.runtime_name} does not accept additional directories, which this session needs"
@@ -1228,6 +1367,7 @@ class AcpResidentSession:
             mcp_servers = [dict(server) for server in spec.mcp_servers]
             effective_cwd = spec.cwd or self._cwd
             is_new = False
+            native_system_prompt_sent = False
             if self._session:
                 if not self._can_load:
                     raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
@@ -1239,6 +1379,7 @@ class AcpResidentSession:
                 }
                 if spec.directories and self._can_add_directories:
                     load_params["additionalDirectories"] = list(spec.directories)
+                # IMPORTANT: never send antigravity.systemPrompt on session/load (only on session/new).
                 try:
                     await self._request("session/load", load_params, timeout=SETUP_TIMEOUT_SEC)
                 except AcpError as exc:
@@ -1252,6 +1393,19 @@ class AcpResidentSession:
                 new_params: dict[str, Any] = {"cwd": effective_cwd, "mcpServers": mcp_servers}
                 if spec.directories and self._can_add_directories:
                     new_params["additionalDirectories"] = list(spec.directories)
+                if self._can_append_system_prompt and spec.prompt_file is not None:
+                    try:
+                        contract = (await file_io.read_bytes(spec.prompt_file)).decode("utf-8")
+                    except (OSError, UnicodeError) as exc:
+                        raise _PromptFileError(exc) from None
+                    meta = dict(new_params.get("_meta")) if isinstance(new_params.get("_meta"), Mapping) else {}
+                    ag_meta = dict(meta.get("antigravity")) if isinstance(meta.get("antigravity"), Mapping) else {}
+                    sp_meta = dict(ag_meta.get("systemPrompt")) if isinstance(ag_meta.get("systemPrompt"), Mapping) else {}
+                    sp_meta["append"] = contract
+                    ag_meta["systemPrompt"] = sp_meta
+                    meta["antigravity"] = ag_meta
+                    new_params["_meta"] = meta
+                    native_system_prompt_sent = True
                 try:
                     created = await self._request("session/new", new_params, timeout=SETUP_TIMEOUT_SEC)
                 except AcpError as exc:
@@ -1276,6 +1430,7 @@ class AcpResidentSession:
 
             self._session = session
             self._new_session = is_new
+            self._native_system_prompt_sent = native_system_prompt_sent
             self._active = True
 
     async def _stderr_note(self) -> str:
@@ -1418,6 +1573,19 @@ class AcpResidentSession:
                 self._ended = True
                 await self._end_process()
                 return ResidentTurn(None, 1, session_started=False)
+            if isinstance(exc, _PromptFileError):
+                code = await self._lost()
+                self._session = None
+                self._new_session = False
+                error_result = self._setup_error_event(f"{self._spec.runtime_name} prompt_file is unreadable: {exc.cause}")
+                await on_event(error_result)
+                return ResidentTurn(
+                    error_result,
+                    code if code is not None else 1,
+                    session_started=False,
+                    usage=Usage(),
+                    prompt_sent=False,
+                )
             if isinstance(exc, _SetupFatalError):
                 if exc.extra.get("login_required"):
                     pool = self._effective_warm_pool()
@@ -1444,7 +1612,7 @@ class AcpResidentSession:
 
     async def _build_prompt_parts(self, text: str, *, new_session: bool) -> list[dict[str, str]]:
         assert self._spec is not None
-        if new_session and self._spec.prompt_file is not None:
+        if new_session and self._spec.prompt_file is not None and not self._native_system_prompt_sent:
             # Read verbatim without newline normalization via the dedicated async file IO pool.
             contract = (await file_io.read_bytes(self._spec.prompt_file)).decode("utf-8")
             return [{"type": "text", "text": contract}, {"type": "text", "text": text}]
