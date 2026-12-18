@@ -1573,6 +1573,260 @@ def test_agy_parse_resident_command_populates_allowed_mcp_for_read_only(tmp_path
     assert rw_spec.allowed_mcp_servers == frozenset()
 
 
+# --- Native _meta.antigravity.systemPrompt.append & blank-initialized warm adoption ---
+
+
+def _native_sp_executable(tmp_path: Path, *, supports_append: bool = True, name: str = "fake-native-sp") -> tuple[str, Path]:
+    """Stand-in ACP server that optionally advertises ``_meta.antigravity.systemPrompt.append``."""
+    trace = tmp_path / f"{name}.trace.jsonl"
+    server = tmp_path / f"{name}.py"
+    server.write_text(
+        f"""\
+import json, os, sys
+from pathlib import Path
+
+trace_path = Path({str(trace)!r})
+supports_append = {supports_append!r}
+
+def log(entry):
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+def send(**msg):
+    print(json.dumps({{"jsonrpc": "2.0", **msg}}), flush=True)
+
+log({{"pid": os.getpid(), "argv": sys.argv[1:]}})
+current_session = "native-sess-1"
+turn_no = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    log(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        caps = {{
+            "loadSession": True,
+            "sessionCapabilities": {{"load": {{}}, "additionalDirectories": {{}}}},
+            "mcpCapabilities": {{"http": True}},
+        }}
+        if supports_append:
+            caps["_meta"] = {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}
+        send(id=msg["id"], result={{"protocolVersion": 1, "agentCapabilities": caps}})
+    elif method == "session/new":
+        current_session = "native-sess-1"
+        turn_no = 0
+        send(id=msg["id"], result={{"sessionId": current_session}})
+    elif method == "session/load":
+        current_session = (msg.get("params") or {{}}).get("sessionId") or "native-sess-1"
+        send(id=msg["id"], result={{"sessionId": current_session}})
+    elif method == "session/set_model":
+        send(id=msg["id"], result={{}})
+    elif method == "session/prompt":
+        turn_no += 1
+        parts = [p.get("text", "") for p in (msg.get("params") or {{}}).get("prompt") or []]
+        send(
+            method="session/update",
+            params={{
+                "sessionId": current_session,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"t{{turn_no}}|parts={{len(parts)}}|{{parts[-1]}}"}},
+                }},
+            }},
+        )
+        send(id=msg["id"], result={{"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / name
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -u "{server}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    return str(wrapper), trace
+
+
+def test_native_system_prompt_sent_via_meta_on_session_new_and_omitted_from_turn1_and_load(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True)
+    gemini_dir = tmp_path / "gdir"
+    contract = tmp_path / "static_prompt.md"
+    contract.write_text("STATIC SYSTEM CONTRACT\nLine 2\n", encoding="utf-8")
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=contract),
+    )
+
+    async def run() -> tuple[Any, Any, Any]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await session.run_turn("hello native", events)
+        t2 = await session.run_turn("second native", events)
+        sid = session.session_id
+        assert sid == "native-sess-1"
+        await session.stop()
+
+        # Resuming via session/load MUST NOT re-send antigravity.systemPrompt in _meta.
+        await session.start([executable, "acp", "--resume", sid], cwd=str(tmp_path), signature="sig-2")
+        t3 = await session.run_turn("resumed turn", events)
+        await session.stop()
+        return t1, t2, t3
+
+    t1, t2, t3 = _go(run())
+    # Turn 1 must have parts=1 (NO duplicated contract in User Prompt!).
+    assert t1.result_event["result"] == "t1|parts=1|hello native"
+    assert t2.result_event["result"] == "t2|parts=1|second native"
+    assert t3.result_event["result"] == "t1|parts=1|resumed turn"
+
+    reqs = _requests(trace)
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert new_req["params"]["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "STATIC SYSTEM CONTRACT\nLine 2\n"}}
+    }
+    load_req = next(r for r in reqs if r.get("method") == "session/load")
+    assert "_meta" not in load_req["params"]
+    prompts = [r["params"]["prompt"] for r in reqs if r.get("method") == "session/prompt"]
+    assert prompts[0] == [{"type": "text", "text": "hello native"}]
+    assert prompts[1] == [{"type": "text", "text": "second native"}]
+    assert prompts[2] == [{"type": "text", "text": "resumed turn"}]
+
+
+def test_native_system_prompt_falls_back_to_turn1_when_capability_absent(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=False)
+    gemini_dir = tmp_path / "gdir"
+    contract = tmp_path / "static_prompt.md"
+    contract.write_text("FALLBACK CONTRACT\n", encoding="utf-8")
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=contract),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-fb")
+        t1 = await session.run_turn("hello fallback", events)
+        await session.stop()
+        return t1
+
+    t1 = _go(run())
+    assert t1.result_event["result"] == "t1|parts=2|hello fallback"
+    reqs = _requests(trace)
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert "_meta" not in new_req["params"]
+    prompt_req = next(r for r in reqs if r.get("method") == "session/prompt")
+    assert prompt_req["params"]["prompt"] == [
+        {"type": "text", "text": "FALLBACK CONTRACT\n"},
+        {"type": "text", "text": "hello fallback"},
+    ]
+
+
+def test_unreadable_prompt_file_fails_cleanly_when_native_append_supported(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True)
+    gemini_dir = tmp_path / "gdir"
+    missing_contract = tmp_path / "does-not-exist.md"
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=missing_contract),
+    )
+
+    async def run() -> tuple[Any, str | None, int | None]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-missing")
+        turn = await session.run_turn("hello", events)
+        sid, pid = session.session_id, session.pid
+        await session.stop()
+        return turn, sid, pid
+
+    turn, sid, pid = _go(run())
+    assert turn.session_started is False
+    assert turn.result_event is not None and turn.result_event["is_error"] is True
+    assert "prompt_file is unreadable" in turn.result_event["errors"][0]
+    assert sid is None and pid is None
+    assert "session/new" not in [r.get("method") for r in _requests(trace)]
+
+
+def test_adopt_blank_initialized_warm_process_skips_spawn_and_initialize(tmp_path: Path) -> None:
+    from looper.agents.runtimes.warm_pool import WarmAcpPool, WarmProcessKey
+
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True, name="fake-warm-init")
+    gdir = tmp_path / "gdir"
+    contract = tmp_path / "worker_contract.md"
+    contract.write_text("WORKER STATIC CONTRACT\n", encoding="utf-8")
+    http_mcp = ({
+        "type": "http",
+        "name": "looper",
+        "url": "http://127.0.0.1:8767/mcp",
+        "headers": [{"name": "Authorization", "value": "Bearer tok-1"}],
+    },)
+    warm_key = WarmProcessKey(
+        runtime_name="stub",
+        executable=executable,
+        base_argv=("acp", "--disable-telemetry"),
+        account_key="default",
+        permission_mode="bypassPermissions",
+    )
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    def parse(_cmd: list[str]) -> AcpResidentSpec:
+        return AcpResidentSpec(
+            argv=[executable, "acp", "--gemini-dir", str(gdir), "--disable-telemetry"],
+            runtime_name="stub",
+            executable=executable,
+            cwd=str(tmp_path),
+            model="model-x",
+            set_model=True,
+            prompt_file=contract,
+            mcp_servers=http_mcp,
+            warm_key=warm_key,
+        )
+
+    session = AcpResidentSession(label="worker-1", runtime_label="Stub", parse_resident=parse, warm_pool=pool)
+
+    async def run() -> tuple[int, int | None, Any, dict[str, int]]:
+        handle = await pool.prime_initialized(
+            warm_key,
+            command=[executable, "acp", "--disable-telemetry"],
+            env=None,
+            cwd=str(tmp_path),
+        )
+        assert handle is not None
+        assert handle.can_append_system_prompt is True
+        warm_pid = handle.process.pid
+        # Prime ran ONLY initialize (NO session/new yet!).
+        assert [r.get("method") for r in _requests(trace)] == ["initialize"]
+
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await session.run_turn("implement feature", events)
+        adopted_pid = session.pid
+        await session.stop()
+        # Verify adopted process is reaped cleanly (no zombie leak).
+        assert session.pid is None
+        metrics = pool.metrics()
+        await pool.close_all()
+        return warm_pid, adopted_pid, t1, metrics
+
+    warm_pid, adopted_pid, t1, metrics = _go(run())
+    assert adopted_pid == warm_pid
+    assert t1.result_event["result"] == "t1|parts=1|implement feature"
+    assert metrics["hits"] == 1
+    assert metrics["misses"] == 0
+
+    reqs = _requests(trace)
+    # Exactly one initialize for the adopted process (replenishment may start a 2nd process in background,
+    # so filter by the adopted pid or check session/new directly).
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert new_req["params"]["cwd"] == str(tmp_path)
+    assert new_req["params"]["mcpServers"] == list(http_mcp)
+    assert new_req["params"]["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "WORKER STATIC CONTRACT\n"}}
+    }
+    assert any(r.get("method") == "session/set_model" for r in reqs)
+
+
+
 
 
 
