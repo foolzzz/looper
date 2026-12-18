@@ -193,6 +193,12 @@ public final class LooperStore {
     public private(set) var lastPromotionDecision: DirectPromotionDecision?
     public private(set) var directPromotionProbeCount: Int = 0
     public private(set) var isEventStreamActive: Bool = false
+    public private(set) var liveWorkerBuffers: [String: LiveWorkerStreamBuffer] = [:]
+    public private(set) var liveWorkersByTaskId: [String: LiveWorkersListResponse] = [:]
+    public private(set) var liveWorkerStatesByDispatchId: [String: LiveWorkerStateEvent] = [:]
+    public private(set) var liveRoomMessagesByTaskId: [String: [LiveWorkerRoomMessage]] = [:]
+    public private(set) var sseResyncRevision: Int = 0
+    public private(set) var taskChangedRevision: Int = 0
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
@@ -207,6 +213,7 @@ public final class LooperStore {
     private var networkMonitorTask: Task<Void, Never>?
     private var directPromotionTask: Task<Void, Never>?
     private var activityRefreshTask: Task<Void, Never>?
+    private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
     private var inflightBootstrap: (token: UUID, serverId: UUID, task: Task<Void, Never>)?
@@ -1129,6 +1136,7 @@ public final class LooperStore {
                         switch output {
                         case .resyncRequired:
                             didReceiveResync = true
+                            self.sseResyncRevision &+= 1
                             self.activityRefreshTask?.cancel()
                             self.activityRefreshTask = nil
                             await self.refreshBootstrap()
@@ -1138,9 +1146,7 @@ public final class LooperStore {
                             if let eventId = event.id, !eventId.isEmpty {
                                 self.lastEventId = eventId
                             }
-                            if event.event == "activity" {
-                                self.scheduleActivityRefresh(for: serverId)
-                            }
+                            self.handleRealtimeServerEvent(event, for: serverId)
                         case .reconnecting(_, _, let trackedId):
                             if let trackedId, !trackedId.isEmpty {
                                 self.lastEventId = trackedId
@@ -1221,6 +1227,196 @@ public final class LooperStore {
             guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
             await self.refreshBootstrap()
         }
+    }
+
+    /// Decodes and dispatches one SSE event frame from `/api/mobile/events` into observable store state.
+    public func handleRealtimeServerEvent(_ sseEvent: SSEEvent, for serverId: UUID? = nil) {
+        let resolvedServerId = serverId ?? activeServerId
+        let parsed = ServerRealtimeEvent.decode(from: sseEvent)
+        switch parsed {
+        case .connected(let eventId):
+            if let eventId, !eventId.isEmpty {
+                lastEventId = eventId
+            }
+        case .liveWorkerDelta(let delta):
+            applyLiveWorkerDelta(delta)
+        case .liveWorkerState(let stateEvent):
+            applyLiveWorkerState(stateEvent, for: resolvedServerId)
+        case .roomMessage(let roomEvent):
+            applyRoomMessage(roomEvent)
+        case .taskChanged:
+            taskChangedRevision &+= 1
+            if let resolvedServerId {
+                scheduleActivityRefresh(for: resolvedServerId)
+            }
+        case .gateChanged, .attentionChanged, .systemChanged, .scheduleChanged, .activity:
+            if let resolvedServerId {
+                scheduleActivityRefresh(for: resolvedServerId)
+            }
+        case .desktopApprovalChanged:
+            if let resolvedServerId {
+                scheduleActivityRefresh(for: resolvedServerId)
+                Task { [weak self] in
+                    guard let self, self.activeServerId == resolvedServerId else { return }
+                    await self.refreshInboxExtras()
+                }
+            }
+        case .unknown:
+            break
+        }
+    }
+
+    /// Applies an incremental `live_worker.delta` directly to the per-dispatch observable buffer (zero HTTP refetch).
+    public func applyLiveWorkerDelta(_ delta: LiveWorkerDeltaEvent) {
+        let key = delta.dispatchId.isEmpty ? delta.seatKey : delta.dispatchId
+        guard !key.isEmpty else { return }
+        var buffer = liveWorkerBuffers[key] ?? LiveWorkerStreamBuffer(
+            taskId: delta.taskId,
+            dispatchId: key,
+            seatKey: delta.seatKey.isEmpty ? key : delta.seatKey
+        )
+        buffer.apply(delta)
+        liveWorkerBuffers[key] = buffer
+    }
+
+    /// Applies a `live_worker.state` event in place to cached live worker state, scheduling a single
+    /// debounced task live-worker refresh only if an unseen seat has no embedded `worker` snapshot.
+    public func applyLiveWorkerState(_ stateEvent: LiveWorkerStateEvent, for serverId: UUID? = nil) {
+        let dispatchKey = stateEvent.dispatchId.isEmpty ? stateEvent.seatKey : stateEvent.dispatchId
+        if !dispatchKey.isEmpty {
+            liveWorkerStatesByDispatchId[dispatchKey] = stateEvent
+        }
+
+        let taskId = stateEvent.taskId
+        guard !taskId.isEmpty else { return }
+
+        if let existing = liveWorkersByTaskId[taskId] {
+            var updatedWorkers = existing.workers
+            var matched = false
+            if let embeddedWorker = stateEvent.worker {
+                if let idx = updatedWorkers.firstIndex(where: {
+                    $0.dispatchId == embeddedWorker.dispatchId || $0.seatKey == embeddedWorker.seatKey
+                }) {
+                    updatedWorkers[idx] = embeddedWorker
+                } else {
+                    updatedWorkers.append(embeddedWorker)
+                }
+                matched = true
+            } else if let idx = updatedWorkers.firstIndex(where: {
+                (!stateEvent.dispatchId.isEmpty && $0.dispatchId == stateEvent.dispatchId)
+                    || (!stateEvent.seatKey.isEmpty && $0.seatKey == stateEvent.seatKey)
+            }) {
+                let current = updatedWorkers[idx]
+                updatedWorkers[idx] = Self.patchingLiveWorkerSummary(current, with: stateEvent)
+                matched = true
+            }
+
+            liveWorkersByTaskId[taskId] = LiveWorkersListResponse(
+                taskId: existing.taskId,
+                coordinatorMode: existing.coordinatorMode,
+                coordinatorSessionKey: existing.coordinatorSessionKey,
+                reviewEnabled: stateEvent.reviewEnabled ?? existing.reviewEnabled,
+                globalReviewEnabled: existing.globalReviewEnabled,
+                taskReviewOverride: existing.taskReviewOverride,
+                workers: updatedWorkers
+            )
+
+            if !matched, let resolvedServerId = serverId ?? activeServerId {
+                scheduleLiveWorkersRefresh(taskId: taskId, serverId: resolvedServerId)
+            }
+        } else if let embeddedWorker = stateEvent.worker {
+            liveWorkersByTaskId[taskId] = LiveWorkersListResponse(
+                taskId: taskId,
+                reviewEnabled: stateEvent.reviewEnabled ?? false,
+                workers: [embeddedWorker]
+            )
+        }
+    }
+
+    /// Appends a live `room.message` event into the task's observable room message buffer (deduplicated).
+    public func applyRoomMessage(_ roomEvent: RoomMessageEvent) {
+        guard !roomEvent.taskId.isEmpty else { return }
+        var list = liveRoomMessagesByTaskId[roomEvent.taskId] ?? []
+        let fallbackId = (list.map(\.id).max() ?? 100_000) + 1
+        let message = roomEvent.toLiveWorkerRoomMessage(fallbackId: fallbackId)
+        if let numericId = roomEvent.numericMessageId,
+           list.contains(where: { $0.id == numericId }) {
+            return
+        }
+        if roomEvent.numericMessageId == nil,
+           list.contains(where: { $0.senderSeat == message.senderSeat && $0.body == message.body && $0.createdAt == message.createdAt }) {
+            return
+        }
+        list.append(message)
+        if list.count > 200 {
+            list.removeFirst(list.count - 200)
+        }
+        liveRoomMessagesByTaskId[roomEvent.taskId] = list
+    }
+
+    /// Updates cached `liveWorkersByTaskId` entry from a direct fetch or review mutation.
+    public func cacheLiveWorkersResponse(_ response: LiveWorkersListResponse) {
+        guard !response.taskId.isEmpty else { return }
+        liveWorkersByTaskId[response.taskId] = response
+    }
+
+    /// Clears the synthetic incremental SSE buffer for `dispatchId` after a fresh `live_workers/read` snapshot.
+    public func clearLiveWorkerBuffer(for dispatchId: String) {
+        liveWorkerBuffers.removeValue(forKey: dispatchId)
+    }
+
+    private func scheduleLiveWorkersRefresh(taskId: String, serverId: UUID) {
+        liveWorkersRefreshTasks[taskId]?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        liveWorkersRefreshTasks[taskId] = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            self.liveWorkersRefreshTasks.removeValue(forKey: taskId)
+            _ = try? await self.listLiveWorkers(taskId: taskId)
+        }
+    }
+
+    private static func patchingLiveWorkerSummary(
+        _ base: LiveWorkerSummary,
+        with event: LiveWorkerStateEvent
+    ) -> LiveWorkerSummary {
+        LiveWorkerSummary(
+            dispatchId: base.dispatchId,
+            taskId: base.taskId,
+            managerId: base.managerId,
+            seatKey: event.seatKey.isEmpty ? base.seatKey : event.seatKey,
+            roleKind: base.roleKind,
+            roleKey: base.roleKey,
+            roleCharter: base.roleCharter,
+            title: base.title,
+            state: event.state.isEmpty ? base.state : event.state,
+            transportMode: base.transportMode,
+            worktreeMode: base.worktreeMode,
+            workDir: base.workDir,
+            ownedPaths: base.ownedPaths,
+            turnCount: base.turnCount,
+            cachedInputTokens: base.cachedInputTokens,
+            totalInputTokens: base.totalInputTokens,
+            cacheHitRatio: base.cacheHitRatio,
+            reviewMode: base.reviewMode,
+            reviewVerdict: event.hasReviewVerdictField ? event.reviewVerdict : base.reviewVerdict,
+            lastReviewedSha: base.lastReviewedSha,
+            fastFixRounds: base.fastFixRounds,
+            lastOutcome: base.lastOutcome,
+            lastSummary: base.lastSummary,
+            filesModified: base.filesModified,
+            keepOpen: base.keepOpen,
+            idleExpiresAt: base.idleExpiresAt,
+            createdAt: base.createdAt,
+            updatedAt: event.ts.isEmpty ? base.updatedAt : event.ts,
+            endedAt: base.endedAt
+        )
     }
 
     // MARK: - APNs Push & Cross-Instance Deep-Link Routing
@@ -1439,6 +1635,9 @@ public final class LooperStore {
                     messages[idx].phaseLabel = nil
                     messages[idx].activeTool = nil
                     messages[idx].canStop = false
+                    for toolIdx in messages[idx].toolActivities.indices where messages[idx].toolActivities[toolIdx].isRunning {
+                        messages[idx].toolActivities[toolIdx].isRunning = false
+                    }
                 }
             }
         }
@@ -1468,8 +1667,56 @@ public final class LooperStore {
                     if let tool {
                         messages[idx].activeTool = tool
                     }
-                case .tool(let name, _):
+                case .thinking(let deltaText):
+                    if !deltaText.isEmpty {
+                        messages[idx].thinkingText = LiveWorkerStreamBuffer.appendBoundedText(
+                            messages[idx].thinkingText,
+                            delta: deltaText
+                        )
+                    }
+                case .toolStart(let toolUseId, let name, let label):
+                    messages[idx].activeTool = label
+                    if let existingToolIdx = messages[idx].toolActivities.firstIndex(where: { $0.id == toolUseId }) {
+                        messages[idx].toolActivities[existingToolIdx].label = label
+                        messages[idx].toolActivities[existingToolIdx].isRunning = true
+                        messages[idx].toolActivities[existingToolIdx].isError = false
+                    } else {
+                        messages[idx].toolActivities.append(
+                            ChatToolActivity(id: toolUseId, name: name, label: label, isRunning: true, isError: false)
+                        )
+                    }
+                case .tool(let toolUseId, let name, let isError):
                     messages[idx].activeTool = name
+                    let trimmedToolUseId = toolUseId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let id = trimmedToolUseId, !id.isEmpty {
+                        if let exactIdx = messages[idx].toolActivities.firstIndex(where: { $0.id == id }) {
+                            messages[idx].toolActivities[exactIdx].isRunning = false
+                            messages[idx].toolActivities[exactIdx].isError = isError
+                        } else {
+                            messages[idx].toolActivities.append(
+                                ChatToolActivity(
+                                    id: id,
+                                    name: name,
+                                    label: name,
+                                    isRunning: false,
+                                    isError: isError
+                                )
+                            )
+                        }
+                    } else if let runningIdx = messages[idx].toolActivities.lastIndex(where: { $0.isRunning && $0.name == name }) {
+                        messages[idx].toolActivities[runningIdx].isRunning = false
+                        messages[idx].toolActivities[runningIdx].isError = isError
+                    } else {
+                        messages[idx].toolActivities.append(
+                            ChatToolActivity(
+                                id: "tool-\(name)-\(messages[idx].toolActivities.count)",
+                                name: name,
+                                label: name,
+                                isRunning: false,
+                                isError: isError
+                            )
+                        )
+                    }
                 case .delta(let deltaText):
                     messages[idx].content += deltaText
                     messages[idx].phaseLabel = nil
@@ -1481,6 +1728,9 @@ public final class LooperStore {
                     messages[idx].phaseLabel = nil
                     messages[idx].activeTool = nil
                     messages[idx].canStop = false
+                    for toolIdx in messages[idx].toolActivities.indices where messages[idx].toolActivities[toolIdx].isRunning {
+                        messages[idx].toolActivities[toolIdx].isRunning = false
+                    }
                 case .resyncRequired:
                     await refreshBootstrap()
                 case .heartbeat:
@@ -1793,7 +2043,11 @@ public final class LooperStore {
     public func listLiveWorkers(taskId: String) async throws -> LiveWorkersListResponse {
         guard let server = activeServer else { throw LooperAPIError.missingToken }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
-        return try await client.listLiveWorkers(taskId: taskId)
+        let response = try await client.listLiveWorkers(taskId: taskId)
+        if activeServerId == server.id {
+            liveWorkersByTaskId[taskId] = response
+        }
+        return response
     }
 
     public func readLiveWorker(dispatchId: String, limit: Int? = nil) async throws -> LiveWorkerReadResponse {
@@ -2512,6 +2766,14 @@ public final class LooperStore {
         pendingConfirmationFollowUp = nil
         lastTestPushSummary = nil
         lastPromotionDecision = nil
+        for task in liveWorkersRefreshTasks.values {
+            task.cancel()
+        }
+        liveWorkersRefreshTasks.removeAll()
+        liveWorkerBuffers = [:]
+        liveWorkersByTaskId = [:]
+        liveWorkerStatesByDispatchId = [:]
+        liveRoomMessagesByTaskId = [:]
         messages = []
         lastEventId = nil
         lastErrorMessage = nil

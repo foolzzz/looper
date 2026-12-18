@@ -83,6 +83,22 @@ export interface QuickAskAttachmentInput {
   content_base64: string;
 }
 
+export interface DesktopRealtimeEvent {
+  type: string;
+  event: string;
+  id: string | null;
+  data: Record<string, unknown>;
+}
+
+export interface QuickAskReplyStreamEvent {
+  runId: string;
+  type: string;
+  event: string;
+  id?: string | null;
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
 export interface QuickAskSendInput {
   text: string;
   target?: QuickAskTargetRef;
@@ -222,13 +238,25 @@ contextBridge.exposeInMainWorld("looperShell", {
   submitQuickAsk: (
     input: QuickAskSendInput | string,
     openMainAfter?: boolean,
-  ): Promise<{ ok: boolean; sessionId?: string | null; messageId?: string | null; error?: string }> => {
+  ): Promise<{
+    ok: boolean;
+    sessionId?: string | null;
+    messageId?: string | null;
+    correlationId?: string | null;
+    error?: string;
+  }> => {
     const normalized: QuickAskSendInput =
       typeof input === "string"
         ? { text: input, openMainAfter: Boolean(openMainAfter) }
         : input;
     return ipcRenderer.invoke("looper-shell:quick-ask-send", normalized);
   },
+  watchQuickAskReply: (
+    correlationId: string,
+  ): Promise<{ ok: boolean; runId?: string; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-watch-reply", { correlationId }),
+  stopQuickAskReplyWatch: (): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-stop-watch"),
   createDirectTask: (input: {
     requirement: string;
     projectId?: string | null;
@@ -302,5 +330,21 @@ contextBridge.exposeInMainWorld("looperShell", {
     ) => callback(payload);
     ipcRenderer.on("looper-shell:quick-ask-shortcut", listener);
     return () => ipcRenderer.removeListener("looper-shell:quick-ask-shortcut", listener);
+  },
+  onRealtimeEvent: (callback: (payload: DesktopRealtimeEvent) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: DesktopRealtimeEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on("looper-shell:realtime-event", listener);
+    return () => ipcRenderer.removeListener("looper-shell:realtime-event", listener);
+  },
+  onQuickAskReplyEvent: (
+    callback: (payload: QuickAskReplyStreamEvent) => void,
+  ): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: QuickAskReplyStreamEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on("looper-shell:quick-ask-reply-event", listener);
+    return () => ipcRenderer.removeListener("looper-shell:quick-ask-reply-event", listener);
   },
 });

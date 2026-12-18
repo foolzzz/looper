@@ -68,6 +68,9 @@ struct TaskWorkspaceDetailView: View {
 
     private var task: TaskSummary { displayedTask }
     private var isReadOnly: Bool { store.activeServer?.scope.allowsWrites == false }
+    private var resolvedLiveWorkersResponse: LiveWorkersListResponse? {
+        store.liveWorkersByTaskId[initialTask.taskId] ?? liveWorkersResponse
+    }
 
     var body: some View {
         NavigationStack {
@@ -118,6 +121,18 @@ struct TaskWorkspaceDetailView: View {
                 async let detailLoad: Void = loadFullDetail()
                 async let workersLoad: Void = loadLiveWorkers()
                 _ = await (detailLoad, workersLoad)
+            }
+            .onChange(of: store.sseResyncRevision) { _, _ in
+                Task {
+                    async let detailLoad: Void = loadFullDetail()
+                    async let workersLoad: Void = loadLiveWorkers()
+                    _ = await (detailLoad, workersLoad)
+                }
+            }
+            .onChange(of: store.taskChangedRevision) { _, _ in
+                if let latest = store.workbenchTasks.first(where: { $0.taskId == initialTask.taskId }) {
+                    displayedTask = latest
+                }
             }
             .onChange(of: selectedTab) { _, newTab in
                 Task { await ensureTabLoaded(newTab) }
@@ -284,7 +299,7 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                if liveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
+                if resolvedLiveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
                     liveWorkersSection
                 }
 
@@ -296,7 +311,7 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                let hideEmptyLegacySteps = liveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
+                let hideEmptyLegacySteps = resolvedLiveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
                 if !hideEmptyLegacySteps && !task.steps.isEmpty {
                     detailSection(title: store.tx("步骤", "Steps")) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -824,8 +839,8 @@ struct TaskWorkspaceDetailView: View {
                 applyGlobally: applyGlobally
             )
             LooperHaptics.success()
-            if let existing = liveWorkersResponse {
-                liveWorkersResponse = LiveWorkersListResponse(
+            if let existing = resolvedLiveWorkersResponse {
+                let updated = LiveWorkersListResponse(
                     taskId: existing.taskId,
                     coordinatorMode: existing.coordinatorMode,
                     coordinatorSessionKey: existing.coordinatorSessionKey,
@@ -834,6 +849,8 @@ struct TaskWorkspaceDetailView: View {
                     taskReviewOverride: response.taskReviewOverride,
                     workers: existing.workers
                 )
+                liveWorkersResponse = updated
+                store.cacheLiveWorkersResponse(updated)
             }
             if applyGlobally == true {
                 liveWorkersNotice = response.globalReviewEnabled
@@ -936,7 +953,7 @@ struct TaskWorkspaceDetailView: View {
                     .background(LooperTheme.success.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
-                if let resp = liveWorkersResponse {
+                if let resp = resolvedLiveWorkersResponse {
                     // 1-tap Review Toggle Bar
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -1130,7 +1147,17 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                if let summary = worker.lastSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                if let liveSnippet = liveActivitySnippet(for: worker.dispatchId) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(LooperTheme.accent)
+                            .frame(width: 5, height: 5)
+                        Text(liveSnippet)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(LooperTheme.accent)
+                            .lineLimit(1)
+                    }
+                } else if let summary = worker.lastSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !summary.isEmpty {
                     Text(summary)
                         .font(.caption)
@@ -1151,6 +1178,26 @@ struct TaskWorkspaceDetailView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(LooperTheme.separator.opacity(0.35), lineWidth: 0.6)
         )
+    }
+
+    private func liveActivitySnippet(for dispatchId: String) -> String? {
+        guard let buffer = store.liveWorkerBuffers[dispatchId] else { return nil }
+        if let err = buffer.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            return err
+        }
+        if let runningTool = buffer.activeTools.last(where: { $0.isRunning }) {
+            return store.tx("运行工具: \(runningTool.label)", "Tool: \(runningTool.label)")
+        }
+        let assistantTrimmed = buffer.assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !assistantTrimmed.isEmpty {
+            let tail = assistantTrimmed.split(separator: "\n").last.map(String.init) ?? assistantTrimmed
+            return tail
+        }
+        let thinkingTrimmed = buffer.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !thinkingTrimmed.isEmpty {
+            return store.tx("思考中… (\(thinkingTrimmed.count) 字)", "Thinking… (\(thinkingTrimmed.count) chars)")
+        }
+        return nil
     }
 
     private func localizedWorkerState(_ worker: LiveWorkerSummary) -> String {
@@ -1903,19 +1950,83 @@ private struct LiveWorkerDetailSheet: View {
     @State private var errorMessage: String?
     @State private var actionNotice: String?
     @State private var isMetadataExpanded = false
+    @State private var isLiveThinkingExpanded = false
     @State private var messageDraft = ""
     @FocusState private var isDraftFocused: Bool
 
+    private var liveBuffer: LiveWorkerStreamBuffer? {
+        store.liveWorkerBuffers[initialWorker.dispatchId]
+    }
+
     private var worker: LiveWorkerSummary {
-        workerDetail?.worker ?? initialWorker
+        let base = store.liveWorkersByTaskId[initialWorker.taskId]?.workers.first(where: {
+            $0.dispatchId == initialWorker.dispatchId
+        }) ?? workerDetail?.worker ?? initialWorker
+        if let liveState = store.liveWorkerStatesByDispatchId[initialWorker.dispatchId] {
+            if let embedded = liveState.worker {
+                return embedded
+            }
+            return LiveWorkerSummary(
+                dispatchId: base.dispatchId,
+                taskId: base.taskId,
+                managerId: base.managerId,
+                seatKey: liveState.seatKey.isEmpty ? base.seatKey : liveState.seatKey,
+                roleKind: base.roleKind,
+                roleKey: base.roleKey,
+                roleCharter: base.roleCharter,
+                title: base.title,
+                state: liveState.state.isEmpty ? base.state : liveState.state,
+                transportMode: base.transportMode,
+                worktreeMode: base.worktreeMode,
+                workDir: base.workDir,
+                ownedPaths: base.ownedPaths,
+                turnCount: base.turnCount,
+                cachedInputTokens: base.cachedInputTokens,
+                totalInputTokens: base.totalInputTokens,
+                cacheHitRatio: base.cacheHitRatio,
+                reviewMode: base.reviewMode,
+                reviewVerdict: liveState.hasReviewVerdictField ? liveState.reviewVerdict : base.reviewVerdict,
+                lastReviewedSha: base.lastReviewedSha,
+                fastFixRounds: base.fastFixRounds,
+                lastOutcome: base.lastOutcome,
+                lastSummary: base.lastSummary,
+                filesModified: base.filesModified,
+                keepOpen: base.keepOpen,
+                idleExpiresAt: base.idleExpiresAt,
+                createdAt: base.createdAt,
+                updatedAt: liveState.ts.isEmpty ? base.updatedAt : liveState.ts,
+                endedAt: base.endedAt
+            )
+        }
+        return base
     }
 
     private var events: [LiveWorkerEvent] {
-        workerDetail?.events ?? []
+        let snapshotEvents = workerDetail?.events ?? []
+        let streamedEvents = liveBuffer?.liveEvents ?? []
+        if streamedEvents.isEmpty { return snapshotEvents }
+        if snapshotEvents.isEmpty { return streamedEvents }
+        var seenSeqs = Set(snapshotEvents.map(\.seq))
+        var merged = snapshotEvents
+        for ev in streamedEvents where !seenSeqs.contains(ev.seq) {
+            seenSeqs.insert(ev.seq)
+            merged.append(ev)
+        }
+        return merged
     }
 
     private var roomMessages: [LiveWorkerRoomMessage] {
-        workerDetail?.roomMessages ?? []
+        let snapshotMessages = workerDetail?.roomMessages ?? []
+        let streamedMessages = store.liveRoomMessagesByTaskId[worker.taskId] ?? []
+        if streamedMessages.isEmpty { return snapshotMessages }
+        if snapshotMessages.isEmpty { return streamedMessages }
+        var seenIds = Set(snapshotMessages.map(\.id))
+        var merged = snapshotMessages
+        for msg in streamedMessages where !seenIds.contains(msg.id) {
+            seenIds.insert(msg.id)
+            merged.append(msg)
+        }
+        return merged
     }
 
     private var isReleased: Bool {
@@ -2108,7 +2219,7 @@ private struct LiveWorkerDetailSheet: View {
                             }
                         }
 
-                        // Live stream events
+                        // Live stream events (SSE-driven zero-polling updates merged with initial snapshot)
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(store.tx("实时输出流", "Live Stream Events"))
@@ -2120,6 +2231,60 @@ private struct LiveWorkerDetailSheet: View {
                                     ProgressView().controlSize(.mini)
                                 }
                             }
+
+                            if let buffer = liveBuffer,
+                               !buffer.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                DisclosureGroup(
+                                    store.tx(
+                                        "实时思考过程（\(buffer.thinkingText.count) 字）",
+                                        "Live Thinking (\(buffer.thinkingText.count) chars)"
+                                    ),
+                                    isExpanded: $isLiveThinkingExpanded
+                                ) {
+                                    ScrollView {
+                                        Text(buffer.thinkingText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .textSelection(.enabled)
+                                            .padding(.top, 4)
+                                    }
+                                    .frame(maxHeight: 160)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(10)
+                                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+
+                            if let buffer = liveBuffer, !buffer.activeTools.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(buffer.activeTools) { tool in
+                                            HStack(spacing: 4) {
+                                                if tool.isRunning {
+                                                    ProgressView().controlSize(.mini)
+                                                } else if tool.isError {
+                                                    Image(systemName: "xmark.circle.fill")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(LooperTheme.danger)
+                                                } else {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(LooperTheme.success)
+                                                }
+                                                Text(tool.label)
+                                                    .font(.caption2.monospaced().weight(.medium))
+                                                    .lineLimit(1)
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(LooperTheme.secondaryBackground, in: Capsule())
+                                        }
+                                    }
+                                }
+                            }
+
                             if events.isEmpty {
                                 Text(
                                     isLoading
@@ -2226,6 +2391,16 @@ private struct LiveWorkerDetailSheet: View {
             }
             .task(id: initialWorker.dispatchId) {
                 await loadDetail()
+            }
+            .onChange(of: store.sseResyncRevision) { _, _ in
+                Task { await loadDetail() }
+            }
+            .onChange(of: liveBuffer?.isDone ?? false) { wasDone, isNowDone in
+                if !wasDone && isNowDone && isLiveThinkingExpanded {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isLiveThinkingExpanded = false
+                    }
+                }
             }
         }
     }
@@ -2373,6 +2548,7 @@ private struct LiveWorkerDetailSheet: View {
         defer { isLoading = false }
         do {
             workerDetail = try await store.readLiveWorker(dispatchId: initialWorker.dispatchId, limit: 80)
+            store.clearLiveWorkerBuffer(for: initialWorker.dispatchId)
         } catch {
             errorMessage = error.localizedDescription
         }

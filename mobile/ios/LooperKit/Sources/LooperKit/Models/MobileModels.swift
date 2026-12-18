@@ -873,6 +873,8 @@ public struct ChatTurnItem: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public let role: ChatRole
     public var content: String
+    public var thinkingText: String
+    public var toolActivities: [ChatToolActivity]
     public var createdAt: Date
     public var isStreaming: Bool
     public var phaseLabel: String?
@@ -880,10 +882,26 @@ public struct ChatTurnItem: Identifiable, Codable, Sendable, Equatable {
     public var canStop: Bool
     public var attachmentNames: [String]
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case content
+        case thinkingText
+        case toolActivities
+        case createdAt
+        case isStreaming
+        case phaseLabel
+        case activeTool
+        case canStop
+        case attachmentNames
+    }
+
     public init(
         id: String = UUID().uuidString,
         role: ChatRole,
         content: String,
+        thinkingText: String = "",
+        toolActivities: [ChatToolActivity] = [],
         createdAt: Date = Date(),
         isStreaming: Bool = false,
         phaseLabel: String? = nil,
@@ -894,12 +912,29 @@ public struct ChatTurnItem: Identifiable, Codable, Sendable, Equatable {
         self.id = id
         self.role = role
         self.content = content
+        self.thinkingText = thinkingText
+        self.toolActivities = toolActivities
         self.createdAt = createdAt
         self.isStreaming = isStreaming
         self.phaseLabel = phaseLabel
         self.activeTool = activeTool
         self.canStop = canStop
         self.attachmentNames = attachmentNames
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.role = try container.decode(ChatRole.self, forKey: .role)
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.thinkingText = try container.decodeIfPresent(String.self, forKey: .thinkingText) ?? ""
+        self.toolActivities = try container.decodeIfPresent([ChatToolActivity].self, forKey: .toolActivities) ?? []
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        self.phaseLabel = try container.decodeIfPresent(String.self, forKey: .phaseLabel)
+        self.activeTool = try container.decodeIfPresent(String.self, forKey: .activeTool)
+        self.canStop = try container.decodeIfPresent(Bool.self, forKey: .canStop) ?? false
+        self.attachmentNames = try container.decodeIfPresent([String].self, forKey: .attachmentNames) ?? []
     }
 }
 

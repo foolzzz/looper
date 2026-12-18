@@ -52,6 +52,13 @@ export interface OpenPopoutResult {
   error?: string;
 }
 
+export interface DesktopWorkspaceRealtimeEvent {
+  type: string;
+  event: string;
+  id: string | null;
+  data: Record<string, unknown>;
+}
+
 contextBridge.exposeInMainWorld("looperDesktop", {
   isDesktop: true as const,
   getContext: (): Promise<DesktopBridgeContext> =>
@@ -71,6 +78,13 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.invoke("looper-desktop:pop-out-window", options ?? {}),
   openPopout: (payload: OpenPopoutPayload): Promise<OpenPopoutResult> =>
     ipcRenderer.invoke("looper-desktop:open-popout", payload),
+  onRealtimeEvent: (
+    callback: (payload: DesktopWorkspaceRealtimeEvent) => void,
+  ): (() => void) => {
+    const listener = (_ev: unknown, payload: DesktopWorkspaceRealtimeEvent) => callback(payload);
+    ipcRenderer.on("looper-desktop:realtime-event", listener);
+    return () => ipcRenderer.removeListener("looper-desktop:realtime-event", listener);
+  },
   desktopService: {
     status: (): Promise<DesktopServiceStatus> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-status"),

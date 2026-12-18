@@ -330,6 +330,16 @@ struct ManagerChatView: View {
                     proxy.scrollTo(last.id, anchor: .bottom)
                 }
             }
+            .onChange(of: store.messages.last?.thinkingText) { _, _ in
+                if let last = store.messages.last, last.isStreaming {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
+            .onChange(of: store.messages.last?.toolActivities.count) { _, _ in
+                if let last = store.messages.last, last.isStreaming {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+            }
             .onChange(of: store.isSendingMessage) { wasSending, isNowSending in
                 if wasSending && !isNowSending {
                     isSteerModeActive = false
@@ -615,6 +625,8 @@ private struct ChatBubbleRow: View {
     let item: ChatTurnItem
     let store: LooperStore
 
+    @State private var isThinkingExpanded: Bool = false
+
     var body: some View {
         HStack {
             if item.role == .user {
@@ -647,12 +659,26 @@ private struct ChatBubbleRow: View {
                             Text(phase)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            if let tool = item.activeTool {
+                            if let tool = item.activeTool, item.toolActivities.isEmpty {
                                 Text("· \(tool)")
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }
                         }
+                    }
+
+                    let hasVisibleThinking = !item.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hasVisibleThinking {
+                        ThinkingDisclosureStrip(
+                            text: item.thinkingText,
+                            isStreaming: item.isStreaming && item.content.isEmpty,
+                            isExpanded: $isThinkingExpanded,
+                            store: store
+                        )
+                    }
+
+                    if !item.toolActivities.isEmpty {
+                        ToolActivityChipStrip(tools: item.toolActivities)
                     }
 
                     if !item.content.isEmpty {
@@ -676,7 +702,7 @@ private struct ChatBubbleRow: View {
                         } else {
                             MarkdownMessageContent(markdown: item.content, store: store)
                         }
-                    } else if item.isStreaming {
+                    } else if item.isStreaming && !hasVisibleThinking && item.toolActivities.isEmpty {
                         Text("...")
                             .font(.body)
                             .foregroundStyle(.secondary)
@@ -686,6 +712,160 @@ private struct ChatBubbleRow: View {
                 .padding(.vertical, 4)
             }
         }
+    }
+}
+
+/// Compact collapsible thinking strip for `answer.thinking` SSE deltas (collapsed by default).
+private struct ThinkingDisclosureStrip: View {
+    let text: String
+    let isStreaming: Bool
+    @Binding var isExpanded: Bool
+    let store: LooperStore
+
+    private var latestPreviewLine: String? {
+        for rawLine in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                LooperHaptics.impactLight()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isStreaming {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                            .foregroundStyle(LooperTheme.accent)
+                    }
+
+                    Text(
+                        isStreaming
+                            ? store.tx("思考中…", "Thinking…")
+                            : store.tx("思考过程", "Thought process")
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                    if !isExpanded, let preview = latestPreviewLine {
+                        Text(preview)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(store.tx("\(text.count) 字", "\(text.count) chars"))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 4)
+                    }
+
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                ScrollView {
+                    Text(text)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 160)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.6)
+        )
+        .onChange(of: isStreaming) { wasStreaming, isNowStreaming in
+            if wasStreaming && !isNowStreaming && isExpanded {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded = false
+                }
+            }
+        }
+    }
+}
+
+/// Compact horizontal strip of live running and completed tool badges (`agent.tool.start` -> `agent.tool`).
+private struct ToolActivityChipStrip: View {
+    let tools: [ChatToolActivity]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(tools) { tool in
+                    HStack(spacing: 5) {
+                        if tool.isRunning {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if tool.isError {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(LooperTheme.danger)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(LooperTheme.success)
+                        }
+
+                        Text(tool.label)
+                            .font(.caption2.monospaced().weight(.medium))
+                            .foregroundStyle(chipForeground(for: tool))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(chipBackground(for: tool), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(chipBorder(for: tool), lineWidth: 0.6)
+                    )
+                }
+            }
+        }
+    }
+
+    private func chipForeground(for tool: ChatToolActivity) -> Color {
+        if tool.isRunning { return LooperTheme.accent }
+        if tool.isError { return LooperTheme.danger }
+        return .secondary
+    }
+
+    private func chipBackground(for tool: ChatToolActivity) -> Color {
+        if tool.isRunning { return LooperTheme.accent.opacity(0.12) }
+        if tool.isError { return LooperTheme.danger.opacity(0.12) }
+        return LooperTheme.secondaryBackground
+    }
+
+    private func chipBorder(for tool: ChatToolActivity) -> Color {
+        if tool.isRunning { return LooperTheme.accent.opacity(0.32) }
+        if tool.isError { return LooperTheme.danger.opacity(0.32) }
+        return LooperTheme.separator.opacity(0.4)
     }
 }
 

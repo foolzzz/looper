@@ -23,6 +23,7 @@
         --warn-bg: rgba(245, 158, 11, 0.13);
         --warn-border: rgba(245, 158, 11, 0.34);
         --ok: #34d399;
+        --ok-border: rgba(52, 211, 153, 0.35);
         --err: #f06a6a;
         --err-bg: rgba(240, 106, 106, 0.14);
         --err-border: rgba(240, 106, 106, 0.38);
@@ -44,6 +45,7 @@
         --warn-bg: rgba(217, 119, 6, 0.1);
         --warn-border: rgba(217, 119, 6, 0.3);
         --ok: #16a34a;
+        --ok-border: rgba(22, 163, 74, 0.32);
         --err: #dc3545;
         --err-bg: rgba(220, 53, 69, 0.1);
         --err-border: rgba(220, 53, 69, 0.32);
@@ -296,6 +298,173 @@
         overflow: visible;
         text-overflow: unset;
         word-break: break-word;
+      }
+
+      /* Live Streaming Thinking & Tool Activity Strip */
+      .stream-meta {
+        display: none;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .stream-meta.visible {
+        display: flex;
+      }
+      .thinking-strip {
+        display: none;
+        flex-direction: column;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        overflow: hidden;
+      }
+      .thinking-strip.visible {
+        display: flex;
+      }
+      .thinking-toggle {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        height: 24px;
+        padding: 0 8px;
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+      }
+      .thinking-toggle:hover:not(:disabled) {
+        background: var(--btn-bg);
+        color: var(--fg);
+      }
+      .thinking-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--accent);
+        flex-shrink: 0;
+      }
+      .thinking-dot.pulsing,
+      .tool-badge-icon.pulsing {
+        animation: qa-pulse 1.1s ease-in-out infinite;
+      }
+      .thinking-summary {
+        flex-shrink: 0;
+        white-space: nowrap;
+      }
+      .thinking-preview {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        opacity: 0.78;
+        font-weight: 400;
+      }
+      .thinking-strip.expanded .thinking-preview {
+        display: none;
+      }
+      .thinking-chevron {
+        margin-left: auto;
+        flex-shrink: 0;
+      }
+      .thinking-body {
+        display: none;
+        padding: 6px 9px 7px;
+        border-top: 1px solid var(--border);
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--muted);
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 88px;
+        overflow-y: auto;
+      }
+      .thinking-strip.expanded .thinking-body {
+        display: block;
+      }
+      .tool-badges {
+        display: none;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .tool-badges.visible {
+        display: flex;
+      }
+      .tool-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 21px;
+        max-width: 240px;
+        padding: 0 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 10.5px;
+        font-weight: 500;
+      }
+      .tool-badge.running {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
+      .tool-badge.done {
+        border-color: var(--ok-border);
+        color: var(--ok);
+      }
+      .tool-badge.error {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+        color: var(--err);
+      }
+      .tool-badge-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .lw-live-preview {
+        display: none;
+        align-items: baseline;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--chip-border);
+        background: var(--surface);
+        font-size: 11px;
+        line-height: 1.35;
+      }
+      .lw-live-preview.visible {
+        display: flex;
+      }
+      .lw-live-seat {
+        flex-shrink: 0;
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+      .lw-live-text {
+        min-width: 0;
+        flex: 1;
+        color: var(--fg);
+        opacity: 0.9;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      @keyframes qa-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .thinking-dot.pulsing,
+        .tool-badge-icon.pulsing {
+          animation: none;
+        }
       }
 
       /* Live Workers Pill Strip (lazily populated for task / task-session targets) */
@@ -689,9 +858,23 @@
         </div>
       </div>
 
+      <div id="stream-meta" class="stream-meta" aria-label="Live stream status">
+        <div id="thinking-strip" class="thinking-strip">
+          <button id="thinking-toggle" class="thinking-toggle" type="button" aria-expanded="false">
+            <span id="thinking-dot" class="thinking-dot"></span>
+            <span id="thinking-summary" class="thinking-summary">Thinking</span>
+            <span id="thinking-preview" class="thinking-preview"></span>
+            <span id="thinking-chevron" class="thinking-chevron">▸</span>
+          </button>
+          <div id="thinking-body" class="thinking-body"></div>
+        </div>
+        <div id="tool-badges" class="tool-badges" aria-label="Tool activity"></div>
+      </div>
+
       <div id="recent-box" class="recent-box" aria-label="Recent messages"></div>
 
       <div id="live-workers-bar" class="live-workers-bar" role="region" aria-label="Live workers"></div>
+      <div id="lw-live-preview" class="lw-live-preview" aria-live="polite"></div>
 
       <div id="chips" class="chips" aria-label="Attached files"></div>
 
@@ -739,7 +922,17 @@
       const gateReplyInput = document.getElementById("gate-reply-input");
       const btnGateReplySend = document.getElementById("btn-gate-reply-send");
       const recentBox = document.getElementById("recent-box");
+      const streamMetaEl = document.getElementById("stream-meta");
+      const thinkingStripEl = document.getElementById("thinking-strip");
+      const thinkingToggleBtn = document.getElementById("thinking-toggle");
+      const thinkingDotEl = document.getElementById("thinking-dot");
+      const thinkingSummaryEl = document.getElementById("thinking-summary");
+      const thinkingPreviewEl = document.getElementById("thinking-preview");
+      const thinkingChevronEl = document.getElementById("thinking-chevron");
+      const thinkingBodyEl = document.getElementById("thinking-body");
+      const toolBadgesEl = document.getElementById("tool-badges");
       const liveWorkersBarEl = document.getElementById("live-workers-bar");
+      const lwLivePreviewEl = document.getElementById("lw-live-preview");
       const chipsEl = document.getElementById("chips");
       const inputEl = document.getElementById("prompt");
       const contextBarEl = document.getElementById("context-bar");
@@ -752,8 +945,8 @@
 
       const MAX_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024;
       const MAX_ATTACHMENTS = 5;
-      const WATCH_POLL_INTERVAL_MS = 1500;
-      const WATCH_TIMEOUT_MS = 30_000;
+      const MAX_THINKING_CHARS = 32_000;
+      const WATCH_TIMEOUT_MS = 60_000;
 
       let currentLocale = "en";
       let activeServerRawName = "Local Looper";
@@ -779,9 +972,13 @@
         includeClipboardImage: false,
       };
       let watchModeEnabled = false;
-      let watchIntervalId = 0;
       let watchTimeoutId = 0;
       let watchRunToken = 0;
+      let activeWatchRunId = null;
+      let activeWatchState = null; // { token, targetRef, baselineIds, baselineCount, targetLabel, assistantText, receivedFinal }
+      let liveThinkingText = "";
+      let thinkingExpanded = false;
+      let liveToolBadges = []; // { id, name, label, state: "running" | "done" | "error" }
       let liveWorkersTaskId = null;
       let liveWorkersSupported = false;
       let liveWorkersList = [];
@@ -789,6 +986,8 @@
       let selectedLiveWorkerSeat = null;
       let liveWorkersFetchSeq = 0;
       let liveWorkersReviewBusy = false;
+      let liveWorkerPreviewBySeat = new Map(); // seatKey -> { kind, text, ts }
+      let latestLiveWorkerPreviewSeat = null;
       let busy = false;
       let resizeRaf = 0;
 
@@ -854,8 +1053,8 @@
           ? tx("⌥↵ 守候中", "⌥↵ Watch On")
           : tx("⌥↵ 守候", "⌥↵ Watch");
         btnWatch.title = tx(
-          "发送后保持悬浮窗开启并实时轮询回复（Option+Enter 单次触发）",
-          "Keep floating window open and poll for assistant reply (Option+Enter)",
+          "发送后保持悬浮窗开启并实时流式接收回复（Option+Enter 单次触发）",
+          "Keep floating window open and stream assistant reply live (Option+Enter)",
         );
       }
 
@@ -879,6 +1078,8 @@
         btnGateOpen.textContent = tx("打开", "Open");
         applyGateReplyRowLabels();
         recentBox.setAttribute("aria-label", tx("最近消息", "Recent messages"));
+        streamMetaEl.setAttribute("aria-label", tx("实时流状态", "Live stream status"));
+        toolBadgesEl.setAttribute("aria-label", tx("工具调用状态", "Tool activity"));
         chipsEl.setAttribute("aria-label", tx("已添加附件", "Attached files"));
         inputEl.placeholder = tx(
           "向 Looper 提问、粘贴图片或拖入文件…（Tab 切换目标 · ⌥↵ 守候回复 · ⌘⇧↵ 新建任务）",
@@ -893,8 +1094,10 @@
         btnTask.title = tx("直接创建任务 (Cmd+Shift+Enter)", "Create direct task (Cmd+Shift+Enter)");
         renderTargets();
         renderGateBanner();
+        renderStreamMeta();
         renderRecentMessages(latestMessages);
         renderLiveWorkersBar();
+        renderLiveWorkerPreview();
         applyLiveWorkerInputMode();
         renderChips();
         renderContextBar();
@@ -1215,11 +1418,121 @@
         scheduleResize();
       }
 
+      function appendBoundedThinking(current, delta) {
+        if (!delta) return current;
+        const combined = current + delta;
+        if (combined.length <= MAX_THINKING_CHARS) return combined;
+        const prefix = "…\n";
+        return prefix + combined.slice(-(MAX_THINKING_CHARS - prefix.length));
+      }
+
+      function latestNonEmptyLine(text) {
+        if (!text) return "";
+        const lines = String(text).split(/\r?\n/);
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          const trimmed = lines[i].trim();
+          if (trimmed.length > 0) return trimmed;
+        }
+        return "";
+      }
+
+      function resetStreamMetaState() {
+        liveThinkingText = "";
+        thinkingExpanded = false;
+        liveToolBadges = [];
+        renderStreamMeta(true);
+      }
+
+      function renderStreamMeta(forceResize = false) {
+        const hasThinking = liveThinkingText.trim().length > 0;
+        const hasTools = liveToolBadges.length > 0;
+        const isStreaming = Boolean(activeWatchState && !activeWatchState.receivedFinal);
+
+        const wasThinkingVisible = thinkingStripEl.classList.contains("visible");
+        const wasThinkingExpanded = thinkingStripEl.classList.contains("expanded");
+        const wasToolsVisible = toolBadgesEl.classList.contains("visible");
+        const prevToolCount = toolBadgesEl.childElementCount;
+
+        if (hasThinking) {
+          thinkingStripEl.classList.add("visible");
+          thinkingStripEl.classList.toggle("expanded", thinkingExpanded);
+          thinkingToggleBtn.setAttribute("aria-expanded", thinkingExpanded ? "true" : "false");
+          thinkingDotEl.classList.toggle("pulsing", isStreaming);
+          const chars = liveThinkingText.length;
+          thinkingSummaryEl.textContent = isStreaming
+            ? tx(`思考中… (${chars} 字)`, `Thinking… (${chars} chars)`)
+            : tx(`思考过程 (${chars} 字)`, `Thought process (${chars} chars)`);
+          thinkingChevronEl.textContent = thinkingExpanded ? "▾" : "▸";
+          if (thinkingExpanded) {
+            thinkingPreviewEl.textContent = "";
+            thinkingBodyEl.textContent = liveThinkingText;
+            thinkingBodyEl.scrollTop = thinkingBodyEl.scrollHeight;
+          } else {
+            thinkingPreviewEl.textContent = latestNonEmptyLine(liveThinkingText);
+          }
+        } else {
+          thinkingStripEl.classList.remove("visible", "expanded");
+          thinkingToggleBtn.setAttribute("aria-expanded", "false");
+          thinkingPreviewEl.textContent = "";
+          thinkingBodyEl.textContent = "";
+        }
+
+        toolBadgesEl.textContent = "";
+        if (hasTools) {
+          for (const badge of liveToolBadges) {
+            const chip = document.createElement("span");
+            chip.className = `tool-badge ${badge.state}`;
+            const icon = document.createElement("span");
+            icon.className = "tool-badge-icon" + (badge.state === "running" ? " pulsing" : "");
+            icon.textContent =
+              badge.state === "running" ? "●" : badge.state === "error" ? "✕" : "✓";
+            const lbl = document.createElement("span");
+            lbl.className = "tool-badge-label";
+            lbl.textContent = badge.label || badge.name;
+            chip.appendChild(icon);
+            chip.appendChild(lbl);
+            toolBadgesEl.appendChild(chip);
+          }
+          toolBadgesEl.classList.add("visible");
+        } else {
+          toolBadgesEl.classList.remove("visible");
+        }
+
+        streamMetaEl.classList.toggle("visible", hasThinking || hasTools);
+
+        const layoutChanged =
+          forceResize ||
+          hasThinking !== wasThinkingVisible ||
+          (hasThinking && thinkingExpanded !== wasThinkingExpanded) ||
+          hasTools !== wasToolsVisible ||
+          (hasTools && liveToolBadges.length !== prevToolCount) ||
+          (hasThinking && thinkingExpanded);
+        if (layoutChanged) {
+          scheduleResize();
+        }
+      }
+
+      function upsertLiveAssistantPreview(text) {
+        const cleanText = String(text || "");
+        const streamMsgId = "stream-assistant-live";
+        const withoutOld = latestMessages.filter((m) => m.messageId !== streamMsgId);
+        renderRecentMessages([
+          ...withoutOld,
+          {
+            messageId: streamMsgId,
+            role: "assistant",
+            content: cleanText,
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      }
+
       function stopWatchReply(keepExpanded) {
         watchRunToken += 1;
-        if (watchIntervalId) {
-          clearInterval(watchIntervalId);
-          watchIntervalId = 0;
+        activeWatchRunId = null;
+        activeWatchState = null;
+        if (typeof api.stopQuickAskReplyWatch === "function") {
+          void api.stopQuickAskReplyWatch().catch(() => {});
         }
         if (watchTimeoutId) {
           clearTimeout(watchTimeoutId);
@@ -1228,6 +1541,9 @@
         recentBox.classList.remove("watching");
         if (!keepExpanded) {
           recentBox.classList.remove("reply-ready");
+          resetStreamMetaState();
+        } else {
+          renderStreamMeta();
         }
       }
 
@@ -1235,63 +1551,224 @@
         return role !== "user" && role !== "operator";
       }
 
-      function startWatchReply(targetRef, baselineMessageIds, baselineCount, targetLabel) {
+      async function recoverWatchedMessagesOnce(state) {
+        if (!state || state.token !== watchRunToken || state.receivedFinal) return;
+        try {
+          const res = await api.getQuickAskMessages(state.targetRef);
+          if (!activeWatchState || activeWatchState.token !== state.token) return;
+          if (res && res.ok) {
+            if (res.sessionId) {
+              currentSessionId = res.sessionId;
+            }
+            const msgs = Array.isArray(res.messages) ? res.messages : [];
+            const hasNewAssistantById = msgs.some(
+              (m) =>
+                isAssistantRole(m.role) &&
+                m.messageId &&
+                !state.baselineIds.has(m.messageId),
+            );
+            const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+            const hasNewAssistantFallback =
+              Boolean(lastMsg && isAssistantRole(lastMsg.role)) &&
+              (!lastMsg.messageId || !state.baselineIds.has(lastMsg.messageId)) &&
+              msgs.length > state.baselineCount;
+            if (hasNewAssistantById || hasNewAssistantFallback) {
+              state.receivedFinal = true;
+              thinkingExpanded = false;
+              renderRecentMessages(msgs);
+              stopWatchReply(true);
+              recentBox.classList.add("reply-ready");
+              setStatus(tx("已收到回复", "Reply received"), "ok");
+              scheduleResize();
+            }
+          }
+        } catch {
+          // Non-fatal one-shot recovery error
+        }
+      }
+
+      function handleQuickAskReplyStreamEvent(ev) {
+        if (!ev || !activeWatchState) return;
+        if (activeWatchRunId && ev.runId && ev.runId !== activeWatchRunId) return;
+        const state = activeWatchState;
+        const eventType = ev.type || ev.event || "";
+        const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+
+        if (eventType === "answer.thinking") {
+          const delta = typeof data.delta === "string" ? data.delta : typeof data.text === "string" ? data.text : "";
+          if (delta) {
+            liveThinkingText = appendBoundedThinking(liveThinkingText, delta);
+            renderStreamMeta();
+          }
+          return;
+        }
+
+        if (eventType === "agent.tool.start") {
+          const toolUseId =
+            typeof data.tool_use_id === "string" && data.tool_use_id.trim()
+              ? data.tool_use_id.trim()
+              : `tool-${Date.now()}-${liveToolBadges.length}`;
+          const name = typeof data.name === "string" && data.name.trim() ? data.name.trim() : "tool";
+          const label = typeof data.label === "string" && data.label.trim() ? data.label.trim() : name;
+          const existingIdx = liveToolBadges.findIndex((b) => b.id === toolUseId);
+          if (existingIdx >= 0) {
+            liveToolBadges[existingIdx] = { id: toolUseId, name, label, state: "running" };
+          } else {
+            liveToolBadges.push({ id: toolUseId, name, label, state: "running" });
+          }
+          setStatus(tx(`正在执行工具：${label}`, `Running tool: ${label}`), "watching");
+          renderStreamMeta();
+          return;
+        }
+
+        if (eventType === "agent.tool") {
+          const toolUseId =
+            typeof data.tool_use_id === "string" && data.tool_use_id.trim()
+              ? data.tool_use_id.trim()
+              : null;
+          const name = typeof data.name === "string" && data.name.trim() ? data.name.trim() : "tool";
+          const nextState = data.is_error ? "error" : "done";
+          let idx = toolUseId ? liveToolBadges.findIndex((b) => b.id === toolUseId) : -1;
+          if (idx < 0) {
+            for (let i = liveToolBadges.length - 1; i >= 0; i -= 1) {
+              if (liveToolBadges[i].state === "running" && liveToolBadges[i].name === name) {
+                idx = i;
+                break;
+              }
+            }
+          }
+          if (idx >= 0) {
+            liveToolBadges[idx] = { ...liveToolBadges[idx], state: nextState };
+          } else {
+            liveToolBadges.push({
+              id: toolUseId || `tool-done-${Date.now()}-${liveToolBadges.length}`,
+              name,
+              label: name,
+              state: nextState,
+            });
+          }
+          renderStreamMeta();
+          return;
+        }
+
+        if (eventType === "agent.phase" || eventType === "status") {
+          const label = typeof data.label === "string" ? data.label.trim() : "";
+          if (label) {
+            setStatus(label, "watching");
+          }
+          return;
+        }
+
+        if (eventType === "answer.delta" || eventType === "delta") {
+          const chunk = typeof data.text === "string" ? data.text : "";
+          if (chunk) {
+            state.assistantText += chunk;
+            upsertLiveAssistantPreview(state.assistantText);
+          }
+          return;
+        }
+
+        if (eventType === "answer.final" || eventType === "final") {
+          const responseObj =
+            data.response && typeof data.response === "object" ? data.response : null;
+          const finalText =
+            (typeof data.text === "string" && data.text) ||
+            (responseObj && typeof responseObj.message === "string" && responseObj.message) ||
+            state.assistantText;
+          state.receivedFinal = true;
+          thinkingExpanded = false;
+          liveToolBadges = liveToolBadges.map((b) =>
+            b.state === "running" ? { ...b, state: "done" } : b,
+          );
+          if (finalText) {
+            upsertLiveAssistantPreview(finalText);
+          }
+          stopWatchReply(true);
+          recentBox.classList.add("reply-ready");
+          setStatus(tx("已收到回复", "Reply received"), "ok");
+          scheduleResize();
+          return;
+        }
+
+        if (eventType === "system.event" || eventType === "task.event") {
+          const kind = String(data.kind || data.status || data.outcome || "").toLowerCase();
+          const msg =
+            (typeof data.text === "string" && data.text.trim()) ||
+            (typeof data.message === "string" && data.message.trim()) ||
+            (typeof data.error === "string" && data.error.trim()) ||
+            (typeof data.label === "string" && data.label.trim()) ||
+            "";
+          if (kind === "refused" || kind === "error" || kind === "failed" || data.error) {
+            state.receivedFinal = true;
+            thinkingExpanded = false;
+            if (msg) {
+              upsertLiveAssistantPreview(msg);
+            }
+            stopWatchReply(true);
+            recentBox.classList.add("reply-ready");
+            setStatus(msg || tx("回复出错", "Reply error"), "error");
+          } else if (msg) {
+            setStatus(msg, "watching");
+          }
+          return;
+        }
+
+        if (eventType === "resync_required" || eventType === "stream.error" || eventType === "stream.end") {
+          if (!state.receivedFinal) {
+            if (eventType === "stream.end") {
+              thinkingExpanded = false;
+            }
+            if (state.assistantText.trim().length > 0 && eventType === "stream.end") {
+              state.receivedFinal = true;
+              stopWatchReply(true);
+              recentBox.classList.add("reply-ready");
+              setStatus(tx("已收到回复", "Reply received"), "ok");
+            } else {
+              if (eventType === "stream.end") {
+                renderStreamMeta();
+              }
+              void recoverWatchedMessagesOnce(state);
+            }
+          }
+        }
+      }
+
+      function startWatchReply(targetRef, baselineMessageIds, baselineCount, targetLabel, correlationId) {
         stopWatchReply(false);
         const token = ++watchRunToken;
+        const state = {
+          token,
+          targetRef,
+          baselineIds: baselineMessageIds,
+          baselineCount,
+          targetLabel,
+          assistantText: "",
+          receivedFinal: false,
+        };
+        activeWatchState = state;
         recentBox.classList.add("watching");
         setStatus(
-          tx(`已发送给 ${targetLabel}，等待回复中…`, `Sent to ${targetLabel}, watching for reply…`),
+          tx(`已发送给 ${targetLabel}，实时等待回复中…`, `Sent to ${targetLabel}, streaming reply…`),
           "watching",
         );
 
-        const pollOnce = async () => {
-          if (token !== watchRunToken || document.hidden) {
-            stopWatchReply(false);
-            return;
-          }
-          try {
-            const res = await api.getQuickAskMessages(targetRef);
-            if (token !== watchRunToken) return;
-            if (res && res.ok) {
-              if (res.sessionId) {
-                currentSessionId = res.sessionId;
+        if (correlationId && typeof api.watchQuickAskReply === "function") {
+          api
+            .watchQuickAskReply(correlationId)
+            .then((res) => {
+              if (!activeWatchState || activeWatchState.token !== token) return;
+              if (res && res.ok && res.runId) {
+                activeWatchRunId = res.runId;
+              } else {
+                void recoverWatchedMessagesOnce(state);
               }
-              const msgs = Array.isArray(res.messages) ? res.messages : [];
-              renderRecentMessages(msgs);
-
-              const hasNewAssistantById = msgs.some(
-                (m) =>
-                  isAssistantRole(m.role) &&
-                  m.messageId &&
-                  !baselineMessageIds.has(m.messageId),
-              );
-              const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
-              const hasNewAssistantFallback =
-                Boolean(lastMsg && isAssistantRole(lastMsg.role)) &&
-                (!lastMsg.messageId || !baselineMessageIds.has(lastMsg.messageId)) &&
-                msgs.length > baselineCount;
-
-              if (hasNewAssistantById || hasNewAssistantFallback) {
-                stopWatchReply(true);
-                recentBox.classList.add("reply-ready");
-                setStatus(tx("已收到回复", "Reply received"), "ok");
-                scheduleResize();
+            })
+            .catch(() => {
+              if (activeWatchState && activeWatchState.token === token) {
+                void recoverWatchedMessagesOnce(state);
               }
-            }
-          } catch {
-            // Keep polling until timeout or reply arrives
-          }
-        };
-
-        watchIntervalId = window.setInterval(() => {
-          void pollOnce();
-        }, WATCH_POLL_INTERVAL_MS);
-
-        window.setTimeout(() => {
-          if (token === watchRunToken) {
-            void pollOnce();
-          }
-        }, 600);
+            });
+        }
 
         watchTimeoutId = window.setTimeout(() => {
           if (token !== watchRunToken) return;
@@ -1699,8 +2176,168 @@
         liveWorkersReviewEnabled = false;
         selectedLiveWorkerSeat = null;
         liveWorkersReviewBusy = false;
+        liveWorkerPreviewBySeat.clear();
+        latestLiveWorkerPreviewSeat = null;
         renderLiveWorkersBar();
+        renderLiveWorkerPreview();
         applyLiveWorkerInputMode();
+      }
+
+      function renderLiveWorkerPreview() {
+        lwLivePreviewEl.textContent = "";
+        const targetSeat = selectedLiveWorkerSeat || latestLiveWorkerPreviewSeat;
+        const entry = targetSeat ? liveWorkerPreviewBySeat.get(targetSeat) : null;
+        if (!liveWorkersTaskId || !entry || !entry.text) {
+          lwLivePreviewEl.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+        const seatEl = document.createElement("span");
+        seatEl.className = "lw-live-seat";
+        seatEl.textContent = targetSeat;
+        const textEl = document.createElement("span");
+        textEl.className = "lw-live-text";
+        textEl.textContent = entry.text;
+        lwLivePreviewEl.appendChild(seatEl);
+        lwLivePreviewEl.appendChild(textEl);
+        lwLivePreviewEl.classList.add("visible");
+        scheduleResize();
+      }
+
+      function handleRealtimeEvent(ev) {
+        if (!ev || typeof ev !== "object") return;
+        const type = ev.type || ev.event || "";
+        const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+
+        if (type === "live_worker.delta") {
+          const taskId = typeof data.task_id === "string" ? data.task_id.trim() : "";
+          if (!taskId || taskId !== liveWorkersTaskId) return;
+          const seatKey =
+            (typeof data.seat_key === "string" && data.seat_key.trim()) ||
+            (typeof data.dispatch_id === "string" && data.dispatch_id.trim()) ||
+            "worker";
+          const kind = typeof data.kind === "string" ? data.kind : "assistant";
+          const deltaText = typeof data.text === "string" ? data.text : "";
+          const prev = liveWorkerPreviewBySeat.get(seatKey);
+          let nextText = deltaText;
+          if (kind === "assistant") {
+            const prevBody = prev && prev.kind === "assistant" ? prev.rawText || "" : "";
+            const combined = (prevBody + deltaText).slice(-240);
+            const normalized = combined.replace(/\s+/g, " ").trim();
+            if (!normalized) return;
+            liveWorkerPreviewBySeat.set(seatKey, {
+              kind,
+              rawText: combined,
+              text: normalized,
+              ts: typeof data.ts === "string" ? data.ts : "",
+            });
+            latestLiveWorkerPreviewSeat = seatKey;
+            renderLiveWorkerPreview();
+            return;
+          } else if (kind === "thinking") {
+            const prevBody = prev && prev.kind === "thinking" ? prev.rawText || "" : "";
+            const combined = (prevBody + deltaText).slice(-200);
+            const normalized = combined.replace(/\s+/g, " ").trim();
+            if (!normalized) return;
+            const prefix = tx("思考: ", "Thinking: ");
+            liveWorkerPreviewBySeat.set(seatKey, {
+              kind,
+              rawText: combined,
+              text: `${prefix}${normalized}`,
+              ts: typeof data.ts === "string" ? data.ts : "",
+            });
+            latestLiveWorkerPreviewSeat = seatKey;
+            renderLiveWorkerPreview();
+            return;
+          } else if (kind === "tool_start") {
+            const meta = data.meta && typeof data.meta === "object" ? data.meta : {};
+            const label =
+              (typeof meta.label === "string" && meta.label.trim()) ||
+              (typeof meta.name === "string" && meta.name.trim()) ||
+              deltaText ||
+              "tool";
+            nextText = tx(`工具运行中: ${label}`, `Tool: ${label}`);
+          } else if (kind === "done") {
+            nextText = deltaText.trim() || tx("本轮已完成", "Turn completed");
+          } else if (kind === "error") {
+            nextText = deltaText.trim() || tx("执行异常", "Worker error");
+          }
+          liveWorkerPreviewBySeat.set(seatKey, {
+            kind,
+            rawText: nextText,
+            text: nextText.replace(/\s+/g, " ").trim(),
+            ts: typeof data.ts === "string" ? data.ts : "",
+          });
+          latestLiveWorkerPreviewSeat = seatKey;
+          renderLiveWorkerPreview();
+          return;
+        }
+
+        if (type === "live_worker.state") {
+          const taskId = typeof data.task_id === "string" ? data.task_id.trim() : "";
+          if (!taskId || taskId !== liveWorkersTaskId) return;
+          if (typeof data.review_enabled === "boolean") {
+            liveWorkersReviewEnabled = data.review_enabled;
+          }
+          const dispatchId = typeof data.dispatch_id === "string" ? data.dispatch_id.trim() : "";
+          const seatKey = typeof data.seat_key === "string" ? data.seat_key.trim() : "";
+          const nextState = typeof data.state === "string" ? data.state.trim() : "";
+          const hasVerdict = Object.prototype.hasOwnProperty.call(data, "review_verdict");
+          const nextVerdict =
+            typeof data.review_verdict === "string" ? data.review_verdict : null;
+
+          const idx = liveWorkersList.findIndex(
+            (w) =>
+              (dispatchId && w.dispatchId === dispatchId) ||
+              (seatKey && w.seatKey === seatKey),
+          );
+          if (idx >= 0) {
+            const current = liveWorkersList[idx];
+            liveWorkersList[idx] = {
+              ...current,
+              state: nextState || current.state,
+              ...(hasVerdict ? { reviewVerdict: nextVerdict } : {}),
+            };
+            liveWorkersSupported = true;
+            renderLiveWorkersBar();
+          } else if (seatKey || dispatchId) {
+            void loadLiveWorkersForTask(taskId);
+          }
+          return;
+        }
+
+        if (type === "room.message") {
+          const taskId = typeof data.task_id === "string" ? data.task_id.trim() : "";
+          if (taskId && taskId === liveWorkersTaskId) {
+            const sender = typeof data.sender === "string" && data.sender.trim() ? data.sender.trim() : "room";
+            const body = typeof data.body === "string" ? data.body.trim() : "";
+            if (body) {
+              liveWorkerPreviewBySeat.set(sender, {
+                kind: "room",
+                rawText: body,
+                text: body.replace(/\s+/g, " ").trim().slice(0, 200),
+                ts: typeof data.ts === "string" ? data.ts : "",
+              });
+              latestLiveWorkerPreviewSeat = sender;
+              renderLiveWorkerPreview();
+            }
+          }
+          if (
+            activeWatchState &&
+            !activeWatchRunId &&
+            activeWatchState.targetRef &&
+            activeWatchState.targetRef.taskId === taskId
+          ) {
+            void recoverWatchedMessagesOnce(activeWatchState);
+          }
+          return;
+        }
+
+        if (type === "resync_required") {
+          if (!document.hidden) {
+            void refreshContext();
+          }
+        }
       }
 
       function renderLiveWorkersBar() {
@@ -1761,6 +2398,7 @@
           pill.addEventListener("click", () => {
             selectedLiveWorkerSeat = isSelected ? null : worker.seatKey;
             renderLiveWorkersBar();
+            renderLiveWorkerPreview();
             applyLiveWorkerInputMode();
             if (selectedLiveWorkerSeat) {
               setStatus(
@@ -2128,7 +2766,13 @@
                   })
                   .catch(() => {});
               }
-              startWatchReply(watchTargetRef, baselineIds, baselineCount, targetLabel);
+              startWatchReply(
+                watchTargetRef,
+                baselineIds,
+                baselineCount,
+                targetLabel,
+                res.correlationId || null,
+              );
             } else {
               setStatus(tx(`已发送给 ${targetLabel}`, `Sent to ${targetLabel}`), "ok");
               setTimeout(() => api.closeQuickAsk(), 220);
@@ -2302,6 +2946,11 @@
         watchModeEnabled = !watchModeEnabled;
         applyWatchToggleUI();
         inputEl.focus();
+      });
+
+      thinkingToggleBtn.addEventListener("click", () => {
+        thinkingExpanded = !thinkingExpanded;
+        renderStreamMeta();
       });
 
       btnInterrupt.addEventListener("click", () =>
@@ -2509,6 +3158,12 @@
             handleQuickApproveGateShortcut();
           }
         });
+      }
+      if (typeof api.onRealtimeEvent === "function") {
+        api.onRealtimeEvent(handleRealtimeEvent);
+      }
+      if (typeof api.onQuickAskReplyEvent === "function") {
+        api.onQuickAskReplyEvent(handleQuickAskReplyStreamEvent);
       }
 
       renderContextBar();
