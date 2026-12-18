@@ -26,6 +26,7 @@ _PINNED = {
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
     "advisor": _FABLE, "leads_check": _HAIKU, "chat_router": _HAIKU, "memory_retro": _SONNET,
+    "specialist_memory_distill": _SONNET,
 }
 _ZERO = {"project": 0, "task": 0, "schedule": 0, "manager": 0, "conversation": 0}
 
