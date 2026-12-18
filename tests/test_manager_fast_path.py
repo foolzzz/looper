@@ -119,10 +119,17 @@ def test_cut2_memory_first_zero_db_quick_route_guards(monkeypatch: pytest.Monkey
     monkeypatch.setattr(gate_routing.db_user_gates, "get_by_gate_id", boom_async)
 
     async def _run() -> None:
+        mgr = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        mgr._bus = SimpleNamespace()  # type: ignore[assignment]
+        mgr.ops = SimpleNamespace(
+            platform=SimpleNamespace(task_router=SimpleNamespace(has_planner=lambda _t: False)),
+            current_scope=boom_async,
+        )  # type: ignore[assignment]
         for env in (_web_envelope("你好，帮我看一下今天的进度"), _lark_envelope("Hello, how are tasks going?")):
             t0 = time.perf_counter()
             assert await intent_routing.route(env, platform=None) is None
-            assert await memory_routing.route(env) is None
+            assert memory_routing.matches_quick_syntax(env) is False
+            assert await mgr._route_memory(env) is None
             assert await ledger_routing.route(env) is None
             assert (
                 await gate_routing.route(
@@ -134,12 +141,6 @@ def test_cut2_memory_first_zero_db_quick_route_guards(monkeypatch: pytest.Monkey
             assert elapsed_ms < 5.0
 
         # ManagerAgent._route_to_gate and _route_intent also skip _listed() and intents_enabled() on plain text
-        mgr = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
-        mgr._bus = SimpleNamespace()  # type: ignore[assignment]
-        mgr.ops = SimpleNamespace(
-            platform=SimpleNamespace(task_router=SimpleNamespace(has_planner=lambda _t: False)),
-            current_scope=boom_async,
-        )  # type: ignore[assignment]
         assert await mgr._route_to_gate(_web_envelope("plain message")) is gate_routing.NOT_A_REPLY
         assert await mgr._route_intent(_web_envelope("plain message")) is None
         assert boom_async.await_count == 0
@@ -235,6 +236,8 @@ def test_cut1_cut3_cut4_hot_turn_fast_path_and_streaming(
     sections_value = ["Projects:", "  - alpha (default directory /srv/alpha)", ""]
 
     mgr = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+    mgr._config_cache_enabled = True
+    mgr._state_delta_enabled = True
     mgr._bus = _FakeBus()  # type: ignore[assignment]
     mgr._session_loaded = True
     mgr._claude = SimpleNamespace(
@@ -484,6 +487,8 @@ def test_manager_converse_forwards_thinking_delta_and_tool_call_start(
             )
 
     mgr = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+    mgr._config_cache_enabled = True
+    mgr._state_delta_enabled = True
     mgr._bus = _FakeBus()  # type: ignore[assignment]
     mgr._claude = _FakeResident()  # type: ignore[assignment]
     mgr._session_loaded = True

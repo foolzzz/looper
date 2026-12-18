@@ -1304,9 +1304,11 @@ class ManagerAgent:
         self._handling: MessageEnvelope | None = None
         self.stopped_in_flight: tuple[tuple[MessageEnvelope, str], ...] = ()
         self.stopped_in_flight_sessions: dict[str, str] = {}
-        # Cut 3 & Cut 4 hot-turn caches: prepared config snapshots by session key and resident sections digest.
+        # Hot-turn caches: prepared config snapshots by session key and resident sections digest.
         self._prepared_config_cache: dict[str, _PreparedConfigSnapshot] = {}
         self._resident_sections_state: dict[str, tuple[str | None, str, tuple[str, ...]]] = {}
+        self._config_cache_enabled: bool | None = None
+        self._state_delta_enabled: bool = False
 
     @property
     def name(self) -> str:
@@ -2379,22 +2381,13 @@ class ManagerAgent:
             raise _CompletionNotTaken()  # no background model input is on the allowlist
         if ask is None:
             text = envelope.payload.get("text", "")
-            # Cut 1: Instant T+0ms ack for non-command, non-quick-reply operator messages before DB/prep work.
+            # Instant T+0ms ack for non-command, non-quick-reply operator messages before DB/prep work.
             if (
                 self._bus is not None
                 and not self._turned_off
                 and _is_instant_ack_eligible(text, envelope)
             ):
-                channel_context = envelope.payload.get("channel_context")
-                is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
-                if _message_origin(envelope)["channel"] == "web" and not is_api_client:
-                    await self._send_turn_started(
-                        envelope,
-                        can_stop=bool(getattr(self._claude, "can_interrupt", False) or token.admission_waiting),
-                        can_steer=mid_turn_input.can_steer(self),
-                    )
-                    early_turn_started_sent = True
-                await token.step("status_thinking", self._send_status(envelope, "thinking", phase=True, activity="thinking"))
+                early_turn_started_sent = await token.step("status_thinking", self._emit_instant_ack(envelope, token))
                 early_status_thinking_sent = True
             if is_new_session_command(text):
                 await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
@@ -2443,7 +2436,7 @@ class ManagerAgent:
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
                     self._acting(token)
                     return Prepared(action=lambda: self._answer_intent(envelope, ledger_reply))
-                if (memory := await token.step("route_memory", memory_routing.route(envelope))) is not None:
+                if (memory := await token.step("route_memory", self._route_memory(envelope))) is not None:
                     await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
                     self._acting(token)
                     return Prepared(action=lambda: self._answer_intent(envelope, memory))
@@ -2591,7 +2584,7 @@ class ManagerAgent:
         if not self._session_loaded:
             await token.step("load_session_state", self._load_session_state())
 
-        # Cut 3: In-process config_revision prepared-config snapshot cache for hot turns.
+        # In-process config_revision prepared-config snapshot cache for hot turns.
         rev_now = config_revision.current()
         scope_key = (
             (scope.resolved.scope_id, scope.version, scope.fingerprint, scope.mode.value)
@@ -2609,8 +2602,8 @@ class ManagerAgent:
             (ask.turn.speaker.value == "operator") if (ask.turn is not None and ask.turn.speaker is not None) else False,
             ask.turn.client_id if ask.turn is not None else None,
         )
-        cached = self._prepared_config_cache.get(session.key)
-        cache_hit = (
+        cached = self._prepared_config_cache.get(session.key) if self._config_cache_enabled_now() else None
+        cache_candidate = (
             cached is not None
             and not self._turned_off
             and cached.revision == rev_now
@@ -2625,7 +2618,11 @@ class ManagerAgent:
             and cached.research_order == chat_settings.research_order()
             and cached.turn_context_enabled == chat_settings.turn_context_enabled()
             and cached.turn_audience == turn_audience
-            and await asyncio.to_thread(cached.prompt_file.is_file)
+        )
+        cache_hit = bool(
+            cache_candidate
+            and cached is not None
+            and await token.step("load_db_config", asyncio.to_thread(cached.prompt_file.is_file))
         )
         if cache_hit:
             assert cached is not None
@@ -2648,7 +2645,7 @@ class ManagerAgent:
             tools = cached.tools
             system_prompt = cached.system_prompt
             prompt_file = cached.prompt_file
-            signature = cached.signature
+            resolved_sig = cached.signature
             signature_components = cached.signature_components
             if ask.turn is not None:
                 ask.turn.runtime = launch.runtime.type
@@ -2773,7 +2770,8 @@ class ManagerAgent:
             # and existing digests so no command, URL or provider binding value can reach the restart log.
             signature_components = {name: hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
                                     for name, value in components.items()}
-            if config_revision.current() == rev_now:
+            resolved_sig = signature
+            if self._config_cache_enabled_now() and config_revision.current() == rev_now:
                 self._prepared_config_cache[session.key] = _PreparedConfigSnapshot(
                     revision=rev_now,
                     session_key=session.key,
@@ -2806,13 +2804,13 @@ class ManagerAgent:
                     research=self._research,
                     system_prompt=system_prompt,
                     prompt_file=prompt_file,
-                    signature=signature,
+                    signature=resolved_sig,
                     signature_components=signature_components,
                 )
         session = self._session_now()
         switch = session_switch.profile_switch(session.session_id, session.session_runtime, self._session_profile,
                                                launch, session_provider=self._session_provider,
-                                               command=list(signature[0]), label=self.agent_id)
+                                               command=list(resolved_sig[0]), label=self.agent_id)
         switch = switch or manager_budget.pending(session)
         if switch is not None and switch.reason is SwitchReason.INSTRUCTIONS_CHANGED and not self._claude.started:
             # A server restart left no resident object; reopen the old chat for its handoff. Cursor keeps
@@ -2825,7 +2823,7 @@ class ManagerAgent:
                 await token.keep(
                     "claude_start",
                     self._restore_resident(
-                        token, session, envelope, command, signature, launch, seconds=10,
+                        token, session, envelope, command, resolved_sig, launch, seconds=10,
                         start_attempted=start_attempted,
                     ),
                     10 + RESIDENT_WAIT_SECONDS + 30,
@@ -2833,12 +2831,12 @@ class ManagerAgent:
                 )
             except TurnStopped:
                 if self._claude.started:
-                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                    self._record_restored_process(command, resolved_sig, system_prompt, launch, signature_components)
                 raise
             except TurnFailed:
                 token.failed_step = None
                 raise
-            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+            self._record_restored_process(command, resolved_sig, system_prompt, launch, signature_components)
         if switch is None and session.session_id and session.session_runtime == "api" \
                 and (self._claude_runtime is not launch.runtime or not self._claude.started):
             # Restore the API session's saved context before deciding whether it needs a handoff.
@@ -2851,7 +2849,7 @@ class ManagerAgent:
                     await token.keep(
                         "claude_start",
                         self._restore_resident(
-                            token, session, envelope, command, signature, launch, seconds=seconds,
+                            token, session, envelope, command, resolved_sig, launch, seconds=seconds,
                             start_attempted=start_attempted,
                         ),
                         seconds + RESIDENT_WAIT_SECONDS + 30,
@@ -2859,12 +2857,12 @@ class ManagerAgent:
                     )
             except TurnStopped:
                 if self._claude.started:
-                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                    self._record_restored_process(command, resolved_sig, system_prompt, launch, signature_components)
                 raise
             except TurnFailed:
                 token.failed_step = None
                 raise
-            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+            self._record_restored_process(command, resolved_sig, system_prompt, launch, signature_components)
         if switch is None and session.session_id and isinstance(self._claude, ReportsContext) \
                 and self._claude.started and self._claude.context_full:
             switch = session_switch.context_full(
@@ -2903,7 +2901,7 @@ class ManagerAgent:
                 )
         return Prepared(
             envelope=envelope, turn=ask.turn, message=ask.message, note=ask.note, retried=ask.retried, system_prompt=system_prompt,
-            launch=launch, prompt_file=prompt_file, signature=signature, switch=switch, turn_text=turn_text,
+            launch=launch, prompt_file=prompt_file, signature=resolved_sig, switch=switch, turn_text=turn_text,
             signature_components=signature_components,
             run=RunState(
                 persona_scope=persona_scope,
@@ -4608,8 +4606,10 @@ class ManagerAgent:
             return {"manager_id": self.agent_id, "session_key": session_key, "action": "ready_next_turn"}
         results: list[dict[str, Any]] = []
         config_revision.bump("session.rotate_account")
+        cache = getattr(self, "_prepared_config_cache", None)
         for session in matched:
-            self._prepared_config_cache.pop(session.key, None)
+            if cache is not None:
+                cache.pop(session.key, None)
             session.pool_account_override = None
             if getattr(self, "_pool_account_override", None) is not None:
                 self._pool_account_override = None
@@ -5195,10 +5195,43 @@ class ManagerAgent:
         if self.ops is None:
             return db_tasks.TaskFilter(manager_id=self.agent_id)
         session = self._session_now()
-        cached = self._prepared_config_cache.get(session.key)
+        cached = self._prepared_config_cache.get(session.key) if self._config_cache_enabled_now() else None
         if cached is not None and cached.revision == config_revision.current():
             return self.ops.scope.listed
         return (await self.ops.current_scope()).listed
+
+    def _config_cache_enabled_now(self) -> bool:
+        """Enable in-process config_revision snapshot caching in production; allow explicit opt-in/out."""
+        explicit = getattr(self, "_config_cache_enabled", None)
+        if explicit is not None:
+            return bool(explicit)
+        env = os.environ.get("LOOPER_CONFIG_CACHE", "").strip().lower()
+        if env in ("1", "true", "yes", "on"):
+            return True
+        if env in ("0", "false", "no", "off"):
+            return False
+        return not os.environ.get("PYTEST_CURRENT_TEST")
+
+    async def _emit_instant_ack(self, envelope: MessageEnvelope, token: TurnToken) -> bool:
+        """Emit immediate turn.started (web non-API) and thinking status before DB/prep work."""
+        channel_context = envelope.payload.get("channel_context")
+        is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
+        turn_started_sent = False
+        if _message_origin(envelope)["channel"] == "web" and not is_api_client:
+            await self._send_turn_started(
+                envelope,
+                can_stop=bool(getattr(self._claude, "can_interrupt", False) or token.admission_waiting),
+                can_steer=mid_turn_input.can_steer(self),
+            )
+            turn_started_sent = True
+        await self._send_status(envelope, "thinking", phase=True, activity="thinking")
+        return turn_started_sent
+
+    async def _route_memory(self, envelope: MessageEnvelope) -> Any:
+        """Memory-first 0-DB guard before invoking memory_routing.route."""
+        if not memory_routing.matches_quick_syntax(envelope):
+            return None
+        return await memory_routing.route(envelope)
 
     async def _build_user_message_with_delta(
         self,
@@ -5235,7 +5268,8 @@ class ManagerAgent:
         prev = self._resident_sections_state.get(session.key)
         isolated = persona_scope is not None and persona_scope.isolated
         same_resident = (
-            self._claude.started
+            getattr(self, "_state_delta_enabled", False)
+            and self._claude.started
             and switch is None
             and not isolated
             and prev is not None

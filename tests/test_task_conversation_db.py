@@ -517,6 +517,15 @@ def _stripped_document():
     schemas.pop("OperatorChatAgentTool")
     schemas.pop("OperatorChatTaskEvent")
     schemas.pop("OperatorChatTurnStarted")
+    # Additive thinking & tool-start streaming events on operator_chat.reply_events.
+    reply_events = document["paths"]["/operator_chat/reply_events"]["post"]["responses"]["200"]["content"][
+        "text/event-stream"]["schema"]["x-looper-events"]
+    for ev_name in ("answer.thinking", "agent.tool.start"):
+        assert ev_name in reply_events
+        reply_events.pop(ev_name)
+    for schema_name in ("OperatorChatAnswerThinking", "OperatorChatAgentToolStart"):
+        assert schema_name in schemas
+        schemas.pop(schema_name)
     thread = document["paths"]["/operator_chat/thread_events"]["post"]["responses"]["200"]["content"][
         "text/event-stream"]["schema"]["x-looper-events"]
     assert "agent.tool" not in thread and "task.event" in thread

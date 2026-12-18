@@ -201,6 +201,8 @@ async def put_layer(
             "AND env = '[]'::jsonb AND run_budget_usd IS NULL AND max_concurrency IS NULL AND boundaries IS NULL AND system_prompt_mode IS NULL",
             scope, role, project_id,
         )
+    from ..agents import config_revision
+    config_revision.bump(f"db.agent_setting_layers.put:{scope}")
 
 
 async def set_profile_overrides(conn: asyncpg.Connection, task_id: str, profiles: Mapping[str, str], *,

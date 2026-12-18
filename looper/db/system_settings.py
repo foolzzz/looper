@@ -37,6 +37,8 @@ async def put_settings(values: Mapping[str, str | None], *, pool: asyncpg.Pool |
                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                     key, value,
                 )
+    from ..agents import config_revision
+    config_revision.bump("db.system_settings.put")
 
 
 async def update_setting(
@@ -61,6 +63,8 @@ async def update_setting(
                 "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                 key, next_value,
             )
+        from ..agents import config_revision
+        config_revision.bump(f"db.system_settings.update:{key}")
         return next_value
 
 
