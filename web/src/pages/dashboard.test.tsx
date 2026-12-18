@@ -22,6 +22,7 @@ vi.mock("@/lib/status-card", async (original) => ({
 }));
 vi.mock("@/components/manager-sessions", () => ({ ManagerSessions: () => null }));
 vi.mock("@/components/task-quality-section", () => ({ TaskQualitySection: () => null }));
+vi.mock("@/components/collaboration-metrics-section", () => ({ CollaborationMetricsSection: () => null }));
 vi.mock("@/components/sign-out", () => ({ SignOut: () => null }));
 vi.mock("@/lib/api-cost-guard", () => ({
   fetchCostGuard: vi.fn(async () => ({
