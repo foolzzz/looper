@@ -1371,7 +1371,7 @@ async def _run_agent_system_watched(
         await stop_component(live_workers, "stop_all")
         await stop_component(fleet)
         await stop_component(supervisor, "stop_all")
-        await default_warm_pool().shutdown()
+        await default_warm_pool().close_all()
         for runner_supervisor in runner_supervisors:
             await runner_supervisor.stop()
         await admission.stop()
@@ -1405,7 +1405,7 @@ async def _run_agent_system_watched(
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
         try:
-            await default_warm_pool().shutdown()
+            await default_warm_pool().close_all()
         except Exception:
             logger.warning("warm ACP pool shutdown failed during startup cleanup", exc_info=True)
         stop_run_session_sweep()
