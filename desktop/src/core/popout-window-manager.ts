@@ -130,9 +130,15 @@ export function buildPopoutUrl(baseUrl: string, routeHash: string): string | nul
   return out.toString();
 }
 
-function derivePopoutKeyFromHash(routeHash: string): string {
+export function derivePopoutKeyFromHash(routeHash: string): string {
   const withoutPrefix = routeHash.replace(/^#\/?/, "");
-  const pathOnly = withoutPrefix.split("?", 1)[0].replace(/\/+$/, "");
+  const queryIdx = withoutPrefix.indexOf("?");
+  const pathOnly = (queryIdx >= 0 ? withoutPrefix.slice(0, queryIdx) : withoutPrefix).replace(
+    /\/+$/,
+    "",
+  );
+  const queryString = queryIdx >= 0 ? withoutPrefix.slice(queryIdx + 1) : "";
+  const hashParams = queryString ? new URLSearchParams(queryString) : null;
   const segments = pathOnly.split("/").filter(Boolean);
   if (segments.length === 0) {
     return "work";
@@ -150,10 +156,27 @@ function derivePopoutKeyFromHash(routeHash: string): string {
     return "gates";
   }
   if (head === "tasks" && segments.length >= 2) {
-    return normalizePopoutKey(`task:${safeDecode(segments[1])}`);
+    const taskId = safeDecode(segments[1]);
+    const liveWorker = hashParams?.get("liveWorker")?.trim();
+    if (liveWorker) {
+      return normalizePopoutKey(`worker:${taskId}:${liveWorker}`);
+    }
+    return normalizePopoutKey(`task:${taskId}`);
   }
   if (head === "work" && segments.length >= 3 && segments[1].toLowerCase() === "task") {
-    return normalizePopoutKey(`task:${safeDecode(segments[2])}`);
+    const taskId = safeDecode(segments[2]);
+    const liveWorker = hashParams?.get("liveWorker")?.trim();
+    if (liveWorker) {
+      return normalizePopoutKey(`worker:${taskId}:${liveWorker}`);
+    }
+    return normalizePopoutKey(`task:${taskId}`);
+  }
+  if (head === "work" && segments.length >= 3 && segments[1].toLowerCase() === "manager") {
+    const managerId = safeDecode(segments[2]);
+    const sessionKey = hashParams?.get("session")?.trim();
+    if (sessionKey) {
+      return normalizePopoutKey(`manager:${managerId}:${sessionKey}`);
+    }
   }
   return normalizePopoutKey(segments.map(safeDecode).join(":"));
 }

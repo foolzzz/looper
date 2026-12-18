@@ -13,6 +13,7 @@ import {
   PopoutBoundsStore,
   PopoutRegistry,
   buildPopoutUrl,
+  derivePopoutKeyFromHash,
   isSameOriginPopoutUrl,
   normalizePopoutKey,
 } from "./popout-window-manager";
@@ -107,6 +108,80 @@ describe("isSameOriginPopoutUrl", () => {
       routeHash: "#work/task/t-5",
       key: "preview:t-5",
     });
+  });
+
+  it("derives distinct per-seat live worker keys and per-session digital employee keys", () => {
+    expect(derivePopoutKeyFromHash("#work/task/task-42?liveWorker=backend@w1")).toBe(
+      "worker:task-42:backend-w1",
+    );
+    expect(derivePopoutKeyFromHash("#work/task/task-42?liveWorker=frontend%40w2&tab=stream")).toBe(
+      "worker:task-42:frontend-w2",
+    );
+    expect(derivePopoutKeyFromHash("#tasks/task-42?liveWorker=reviewer@r1")).toBe(
+      "worker:task-42:reviewer-r1",
+    );
+    // Empty liveWorker falls back cleanly to task key
+    expect(derivePopoutKeyFromHash("#work/task/task-42?liveWorker=")).toBe("task:task-42");
+    expect(derivePopoutKeyFromHash("#tasks/task-42?tab=preview")).toBe("task:task-42");
+
+    // Per-session Digital Employee pop-out keys
+    expect(derivePopoutKeyFromHash("#work/manager/manager?session=task%3Aweb%3Atask-42")).toBe(
+      "manager:manager:task:web:task-42",
+    );
+    expect(derivePopoutKeyFromHash("#work/manager/mgr-ops?session=op-991&view=chat")).toBe(
+      "manager:mgr-ops:op-991",
+    );
+    // Manager route without session keeps existing segment key
+    expect(derivePopoutKeyFromHash("#work/manager/mgr-ops")).toBe("work:manager:mgr-ops");
+    expect(derivePopoutKeyFromHash("#work/manager/mgr-ops?session=")).toBe("work:manager:mgr-ops");
+
+    // Same-origin popout URL integration
+    expect(
+      isSameOriginPopoutUrl(
+        "http://127.0.0.1:8767/?popout=1#work/task/t-7?liveWorker=backend%40w1",
+        origin,
+      ),
+    ).toEqual({
+      routeHash: "#work/task/t-7?liveWorker=backend%40w1",
+      key: "worker:t-7:backend-w1",
+    });
+    expect(
+      isSameOriginPopoutUrl(
+        "http://127.0.0.1:8767/?popout=1#work/manager/mgr-ops?session=task%3Aweb%3At-7",
+        origin,
+      ),
+    ).toEqual({
+      routeHash: "#work/manager/mgr-ops?session=task%3Aweb%3At-7",
+      key: "manager:mgr-ops:task:web:t-7",
+    });
+  });
+
+  it("allows multiple Live Worker seats for the same task to tile side-by-side in PopoutRegistry", () => {
+    const registry = new PopoutRegistry();
+    const backendKey = derivePopoutKeyFromHash("#work/task/t-7?liveWorker=backend@w1");
+    const frontendKey = derivePopoutKeyFromHash("#work/task/t-7?liveWorker=frontend@w2");
+    const taskKey = derivePopoutKeyFromHash("#work/task/t-7");
+
+    registry.register({
+      windowId: 301,
+      key: backendKey,
+      routeHash: "#work/task/t-7?liveWorker=backend@w1",
+    });
+    registry.register({
+      windowId: 302,
+      key: frontendKey,
+      routeHash: "#work/task/t-7?liveWorker=frontend@w2",
+    });
+    registry.register({
+      windowId: 303,
+      key: taskKey,
+      routeHash: "#work/task/t-7",
+    });
+
+    expect(registry.size()).toBe(3);
+    expect(registry.findByKey(backendKey)?.windowId).toBe(301);
+    expect(registry.findByKey(frontendKey)?.windowId).toBe(302);
+    expect(registry.findByKey(taskKey)?.windowId).toBe(303);
   });
 
   it("ignores external links, non-popout same-origin links, and non-HTTP(S) schemes", () => {

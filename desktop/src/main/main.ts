@@ -84,9 +84,17 @@ import {
   PopoutBoundsStore,
   PopoutRegistry,
   buildPopoutUrl,
+  derivePopoutKeyFromHash,
   isSameOriginPopoutUrl,
   normalizePopoutKey,
 } from "../core/popout-window-manager";
+import {
+  buildCreateManagerSessionBody,
+  fetchLiveWorkers,
+  parseManagerSessionRows,
+  sendLiveWorkerMessage,
+  setLiveWorkersReview,
+} from "../core/live-workers";
 import {
   type WorktreeAppId,
   detectInstalledApps,
@@ -220,10 +228,14 @@ interface QuickAskIpcTargetItem {
   id: string;
   taskId?: string;
   sessionId?: string;
+  sessionKind?: "operator" | "task";
   managerId?: string;
   channel?: string;
   name: string;
   status?: string;
+  coordinatorMode?: string | null;
+  activeWorkerCount?: number;
+  totalWorkerCount?: number;
   requirement?: string;
   canSend: boolean;
 }
@@ -349,128 +361,160 @@ function summarizeQuickAskSessionTitle(
 async function fetchQuickAskSessionTargets(
   auth: ServerAuthParams,
   limit = 10,
+  managerIds: string[] = ["manager"],
 ): Promise<QuickAskIpcTargetItem[]> {
   const origin = new URL(auth.baseUrl).origin;
   const headers = buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader);
   const timeoutMs = auth.timeoutMs ?? 4000;
 
-  const [chatRes, runtimeRes] = await Promise.allSettled([
-    directHttpRequest({
-      url: `${origin}/api/v1/operator_chat/sessions`,
-      method: "POST",
-      headers,
-      body: "{}",
-      timeoutMs,
-      pinnedSha256: auth.pinnedSha256,
-    }),
-    directHttpRequest({
-      url: `${origin}/api/v1/manager_sessions/list`,
-      method: "POST",
-      headers,
-      body: "{}",
-      timeoutMs,
-      pinnedSha256: auth.pinnedSha256,
-    }),
-  ]);
-
-  const operatorMeta = new Map<
-    string,
-    { name: string; state: "active" | "archived"; lastActiveAt: string | null }
-  >();
-  if (
-    runtimeRes.status === "fulfilled" &&
-    runtimeRes.value.statusCode >= 200 &&
-    runtimeRes.value.statusCode < 300
-  ) {
-    try {
-      const parsed = JSON.parse(runtimeRes.value.body) as {
-        status?: string;
-        result?: {
-          sessions?: Array<{
-            kind?: string;
-            name?: string;
-            session_id?: string;
-            state?: string;
-            last_active_at?: string | null;
-            created_at?: string | null;
-          }>;
-        };
-      };
-      const rows = parsed.status === "ok" && Array.isArray(parsed.result?.sessions)
-        ? parsed.result.sessions
-        : [];
-      for (const row of rows) {
-        if (row?.kind === "operator" && typeof row.session_id === "string" && row.session_id.trim()) {
-          operatorMeta.set(row.session_id.trim(), {
-            name: typeof row.name === "string" ? row.name.trim() : "",
-            state: row.state === "archived" ? "archived" : "active",
-            lastActiveAt: row.last_active_at ?? row.created_at ?? null,
-          });
-        }
-      }
-    } catch {
-      // Ignore malformed manager_sessions/list payload
-    }
+  const uniqueManagerIds: string[] = [];
+  for (const rawId of managerIds) {
+    const clean = typeof rawId === "string" ? rawId.trim() : "";
+    if (!clean || uniqueManagerIds.includes(clean)) continue;
+    uniqueManagerIds.push(clean);
+    if (uniqueManagerIds.length >= 5) break;
   }
+  if (uniqueManagerIds.length === 0) {
+    uniqueManagerIds.push("manager");
+  }
+
+  const perManagerResults = await Promise.all(
+    uniqueManagerIds.map(async (managerId) => {
+      const isDefault = managerId === "manager";
+      const [chatRes, runtimeRes] = await Promise.allSettled([
+        directHttpRequest({
+          url: `${origin}/api/v1/operator_chat/sessions`,
+          method: "POST",
+          headers,
+          body: isDefault ? "{}" : JSON.stringify({ manager: managerId }),
+          timeoutMs,
+          pinnedSha256: auth.pinnedSha256,
+        }),
+        directHttpRequest({
+          url: `${origin}/api/v1/manager_sessions/list`,
+          method: "POST",
+          headers,
+          body: isDefault ? "{}" : JSON.stringify({ manager_id: managerId }),
+          timeoutMs,
+          pinnedSha256: auth.pinnedSha256,
+        }),
+      ]);
+      return { managerId, chatRes, runtimeRes };
+    }),
+  );
 
   const merged = new Map<
     string,
-    { sessionId: string; name: string; channel: string; lastActivityAt: number; state: "active" | "archived" }
+    {
+      managerId: string;
+      sessionId: string;
+      sessionKind: "operator" | "task";
+      taskId?: string;
+      status?: string;
+      coordinatorMode?: string | null;
+      activeWorkerCount?: number;
+      totalWorkerCount?: number;
+      name: string;
+      channel: string;
+      lastActivityAt: number;
+      state: "active" | "archived";
+    }
   >();
 
-  if (
-    chatRes.status === "fulfilled" &&
-    chatRes.value.statusCode >= 200 &&
-    chatRes.value.statusCode < 300
-  ) {
-    try {
-      const parsed = JSON.parse(chatRes.value.body) as {
-        status?: string;
-        result?: {
-          sessions?: Array<{
-            session_id?: string;
-            channel?: string;
-            title?: string | null;
-            state?: string;
-            last_content?: string | null;
-            last_message_at?: string | null;
-            first_message_at?: string | null;
-          }>;
-        };
-      };
-      const rows = parsed.status === "ok" && Array.isArray(parsed.result?.sessions)
-        ? parsed.result.sessions
-        : [];
-      for (const row of rows) {
-        const sid = typeof row?.session_id === "string" ? row.session_id.trim() : "";
-        if (!sid) continue;
-        const meta = operatorMeta.get(sid);
-        const state: "active" | "archived" =
-          meta?.state ?? (row.state === "archived" ? "archived" : "active");
-        const activityRaw = row.last_message_at || meta?.lastActiveAt || row.first_message_at || "";
-        const activityMs = activityRaw ? Date.parse(activityRaw) || 0 : 0;
-        merged.set(sid, {
-          sessionId: sid,
-          name: summarizeQuickAskSessionTitle(sid, meta?.name, row.title, row.last_content),
-          channel: typeof row.channel === "string" && row.channel ? row.channel : "web",
-          lastActivityAt: activityMs,
-          state,
-        });
+  for (const { managerId, chatRes, runtimeRes } of perManagerResults) {
+    const runtimeMeta = new Map<string, ReturnType<typeof parseManagerSessionRows>[number]>();
+    if (
+      runtimeRes.status === "fulfilled" &&
+      runtimeRes.value.statusCode >= 200 &&
+      runtimeRes.value.statusCode < 300
+    ) {
+      for (const row of parseManagerSessionRows(runtimeRes.value.body, managerId)) {
+        runtimeMeta.set(row.sessionId, row);
       }
-    } catch {
-      // Ignore malformed operator_chat/sessions payload
     }
-  }
 
-  for (const [sid, meta] of operatorMeta.entries()) {
-    if (merged.has(sid)) continue;
-    merged.set(sid, {
-      sessionId: sid,
-      name: summarizeQuickAskSessionTitle(sid, meta.name, null, null),
-      channel: "web",
-      lastActivityAt: meta.lastActiveAt ? Date.parse(meta.lastActiveAt) || 0 : 0,
-      state: meta.state,
-    });
+    if (
+      chatRes.status === "fulfilled" &&
+      chatRes.value.statusCode >= 200 &&
+      chatRes.value.statusCode < 300
+    ) {
+      try {
+        const parsed = JSON.parse(chatRes.value.body) as {
+          status?: string;
+          result?: {
+            sessions?: Array<{
+              session_id?: string;
+              channel?: string;
+              title?: string | null;
+              state?: string;
+              last_content?: string | null;
+              last_message_at?: string | null;
+              first_message_at?: string | null;
+            }>;
+          };
+        };
+        const rows =
+          parsed.status === "ok" && Array.isArray(parsed.result?.sessions)
+            ? parsed.result.sessions
+            : [];
+        for (const row of rows) {
+          const sid = typeof row?.session_id === "string" ? row.session_id.trim() : "";
+          if (!sid) continue;
+          const meta = runtimeMeta.get(sid);
+          const ownerId = meta?.managerId || managerId;
+          const mapKey = `${ownerId}::${sid}`;
+          const state: "active" | "archived" =
+            meta?.state ?? (row.state === "archived" ? "archived" : "active");
+          const activityRaw =
+            row.last_message_at || meta?.lastActiveAt || row.first_message_at || "";
+          const activityMs = activityRaw ? Date.parse(activityRaw) || 0 : 0;
+          merged.set(mapKey, {
+            managerId: ownerId,
+            sessionId: sid,
+            sessionKind: meta?.sessionKind ?? "operator",
+            taskId: meta?.taskId,
+            status: meta?.taskStatus ?? undefined,
+            coordinatorMode: meta?.coordinatorMode,
+            activeWorkerCount: meta?.activeWorkerCount,
+            totalWorkerCount: meta?.totalWorkerCount,
+            name: summarizeQuickAskSessionTitle(
+              meta?.taskId || sid,
+              meta?.name,
+              row.title,
+              row.last_content,
+            ),
+            channel: typeof row.channel === "string" && row.channel ? row.channel : "web",
+            lastActivityAt: activityMs,
+            state,
+          });
+        }
+      } catch {
+        // Ignore malformed operator_chat/sessions payload
+      }
+    }
+
+    for (const [sid, meta] of runtimeMeta.entries()) {
+      const mapKey = `${meta.managerId}::${sid}`;
+      if (merged.has(mapKey)) continue;
+      merged.set(mapKey, {
+        managerId: meta.managerId,
+        sessionId: sid,
+        sessionKind: meta.sessionKind,
+        taskId: meta.taskId,
+        status: meta.taskStatus ?? undefined,
+        coordinatorMode: meta.coordinatorMode,
+        activeWorkerCount: meta.activeWorkerCount,
+        totalWorkerCount: meta.totalWorkerCount,
+        name:
+          meta.name ||
+          (meta.sessionKind === "task" && meta.taskId
+            ? meta.taskId
+            : summarizeQuickAskSessionTitle(sid, meta.name, null, null)),
+        channel: "web",
+        lastActivityAt: meta.lastActiveAt ? Date.parse(meta.lastActiveAt) || 0 : 0,
+        state: meta.state,
+      });
+    }
   }
 
   return [...merged.values()]
@@ -479,9 +523,15 @@ async function fetchQuickAskSessionTargets(
     .slice(0, limit)
     .map<QuickAskIpcTargetItem>((item) => ({
       kind: "session",
-      id: "manager",
-      managerId: "manager",
+      id: item.managerId,
+      managerId: item.managerId,
       sessionId: item.sessionId,
+      sessionKind: item.sessionKind,
+      ...(item.taskId ? { taskId: item.taskId } : {}),
+      ...(item.status ? { status: item.status } : {}),
+      ...(item.coordinatorMode !== undefined ? { coordinatorMode: item.coordinatorMode } : {}),
+      ...(item.activeWorkerCount !== undefined ? { activeWorkerCount: item.activeWorkerCount } : {}),
+      ...(item.totalWorkerCount !== undefined ? { totalWorkerCount: item.totalWorkerCount } : {}),
       channel: item.channel,
       name: item.name,
       canSend: true,
@@ -569,6 +619,7 @@ async function createFreshOperatorSession(
   auth: ServerAuthParams,
   promptText: string,
   locale: DesktopLocale,
+  managerId = "manager",
 ): Promise<string> {
   const origin = new URL(auth.baseUrl).origin;
   const headers = buildJsonAuthHeaders(auth.bearerToken, auth.cookieHeader);
@@ -581,7 +632,7 @@ async function createFreshOperatorSession(
         url: `${origin}/api/v1/manager_sessions/create`,
         method: "POST",
         headers,
-        body: JSON.stringify({ name }),
+        body: JSON.stringify(buildCreateManagerSessionBody(name, managerId)),
         timeoutMs,
         pinnedSha256: auth.pinnedSha256,
       });
@@ -1504,7 +1555,9 @@ async function openRegisteredPopoutWindow(options: {
   title?: string;
 }): Promise<{ ok: boolean; reused?: boolean; windowId?: number; error?: string }> {
   try {
-    const key = normalizePopoutKey(options.key);
+    const key = options.key.trim()
+      ? normalizePopoutKey(options.key)
+      : derivePopoutKeyFromHash(options.routeHash);
     const server = getActiveServer();
     const targetUrl = getEffectiveUrl(server);
     const partitionName = `persist:looper-${server.id}`;
@@ -2714,15 +2767,30 @@ function registerIpcHandlers(): void {
     };
     try {
       const auth = await getActiveServerAuthParams();
-      const [baseTargets, sessionTargets] = await Promise.all([
-        fetchOperatorChatTargets(auth).catch(() => []),
-        fetchQuickAskSessionTargets(auth, 10).catch(() => []),
-      ]);
+      const baseTargets = await fetchOperatorChatTargets(auth).catch(() => []);
       const managers = baseTargets.filter((t) => t.kind === "manager");
       const planners = baseTargets.filter((t) => t.kind === "planner");
+      const effectiveManagers: QuickAskIpcTargetItem[] =
+        managers.length > 0 ? managers : [defaultManagerItem];
+      const sessionTargets = await fetchQuickAskSessionTargets(
+        auth,
+        12,
+        effectiveManagers.map((m) => m.id),
+      ).catch(() => []);
+      const newSessionItems: QuickAskIpcTargetItem[] = effectiveManagers.map((m) =>
+        m.id === "manager"
+          ? newSessionItem
+          : {
+              kind: "new-session",
+              id: m.id,
+              managerId: m.id,
+              name: tx(`+ 新建 ${m.name} 会话`, `+ New ${m.name} Session`),
+              canSend: true,
+            },
+      );
       const combined: QuickAskIpcTargetItem[] = [
-        ...(managers.length > 0 ? managers : [defaultManagerItem]),
-        newSessionItem,
+        ...effectiveManagers,
+        ...newSessionItems,
         ...sessionTargets,
         ...planners,
       ];
@@ -2887,7 +2955,7 @@ function registerIpcHandlers(): void {
 
         if (req.target?.kind === "new-session") {
           const managerId = req.target.id && req.target.id !== "new-session" ? req.target.id : "manager";
-          effectiveSessionId = await createFreshOperatorSession(auth, req.text, currentLocale);
+          effectiveSessionId = await createFreshOperatorSession(auth, req.text, currentLocale, managerId);
           sendTarget = { kind: "manager", id: managerId };
         } else if (req.target?.kind === "session") {
           const managerId = req.target.id || "manager";
@@ -2911,6 +2979,8 @@ function registerIpcHandlers(): void {
         if (req.openMainAfter) {
           if (req.target?.kind === "planner" && req.target.taskId) {
             navigateMainWindowToHash(`#tasks/${encodeURIComponent(req.target.taskId)}`);
+          } else if (req.target?.kind === "session" && req.target.taskId) {
+            navigateMainWindowToHash(`#work/task/${encodeURIComponent(req.target.taskId)}`);
           } else {
             showAndFocusMainWindow();
           }
@@ -2920,6 +2990,98 @@ function registerIpcHandlers(): void {
           sessionId: sendRes.sessionId || effectiveSessionId || null,
           messageId: sendRes.messageId || null,
         };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "looper-shell:quick-ask-live-workers",
+    async (event, taskId: string) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-live-workers");
+      }
+      const cleanTaskId = typeof taskId === "string" ? taskId.trim() : "";
+      if (!cleanTaskId) {
+        return {
+          ok: true,
+          supported: false,
+          taskId: "",
+          coordinatorMode: null,
+          coordinatorSessionKey: null,
+          reviewEnabled: false,
+          globalReviewEnabled: false,
+          taskReviewOverride: null,
+          workers: [],
+        };
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const result = await fetchLiveWorkers({ ...auth, taskId: cleanTaskId });
+        return { ok: true, ...result };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: false,
+          taskId: cleanTaskId,
+          coordinatorMode: null,
+          coordinatorSessionKey: null,
+          reviewEnabled: false,
+          globalReviewEnabled: false,
+          taskReviewOverride: null,
+          workers: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "looper-shell:quick-ask-live-worker-send",
+    async (
+      event,
+      input: { taskId: string; to: string; body: string; interrupt?: boolean },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-live-worker-send");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const isInterrupt = Boolean(input?.interrupt);
+        const result = await sendLiveWorkerMessage({
+          ...auth,
+          taskId: input?.taskId ?? "",
+          to: input?.to ?? "",
+          body: input?.body ?? "",
+          delivery: isInterrupt ? "interrupt" : "steer",
+          interrupt: isInterrupt,
+        });
+        return { ok: true, result };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    "looper-shell:quick-ask-set-review",
+    async (
+      event,
+      input: { taskId?: string; enabled: boolean; applyGlobally?: boolean },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-set-review");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const result = await setLiveWorkersReview({
+          ...auth,
+          taskId: input?.taskId,
+          enabled: Boolean(input?.enabled),
+          applyGlobally: input?.applyGlobally,
+        });
+        return { ok: true, result };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
