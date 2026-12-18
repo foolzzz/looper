@@ -1943,8 +1943,15 @@ class ManagerAgent:
         meta = envelope.metadata.get("delegated_handoff")
         return meta if isinstance(meta, Mapping) and meta.get("collab_id") else None
 
+    @staticmethod
+    def _live_worker_wake(envelope: MessageEnvelope | None) -> Mapping[str, Any] | None:
+        if envelope is None or not isinstance(envelope.metadata, Mapping):
+            return None
+        meta = envelope.metadata.get("live_worker_wake")
+        return meta if isinstance(meta, Mapping) and meta.get("task_id") else None
+
     async def _persist_user(self, envelope: MessageEnvelope, text: str) -> None:
-        if self._delegated_handoff(envelope) is not None:
+        if self._delegated_handoff(envelope) is not None or self._live_worker_wake(envelope) is not None:
             return
         children = self._coalesced_children.get(envelope.message_id)
         if not children:
@@ -4644,7 +4651,8 @@ class ManagerAgent:
         # A group's or another sender's chat: only its own (``group_session``). An API client's session keeps main's
         # brief, over the client's own chats only (``_recent_conversations``).
         if session.key != MAIN_SESSION and session.route.kind not in (session_routing.SessionKind.CLIENT,
-                                                                      session_routing.SessionKind.OPERATOR):
+                                                                      session_routing.SessionKind.OPERATOR,
+                                                                      session_routing.SessionKind.TASK):
             policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
                 policy = session_visibility.inputs_for(session.scope)
@@ -4679,7 +4687,7 @@ class ManagerAgent:
         ``CONVERSATION_MAX_CHARS``. Nothing when none is stored or they cannot be read."""
         # An API client's session reads its own client's chats and no other; main's brief leaves the clients' chats out.
         # An operator's named session starts empty: it never reads the other dashboard threads.
-        if self._session_now().route.kind is session_routing.SessionKind.OPERATOR:
+        if self._session_now().route.kind in (session_routing.SessionKind.OPERATOR, session_routing.SessionKind.TASK):
             return []
         client = {"client_id": _message_client(envelope)[0]} \
             if self._session_now().route.kind is session_routing.SessionKind.CLIENT else {}

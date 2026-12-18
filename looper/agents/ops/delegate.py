@@ -186,13 +186,47 @@ async def _run(call: Call) -> dict[str, Any]:
     brief = str(call.arguments.get("brief") or "").strip()
     project_hint = " ".join(str(call.arguments.get("project_hint") or "").split())
     auto_start = bool(call.arguments.get("auto_start", True))
+    req_task_id = str(call.arguments.get("task_id") or "").strip() or None
+    raw_session_mode = call.arguments.get("session_mode")
+    if raw_session_mode is not None and raw_session_mode not in ("new_task", "existing_task", "home"):
+        raise OpError(ErrorCode.INVALID, "session_mode must be 'new_task', 'existing_task', or 'home'")
 
-    if not to_manager_id or to_manager_id == DEFAULT_MANAGER_ID:
-        raise OpError(ErrorCode.INVALID, "to_manager_id must name an active peer Digital Employee (not 'manager')")
     if not subject or len(subject) > 160:
         raise OpError(ErrorCode.INVALID, "subject must be 1 to 160 characters")
     if not brief or len(brief) > 8000:
         raise OpError(ErrorCode.INVALID, "brief must be 1 to 8000 characters")
+
+    # 3-way deterministic session routing resolution:
+    # Path 1: existing_task (task_id provided or session_mode == "existing_task")
+    # Path 2: new_task (pre-creates employee task + routes directly to task:web:<new_task_id>)
+    # Path 3: home (routes to target's main session without creating a task)
+    from ...db import live_workers as db_live_workers, projects as db_projects, tasks as db_tasks
+    from .. import live_workers as live_workers_mod
+    from ..session_routing import task_key
+
+    routed_task_id: str | None = None
+    routed_session_key = "main"
+    existing_task_row: dict[str, Any] | None = None
+
+    if req_task_id or raw_session_mode == "existing_task":
+        if not req_task_id:
+            raise OpError(ErrorCode.INVALID, "task_id is required when session_mode is 'existing_task'")
+        existing_task_row = await db_tasks.get_task(req_task_id)
+        if existing_task_row is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"task {req_task_id!r} not found")
+        task_owner = str(existing_task_row.get("manager_id") or "").strip()
+        if not to_manager_id:
+            to_manager_id = task_owner
+        elif task_owner and task_owner != to_manager_id:
+            raise OpError(
+                ErrorCode.CONFLICT,
+                f"task {req_task_id!r} belongs to Digital Employee {task_owner!r}, not {to_manager_id!r}",
+            )
+        routed_task_id = req_task_id
+        routed_session_key = str(existing_task_row.get("coordinator_session_key") or task_key(req_task_id).text)
+
+    if not to_manager_id or to_manager_id == DEFAULT_MANAGER_ID:
+        raise OpError(ErrorCode.INVALID, "to_manager_id must name an active peer Digital Employee (not 'manager')")
 
     target_row = await db_managers.get_manager(to_manager_id)
     if target_row is None:
@@ -213,6 +247,58 @@ async def _run(call: Call) -> dict[str, Any]:
             ErrorCode.UNAVAILABLE,
             f"Digital Employee {target_row.get('name') or to_manager_id!r} ({to_manager_id}) is not running yet",
         )
+
+    # Mutate existing task state only after target Digital Employee validation succeeds.
+    if existing_task_row is not None and routed_task_id is not None:
+        from ...db import task_archive as db_task_archive
+
+        await db_task_archive.unarchive_task(routed_task_id)
+        if existing_task_row.get("coordinator_mode") != "employee" or not existing_task_row.get("coordinator_session_key"):
+            await db_live_workers.set_task_coordinator(
+                routed_task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=routed_session_key,
+            )
+
+    # Path 2: pre-create an employee-coordinated task when session_mode == "new_task" (or default while live_workers is on).
+    if routed_task_id is None and raw_session_mode != "home":
+        want_new_task = raw_session_mode == "new_task" or await live_workers_mod.enabled()
+        if want_new_task:
+            import uuid
+
+            resolved_project: dict[str, Any] | None = None
+            projects = await db_projects.list_projects()
+            if project_hint:
+                for p in projects:
+                    if p.get("id") == project_hint or p.get("name") == project_hint:
+                        resolved_project = p
+                        break
+            if resolved_project is None and projects:
+                resolved_project = projects[0]
+            if resolved_project is None:
+                resolved_project = await db_projects.create_project(
+                    name=project_hint or "default",
+                    work_dir=str(getattr(call.platform, "runtime_root", None) or "."),
+                )
+            new_tid = f"task-{uuid.uuid4().hex[:10]}"
+            coord_key = task_key(new_tid).text
+            await db_tasks.create_task(
+                task_id=new_tid,
+                project_id=str(resolved_project["id"]),
+                requirement=brief[:2000],
+                work_dir=str(resolved_project.get("work_dir") or "."),
+                status="executing" if auto_start else db_tasks.READY,
+                title=subject,
+                manager_id=to_manager_id,
+            )
+            await db_live_workers.set_task_coordinator(
+                new_tid,
+                coordinator_mode="employee",
+                coordinator_session_key=coord_key,
+            )
+            routed_task_id = new_tid
+            routed_session_key = coord_key
+            turn.task_ids.add(new_tid)
 
     target_name = str(target_row.get("name") or to_manager_id).strip() or to_manager_id
     origin_channel_id = (
@@ -272,8 +358,11 @@ async def _run(call: Call) -> dict[str, Any]:
             "subject": subject,
             "project_hint": project_hint,
             "auto_start": auto_start,
+            **({"task_id": routed_task_id} if routed_task_id else {}),
         },
     }
+    if routed_task_id is not None:
+        delegated_meta["target_session_key"] = routed_session_key
     if envelope is not None and "reply_route" in envelope.metadata:
         delegated_meta["reply_route"] = envelope.metadata["reply_route"]
 
@@ -293,7 +382,10 @@ async def _run(call: Call) -> dict[str, Any]:
     )
     await bus.publish(handoff_envelope)
 
-    receipt = f"⚡ 已转交 {target_name}（{to_manager_id}）跟进：{subject}（协作单 #{collab_id}）"
+    if routed_task_id:
+        receipt = f"⚡ 已转交 {target_name}（{to_manager_id}）跟进：{subject}（协作单 #{collab_id} · 任务 #{routed_task_id}）"
+    else:
+        receipt = f"⚡ 已转交 {target_name}（{to_manager_id}）跟进：{subject}（协作单 #{collab_id}）"
     turn.blocks.append(receipt)
     return {
         "collab_id": collab_id,
@@ -301,6 +393,8 @@ async def _run(call: Call) -> dict[str, Any]:
         "target_name": target_name,
         "subject": subject,
         "status": "delegated",
+        "routed_session_key": routed_session_key,
+        "task_id": routed_task_id,
         "shown_to_user": "Looper adds the 1-line delegation receipt after your reply; do not repeat it.",
     }
 
@@ -316,13 +410,24 @@ TOOL = RestrictedTool(
     schema={
         "type": "object",
         "additionalProperties": False,
-        "required": ["to_manager_id", "subject", "brief"],
+        "required": ["subject", "brief"],
         "properties": {
             "to_manager_id": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 64,
-                "description": "The target peer Digital Employee id from the Domain leaders list.",
+                "description": "The target peer Digital Employee id from the Domain leaders list (optional when task_id is given).",
+            },
+            "task_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "description": "Optional existing task id to route directly to its per-task coordinator session.",
+            },
+            "session_mode": {
+                "type": "string",
+                "enum": ["new_task", "existing_task", "home"],
+                "description": "Routing mode: new_task (create per-task session), existing_task (route to task_id), or home (main session).",
             },
             "subject": {
                 "type": "string",

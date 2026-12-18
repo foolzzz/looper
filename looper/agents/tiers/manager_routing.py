@@ -351,6 +351,8 @@ class SessionRouter:
             return client  # an API client has a session of its own, with routing on or off
         if kind is MessageType.USER_MESSAGE and (named := await self._operator_session(envelope)) is not None:
             return named  # a registered dashboard thread has its operator session (or its archived-thread reply)
+        if kind is MessageType.USER_MESSAGE and (task_sess := await self._task_session(envelope)) is not None:
+            return task_sess  # a per-task coordinator session (task:web:<task_id>) bypasses main
         if kind is MessageType.COMPLETION_DUE and (lanes_settings.enabled() or admission.enabled()):
             return None  # claim in the loop; only the claimed batch joins the background lane
         if not self._fronts():
@@ -397,16 +399,15 @@ class SessionRouter:
 
     async def _operator_row(self, origin: dict[str, Any], *, attempts: int | None = None) -> dict[str, Any] | None:
         """The registry row of the operator session a web chat is bound to; None when the chat is not one (another
-        Manager, another channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
+        channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
         until it succeeds: a message is never sent to main because the registry could not be read. With ``attempts``
         (the completion path, which holds claimed events) it gives up after that many reads with
         ``OperatorRegistryUnavailable``; the caller falls back to the recorded notice, never to main."""
         from ...db import operator_sessions
-        from ..managers_api import DEFAULT_MANAGER_ID
         from .. import completion_events
 
         chat = origin["chat"]
-        if self._agent.agent_id != DEFAULT_MANAGER_ID or origin["channel"] != session_routing.OPERATOR_CHANNEL \
+        if origin["channel"] != session_routing.OPERATOR_CHANNEL \
                 or not isinstance(chat, str) or session_routing.OPERATOR_THREAD.fullmatch(chat) is None:
             return None
         tried = 0
@@ -437,6 +438,45 @@ class SessionRouter:
             await self._agent._send_reply(envelope, OPERATOR_ARCHIVED_REPLY, error="session_archived")
             return RouteOutcome.ANSWERED
         return self.session(session_routing.operator_key(row["thread_id"]))
+
+    async def _task_session(self, envelope: MessageEnvelope) -> ManagerSession | None:
+        """Resolve a per-task coordinator session (``task:web:<task_id>``) from metadata or web origin chat.
+
+        Verifies in the database that the task exists, is owned by this Digital Employee, and runs in
+        ``coordinator_mode == 'employee'`` before binding the full-capability route.
+        """
+        from ...db import live_workers as db_live_workers
+        from ..managers_api import DEFAULT_MANAGER_ID
+        from .manager import _message_client, _message_origin
+
+        if _message_client(envelope)[0] is not None:
+            return None
+        candidate: str | None = None
+        if isinstance(envelope.metadata, dict):
+            target = envelope.metadata.get("target_session_key")
+            if isinstance(target, str) and target.startswith("task:web:"):
+                candidate = target
+        if candidate is None:
+            origin = _message_origin(envelope)
+            chat = origin.get("chat")
+            if origin.get("channel") == session_routing.OPERATOR_CHANNEL and isinstance(chat, str) and chat.startswith("task:web:"):
+                candidate = chat
+        if candidate is None:
+            return None
+        tid = candidate.removeprefix("task:web:")
+        if not tid or session_routing.TASK_THREAD.fullmatch(tid) is None:
+            return None
+        task = await db_live_workers.get_task_coordinator(tid)
+        if (
+            task is None
+            or (task.get("manager_id") or DEFAULT_MANAGER_ID) != self._agent.agent_id
+            or task.get("coordinator_mode") != "employee"
+        ):
+            return None
+        key = session_routing.task_key(tid)
+        if (ops := getattr(self._agent, "ops", None)) is not None:
+            ops.bind_route(key)
+        return self.session(key)
 
     async def completion_route(self, origin: dict[str, Any], *, attempts: int | None = None) -> CompletionRoute:
         """Where the completion of a task started in ``origin`` is told: the operator session its dashboard thread is

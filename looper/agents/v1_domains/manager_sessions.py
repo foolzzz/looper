@@ -14,12 +14,14 @@ from typing import Any
 
 from .. import session_routing
 from ..action_levels import ActionLevel
-from ..api_v1 import Operation, _array, _object, _STR, _BOOL, _NULL_STR
+from ..api_v1 import Operation, _array, _object, _STR, _BOOL, _INT, _NULL_STR
 from ..managers_api import DEFAULT_MANAGER_ID
 from ..ops import ErrorCode, OpError
 from ..operator_sessions import (MAX_ACTIVE_OPERATOR_SESSIONS, InvalidName, OperatorSessionError,
                                  normalize_name)
-from ..session_routing import MAIN_KEY, OPERATOR_THREAD, SessionKey, SessionKind, new_operator_thread_id, operator_key
+from ..session_routing import (MAIN_KEY, OPERATOR_THREAD, TASK_THREAD, SessionKey, SessionKind,
+                               new_operator_thread_id, operator_key, task_key)
+from ...db import live_workers as db_live_workers
 from ...db import manager_sessions as db_manager_sessions
 from ...db import operator_sessions as db_operator_sessions
 from ...db.connection import get_pool
@@ -31,14 +33,16 @@ _NULL_NUM = {"type": ["number", "null"]}
 _SCOPE = _object({"id": _STR, "version": {"type": "integer", "minimum": 1},
                   "audience": {"type": "string", "enum": ["operator", "shared"]}})
 _SESSION_FIELDS = {
-    "key": _STR, "kind": {"type": "string", "enum": ["main", "group", "dm", "operator"]}, "name": _STR,
+    "key": _STR, "kind": {"type": "string", "enum": ["main", "group", "dm", "operator", "task"]}, "name": _STR,
     "resident": _BOOL, "last_active_at": {"type": ["string", "null"]}, "context_tokens": {"type": ["integer", "null"]},
     "cost_usd": _NULL_NUM, "scope": {"anyOf": [_SCOPE, {"type": "null"}]}, "retired": _BOOL,
 }
-# An operator session's row adds its registry fields; the other kinds do not carry them.
+# An operator session's row adds its registry fields; a task session adds its task/worker summary fields.
 _SESSION = _object({
     **_SESSION_FIELDS, "session_id": _STR, "state": {"type": "string", "enum": ["active", "archived"]},
     "profile_id": _NULL_STR, "created_at": _STR, "name_updated_at": _NULL_STR, "archived_at": _NULL_STR,
+    "task_id": _NULL_STR, "task_status": _NULL_STR, "coordinator_mode": _NULL_STR,
+    "active_worker_count": _INT, "total_worker_count": _INT,
 }, list(_SESSION_FIELDS))
 _RENAMED = {**_SESSION, "properties": {**_SESSION["properties"], "previous_name": _STR},
             "required": [*_SESSION["required"], "previous_name"]}
@@ -62,29 +66,34 @@ OPERATIONS = (
               "Reset one Manager session.",
               "Reset one Manager session. Clears its session id and stops its process once idle, the same as /new "
               "in that session. The next message there starts a new session.",
-              _object({"key": {"type": "string", "minLength": 1}}, closed=True), _SESSION,
+              _object({"key": {"type": "string", "minLength": 1}}, ["key"], closed=True), _SESSION,
               risk="write", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # clears one Looper session and stops its process; sends nothing
     Operation("manager_sessions.create", "POST", "/api/v1/manager_sessions/create",
-              "Create a named operator session of the default Manager.",
-              "Create a named operator session of the default Manager. The name is 1-40 characters, unique among "
-              "active sessions; at most 20 sessions are active. An optional profile_id selects its Agent Profile.",
-              _object({"name": _NAME, "profile_id": _NULL_STR}, ["name"], closed=True), _SESSION, **_OPERATOR_OP),
+              "Create a named operator session of a Manager.",
+              "Create a named operator session of a Manager. Defaults to the default Manager. The name is 1-40 "
+              "characters, unique among active sessions; at most 20 sessions are active. An optional profile_id "
+              "selects its Agent Profile.",
+              _object({"name": _NAME, "profile_id": _NULL_STR, "manager_id": {"type": "string", "minLength": 1}},
+                      ["name"], closed=True), _SESSION, **_OPERATOR_OP),
     Operation("manager_sessions.rename", "POST", "/api/v1/manager_sessions/rename",
-              "Rename an operator session of the default Manager.",
-              "Rename an operator session of the default Manager. Works in either state; the result carries the "
-              "previous name.",
-              _object({"session_id": _SESSION_ID, "name": _NAME}, closed=True), _RENAMED, **_OPERATOR_OP),
+              "Rename an operator session of a Manager.",
+              "Rename an operator session of a Manager. Defaults to the default Manager. Works in either state; the "
+              "result carries the previous name.",
+              _object({"session_id": _SESSION_ID, "name": _NAME, "manager_id": {"type": "string", "minLength": 1}},
+                      ["session_id", "name"], closed=True), _RENAMED, **_OPERATOR_OP),
     Operation("manager_sessions.archive", "POST", "/api/v1/manager_sessions/archive",
               "Archive an operator session; its process stops and its history is kept.",
               "Archive an operator session; its process stops and its history is kept. Messages sent to its thread "
               "are refused until it is restored.",
-              _object({"session_id": _SESSION_ID}, closed=True), _SESSION, **_OPERATOR_OP),
+              _object({"session_id": _SESSION_ID, "manager_id": {"type": "string", "minLength": 1}},
+                      ["session_id"], closed=True), _SESSION, **_OPERATOR_OP),
     Operation("manager_sessions.restore", "POST", "/api/v1/manager_sessions/restore",
               "Restore an archived operator session.",
               "Restore an archived operator session. Refused when another active session has its name or 20 "
               "sessions are already active.",
-              _object({"session_id": _SESSION_ID}, closed=True), _SESSION, **_OPERATOR_OP),
+              _object({"session_id": _SESSION_ID, "manager_id": {"type": "string", "minLength": 1}},
+                      ["session_id"], closed=True), _SESSION, **_OPERATOR_OP),
 )
 
 
@@ -183,12 +192,74 @@ async def _rows(agent: Any) -> list[dict[str, Any]]:
     stored = await db_manager_sessions.list(agent.agent_id)
     names = await _seen_names(stored)
     rows = [await _main_row(agent)]
-    registered = await db_operator_sessions.list_rows(agent.agent_id) if agent.agent_id == DEFAULT_MANAGER_ID else []
+    registered = await db_operator_sessions.list_rows(agent.agent_id)
     runtime = {row["session_key"]: row for row in stored if row["kind"] == SessionKind.OPERATOR.value}
     rows.extend(_operator_view(agent, row, runtime.get(operator_key(row["thread_id"]).text)) for row in registered)
+
+    # Collect per-task coordinator sessions (both persisted manager_sessions rows and employee tasks before first turn).
+    task_runtime = {row["session_key"]: row for row in stored if row["kind"] == SessionKind.TASK.value}
+    employee_tasks = await db_live_workers.list_employee_tasks_for_manager(agent.agent_id)
+    tasks_by_id = {str(t["id"]): t for t in employee_tasks}
+    task_ids_needed = set(tasks_by_id)
+    for row in task_runtime.values():
+        if row.get("chat"):
+            task_ids_needed.add(str(row["chat"]))
+    worker_counts = await db_live_workers.count_by_tasks(task_ids_needed) if task_ids_needed else {}
+    emitted_task_keys: set[str] = set()
+
+    for task in employee_tasks:
+        tid = str(task["id"])
+        skey = str(task.get("coordinator_session_key") or task_key(tid).text)
+        emitted_task_keys.add(skey)
+        rt = task_runtime.get(skey)
+        active_cnt, total_cnt = worker_counts.get(tid, (0, 0))
+        task_title = (str(task.get("title") or "").strip() or tid)[:60]
+        base = _view(
+            agent,
+            key=skey,
+            kind=SessionKind.TASK.value,
+            name=task_title,
+            last_active_at=rt["last_active_at"] if rt is not None else task.get("updated_at"),
+            totals=rt["session_totals"] if rt is not None else None,
+            retired=bool(rt is not None and rt["retired_at"] is not None),
+        )
+        rows.append({
+            **base,
+            "task_id": tid,
+            "task_status": str(task.get("status") or ""),
+            "coordinator_mode": str(task.get("coordinator_mode") or "employee"),
+            "active_worker_count": active_cnt,
+            "total_worker_count": total_cnt,
+        })
+
     for row in stored:
         if row["kind"] in (SessionKind.CLIENT.value, SessionKind.OPERATOR.value):
             continue  # a client's session is its own thread's; an operator session is listed from its registry row
+        if row["kind"] == SessionKind.TASK.value:
+            if row["session_key"] in emitted_task_keys:
+                continue
+            tid = str(row.get("chat") or "")
+            active_cnt, total_cnt = worker_counts.get(tid, (0, 0))
+            tinfo = tasks_by_id.get(tid) or (await db_live_workers.get_task_coordinator(tid) if tid else None)
+            task_title = (str((tinfo or {}).get("title") or "").strip() or tid or "任务会话")[:60]
+            base = _view(
+                agent,
+                key=row["session_key"],
+                kind=SessionKind.TASK.value,
+                name=task_title,
+                last_active_at=row["last_active_at"],
+                totals=row["session_totals"],
+                retired=row["retired_at"] is not None,
+            )
+            rows.append({
+                **base,
+                "task_id": tid or None,
+                "task_status": str(tinfo.get("status")) if tinfo and tinfo.get("status") else None,
+                "coordinator_mode": str(tinfo.get("coordinator_mode")) if tinfo else "employee",
+                "active_worker_count": active_cnt,
+                "total_worker_count": total_cnt,
+            })
+            continue
         rows.append(_view(agent, key=row["session_key"], kind=row["kind"],
                           name=display_name(row["kind"], row["chat"], names.get((row["channel_id"], row["chat"]))),
                           last_active_at=row["last_active_at"], totals=row["session_totals"],
@@ -212,18 +283,25 @@ async def impact(server, operation, arguments, principal, headers):
 
 
 async def run(server, operation, arguments, principal, headers):
-    if operation.operation_id == "manager_sessions.list":
+    if operation.operation_id == "manager_sessions.reset":
+        agent = _default(server)
+    else:
         manager_id = arguments.get("manager_id", DEFAULT_MANAGER_ID)
         agent = _default(server) if manager_id == DEFAULT_MANAGER_ID else _manager(server, manager_id)
+    if operation.operation_id == "manager_sessions.list":
         reason = session_routing.isolation_reason(agent.agent_id)
         return {"routing_enabled": session_routing.routes(agent.agent_id), "group_turns_isolated": reason is not None,
                 "group_isolation_reason": None if reason is None else reason.value, "sessions": await _rows(agent)}
-    agent = _default(server)
     if operation.operation_id != "manager_sessions.reset":
         return await _operate(agent, operation.operation_id, arguments)
     text = arguments["key"]
     try:
-        key = _operator_key(text) if text.startswith("operator:") else parse_key(text)
+        if text.startswith("operator:"):
+            key = _operator_key(text)
+        elif text.startswith("task:"):
+            key = _task_key(text)
+        else:
+            key = parse_key(text)
     except ValueError as exc:
         raise OpError(ErrorCode.INVALID, str(exc)) from None
     if key.kind is SessionKind.OPERATOR:
@@ -233,6 +311,11 @@ async def run(server, operation, arguments, principal, headers):
         if row["state"] != "active":
             raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before resetting it",
                           details={"state": "archived", "reason": OperatorSessionError.SESSION_ARCHIVED.value})
+    elif key.kind is SessionKind.TASK:
+        task_row = await db_live_workers.get_task_coordinator(key.chat or "")
+        owned_task = task_row is not None and (task_row.get("manager_id") or DEFAULT_MANAGER_ID) == agent.agent_id
+        if not owned_task and await db_manager_sessions.get(agent.agent_id, key.text) is None:
+            raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     elif key.kind is not SessionKind.MAIN and await db_manager_sessions.get(agent.agent_id, key.text) is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     await agent.reset_named_session(key)
@@ -252,6 +335,15 @@ def _operator_key(text: str) -> SessionKey:
     if kind != SessionKind.OPERATOR.value or channel != "web" or OPERATOR_THREAD.fullmatch(chat) is None:
         raise ValueError("session key must be main or kind:channel:chat")
     return operator_key(chat)
+
+
+def _task_key(text: str) -> SessionKey:
+    """``task:web:<task_id>`` as the key of a task coordinator session; else ValueError."""
+    kind, _, rest = text.partition(":")
+    channel, _, chat = rest.partition(":")
+    if kind != SessionKind.TASK.value or channel != "web" or TASK_THREAD.fullmatch(chat) is None:
+        raise ValueError("session key must be main or kind:channel:chat")
+    return task_key(chat)
 
 
 def _refused(reason: OperatorSessionError, message: str, code: ErrorCode, *, field: str | None = None,

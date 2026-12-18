@@ -297,6 +297,7 @@ class AgentHTTPServer:
         task_manager_ops: TaskManagerOps | None = None,
         room_ops: RoomOps | None = None,
         client_ops: ClientOps | None = None,
+        live_workers: Any = None,
         ops_config: OpsConfig | None = None,
         channels: ChannelRegistry | None = None,
         drain: DrainState | None = None,
@@ -377,6 +378,7 @@ class AgentHTTPServer:
         self._task_manager_ops = task_manager_ops
         # The agent room's tools of the steps' runs, each with a token of its own (``run.``).
         self._room_ops = room_ops
+        self._live_workers = live_workers
         # Configuration files uploaded for import, waiting to be applied (under the runtime root).
         self._config_imports = config_imports.ConfigImports(runtime_root) if runtime_root else None
         self._server: asyncio.Server | None = None
@@ -426,7 +428,8 @@ class AgentHTTPServer:
                         scheduler: Scheduler | None = None, manager_ops: ManagerOps | None = None,
                         managers: ManagerFleet | None = None, planner_ops: PlannerOps | None = None,
                         task_manager_ops: TaskManagerOps | None = None, room_ops: RoomOps | None = None,
-                        client_ops: ClientOps | None = None, ops_config: OpsConfig | None = None,
+                        client_ops: ClientOps | None = None, live_workers: Any = None,
+                        ops_config: OpsConfig | None = None,
                         channels: ChannelRegistry | None = None,
                         startup_steps: dict[str, float] | None = None) -> None:
         """Replace the degraded-mode stubs with the fully started services on the already-listening server.
@@ -450,6 +453,7 @@ class AgentHTTPServer:
         self._planner_ops = planner_ops
         self._task_manager_ops = task_manager_ops
         self._room_ops = room_ops
+        self._live_workers = live_workers
         self._ops_config = ops_config
         self._channels = channels
         self._startup_steps = startup_steps

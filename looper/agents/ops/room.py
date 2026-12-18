@@ -237,6 +237,7 @@ class _Grant:
     subagents: bool = False
     browser: bool = False
     vision: bool = False
+    live_worker: bool = False
 
 
 class RoomOps:
@@ -247,6 +248,7 @@ class RoomOps:
         self._grants: dict[str, _Grant] = {}  # a token's hash -> what it is good for
         self._files: dict[str, set[str]] = {}  # a run -> the MCP configuration files that carry its token
         self.subagents: subagent_ops.WorkerSubagents | None = None
+        self.live_workers: Any = None
         # A run whose calls the outbound review's hook checks -> where its reviews run, the files it wrote last, and
         # whether the operator was told of a block (once a run).
         self._reviews: dict[str, tuple[Path, str, Any]] = {}
@@ -257,13 +259,13 @@ class RoomOps:
 
     def issue(self, task_id: str, seat: Seat, *, room: bool = True, vault: VaultConfig | None = None,
               kept: bool = False, mode: RoomInput = RoomInput.PULL, subagents: bool = False,
-              browser: bool = False, vision: bool = False) -> str:
+              browser: bool = False, vision: bool = False, live_worker: bool = False) -> str:
         """A new token for ``seat``'s run in ``task_id``."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         self._grants[_digest(token)] = _Grant(task_id, seat, room=room, kept=kept, mode=mode,
                                                subagents=subagents and seat.kind is MemberKind.WORK,
                                                vault_tools=vault_ops.tools_for(vault) if vault else (),
-                                               browser=browser, vision=vision)
+                                               browser=browser, vision=vision, live_worker=live_worker)
         return token
 
     def revoke_run(self, run: str) -> None:
@@ -353,7 +355,12 @@ class RoomOps:
         agent_tools = subagent_ops.TOOLS if grant.subagents else ()
         role_name = "worker" if grant.seat.kind is MemberKind.WORK else "reviewer"
         browser_tools = optional_capabilities.task_browser_tools_for(role_name) if grant.browser else ()
-        listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools, *browser_tools)]
+        live_tools: tuple[Tool, ...] = ()
+        if grant.live_worker:
+            from .live_workers import WORKER_DONE_TOOL
+
+            live_tools = (WORKER_DONE_TOOL,)
+        listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools, *browser_tools, *live_tools)]
         if grant.mode is not RoomInput.PULL:
             for tool in listed:
                 if tool["name"] == INBOX:
@@ -417,6 +424,29 @@ class RoomOps:
                 logger.exception("task %s: %s's call of %s failed", grant.task_id, grant.seat.key, name)
                 return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); go on "
                                                      "without it")
+            return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
+        if grant.live_worker and name == "looper_worker_done":
+            from .live_workers import WORKER_DONE_TOOL
+
+            if self.live_workers is None:
+                return _error(ErrorCode.UNAVAILABLE, "live worker pool is unavailable")
+            try:
+                arguments = check_arguments(WORKER_DONE_TOOL.schema, raw)
+                result = await self.live_workers.record_worker_done(
+                    task_id=grant.task_id,
+                    seat_key=grant.seat.key,
+                    outcome=str(arguments["outcome"]),
+                    summary=str(arguments["summary"]),
+                    files_modified=arguments.get("files_modified") or (),
+                    verdict=arguments.get("verdict"),
+                    reviewed_sha=arguments.get("reviewed_sha"),
+                    target_seat=arguments.get("target_seat"),
+                )
+            except OpError as exc:
+                return _error(exc.code, str(exc))
+            except Exception as exc:
+                logger.exception("task %s: %s's call of %s failed", grant.task_id, grant.seat.key, name)
+                return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc})")
             return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
         room_tools = tools_for(grant.seat.kind) if grant.room else ()
         tools = {tool.name: tool for tool in (*room_tools, *grant.vault_tools)}

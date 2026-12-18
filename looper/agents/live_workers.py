@@ -1,0 +1,2237 @@
+"""Duplex LiveWorkerPool, Digital Employee task coordinator helpers, and async live reviewer."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import posixpath
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from ..db import live_workers as db_live_workers
+from ..db import profile_registry as db_profile_registry
+from ..db import projects as db_projects
+from ..db import room as db_room
+from ..db import system_settings as db_system_settings
+from ..db import tasks as db_tasks
+from . import agent_settings, git_jail, git_safe
+from .agent_settings import Access, AgentType, Launch
+from .knowledge import EMPTY_KNOWLEDGE
+from .library import EMPTY_LIBRARY
+from .managers_api import DEFAULT_MANAGER_ID
+from .message import MessageEnvelope, MessageType, channel_address, manager_address
+from .ops import ErrorCode, OpError
+from .room import Member, MemberKind, Presence, RoomInput, Seat
+from .runtimes import RuntimeUnsupported
+from .runtimes.channel import DeliveryResult
+from .runtimes.live_session import LiveChatSession, LiveTurnResult, build_live_session
+from .session_routing import TASK_THREAD, task_key
+
+logger = logging.getLogger(__name__)
+
+COORDINATOR_MODE_KEY = "execution.default_coordinator_mode"
+DEFAULT_COORDINATOR_MODE = "planner"
+ENABLED_KEY = "live_workers.enabled"
+REVIEW_ENABLED_KEY = "live_workers.review_enabled"
+MAX_IDLE_TOTAL_KEY = "live_workers.max_idle_total"
+DEFAULT_MAX_IDLE_TOTAL = 4
+DEFAULT_IDLE_TTL_KEY = "live_workers.default_idle_ttl_seconds"
+DEFAULT_IDLE_TTL_SECONDS = 900
+DEFAULT_CONVERGENCE_TIMEOUT_SEC = 30.0
+MAX_FAST_FIX_ROUNDS = 2
+EVENT_RING_SIZE = 200
+
+_SEAT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+_CANONICAL_EVENT_KINDS = frozenset({
+    "turn_start",
+    "assistant",
+    "tool",
+    "steer",
+    "interrupt",
+    "room",
+    "done",
+    "error",
+})
+
+
+def _setting_truthy(raw: Any) -> bool:
+    if raw is True:
+        return True
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+async def default_coordinator_mode(*, pool: Any = None) -> str:
+    try:
+        stored = await db_system_settings.get_settings((COORDINATOR_MODE_KEY,), pool=pool)
+    except Exception:
+        return DEFAULT_COORDINATOR_MODE
+    raw = str(stored.get(COORDINATOR_MODE_KEY) or DEFAULT_COORDINATOR_MODE).strip().lower()
+    return raw if raw in ("planner", "employee") else DEFAULT_COORDINATOR_MODE
+
+
+async def enabled(*, pool: Any = None) -> bool:
+    """True when ``execution.default_coordinator_mode == 'employee'`` or ``live_workers.enabled`` is truthy."""
+    try:
+        stored = await db_system_settings.get_settings((COORDINATOR_MODE_KEY, ENABLED_KEY), pool=pool)
+    except Exception:
+        logger.debug("could not read live worker settings; staying off", exc_info=True)
+        return False
+    if str(stored.get(COORDINATOR_MODE_KEY) or "").strip().lower() == "employee":
+        return True
+    return _setting_truthy(stored.get(ENABLED_KEY))
+
+
+async def global_review_enabled(*, pool: Any = None) -> bool:
+    """Global default for async live reviewer (default ``False``)."""
+    try:
+        stored = await db_system_settings.get_settings((REVIEW_ENABLED_KEY,), pool=pool)
+    except Exception:
+        return False
+    return _setting_truthy(stored.get(REVIEW_ENABLED_KEY))
+
+
+def resolve_effective_review_enabled(task_override: bool | None, global_default: bool) -> bool:
+    return bool(task_override) if task_override is not None else bool(global_default)
+
+
+async def max_idle_total(*, pool: Any = None) -> int:
+    try:
+        stored = await db_system_settings.get_settings((MAX_IDLE_TOTAL_KEY,), pool=pool)
+        val = int(stored.get(MAX_IDLE_TOTAL_KEY, DEFAULT_MAX_IDLE_TOTAL))
+        return max(1, val)
+    except Exception:
+        return DEFAULT_MAX_IDLE_TOTAL
+
+
+async def default_idle_ttl_seconds(*, pool: Any = None) -> int:
+    try:
+        stored = await db_system_settings.get_settings((DEFAULT_IDLE_TTL_KEY,), pool=pool)
+        val = int(stored.get(DEFAULT_IDLE_TTL_KEY, DEFAULT_IDLE_TTL_SECONDS))
+        return max(1, val)
+    except Exception:
+        return DEFAULT_IDLE_TTL_SECONDS
+
+
+def _stamp(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> dict[str, Any]:
+    """Serialize a ``live_worker_dispatches`` row to the frozen Wave 2 ⇄ Wave 3 wire shape."""
+    cached = int(row.get("cached_input_tokens") or 0)
+    total = int(row.get("total_input_tokens") or 0)
+    ratio = round(cached / total, 4) if total > 0 else 0.0
+    out: dict[str, Any] = {
+        "dispatch_id": str(row["id"]),
+        "task_id": str(row["task_id"]),
+        "manager_id": str(row["manager_id"]),
+        "seat_key": str(row["seat_key"]),
+        "role_kind": str(row["role_kind"]),
+        "role_key": str(row.get("role_key") or "worker"),
+        "role_charter": str(row.get("role_charter") or ""),
+        "title": str(row.get("title") or ""),
+        "spec": str(row.get("spec") or ""),
+        "state": str(row["state"]),
+        "transport_mode": str(row.get("transport_mode") or "duplex_chat"),
+        "worktree_mode": str(row.get("worktree_mode") or "shared"),
+        "work_dir": str(row["work_dir"]),
+        "owned_paths": list(row.get("owned_paths") or ()),
+        "turn_count": int(row.get("turn_count") or 0),
+        "cached_input_tokens": cached,
+        "total_input_tokens": total,
+        "cache_hit_ratio": ratio,
+        "review_mode": str(row.get("review_mode") or "async"),
+        "review_verdict": row.get("review_verdict"),
+        "last_reviewed_sha": row.get("last_reviewed_sha"),
+        "fast_fix_rounds": int(row.get("fast_fix_rounds") or 0),
+        "last_outcome": row.get("last_outcome"),
+        "last_summary": row.get("last_summary"),
+        "files_modified": list(row.get("files_modified") or ()),
+        "keep_open": bool(row.get("keep_open", False)),
+        "idle_expires_at": _stamp(row.get("idle_expires_at")),
+        "created_at": _stamp(row.get("created_at")),
+        "updated_at": _stamp(row.get("updated_at")),
+        "ended_at": _stamp(row.get("ended_at")),
+    }
+    if reused is not None:
+        out["reused"] = bool(reused)
+    return out
+
+
+def validate_seat_key(seat_key: str) -> str:
+    cleaned = seat_key.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or _SEAT_KEY_RE.fullmatch(cleaned) is None
+    ):
+        raise OpError(
+            ErrorCode.INVALID,
+            f"invalid seat_key {seat_key!r}: must match [A-Za-z0-9][A-Za-z0-9._@-]{{0,79}} without '..' or path separators",
+        )
+    return cleaned
+
+
+def _safe_slug(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
+    if not slug or slug in (".", ".."):
+        slug = "seat"
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    return f"{slug[:40]}-{digest}"
+
+
+def _normalize_owned_path(raw: str) -> str:
+    """Normalize a workspace-relative owned path; reject traversal, empty, or repo-root wildcards."""
+    text = str(raw).strip().replace("\\", "/")
+    if not text:
+        raise OpError(ErrorCode.INVALID, "owned_paths entries must be non-empty")
+    raw_parts = [p for p in text.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in raw_parts):
+        raise OpError(ErrorCode.INVALID, f"owned_paths entry {raw!r} must not contain '..' traversal")
+    # Collapse wildcard glob segments (e.g. 'src/*', 'src/**', 'src/foo*.py') to their parent directory prefix.
+    collapsed: list[str] = []
+    for part in raw_parts:
+        if any(ch in part for ch in ("*", "?", "[")):
+            break
+        collapsed.append(part)
+    if not collapsed:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"owned_paths entry {raw!r} must name a specific relative path (not root or bare wildcard)",
+        )
+    normalized = posixpath.normpath("/".join(collapsed)).lstrip("/")
+    if not normalized or normalized in (".", "..") or normalized.startswith("../"):
+        raise OpError(ErrorCode.INVALID, f"invalid owned_paths entry {raw!r}")
+    return normalized
+
+
+def _paths_overlap(a_norm: str, b_norm: str) -> bool:
+    if a_norm == b_norm:
+        return True
+    return a_norm.startswith(b_norm + "/") or b_norm.startswith(a_norm + "/")
+
+
+def _check_shared_owned_paths(seats: Sequence[tuple[str, Sequence[str]]]) -> None:
+    """Enforce non-empty, disjoint normalized ``owned_paths`` when >= 2 concurrent ``shared`` work seats exist."""
+    if len(seats) < 2:
+        return
+    normalized_seats: list[tuple[str, list[str]]] = []
+    for seat_key, paths in seats:
+        normalized = [_normalize_owned_path(p) for p in paths if str(p).strip()]
+        if not normalized:
+            raise OpError(
+                ErrorCode.CONFLICT,
+                f"concurrent shared work seat {seat_key!r} must declare non-empty owned_paths (or use worktree_mode='worktree')",
+            )
+        normalized_seats.append((seat_key, normalized))
+    for idx, (seat_a, paths_a) in enumerate(normalized_seats):
+        for seat_b, paths_b in normalized_seats[idx + 1:]:
+            for pa in paths_a:
+                for pb in paths_b:
+                    if _paths_overlap(pa, pb):
+                        raise OpError(
+                            ErrorCode.CONFLICT,
+                            f"shared work seats {seat_a!r} ({pa}) and {seat_b!r} ({pb}) have overlapping owned_paths; "
+                            "assign disjoint owned_paths or use worktree_mode='worktree'",
+                        )
+
+
+def compute_prompt_signature(
+    *,
+    role_kind: str,
+    role_key: str,
+    role_charter: str,
+    owned_paths: Sequence[str],
+    worktree_mode: str,
+    mcp_tool_names: Sequence[str],
+) -> str:
+    payload = {
+        "v": 1,
+        "role_kind": role_kind,
+        "role_key": role_key,
+        "role_charter": role_charter.strip(),
+        "owned_paths": sorted(_normalize_owned_path(p) for p in owned_paths if str(p).strip()),
+        "worktree_mode": worktree_mode,
+        "mcp_tools": sorted(mcp_tool_names),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _render_system_prompt(
+    *,
+    seat_key: str,
+    role_kind: str,
+    role_key: str,
+    role_charter: str,
+    owned_paths: Sequence[str],
+    worktree_mode: str,
+) -> str:
+    lines = [
+        f"You are live seat `{seat_key}` (role={role_key}, kind={role_kind}, workspace={worktree_mode}).",
+    ]
+    if role_charter.strip():
+        lines.extend(["", "## Role Charter", role_charter.strip()])
+    if owned_paths:
+        lines.extend(["", "## Owned Paths (edit only within these paths)", *[f"- {p}" for p in owned_paths]])
+    if role_kind == "review":
+        lines.extend([
+            "",
+            "## Review Protocol",
+            "- Review incremental diffs asynchronously without blocking work seats.",
+            "- Report completion via `looper_worker_done` with `verdict` (`approved` or `changes_requested`), "
+            "`reviewed_sha`, `target_seat`, and concise findings.",
+        ])
+    else:
+        lines.extend([
+            "",
+            "## Execution Protocol",
+            "- Execute the user turn spec cleanly, run targeted verification, and report completion via "
+            "`looper_worker_done(outcome, summary, files_modified)`.",
+            "- Use room tools (`looper_room_post`, `looper_room_inbox`) for direct peer coordination when needed.",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _canonical_event_kind(raw_kind: str) -> str:
+    if raw_kind in _CANONICAL_EVENT_KINDS:
+        return raw_kind
+    lower = raw_kind.lower()
+    if lower in ("started", "resumed", "standby", "turn_started", "message_dispatched", "queued"):
+        return "turn_start"
+    if lower in ("tool_use", "tool_result"):
+        return "tool"
+    if lower in ("interrupt_send", "interrupted", "soft_preempt"):
+        return "interrupt"
+    if lower in ("turn_finished", "worker_done", "result"):
+        return "done"
+    if lower in ("failed",):
+        return "error"
+    return "assistant"
+
+
+@dataclass(frozen=True)
+class WorkerSessionSpec:
+    """Parameters handed to ``session_factory`` (or the real runtime launcher)."""
+
+    dispatch_id: str
+    task_id: str
+    seat_key: str
+    role_kind: str
+    role_key: str
+    work_dir: str
+    prompt_file: Path
+    prompt_signature: str
+    profile_id: str | None
+    project_id: str | None
+    resume_session_id: str | None
+    mcp_token: str | None = None
+
+
+@dataclass
+class _LiveHandle:
+    dispatch_id: str
+    task_id: str
+    manager_id: str
+    seat_key: str
+    role_kind: str
+    role_key: str
+    session: LiveChatSession
+    prompt_signature: str
+    run_id: str
+    work_dir: str
+    base_repo_dir: str | None = None
+    worktree_mode: str = "shared"
+    keep_open: bool = False
+    state: str = "starting"
+    turn_seq: int = 0
+    last_idle_at: float = field(default_factory=time.monotonic)
+    events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=EVENT_RING_SIZE))
+    event_seq: int = 0
+    pending_prompts: deque[str] = field(default_factory=deque)
+    turn_task: asyncio.Task[None] | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def append_event(self, kind: str, text: str, metadata: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self.event_seq += 1
+        canonical = _canonical_event_kind(kind)
+        meta = dict(metadata or {})
+        if canonical != kind:
+            meta.setdefault("stage", kind)
+        entry = {
+            "seq": self.event_seq,
+            "kind": canonical,
+            "text": text,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "metadata": meta,
+        }
+        self.events.append(entry)
+        return entry
+
+
+def _git_head_sha(work_dir: str) -> str | None:
+    try:
+        proc = git_safe.run(
+            work_dir,
+            "rev-parse",
+            "HEAD",
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+            return sha or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _git_incremental_diff(work_dir: str, since_sha: str | None) -> tuple[str, str | None]:
+    head_sha = _git_head_sha(work_dir)
+    clean_since = since_sha.strip() if isinstance(since_sha, str) else ""
+    valid_since = clean_since if (clean_since and _GIT_SHA_RE.fullmatch(clean_since) is not None) else None
+    diff_args = (
+        ("diff", "--end-of-options", f"{valid_since}..HEAD")
+        if (valid_since and head_sha and valid_since != head_sha)
+        else ("diff",)
+    )
+    try:
+        proc = git_safe.run(
+            work_dir,
+            *diff_args,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        diff_text = proc.stdout if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        diff_text = ""
+    if not diff_text.strip() and head_sha:
+        try:
+            proc = git_safe.run(
+                work_dir,
+                "status",
+                "--porcelain",
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                diff_text = f"(working tree changes)\n{proc.stdout.strip()}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return diff_text[:12000], head_sha
+
+
+def _git_add_worktree(base_work_dir: str, wt_dir: Path, branch: str) -> None:
+    try:
+        check = git_safe.run(
+            base_work_dir,
+            "rev-parse",
+            "--is-inside-work-tree",
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except git_safe.RepositoryRefused as exc:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"worktree_mode='worktree' refused repository ({exc.reason})",
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise OpError(
+            ErrorCode.INVALID,
+            f"worktree_mode='worktree' requires a git repository work_dir (got {base_work_dir!r})",
+        ) from None
+    if check.returncode != 0 or check.stdout.strip() != "true":
+        raise OpError(
+            ErrorCode.INVALID,
+            f"worktree_mode='worktree' requires a git repository work_dir (got {base_work_dir!r})",
+        )
+    if (wt_dir / ".git").exists():
+        return
+    wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        added = git_safe.run(
+            base_work_dir,
+            "worktree",
+            "add",
+            "-q",
+            "-B",
+            branch,
+            str(wt_dir),
+            "HEAD",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except git_safe.RepositoryRefused as exc:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"could not create isolated git worktree: repository_refused:{exc.reason}",
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise OpError(
+            ErrorCode.INVALID,
+            "could not create isolated git worktree: git_failed:worktree",
+        ) from None
+    if added.returncode != 0:
+        failure = git_safe.GitFailure.of(("worktree", "add"), added.returncode)
+        raise OpError(ErrorCode.INVALID, f"could not create isolated git worktree: {failure}")
+
+
+def _git_remove_worktree(base_work_dir: str, wt_dir: Path) -> None:
+    if not wt_dir.exists():
+        return
+    try:
+        git_safe.run(
+            base_work_dir,
+            "worktree",
+            "remove",
+            "--force",
+            str(wt_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if wt_dir.exists():
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        try:
+            git_safe.run(
+                base_work_dir,
+                "worktree",
+                "remove",
+                "--force",
+                str(wt_dir),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _is_existing_dir(path: str | Path) -> bool:
+    return Path(path).resolve().is_dir()
+
+
+def _ensure_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _remove_worktree_under(live_root: Path, base_repo: str, wt_path: str | Path) -> None:
+    wt = Path(str(wt_path)).resolve()
+    if wt.is_relative_to(live_root.resolve()):
+        _git_remove_worktree(base_repo, wt)
+
+
+class LiveWorkerPool:
+    """Manages resident duplex live worker & async live reviewer sessions per task."""
+
+    def __init__(
+        self,
+        *,
+        runtime_root: Path | None = None,
+        bus: Any = None,
+        room: Any = None,
+        room_ops: Any = None,
+        session_factory: Callable[[WorkerSessionSpec], LiveChatSession | Awaitable[LiveChatSession]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        convergence_timeout_sec: float = DEFAULT_CONVERGENCE_TIMEOUT_SEC,
+        idle_ttl_seconds: int | None = None,
+        max_idle_override: int | None = None,
+    ) -> None:
+        self._runtime_root = runtime_root or Path.cwd()
+        git_jail.add_workspace_root(self._runtime_root)
+        self._bus = bus
+        self._room = room
+        self._room_ops = room_ops
+        self._session_factory = session_factory
+        self._clock = clock
+        self._convergence_timeout_sec = convergence_timeout_sec
+        self._idle_ttl_override = idle_ttl_seconds
+        self._max_idle_override = max_idle_override
+        self._handles: dict[str, _LiveHandle] = {}  # dispatch_id -> handle
+        self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
+        self._review_events: dict[str, asyncio.Event] = {}  # task_id -> review state change event
+        self._review_tasks: dict[str, set[asyncio.Task[None]]] = {}  # task_id -> background async review tasks
+        self._review_generation: dict[str, int] = {}  # task_id -> monotonic epoch invalidating stale async reviews
+        self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
+        self._message_seq: int = 0
+        self._reaper_task: asyncio.Task[None] | None = None
+
+    @property
+    def room(self) -> Any:
+        return self._room
+
+    @room.setter
+    def room(self, value: Any) -> None:
+        self._room = value
+
+    @property
+    def room_ops(self) -> Any:
+        return self._room_ops
+
+    @room_ops.setter
+    def room_ops(self, value: Any) -> None:
+        self._room_ops = value
+
+    def _live_root(self) -> Path:
+        git_jail.add_workspace_root(self._runtime_root)
+        root = (self._runtime_root / ".local" / "live-workers").resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _safe_task_dir(self, task_id: str) -> Path:
+        if not task_id or TASK_THREAD.fullmatch(task_id) is None:
+            raise OpError(ErrorCode.INVALID, f"invalid task_id {task_id!r}")
+        live_root = self._live_root()
+        target = (live_root / task_id).resolve()
+        if not target.is_relative_to(live_root):
+            raise OpError(ErrorCode.INVALID, f"unsafe task_id path {task_id!r}")
+        return target
+
+    def _safe_seat_path(self, task_id: str, seat_key: str, *parts: str) -> Path:
+        validate_seat_key(seat_key)
+        live_root = self._live_root()
+        task_dir = self._safe_task_dir(task_id)
+        slug = _safe_slug(seat_key)
+        target = (task_dir / slug / Path(*parts)).resolve() if parts else (task_dir / slug).resolve()
+        if not target.is_relative_to(live_root):
+            raise OpError(ErrorCode.INVALID, f"unsafe live worker path for {seat_key!r}")
+        return target
+
+    def start_reaper(self, *, interval_seconds: float = 30.0) -> None:
+        if self._reaper_task is not None and not self._reaper_task.done():
+            return
+        self._reaper_task = asyncio.create_task(self._reap_loop(interval_seconds), name="live-workers-reaper")
+
+    async def stop_all(self) -> None:
+        if self._reaper_task is not None and not self._reaper_task.done():
+            self._reaper_task.cancel()
+            await asyncio.gather(self._reaper_task, return_exceptions=True)
+        self._reaper_task = None
+        for tasks in list(self._review_tasks.values()):
+            for t in list(tasks):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._review_tasks.clear()
+        for dispatch_id in list(self._handles):
+            await self._release_handle(dispatch_id, persist=False)
+
+    async def _reap_loop(self, interval_seconds: float) -> None:
+        try:
+            while True:
+                await asyncio.sleep(interval_seconds)
+                try:
+                    await self.reap_expired_idle()
+                except Exception:
+                    logger.warning("live worker idle reaper sweep failed", exc_info=True)
+        except asyncio.CancelledError:
+            raise
+
+    async def reap_expired_idle(self, *, now: datetime | None = None) -> list[str]:
+        expired = await db_live_workers.list_expired_idle(now=now)
+        released: list[str] = []
+        for row in expired:
+            did = str(row["id"])
+            await self._release_handle(did, persist=True)
+            released.append(did)
+        return released
+
+    async def recover_orphaned_on_startup(self) -> int:
+        return await db_live_workers.recover_orphaned_on_startup()
+
+    async def on_task_ended(self, task_id: str) -> None:
+        dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+        for row in dispatches:
+            if row["state"] in ("starting", "working", "idle", "stopping") and not row.get("keep_open"):
+                await self._release_handle(str(row["id"]), persist=True, cleanup_worktree=True)
+            elif row.get("worktree_mode") == "worktree" and not row.get("keep_open"):
+                await self._cleanup_dispatch_worktree(row)
+
+    async def _cleanup_dispatch_worktree(self, row: Mapping[str, Any]) -> None:
+        if row.get("worktree_mode") != "worktree":
+            return
+        base_repo = row.get("workspace_id")
+        wt_path = row.get("work_dir")
+        if not base_repo or not wt_path:
+            return
+        await asyncio.to_thread(_remove_worktree_under, self._live_root(), str(base_repo), str(wt_path))
+
+    # --- Real runtime launcher (RFC 0001 compliant, uses registered worker/reviewer uses) ---
+
+    async def _resolve_settings(
+        self,
+        *,
+        role_kind: str,
+        project_id: str | None,
+        task_id: str,
+        profile_id: str | None,
+    ) -> agent_settings.AgentSettings:
+        is_review = role_kind == "review"
+        role = AgentType.REVIEWER if is_review else AgentType.WORKER
+        if profile_id:
+            row = await db_profile_registry.get_profile(profile_id)
+            if row is None:
+                raise OpError(ErrorCode.NOT_FOUND, f"unknown Agent Profile {profile_id!r}")
+        try:
+            settings = await agent_settings.load_agent_settings(
+                role,
+                project_id,
+                task_id=task_id,
+                profile_id=profile_id,
+                use_id="reviewer" if is_review else "worker",
+                wait=False,
+            )
+        except agent_settings.SettingsError as exc:
+            raise OpError(ErrorCode.INVALID, str(exc)) from None
+        if settings.profile_error:
+            raise OpError(ErrorCode.INVALID, settings.profile_error)
+        if settings.error:
+            raise OpError(ErrorCode.INVALID, settings.error)
+        return settings
+
+    async def _build_session(self, spec: WorkerSessionSpec) -> LiveChatSession:
+        if self._session_factory is not None:
+            created = self._session_factory(spec)
+            if asyncio.iscoroutine(created) or isinstance(created, Awaitable):
+                return await created  # type: ignore[return-value]
+            return created  # type: ignore[return-value]
+        settings = await self._resolve_settings(
+            role_kind=spec.role_kind,
+            project_id=spec.project_id,
+            task_id=spec.task_id,
+            profile_id=spec.profile_id,
+        )
+        library = EMPTY_LIBRARY
+        if self._room_ops is not None and spec.mcp_token:
+            library = await self._room_ops.library_with_server(
+                library,
+                self._runtime_root,
+                spec.mcp_token,
+                f"live-{spec.dispatch_id}",
+            )
+        is_review = spec.role_kind == "review"
+        try:
+            launch = Launch(
+                settings=settings,
+                library=library,
+                knowledge=EMPTY_KNOWLEDGE,
+                role=AgentType.REVIEWER if is_review else AgentType.WORKER,
+                access=Access.READ_ONLY if is_review else None,
+                use_id="reviewer" if is_review else "worker",
+            )
+            session_dir = await asyncio.to_thread(
+                _ensure_dir, self._safe_seat_path(spec.task_id, spec.seat_key, "session")
+            )
+            return build_live_session(
+                launch=launch,
+                work_dir=spec.work_dir,
+                prompt_file=spec.prompt_file,
+                label=f"live-{spec.task_id}-{_safe_slug(spec.seat_key)}",
+                signature=spec.prompt_signature,
+                resume_session_id=spec.resume_session_id,
+                session_dir=session_dir,
+            )
+        except RuntimeUnsupported as exc:
+            raise OpError(ErrorCode.UNAVAILABLE, str(exc)) from None
+
+    def _write_frozen_prompt(
+        self,
+        *,
+        task_id: str,
+        seat_key: str,
+        role_kind: str,
+        role_key: str,
+        role_charter: str,
+        owned_paths: Sequence[str],
+        worktree_mode: str,
+        overwrite: bool = False,
+    ) -> Path:
+        prompt_file = self._safe_seat_path(task_id, seat_key, "prompt.md")
+        prompt_file.parent.mkdir(parents=True, exist_ok=True)
+        if overwrite or not prompt_file.exists():
+            content = _render_system_prompt(
+                seat_key=seat_key,
+                role_kind=role_kind,
+                role_key=role_key,
+                role_charter=role_charter,
+                owned_paths=owned_paths,
+                worktree_mode=worktree_mode,
+            )
+            prompt_file.write_text(content, encoding="utf-8")
+        return prompt_file
+
+    # --- Task bootstrapping & review settings ---
+
+    async def effective_review_enabled(self, task_id: str) -> bool:
+        task = await db_live_workers.get_task_coordinator(task_id)
+        glob = await global_review_enabled()
+        return resolve_effective_review_enabled(task.get("review_enabled") if task else None, glob)
+
+    async def _ensure_employee_task(
+        self,
+        *,
+        task_id: str | None,
+        manager_id: str,
+        title: str | None,
+        project: str | None,
+        work_dir: str | None,
+        coordinator_session_key: str | None,
+    ) -> dict[str, Any]:
+        if task_id:
+            if TASK_THREAD.fullmatch(task_id) is None:
+                raise OpError(ErrorCode.INVALID, f"invalid task_id {task_id!r}")
+            existing = await db_tasks.get_task(task_id)
+            if existing is None:
+                raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
+            coord_key = coordinator_session_key or existing.get("coordinator_session_key") or task_key(task_id).text
+            if existing.get("coordinator_mode") != "employee" or not existing.get("coordinator_session_key"):
+                await db_live_workers.set_task_coordinator(
+                    task_id,
+                    coordinator_mode="employee",
+                    coordinator_session_key=coord_key,
+                )
+            if existing.get("status") in (db_tasks.READY, db_tasks.DRAFT, "pending"):
+                await db_tasks.update_task_status(task_id, "executing", notify=False)
+            refreshed = await db_tasks.get_task(task_id)
+            assert refreshed is not None
+            return refreshed
+
+        resolved_project = await self._resolve_or_create_project(project=project, work_dir=work_dir)
+        new_task_id = f"task-{uuid.uuid4().hex[:10]}"
+        coord_key = coordinator_session_key or task_key(new_task_id).text
+        effective_work_dir = work_dir or resolved_project.get("work_dir") or str(self._runtime_root)
+        if not await asyncio.to_thread(_is_existing_dir, effective_work_dir):
+            raise OpError(ErrorCode.INVALID_PATH, f"work_dir does not exist: {effective_work_dir}")
+        task_title = (title or "Live employee task").strip()[:160]
+        await db_tasks.create_task(
+            task_id=new_task_id,
+            project_id=str(resolved_project["id"]),
+            requirement=task_title,
+            work_dir=effective_work_dir,
+            status="executing",
+            title=task_title,
+            manager_id=manager_id,
+        )
+        await db_live_workers.set_task_coordinator(
+            new_task_id,
+            coordinator_mode="employee",
+            coordinator_session_key=coord_key,
+        )
+        created = await db_tasks.get_task(new_task_id)
+        assert created is not None
+        return created
+
+    async def _resolve_or_create_project(self, *, project: str | None, work_dir: str | None) -> dict[str, Any]:
+        if project:
+            by_id = await db_projects.get_project(project)
+            if by_id is not None:
+                return by_id
+            for row in await db_projects.list_projects():
+                if row.get("name") == project:
+                    return row
+            raise OpError(ErrorCode.NOT_FOUND, f"project {project!r} not found")
+        projects = await db_projects.list_projects()
+        if work_dir:
+            for row in projects:
+                if row.get("work_dir") == work_dir:
+                    return row
+        if projects:
+            return projects[0]
+        effective_dir = work_dir or str(self._runtime_root)
+        return await db_projects.create_project(name="default", work_dir=effective_dir)
+
+    # --- Core Pool Operations ---
+
+    async def start_workers(
+        self,
+        *,
+        task_id: str | None = None,
+        manager_id: str = DEFAULT_MANAGER_ID,
+        title: str | None = None,
+        project: str | None = None,
+        work_dir: str | None = None,
+        workers: Sequence[Mapping[str, Any]],
+        coordinator_session_key: str | None = None,
+        review_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        if not workers:
+            raise OpError(ErrorCode.INVALID, "workers must contain at least one worker spec")
+        if work_dir is not None and not await asyncio.to_thread(_is_existing_dir, work_dir):
+            raise OpError(ErrorCode.INVALID_PATH, f"work_dir does not exist: {work_dir}")
+        task = await self._ensure_employee_task(
+            task_id=task_id,
+            manager_id=manager_id,
+            title=title,
+            project=project,
+            work_dir=work_dir,
+            coordinator_session_key=coordinator_session_key,
+        )
+        tid = str(task["id"])
+        coord_key = str(task.get("coordinator_session_key") or task_key(tid).text)
+        task_work_dir = work_dir or str(task.get("work_dir") or self._runtime_root)
+        if not await asyncio.to_thread(_is_existing_dir, task_work_dir):
+            raise OpError(ErrorCode.INVALID_PATH, f"work_dir does not exist: {task_work_dir}")
+
+        if review_enabled is not None:
+            await db_live_workers.set_task_review_enabled(tid, bool(review_enabled))
+            task = {**task, "review_enabled": bool(review_enabled)}
+        glob_rev = await global_review_enabled()
+        eff_review = resolve_effective_review_enabled(task.get("review_enabled"), glob_rev)
+
+        existing_rows = await db_live_workers.list_dispatches(task_id=tid)
+        existing_by_seat = {str(r["seat_key"]): r for r in existing_rows}
+
+        normalized_specs: list[dict[str, Any]] = []
+        seen_seats: set[str] = set()
+        for idx, raw in enumerate(workers):
+            role_kind = str(raw.get("role_kind") or "work").strip().lower()
+            if role_kind not in ("work", "review"):
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].role_kind must be 'work' or 'review'")
+            role_key = str(raw.get("role_key") or ("reviewer" if role_kind == "review" else "worker")).strip() or "worker"
+            raw_seat = str(raw.get("seat_key") or "").strip()
+            raw_name = str(raw.get("name") or "").strip()
+            if raw_seat:
+                seat_key = validate_seat_key(raw_seat)
+            elif raw_name:
+                derived = raw_name if "@" in raw_name else f"{role_key}@{raw_name}"
+                seat_key = validate_seat_key(derived)
+            else:
+                seat_key = validate_seat_key(f"{role_key}@live-{idx + 1}")
+            if seat_key in seen_seats:
+                raise OpError(ErrorCode.CONFLICT, f"duplicate seat_key {seat_key!r} in start_workers batch")
+            seen_seats.add(seat_key)
+            spec_text = str(raw.get("spec") or "").strip()
+            if not spec_text:
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].spec must be non-empty")
+            worktree_mode = str(raw.get("worktree_mode") or "shared").strip().lower()
+            if worktree_mode not in ("shared", "worktree"):
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].worktree_mode must be 'shared' or 'worktree'")
+            review_mode = str(raw.get("review_mode") or "async").strip().lower()
+            if review_mode not in ("async", "on_demand"):
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].review_mode must be 'async' or 'on_demand'")
+            owned_paths = [_normalize_owned_path(p) for p in (raw.get("owned_paths") or ()) if str(p).strip()]
+            seat_base_dir = str(raw.get("work_dir") or task_work_dir)
+            if not await asyncio.to_thread(_is_existing_dir, seat_base_dir):
+                raise OpError(ErrorCode.INVALID_PATH, f"workers[{idx}].work_dir does not exist: {seat_base_dir}")
+            normalized_specs.append({
+                "seat_key": seat_key,
+                "role_kind": role_kind,
+                "role_key": role_key,
+                "role_charter": str(raw.get("role_charter") or "").strip(),
+                "title": str(raw.get("title") or raw_name or seat_key).strip(),
+                "spec": spec_text,
+                "profile_id": str(raw["profile_id"]).strip() if raw.get("profile_id") else None,
+                "worktree_mode": worktree_mode,
+                "work_dir": seat_base_dir,
+                "owned_paths": owned_paths,
+                "keep_open": bool(raw.get("keep_open", False)),
+                "review_mode": review_mode,
+                "reuse_existing": bool(raw.get("reuse_existing", True)),
+                "fresh_session": bool(raw.get("fresh_session", False)),
+            })
+
+        # Enforce shared owned_paths mutual exclusion across all concurrent shared work seats.
+        concurrent_shared: dict[str, Sequence[str]] = {}
+        for row in existing_rows:
+            if row["role_kind"] == "work" and row["worktree_mode"] == "shared" and row["state"] in ("starting", "working", "idle"):
+                concurrent_shared[str(row["seat_key"])] = list(row.get("owned_paths") or ())
+        for item in normalized_specs:
+            if item["role_kind"] == "work" and item["worktree_mode"] == "shared":
+                prev = existing_by_seat.get(item["seat_key"])
+                eff_paths = item["owned_paths"] or (list(prev.get("owned_paths") or ()) if prev else [])
+                item["owned_paths"] = eff_paths
+                concurrent_shared[item["seat_key"]] = eff_paths
+        _check_shared_owned_paths(list(concurrent_shared.items()))
+
+        results: list[dict[str, Any]] = []
+        for item in normalized_specs:
+            row, reused = await self._start_or_reuse_seat(
+                task=task,
+                manager_id=manager_id,
+                coordinator_session_key=coord_key,
+                item=item,
+                existing=existing_by_seat.get(item["seat_key"]),
+            )
+            results.append(serialize_worker(row, reused=reused))
+
+        has_review_seat = any(item["role_kind"] == "review" for item in normalized_specs) or any(
+            r["role_kind"] == "review" and r["state"] in ("starting", "working", "idle") for r in existing_rows
+        )
+        if eff_review and not has_review_seat:
+            rev_row = await self._ensure_shadow_reviewer(
+                task=task,
+                manager_id=manager_id,
+                coordinator_session_key=coord_key,
+                work_dir=task_work_dir,
+            )
+            results.append(serialize_worker(rev_row, reused=False))
+
+        return {
+            "task_id": tid,
+            "coordinator_session_key": coord_key,
+            "workers": results,
+        }
+
+    async def _ensure_shadow_reviewer(
+        self,
+        *,
+        task: Mapping[str, Any],
+        manager_id: str,
+        coordinator_session_key: str,
+        work_dir: str,
+        trigger_diff_review: bool = False,
+    ) -> dict[str, Any]:
+        tid = str(task["id"])
+        existing_reviewers = await db_live_workers.list_dispatches(task_id=tid, role_kind="review")
+        active = next((r for r in existing_reviewers if r["state"] in ("starting", "working", "idle")), None)
+        if active is not None:
+            if trigger_diff_review:
+                self._maybe_schedule_async_review_for_task(tid)
+            return active
+
+        seat_key = "reviewer@review"
+        existing = await db_live_workers.get_dispatch_by_seat(tid, seat_key)
+        dispatch_id = str(existing["id"]) if existing is not None else f"lw-{uuid.uuid4().hex[:12]}"
+        mcp_tools = ("looper_room_roster", "looper_room_post", "looper_room_inbox", "looper_room_read", "looper_worker_done")
+        charter = "Read-only asynchronous shadow reviewer monitoring incremental git diffs."
+        sig = compute_prompt_signature(
+            role_kind="review",
+            role_key="reviewer",
+            role_charter=charter,
+            owned_paths=(),
+            worktree_mode="shared",
+            mcp_tool_names=mcp_tools,
+        )
+        run_id = f"live-{dispatch_id}"
+        mcp_token: str | None = None
+        if self._room_ops is not None:
+            seat = Seat(
+                key=seat_key,
+                role="reviewer",
+                kind=MemberKind.REVIEW,
+                step_key=seat_key,
+                run=run_id,
+                work_dir=work_dir,
+            )
+            mcp_token = self._room_ops.issue(
+                tid,
+                seat,
+                room=True,
+                mode=RoomInput.PUSHED,
+                live_worker=True,
+            )
+        prompt_file = self._write_frozen_prompt(
+            task_id=tid,
+            seat_key=seat_key,
+            role_kind="review",
+            role_key="reviewer",
+            role_charter=charter,
+            owned_paths=(),
+            worktree_mode="shared",
+        )
+        resume_sid = (
+            str(existing["provider_session_id"])
+            if (existing is not None and existing.get("provider_session_id") and existing.get("prompt_signature") == sig)
+            else None
+        )
+        session = await self._build_session(
+            WorkerSessionSpec(
+                dispatch_id=dispatch_id,
+                task_id=tid,
+                seat_key=seat_key,
+                role_kind="review",
+                role_key="reviewer",
+                work_dir=work_dir,
+                prompt_file=prompt_file,
+                prompt_signature=sig,
+                profile_id=existing.get("profile_id") if existing else None,
+                project_id=str(task.get("project_id") or "") or None,
+                resume_session_id=resume_sid,
+                mcp_token=mcp_token,
+            )
+        )
+        ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
+        row = await db_live_workers.upsert_dispatch({
+            "id": dispatch_id,
+            "task_id": tid,
+            "manager_id": manager_id,
+            "coordinator_session_key": coordinator_session_key,
+            "seat_key": seat_key,
+            "role_kind": "review",
+            "role_key": "reviewer",
+            "role_charter": charter,
+            "title": "Async Reviewer",
+            "spec": "Standby read-only async shadow reviewer.",
+            "profile_id": existing.get("profile_id") if existing else None,
+            "worktree_mode": "shared",
+            "work_dir": work_dir,
+            "owned_paths": [],
+            "state": "idle",
+            "keep_open": False,
+            "transport_mode": session.transport_mode,
+            "prompt_signature": sig,
+            "provider_session_id": resume_sid,
+            "runtime_type": session.runtime_type,
+            "turn_count": int(existing.get("turn_count") or 0) if existing else 0,
+            "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if existing else 0,
+            "total_input_tokens": int(existing.get("total_input_tokens") or 0) if existing else 0,
+            "last_outcome": existing.get("last_outcome") if existing else None,
+            "last_summary": existing.get("last_summary") if existing else None,
+            "files_modified": [],
+            "review_mode": "async",
+            "review_verdict": "pending",
+            "last_reviewed_sha": existing.get("last_reviewed_sha") if existing else None,
+            "fast_fix_rounds": 0,
+            "idle_expires_at": datetime.now(timezone.utc) + timedelta(seconds=ttl),
+            "ended_at": None,
+        })
+        handle = _LiveHandle(
+            dispatch_id=dispatch_id,
+            task_id=tid,
+            manager_id=manager_id,
+            seat_key=seat_key,
+            role_kind="review",
+            role_key="reviewer",
+            session=session,
+            prompt_signature=sig,
+            run_id=run_id,
+            work_dir=work_dir,
+            keep_open=False,
+            state="idle",
+            last_idle_at=self._clock(),
+        )
+        handle.append_event("standby", "Async shadow reviewer ready")
+        self._handles[dispatch_id] = handle
+        self._by_seat[(tid, seat_key)] = dispatch_id
+        if trigger_diff_review:
+            self._maybe_schedule_async_review_for_task(tid)
+        return row
+
+    def _maybe_schedule_async_review_for_task(self, task_id: str) -> None:
+        expected_gen = self._review_generation.get(task_id, 0)
+
+        async def _trigger() -> None:
+            work_rows = await db_live_workers.list_dispatches(task_id=task_id, role_kind="work")
+            latest = next((w for w in reversed(work_rows) if w.get("files_modified") or w.get("turn_count")), None)
+            if latest is not None:
+                await self._dispatch_async_review_if_configured(
+                    task_id,
+                    str(latest["id"]),
+                    expected_gen=expected_gen,
+                )
+
+        task = asyncio.create_task(_trigger(), name=f"live-async-review-toggle:{task_id}")
+        bucket = self._review_tasks.setdefault(task_id, set())
+        bucket.add(task)
+        task.add_done_callback(lambda t: bucket.discard(t))
+
+    async def set_review(
+        self,
+        *,
+        enabled: bool,
+        task_id: str | None = None,
+        apply_globally: bool = False,
+    ) -> dict[str, Any]:
+        """Toggle async live reviewer On/Off per-task and/or globally at any time."""
+        want = bool(enabled)
+        if apply_globally or task_id is None:
+            await db_system_settings.put_settings({REVIEW_ENABLED_KEY: "true" if want else "false"})
+
+        glob_val = await global_review_enabled()
+        reviewer_dispatch_id: str | None = None
+        task_override: bool | None = None
+
+        if task_id is not None:
+            task = await db_live_workers.get_task_coordinator(task_id)
+            if task is None:
+                raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
+            await db_live_workers.set_task_review_enabled(task_id, want)
+            task_override = want
+            if not want:
+                # Bump review generation and cancel any in-flight async review scheduling tasks first
+                # so they cannot resurrect a reviewer.
+                self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
+                in_flight = self._review_tasks.pop(task_id, set())
+                for bg in list(in_flight):
+                    if not bg.done():
+                        bg.cancel()
+                if in_flight:
+                    await asyncio.gather(*in_flight, return_exceptions=True)
+                reviewers = await db_live_workers.list_dispatches(
+                    task_id=task_id,
+                    role_kind="review",
+                    states=("starting", "working", "idle", "stopping"),
+                )
+                for rev in reviewers:
+                    await self._release_handle(str(rev["id"]), persist=True)
+                self._signal_review_event(task_id)
+            else:
+                # Lazy provisioning: only eagerly attach shadow reviewer if work dispatches exist on this task.
+                work_dispatches = await db_live_workers.list_dispatches(task_id=task_id, role_kind="work")
+                if work_dispatches:
+                    coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+                    rev_row = await self._ensure_shadow_reviewer(
+                        task=task,
+                        manager_id=str(task.get("manager_id") or DEFAULT_MANAGER_ID),
+                        coordinator_session_key=coord_key,
+                        work_dir=str(task.get("work_dir") or self._runtime_root),
+                        trigger_diff_review=True,
+                    )
+                    reviewer_dispatch_id = str(rev_row["id"])
+
+        eff = resolve_effective_review_enabled(task_override, glob_val)
+        return {
+            "task_id": task_id,
+            "review_enabled": eff,
+            "global_review_enabled": glob_val,
+            "task_review_override": task_override,
+            "reviewer_dispatch_id": reviewer_dispatch_id,
+        }
+
+    async def _start_or_reuse_seat(
+        self,
+        *,
+        task: Mapping[str, Any],
+        manager_id: str,
+        coordinator_session_key: str,
+        item: Mapping[str, Any],
+        existing: Mapping[str, Any] | None,
+    ) -> tuple[dict[str, Any], bool]:
+        tid = str(task["id"])
+        seat_key = str(item["seat_key"])
+        fresh_session = bool(item["fresh_session"])
+        reuse_existing = bool(item["reuse_existing"]) and not fresh_session
+        mcp_tools = (
+            ("looper_room_roster", "looper_room_post", "looper_room_inbox", "looper_room_read", "looper_room_watch", "looper_worker_done")
+            if item["role_kind"] == "work"
+            else ("looper_room_roster", "looper_room_post", "looper_room_inbox", "looper_room_read", "looper_worker_done")
+        )
+        effective_charter = str(item["role_charter"] or ("" if fresh_session else (existing.get("role_charter") if existing else "") or ""))
+        sig = compute_prompt_signature(
+            role_kind=item["role_kind"],
+            role_key=item["role_key"],
+            role_charter=effective_charter,
+            owned_paths=item["owned_paths"],
+            worktree_mode=item["worktree_mode"],
+            mcp_tool_names=mcp_tools,
+        )
+
+        # Case 1: Live in-memory handle exists and caller wants reuse.
+        existing_id = self._by_seat.get((tid, seat_key))
+        handle = self._handles.get(existing_id) if existing_id else None
+        if handle is not None and reuse_existing:
+            async with handle.lock:
+                if handle.state == "idle":
+                    updated = await db_live_workers.update_dispatch(
+                        handle.dispatch_id,
+                        {"spec": item["spec"], "state": "working", "idle_expires_at": None, "keep_open": item["keep_open"]},
+                    )
+                    handle.keep_open = bool(item["keep_open"])
+                    handle.state = "working"
+                    self._launch_turn_locked(handle, str(item["spec"]))
+                    return updated or dict(existing or {}), True
+                if handle.state == "working":
+                    handle.keep_open = bool(item["keep_open"])
+                    if handle.session.can_steer:
+                        res = await handle.session.steer(str(item["spec"]))
+                        if res is DeliveryResult.ACCEPTED:
+                            handle.append_event("steer", str(item["spec"]), {"source": "start_workers_reuse"})
+                        else:
+                            handle.pending_prompts.append(str(item["spec"]))
+                    else:
+                        handle.pending_prompts.append(str(item["spec"]))
+                    updated = await db_live_workers.update_dispatch(
+                        handle.dispatch_id,
+                        {"spec": item["spec"], "keep_open": item["keep_open"]},
+                    )
+                    return updated or dict(existing or {}), True
+
+        if handle is not None:
+            await self._release_handle(handle.dispatch_id, persist=True)
+
+        # Case 2: Released row exists with matching prompt_signature & provider_session_id -> resume!
+        resume_session_id: str | None = None
+        reused = False
+        dispatch_id = str(existing["id"]) if existing is not None else f"lw-{uuid.uuid4().hex[:12]}"
+        if (
+            existing is not None
+            and reuse_existing
+            and existing.get("provider_session_id")
+            and (not existing.get("prompt_signature") or existing.get("prompt_signature") == sig)
+        ):
+            resume_session_id = str(existing["provider_session_id"])
+            sig = str(existing.get("prompt_signature") or sig)
+            reused = True
+
+        # Provision isolated git worktree if worktree_mode == 'worktree'.
+        base_work_dir = str(item["work_dir"])
+        effective_work_dir = base_work_dir
+        workspace_id: str | None = None
+        if item["worktree_mode"] == "worktree":
+            wt_dir = self._safe_seat_path(tid, seat_key, "worktree")
+            branch = f"looper/live-{tid}-{_safe_slug(seat_key)}"
+            await asyncio.to_thread(_git_add_worktree, base_work_dir, wt_dir, branch)
+            effective_work_dir = str(wt_dir)
+            workspace_id = base_work_dir
+
+        run_id = f"live-{dispatch_id}"
+        mcp_token: str | None = None
+        if self._room_ops is not None:
+            seat = Seat(
+                key=seat_key,
+                role=str(item["role_key"]),
+                kind=MemberKind.REVIEW if item["role_kind"] == "review" else MemberKind.WORK,
+                step_key=seat_key,
+                run=run_id,
+                work_dir=effective_work_dir,
+            )
+            mcp_token = self._room_ops.issue(
+                tid,
+                seat,
+                room=True,
+                mode=RoomInput.PUSHED,
+                live_worker=True,
+            )
+
+        prompt_file = self._write_frozen_prompt(
+            task_id=tid,
+            seat_key=seat_key,
+            role_kind=str(item["role_kind"]),
+            role_key=str(item["role_key"]),
+            role_charter=effective_charter,
+            owned_paths=item["owned_paths"],
+            worktree_mode=str(item["worktree_mode"]),
+            overwrite=fresh_session,
+        )
+        session = await self._build_session(
+            WorkerSessionSpec(
+                dispatch_id=dispatch_id,
+                task_id=tid,
+                seat_key=seat_key,
+                role_kind=str(item["role_kind"]),
+                role_key=str(item["role_key"]),
+                work_dir=effective_work_dir,
+                prompt_file=prompt_file,
+                prompt_signature=sig,
+                profile_id=item["profile_id"],
+                project_id=str(task.get("project_id") or "") or None,
+                resume_session_id=resume_session_id,
+                mcp_token=mcp_token,
+            )
+        )
+
+        row = await db_live_workers.upsert_dispatch({
+            "id": dispatch_id,
+            "task_id": tid,
+            "manager_id": manager_id,
+            "coordinator_session_key": coordinator_session_key,
+            "seat_key": seat_key,
+            "role_kind": item["role_kind"],
+            "role_key": item["role_key"],
+            "role_charter": effective_charter,
+            "title": item["title"],
+            "spec": item["spec"],
+            "profile_id": item["profile_id"],
+            "worktree_mode": item["worktree_mode"],
+            "work_dir": effective_work_dir,
+            "workspace_id": workspace_id,
+            "owned_paths": item["owned_paths"],
+            "state": "working",
+            "keep_open": bool(item["keep_open"]),
+            "transport_mode": session.transport_mode,
+            "prompt_signature": sig,
+            "provider_session_id": resume_session_id or (existing.get("provider_session_id") if (existing and reused) else None),
+            "runtime_type": session.runtime_type,
+            "turn_count": int(existing.get("turn_count") or 0) if (existing and reused) else 0,
+            "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if (existing and reused) else 0,
+            "total_input_tokens": int(existing.get("total_input_tokens") or 0) if (existing and reused) else 0,
+            "last_outcome": existing.get("last_outcome") if (existing and reused) else None,
+            "last_summary": existing.get("last_summary") if (existing and reused) else None,
+            "files_modified": list(existing.get("files_modified") or ()) if (existing and reused) else [],
+            "review_mode": item["review_mode"],
+            "review_verdict": (
+                existing.get("review_verdict")
+                if (existing and reused)
+                else ("pending" if item["role_kind"] == "review" else None)
+            ),
+            "last_reviewed_sha": existing.get("last_reviewed_sha") if (existing and reused) else None,
+            "fast_fix_rounds": int(existing.get("fast_fix_rounds") or 0) if (existing and reused) else 0,
+            "idle_expires_at": None,
+            "ended_at": None,
+        })
+
+        new_handle = _LiveHandle(
+            dispatch_id=dispatch_id,
+            task_id=tid,
+            manager_id=manager_id,
+            seat_key=seat_key,
+            role_kind=str(item["role_kind"]),
+            role_key=str(item["role_key"]),
+            session=session,
+            prompt_signature=sig,
+            run_id=run_id,
+            work_dir=effective_work_dir,
+            base_repo_dir=workspace_id,
+            worktree_mode=str(item["worktree_mode"]),
+            keep_open=bool(item["keep_open"]),
+            state="working",
+            last_idle_at=self._clock(),
+        )
+        new_handle.append_event(
+            "resumed" if reused else "started",
+            f"{seat_key} ({session.runtime_type}/{session.transport_mode})",
+            {"reused": reused, "prompt_signature": sig},
+        )
+        self._handles[dispatch_id] = new_handle
+        self._by_seat[(tid, seat_key)] = dispatch_id
+        async with new_handle.lock:
+            self._launch_turn_locked(new_handle, str(item["spec"]))
+        return row, reused
+
+    def _launch_turn_locked(self, handle: _LiveHandle, prompt: str) -> None:
+        handle.turn_seq += 1
+        seq = handle.turn_seq
+        handle.state = "working"
+        handle.turn_task = asyncio.create_task(
+            self._run_turn_loop(handle, prompt, seq),
+            name=f"live-worker-turn:{handle.task_id}:{handle.seat_key}:{seq}",
+        )
+
+    async def _run_turn_loop(self, handle: _LiveHandle, first_prompt: str, turn_seq: int) -> None:
+        del turn_seq
+        current_prompt: str | None = first_prompt
+        while current_prompt is not None:
+            handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
+
+            async def _on_event(event: dict[str, Any]) -> None:
+                etype = str(event.get("type") or "assistant")
+                text = ""
+                ev_kind = "assistant"
+                if etype == "assistant":
+                    msg = event.get("message")
+                    if isinstance(msg, Mapping):
+                        parts = []
+                        for b in msg.get("content") or ():
+                            if not isinstance(b, Mapping):
+                                continue
+                            if b.get("type") == "text" and b.get("text"):
+                                parts.append(str(b["text"]))
+                            elif b.get("type") == "tool_use":
+                                ev_kind = "tool"
+                                parts.append(str(b.get("name") or "tool"))
+                        text = "\n".join(parts)
+                elif etype == "result":
+                    ev_kind = "error" if event.get("is_error") else "done"
+                    text = str(event.get("result") or "")
+                elif etype in ("tool_use", "tool_result"):
+                    ev_kind = "tool"
+                elif etype == "error":
+                    ev_kind = "error"
+                    text = str(event.get("message") or "")
+                handle.append_event(ev_kind, text[:1000], {"subtype": event.get("subtype"), "raw_type": etype})
+
+            try:
+                result = await handle.session.run_turn(current_prompt, _on_event)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
+                result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
+
+            async with handle.lock:
+                if handle.dispatch_id not in self._handles or handle.state in ("stopping", "released"):
+                    return
+                existing = await db_live_workers.get_dispatch(handle.dispatch_id)
+                prev_turns = int((existing or {}).get("turn_count") or 0)
+                new_turn_count = prev_turns + 1
+                prev_cached = int((existing or {}).get("cached_input_tokens") or 0)
+                prev_total = int((existing or {}).get("total_input_tokens") or 0)
+                sid = result.session_id or handle.session.session_id or (existing or {}).get("provider_session_id")
+                summary = result.summary or (existing or {}).get("last_summary") or ""
+                files = result.files_modified or list((existing or {}).get("files_modified") or ())
+
+                if handle.pending_prompts:
+                    await db_live_workers.update_dispatch(
+                        handle.dispatch_id,
+                        {
+                            "provider_session_id": sid,
+                            "turn_count": new_turn_count,
+                            "cached_input_tokens": prev_cached + int(result.cached_input_tokens or 0),
+                            "total_input_tokens": prev_total + int(result.total_input_tokens or 0),
+                            "last_outcome": result.outcome,
+                            "last_summary": summary,
+                            "files_modified": files,
+                            "state": "working",
+                        },
+                    )
+                    handle.turn_seq += 1
+                    current_prompt = handle.pending_prompts.popleft()
+                    continue
+
+                ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
+                idle_expires_at = None if handle.keep_open else (datetime.now(timezone.utc) + timedelta(seconds=ttl))
+                next_state = "failed" if (result.outcome == "failed" and not result.interrupted and result.error) else "idle"
+                handle.state = next_state
+                handle.last_idle_at = self._clock()
+                handle.append_event(
+                    "error" if next_state == "failed" else "done",
+                    summary[:500],
+                    {"stage": "turn_finished", "outcome": result.outcome, "interrupted": result.interrupted, "state": next_state},
+                )
+                await db_live_workers.update_dispatch(
+                    handle.dispatch_id,
+                    {
+                        "provider_session_id": sid,
+                        "turn_count": new_turn_count,
+                        "cached_input_tokens": prev_cached + int(result.cached_input_tokens or 0),
+                        "total_input_tokens": prev_total + int(result.total_input_tokens or 0),
+                        "last_outcome": result.outcome,
+                        "last_summary": summary,
+                        "files_modified": files,
+                        "state": next_state,
+                        "idle_expires_at": idle_expires_at if next_state == "idle" else None,
+                        "ended_at": datetime.now(timezone.utc) if next_state == "failed" else None,
+                    },
+                )
+                current_prompt = None
+
+            if handle.role_kind == "review":
+                self._signal_review_event(handle.task_id)
+            elif handle.role_kind == "work" and result.outcome == "succeeded" and not result.interrupted:
+                self._maybe_schedule_async_review(handle.task_id, handle.dispatch_id, turn_count=new_turn_count)
+
+            if next_state == "failed":
+                await self._release_handle(handle.dispatch_id, persist=False)
+            else:
+                await self._enforce_idle_lru(exclude_dispatch_id=handle.dispatch_id)
+
+    async def _enforce_idle_lru(self, *, exclude_dispatch_id: str | None = None) -> None:
+        cap = self._max_idle_override if self._max_idle_override is not None else await max_idle_total()
+        idle_handles = [h for h in self._handles.values() if h.state == "idle"]
+        if len(idle_handles) <= cap:
+            return
+        candidates = sorted(
+            (h for h in idle_handles if not h.keep_open and h.dispatch_id != exclude_dispatch_id),
+            key=lambda h: h.last_idle_at,
+        )
+        over = len(idle_handles) - cap
+        for victim in candidates[:over]:
+            logger.info("evicting LRU idle live worker %s (%s)", victim.dispatch_id, victim.seat_key)
+            await self._release_handle(victim.dispatch_id, persist=True)
+
+    async def _release_handle(
+        self,
+        dispatch_id: str,
+        *,
+        persist: bool = True,
+        cleanup_worktree: bool = False,
+    ) -> dict[str, Any] | None:
+        handle = self._handles.pop(dispatch_id, None)
+        if handle is not None:
+            self._archived_events[dispatch_id] = handle.events
+            self._archived_events.move_to_end(dispatch_id)
+            while len(self._archived_events) > 64:
+                self._archived_events.popitem(last=False)
+            handle.state = "released"
+            handle.pending_prompts.clear()
+            if self._by_seat.get((handle.task_id, handle.seat_key)) == dispatch_id:
+                self._by_seat.pop((handle.task_id, handle.seat_key), None)
+            if handle.turn_task is not None and not handle.turn_task.done() and handle.turn_task is not asyncio.current_task():
+                handle.turn_task.cancel()
+                await asyncio.gather(handle.turn_task, return_exceptions=True)
+            try:
+                await handle.session.stop()
+            except Exception:
+                logger.debug("error stopping live worker session %s", dispatch_id, exc_info=True)
+            if self._room_ops is not None:
+                self._room_ops.revoke_run(handle.run_id)
+            if cleanup_worktree and handle.worktree_mode == "worktree" and handle.base_repo_dir:
+                await asyncio.to_thread(
+                    _remove_worktree_under, self._live_root(), handle.base_repo_dir, handle.work_dir
+                )
+        if persist:
+            row = await db_live_workers.update_dispatch(
+                dispatch_id,
+                {"state": "released", "idle_expires_at": None, "ended_at": datetime.now(timezone.utc)},
+            )
+            if cleanup_worktree and row is not None and handle is None:
+                await self._cleanup_dispatch_worktree(row)
+            return row
+        return await db_live_workers.get_dispatch(dispatch_id)
+
+    # --- List / Read / Send / Stop ---
+
+    async def list_workers(self, task_id: str) -> dict[str, Any]:
+        task = await db_live_workers.get_task_coordinator(task_id)
+        if task is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
+        rows = await db_live_workers.list_dispatches(task_id=task_id)
+        glob_rev = await global_review_enabled()
+        task_override = task.get("review_enabled")
+        eff_rev = resolve_effective_review_enabled(task_override, glob_rev)
+        return {
+            "task_id": task_id,
+            "coordinator_mode": str(task.get("coordinator_mode") or DEFAULT_COORDINATOR_MODE),
+            "coordinator_session_key": task.get("coordinator_session_key"),
+            "review_enabled": eff_rev,
+            "global_review_enabled": glob_rev,
+            "task_review_override": task_override,
+            "workers": [serialize_worker(row) for row in rows],
+        }
+
+    async def read_worker(self, dispatch_id: str, *, limit: int = 50) -> dict[str, Any]:
+        row = await db_live_workers.get_dispatch(dispatch_id)
+        if row is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found")
+        capped = max(1, min(int(limit or 50), EVENT_RING_SIZE))
+        handle = self._handles.get(dispatch_id)
+        ring = handle.events if handle is not None else self._archived_events.get(dispatch_id)
+        events = list(ring)[-capped:] if ring is not None else []
+        room_messages: list[dict[str, Any]] = []
+        try:
+            msgs = await db_room.messages(str(row["task_id"]), limit=min(capped, 50), newest_first=True)
+            seat_key = str(row["seat_key"])
+            role_key = str(row.get("role_key") or "")
+            for msg in reversed(msgs):
+                sender = str(msg.get("sender_seat") or "")
+                audience = list(msg.get("audience") or ())
+                if sender == seat_key or bool(msg.get("audience_all")) or seat_key in audience or (role_key and role_key in audience):
+                    room_messages.append({
+                        "id": int(msg["id"]),
+                        "sender_seat": sender,
+                        "kind": str(msg.get("kind") or "info"),
+                        "body": str(msg.get("body") or ""),
+                        "created_at": _stamp(msg.get("created_at")) or "",
+                    })
+        except Exception:
+            logger.debug("could not read room messages for live worker %s", dispatch_id, exc_info=True)
+        return {
+            "worker": serialize_worker(row),
+            "events": events,
+            "room_messages": room_messages,
+        }
+
+    async def _resolve_targets(self, task_id: str, to: str) -> list[dict[str, Any]]:
+        rows = await db_live_workers.list_dispatches(task_id=task_id)
+        target = to.strip()
+        if not target:
+            raise OpError(ErrorCode.INVALID, "to must be non-empty")
+        if target == "@all":
+            return [r for r in rows if r["state"] in ("starting", "working", "idle")]
+        if target == "@idle":
+            return [r for r in rows if r["state"] == "idle"]
+        if target.startswith("@"):
+            role = target[1:]
+            return [
+                r for r in rows
+                if r["state"] in ("starting", "working", "idle")
+                and (r["role_key"] == role or r["role_kind"] == role)
+            ]
+        for row in rows:
+            if row["id"] == target or row["seat_key"] == target:
+                return [row]
+        return []
+
+    async def send_to_worker(
+        self,
+        *,
+        task_id: str,
+        to: str,
+        body: str,
+        kind: str = "instruct",
+        delivery: str = "steer",
+        interrupt: bool = False,
+        keep_open: bool | None = None,
+    ) -> dict[str, Any]:
+        text = body.strip()
+        if not text:
+            raise OpError(ErrorCode.INVALID, "body must be non-empty")
+        if delivery == "interrupt":
+            interrupt = True
+        targets = await self._resolve_targets(task_id, to)
+        if not targets:
+            raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
+
+        formatted = f"[{kind.upper()}] {text}" if kind and kind != "instruct" else text
+        matched_ids: list[str] = []
+        delivery_modes: list[str] = []
+        interrupt_statuses: list[str] = []
+        self._message_seq += 1
+        message_id = self._message_seq
+
+        for row in targets:
+            did = str(row["id"])
+            matched_ids.append(did)
+            if keep_open is not None:
+                await db_live_workers.update_dispatch(did, {"keep_open": bool(keep_open)})
+            handle = self._handles.get(did)
+            if handle is not None:
+                async with handle.lock:
+                    if keep_open is not None:
+                        handle.keep_open = bool(keep_open)
+
+                    if handle.state == "idle":
+                        await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
+                        ev_kind = "room" if kind == "room" else "turn_start"
+                        handle.append_event(ev_kind, formatted[:500], {"kind": kind, "message_id": message_id})
+                        self._launch_turn_locked(handle, formatted)
+                        delivery_modes.append("dispatched_idle")
+                        interrupt_statuses.append("dispatched_idle")
+                        continue
+
+                    if handle.state == "working":
+                        if interrupt:
+                            expected_seq = handle.turn_seq
+                            handle.pending_prompts.append(formatted)
+                            interrupted = await handle.session.interrupt() if handle.turn_seq == expected_seq else False
+                            handle.append_event("interrupt", formatted[:500], {"interrupted": interrupted, "message_id": message_id})
+                            mode = "interrupted" if interrupted else "queued_after_turn"
+                            delivery_modes.append(mode)
+                            interrupt_statuses.append(mode)
+                            continue
+
+                        if delivery == "steer" and handle.session.can_steer:
+                            res = await handle.session.steer(formatted)
+                            if res is DeliveryResult.ACCEPTED:
+                                handle.append_event("steer", formatted[:500], {"kind": kind, "message_id": message_id})
+                                delivery_modes.append("steered")
+                                interrupt_statuses.append("steered")
+                                continue
+                            handle.pending_prompts.append(formatted)
+                            handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
+                            delivery_modes.append("queued_after_turn")
+                            interrupt_statuses.append("queued_after_turn")
+                            continue
+
+                        if delivery == "steer" and handle.session.transport_mode == "duplex_chat":
+                            expected_seq = handle.turn_seq
+                            handle.pending_prompts.append(formatted)
+                            interrupted = await handle.session.interrupt() if handle.turn_seq == expected_seq else False
+                            handle.append_event("interrupt", formatted[:500], {"stage": "soft_preempt", "interrupted": interrupted, "message_id": message_id})
+                            delivery_modes.append("soft_preempted" if interrupted else "queued_after_turn")
+                            interrupt_statuses.append("interrupted" if interrupted else "queued_after_turn")
+                            continue
+
+                        handle.pending_prompts.append(formatted)
+                        handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
+                        delivery_modes.append("queued_after_turn")
+                        interrupt_statuses.append("queued_after_turn")
+                        continue
+
+            # Released or cold row: resume with stored provider_session_id!
+            task = await db_tasks.get_task(task_id)
+            if task is None:
+                raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
+            item = {
+                "seat_key": row["seat_key"],
+                "role_kind": row["role_kind"],
+                "role_key": row["role_key"],
+                "role_charter": row.get("role_charter") or "",
+                "title": row.get("title") or row["seat_key"],
+                "spec": formatted,
+                "profile_id": row.get("profile_id"),
+                "worktree_mode": row.get("worktree_mode") or "shared",
+                "work_dir": row.get("workspace_id") or row["work_dir"],
+                "owned_paths": list(row.get("owned_paths") or ()),
+                "keep_open": bool(row.get("keep_open") if keep_open is None else keep_open),
+                "review_mode": row.get("review_mode") or "async",
+                "reuse_existing": True,
+                "fresh_session": False,
+            }
+            await self._start_or_reuse_seat(
+                task=task,
+                manager_id=str(row["manager_id"]),
+                coordinator_session_key=str(row["coordinator_session_key"]),
+                item=item,
+                existing=row,
+            )
+            delivery_modes.append("resumed")
+            interrupt_statuses.append("resumed")
+
+        return {
+            "task_id": task_id,
+            "to": to,
+            "matched_dispatches": matched_ids,
+            "delivery_mode": delivery_modes[0] if len(set(delivery_modes)) == 1 else "mixed",
+            "interrupt_status": interrupt_statuses[0] if len(set(interrupt_statuses)) == 1 else "mixed",
+            "message_id": message_id,
+        }
+
+    async def stop_workers(
+        self,
+        *,
+        task_id: str,
+        dispatch_id: str | None = None,
+        action: str = "release",
+    ) -> dict[str, Any]:
+        if action not in ("interrupt", "release", "kill"):
+            raise OpError(ErrorCode.INVALID, "action must be 'interrupt', 'release', or 'kill'")
+        if dispatch_id:
+            row = await db_live_workers.get_dispatch(dispatch_id)
+            if row is None or str(row["task_id"]) != task_id:
+                raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found in task {task_id!r}")
+            targets = [row]
+        else:
+            targets = await db_live_workers.list_dispatches(
+                task_id=task_id,
+                states=("starting", "working", "idle", "stopping"),
+            )
+
+        stopped: list[dict[str, Any]] = []
+        for row in targets:
+            did = str(row["id"])
+            seat = str(row["seat_key"])
+            handle = self._handles.get(did)
+            if action == "interrupt":
+                if handle is not None:
+                    async with handle.lock:
+                        if handle.state == "working":
+                            await handle.session.interrupt()
+                            handle.append_event("interrupt", "interrupted by stop_workers")
+                refreshed = await db_live_workers.get_dispatch(did)
+                stopped.append({"dispatch_id": did, "seat_key": seat, "state": str((refreshed or row)["state"])})
+            else:
+                updated = await self._release_handle(did, persist=True, cleanup_worktree=(action == "kill"))
+                stopped.append({"dispatch_id": did, "seat_key": seat, "state": str((updated or {}).get("state") or "released")})
+
+        return {"task_id": task_id, "stopped": stopped}
+
+    # --- Optional + Async Non-Blocking Live Reviewer & Finish-Only Convergence ---
+
+    def _signal_review_event(self, task_id: str) -> None:
+        ev = self._review_events.get(task_id)
+        if ev is not None:
+            ev.set()
+
+    def _maybe_schedule_async_review(self, task_id: str, work_dispatch_id: str, *, turn_count: int | None = None) -> None:
+        if turn_count is not None:
+            dedup_key = (work_dispatch_id, turn_count)
+            if dedup_key in self._scheduled_reviews:
+                return
+            self._scheduled_reviews.add(dedup_key)
+            if len(self._scheduled_reviews) > 1024:
+                self._scheduled_reviews.clear()
+        expected_gen = self._review_generation.get(task_id, 0)
+        task = asyncio.create_task(
+            self._dispatch_async_review_if_configured(task_id, work_dispatch_id, expected_gen=expected_gen),
+            name=f"live-async-review:{task_id}:{work_dispatch_id}",
+        )
+        bucket = self._review_tasks.setdefault(task_id, set())
+        bucket.add(task)
+        task.add_done_callback(lambda t: bucket.discard(t))
+
+    async def _dispatch_async_review_if_configured(
+        self,
+        task_id: str,
+        work_dispatch_id: str,
+        *,
+        expected_gen: int | None = None,
+    ) -> None:
+        if expected_gen is not None and self._review_generation.get(task_id, 0) != expected_gen:
+            return
+        task = await db_live_workers.get_task_coordinator(task_id)
+        if task is not None and task.get("review_enabled") is False:
+            return
+        reviewers = await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
+        async_reviewers = [r for r in reviewers if r.get("review_mode") == "async" and r.get("state") not in ("failed", "released")]
+        if not async_reviewers:
+            return
+        work_row = await db_live_workers.get_dispatch(work_dispatch_id)
+        if work_row is None:
+            return
+        for rev in async_reviewers:
+            rev_id = str(rev["id"])
+            diff_text, head_sha = await asyncio.to_thread(
+                _git_incremental_diff,
+                str(work_row["work_dir"]),
+                rev.get("last_reviewed_sha"),
+            )
+            # Re-check generation, review_enabled, and reviewer state AFTER blocking diff I/O so stale
+            # schedules never overwrite a newer approval or resurrect a toggled-off reviewer.
+            if expected_gen is not None and self._review_generation.get(task_id, 0) != expected_gen:
+                return
+            refreshed_task = await db_live_workers.get_task_coordinator(task_id)
+            if refreshed_task is not None and refreshed_task.get("review_enabled") is False:
+                return
+            refreshed_rev = await db_live_workers.get_dispatch(rev_id)
+            if refreshed_rev is None or refreshed_rev["state"] in ("failed", "released"):
+                continue
+            await db_live_workers.update_dispatch(rev_id, {"review_verdict": "pending"})
+            prompt_lines = [
+                f"[ASYNC DELTA REVIEW] Work seat `{work_row['seat_key']}` reported progress.",
+                f"Summary: {work_row.get('last_summary') or '(no summary)'}",
+            ]
+            if work_row.get("files_modified"):
+                prompt_lines.append("Files modified: " + ", ".join(work_row["files_modified"]))
+            if head_sha:
+                prompt_lines.append(f"Current HEAD: {head_sha}")
+            if diff_text:
+                prompt_lines.extend(["", "Incremental diff:", "```diff", diff_text, "```"])
+            prompt_lines.append(
+                f"Call looper_worker_done(verdict='approved'|'changes_requested', target_seat='{work_row['seat_key']}', "
+                f"reviewed_sha='{head_sha or ''}', summary=...) when done."
+            )
+            try:
+                await self.send_to_worker(
+                    task_id=task_id,
+                    to=rev_id,
+                    body="\n".join(prompt_lines),
+                    kind="review",
+                    delivery="steer",
+                )
+            except Exception:
+                logger.warning("task %s: failed to dispatch async review to %s", task_id, rev["seat_key"], exc_info=True)
+
+    async def record_worker_done(
+        self,
+        *,
+        task_id: str,
+        seat_key: str,
+        outcome: str = "succeeded",
+        summary: str = "",
+        files_modified: Sequence[str] = (),
+        verdict: str | None = None,
+        reviewed_sha: str | None = None,
+        target_seat: str | None = None,
+    ) -> dict[str, Any]:
+        row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
+        if row is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"live worker seat {seat_key!r} not found in task {task_id!r}")
+        did = str(row["id"])
+        files = [str(f).strip() for f in files_modified if str(f).strip()]
+        updates: dict[str, Any] = {
+            "last_outcome": "failed" if outcome == "failed" else "succeeded",
+            "last_summary": summary,
+        }
+        if files:
+            updates["files_modified"] = files
+
+        handle = self._handles.get(did)
+        if handle is not None:
+            handle.append_event("done", summary[:500], {"stage": "worker_done", "outcome": outcome, "verdict": verdict})
+
+        result_extra: dict[str, Any] = {}
+        if row["role_kind"] == "review":
+            clean_reviewed_sha: str | None = None
+            if reviewed_sha is not None and str(reviewed_sha).strip():
+                cand = str(reviewed_sha).strip()
+                if _GIT_SHA_RE.fullmatch(cand) is None:
+                    raise OpError(
+                        ErrorCode.INVALID,
+                        f"reviewed_sha must be a 4-64 character hex git commit SHA (got {reviewed_sha!r})",
+                    )
+                clean_reviewed_sha = cand
+            eff_verdict = verdict if verdict in ("approved", "changes_requested") else (
+                "approved" if outcome == "succeeded" else "changes_requested"
+            )
+            updates["review_verdict"] = eff_verdict
+            if eff_verdict == "approved":
+                # Supersede any stale async review tasks queued before this explicit approval.
+                self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
+                sha = clean_reviewed_sha or await asyncio.to_thread(_git_head_sha, str(row["work_dir"]))
+                if sha:
+                    updates["last_reviewed_sha"] = sha
+                updates["fast_fix_rounds"] = 0
+                updated = await db_live_workers.update_dispatch(did, updates)
+                self._signal_review_event(task_id)
+                result_extra["review_verdict"] = "approved"
+            else:
+                rounds = int(row.get("fast_fix_rounds") or 0)
+                if rounds < MAX_FAST_FIX_ROUNDS:
+                    updates["fast_fix_rounds"] = rounds + 1
+                    updated = await db_live_workers.update_dispatch(did, updates)
+                    self._signal_review_event(task_id)
+                    work_target = await self._pick_work_target(task_id, target_seat)
+                    if work_target is not None:
+                        fast_fix_body = (
+                            f"[REVIEW FAST-FIX round {rounds + 1}/{MAX_FAST_FIX_ROUNDS} from {seat_key}]\n"
+                            f"{summary or 'Changes requested by reviewer.'}"
+                        )
+                        send_res = await self.send_to_worker(
+                            task_id=task_id,
+                            to=str(work_target["id"]),
+                            body=fast_fix_body,
+                            kind="fast_fix",
+                            delivery="steer",
+                        )
+                        result_extra["fast_fix_dispatched"] = True
+                        result_extra["fast_fix_round"] = rounds + 1
+                        result_extra["fast_fix_target"] = work_target["seat_key"]
+                        result_extra["fast_fix_delivery"] = send_res["delivery_mode"]
+                else:
+                    updated = await db_live_workers.update_dispatch(did, updates)
+                    self._signal_review_event(task_id)
+                    woke = await self.wake_coordinator(
+                        task_id,
+                        reason="review_escalation",
+                        summary=(
+                            f"Reviewer {seat_key} requested changes after {rounds} fast-fix rounds "
+                            f"(circuit breaker reached): {summary}"
+                        ),
+                    )
+                    result_extra["escalated_to_coordinator"] = True
+                    result_extra["coordinator_woken"] = woke
+        else:
+            updated = await db_live_workers.update_dispatch(did, updates)
+            if outcome == "succeeded":
+                turn_no = int((updated or row).get("turn_count") or 0)
+                # When called mid-turn (handle.state == "working"), DB turn_count has not yet been
+                # incremented by _run_turn_loop, which will record turn_no + 1 upon turn completion.
+                effective_turn = (turn_no + 1) if (handle is not None and handle.state == "working") else turn_no
+                self._maybe_schedule_async_review(task_id, did, turn_count=effective_turn)
+                result_extra["async_review_triggered"] = True
+
+        return {
+            "task_id": task_id,
+            "dispatch_id": did,
+            "seat_key": seat_key,
+            "recorded": True,
+            "worker": serialize_worker(updated or row),
+            **result_extra,
+        }
+
+    async def _pick_work_target(self, task_id: str, target_seat: str | None) -> dict[str, Any] | None:
+        if target_seat:
+            exact = await db_live_workers.get_dispatch_by_seat(task_id, target_seat)
+            if exact is not None and exact["role_kind"] == "work":
+                return exact
+        workers = await db_live_workers.list_dispatches(task_id=task_id, role_kind="work")
+        if not workers:
+            return None
+        active = [w for w in workers if w["state"] in ("working", "idle", "starting")]
+        pool = active or workers
+        return sorted(pool, key=lambda r: str(r.get("updated_at") or ""), reverse=True)[0]
+
+    async def finish_task(
+        self,
+        *,
+        task_id: str,
+        status: str,
+        summary: str,
+        release_workers: bool = True,
+        skip_pending_review: bool = False,
+        convergence_timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        if status not in ("completed", "failed"):
+            raise OpError(ErrorCode.INVALID, "status must be 'completed' or 'failed'")
+        task = await db_live_workers.get_task_coordinator(task_id)
+        if task is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
+
+        if status == "completed" and not skip_pending_review:
+            if task.get("review_enabled") is not False:
+                active_reviewers = [
+                    r for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
+                    if r.get("state") != "released"
+                ]
+            else:
+                active_reviewers = []
+
+            if active_reviewers:
+                timeout = self._convergence_timeout_sec if convergence_timeout_sec is None else convergence_timeout_sec
+                pending_bg = list(self._review_tasks.get(task_id) or ())
+                if pending_bg:
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(min(timeout, 5.0)):
+                            await asyncio.gather(*pending_bg, return_exceptions=True)
+
+                ev = self._review_events.setdefault(task_id, asyncio.Event())
+                deadline = self._clock() + timeout
+                while self._clock() < deadline:
+                    ev.clear()
+                    current_revs = [
+                        r for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
+                        if r.get("state") != "released"
+                    ]
+                    working_revs = [
+                        r for r in current_revs
+                        if r["state"] == "working" and r.get("review_verdict") not in ("approved", "changes_requested")
+                    ]
+                    if not working_revs or timeout <= 0:
+                        break
+                    rem = max(0.01, min(0.25, deadline - self._clock()))
+                    wait_task = asyncio.create_task(ev.wait())
+                    watch_tasks: set[asyncio.Task[Any]] = {wait_task}
+                    for wr in working_revs:
+                        h = self._handles.get(str(wr["id"]))
+                        if h is not None and h.turn_task is not None and not h.turn_task.done():
+                            watch_tasks.add(h.turn_task)
+                    try:
+                        done, _ = await asyncio.wait(watch_tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+                        for d in done:
+                            with contextlib.suppress(Exception):
+                                d.result()
+                    finally:
+                        if not wait_task.done():
+                            wait_task.cancel()
+                            await asyncio.gather(wait_task, return_exceptions=True)
+
+                final_revs = [
+                    r for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
+                    if r.get("state") != "released"
+                ]
+                for rev in final_revs:
+                    verdict = rev.get("review_verdict") or "pending"
+                    head_sha = await asyncio.to_thread(_git_head_sha, str(rev["work_dir"]))
+                    tail_unreviewed = bool(
+                        verdict == "approved"
+                        and rev.get("last_reviewed_sha")
+                        and head_sha
+                        and rev.get("last_reviewed_sha") != head_sha
+                    )
+                    if verdict != "approved" or tail_unreviewed:
+                        return {
+                            "task_id": task_id,
+                            "status": "review_pending",
+                            "finish_blocked_by_review": True,
+                            "review_verdict": "pending" if tail_unreviewed else verdict,
+                            "reviewer_seat": rev["seat_key"],
+                            "summary": rev.get("last_summary") or "Async review has not approved HEAD yet.",
+                        }
+
+        await db_tasks.update_task_status(task_id, status, result_summary=summary, notify=False)
+        released_ids: list[str] = []
+        if release_workers:
+            all_rows = await db_live_workers.list_dispatches(task_id=task_id)
+            for row in all_rows:
+                if row.get("keep_open"):
+                    continue
+                if row["state"] in ("starting", "working", "idle", "stopping"):
+                    await self._release_handle(str(row["id"]), persist=True, cleanup_worktree=True)
+                    released_ids.append(str(row["id"]))
+                elif row.get("worktree_mode") == "worktree":
+                    await self._cleanup_dispatch_worktree(row)
+        self._review_events.pop(task_id, None)
+        await db_tasks._task_ended(task_id)
+        return {
+            "task_id": task_id,
+            "status": status,
+            "summary": summary,
+            "finish_blocked_by_review": False,
+            "released_workers": released_ids,
+        }
+
+    # --- RoomService & Coordinator Integration ---
+
+    async def room_members(self, task_id: str) -> list[Member]:
+        """Expose live worker seats as ``room.Member`` entries for ``RoomService``."""
+        rows = await db_live_workers.list_dispatches(task_id=task_id)
+        members: list[Member] = []
+        for row in rows:
+            state = str(row["state"])
+            presence = Presence.ONLINE if state in ("starting", "working", "idle") else Presence.OFFLINE
+            kind = MemberKind.REVIEW if row["role_kind"] == "review" else MemberKind.WORK
+            members.append(
+                Member(
+                    seat=str(row["seat_key"]),
+                    role=str(row.get("role_key") or "worker"),
+                    kind=kind,
+                    step_key=str(row["seat_key"]),
+                    step_status=state,
+                    presence=presence,
+                    run=f"live-{row['id']}" if presence is Presence.ONLINE else None,
+                    since=row.get("updated_at"),
+                )
+            )
+        return members
+
+    async def remind_seat(
+        self,
+        task_id: str,
+        seat_key: str,
+        *,
+        run_id: str | None = None,
+        body: str | None = None,
+    ) -> bool:
+        """0ms direct steer/wake when a peer posts a room message to this live seat."""
+        del run_id
+        did = self._by_seat.get((task_id, seat_key))
+        if did is None:
+            row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
+            if row is None or row["state"] == "failed":
+                return False
+            did = str(row["id"])
+        msg = body or "New room message waiting in your inbox; read with looper_room_inbox."
+        try:
+            await self.send_to_worker(task_id=task_id, to=did, body=msg, kind="room", delivery="steer")
+            return True
+        except Exception:
+            logger.debug("remind_seat failed for %s/%s", task_id, seat_key, exc_info=True)
+            return False
+
+    async def wake_coordinator(
+        self,
+        task_id: str,
+        *,
+        reason: str = "room",
+        summary: str = "",
+    ) -> bool:
+        """Wake the Digital Employee's ``task:web:<task_id>`` session directly without touching ``main``."""
+        if self._bus is None:
+            return False
+        task = await db_live_workers.get_task_coordinator(task_id)
+        if task is None or task.get("coordinator_mode") != "employee":
+            return False
+        manager_id = str(task.get("manager_id") or DEFAULT_MANAGER_ID)
+        coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+        text = f"[LIVE WORKER WAKE ({reason}) — Task {task_id}]\n{summary or 'Check live worker status or room updates.'}"
+        envelope = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"),
+            target=manager_address(manager_id),
+            message_type=MessageType.USER_MESSAGE,
+            payload={
+                "text": text,
+                "channel_context": {"session_id": coord_key, "task_id": task_id},
+            },
+            metadata={
+                "origin_channel_id": "channel-web",
+                "target_session_key": coord_key,
+                "live_worker_wake": {"task_id": task_id, "reason": reason},
+            },
+        )
+        await self._bus.publish(envelope)
+        return True

@@ -110,6 +110,10 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_attention_ack": INSIDE, "looper_attention_undo": INSIDE,
     "looper_attention_list": INSIDE,  # reads Looper's own needs-you summary; no text other people wrote
     "looper_delegate": INSIDE,  # typed peer Digital Employee handoff inside Looper
+    # Duplex live worker coordination and completion stay inside Looper.
+    "looper_worker_start": INSIDE, "looper_worker_send": INSIDE, "looper_worker_list": INSIDE,
+    "looper_worker_read": INSIDE, "looper_worker_stop": INSIDE, "looper_task_finish": INSIDE,
+    "looper_worker_done": INSIDE,
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE,
     # Reminder writes affect delivery only to the operator's own direct chat.

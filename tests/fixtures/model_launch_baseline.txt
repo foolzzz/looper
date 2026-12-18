@@ -34,6 +34,7 @@ looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,proce
 looper/agents/extraction.py	execute.run	0	model_call.call	processor.extraction,processor.intent_recognition
 looper/agents/intent_recognition.py	IntentRecognitions._run.run	0	model_call.call	processor.intent_recognition
 looper/agents/leads_check.py	check	0	model_call.call	leads_check
+looper/agents/live_workers.py	LiveWorkerPool._resolve_settings	0	load_agent_settings	reviewer,worker
 looper/agents/memory_draft_role.py	run	0	load_agent_settings	memory_draft
 looper/agents/memory_draft_role.py	run	0	model_call.call	memory_draft
 looper/agents/memory_retro_role.py	run	0	load_agent_settings	memory_retro

@@ -609,6 +609,7 @@ def parse_resident_command(
         ),
         on_error_hook=classify_acp_error,
         on_success_hook=_on_success,
+        prompt_steers=True,
     )
 
 

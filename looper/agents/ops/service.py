@@ -79,7 +79,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import attention_ack as attention_ack_tools, client_policy, delegate as delegate_tools, intents_recognize, optional_capabilities, prompt_fields
+from . import attention_ack as attention_ack_tools, client_policy, delegate as delegate_tools, intents_recognize, live_workers as live_worker_tools, optional_capabilities, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -155,6 +155,7 @@ class Platform:
     supervisor: Any = None
     scheduler: Any = None  # a schedule's Run now
     runtime_root: Path | None = None  # where a configuration export is written (``exports/``)
+    live_workers: Any = None  # duplex LiveWorkerPool for employee-coordinated tasks
 
 
 @dataclass
@@ -196,7 +197,8 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
                                                     skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
-                                                    *attention_ack_tools.TOOLS, delegate_tools.TOOL)}
+                                                    *attention_ack_tools.TOOLS, delegate_tools.TOOL,
+                                                    *live_worker_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
                                               intents_recognize.TOOL, task_hold_tools.TOOL, *attention_ack_tools.TOOLS)}
@@ -396,6 +398,7 @@ class ManagerOps:
         scope = await self._with_skill_proposal_tool(scope)
         scope = await self._with_memory_tool(scope)
         scope = await self._with_delegate_tool(scope)
+        scope = await self._with_live_worker_tools(scope)
         if scope.revision < 0 or scope.manager_id == DEFAULT_MANAGER_ID:
             return scope
         try:
@@ -416,6 +419,7 @@ class ManagerOps:
         current = scope_for(definition, keys or (), [row["key"] for row in await db_workflows.list_workflows()])
         current = await self._with_ledger_tools(current)
         current = await self._with_skill_proposal_tool(current)
+        current = await self._with_live_worker_tools(current)
         if self._scope is scope:  # not replaced meanwhile by the fleet
             self.set_scope(current)
         return current
@@ -513,6 +517,23 @@ class ManagerOps:
             self._scope = adjusted
         return adjusted
 
+    async def _with_live_worker_tools(self, scope: OpsScope, *, session_key: str | None = None) -> OpsScope:
+        """Mount live worker coordinator tools when enabled in settings or inside a ``SessionKind.TASK`` session."""
+        from .. import live_workers as live_workers_mod
+
+        active_key = session_key if session_key is not None else self._session_of(self._turn)
+        route = self.route_of(active_key) if active_key else None
+        in_task_session = route is not None and route.kind is SessionKind.TASK
+        wanted = in_task_session or await live_workers_mod.enabled()
+        has_tools = all(name in scope.tools for name in live_worker_tools.TOOL_NAMES)
+        if wanted == has_tools:
+            return scope
+        kept = [tool for tool in scope.tools.values() if tool.name not in live_worker_tools.TOOL_NAMES]
+        adjusted = replace(scope, tools=_tool_map([*kept, *(live_worker_tools.TOOLS if wanted else ())]))
+        if self._scope is scope and not in_task_session:
+            self._scope = adjusted
+        return adjusted
+
     def listing(self) -> list[dict[str, Any]]:
         return [task_directory_tool(project_tool(tool)).listing() for tool in self._scope.tools.values()
                 if _audience(tool) is Audience.ANY]
@@ -535,7 +556,8 @@ class ManagerOps:
 
             return [granted_listing(tool) if policy.grants is not None else tool.listing()
                     for tool in SESSION_TOOLS if tool.name in policy.tools]
-        tools = list((await self.current_scope()).tools.values())
+        scope = await self._with_live_worker_tools(await self.current_scope(), session_key=key)
+        tools = list(scope.tools.values())
         if denied := session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             tools = [tool for tool in tools if tool.name not in denied]
         if policy is not None:  # an API client's session: the Manager's tools its allowlist names, nothing else
@@ -784,7 +806,7 @@ class ManagerOps:
         arguments: dict[str, Any] = raw if isinstance(raw, dict) else {}
         watch = receipts.Watch()
         try:
-            scope = await self.current_scope()  # once: this call is judged by it throughout
+            scope = await self._with_live_worker_tools(await self.current_scope(), session_key=resolved_session)  # once: this call is judged by it throughout
             tool = scope.tools.get(name, tool)  # its schema too: a template added since lists in the new one
             arguments = check_arguments(tool.schema, raw)
             risk = tool.risk_of(arguments)

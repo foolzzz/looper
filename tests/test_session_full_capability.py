@@ -29,11 +29,14 @@ from looper.agents.session_routing import (
     operator_group,
     operator_key,
     parse_key_text,
+    task_key,
 )
 
 THREAD = "op-0b0c2f0e5d0a4c4e9a531c9b0c1d2e3f"
+TASK_ID = "task-synthetic-01"
 FINGERPRINT = "a" * 16
 OPERATOR_KEY = operator_key(THREAD)
+TASK_KEY = task_key(TASK_ID)
 OPERATOR_GROUP_KEY = SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic", scope_fingerprint=FINGERPRINT)
 GROUP_KEY = SessionKey(SessionKind.GROUP, "channel-lark", "oc_synthetic")
 DM_KEY = SessionKey(SessionKind.DM, "channel-lark", "oc_synthetic_dm")
@@ -44,6 +47,7 @@ CLIENT_KEY = client_key("synthetic-client")
 ROWS = {
     "main": (MAIN_KEY, True, False, True, False, True, True),
     "operator": (OPERATOR_KEY, True, False, True, False, True, True),
+    "task": (TASK_KEY, True, False, True, False, True, True),
     "operator_group": (OPERATOR_GROUP_KEY, False, True, True, True, False, False),
     "group": (GROUP_KEY, False, False, False, False, False, False),
     "dm": (DM_KEY, False, False, False, False, False, False),
@@ -112,7 +116,7 @@ def test_the_restriction_reason_is_none_only_for_full_capability_sessions(monkey
         assert (reason is None) is full or name == "operator_group", name
 
 
-@pytest.mark.parametrize("name", [n for n in ROWS if n != "operator"])
+@pytest.mark.parametrize("name", [n for n in ROWS if n not in ("operator", "task")])
 def test_a_key_round_trips_through_its_text(name: str) -> None:
     key = ROWS[name][0]
     assert parse_key_text(key.text) == key
@@ -120,6 +124,7 @@ def test_a_key_round_trips_through_its_text(name: str) -> None:
 
 @pytest.mark.parametrize("text", [
     "", "Main", "main ", "main:x", "operator", "operator:web", f"operator:web:{THREAD}", f"operator:api:{THREAD}",
+    "task", "task:web", f"task:web:{TASK_ID}", f"task:api:{TASK_ID}",
     "client:web:x", "group:channel-lark", f"dm:channel-lark:oc~{FINGERPRINT}", "other:channel-lark:oc",
 ])
 def test_text_that_is_not_exactly_a_key_is_refused_and_never_unrestricted(text: str) -> None:
@@ -189,7 +194,7 @@ def _before_the_typed_key(key: str, manager_id: str) -> object:
 
 
 @pytest.mark.parametrize("manager_id", [DEFAULT_MANAGER_ID, "scenario"])
-@pytest.mark.parametrize("name", [n for n in ROWS if n != "operator"])
+@pytest.mark.parametrize("name", [n for n in ROWS if n not in ("operator", "task")])
 def test_the_decision_for_every_existing_kind_is_what_it_was_before_the_typed_key(name: str, manager_id: str) -> None:
     key = ROWS[name][0]
     ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
