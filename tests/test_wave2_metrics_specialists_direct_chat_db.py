@@ -690,3 +690,340 @@ def test_compute_prompt_signature_v3_includes_frozen_memory_and_knowledge() -> N
     )
     assert sig1 != sig2
     assert sig1 != sig3
+
+
+def test_inspect_worktree_dirty_fails_closed_on_git_error(tmp_path: Path) -> None:
+    from looper.agents.live_workers import inspect_worktree_dirty
+
+    not_a_repo = tmp_path / "broken-wt"
+    not_a_repo.mkdir()
+    (not_a_repo / "work.txt").write_text("uncommitted", encoding="utf-8")
+    info = inspect_worktree_dirty(str(not_a_repo))
+    assert info["dirty"] is True
+    assert info["error"] is not None
+    assert any("[git_error]" in f for f in info["dirty_files"])
+
+
+def test_distill_service_persists_true_source_dispatch_id_not_dedupe_key() -> None:
+    from looper.agents import model_call
+
+    captured: dict[str, Any] = {}
+
+    async def fake_distill(payload: distill_mod.DistillInput):
+        return model_call.CallOk(
+            execution=model_call.Execution(output="{}", record_id=77),
+            value=distill_mod.DistillReply(
+                sections={
+                    "architecture_map": "",
+                    "build_test_commands": "pytest -q",
+                    "known_pitfalls": "",
+                    "recent_decisions": "Use batched SQL",
+                },
+                diff_summary="Added test cmd",
+            ),
+        )
+
+    async def fake_commit(specialist_id, candidate, **kwargs):
+        captured["source_dispatch_id"] = kwargs["source_dispatch_id"]
+        return distill_mod.CommitResult(
+            revision_id=1,
+            specialist_id=specialist_id,
+            version=1,
+            base_version=0,
+            active_version=1,
+            state="applied",
+            applied=True,
+        )
+
+    async def _run() -> None:
+        svc = distill_mod.SpecialistMemoryDistillService(distill_fn=fake_distill, commit_fn=fake_commit)
+        job = distill_mod.DistillJob(
+            specialist_id="spec-1",
+            mode="auto",
+            base_version=0,
+            dispatch_id="lw-real1234:t2",
+            input_payload=distill_mod.DistillInput(
+                specialist_id="spec-1",
+                previous_sections={},
+                source_dispatch_id="lw-real1234",
+            ),
+        )
+        outcome = await svc.process_job(job)
+        assert outcome.status == "committed"
+        assert captured["source_dispatch_id"] == "lw-real1234"
+
+    asyncio.run(_run())
+
+
+def test_wave2_audit_regressions_concurrency_ordering_consensus_and_batched_metrics(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+
+    async def check(pool) -> None:
+        proj = await db_projects.create_project(name="audit-proj", work_dir=str(repo))
+        spec = await db_specialists.create_specialist(
+            scope="project",
+            project_id=proj["id"],
+            slug="audit-worker",
+            display_name="Audit Worker",
+            worktree_mode="worktree",
+            direct_chat_enabled=True,
+        )
+
+        sessions: list[_TelemetryFakeSession] = []
+
+        def factory(wspec: WorkerSessionSpec) -> _TelemetryFakeSession:
+            sess = _TelemetryFakeSession(wspec, reply_text=f"ok:{len(sessions) + 1}")
+            sessions.append(sess)
+            return sess
+
+        web_adapter = WebChannelAdapter()
+        lw = LiveWorkerPool(runtime_root=tmp_path / "rt", session_factory=factory)
+        server = SimpleNamespace(
+            _live_workers=lw,
+            _web_adapter=web_adapter,
+            _managers=None,
+            _task_router=None,
+            _operator_token="tok",
+        )
+        op_send = api_v1.find("POST", "/api/v1/operator_chat/send")
+        op_close = api_v1.find("POST", "/api/v1/specialists/direct_chat/close")
+
+        try:
+            # 1. Concurrent first-chat requests serialize under _direct_chat_lock (no UniqueViolationError, 1 dispatch)
+            r1, r2 = await asyncio.gather(
+                operator_chat_streams.run(server, op_send, {
+                    "text": "First concurrent prompt",
+                    "target": {"kind": "specialist", "specialist_id": spec["id"]},
+                    "message_id": "conc-1",
+                }, None, None),
+                operator_chat_streams.run(server, op_send, {
+                    "text": "Second concurrent prompt",
+                    "target": {"kind": "specialist", "specialist_id": spec["id"]},
+                    "message_id": "conc-2",
+                }, None, None),
+            )
+            for corr in (r1["correlation_id"], r2["correlation_id"]):
+                async for ev in web_adapter.iter_sse_events(corr, timeout=5.0):
+                    if ev["kind"] == "answer.final":
+                        break
+
+            active_dc = await db_live_workers.list_dispatches(
+                specialist_id=spec["id"], dispatch_kind="direct_chat",
+            )
+            assert len(active_dc) == 1
+            live_did = active_dc[0]["id"]
+            live_thread = db_chat.worker_chat_thread(live_did)
+
+            # Verify user-before-assistant persistence ordering on the thread!
+            rows = await pool.fetch(
+                "SELECT id, message_id, role FROM chat_messages WHERE session_id = $1 ORDER BY id ASC",
+                live_thread,
+            )
+            by_mid = {r["message_id"]: (r["id"], r["role"]) for r in rows}
+            assert by_mid["conc-1"][1] == "user"
+            assert by_mid["conc-1:reply"][1] == "assistant"
+            assert by_mid["conc-1"][0] < by_mid["conc-1:reply"][0]
+
+            # 2. Failed operator_send closes SSE stream cleanly (no leaked queue)
+            before_queues = len(web_adapter._sse_queues)
+            with pytest.raises(OpError) as not_found_exc:
+                await operator_chat_streams.run(server, op_send, {
+                    "text": "No such dispatch",
+                    "target": {"kind": "live_worker", "dispatch_id": "lw-does-not-exist"},
+                    "message_id": "bad-1",
+                }, None, None)
+            assert not_found_exc.value.code is ErrorCode.NOT_FOUND
+            assert len(web_adapter._sse_queues) == before_queues
+
+            # 3. Cold target_kind='live_worker' pointing to an older released direct_chat row while a newer
+            # live direct_chat handle exists MUST deliver the prompt to the live handle AND write both
+            # user & assistant messages to the SAME resolved thread!
+            old_did = "lw-oldreleased1"
+            await db_live_workers.upsert_direct_chat_dispatch({
+                "id": old_did,
+                "manager_id": "manager",
+                "seat_key": spec["slug"],
+                "role_kind": "work",
+                "role_key": "worker",
+                "work_dir": str(repo),
+                "state": "released",
+                "specialist_id": spec["id"],
+                "project_id": proj["id"],
+                "chat_session_id": db_chat.worker_chat_thread(old_did),
+            })
+            prompts_before = len(sessions[0].prompts)
+            res_cold = await operator_chat_streams.run(server, op_send, {
+                "text": "Delivered via old dispatch_id",
+                "target": {"kind": "live_worker", "dispatch_id": old_did},
+                "message_id": "cold-reuse-1",
+            }, None, None)
+            async for ev in web_adapter.iter_sse_events(res_cold["correlation_id"], timeout=5.0):
+                if ev["kind"] == "answer.final":
+                    break
+            assert len(sessions[0].prompts) == prompts_before + 1
+            assert "Delivered via old dispatch_id" in sessions[0].prompts[-1]
+            # Both user & assistant messages must live on live_thread (no split thread!)
+            m_user = await pool.fetchval(
+                "SELECT session_id FROM chat_messages WHERE message_id = 'cold-reuse-1'"
+            )
+            m_asst = await pool.fetchval(
+                "SELECT session_id FROM chat_messages WHERE message_id = 'cold-reuse-1:reply'"
+            )
+            assert m_user == live_thread and m_asst == live_thread
+
+            # 4. Orphan active DB row (state='idle' with no in-memory handle) recovers cleanly without UniqueViolationError
+            lw._handles.pop(live_did, None)
+            res_orphan = await operator_chat_streams.run(server, op_send, {
+                "text": "Recover orphan active row",
+                "target": {"kind": "specialist", "specialist_id": spec["id"]},
+                "message_id": "orphan-1",
+            }, None, None)
+            async for ev in web_adapter.iter_sse_events(res_orphan["correlation_id"], timeout=5.0):
+                if ev["kind"] == "answer.final":
+                    break
+            assert live_did in lw._handles
+
+            # 5. close_direct_chat_dispatch rejects dispatch_kind='task'
+            started = await lw.start_workers(
+                title="Task for close & consensus check",
+                project=proj["id"],
+                work_dir=str(repo),
+                workers=[{"seat_key": "backend", "spec": "Do work"}],
+            )
+            task_id = started["task_id"]
+            task_did = started["workers"][0]["dispatch_id"]
+            await lw._handles[task_did].turn_task
+            with pytest.raises(OpError) as wrong_kind_exc:
+                await specialists_domain.run(server, op_close, {"dispatch_id": task_did, "force": True}, None, None)
+            assert wrong_kind_exc.value.code is ErrorCode.INVALID
+
+            # 6. Consensus: follow-up unresolved question in a previously peer-resolved thread MUST still block finish_task!
+            q1 = await db_room.add(
+                task_id,
+                sender_seat="reviewer@review",
+                sender_kind="review",
+                kind="question",
+                audience=["backend"],
+                body="@backend initial concern?",
+                delivery_state="woken",
+                resolved_by="peer",
+                resolved_at=datetime.now(timezone.utc),
+                assign_self_thread=True,
+            )
+            await db_room.add(
+                task_id,
+                sender_seat="backend",
+                sender_kind="work",
+                kind="answer",
+                audience=["reviewer@review"],
+                reply_to=q1["id"],
+                thread_id=q1["id"],
+                body="@reviewer@review fixed",
+                delivery_state="woken",
+                resolved_by="peer",
+                resolved_at=datetime.now(timezone.utc),
+            )
+            # Follow-up question on SAME thread_id with resolved_by IS NULL!
+            q2 = await db_room.add(
+                task_id,
+                sender_seat="reviewer@review",
+                sender_kind="review",
+                kind="question",
+                audience=["backend"],
+                thread_id=q1["id"],
+                round_no=3,
+                body="@backend wait, follow-up race condition!",
+                delivery_state="woken",
+            )
+            cons = await lw.consensus_status(task_id)
+            assert cons["ready"] is False
+            assert len(cons["open_concerns"]) == 1
+            assert cons["open_concerns"][0]["message_id"] == q2["id"]
+            fin_blocked = await lw.finish_task(task_id=task_id, status="completed", summary="try finish")
+            assert fin_blocked["status"] == "consensus_pending"
+            assert fin_blocked["finish_blocked_by_consensus"] is True
+
+            # 7. Metrics accuracy: wasted_work_pct == 100.0, single circuit_break not double-counted,
+            # weighted ignored_mention_rate, and O(1) batched queries in collaboration_overview!
+            await db_live_workers.update_dispatch(task_did, {"active_ms": 1000, "wasted_active_ms": 1000})
+            await db_room.add(
+                task_id,
+                sender_seat="backend",
+                sender_kind="work",
+                kind="question",
+                audience=["reviewer@review"],
+                thread_id=q1["id"],
+                round_no=4,
+                body="@reviewer@review looping",
+                delivery_state="circuit_broken",
+            )
+            await db_room.add(
+                task_id,
+                sender_seat="looper",
+                sender_kind="looper",
+                kind="notice",
+                audience_all=True,
+                reason="ping_pong_circuit_break",
+                thread_id=q1["id"],
+                body="Circuit breaker triggered",
+                delivery_state="pending",
+            )
+            card = await db_collab_metrics.task_collaboration(task_id, pool=pool)
+            assert card is not None
+            assert card["cost_efficiency"]["wasted_work_pct"] == pytest.approx(100.0)
+            assert card["collaboration_autonomy"]["circuit_break_count"] == 1
+            assert card["collaboration_autonomy"]["consensus_status"]["open_concerns_count"] == 1
+
+            # Create 4 more tasks: 1 with 1 ignored / 1 attempted, 3 with 0 attempted mentions -> weighted rate must NOT dilute!
+            for idx in range(4):
+                tid_extra = f"task-batch-{idx}"
+                await db_tasks.create_task(
+                    task_id=tid_extra,
+                    project_id=proj["id"],
+                    requirement=f"Batch {idx}",
+                    work_dir=str(repo),
+                    status="completed",
+                    title=f"Batch {idx}",
+                )
+                if idx == 0:
+                    await db_room.add(
+                        tid_extra,
+                        sender_seat="a",
+                        sender_kind="work",
+                        kind="question",
+                        audience=["b"],
+                        body="ignored mention",
+                        delivery_state="ignored",
+                        assign_self_thread=True,
+                    )
+
+            class _CountingConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self.queries = 0
+
+                async def fetch(self, *args, **kwargs):
+                    self.queries += 1
+                    return await self._inner.fetch(*args, **kwargs)
+
+                async def fetchrow(self, *args, **kwargs):
+                    self.queries += 1
+                    return await self._inner.fetchrow(*args, **kwargs)
+
+            counter = _CountingConn(pool)
+            ov = await db_collab_metrics.collaboration_overview(days=7, project_id=proj["id"], pool=counter)
+            # Constant 5 batched queries (tasks + dispatches + llm_records + room_messages + active_wall_clock),
+            # NOT 5 * N serial queries!
+            assert counter.queries == 5
+            assert ov["sample_size"] == 5
+            # task_id had 4 attempted mentions (3 woken + 1 circuit_broken, 0 ignored) + task-batch-0 had 1 ignored/1 attempted = 1/5 = 0.2!
+            assert ov["overall"]["attempted_mention_count"] == 5
+            assert ov["overall"]["ignored_mention_count"] == 1
+            assert ov["overall"]["ignored_mention_rate"] == pytest.approx(0.2)
+        finally:
+            await lw.stop_all()
+
+    run_db(check, monkeypatch)
+

@@ -738,12 +738,17 @@ def _remove_worktree_under(live_root: Path, base_repo: str, wt_path: str | Path)
 
 
 def inspect_worktree_dirty(work_dir: str, base_repo: str | None = None) -> dict[str, Any]:
-    """Inspect a git worktree for uncommitted files or unmerged commits (Decision 2-A)."""
+    """Inspect a git worktree for uncommitted files or unmerged commits (Decision 2-A).
+
+    Fails closed (``dirty=True``) whenever ``work_dir`` exists on disk and git status/log
+    returns a non-zero exit code or raises an error, so uncommitted work is never silently deleted.
+    """
     dirty_files: list[str] = []
     unmerged_commits: list[str] = []
     branch = ""
+    error: str | None = None
     if not Path(work_dir).is_dir():
-        return {"dirty": False, "branch": "", "dirty_files": [], "unmerged_commits": []}
+        return {"dirty": False, "branch": "", "dirty_files": [], "unmerged_commits": [], "error": None}
     try:
         br = git_safe.run(
             work_dir, "rev-parse", "--abbrev-ref", "HEAD",
@@ -755,7 +760,11 @@ def inspect_worktree_dirty(work_dir: str, base_repo: str | None = None) -> dict[
             work_dir, "status", "--porcelain",
             capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
         )
-        if st.returncode == 0 and st.stdout.strip():
+        if st.returncode != 0:
+            stderr = (st.stderr or "").strip()[:200]
+            error = f"git status failed (exit {st.returncode}): {stderr}" if stderr else f"git status failed (exit {st.returncode})"
+            dirty_files.append(f"[git_error] {error}")
+        elif st.stdout.strip():
             dirty_files = [line.strip() for line in st.stdout.splitlines() if line.strip()]
         if base_repo and Path(base_repo).is_dir():
             base_head = _git_head_sha(base_repo)
@@ -764,15 +773,22 @@ def inspect_worktree_dirty(work_dir: str, base_repo: str | None = None) -> dict[
                     work_dir, "log", "--oneline", f"{base_head}..HEAD",
                     capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
                 )
-                if log.returncode == 0 and log.stdout.strip():
+                if log.returncode != 0:
+                    stderr = (log.stderr or "").strip()[:200]
+                    log_err = f"git log failed (exit {log.returncode}): {stderr}" if stderr else f"git log failed (exit {log.returncode})"
+                    error = error or log_err
+                    unmerged_commits.append(f"[git_error] {log_err}")
+                elif log.stdout.strip():
                     unmerged_commits = [line.strip() for line in log.stdout.splitlines() if line.strip()]
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (git_safe.RepositoryRefused, OSError, subprocess.SubprocessError) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        dirty_files.append(f"[git_error] {error}")
     return {
-        "dirty": bool(dirty_files or unmerged_commits),
+        "dirty": bool(dirty_files or unmerged_commits or error),
         "branch": branch,
         "dirty_files": dirty_files,
         "unmerged_commits": unmerged_commits,
+        "error": error,
     }
 
 
@@ -867,6 +883,7 @@ class LiveWorkerPool:
         self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
         self._seat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes cold-wake & start per seat
         self._dispatch_locks: dict[str, asyncio.Lock] = {}  # serializes direct-chat & per-dispatch ops
+        self._direct_chat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes (specialist_id, project_id) creation
         self._cold_wake_history: dict[tuple[str, str], deque[float]] = {}  # sliding-window cold-wake cap
         self._scheduler: Any = None
         self._review_events: dict[str, asyncio.Event] = {}  # task_id -> review state change event
@@ -1092,6 +1109,14 @@ class LiveWorkerPool:
             self._dispatch_locks[dispatch_id] = lock
         return lock
 
+    def _direct_chat_lock(self, specialist_id: str, project_id: str | None) -> asyncio.Lock:
+        key = (specialist_id, str(project_id or ""))
+        lock = self._direct_chat_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._direct_chat_locks[key] = lock
+        return lock
+
     async def _safe_max_event_seq(self, dispatch_id: str) -> int:
         from ..db.connection import PoolNotInitializedError
 
@@ -1236,6 +1261,11 @@ class LiveWorkerPool:
         row = await db_live_workers.get_dispatch(dispatch_id)
         if row is None:
             raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found")
+        if row.get("dispatch_kind") != "direct_chat":
+            raise OpError(
+                ErrorCode.INVALID,
+                f"dispatch {dispatch_id!r} is a {row.get('dispatch_kind')!r} dispatch, not a direct_chat dispatch",
+            )
         if row.get("worktree_mode") == "worktree" and not force:
             info = await asyncio.to_thread(
                 inspect_worktree_dirty,
@@ -3047,22 +3077,29 @@ class LiveWorkerPool:
             tid = int(msg.get("thread_id") or msg["id"])
             by_thread.setdefault(tid, []).append(msg)
         for tid, group in by_thread.items():
-            if any(m.get("resolved_by") is not None for m in group):
+            unresolved = [m for m in group if m.get("resolved_by") is None]
+            if not unresolved:
                 continue
-            questions = [
-                m
-                for m in group
-                if m.get("kind") == "question" and m.get("sender_kind") in ("work", "review")
-            ]
-            if not questions:
-                continue
-            has_circuit_break = any(
-                m.get("delivery_state") == "circuit_broken" or m.get("reason") == "ping_pong_circuit_break"
-                for m in group
+            latest_authority_id = max(
+                (int(m["id"]) for m in group if m.get("resolved_by") in ("coordinator", "operator")),
+                default=-1,
             )
-            unanswered_q = [q for q in questions if q["id"] not in answered_ids]
-            if unanswered_q or has_circuit_break:
-                latest_q = (unanswered_q or questions)[-1]
+            unresolved_questions = [
+                m
+                for m in unresolved
+                if m.get("kind") == "question"
+                and m.get("sender_kind") in ("work", "review")
+                and int(m["id"]) > latest_authority_id
+            ]
+            unresolved_cb = [
+                m
+                for m in unresolved
+                if (m.get("delivery_state") == "circuit_broken" or m.get("reason") == "ping_pong_circuit_break")
+                and int(m["id"]) > latest_authority_id
+            ]
+            unanswered_q = [q for q in unresolved_questions if int(q["id"]) not in answered_ids]
+            if unanswered_q or unresolved_cb:
+                latest_q = (unanswered_q or unresolved_questions or unresolved_cb)[-1]
                 open_concerns.append({
                     "thread_id": tid,
                     "message_id": int(latest_q["id"]),
@@ -3931,8 +3968,15 @@ class LiveWorkerPool:
         prompt_text: str,
         manager_id: str = DEFAULT_MANAGER_ID,
         chat_sink: Any = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, Any], _LiveHandle, str]:
-        """Start or reuse a ``direct_chat`` dispatch (``task_id IS NULL``) for a resident specialist."""
+        """Start or reuse a ``direct_chat`` dispatch (``task_id IS NULL``) for a resident specialist.
+
+        Serialized under a per-``(specialist_id, project_id)`` lock BEFORE reading DB or creating
+        worktrees so concurrent first-chat requests never race on ``idx_live_worker_direct_chat_active``
+        or leak duplicate worktrees. Orphan active DB rows (no live in-memory handle) are safely
+        reused in place.
+        """
         spec_row = await db_specialists.get_specialist(specialist_id)
         if spec_row is None:
             raise OpError(ErrorCode.NOT_FOUND, f"resident specialist {specialist_id!r} not found")
@@ -3948,234 +3992,293 @@ class LiveWorkerPool:
                 f"project specialist {specialist_id!r} belongs to project {spec_row.get('project_id')!r}, not {project_id!r}",
             )
 
-        existing = await db_specialists.get_active_direct_chat_dispatch(specialist_id, eff_project_id)
-        if existing is not None:
-            did = str(existing["id"])
-            handle = self._handles.get(did)
-            if handle is not None:
-                return existing, handle, "reuse_live"
-
-        # If a previously released direct_chat dispatch exists, check whether we can resume it.
-        latest = existing or await db_specialists.get_latest_direct_chat_dispatch(specialist_id, eff_project_id)
-        reusable = (
-            latest is not None
-            and latest.get("state") == "released"
-            and bool(latest.get("provider_session_id"))
-        )
-        dispatch_id = str(latest["id"]) if reusable else f"lw-{uuid.uuid4().hex[:12]}"
-        chat_session_id = db_chat.worker_chat_thread(dispatch_id)
-
-        async with self._dispatch_lock(dispatch_id):
-            # Re-check in-memory handle under lock.
-            live = self._handles.get(dispatch_id)
-            if live is not None:
-                row_now = await db_live_workers.get_dispatch(dispatch_id)
-                return row_now or latest or {}, live, "reuse_live"
-
-            spec_resolved, memory_version_used, memory_markdown = await self._resolve_specialist_payload(
-                specialist_id,
-                existing_dispatch=latest if reusable else None,
-            )
-            active_count = await db_specialists.count_active_dispatches(
-                specialist_id, exclude_dispatch_id=dispatch_id if reusable else None,
-            )
-            max_conc = int(spec_resolved.get("max_concurrency") or 2)
-            if active_count >= max_conc:
-                raise OpError(
-                    ErrorCode.CONFLICT,
-                    f"resident specialist {specialist_id!r} reached max_concurrency ({max_conc})",
-                )
-
-            # Determine safe working directory: project work_dir, or isolated empty sandbox (NEVER $HOME/runtime_root).
-            base_work_dir: str | None = None
-            if eff_project_id:
-                proj = await db_projects.get_project(str(eff_project_id))
-                if proj is None:
-                    raise OpError(ErrorCode.NOT_FOUND, f"project {eff_project_id!r} not found")
-                if proj.get("work_dir"):
-                    base_work_dir = str(proj["work_dir"])
-
-            owned_paths = list(spec_resolved.get("owned_paths") or ())
-            role_kind = str(spec_resolved.get("role_kind") or "work")
-            role_key = str(spec_resolved.get("role_key") or "worker")
-            seat_key = validate_seat_key(str(spec_resolved["slug"]))
-
-            workspace_id: str | None = None
-            if base_work_dir is None:
-                sandbox_dir = await asyncio.to_thread(
-                    _ensure_dir, self._safe_direct_chat_path(dispatch_id, "sandbox")
-                )
-                effective_work_dir = str(sandbox_dir)
-                worktree_mode = "shared"
+        async with self._direct_chat_lock(specialist_id, eff_project_id):
+            existing = await db_specialists.get_active_direct_chat_dispatch(specialist_id, eff_project_id)
+            if existing is not None:
+                did = str(existing["id"])
+                handle = self._handles.get(did)
+                if handle is not None:
+                    return existing, handle, "reuse_live"
+                # Orphan active DB row (e.g., server restarted before recovery ran):
+                # reuse its exact dispatch_id in-place so upsert updates it cleanly without colliding
+                # with idx_live_worker_direct_chat_active or leaking a new worktree.
+                latest = existing
+                reusable = bool(existing.get("provider_session_id"))
+                dispatch_id = did
             else:
-                if not await asyncio.to_thread(_is_existing_dir, base_work_dir):
-                    raise OpError(ErrorCode.INVALID_PATH, f"project work_dir does not exist: {base_work_dir}")
-                desired_mode = "shared" if role_kind == "review" else str(spec_resolved.get("worktree_mode") or "worktree")
-                is_git = await asyncio.to_thread(_is_git_repo, base_work_dir)
-                if role_kind == "work" and desired_mode == "shared":
-                    if await self._has_cross_task_owned_path_conflict(
-                        base_work_dir=base_work_dir,
-                        owned_paths=owned_paths,
-                        exclude_dispatch_id=dispatch_id,
-                    ):
-                        if is_git:
-                            desired_mode = "worktree"
-                        else:
-                            raise OpError(
-                                ErrorCode.CONFLICT,
-                                f"specialist {specialist_id!r} direct chat overlaps active shared dispatch in non-git dir {base_work_dir!r}",
-                            )
-                if desired_mode == "worktree" and is_git:
-                    wt_dir = self._safe_direct_chat_path(dispatch_id, "worktree")
-                    branch = f"looper/spec-{_safe_slug(seat_key)}-{dispatch_id}"
-                    await asyncio.to_thread(_git_add_worktree, base_work_dir, wt_dir, branch)
-                    effective_work_dir = str(wt_dir)
-                    workspace_id = base_work_dir
-                    worktree_mode = "worktree"
-                else:
-                    effective_work_dir = base_work_dir
+                latest = await db_specialists.get_latest_direct_chat_dispatch(specialist_id, eff_project_id)
+                reusable = (
+                    latest is not None
+                    and latest.get("state") == "released"
+                    and bool(latest.get("provider_session_id"))
+                )
+                dispatch_id = str(latest["id"]) if reusable else f"lw-{uuid.uuid4().hex[:12]}"
+
+            chat_session_id = db_chat.worker_chat_thread(dispatch_id)
+
+            async with self._dispatch_lock(dispatch_id):
+                live = self._handles.get(dispatch_id)
+                if live is not None:
+                    row_now = await db_live_workers.get_dispatch(dispatch_id)
+                    return row_now or latest or {}, live, "reuse_live"
+
+                spec_resolved, memory_version_used, memory_markdown = await self._resolve_specialist_payload(
+                    specialist_id,
+                    existing_dispatch=latest if reusable else None,
+                )
+                active_count = await db_specialists.count_active_dispatches(
+                    specialist_id,
+                    exclude_dispatch_id=dispatch_id if (existing is not None or reusable) else None,
+                )
+                max_conc = int(spec_resolved.get("max_concurrency") or 2)
+                if active_count >= max_conc:
+                    raise OpError(
+                        ErrorCode.CONFLICT,
+                        f"resident specialist {specialist_id!r} reached max_concurrency ({max_conc})",
+                    )
+
+                # Determine safe working directory: project work_dir, or isolated empty sandbox (NEVER $HOME/runtime_root).
+                base_work_dir: str | None = None
+                if eff_project_id:
+                    proj = await db_projects.get_project(str(eff_project_id))
+                    if proj is None:
+                        raise OpError(ErrorCode.NOT_FOUND, f"project {eff_project_id!r} not found")
+                    if proj.get("work_dir"):
+                        base_work_dir = str(proj["work_dir"])
+
+                owned_paths = list(spec_resolved.get("owned_paths") or ())
+                role_kind = str(spec_resolved.get("role_kind") or "work")
+                role_key = str(spec_resolved.get("role_key") or "worker")
+                seat_key = validate_seat_key(str(spec_resolved["slug"]))
+
+                workspace_id: str | None = None
+                if base_work_dir is None:
+                    sandbox_dir = await asyncio.to_thread(
+                        _ensure_dir, self._safe_direct_chat_path(dispatch_id, "sandbox")
+                    )
+                    effective_work_dir = str(sandbox_dir)
                     worktree_mode = "shared"
+                else:
+                    if not await asyncio.to_thread(_is_existing_dir, base_work_dir):
+                        raise OpError(ErrorCode.INVALID_PATH, f"project work_dir does not exist: {base_work_dir}")
+                    desired_mode = "shared" if role_kind == "review" else str(spec_resolved.get("worktree_mode") or "worktree")
+                    is_git = await asyncio.to_thread(_is_git_repo, base_work_dir)
+                    if role_kind == "work" and desired_mode == "shared":
+                        if await self._has_cross_task_owned_path_conflict(
+                            base_work_dir=base_work_dir,
+                            owned_paths=owned_paths,
+                            exclude_dispatch_id=dispatch_id,
+                        ):
+                            if is_git:
+                                desired_mode = "worktree"
+                            else:
+                                raise OpError(
+                                    ErrorCode.CONFLICT,
+                                    f"specialist {specialist_id!r} direct chat overlaps active shared dispatch in non-git dir {base_work_dir!r}",
+                                )
+                    if desired_mode == "worktree" and is_git:
+                        wt_dir = self._safe_direct_chat_path(dispatch_id, "worktree")
+                        branch = f"looper/spec-{_safe_slug(seat_key)}-{dispatch_id}"
+                        await asyncio.to_thread(_git_add_worktree, base_work_dir, wt_dir, branch)
+                        effective_work_dir = str(wt_dir)
+                        workspace_id = base_work_dir
+                        worktree_mode = "worktree"
+                    else:
+                        effective_work_dir = base_work_dir
+                        worktree_mode = "shared"
 
-            proj_knowledge = await self._load_project_knowledge(eff_project_id, effective_work_dir)
-            if reusable and latest is not None and latest.get("knowledge_sha256") is not None:
-                knowledge_sha256: str | None = str(latest["knowledge_sha256"]) or None
-            else:
-                knowledge_sha256 = proj_knowledge.sha256
+                proj_knowledge = await self._load_project_knowledge(eff_project_id, effective_work_dir)
+                if reusable and latest is not None and latest.get("knowledge_sha256") is not None:
+                    knowledge_sha256: str | None = str(latest["knowledge_sha256"]) or None
+                else:
+                    knowledge_sha256 = proj_knowledge.sha256
 
-            sig = compute_prompt_signature(
-                role_kind=role_kind,
-                role_key=role_key,
-                role_charter=str(spec_resolved.get("charter") or ""),
-                owned_paths=owned_paths,
-                worktree_mode=worktree_mode,
-                mcp_tool_names=(),
-                specialist_id=specialist_id,
-                memory_version_used=memory_version_used,
-                knowledge_sha256=knowledge_sha256,
-            )
-            resume_sid = (
-                str(latest["provider_session_id"])
-                if (
-                    reusable
-                    and latest is not None
-                    and latest.get("provider_session_id")
-                    and (not latest.get("prompt_signature") or latest.get("prompt_signature") == sig)
+                sig = compute_prompt_signature(
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    role_charter=str(spec_resolved.get("charter") or ""),
+                    owned_paths=owned_paths,
+                    worktree_mode=worktree_mode,
+                    mcp_tool_names=(),
+                    specialist_id=specialist_id,
+                    memory_version_used=memory_version_used,
+                    knowledge_sha256=knowledge_sha256,
                 )
-                else None
-            )
-            prompt_file = await asyncio.to_thread(
-                self._write_frozen_prompt,
-                task_id=None,
-                seat_key=seat_key,
-                role_kind=role_kind,
-                role_key=role_key,
-                role_charter=str(spec_resolved.get("charter") or ""),
-                owned_paths=owned_paths,
-                worktree_mode=worktree_mode,
-                overwrite=not bool(resume_sid),
-                dispatch_id=dispatch_id,
-                memory_markdown=memory_markdown,
-                knowledge_section=proj_knowledge.prompt_section,
-                direct_chat=True,
-            )
-            session = await self._build_session(
-                WorkerSessionSpec(
-                    dispatch_id=dispatch_id,
+                resume_sid = (
+                    str(latest["provider_session_id"])
+                    if (
+                        reusable
+                        and latest is not None
+                        and latest.get("provider_session_id")
+                        and (not latest.get("prompt_signature") or latest.get("prompt_signature") == sig)
+                    )
+                    else None
+                )
+                prompt_file = await asyncio.to_thread(
+                    self._write_frozen_prompt,
                     task_id=None,
                     seat_key=seat_key,
                     role_kind=role_kind,
                     role_key=role_key,
-                    work_dir=effective_work_dir,
-                    prompt_file=prompt_file,
-                    prompt_signature=sig,
-                    profile_id=spec_resolved.get("profile_id"),
-                    project_id=eff_project_id,
-                    resume_session_id=resume_sid,
-                    mcp_token=None,
-                    specialist_id=specialist_id,
-                    memory_version_used=memory_version_used,
-                    knowledge=proj_knowledge,
+                    role_charter=str(spec_resolved.get("charter") or ""),
+                    owned_paths=owned_paths,
+                    worktree_mode=worktree_mode,
+                    overwrite=not bool(resume_sid),
+                    dispatch_id=dispatch_id,
+                    memory_markdown=memory_markdown,
+                    knowledge_section=proj_knowledge.prompt_section,
+                    direct_chat=True,
                 )
-            )
-            row = await db_live_workers.upsert_direct_chat_dispatch({
-                "id": dispatch_id,
-                "manager_id": manager_id,
-                "coordinator_session_key": None,
-                "seat_key": seat_key,
-                "role_kind": role_kind,
-                "role_key": role_key,
-                "role_charter": str(spec_resolved.get("charter") or ""),
-                "title": str(spec_resolved.get("display_name") or seat_key),
-                "spec": prompt_text,
-                "profile_id": spec_resolved.get("profile_id"),
-                "worktree_mode": worktree_mode,
-                "work_dir": effective_work_dir,
-                "workspace_id": workspace_id,
-                "owned_paths": owned_paths,
-                "state": "working",
-                "keep_open": False,
-                "transport_mode": session.transport_mode,
-                "prompt_signature": sig,
-                "provider_session_id": resume_sid,
-                "runtime_type": session.runtime_type,
-                "turn_count": int(latest.get("turn_count") or 0) if (reusable and latest) else 0,
-                "cached_input_tokens": int(latest.get("cached_input_tokens") or 0) if (reusable and latest) else 0,
-                "total_input_tokens": int(latest.get("total_input_tokens") or 0) if (reusable and latest) else 0,
-                "last_outcome": latest.get("last_outcome") if (reusable and latest) else None,
-                "last_summary": latest.get("last_summary") if (reusable and latest) else None,
-                "files_modified": list(latest.get("files_modified") or ()) if (reusable and latest) else [],
-                "review_mode": "on_demand",
-                "idle_expires_at": None,
-                "ended_at": None,
-                "specialist_id": specialist_id,
-                "project_id": eff_project_id,
-                "chat_session_id": chat_session_id,
-                "memory_version_used": memory_version_used,
-                "knowledge_sha256": knowledge_sha256,
-            })
-            initial_seq = await self._safe_max_event_seq(dispatch_id)
-            new_handle = _LiveHandle(
-                dispatch_id=dispatch_id,
-                task_id=None,
-                manager_id=manager_id,
-                seat_key=seat_key,
-                role_kind=role_kind,
-                role_key=role_key,
-                session=session,
-                prompt_signature=sig,
-                run_id=f"live-{dispatch_id}",
-                work_dir=effective_work_dir,
-                dispatch_kind="direct_chat",
-                specialist_id=specialist_id,
-                project_id=eff_project_id,
-                chat_session_id=chat_session_id,
-                memory_version_used=memory_version_used,
-                knowledge_sha256=knowledge_sha256,
-                base_repo_dir=workspace_id,
-                worktree_mode=worktree_mode,
-                role_charter=str(spec_resolved.get("charter") or ""),
-                owned_paths=list(owned_paths),
-                keep_open=False,
-                state="working",
-                last_idle_at=self._clock(),
-                event_seq=initial_seq,
-                persist_event_cb=self._schedule_persist_event,
-            )
+                session = await self._build_session(
+                    WorkerSessionSpec(
+                        dispatch_id=dispatch_id,
+                        task_id=None,
+                        seat_key=seat_key,
+                        role_kind=role_kind,
+                        role_key=role_key,
+                        work_dir=effective_work_dir,
+                        prompt_file=prompt_file,
+                        prompt_signature=sig,
+                        profile_id=spec_resolved.get("profile_id"),
+                        project_id=eff_project_id,
+                        resume_session_id=resume_sid,
+                        mcp_token=None,
+                        specialist_id=specialist_id,
+                        memory_version_used=memory_version_used,
+                        knowledge=proj_knowledge,
+                    )
+                )
+                row = await db_live_workers.upsert_direct_chat_dispatch({
+                    "id": dispatch_id,
+                    "manager_id": manager_id,
+                    "coordinator_session_key": None,
+                    "seat_key": seat_key,
+                    "role_kind": role_kind,
+                    "role_key": role_key,
+                    "role_charter": str(spec_resolved.get("charter") or ""),
+                    "title": str(spec_resolved.get("display_name") or seat_key),
+                    "spec": prompt_text,
+                    "profile_id": spec_resolved.get("profile_id"),
+                    "worktree_mode": worktree_mode,
+                    "work_dir": effective_work_dir,
+                    "workspace_id": workspace_id,
+                    "owned_paths": owned_paths,
+                    "state": "working",
+                    "keep_open": False,
+                    "transport_mode": session.transport_mode,
+                    "prompt_signature": sig,
+                    "provider_session_id": resume_sid,
+                    "runtime_type": session.runtime_type,
+                    "turn_count": int(latest.get("turn_count") or 0) if (reusable and latest) else 0,
+                    "cached_input_tokens": int(latest.get("cached_input_tokens") or 0) if (reusable and latest) else 0,
+                    "total_input_tokens": int(latest.get("total_input_tokens") or 0) if (reusable and latest) else 0,
+                    "last_outcome": latest.get("last_outcome") if (reusable and latest) else None,
+                    "last_summary": latest.get("last_summary") if (reusable and latest) else None,
+                    "files_modified": list(latest.get("files_modified") or ()) if (reusable and latest) else [],
+                    "review_mode": "on_demand",
+                    "idle_expires_at": None,
+                    "ended_at": None,
+                    "specialist_id": specialist_id,
+                    "project_id": eff_project_id,
+                    "chat_session_id": chat_session_id,
+                    "memory_version_used": memory_version_used,
+                    "knowledge_sha256": knowledge_sha256,
+                })
+                initial_seq = await self._safe_max_event_seq(dispatch_id)
+                new_handle = _LiveHandle(
+                    dispatch_id=dispatch_id,
+                    task_id=None,
+                    manager_id=manager_id,
+                    seat_key=seat_key,
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    session=session,
+                    prompt_signature=sig,
+                    run_id=f"live-{dispatch_id}",
+                    work_dir=effective_work_dir,
+                    dispatch_kind="direct_chat",
+                    specialist_id=specialist_id,
+                    project_id=eff_project_id,
+                    chat_session_id=chat_session_id,
+                    memory_version_used=memory_version_used,
+                    knowledge_sha256=knowledge_sha256,
+                    base_repo_dir=workspace_id,
+                    worktree_mode=worktree_mode,
+                    role_charter=str(spec_resolved.get("charter") or ""),
+                    owned_paths=list(owned_paths),
+                    keep_open=False,
+                    state="working",
+                    last_idle_at=self._clock(),
+                    event_seq=initial_seq,
+                    persist_event_cb=self._schedule_persist_event,
+                )
+                if before_launch is not None:
+                    await before_launch(chat_session_id)
+                if chat_sink is not None:
+                    if hasattr(chat_sink, "set_session_id"):
+                        chat_sink.set_session_id(chat_session_id)
+                    new_handle.chat_sinks.append(chat_sink)
+                new_handle.append_event(
+                    "resumed" if resume_sid else "started",
+                    f"direct chat with {seat_key} ({session.runtime_type}/{session.transport_mode})",
+                    {"specialist_id": specialist_id, "reused": bool(resume_sid)},
+                    actor="operator",
+                )
+                self._handles[dispatch_id] = new_handle
+                self._publish_state(row, reused=bool(resume_sid))
+                async with new_handle.lock:
+                    self._launch_turn_locked(new_handle, prompt_text)
+                return row, new_handle, ("resumed" if resume_sid else "started")
+
+    async def _deliver_to_live_handle(
+        self,
+        handle: _LiveHandle,
+        *,
+        did: str,
+        thread_id: str,
+        task_id: str | None,
+        seat_key: str,
+        prompt: str,
+        eff_delivery: str,
+        chat_sink: Any = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Deliver an operator workbench prompt to an already-live handle (idle -> wake, working -> steer/queue)."""
+        async with handle.lock:
+            if handle.state not in ("idle", "working"):
+                return None
+            if before_launch is not None:
+                await before_launch(thread_id)
             if chat_sink is not None:
                 if hasattr(chat_sink, "set_session_id"):
-                    chat_sink.set_session_id(chat_session_id)
-                new_handle.chat_sinks.append(chat_sink)
-            new_handle.append_event(
-                "resumed" if resume_sid else "started",
-                f"direct chat with {seat_key} ({session.runtime_type}/{session.transport_mode})",
-                {"specialist_id": specialist_id, "reused": bool(resume_sid)},
-                actor="operator",
-            )
-            self._handles[dispatch_id] = new_handle
-            self._publish_state(row, reused=bool(resume_sid))
-            async with new_handle.lock:
-                self._launch_turn_locked(new_handle, prompt_text)
-            return row, new_handle, ("resumed" if resume_sid else "started")
+                    chat_sink.set_session_id(thread_id)
+                handle.chat_sinks.append(chat_sink)
+            if handle.state == "idle":
+                updated_row = await db_live_workers.update_dispatch(
+                    did, {"state": "working", "idle_expires_at": None, "chat_session_id": thread_id},
+                )
+                handle.append_event("turn_start", prompt[:500], {"source": "operator_chat"}, actor="operator")
+                self._launch_turn_locked(handle, prompt)
+                if updated_row is not None:
+                    self._publish_state(updated_row)
+                return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "woken"}
+
+            if eff_delivery == "steer" and handle.session.can_steer:
+                res = await handle.session.steer(prompt)
+                if res is DeliveryResult.ACCEPTED:
+                    handle.append_event("steer", prompt[:500], {"source": "operator_chat"}, actor="operator")
+                    self._publish_delta(
+                        task_id=task_id or f"direct:{did}",
+                        dispatch_id=did,
+                        seat_key=seat_key,
+                        kind="steer",
+                        text=prompt[:500],
+                        meta={"source": "operator_chat"},
+                    )
+                    return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "steered"}
+            handle.pending_prompts.append(prompt)
+            handle.append_event("turn_start", prompt[:500], {"stage": "queued", "source": "operator_chat"}, actor="operator")
+            return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "queued"}
 
     async def operator_send(
         self,
@@ -4187,6 +4290,7 @@ class LiveWorkerPool:
         project_id: str | None = None,
         delivery: str | None = None,
         chat_sink: Any = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Deliver an operator workbench direct-chat message to a ``live_worker`` or ``specialist``.
 
@@ -4194,6 +4298,8 @@ class LiveWorkerPool:
           the Task Room (``sender_kind='operator'``, ``via='operator_direct'``), increments
           ``tasks.human_interventions``, and schedules a debounced/immediate ``@lead`` wakeup.
         - Supports ``delivery='steer'`` (or default ``queue``) and attaches ``chat_sink`` for live SSE.
+        - Invokes ``before_launch(thread_id)`` BEFORE launching/steering/queuing a turn so user messages
+          are always persisted before assistant replies on the exact resolved thread.
         """
         prompt = text.strip()
         if not prompt:
@@ -4208,6 +4314,7 @@ class LiveWorkerPool:
                 project_id=project_id,
                 prompt_text=prompt,
                 chat_sink=chat_sink,
+                before_launch=before_launch,
             )
             did = str(row["id"])
             if mode in ("started", "resumed"):
@@ -4257,38 +4364,19 @@ class LiveWorkerPool:
 
         handle = self._handles.get(did)
         if handle is not None:
-            async with handle.lock:
-                if chat_sink is not None:
-                    if hasattr(chat_sink, "set_session_id"):
-                        chat_sink.set_session_id(thread_id)
-                    handle.chat_sinks.append(chat_sink)
-                if handle.state == "idle":
-                    updated_row = await db_live_workers.update_dispatch(
-                        did, {"state": "working", "idle_expires_at": None, "chat_session_id": thread_id},
-                    )
-                    handle.append_event("turn_start", prompt[:500], {"source": "operator_chat"}, actor="operator")
-                    self._launch_turn_locked(handle, prompt)
-                    if updated_row is not None:
-                        self._publish_state(updated_row)
-                    return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "woken"}
-
-                if handle.state == "working":
-                    if eff_delivery == "steer" and handle.session.can_steer:
-                        res = await handle.session.steer(prompt)
-                        if res is DeliveryResult.ACCEPTED:
-                            handle.append_event("steer", prompt[:500], {"source": "operator_chat"}, actor="operator")
-                            self._publish_delta(
-                                task_id=task_id or f"direct:{did}",
-                                dispatch_id=did,
-                                seat_key=seat_key,
-                                kind="steer",
-                                text=prompt[:500],
-                                meta={"source": "operator_chat"},
-                            )
-                            return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "steered"}
-                    handle.pending_prompts.append(prompt)
-                    handle.append_event("turn_start", prompt[:500], {"stage": "queued", "source": "operator_chat"}, actor="operator")
-                    return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "queued"}
+            delivered = await self._deliver_to_live_handle(
+                handle,
+                did=did,
+                thread_id=thread_id,
+                task_id=task_id,
+                seat_key=seat_key,
+                prompt=prompt,
+                eff_delivery=eff_delivery,
+                chat_sink=chat_sink,
+                before_launch=before_launch,
+            )
+            if delivered is not None:
+                return delivered
 
         # Cold / released dispatch: resume task seat or direct_chat specialist.
         if task_id is not None:
@@ -4312,6 +4400,8 @@ class LiveWorkerPool:
                 "reuse_existing": True,
                 "fresh_session": False,
             }
+            if before_launch is not None:
+                await before_launch(thread_id)
             if chat_sink is not None and hasattr(chat_sink, "set_session_id"):
                 chat_sink.set_session_id(thread_id)
             await self._start_or_reuse_seat(
@@ -4324,14 +4414,32 @@ class LiveWorkerPool:
             )
             return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "resumed"}
 
-        # Cold direct_chat dispatch backed by a specialist:
+        # Cold direct_chat dispatch backed by a specialist: always propagate resolved dispatch_id & thread_id
+        # and deliver the prompt if an active live handle was reused.
         if row.get("specialist_id"):
-            _, _, mode = await self._ensure_direct_chat_dispatch(
+            dc_row, dc_handle, mode = await self._ensure_direct_chat_dispatch(
                 str(row["specialist_id"]),
                 project_id=row.get("project_id"),
                 prompt_text=prompt,
                 chat_sink=chat_sink,
+                before_launch=before_launch,
             )
-            return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": mode}
+            eff_did = str(dc_row["id"])
+            eff_thread = db_chat.worker_chat_thread(eff_did)
+            if mode == "reuse_live":
+                delivered = await self._deliver_to_live_handle(
+                    dc_handle,
+                    did=eff_did,
+                    thread_id=eff_thread,
+                    task_id=None,
+                    seat_key=str(dc_row.get("seat_key") or seat_key),
+                    prompt=prompt,
+                    eff_delivery=eff_delivery,
+                    chat_sink=chat_sink,
+                    before_launch=before_launch,
+                )
+                if delivered is not None:
+                    return delivered
+            return {"dispatch_id": eff_did, "session_id": eff_thread, "delivery_mode": mode}
 
         raise OpError(ErrorCode.CONFLICT, f"live worker dispatch {did!r} cannot be resumed")

@@ -1339,7 +1339,7 @@ class SpecialistMemoryDistillService:
             candidate,
             base_version=job.base_version,
             mode=job.mode,
-            source_dispatch_id=job.dedupe_id,
+            source_dispatch_id=job.input_payload.source_dispatch_id or job.dedupe_id,
             source_task_id=job.input_payload.source_task_id,
             diff_summary=diff_summary,
             record_id=result.record_id,

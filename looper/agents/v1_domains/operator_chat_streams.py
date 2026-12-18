@@ -243,26 +243,42 @@ async def _deliver_live_worker_chat(
         else (session_id or f"{db_chat.WORKER_CHAT_PREFIX}pending")
     )
     sink = _LiveWorkerChatSink(adapter, correlation_id, initial_thread, msg_id)
-    res = await pool.operator_send(
-        target_kind=str(target_arg["kind"]),
-        text=text,
-        dispatch_id=target_arg.get("dispatch_id"),
-        specialist_id=target_arg.get("specialist_id"),
-        project_id=target_arg.get("project_id"),
-        delivery=delivery,
-        chat_sink=sink,
-    )
-    resolved_thread = str(res["session_id"])
-    sink._session_id = resolved_thread
+    user_saved = False
+
+    async def _persist_user_before_launch(resolved_thread: str) -> None:
+        nonlocal user_saved
+        if user_saved:
+            return
+        sink.set_session_id(resolved_thread)
+        user_saved = True
+        try:
+            await db_chat.save_message(
+                session_id=resolved_thread,
+                message_id=msg_id,
+                role="user",
+                content=text,
+            )
+        except Exception:
+            logger.debug("failed to persist live worker user chat message", exc_info=True)
+
     try:
-        await db_chat.save_message(
-            session_id=resolved_thread,
-            message_id=msg_id,
-            role="user",
-            content=text,
+        res = await pool.operator_send(
+            target_kind=str(target_arg["kind"]),
+            text=text,
+            dispatch_id=target_arg.get("dispatch_id"),
+            specialist_id=target_arg.get("specialist_id"),
+            project_id=target_arg.get("project_id"),
+            delivery=delivery,
+            chat_sink=sink,
+            before_launch=_persist_user_before_launch,
         )
     except Exception:
-        logger.debug("failed to persist live worker user chat message", exc_info=True)
+        if adapter is not None and hasattr(adapter, "close_sse_stream"):
+            adapter.close_sse_stream(correlation_id)
+        raise
+
+    resolved_thread = str(res["session_id"])
+    await _persist_user_before_launch(resolved_thread)
     return {"correlation_id": correlation_id}
 
 
