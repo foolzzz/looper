@@ -875,5 +875,220 @@ describe("Work page shell", () => {
     expect(window.location.hash).toBe("#work/manager");
     expect(host.querySelector('header[aria-label="当前任务"] [data-work-manager-role="secretary"]')).not.toBeNull();
   });
+
+  it("never calls live_workers/list on manager or planner tasks, and renders Live Workers strip, review toggle, and LiveWorkerPanel for employee-mode tasks while hiding empty steps", async () => {
+    window.localStorage.setItem("looper.work.right-collapsed", "false");
+    let reviewEnabled = false;
+    const workers = [
+      {
+        dispatch_id: "dsp-be-1",
+        task_id: "t-emp",
+        manager_id: "manager-core",
+        seat_key: "backend@w1",
+        role_kind: "work",
+        role_key: "backend",
+        role_charter: "API service",
+        title: "Build API",
+        state: "working",
+        transport_mode: "duplex_chat",
+        worktree_mode: "worktree",
+        work_dir: "/repo/beta",
+        owned_paths: ["src/api/"],
+        turn_count: 2,
+        cached_input_tokens: 4000,
+        total_input_tokens: 5000,
+        cache_hit_ratio: 0.8,
+        review_mode: "on_demand",
+        review_verdict: null,
+        last_reviewed_sha: null,
+        fast_fix_rounds: 0,
+        last_outcome: null,
+        last_summary: "Implemented handler.",
+        files_modified: ["src/api/handler.py"],
+        keep_open: true,
+        idle_expires_at: null,
+        created_at: "2026-12-18T04:00:00Z",
+        updated_at: "2026-12-18T04:05:00Z",
+        ended_at: null,
+      },
+      {
+        dispatch_id: "dsp-fe-1",
+        task_id: "t-emp",
+        manager_id: "manager-core",
+        seat_key: "frontend@w2",
+        role_kind: "work",
+        role_key: "frontend",
+        role_charter: "UI panel",
+        title: "Build UI",
+        state: "idle",
+        transport_mode: "duplex_chat",
+        worktree_mode: "worktree",
+        work_dir: "/repo/beta",
+        owned_paths: ["web/src/"],
+        turn_count: 1,
+        cached_input_tokens: 0,
+        total_input_tokens: 0,
+        cache_hit_ratio: 0,
+        review_mode: "on_demand",
+        review_verdict: null,
+        last_reviewed_sha: null,
+        fast_fix_rounds: 0,
+        last_outcome: null,
+        last_summary: null,
+        files_modified: [],
+        keep_open: true,
+        idle_expires_at: null,
+        created_at: "2026-12-18T04:00:00Z",
+        updated_at: "2026-12-18T04:05:00Z",
+        ended_at: null,
+      },
+    ];
+
+    handler = (url, method, body) => {
+      if (url.includes("tasks/detail") && body.task_id === "t-emp") {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: "t-emp",
+              title: "Employee Live Task",
+              name: "Employee Live Task",
+              requirement: "Ship live workers",
+              status: "running",
+              group: "in_progress",
+              phase: "executing",
+              project_id: "p-beta",
+              project_name: "Beta",
+              work_dir: "/repo/beta",
+              coordinator_mode: "employee",
+              steps: [],
+              gates: [],
+              roles: [],
+              agents: null,
+              builtin_role_stats: {
+                worker: { runs: 0, cost_usd: 0 },
+                reviewer: { runs: 0, cost_usd: 0 },
+              },
+              created_at: "2026-12-18T04:00:00Z",
+              updated_at: "2026-12-18T04:05:00Z",
+              completed_at: null,
+              attempt_ended_at: null,
+              config: {},
+              origin_channel_id: "web",
+              result_summary: null,
+              error: null,
+              fail_kind: null,
+              task_budget_usd: null,
+              own_budget_usd: null,
+              goal_id: "g-emp",
+              planner_id: null,
+              correlation_id: "c-emp",
+              schedule_id: null,
+              schedule_name: null,
+              continues_schedule_session: false,
+            },
+          },
+        };
+      }
+      if (url.includes("/api/v1/live_workers/list")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: "t-emp",
+              coordinator_mode: "employee",
+              coordinator_session_key: "task:web:t-emp",
+              review_enabled: reviewEnabled,
+              global_review_enabled: false,
+              task_review_override: reviewEnabled ? true : null,
+              workers,
+            },
+          },
+        };
+      }
+      if (url.includes("/api/v1/live_workers/set_review")) {
+        reviewEnabled = Boolean(body.enabled);
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: "t-emp",
+              review_enabled: reviewEnabled,
+              global_review_enabled: Boolean(body.apply_globally) ? reviewEnabled : false,
+              task_review_override: Boolean(body.apply_globally) ? null : reviewEnabled,
+              reviewer_dispatch_id: reviewEnabled ? "dsp-rev-1" : null,
+            },
+          },
+        };
+      }
+      if (url.includes("/api/v1/live_workers/read")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              worker: workers[0],
+              events: [],
+              room_messages: [],
+            },
+          },
+        };
+      }
+      return workHandler(url, method, body);
+    };
+
+    // 1. On #work/manager, ZERO live_workers calls fire.
+    window.history.replaceState(null, "", "#work/manager");
+    await render(<App />);
+    expect(calls.some((c) => c.url.includes("/api/v1/live_workers/"))).toBe(false);
+
+    // 2. Navigate to employee-mode task #work/task/t-emp.
+    window.history.replaceState(null, "", "#work/task/t-emp");
+    await render(<WorkPage sub="task/t-emp" onNavigate={vi.fn()} />);
+    await settle();
+
+    expect(calls.some((c) => c.url.includes("/api/v1/live_workers/list") && c.body.task_id === "t-emp")).toBe(true);
+    const strip = host.querySelector("[data-live-workers-strip]")!;
+    expect(strip).not.toBeNull();
+    expect(strip.querySelector('[data-live-worker-pill="backend@w1"]')?.textContent).toContain("工作中");
+    expect(strip.querySelector("[data-live-worker-review-toggle]")?.textContent).toContain("自动跟审: 关");
+    expect(strip.querySelector("[data-release-idle-workers]")?.textContent).toContain("释放空闲 (1)");
+
+    // Empty legacy Steps DAG section is hidden for employee-mode tasks with 0 steps (positive control: User Gates is still rendered).
+    let detailsAside = host.querySelector('aside[aria-label="任务详情"]');
+    if (!detailsAside) {
+      const openDetailBtn = host.querySelector<HTMLButtonElement>('button[aria-label="展开任务详情"]');
+      expect(openDetailBtn).not.toBeNull();
+      await act(async () => { openDetailBtn?.click(); });
+      await settle();
+      detailsAside = host.querySelector('aside[aria-label="任务详情"]');
+    }
+    expect(detailsAside).not.toBeNull();
+    expect(detailsAside?.querySelector('section[aria-label="审批关卡"]')).not.toBeNull();
+    expect(detailsAside?.querySelector('section[aria-label="执行步骤"]')).toBeNull();
+
+    // Toggling review calls /api/v1/live_workers/set_review.
+    const reviewBtn = strip.querySelector<HTMLButtonElement>("[data-live-worker-review-toggle]")!;
+    await act(async () => { reviewBtn.click(); });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url.includes("/api/v1/live_workers/set_review")
+          && c.body.task_id === "t-emp"
+          && c.body.enabled === true,
+      ),
+    ).toBe(true);
+    expect(strip.querySelector("[data-live-worker-review-toggle]")?.textContent).toContain("自动跟审: 异步开");
+
+    // Clicking backend@w1 opens LiveWorkerPanel.
+    const seatPill = strip.querySelector<HTMLButtonElement>('[data-live-worker-pill="backend@w1"]')!;
+    await act(async () => { seatPill.click(); });
+    await settle();
+    expect(host.querySelector('[data-live-worker-panel="dsp-be-1"]')).not.toBeNull();
+  });
 });
 
