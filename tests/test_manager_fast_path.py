@@ -156,6 +156,8 @@ def test_cut1_instant_ack_eligibility() -> None:
     for quick in ("G-12 approve", "建 I-42", "驳回 I-42 reason", "撤销 task-abc1", "确认 L-1", "记 M-1"):
         assert _is_instant_ack_eligible(quick, _web_envelope(quick)) is False
     assert _is_instant_ack_eligible("reply", _lark_envelope("reply", reply_to="om_parent")) is False
+    assert _is_instant_ack_eligible("你好", _lark_envelope("你好")) is False
+    assert _is_instant_ack_eligible("你好", _web_envelope("你好", client={"id": "c1"})) is False
 
 
 def test_cut1_cut3_cut4_hot_turn_fast_path_and_streaming(

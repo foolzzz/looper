@@ -532,3 +532,46 @@ def test_http_mcp_manager_published_binding_fallback_non_main_session() -> None:
             await server.stop()
 
     asyncio.run(_run())
+
+
+def test_fake_claude_mcp_supports_http_mcp_config(tmp_path: Path) -> None:
+    """evals.prompt_regression.fake_claude._mcp must support Streamable HTTP MCP configs."""
+    from evals.prompt_regression import fake_claude as eval_fake_claude
+
+    async def _ping_tool(call: Any) -> dict[str, Any]:
+        return {"pong": call.arguments.get("v", "ok")}
+
+    tool = Tool(
+        name="looper_ping_http",
+        description="Ping over HTTP MCP",
+        schema={"type": "object", "properties": {"v": {"type": "string"}}},
+        risk=Risk.READ,
+        run=_ping_tool,
+    )
+    manager_ops = ManagerOps(
+        Platform(bus=None, task_router=None),
+        url="http://127.0.0.1:1",
+        token="fake-claude-http-tok",
+        tools=[tool],
+    )
+
+    async def _run() -> None:
+        server, base_url = await _start_server(manager_ops=manager_ops)
+        try:
+            mcp_file = tmp_path / "mcp-http.json"
+            mcp_file.write_text(
+                json.dumps({"mcpServers": {"looper": http_server_config(base_url, "fake-claude-http-tok")}}),
+                encoding="utf-8",
+            )
+            rpc = await asyncio.to_thread(eval_fake_claude._mcp, ["--mcp-config", str(mcp_file)])
+            listed = await asyncio.to_thread(rpc, "tools/list", {})
+            assert any(t["name"] == "looper_ping_http" for t in listed["result"]["tools"])
+            called = await asyncio.to_thread(
+                rpc, "tools/call", {"name": "looper_ping_http", "arguments": {"v": "hello"}}
+            )
+            assert called["result"]["isError"] is False
+            assert json.loads(called["result"]["content"][0]["text"]) == {"status": "ok", "result": {"pong": "hello"}}
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())

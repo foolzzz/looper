@@ -662,7 +662,12 @@ def is_stop_command(text: str) -> bool:
 
 
 def _is_instant_ack_eligible(text: str, envelope: MessageEnvelope) -> bool:
-    """True for ordinary chat messages eligible for immediate T+0ms turn.started + thinking ack."""
+    """True for ordinary Web/dashboard operator chat messages eligible for immediate T+0ms turn.started + thinking ack."""
+    if _message_origin(envelope)["channel"] != "web":
+        return False
+    channel_context = envelope.payload.get("channel_context")
+    if isinstance(channel_context, Mapping) and bool(channel_context.get("client")):
+        return False
     stripped = text.strip()
     if not stripped:
         return False
@@ -2384,7 +2389,7 @@ class ManagerAgent:
             # Instant T+0ms ack for non-command, non-quick-reply operator messages before DB/prep work.
             if (
                 self._bus is not None
-                and not self._turned_off
+                and not getattr(self, "_turned_off", False)
                 and _is_instant_ack_eligible(text, envelope)
             ):
                 early_turn_started_sent = await token.step("status_thinking", self._emit_instant_ack(envelope, token))
@@ -2888,7 +2893,7 @@ class ManagerAgent:
                     quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
                     sections=False, turn=ask.turn, persona_scope=persona_scope, activity=activity,
                     handoff=handoff_context_block))
-            else:
+            elif getattr(self, "_state_delta_enabled", False):
                 turn_text, sections_snapshot = await token.step(
                     "build_user_message",
                     self._build_user_message_with_delta(
@@ -2899,6 +2904,13 @@ class ManagerAgent:
                         handoff=handoff_context_block, switch=switch,
                     ),
                 )
+            else:
+                turn_text = await token.step("build_user_message", self._build_user_message(
+                    ask.message, ask.note, channel=channel_line(envelope), envelope=envelope,
+                    attachments=[*attachments, *(ask.quoted.attachments if ask.quoted else ())],
+                    quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
+                    turn=ask.turn, persona_scope=persona_scope, activity=activity,
+                    handoff=handoff_context_block))
         return Prepared(
             envelope=envelope, turn=ask.turn, message=ask.message, note=ask.note, retried=ask.retried, system_prompt=system_prompt,
             launch=launch, prompt_file=prompt_file, signature=resolved_sig, switch=switch, turn_text=turn_text,
@@ -5562,7 +5574,11 @@ class ManagerAgent:
     async def _workflows_section(self) -> list[str]:
         from ...db import workflows
 
-        rows = await workflows.list_workflows()
+        try:
+            rows = await workflows.list_workflows()
+        except Exception:
+            logger.warning("%s could not list workflows", self._log, exc_info=True)
+            return []
         if not rows:
             return []
         return ["Workflows (workflow is its key; use only when the user names one or the project has a default; "

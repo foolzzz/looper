@@ -670,3 +670,96 @@ def test_broadcaster_task_rings_lru_bounded() -> None:
     bc.publish("t4", {"n": 1})
     assert set(bc._task_rings.keys()) == {"t3", "t4"}
     assert "t1" not in bc._task_evicted_seq
+
+
+def test_start_workers_reuses_seat_when_role_key_and_owned_paths_omitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling start_workers on an existing seat_key without repeating role_key / role_charter /
+    owned_paths must inherit the seat's invariant role_key/role_kind/worktree_mode and reuse the
+    live session (reused=True, identical prompt_signature, zero session rebuilds)."""
+    stored_rows: dict[str, dict[str, Any]] = {}
+    task_row = {"id": "task-reuse1", "project_id": "proj-1", "work_dir": str(tmp_path), "coordinator_mode": "employee", "coordinator_session_key": "task:web:task-reuse1", "review_enabled": False}
+    built_sessions: list[Any] = []
+
+    class _IdleSession:
+        runtime_type = "claude-code"
+        transport_mode = "stdio"
+        can_steer = False
+        session_id = "sid-reuse-1"
+
+        async def run_turn(self, _prompt: str, _on_event: Any, **_kw: Any) -> Any:
+            return live_workers_mod.LiveTurnResult(outcome="done", summary="ok", session_id="sid-reuse-1")
+
+        async def stop(self, **_kw: Any) -> None:
+            return None
+
+    async def _fake_get_task(tid: str) -> dict[str, Any] | None:
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def _fake_list_dispatches(*, task_id: str | None = None, **_kw: Any) -> list[dict[str, Any]]:
+        return [dict(r) for r in stored_rows.values() if task_id is None or r["task_id"] == task_id]
+
+    async def _fake_upsert(row: dict[str, Any]) -> dict[str, Any]:
+        merged = {**stored_rows.get(row["id"], {}), **row}
+        stored_rows[row["id"]] = merged
+        return dict(merged)
+
+    async def _fake_update(dispatch_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        merged = {**stored_rows.get(dispatch_id, {"id": dispatch_id}), **fields}
+        stored_rows[dispatch_id] = merged
+        return dict(merged)
+
+    async def _fake_get(dispatch_id: str) -> dict[str, Any] | None:
+        row = stored_rows.get(dispatch_id)
+        return dict(row) if row is not None else None
+
+    async def _fake_false(*_a: Any, **_kw: Any) -> bool:
+        return False
+
+    async def _fake_ttl() -> int:
+        return 300
+
+    monkeypatch.setattr(live_workers_mod.db_tasks, "get_task", _fake_get_task)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "list_dispatches", _fake_list_dispatches)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "upsert_dispatch", _fake_upsert)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "update_dispatch", _fake_update)
+    monkeypatch.setattr(live_workers_mod.db_live_workers, "get_dispatch", _fake_get)
+    monkeypatch.setattr(live_workers_mod, "global_review_enabled", _fake_false)
+    monkeypatch.setattr(live_workers_mod, "default_idle_ttl_seconds", _fake_ttl)
+
+    def _factory(_spec: Any) -> _IdleSession:
+        s = _IdleSession()
+        built_sessions.append(s)
+        return s
+
+    async def _run() -> None:
+        pool = LiveWorkerPool(runtime_root=tmp_path, session_factory=_factory)
+        monkeypatch.setattr(pool, "_dispatch_async_review_if_configured", lambda *_a, **_kw: asyncio.sleep(0))
+
+        started = await pool.start_workers(
+            task_id="task-reuse1",
+            workers=[{"seat_key": "backend@w1", "role_key": "backend", "spec": "Build login", "owned_paths": ["looper/auth"]}],
+        )
+        w1 = started["workers"][0]
+        assert w1["reused"] is False
+        h1 = pool._handles[w1["dispatch_id"]]
+        assert h1.turn_task is not None
+        await h1.turn_task
+        sig1 = stored_rows[w1["dispatch_id"]]["prompt_signature"]
+
+        # Turn 2 omits role_key, role_charter, and owned_paths -> MUST reuse existing live handle!
+        reused = await pool.start_workers(
+            task_id="task-reuse1",
+            workers=[{"seat_key": "backend@w1", "spec": "Add refresh token"}],
+        )
+        assert reused["workers"][0]["reused"] is True
+        assert h1.turn_task is not None
+        await h1.turn_task
+        assert len(built_sessions) == 1
+        assert stored_rows[w1["dispatch_id"]]["prompt_signature"] == sig1
+        assert stored_rows[w1["dispatch_id"]]["role_key"] == "backend"
+        assert stored_rows[w1["dispatch_id"]]["owned_paths"] == ["looper/auth"]
+        await pool.stop_all()
+
+    asyncio.run(_run())

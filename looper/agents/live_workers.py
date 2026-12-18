@@ -1123,11 +1123,20 @@ class LiveWorkerPool:
         normalized_specs: list[dict[str, Any]] = []
         seen_seats: set[str] = set()
         for idx, raw in enumerate(workers):
-            role_kind = str(raw.get("role_kind") or "work").strip().lower()
+            fresh_session = bool(raw.get("fresh_session", False))
+            reuse_existing = bool(raw.get("reuse_existing", True)) and not fresh_session
+            raw_seat = str(raw.get("seat_key") or "").strip()
+            existing_seat = existing_by_seat.get(raw_seat) if (raw_seat and reuse_existing) else None
+            raw_role_kind = str(raw.get("role_kind") or "").strip().lower()
+            role_kind = raw_role_kind or (str(existing_seat.get("role_kind") or "").strip().lower() if existing_seat else "") or "work"
             if role_kind not in ("work", "review"):
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].role_kind must be 'work' or 'review'")
-            role_key = str(raw.get("role_key") or ("reviewer" if role_kind == "review" else "worker")).strip() or "worker"
-            raw_seat = str(raw.get("seat_key") or "").strip()
+            raw_role_key = str(raw.get("role_key") or "").strip()
+            role_key = (
+                raw_role_key
+                or (str(existing_seat.get("role_key") or "").strip() if existing_seat else "")
+                or ("reviewer" if role_kind == "review" else "worker")
+            ) or "worker"
             raw_name = str(raw.get("name") or "").strip()
             if raw_seat:
                 seat_key = validate_seat_key(raw_seat)
@@ -1139,10 +1148,17 @@ class LiveWorkerPool:
             if seat_key in seen_seats:
                 raise OpError(ErrorCode.CONFLICT, f"duplicate seat_key {seat_key!r} in start_workers batch")
             seen_seats.add(seat_key)
+            if existing_seat is None and reuse_existing:
+                existing_seat = existing_by_seat.get(seat_key)
             spec_text = str(raw.get("spec") or "").strip()
             if not spec_text:
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].spec must be non-empty")
-            worktree_mode = str(raw.get("worktree_mode") or "shared").strip().lower()
+            raw_wt_mode = str(raw.get("worktree_mode") or "").strip().lower()
+            worktree_mode = (
+                raw_wt_mode
+                or (str(existing_seat.get("worktree_mode") or "").strip().lower() if existing_seat else "")
+                or "shared"
+            )
             if worktree_mode not in ("shared", "worktree"):
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].worktree_mode must be 'shared' or 'worktree'")
             review_mode = str(raw.get("review_mode") or "async").strip().lower()
@@ -1166,7 +1182,7 @@ class LiveWorkerPool:
                 "keep_open": bool(raw.get("keep_open", False)),
                 "review_mode": review_mode,
                 "reuse_existing": bool(raw.get("reuse_existing", True)),
-                "fresh_session": bool(raw.get("fresh_session", False)),
+                "fresh_session": fresh_session,
             })
 
         # Enforce shared owned_paths mutual exclusion across all concurrent shared work seats.
