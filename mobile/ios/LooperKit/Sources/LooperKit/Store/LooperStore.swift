@@ -1619,8 +1619,13 @@ public final class LooperStore {
     public func createSession(name: String, profileId: String? = nil) async -> ManagerSessionInfo? {
         guard let server = activeServer else { return nil }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
-            let created = try await client.createManagerSession(name: name, profileId: profileId)
+            let created = try await client.createManagerSession(
+                name: name,
+                profileId: profileId,
+                managerId: managerId
+            )
             guard activeServerId == server.id else { return nil }
             await loadManagersAndSessions()
             if let sid = created.sessionId {
@@ -1640,8 +1645,13 @@ public final class LooperStore {
     public func renameSession(sessionId: String, name: String) async {
         guard let server = activeServer else { return }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
-            _ = try await client.renameManagerSession(sessionId: sessionId, name: name)
+            _ = try await client.renameManagerSession(
+                sessionId: sessionId,
+                name: name,
+                managerId: managerId
+            )
             guard activeServerId == server.id else { return }
             await loadManagersAndSessions()
             lastErrorMessage = nil
@@ -1655,12 +1665,29 @@ public final class LooperStore {
     public func archiveSession(sessionId: String) async {
         guard let server = activeServer else { return }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
-            _ = try await client.archiveManagerSession(sessionId: sessionId)
+            _ = try await client.archiveManagerSession(sessionId: sessionId, managerId: managerId)
             guard activeServerId == server.id else { return }
             if chatSessionId == sessionId {
                 startNewConversation()
             }
+            await loadManagersAndSessions()
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id { handleAPIError(error) }
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+        }
+    }
+
+    public func restoreSession(sessionId: String) async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
+        do {
+            _ = try await client.restoreManagerSession(sessionId: sessionId, managerId: managerId)
+            guard activeServerId == server.id else { return }
             await loadManagersAndSessions()
             lastErrorMessage = nil
         } catch let error as LooperAPIError {
@@ -1759,6 +1786,79 @@ public final class LooperStore {
         guard let server = activeServer else { throw LooperAPIError.missingToken }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         return try await client.fetchTaskPRStatus(taskId: taskId)
+    }
+
+    // MARK: - Live Workers & Auto-Review
+
+    public func listLiveWorkers(taskId: String) async throws -> LiveWorkersListResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.listLiveWorkers(taskId: taskId)
+    }
+
+    public func readLiveWorker(dispatchId: String, limit: Int? = nil) async throws -> LiveWorkerReadResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.readLiveWorker(dispatchId: dispatchId, limit: limit)
+    }
+
+    public func sendToLiveWorker(
+        taskId: String,
+        to: String,
+        body: String,
+        kind: String? = nil,
+        delivery: String? = nil,
+        interrupt: Bool? = nil,
+        keepOpen: Bool? = nil
+    ) async throws -> LiveWorkerSendResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.sendToLiveWorker(
+            LiveWorkerSendRequest(
+                taskId: taskId,
+                to: to,
+                body: body,
+                kind: kind,
+                delivery: delivery,
+                interrupt: interrupt,
+                keepOpen: keepOpen
+            )
+        )
+    }
+
+    public func stopLiveWorker(
+        taskId: String,
+        dispatchId: String? = nil,
+        action: String? = nil
+    ) async throws -> LiveWorkerStopResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.stopLiveWorker(
+            LiveWorkerStopRequest(
+                taskId: taskId,
+                dispatchId: dispatchId,
+                action: action
+            )
+        )
+    }
+
+    public func setLiveWorkerReview(
+        enabled: Bool,
+        taskId: String? = nil,
+        applyGlobally: Bool? = nil
+    ) async throws -> SetLiveWorkerReviewResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.setLiveWorkerReview(
+            SetLiveWorkerReviewRequest(
+                enabled: enabled,
+                taskId: taskId,
+                applyGlobally: applyGlobally
+            )
+        )
     }
 
     public func controlTask(taskId: String, action: String) async {

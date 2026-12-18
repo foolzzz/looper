@@ -164,9 +164,10 @@ public protocol LooperClientProtocol: Sendable {
 
     func listManagers() async throws -> [ManagerInfo]
     func listManagerSessions(managerId: String?) async throws -> [ManagerSessionInfo]
-    func createManagerSession(name: String, profileId: String?) async throws -> ManagerSessionInfo
-    func renameManagerSession(sessionId: String, name: String) async throws -> ManagerSessionInfo
-    func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo
+    func createManagerSession(name: String, profileId: String?, managerId: String?) async throws -> ManagerSessionInfo
+    func renameManagerSession(sessionId: String, name: String, managerId: String?) async throws -> ManagerSessionInfo
+    func archiveManagerSession(sessionId: String, managerId: String?) async throws -> ManagerSessionInfo
+    func restoreManagerSession(sessionId: String, managerId: String?) async throws -> ManagerSessionInfo
     func forkOperatorSession(
         sessionId: String,
         manager: String?,
@@ -243,6 +244,12 @@ public protocol LooperClientProtocol: Sendable {
     func listArchivedTasks() async throws -> [ArchivedTaskItem]
     func listEmployeeCollabRequests(managerId: String?, collabKind: String?, limit: Int) async throws -> [EmployeeCollabRequest]
 
+    func listLiveWorkers(taskId: String) async throws -> LiveWorkersListResponse
+    func readLiveWorker(dispatchId: String, limit: Int?) async throws -> LiveWorkerReadResponse
+    func sendToLiveWorker(_ request: LiveWorkerSendRequest) async throws -> LiveWorkerSendResponse
+    func stopLiveWorker(_ request: LiveWorkerStopRequest) async throws -> LiveWorkerStopResponse
+    func setLiveWorkerReview(_ request: SetLiveWorkerReviewRequest) async throws -> SetLiveWorkerReviewResponse
+
     func replyGate(
         taskId: String,
         gate: String,
@@ -304,14 +311,31 @@ public extension LooperClientProtocol {
 
     func listManagers() async throws -> [ManagerInfo] { [] }
     func listManagerSessions(managerId: String? = nil) async throws -> [ManagerSessionInfo] { [] }
-    func createManagerSession(name: String, profileId: String? = nil) async throws -> ManagerSessionInfo {
+    func createManagerSession(
+        name: String,
+        profileId: String? = nil,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
         ManagerSessionInfo(key: "operator:web:op-stub", kind: "operator", name: name, sessionId: "op-stub")
     }
-    func renameManagerSession(sessionId: String, name: String) async throws -> ManagerSessionInfo {
+    func renameManagerSession(
+        sessionId: String,
+        name: String,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
         ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: name, sessionId: sessionId)
     }
-    func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo {
+    func archiveManagerSession(
+        sessionId: String,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
         ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: sessionId, sessionId: sessionId, state: "archived")
+    }
+    func restoreManagerSession(
+        sessionId: String,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
+        ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: sessionId, sessionId: sessionId, state: "active")
     }
     func forkOperatorSession(
         sessionId: String,
@@ -434,6 +458,26 @@ public extension LooperClientProtocol {
         limit: Int = 30
     ) async throws -> [EmployeeCollabRequest] {
         []
+    }
+
+    func listLiveWorkers(taskId: String) async throws -> LiveWorkersListResponse {
+        LiveWorkersListResponse(taskId: taskId)
+    }
+
+    func readLiveWorker(dispatchId: String, limit: Int? = nil) async throws -> LiveWorkerReadResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func sendToLiveWorker(_ request: LiveWorkerSendRequest) async throws -> LiveWorkerSendResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func stopLiveWorker(_ request: LiveWorkerStopRequest) async throws -> LiveWorkerStopResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func setLiveWorkerReview(_ request: SetLiveWorkerReviewRequest) async throws -> SetLiveWorkerReviewResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
     }
 }
 
@@ -730,44 +774,86 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
 
     public func createManagerSession(
         name: String,
-        profileId: String? = nil
+        profileId: String? = nil,
+        managerId: String? = nil
     ) async throws -> ManagerSessionInfo {
         struct Payload: Encodable {
             let name: String
             let profile_id: String?
+            let manager_id: String?
         }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = try authenticatedRequest(
             method: "POST",
             path: "/api/v1/manager_sessions/create",
-            body: Payload(name: name, profile_id: profileId)
+            body: Payload(
+                name: name,
+                profile_id: profileId,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil
+            )
         )
         return try await execute(request, expecting: ManagerSessionInfo.self)
     }
 
     public func renameManagerSession(
         sessionId: String,
-        name: String
+        name: String,
+        managerId: String? = nil
     ) async throws -> ManagerSessionInfo {
         struct Payload: Encodable {
             let session_id: String
             let name: String
+            let manager_id: String?
         }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = try authenticatedRequest(
             method: "POST",
             path: "/api/v1/manager_sessions/rename",
-            body: Payload(session_id: sessionId, name: name)
+            body: Payload(
+                session_id: sessionId,
+                name: name,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil
+            )
         )
         return try await execute(request, expecting: ManagerSessionInfo.self)
     }
 
-    public func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo {
+    public func archiveManagerSession(
+        sessionId: String,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
         struct Payload: Encodable {
             let session_id: String
+            let manager_id: String?
         }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = try authenticatedRequest(
             method: "POST",
             path: "/api/v1/manager_sessions/archive",
-            body: Payload(session_id: sessionId)
+            body: Payload(
+                session_id: sessionId,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil
+            )
+        )
+        return try await execute(request, expecting: ManagerSessionInfo.self)
+    }
+
+    public func restoreManagerSession(
+        sessionId: String,
+        managerId: String? = nil
+    ) async throws -> ManagerSessionInfo {
+        struct Payload: Encodable {
+            let session_id: String
+            let manager_id: String?
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/manager_sessions/restore",
+            body: Payload(
+                session_id: sessionId,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil
+            )
         )
         return try await execute(request, expecting: ManagerSessionInfo.self)
     }
@@ -1247,6 +1333,60 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         )
         let response = try await execute(request, expecting: EmployeeCollabListResponse.self)
         return response.requests
+    }
+
+    // MARK: - Live Workers & Auto-Review
+
+    public func listLiveWorkers(taskId: String) async throws -> LiveWorkersListResponse {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/live_workers/list",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: LiveWorkersListResponse.self)
+    }
+
+    public func readLiveWorker(dispatchId: String, limit: Int? = nil) async throws -> LiveWorkerReadResponse {
+        struct Payload: Encodable {
+            let dispatch_id: String
+            let limit: Int?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/live_workers/read",
+            body: Payload(dispatch_id: dispatchId, limit: limit)
+        )
+        return try await execute(request, expecting: LiveWorkerReadResponse.self)
+    }
+
+    public func sendToLiveWorker(_ payload: LiveWorkerSendRequest) async throws -> LiveWorkerSendResponse {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/live_workers/send",
+            body: payload
+        )
+        return try await execute(request, expecting: LiveWorkerSendResponse.self)
+    }
+
+    public func stopLiveWorker(_ payload: LiveWorkerStopRequest) async throws -> LiveWorkerStopResponse {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/live_workers/stop",
+            body: payload
+        )
+        return try await execute(request, expecting: LiveWorkerStopResponse.self)
+    }
+
+    public func setLiveWorkerReview(_ payload: SetLiveWorkerReviewRequest) async throws -> SetLiveWorkerReviewResponse {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/live_workers/set_review",
+            body: payload
+        )
+        return try await execute(request, expecting: SetLiveWorkerReviewResponse.self)
     }
 
     private static func isNotFoundError(_ error: LooperAPIError) -> Bool {

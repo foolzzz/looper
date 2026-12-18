@@ -8,6 +8,7 @@ public struct DelegationReceiptCapsule: Identifiable, Sendable, Equatable {
     public let managerId: String
     public let subject: String
     public let collabId: String
+    public let taskId: String?
     public let raw: String
 
     public init(
@@ -15,12 +16,14 @@ public struct DelegationReceiptCapsule: Identifiable, Sendable, Equatable {
         managerId: String,
         subject: String,
         collabId: String,
-        raw: String
+        raw: String,
+        taskId: String? = nil
     ) {
         self.targetName = targetName
         self.managerId = managerId
         self.subject = subject
         self.collabId = collabId
+        self.taskId = taskId
         self.raw = raw
     }
 }
@@ -98,7 +101,7 @@ public struct ExtractedAssistantReceipts: Sendable, Equatable {
 public enum DelegationReceiptParser {
     private static let blankLineSplitPattern = #"\n{2,}"#
     private static let delegationLinePattern =
-        #"^⚡\s*已转交\s+(.+?)[（(]([A-Za-z0-9_-]+)[）)]跟进[：:]\s*(.+?)[（(]协作单\s*#([A-Za-z0-9_-]+)[）)]\s*$"#
+        #"^⚡\s*已转交\s+(.+?)[（(]([A-Za-z0-9_-]+)[）)]跟进[：:]\s*(.+?)[（(]协作单\s*#([A-Za-z0-9_-]+)(?:\s*[·•]\s*任务\s*#([A-Za-z0-9_-]+))?[）)]\s*$"#
     private static let taskHeaderPattern = #"^(任务已创建并启动|任务已创建，还没有开始)[：:]\s*$"#
     private static let taskIdPattern = #"(?:^|\s|（|\()(task-[a-z0-9-]+|t-[a-z0-9-]+|[0-9a-f]{8,})(?:$|\s|）|\))"#
     private static let startQuestionPattern = #"^现在开始执行吗"#
@@ -196,19 +199,30 @@ public enum DelegationReceiptParser {
         let nsLine = line as NSString
         let range = NSRange(location: 0, length: nsLine.length)
         guard let match = regex.firstMatch(in: line, range: range),
-              match.numberOfRanges == 5 else {
+              match.numberOfRanges >= 5 else {
             return nil
         }
         let targetName = nsLine.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
         let managerId = nsLine.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
         let subject = nsLine.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
         let collabId = nsLine.substring(with: match.range(at: 4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        var taskId: String?
+        if match.numberOfRanges >= 6 {
+            let taskRange = match.range(at: 5)
+            if taskRange.location != NSNotFound {
+                let cleaned = nsLine.substring(with: taskRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    taskId = cleaned
+                }
+            }
+        }
         return DelegationReceiptCapsule(
             targetName: targetName,
             managerId: managerId,
             subject: subject,
             collabId: collabId,
-            raw: line
+            raw: line,
+            taskId: taskId
         )
     }
 
