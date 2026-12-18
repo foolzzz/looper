@@ -18,6 +18,75 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.89] - 2026-12-18
+
+### Added
+
+- Solidified built-in `manager` as the default Front-Desk Secretary (`前台秘书`) across backend and web UI, with a one-click `Work` chat switcher to talk directly with any active back-office Digital Employee or return to the secretary.
+- Added `POST /api/v1/digital_employees/split_to_backoffice` (`digital_employees.split_to_backoffice`) and a collapsible migration tool on the built-in secretary's configuration panel to atomically split domain playbooks, templates, chat bindings, routing rules, triggers, watches, and active ledger items into a dedicated back-office Digital Employee.
+- Partitioned the Digital Employee Center roster into `前台接待 · 内置` (Front-Desk · Built-in) and `后台数字员工` (Back-Office Digital Employees).
+
+- **Digital Employee Center master-detail roster, Roles & Workflows integration, and `SOUL.md` Prompt Assembly view** (#2555): Replaced the top-right employee dropdown on `#employee` with a persistent, searchable, collapsible Digital Employee roster rail; moved `Roles & Workflows` (`Roles`, `Workflows`, `Skills & MCP`, plus global `Governance & Noise` and `Intent Rules`) out of Sidebar Settings directly into `#employee` (keeping `#settings/*` deep-links compatible); unified per-employee inline configuration tabs (identity, Persona, base Agent Profile & core system prompt, task templates, mounted Skills/MCP, and chat bindings); and added the read-only `POST /api/v1/digital_employees/soul_assembly` inspector showing the exact 8-layer startup prompt pipeline, `operator`/`group`/`client` audience isolation, first-message Playbook trigger simulation, and copyable/exportable `SOUL.md`.
+
+- **Looper Relay native TLS (`wss://` / `https://`), HTTPS long-connection tunnel, and custom path routing**:
+  `looper relay serve` now supports direct TLS termination (`--tls-cert`/`--tls-key` and `--tls-self-signed`),
+  an HTTP/HTTPS long-connection duplex tunnel (`GET <tunnel_path>/stream` SSE downlink + `POST <tunnel_path>/send`
+  uplink) with automatic WebSocket-to-HTTPS fallback (`transport=auto|ws|https`), custom path prefixes
+  (`--base-path`, `--tunnel-path`, `--enroll-path`, `--default-slug`) with single-host `/s/<slug>/*` routing,
+  and gateway-safe `X-Looper-Relay-Token` / `X-Looper-Device-Token` headers when an upstream proxy occupies
+  `Authorization`.
+
+- **Peer Digital Employee lifecycle controls**: removed primary/secondary hierarchy badges across the Digital Employee Center, added 1-click inline renaming for every Digital Employee in both the header and roster, added archive/restore support backed by a collapsible Archived drawer for disabled employees, and added `reassign_dependents` deletion so disabled employees with historical tasks, schedules, or chat bindings can be cleanly retired while preserving task history.
+- **5-role R&D delegation and smooth conversational intake**: added `looper_delegate` for 1-turn typed handoffs to active peer Digital Employees with silent background intake when tasks start cleanly, expanded ACP MCP tool-prefix unwrapping, bridged owning employee Playbooks into `PlannerAgent`, added 5-role organizational badges in Roles settings, and collapsed verbose task/delegation chat receipts into a compact expandable `WorkDelegationCapsule`.
+
+- **Playbook CLI (`loopercli playbook`)**: Add first-class `loopercli playbook` (and `playbooks` alias) commands (`list`, `get`, `put`, `update`, `delete`, `match`) with `--sop-file` partial read-modify-write support and safe local operator-token auto-discovery.
+- **Faster Manager Responses**: Add startup pre-warming and stale-while-revalidate caching to `ManagerOps.tools_problem()`, parallelize database section reads in `ManagerAgent._sections()`, and wire `WarmAcpPool` standby priming into fleet startup, `manager_sessions.create`, `manager_sessions.reset`, and post-adoption refill.
+
+- **Workbench task viewport space recovery**: merged the project label inline next to the task link, made step-agent session pills single-row horizontally scrollable, collapsed resolved user gates by default behind a compact toggle pill, and bounded the fixed status header height with internal scrolling.
+- **Project & task token and budget spend analytics**: added `POST /api/v1/costs/analytics` (`loopercli cost-analytics`) and a bilingual Token & Budget Spend Analytics view across Workbench Overview, Project `Usage & Spend` tab, and Settings → Cost with time-range presets/custom dates, project rollups (with Manager/Unassigned reconciliation), task-level token/spend drill-down, and task budget utilization meters.
+
+- **iOS Live Workers, Auto-Review Toggle & Per-Task Digital Employee Sessions**:
+  - Updated `DelegationReceiptParser` and `DelegationReceiptCapsule` to parse enriched task-linked delegation receipts (`协作单 #<id> · 任务 #<taskId>`) alongside legacy receipts, and added a one-tap **Open Task** action directly on delegation cards in `ManagerChatView`.
+  - Added typed Swift 6 `LooperKit` models, `LooperAPIClient` methods, and `LooperStore` wrappers for `POST /api/v1/live_workers/{list,read,send,stop,set_review}` and optional `manager_id` support across `manager_sessions/{list,create,rename,archive,restore}` (including `kind == "task"` session metadata and active worker counts).
+  - Added a native **Live Workers & Auto-Review** control section and `LiveWorkerDetailSheet` to `TaskWorkspaceDetailView` with a default-off one-tap review toggle (`Review: Off` ⇄ `Review: Async On`), global default persistence, Prompt Cache ratio and duplex status badges, collapsed-by-default seat metadata, live stream events, and read-only-guarded steer/interrupt/release actions.
+  - Updated `ManagerSessionSwitcherSheet` to surface per-task Digital Employee sessions (`kind == "task"`) with active worker count badges and one-tap task jump actions.
+
+- **Live Digital Employee Coordinator & Duplex Live Workers**: added migration `2760` (`live_worker_dispatches`, `tasks.coordinator_mode`, `tasks.coordinator_session_key`, `tasks.review_enabled`, and `manager_sessions.kind = 'task'`), per-task coordinator session routing (`SessionKind.TASK` / `task:web:<task_id>`), 3-way `looper_delegate` routing, multi-turn `CodexAppServerSession`, native overlapping `session/prompt` mid-turn steering for `agy acp` (`AcpResidentSession.steer`), duplex `LiveWorkerPool` with seat reuse, frozen prefix caching, idle LRU eviction/resume, optional async live reviewer with live per-task and global On/Off toggle (`live_workers.review_enabled`, default off), coordinator tools (`looper_worker_*`, `looper_task_finish`, `looper_worker_done`), `/api/v1/live_workers/*` endpoints, and non-default Digital Employee named session management.
+
+- **White-box Live Worker workbench UI & transparent delegation**: added typed `/api/v1/live_workers/{list,read,start,send,stop,set_review}` client helpers with graceful degradation, a full `LiveWorkerPanel` with collapsed-by-default seat metadata, live activity/room stream, direct mid-turn steer and interrupt controls, seat release, and a 1-click per-task and global-default async shadow review toggle (off by default). Extended `WorkAgentSessions` to support multi-employee named sessions and expandable Task Sessions with lazy-loaded Live Worker seats, updated `WorkDelegationCapsule` to parse enriched task-linked handoff receipts with one-click task navigation and lazy Live Worker inspection, and integrated the Live Workers status strip into `WorkPage` while hiding empty legacy step DAG chrome for employee-coordinated tasks.
+
+- **macOS Desktop Quick Ask Live Workers & Digital Employee task sessions**:
+  - Surface per-task Digital Employee sessions (`kind: "task"`, `task:web:<task_id>`) with live worker count badges in macOS Quick Ask target selection, and forward `manager_id` when creating fresh sessions for peer Digital Employees.
+  - Lazily display a compact Live Workers pill strip when a task or task-session target is selected in Quick Ask, allowing direct seat steering (`delivery: "steer"`), 1-click interrupt/redirect (`⚡ Interrupt`, `delivery: "interrupt"`), and a 1-click default-off async review toggle (`POST /api/v1/live_workers/set_review`).
+  - Derive distinct macOS pop-out window keys for per-seat Live Worker views (`#work/task/<taskId>?liveWorker=<seatKey>` / `#tasks/<taskId>?liveWorker=<seatKey>`) and per-session Digital Employee views (`#work/manager/<managerId>?session=<sessionKey>`) so multiple Live Worker streams can be tiled side-by-side.
+
+### Fixed
+
+- **Completed task archival on Work Workbench**: added `"completed"` to `ARCHIVABLE_TASK_STATUSES` in `web/src/lib/work.ts` so completed tasks can be archived directly from the Workbench project tree, recently completed list, and task header.
+- **Deletable built-in Agent Profiles**: allowed operator deletion of unused built-in Agent Profiles (such as `claude-code/opus`, `claude-code/fable-5-2`, `claude-code/sonnet-5-5`, and `claude-code/haiku-5-5`) in both `/api/v1/profiles/delete` and Settings → Agent Profiles, while preserving all active reference guards and recording deleted built-in profile tombstones in `system_settings` so future `seeds.sql` replays do not resurrect them.
+
+- Allowed read-only Agy resident sessions (such as task Planners) to invoke MCP tools belonging to servers explicitly attached to the session (such as `looper` for `looper_task_roles` / `looper_task_role_set` / `looper_task_concurrency`), while keeping shell execution, file edits, and unattached MCP servers strictly denied.
+
+- Remove `NSAllowsLocalNetworking` alongside `NSAllowsArbitraryLoads` in the iOS app and Share Extension ATS settings so iOS 10+ honors `NSAllowsArbitraryLoads` for private Tailscale CGNAT (`100.64.0.0/10`) and LAN HTTP endpoints while `LooperKit` continues enforcing HTTPS for public hosts.
+
+- **Clean runtime and profile ID labels in Digital Employee `SOUL.md` assembly**: Extract `AgentProfile.id` and `RuntimeSpec.name` instead of formatting the `RuntimeSpec` dataclass repr in `POST /api/v1/digital_employees/soul_assembly`.
+
+- **Lark catch-up advisory incidents & discovery label**: treated `warn`-grade `lark_catchup:*` checks (`boundary_expired`, `stale`, `too_old`, and transient `pending retry`) as non-actionable advisory warnings in `incident_recorder` so 72-hour historical skipped-window records do not resurrect after manual resolution, synced `incidents.resolve` to `attention_acks` for `fail`-grade catch-up incidents so resolved failures stay settled, and labeled empty-`chat_id` discovery catch-up records as `Chat discovery` instead of `Unknown chat`.
+
+- **User Gate error notices and non-retryable environment failures**:
+  `GateCourier` now surfaces the Planner's actual failure reason in `MessageKind.ERROR` channel notices instead of
+  hiding it behind a generic retry line, and `PlannerAgent._gate_turn` skips automatic 1-minute / 5-minute retry
+  loops when a turn fails with a deterministic `FailureClass.ENVIRONMENT` error (such as a disabled provider or
+  invalid Agent Profile).
+
+### Changed
+
+- Upgraded the iOS companion app (`LooperKit` and `LooperApp`) from a flat Manager view to the Front-Desk Secretary (`前台秘书`) + Back-Office Digital Employee (`后台数字员工`) architecture, with partitioned role switching, collapsible delegation/task receipt capsules, a redesigned Workbench (`工作台`) with status/project grouping and swipe-to-archive, and full `zh`/`en` bilingual localization.
+
+- Separated per-employee configuration from global configuration in the Digital Employees page (`#employee`): selecting a Digital Employee now shows only that employee's own configuration tabs (`Playbooks & Watches`, `Identity & Model`, `Skills & Channels`, plus `Prompt Assembly (SOUL.md)`) and employee-scoped counters, while system-wide Proactive Governance & Noise and Intent Rules live exclusively under the bottom Global Configuration section (`#employee/governance` and `#employee/intents`).
+
+- **Low-latency room delivery and preemptible wakes**: lowered `ROOM_BATCH_SECONDS` from 30s to 50ms (`0.05s`) with preemptible coordinator wake timers, reduced `ADDRESSED_INTERVAL_SEC` from 10s to 50ms and `REMINDER_INTERVAL_SEC` from 60s to 5s, promoted `to=["all"]` `interface` broadcasts to urgent push (`RoomDelivery.is_urgent`) with slow-retry preemption, and added `RoomService` extension hooks (`live_workers_provider`, `live_worker_pool`) for live worker rooms.
+
 ## [2.15.88] - 2026-12-16
 
 ### Added
