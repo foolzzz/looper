@@ -1668,7 +1668,12 @@ public final class LooperStore {
                         messages[idx].activeTool = tool
                     }
                 case .thinking(let deltaText):
-                    messages[idx].thinkingText += deltaText
+                    if !deltaText.isEmpty {
+                        messages[idx].thinkingText = LiveWorkerStreamBuffer.appendBoundedText(
+                            messages[idx].thinkingText,
+                            delta: deltaText
+                        )
+                    }
                 case .toolStart(let toolUseId, let name, let label):
                     messages[idx].activeTool = label
                     if let existingToolIdx = messages[idx].toolActivities.firstIndex(where: { $0.id == toolUseId }) {
@@ -1680,9 +1685,25 @@ public final class LooperStore {
                             ChatToolActivity(id: toolUseId, name: name, label: label, isRunning: true, isError: false)
                         )
                     }
-                case .tool(let name, let isError):
+                case .tool(let toolUseId, let name, let isError):
                     messages[idx].activeTool = name
-                    if let runningIdx = messages[idx].toolActivities.lastIndex(where: { $0.isRunning && $0.name == name }) {
+                    let trimmedToolUseId = toolUseId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let id = trimmedToolUseId, !id.isEmpty {
+                        if let exactIdx = messages[idx].toolActivities.firstIndex(where: { $0.id == id }) {
+                            messages[idx].toolActivities[exactIdx].isRunning = false
+                            messages[idx].toolActivities[exactIdx].isError = isError
+                        } else {
+                            messages[idx].toolActivities.append(
+                                ChatToolActivity(
+                                    id: id,
+                                    name: name,
+                                    label: name,
+                                    isRunning: false,
+                                    isError: isError
+                                )
+                            )
+                        }
+                    } else if let runningIdx = messages[idx].toolActivities.lastIndex(where: { $0.isRunning && $0.name == name }) {
                         messages[idx].toolActivities[runningIdx].isRunning = false
                         messages[idx].toolActivities[runningIdx].isError = isError
                     } else {

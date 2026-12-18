@@ -337,6 +337,21 @@ public struct RoomMessageEvent: Codable, Sendable, Equatable {
 
 /// Per-`dispatch_id` incremental streaming buffer maintained by `LooperStore` from SSE `live_worker.delta`.
 public struct LiveWorkerStreamBuffer: Sendable, Equatable {
+    public static let maxBufferedTextCharacters: Int = 32_000
+
+    public static func appendBoundedText(
+        _ current: String,
+        delta: String,
+        maxCharacters: Int = maxBufferedTextCharacters
+    ) -> String {
+        guard !delta.isEmpty else { return current }
+        let combined = current + delta
+        guard combined.count > maxCharacters else { return combined }
+        let prefix = "…\n"
+        let keepCount = max(0, maxCharacters - prefix.count)
+        return prefix + String(combined.suffix(keepCount))
+    }
+
     public let taskId: String
     public let dispatchId: String
     public var seatKey: String
@@ -397,22 +412,24 @@ public struct LiveWorkerStreamBuffer: Sendable, Equatable {
         switch delta.kind.lowercased() {
         case "assistant":
             isDone = false
-            assistantText += delta.text
+            guard !delta.text.isEmpty else { break }
+            assistantText = Self.appendBoundedText(assistantText, delta: delta.text)
             if let last = liveEvents.last, last.kind == "assistant", seqFromMeta == nil {
                 liveEvents[liveEvents.count - 1] = LiveWorkerEvent(
                     seq: last.seq,
                     kind: "assistant",
-                    text: last.text + delta.text,
+                    text: Self.appendBoundedText(last.text, delta: delta.text),
                     createdAt: delta.ts.isEmpty ? last.createdAt : delta.ts
                 )
-            } else if !delta.text.isEmpty {
+            } else {
                 liveEvents.append(
                     LiveWorkerEvent(seq: assignedSeq, kind: "assistant", text: delta.text, createdAt: delta.ts)
                 )
             }
         case "thinking":
             isDone = false
-            thinkingText += delta.text
+            guard !delta.text.isEmpty else { break }
+            thinkingText = Self.appendBoundedText(thinkingText, delta: delta.text)
         case "tool_start":
             isDone = false
             let toolUseId = delta.meta["tool_use_id"]?.stringValue ?? "tool-\(assignedSeq)"

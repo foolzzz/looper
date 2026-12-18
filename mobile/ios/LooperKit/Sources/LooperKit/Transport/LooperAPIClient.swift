@@ -124,7 +124,7 @@ public enum ManagerReplyEvent: Sendable, Equatable {
     case phase(label: String, activity: String?, tool: String?)
     case thinking(delta: String)
     case toolStart(toolUseId: String, name: String, label: String)
-    case tool(name: String, isError: Bool)
+    case tool(toolUseId: String? = nil, name: String, isError: Bool)
     case delta(String)
     case final(text: String, outcome: String?)
     case resyncRequired(reason: String)
@@ -1915,6 +1915,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             let tool: String?
         }
         struct ToolDTO: Decodable {
+            let tool_use_id: String?
             let name: String
             let is_error: Bool?
         }
@@ -1970,7 +1971,12 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             )
         case "agent.tool":
             guard let dto = try? sseEvent.decodeJSON(ToolDTO.self) else { return nil }
-            return .tool(name: dto.name, isError: dto.is_error ?? false)
+            let cleanedToolUseId = dto.tool_use_id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .tool(
+                toolUseId: (cleanedToolUseId?.isEmpty == false) ? cleanedToolUseId : nil,
+                name: dto.name,
+                isError: dto.is_error ?? false
+            )
         case "system.event":
             let dto = try? sseEvent.decodeJSON(SystemOrTaskEventDTO.self)
             let kind = (firstNonEmpty(dto?.kind, dto?.type, dto?.event, dto?.status) ?? "").lowercased()

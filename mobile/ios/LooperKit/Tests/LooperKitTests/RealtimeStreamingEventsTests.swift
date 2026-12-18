@@ -43,6 +43,25 @@ struct RealtimeStreamingEventsTests {
             LooperAPIClient.mapManagerReplyEvent(fallbackToolStart)
                 == .toolStart(toolUseId: "toolu_02", name: "Read", label: "Read")
         )
+
+        // agent.tool preserves optional tool_use_id for exact concurrent merge
+        let toolWithId = SSEEvent(
+            event: "agent.tool",
+            data: #"{"tool_use_id":"toolu_01","name":"Bash","is_error":true}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(toolWithId)
+                == .tool(toolUseId: "toolu_01", name: "Bash", isError: true)
+        )
+
+        let toolWithoutId = SSEEvent(
+            event: "agent.tool",
+            data: #"{"name":"Read","is_error":false}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(toolWithoutId)
+                == .tool(toolUseId: nil, name: "Read", isError: false)
+        )
     }
 
     @Test("ServerRealtimeEvent decodes live_worker.delta, live_worker.state, and room.message (int & string message_id)")
@@ -203,6 +222,107 @@ struct RealtimeStreamingEventsTests {
             isRunning: false,
             isError: true
         ))
+    }
+
+    @Test("Concurrent same-name tools with distinct tool_use_id merge out of order into exact chips with zero duplicates")
+    @MainActor
+    func concurrentSameNameToolsMergeByExactToolUseId() async throws {
+        let (profile, tokenStore) = try makeProfileAndStore()
+        let snapshot = BootstrapSnapshot(serverVersion: "2.16.0", eventSeq: "ep1:1")
+        let stub = StubLooperClient(
+            deviceId: profile.deviceId,
+            bootstrapSnapshot: snapshot,
+            streamedReplyEvents: [
+                .turnStarted(canStop: true, canSteer: true),
+                .toolStart(toolUseId: "tu-bash-1", name: "Bash", label: "Run lint"),
+                .toolStart(toolUseId: "tu-bash-2", name: "Bash", label: "Run unit tests"),
+                // First tool finishes FIRST (out of LIFO order) with error
+                .tool(toolUseId: "tu-bash-1", name: "Bash", isError: true),
+                // Second tool finishes SECOND without error
+                .tool(toolUseId: "tu-bash-2", name: "Bash", isError: false),
+                .final(text: "Done", outcome: "ok"),
+            ]
+        )
+
+        let profileStore = InMemoryServerProfileStore(profiles: [profile], activeId: profile.id)
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            activityDebounceNanoseconds: 0,
+            clientFactory: { _, _ in stub }
+        )
+        await store.refreshBootstrap()
+
+        await store.sendMessage(text: "Run checks in parallel")
+
+        let assistant = store.messages.last(where: { $0.role == .assistant })
+        #expect(assistant?.toolActivities.count == 2)
+        #expect(assistant?.toolActivities[0] == ChatToolActivity(
+            id: "tu-bash-1",
+            name: "Bash",
+            label: "Run lint",
+            isRunning: false,
+            isError: true
+        ))
+        #expect(assistant?.toolActivities[1] == ChatToolActivity(
+            id: "tu-bash-2",
+            name: "Bash",
+            label: "Run unit tests",
+            isRunning: false,
+            isError: false
+        ))
+    }
+
+    @Test("Thinking and live worker stream buffers ignore empty deltas and cap trailing window at 32,000 chars")
+    @MainActor
+    func streamBuffersIgnoreEmptyAndCapAt32kChars() async throws {
+        let (profile, tokenStore) = try makeProfileAndStore()
+        let snapshot = BootstrapSnapshot(serverVersion: "2.16.0", eventSeq: "ep1:1")
+        let chunkA = String(repeating: "a", count: 20_000)
+        let chunkB = String(repeating: "b", count: 20_000)
+        let stub = StubLooperClient(
+            deviceId: profile.deviceId,
+            bootstrapSnapshot: snapshot,
+            streamedReplyEvents: [
+                .thinking(delta: ""),
+                .thinking(delta: chunkA),
+                .thinking(delta: ""),
+                .thinking(delta: chunkB),
+                .final(text: "Bounded", outcome: "ok"),
+            ]
+        )
+
+        let profileStore = InMemoryServerProfileStore(profiles: [profile], activeId: profile.id)
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            activityDebounceNanoseconds: 0,
+            clientFactory: { _, _ in stub }
+        )
+        await store.refreshBootstrap()
+        await store.sendMessage(text: "Long thought")
+
+        let assistant = store.messages.last(where: { $0.role == .assistant })
+        #expect(assistant?.thinkingText.count == LiveWorkerStreamBuffer.maxBufferedTextCharacters)
+        #expect(assistant?.thinkingText.hasPrefix("…\n") == true)
+        #expect(assistant?.thinkingText.hasSuffix(String(repeating: "b", count: 100)) == true)
+
+        var buffer = LiveWorkerStreamBuffer(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1")
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "thinking", text: ""))
+        #expect(buffer.thinkingText.isEmpty)
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "assistant", text: ""))
+        #expect(buffer.assistantText.isEmpty)
+        #expect(buffer.liveEvents.isEmpty)
+
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "thinking", text: chunkA))
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "thinking", text: chunkB))
+        #expect(buffer.thinkingText.count == LiveWorkerStreamBuffer.maxBufferedTextCharacters)
+        #expect(buffer.thinkingText.hasPrefix("…\n") == true)
+
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "assistant", text: chunkA))
+        buffer.apply(LiveWorkerDeltaEvent(taskId: "t-1", dispatchId: "d-1", seatKey: "coder@w1", kind: "assistant", text: chunkB))
+        #expect(buffer.assistantText.count == LiveWorkerStreamBuffer.maxBufferedTextCharacters)
+        #expect(buffer.assistantText.hasPrefix("…\n") == true)
     }
 
     @Test("LooperStore dispatches live_worker.delta, live_worker.state, room.message without HTTP refetch and refreshes on task.changed")

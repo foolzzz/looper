@@ -311,7 +311,7 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                let hideEmptyLegacySteps = liveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
+                let hideEmptyLegacySteps = resolvedLiveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
                 if !hideEmptyLegacySteps && !task.steps.isEmpty {
                     detailSection(title: store.tx("步骤", "Steps")) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -2232,7 +2232,8 @@ private struct LiveWorkerDetailSheet: View {
                                 }
                             }
 
-                            if let buffer = liveBuffer, !buffer.thinkingText.isEmpty {
+                            if let buffer = liveBuffer,
+                               !buffer.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 DisclosureGroup(
                                     store.tx(
                                         "实时思考过程（\(buffer.thinkingText.count) 字）",
@@ -2240,12 +2241,15 @@ private struct LiveWorkerDetailSheet: View {
                                     ),
                                     isExpanded: $isLiveThinkingExpanded
                                 ) {
-                                    Text(buffer.thinkingText)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .textSelection(.enabled)
-                                        .padding(.top, 4)
+                                    ScrollView {
+                                        Text(buffer.thinkingText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .textSelection(.enabled)
+                                            .padding(.top, 4)
+                                    }
+                                    .frame(maxHeight: 160)
                                 }
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
@@ -2390,6 +2394,13 @@ private struct LiveWorkerDetailSheet: View {
             }
             .onChange(of: store.sseResyncRevision) { _, _ in
                 Task { await loadDetail() }
+            }
+            .onChange(of: liveBuffer?.isDone ?? false) { wasDone, isNowDone in
+                if !wasDone && isNowDone && isLiveThinkingExpanded {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isLiveThinkingExpanded = false
+                    }
+                }
             }
         }
     }

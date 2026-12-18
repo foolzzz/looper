@@ -667,7 +667,8 @@ private struct ChatBubbleRow: View {
                         }
                     }
 
-                    if !item.thinkingText.isEmpty {
+                    let hasVisibleThinking = !item.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if hasVisibleThinking {
                         ThinkingDisclosureStrip(
                             text: item.thinkingText,
                             isStreaming: item.isStreaming && item.content.isEmpty,
@@ -701,7 +702,7 @@ private struct ChatBubbleRow: View {
                         } else {
                             MarkdownMessageContent(markdown: item.content, store: store)
                         }
-                    } else if item.isStreaming && item.thinkingText.isEmpty && item.toolActivities.isEmpty {
+                    } else if item.isStreaming && !hasVisibleThinking && item.toolActivities.isEmpty {
                         Text("...")
                             .font(.body)
                             .foregroundStyle(.secondary)
@@ -720,6 +721,16 @@ private struct ThinkingDisclosureStrip: View {
     let isStreaming: Bool
     @Binding var isExpanded: Bool
     let store: LooperStore
+
+    private var latestPreviewLine: String? {
+        for rawLine in text.split(whereSeparator: \.isNewline).reversed() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -746,12 +757,21 @@ private struct ThinkingDisclosureStrip: View {
                     )
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
 
-                    Text(store.tx("\(text.count) 字", "\(text.count) chars"))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-
-                    Spacer(minLength: 4)
+                    if !isExpanded, let preview = latestPreviewLine {
+                        Text(preview)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(store.tx("\(text.count) 字", "\(text.count) chars"))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 4)
+                    }
 
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption2.weight(.semibold))
@@ -781,6 +801,13 @@ private struct ThinkingDisclosureStrip: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.6)
         )
+        .onChange(of: isStreaming) { wasStreaming, isNowStreaming in
+            if wasStreaming && !isNowStreaming && isExpanded {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded = false
+                }
+            }
+        }
     }
 }
 
