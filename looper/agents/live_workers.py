@@ -1124,9 +1124,8 @@ class LiveWorkerPool:
         seen_seats: set[str] = set()
         for idx, raw in enumerate(workers):
             fresh_session = bool(raw.get("fresh_session", False))
-            reuse_existing = bool(raw.get("reuse_existing", True)) and not fresh_session
             raw_seat = str(raw.get("seat_key") or "").strip()
-            existing_seat = existing_by_seat.get(raw_seat) if (raw_seat and reuse_existing) else None
+            existing_seat = existing_by_seat.get(raw_seat) if raw_seat else None
             raw_role_kind = str(raw.get("role_kind") or "").strip().lower()
             role_kind = raw_role_kind or (str(existing_seat.get("role_kind") or "").strip().lower() if existing_seat else "") or "work"
             if role_kind not in ("work", "review"):
@@ -1148,7 +1147,7 @@ class LiveWorkerPool:
             if seat_key in seen_seats:
                 raise OpError(ErrorCode.CONFLICT, f"duplicate seat_key {seat_key!r} in start_workers batch")
             seen_seats.add(seat_key)
-            if existing_seat is None and reuse_existing:
+            if existing_seat is None:
                 existing_seat = existing_by_seat.get(seat_key)
             spec_text = str(raw.get("spec") or "").strip()
             if not spec_text:
