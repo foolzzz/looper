@@ -770,9 +770,12 @@ class WorkerConfig:
     no_progress_max_identical_errors: int | None = no_progress.DEFAULT_MAX_IDENTICAL_ERRORS
 
 
-# Seconds between deliveries that carry no message for the member.
-REMINDER_INTERVAL_SEC = 60.0
-ADDRESSED_INTERVAL_SEC = 10.0
+# Seconds between deliveries: urgent (addressed or interface) uses 50ms micro-batching;
+# background non-urgent reminders use 5s throttling.
+REMINDER_INTERVAL_SEC = 5.0
+BACKGROUND_REMINDER_INTERVAL_SEC = REMINDER_INTERVAL_SEC
+ADDRESSED_INTERVAL_SEC = 0.05
+DIRECT_PUSH_COALESCE_SEC = ADDRESSED_INTERVAL_SEC
 REMINDER_PREFIX = "looper-reminder-"
 ADOPT_WINDOW_SECONDS = 300
 
@@ -2201,6 +2204,9 @@ class WorkerPool:
             return False
         state.notified += 1
         state.pending = True
+        if state.retry is not None and not state.retry.done():
+            state.retry.cancel()
+            state.retry = None
         return await self._flush_reminder(worker_id)
 
     async def _flush_reminder(self, worker_id: str) -> bool:
@@ -2227,7 +2233,8 @@ class WorkerPool:
                 if self._inputs.get(worker_id) is not channel or (not state.tools_running and not state.waiting):
                     return sent
                 now = _awake_monotonic()
-                interval = ADDRESSED_INTERVAL_SEC if delivery.addressed else REMINDER_INTERVAL_SEC
+                urgent = getattr(delivery, "is_urgent", delivery.addressed)
+                interval = ADDRESSED_INTERVAL_SEC if urgent else REMINDER_INTERVAL_SEC
                 if state.last_at + interval > now:
                     self._retry_reminder(worker_id, state, state.last_at + interval - now)
                     return sent

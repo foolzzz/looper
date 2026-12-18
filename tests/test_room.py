@@ -393,15 +393,15 @@ def test_a_delivery_waits_for_tools_and_respects_addressed_and_interface_interva
         assert activity["summary"] == "Room messages delivered: #41"
         assert activity["metadata"] == {"room_delivery": {"ids": [41], "through": 41, "chars": 3}}
         next_delivery.return_value = RoomDelivery("two", 42, (42,), True, 0)
-        clock += 5
+        clock += worker.ADDRESSED_INTERVAL_SEC / 2
         assert not await pool.remind("w1") and state.retry is not None
-        state.last_at -= 11
+        state.last_at -= worker.ADDRESSED_INTERVAL_SEC + 1
         assert await pool._flush_reminder("w1")
         next_delivery.assert_awaited_with(41)
         next_delivery.return_value = RoomDelivery("three", 43, (43,), False, 0)
-        clock += 30
+        clock += worker.REMINDER_INTERVAL_SEC / 2
         assert not await pool.remind("w1")
-        state.last_at -= 31
+        state.last_at -= worker.REMINDER_INTERVAL_SEC + 1
         assert await pool._flush_reminder("w1")
         assert [text for text, _ in written] == ["one", "two", "three"]
         assert not await pool.remind("w2")

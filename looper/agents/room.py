@@ -40,6 +40,7 @@ its step's state.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -62,8 +63,10 @@ from .project_execution import ProjectExecution, RoomLimits
 
 logger = logging.getLogger(__name__)
 
-# How long the Planner's wake waits for more of the messages that wake it, so one [ROOM] turn takes them all.
-ROOM_BATCH_SECONDS = 30.0
+# How long the Planner's wake waits for concurrent bursts before firing (50ms edge-triggered micro-batch).
+ROOM_BATCH_SECONDS = 0.05
+# Coalescing window for non-urgent, low-priority room wakeups.
+ROOM_LOW_PRIORITY_COALESCE_SEC = 3.0
 # What one inbox call gives at most; the rest waits for the next.
 INBOX_MAX_MESSAGES = 20
 INBOX_MAX_CHARS = 8_000
@@ -157,6 +160,11 @@ class RoomDelivery:
     ids: tuple[int, ...]
     addressed: bool
     more: int
+    urgent: bool | None = None
+
+    @property
+    def is_urgent(self) -> bool:
+        return self.addressed if self.urgent is None else self.urgent
 
 
 class RoomDeliveryState(Protocol):
@@ -547,6 +555,9 @@ class RoomService:
         # Planner.
         self.consults: Any = None
         self._wakes: dict[str, asyncio.Task[Any]] = {}  # a task's Planner wake waiting for the batch to fill
+        self._wake_deadlines: dict[str, float] = {}
+        self.live_workers_provider: Any = None
+        self.live_worker_pool: Any = None
 
     # --- Context ---
 
@@ -563,7 +574,18 @@ class RoomService:
                                                "more messages")
         steps = await db_steps.list_steps(task_id)
         consulting = {c["seat"] for c in await db_room.consults(task_id) if c["state"] == "running"}
-        return _Context(task, execution, members(steps, self._runs(task_id), consulting))
+        roster = members(steps, self._runs(task_id), consulting)
+        if self.live_workers_provider is not None:
+            extra = self.live_workers_provider(task_id)
+            if inspect.isawaitable(extra):
+                extra = await extra
+            if extra:
+                seen = {m.seat for m in roster}
+                for member in extra:
+                    if member.seat not in seen:
+                        roster.append(member)
+                        seen.add(member.seat)
+        return _Context(task, execution, roster)
 
     def _runs(self, task_id: str) -> dict[str, tuple[str, datetime]]:
         pool = self.worker_pool
@@ -1036,8 +1058,16 @@ class RoomService:
             delivery_text = text
         more = len(unread) - len(taken)
         through = taken[-1]["id"] if more else rows[-1]["id"]
-        return RoomDelivery(delivery_text, through, tuple(r["id"] for r in taken),
-                            any(addressed(r, seat) for r in taken), more)
+        is_addressed = any(addressed(r, seat) for r in taken)
+        has_interface = any(r.get("kind") == MessageKind.INTERFACE.value for r in taken)
+        return RoomDelivery(
+            delivery_text,
+            through,
+            tuple(r["id"] for r in taken),
+            is_addressed,
+            more,
+            urgent=is_addressed or has_interface,
+        )
 
     async def confirm(self, task_id: str, seat_key: str, through: int) -> None:
         """Mark a delivery read only once its run has taken it."""
@@ -1238,6 +1268,10 @@ class RoomService:
         return "\n".join(lines)
 
     async def _remind(self, task_id: str, member: Member) -> None:
+        if self.live_worker_pool is not None and hasattr(self.live_worker_pool, "remind_seat"):
+            result = self.live_worker_pool.remind_seat(task_id, member.seat, run_id=member.run)
+            if inspect.isawaitable(result):
+                await result
         pool = self.worker_pool
         if member.run is None or member.presence is not Presence.ONLINE or pool is None or not hasattr(pool, "remind"):
             return
@@ -1257,19 +1291,46 @@ class RoomService:
         self.wake_planner_after(task_id, self._batch_seconds)
 
     def wake_planner_after(self, task_id: str, seconds: float) -> None:
-        """Schedule one room wake for a task, sharing the batch timer and its de-duplication."""
-        if task_id in self._wakes or self._bus is None:
+        """Schedule one room wake for a task, deduplicating equal/later wakes and preempting slower ones."""
+        has_live_wake = self.live_worker_pool is not None and hasattr(self.live_worker_pool, "wake_coordinator")
+        if self._bus is None and not has_live_wake:
             return
+        delay = max(0.0, float(seconds))
         try:
-            self._wakes[task_id] = asyncio.get_running_loop().create_task(self._wake_later(task_id, seconds))
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        deadline = loop.time() + delay
+        existing = self._wakes.get(task_id)
+        if existing is not None:
+            existing_deadline = self._wake_deadlines.get(task_id, deadline)
+            if not existing.done() and deadline + 0.02 >= existing_deadline:
+                return
+            if not existing.done():
+                existing.cancel()
+        self._wake_deadlines[task_id] = deadline
+        self._wakes[task_id] = loop.create_task(self._wake_later(task_id, delay))
 
     async def _wake_later(self, task_id: str, seconds: float) -> None:
         try:
             await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            return
         finally:
-            self._wakes.pop(task_id, None)
+            if self._wakes.get(task_id) is asyncio.current_task():
+                self._wakes.pop(task_id, None)
+                self._wake_deadlines.pop(task_id, None)
+        if self.live_worker_pool is not None and hasattr(self.live_worker_pool, "wake_coordinator"):
+            try:
+                woke = self.live_worker_pool.wake_coordinator(task_id)
+                if inspect.isawaitable(woke):
+                    woke = await woke
+                if woke:
+                    return
+            except Exception:
+                logger.warning("task %s: live_worker_pool.wake_coordinator failed", task_id, exc_info=True)
+        if self._bus is None:
+            return
         try:
             await self._bus.publish(MessageEnvelope.create(
                 source=ROOM_ADDRESS, target=planner_address(task_id), message_type=MessageType.ROOM_MESSAGE,
