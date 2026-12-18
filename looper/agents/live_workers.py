@@ -27,7 +27,8 @@ from ..db import room as db_room
 from ..db import system_settings as db_system_settings
 from ..db import tasks as db_tasks
 from . import agent_settings, git_jail, git_safe
-from .agent_settings import Access, AgentType, Launch
+from .agent_settings import Access, AgentType, Launch, filter_supported_kwargs
+from .broadcast import Broadcaster
 from .knowledge import EMPTY_KNOWLEDGE
 from .library import EMPTY_LIBRARY
 from .managers_api import DEFAULT_MANAGER_ID
@@ -52,6 +53,9 @@ DEFAULT_IDLE_TTL_SECONDS = 900
 DEFAULT_CONVERGENCE_TIMEOUT_SEC = 30.0
 MAX_FAST_FIX_ROUNDS = 2
 EVENT_RING_SIZE = 200
+DELTA_COALESCE_SECONDS = 0.030
+DELTA_COALESCE_MAX_CHARS = 256
+_COALESCED_DELTA_KINDS = frozenset({"assistant", "thinking"})
 
 _SEAT_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
@@ -261,22 +265,53 @@ def compute_prompt_signature(
     *,
     role_kind: str,
     role_key: str,
-    role_charter: str,
-    owned_paths: Sequence[str],
-    worktree_mode: str,
-    mcp_tool_names: Sequence[str],
+    role_charter: str = "",
+    owned_paths: Sequence[str] = (),
+    worktree_mode: str = "shared",
+    mcp_tool_names: Sequence[str] = (),
 ) -> str:
+    """Hash ONLY the invariant seat skeleton so evolving charter/owned_paths keep KV-Cache intact."""
+    del role_charter, owned_paths
     payload = {
-        "v": 1,
+        "v": 2,
         "role_kind": role_kind,
         "role_key": role_key,
-        "role_charter": role_charter.strip(),
-        "owned_paths": sorted(_normalize_owned_path(p) for p in owned_paths if str(p).strip()),
         "worktree_mode": worktree_mode,
         "mcp_tools": sorted(mcp_tool_names),
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _assignment_update_prefix(
+    *,
+    prev_charter: str,
+    new_charter: str,
+    prev_paths: Sequence[str],
+    new_paths: Sequence[str],
+) -> str:
+    """Build a concise ``<assignment_update>`` User-Prompt prefix when charter or owned_paths evolved."""
+    old_c = (prev_charter or "").strip()
+    cur_c = (new_charter or "").strip()
+    charter_changed = bool(cur_c and cur_c != old_c)
+
+    old_p = sorted(_normalize_owned_path(p) for p in (prev_paths or ()) if str(p).strip())
+    cur_p = sorted(_normalize_owned_path(p) for p in (new_paths or ()) if str(p).strip())
+    paths_changed = cur_p != old_p and bool(cur_p or old_p)
+
+    if not charter_changed and not paths_changed:
+        return ""
+
+    lines = ["<assignment_update>"]
+    if charter_changed:
+        lines.append(f"Updated role charter: {cur_c}")
+    if paths_changed:
+        if cur_p:
+            lines.append("Updated owned_paths (edit only within these paths): " + ", ".join(cur_p))
+        else:
+            lines.append("Updated owned_paths: (none)")
+    lines.append("</assignment_update>")
+    return "\n".join(lines)
 
 
 def _render_system_prompt(
@@ -363,6 +398,8 @@ class _LiveHandle:
     work_dir: str
     base_repo_dir: str | None = None
     worktree_mode: str = "shared"
+    role_charter: str = ""
+    owned_paths: list[str] = field(default_factory=list)
     keep_open: bool = False
     state: str = "starting"
     turn_seq: int = 0
@@ -574,6 +611,7 @@ class LiveWorkerPool:
         bus: Any = None,
         room: Any = None,
         room_ops: Any = None,
+        broadcaster: Broadcaster | None = None,
         session_factory: Callable[[WorkerSessionSpec], LiveChatSession | Awaitable[LiveChatSession]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         convergence_timeout_sec: float = DEFAULT_CONVERGENCE_TIMEOUT_SEC,
@@ -585,6 +623,7 @@ class LiveWorkerPool:
         self._bus = bus
         self._room = room
         self._room_ops = room_ops
+        self._broadcaster = broadcaster
         self._session_factory = session_factory
         self._clock = clock
         self._convergence_timeout_sec = convergence_timeout_sec
@@ -599,6 +638,153 @@ class LiveWorkerPool:
         self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
         self._message_seq: int = 0
         self._reaper_task: asyncio.Task[None] | None = None
+        # 30ms token micro-batch coalescer keyed by (dispatch_id, kind).
+        self._delta_buffers: dict[tuple[str, str], dict[str, Any]] = {}
+        self._delta_timers: dict[tuple[str, str], asyncio.TimerHandle] = {}
+
+    @property
+    def broadcaster(self) -> Broadcaster | None:
+        return self._broadcaster
+
+    @broadcaster.setter
+    def broadcaster(self, value: Broadcaster | None) -> None:
+        self._broadcaster = value
+
+    def _emit_delta_now(
+        self,
+        *,
+        task_id: str,
+        dispatch_id: str,
+        seat_key: str,
+        kind: str,
+        text: str,
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._broadcaster is None:
+            return
+        payload = {
+            "type": "live_worker.delta",
+            "task_id": task_id,
+            "dispatch_id": dispatch_id,
+            "seat_key": seat_key,
+            "kind": kind,
+            "text": text,
+            "meta": dict(meta or {}),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        self._broadcaster.publish_topic("live_worker.delta", payload, task_id=task_id)
+
+    def _flush_delta_key(self, key: tuple[str, str]) -> None:
+        timer = self._delta_timers.pop(key, None)
+        if timer is not None:
+            timer.cancel()
+        buf = self._delta_buffers.pop(key, None)
+        if buf is None:
+            return
+        text = "".join(buf["chunks"])
+        if not text:
+            return
+        self._emit_delta_now(
+            task_id=buf["task_id"],
+            dispatch_id=buf["dispatch_id"],
+            seat_key=buf["seat_key"],
+            kind=buf["kind"],
+            text=text,
+            meta=buf["meta"],
+        )
+
+    def _flush_dispatch_deltas(self, dispatch_id: str) -> None:
+        for kind in ("thinking", "assistant"):
+            key = (dispatch_id, kind)
+            if key in self._delta_buffers or key in self._delta_timers:
+                self._flush_delta_key(key)
+
+    def _publish_delta(
+        self,
+        *,
+        task_id: str,
+        dispatch_id: str,
+        seat_key: str,
+        kind: str,
+        text: str,
+        meta: Mapping[str, Any] | None = None,
+    ) -> None:
+        if self._broadcaster is None:
+            return
+        if kind not in _COALESCED_DELTA_KINDS:
+            self._flush_dispatch_deltas(dispatch_id)
+            self._emit_delta_now(
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                seat_key=seat_key,
+                kind=kind,
+                text=text,
+                meta=meta,
+            )
+            return
+        if not text:
+            return
+        key = (dispatch_id, kind)
+        buf = self._delta_buffers.get(key)
+        if buf is None:
+            buf = {
+                "task_id": task_id,
+                "dispatch_id": dispatch_id,
+                "seat_key": seat_key,
+                "kind": kind,
+                "chunks": [],
+                "length": 0,
+                "meta": dict(meta or {}),
+            }
+            self._delta_buffers[key] = buf
+        buf["chunks"].append(text)
+        buf["length"] += len(text)
+        if meta:
+            buf["meta"].update(meta)
+        if buf["length"] >= DELTA_COALESCE_MAX_CHARS:
+            self._flush_delta_key(key)
+            return
+        if key not in self._delta_timers:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._flush_delta_key(key)
+                return
+            self._delta_timers[key] = loop.call_later(DELTA_COALESCE_SECONDS, self._flush_delta_key, key)
+
+    def _publish_state(
+        self,
+        row: Mapping[str, Any] | None = None,
+        *,
+        task_id: str | None = None,
+        dispatch_id: str | None = None,
+        seat_key: str | None = None,
+        state: str | None = None,
+        review_enabled: bool | None = None,
+        review_verdict: str | None = None,
+        reused: bool | None = None,
+    ) -> None:
+        if self._broadcaster is None:
+            return
+        tid = task_id or (str(row["task_id"]) if row is not None and row.get("task_id") else "*")
+        did = dispatch_id or (str(row["id"]) if row is not None and row.get("id") else None)
+        skey = seat_key or (str(row["seat_key"]) if row is not None and row.get("seat_key") else None)
+        eff_state = state or (str(row["state"]) if row is not None and row.get("state") else None)
+        eff_verdict = review_verdict if review_verdict is not None else (
+            row.get("review_verdict") if row is not None else None
+        )
+        payload = {
+            "type": "live_worker.state",
+            "task_id": tid,
+            "dispatch_id": did,
+            "seat_key": skey,
+            "state": eff_state,
+            "review_enabled": review_enabled,
+            "review_verdict": eff_verdict,
+            "worker": serialize_worker(row, reused=reused) if row is not None else None,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        self._broadcaster.publish_topic("live_worker.state", payload, task_id=tid)
 
     @property
     def room(self) -> Any:
@@ -659,6 +845,10 @@ class LiveWorkerPool:
         self._review_tasks.clear()
         for dispatch_id in list(self._handles):
             await self._release_handle(dispatch_id, persist=False)
+        for timer in list(self._delta_timers.values()):
+            timer.cancel()
+        self._delta_timers.clear()
+        self._delta_buffers.clear()
 
     async def _reap_loop(self, interval_seconds: float) -> None:
         try:
@@ -747,11 +937,16 @@ class LiveWorkerPool:
         )
         library = EMPTY_LIBRARY
         if self._room_ops is not None and spec.mcp_token:
+            extra_kw = filter_supported_kwargs(
+                self._room_ops.library_with_server,
+                {"runtime_type": settings.profile.runtime.type},
+            )
             library = await self._room_ops.library_with_server(
                 library,
                 self._runtime_root,
                 spec.mcp_token,
                 f"live-{spec.dispatch_id}",
+                **extra_kw,
             )
         is_review = spec.role_kind == "review"
         try:
@@ -928,11 +1123,19 @@ class LiveWorkerPool:
         normalized_specs: list[dict[str, Any]] = []
         seen_seats: set[str] = set()
         for idx, raw in enumerate(workers):
-            role_kind = str(raw.get("role_kind") or "work").strip().lower()
+            fresh_session = bool(raw.get("fresh_session", False))
+            raw_seat = str(raw.get("seat_key") or "").strip()
+            existing_seat = existing_by_seat.get(raw_seat) if raw_seat else None
+            raw_role_kind = str(raw.get("role_kind") or "").strip().lower()
+            role_kind = raw_role_kind or (str(existing_seat.get("role_kind") or "").strip().lower() if existing_seat else "") or "work"
             if role_kind not in ("work", "review"):
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].role_kind must be 'work' or 'review'")
-            role_key = str(raw.get("role_key") or ("reviewer" if role_kind == "review" else "worker")).strip() or "worker"
-            raw_seat = str(raw.get("seat_key") or "").strip()
+            raw_role_key = str(raw.get("role_key") or "").strip()
+            role_key = (
+                raw_role_key
+                or (str(existing_seat.get("role_key") or "").strip() if existing_seat else "")
+                or ("reviewer" if role_kind == "review" else "worker")
+            ) or "worker"
             raw_name = str(raw.get("name") or "").strip()
             if raw_seat:
                 seat_key = validate_seat_key(raw_seat)
@@ -944,10 +1147,17 @@ class LiveWorkerPool:
             if seat_key in seen_seats:
                 raise OpError(ErrorCode.CONFLICT, f"duplicate seat_key {seat_key!r} in start_workers batch")
             seen_seats.add(seat_key)
+            if existing_seat is None:
+                existing_seat = existing_by_seat.get(seat_key)
             spec_text = str(raw.get("spec") or "").strip()
             if not spec_text:
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].spec must be non-empty")
-            worktree_mode = str(raw.get("worktree_mode") or "shared").strip().lower()
+            raw_wt_mode = str(raw.get("worktree_mode") or "").strip().lower()
+            worktree_mode = (
+                raw_wt_mode
+                or (str(existing_seat.get("worktree_mode") or "").strip().lower() if existing_seat else "")
+                or "shared"
+            )
             if worktree_mode not in ("shared", "worktree"):
                 raise OpError(ErrorCode.INVALID, f"workers[{idx}].worktree_mode must be 'shared' or 'worktree'")
             review_mode = str(raw.get("review_mode") or "async").strip().lower()
@@ -971,7 +1181,7 @@ class LiveWorkerPool:
                 "keep_open": bool(raw.get("keep_open", False)),
                 "review_mode": review_mode,
                 "reuse_existing": bool(raw.get("reuse_existing", True)),
-                "fresh_session": bool(raw.get("fresh_session", False)),
+                "fresh_session": fresh_session,
             })
 
         # Enforce shared owned_paths mutual exclusion across all concurrent shared work seats.
@@ -1140,6 +1350,8 @@ class LiveWorkerPool:
             prompt_signature=sig,
             run_id=run_id,
             work_dir=work_dir,
+            role_charter=charter,
+            owned_paths=[],
             keep_open=False,
             state="idle",
             last_idle_at=self._clock(),
@@ -1147,6 +1359,7 @@ class LiveWorkerPool:
         handle.append_event("standby", "Async shadow reviewer ready")
         self._handles[dispatch_id] = handle
         self._by_seat[(tid, seat_key)] = dispatch_id
+        self._publish_state(row, reused=bool(resume_sid))
         if trigger_diff_review:
             self._maybe_schedule_async_review_for_task(tid)
         return row
@@ -1224,6 +1437,12 @@ class LiveWorkerPool:
                     reviewer_dispatch_id = str(rev_row["id"])
 
         eff = resolve_effective_review_enabled(task_override, glob_val)
+        self._publish_state(
+            task_id=task_id or "*",
+            dispatch_id=reviewer_dispatch_id,
+            state="review_toggled",
+            review_enabled=eff,
+        )
         return {
             "task_id": task_id,
             "review_enabled": eff,
@@ -1260,42 +1479,83 @@ class LiveWorkerPool:
             mcp_tool_names=mcp_tools,
         )
 
-        # Case 1: Live in-memory handle exists and caller wants reuse.
+        # Case 1: Live in-memory handle exists and caller wants reuse (with matching invariant skeleton).
         existing_id = self._by_seat.get((tid, seat_key))
         handle = self._handles.get(existing_id) if existing_id else None
-        if handle is not None and reuse_existing:
+        if handle is not None and reuse_existing and handle.prompt_signature == sig:
             async with handle.lock:
+                prev_charter = handle.role_charter or str((existing or {}).get("role_charter") or "")
+                prev_paths = list(handle.owned_paths or (existing or {}).get("owned_paths") or ())
+                new_charter = str(item["role_charter"] or "").strip() or prev_charter
+                new_paths = list(item["owned_paths"]) if item["owned_paths"] else prev_paths
+                delta_prefix = _assignment_update_prefix(
+                    prev_charter=prev_charter,
+                    new_charter=new_charter,
+                    prev_paths=prev_paths,
+                    new_paths=new_paths,
+                )
+                turn_prompt = f"{delta_prefix}\n\n{item['spec']}" if delta_prefix else str(item["spec"])
                 if handle.state == "idle":
                     updated = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
-                        {"spec": item["spec"], "state": "working", "idle_expires_at": None, "keep_open": item["keep_open"]},
+                        {
+                            "spec": item["spec"],
+                            "role_charter": new_charter,
+                            "owned_paths": new_paths,
+                            "state": "working",
+                            "idle_expires_at": None,
+                            "keep_open": item["keep_open"],
+                        },
                     )
+                    handle.role_charter = new_charter
+                    handle.owned_paths = new_paths
                     handle.keep_open = bool(item["keep_open"])
                     handle.state = "working"
-                    self._launch_turn_locked(handle, str(item["spec"]))
-                    return updated or dict(existing or {}), True
+                    self._launch_turn_locked(handle, turn_prompt)
+                    row_out = updated or dict(existing or {})
+                    self._publish_state(row_out, reused=True)
+                    return row_out, True
                 if handle.state == "working":
+                    handle.role_charter = new_charter
+                    handle.owned_paths = new_paths
                     handle.keep_open = bool(item["keep_open"])
                     if handle.session.can_steer:
-                        res = await handle.session.steer(str(item["spec"]))
+                        res = await handle.session.steer(turn_prompt)
                         if res is DeliveryResult.ACCEPTED:
-                            handle.append_event("steer", str(item["spec"]), {"source": "start_workers_reuse"})
+                            handle.append_event("steer", turn_prompt, {"source": "start_workers_reuse"})
+                            self._publish_delta(
+                                task_id=tid,
+                                dispatch_id=handle.dispatch_id,
+                                seat_key=seat_key,
+                                kind="steer",
+                                text=turn_prompt,
+                                meta={"source": "start_workers_reuse"},
+                            )
                         else:
-                            handle.pending_prompts.append(str(item["spec"]))
+                            handle.pending_prompts.append(turn_prompt)
                     else:
-                        handle.pending_prompts.append(str(item["spec"]))
+                        handle.pending_prompts.append(turn_prompt)
                     updated = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
-                        {"spec": item["spec"], "keep_open": item["keep_open"]},
+                        {
+                            "spec": item["spec"],
+                            "role_charter": new_charter,
+                            "owned_paths": new_paths,
+                            "keep_open": item["keep_open"],
+                        },
                     )
-                    return updated or dict(existing or {}), True
+                    row_out = updated or dict(existing or {})
+                    self._publish_state(row_out, reused=True)
+                    return row_out, True
 
         if handle is not None:
             await self._release_handle(handle.dispatch_id, persist=True)
 
-        # Case 2: Released row exists with matching prompt_signature & provider_session_id -> resume!
+        # Case 2: Released row exists with matching invariant prompt_signature & provider_session_id -> resume!
         resume_session_id: str | None = None
         reused = False
+        delta_prefix = ""
+        effective_paths = list(item["owned_paths"])
         dispatch_id = str(existing["id"]) if existing is not None else f"lw-{uuid.uuid4().hex[:12]}"
         if (
             existing is not None
@@ -1306,6 +1566,15 @@ class LiveWorkerPool:
             resume_session_id = str(existing["provider_session_id"])
             sig = str(existing.get("prompt_signature") or sig)
             reused = True
+            prev_charter = str(existing.get("role_charter") or "")
+            prev_paths = list(existing.get("owned_paths") or ())
+            effective_paths = list(item["owned_paths"]) if item["owned_paths"] else prev_paths
+            delta_prefix = _assignment_update_prefix(
+                prev_charter=prev_charter,
+                new_charter=effective_charter,
+                prev_paths=prev_paths,
+                new_paths=effective_paths,
+            )
 
         # Provision isolated git worktree if worktree_mode == 'worktree'.
         base_work_dir = str(item["work_dir"])
@@ -1379,7 +1648,7 @@ class LiveWorkerPool:
             "worktree_mode": item["worktree_mode"],
             "work_dir": effective_work_dir,
             "workspace_id": workspace_id,
-            "owned_paths": item["owned_paths"],
+            "owned_paths": effective_paths,
             "state": "working",
             "keep_open": bool(item["keep_open"]),
             "transport_mode": session.transport_mode,
@@ -1417,6 +1686,8 @@ class LiveWorkerPool:
             work_dir=effective_work_dir,
             base_repo_dir=workspace_id,
             worktree_mode=str(item["worktree_mode"]),
+            role_charter=effective_charter,
+            owned_paths=list(effective_paths),
             keep_open=bool(item["keep_open"]),
             state="working",
             last_idle_at=self._clock(),
@@ -1428,8 +1699,10 @@ class LiveWorkerPool:
         )
         self._handles[dispatch_id] = new_handle
         self._by_seat[(tid, seat_key)] = dispatch_id
+        self._publish_state(row, reused=reused)
+        turn_prompt = f"{delta_prefix}\n\n{item['spec']}" if delta_prefix else str(item["spec"])
         async with new_handle.lock:
-            self._launch_turn_locked(new_handle, str(item["spec"]))
+            self._launch_turn_locked(new_handle, turn_prompt)
         return row, reused
 
     def _launch_turn_locked(self, handle: _LiveHandle, prompt: str) -> None:
@@ -1447,10 +1720,145 @@ class LiveWorkerPool:
         while current_prompt is not None:
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
 
+            streamed_text = False
+            streamed_thinking = False
+            tool_starts_announced: set[str] = set()
+
             async def _on_event(event: dict[str, Any]) -> None:
+                nonlocal streamed_text, streamed_thinking
                 etype = str(event.get("type") or "assistant")
                 text = ""
                 ev_kind = "assistant"
+                if etype == "steer":
+                    return
+                if etype == "stream_event":
+                    inner = event.get("event")
+                    delta = inner.get("delta") if isinstance(inner, Mapping) else None
+                    if isinstance(delta, Mapping):
+                        dtype = str(delta.get("type") or "")
+                        if dtype == "text_delta":
+                            chunk = str(delta.get("text") or "")
+                            if chunk:
+                                streamed_text = True
+                                self._publish_delta(
+                                    task_id=handle.task_id,
+                                    dispatch_id=handle.dispatch_id,
+                                    seat_key=handle.seat_key,
+                                    kind="assistant",
+                                    text=chunk,
+                                    meta={"raw_type": etype},
+                                )
+                            return
+                        if dtype == "thinking_delta":
+                            chunk = str(delta.get("thinking") or delta.get("text") or delta.get("delta") or "")
+                            if chunk:
+                                streamed_thinking = True
+                                self._publish_delta(
+                                    task_id=handle.task_id,
+                                    dispatch_id=handle.dispatch_id,
+                                    seat_key=handle.seat_key,
+                                    kind="thinking",
+                                    text=chunk,
+                                    meta={"raw_type": etype},
+                                )
+                            return
+                    if isinstance(inner, Mapping) and inner.get("type") == "content_block_start":
+                        block = inner.get("content_block")
+                        if isinstance(block, Mapping) and block.get("type") == "tool_use":
+                            tuid = str(block.get("id") or "")
+                            tname = str(block.get("name") or "tool")
+                            if not tuid or tuid not in tool_starts_announced:
+                                if tuid:
+                                    tool_starts_announced.add(tuid)
+                                self._publish_delta(
+                                    task_id=handle.task_id,
+                                    dispatch_id=handle.dispatch_id,
+                                    seat_key=handle.seat_key,
+                                    kind="tool_start",
+                                    text=tname,
+                                    meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                )
+                            return
+                    if isinstance(inner, Mapping) and inner.get("type") == "tool_call_start":
+                        tuid = str(inner.get("tool_use_id") or inner.get("id") or "")
+                        tname = str(inner.get("name") or "tool")
+                        label = str(inner.get("label") or tname)
+                        if not tuid or tuid not in tool_starts_announced:
+                            if tuid:
+                                tool_starts_announced.add(tuid)
+                            self._publish_delta(
+                                task_id=handle.task_id,
+                                dispatch_id=handle.dispatch_id,
+                                seat_key=handle.seat_key,
+                                kind="tool_start",
+                                text=label,
+                                meta={"tool_use_id": tuid, "name": tname, "label": label},
+                            )
+                        handle.append_event("tool", label[:1000], {"raw_type": "tool_call_start"})
+                        return
+                    return
+                if etype == "thinking_delta":
+                    chunk = str(event.get("delta") or event.get("thinking") or event.get("text") or "")
+                    if chunk:
+                        streamed_thinking = True
+                        self._publish_delta(
+                            task_id=handle.task_id,
+                            dispatch_id=handle.dispatch_id,
+                            seat_key=handle.seat_key,
+                            kind="thinking",
+                            text=chunk,
+                            meta={"raw_type": etype},
+                        )
+                    return
+                if etype == "tool_call_start":
+                    tuid = str(event.get("tool_use_id") or event.get("id") or "")
+                    tname = str(event.get("name") or "tool")
+                    label = str(event.get("label") or tname)
+                    if not tuid or tuid not in tool_starts_announced:
+                        if tuid:
+                            tool_starts_announced.add(tuid)
+                        self._publish_delta(
+                            task_id=handle.task_id,
+                            dispatch_id=handle.dispatch_id,
+                            seat_key=handle.seat_key,
+                            kind="tool_start",
+                            text=label,
+                            meta={"tool_use_id": tuid, "name": tname, "label": label},
+                        )
+                    handle.append_event("tool", label[:1000], {"raw_type": etype})
+                    return
+                if etype == "user":
+                    msg = event.get("message")
+                    blocks = msg.get("content") if isinstance(msg, Mapping) else None
+                    if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
+                        for b in blocks:
+                            if not isinstance(b, Mapping) or b.get("type") != "tool_result":
+                                continue
+                            tuid = str(b.get("tool_use_id") or "")
+                            tname = str(b.get("name") or "")
+                            is_err = bool(b.get("is_error", False))
+                            raw_content = b.get("content")
+                            if isinstance(raw_content, list):
+                                res_text = "\n".join(
+                                    str(part.get("text") or "")
+                                    for part in raw_content
+                                    if isinstance(part, Mapping) and part.get("text")
+                                )
+                            else:
+                                res_text = str(raw_content or b.get("result") or "")
+                            meta: dict[str, Any] = {"tool_use_id": tuid, "is_error": is_err}
+                            if tname:
+                                meta["name"] = tname
+                            self._publish_delta(
+                                task_id=handle.task_id,
+                                dispatch_id=handle.dispatch_id,
+                                seat_key=handle.seat_key,
+                                kind="tool_end",
+                                text=res_text[:1000],
+                                meta=meta,
+                            )
+                            handle.append_event("tool", res_text[:1000], {"raw_type": "tool_result", **meta})
+                    return
                 if etype == "assistant":
                     msg = event.get("message")
                     if isinstance(msg, Mapping):
@@ -1459,19 +1867,97 @@ class LiveWorkerPool:
                             if not isinstance(b, Mapping):
                                 continue
                             if b.get("type") == "text" and b.get("text"):
-                                parts.append(str(b["text"]))
+                                chunk = str(b["text"])
+                                parts.append(chunk)
+                                if not streamed_text:
+                                    self._publish_delta(
+                                        task_id=handle.task_id,
+                                        dispatch_id=handle.dispatch_id,
+                                        seat_key=handle.seat_key,
+                                        kind="assistant",
+                                        text=chunk,
+                                        meta={"raw_type": etype},
+                                    )
+                            elif b.get("type") == "thinking" and (b.get("thinking") or b.get("text")):
+                                chunk = str(b.get("thinking") or b.get("text") or "")
+                                if not streamed_thinking:
+                                    self._publish_delta(
+                                        task_id=handle.task_id,
+                                        dispatch_id=handle.dispatch_id,
+                                        seat_key=handle.seat_key,
+                                        kind="thinking",
+                                        text=chunk,
+                                        meta={"raw_type": etype},
+                                    )
                             elif b.get("type") == "tool_use":
                                 ev_kind = "tool"
-                                parts.append(str(b.get("name") or "tool"))
+                                tuid = str(b.get("id") or "")
+                                tname = str(b.get("name") or "tool")
+                                parts.append(tname)
+                                if not tuid or tuid not in tool_starts_announced:
+                                    if tuid:
+                                        tool_starts_announced.add(tuid)
+                                    self._publish_delta(
+                                        task_id=handle.task_id,
+                                        dispatch_id=handle.dispatch_id,
+                                        seat_key=handle.seat_key,
+                                        kind="tool_start",
+                                        text=tname,
+                                        meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                    )
                         text = "\n".join(parts)
+                    # Reset per-segment streaming trackers for multi-tool turns.
+                    streamed_text = False
+                    streamed_thinking = False
                 elif etype == "result":
                     ev_kind = "error" if event.get("is_error") else "done"
                     text = str(event.get("result") or "")
-                elif etype in ("tool_use", "tool_result"):
+                    self._publish_delta(
+                        task_id=handle.task_id,
+                        dispatch_id=handle.dispatch_id,
+                        seat_key=handle.seat_key,
+                        kind=ev_kind,
+                        text=text[:1000],
+                        meta={"subtype": event.get("subtype"), "raw_type": etype},
+                    )
+                elif etype == "tool_use":
                     ev_kind = "tool"
+                    tuid = str(event.get("id") or "")
+                    tname = str(event.get("name") or "tool")
+                    text = tname
+                    if not tuid or tuid not in tool_starts_announced:
+                        if tuid:
+                            tool_starts_announced.add(tuid)
+                        self._publish_delta(
+                            task_id=handle.task_id,
+                            dispatch_id=handle.dispatch_id,
+                            seat_key=handle.seat_key,
+                            kind="tool_start",
+                            text=tname,
+                            meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                        )
+                elif etype == "tool_result":
+                    ev_kind = "tool"
+                    text = str(event.get("content") or event.get("result") or "")
+                    self._publish_delta(
+                        task_id=handle.task_id,
+                        dispatch_id=handle.dispatch_id,
+                        seat_key=handle.seat_key,
+                        kind="tool_end",
+                        text=text[:1000],
+                        meta={"tool_use_id": str(event.get("tool_use_id") or ""), "is_error": bool(event.get("is_error", False))},
+                    )
                 elif etype == "error":
                     ev_kind = "error"
                     text = str(event.get("message") or "")
+                    self._publish_delta(
+                        task_id=handle.task_id,
+                        dispatch_id=handle.dispatch_id,
+                        seat_key=handle.seat_key,
+                        kind="error",
+                        text=text[:1000],
+                        meta={"raw_type": etype},
+                    )
                 handle.append_event(ev_kind, text[:1000], {"subtype": event.get("subtype"), "raw_type": etype})
 
             try:
@@ -1495,7 +1981,7 @@ class LiveWorkerPool:
                 files = result.files_modified or list((existing or {}).get("files_modified") or ())
 
                 if handle.pending_prompts:
-                    await db_live_workers.update_dispatch(
+                    updated_row = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
                         {
                             "provider_session_id": sid,
@@ -1508,6 +1994,9 @@ class LiveWorkerPool:
                             "state": "working",
                         },
                     )
+                    self._flush_dispatch_deltas(handle.dispatch_id)
+                    if updated_row is not None:
+                        self._publish_state(updated_row)
                     handle.turn_seq += 1
                     current_prompt = handle.pending_prompts.popleft()
                     continue
@@ -1522,7 +2011,15 @@ class LiveWorkerPool:
                     summary[:500],
                     {"stage": "turn_finished", "outcome": result.outcome, "interrupted": result.interrupted, "state": next_state},
                 )
-                await db_live_workers.update_dispatch(
+                self._publish_delta(
+                    task_id=handle.task_id,
+                    dispatch_id=handle.dispatch_id,
+                    seat_key=handle.seat_key,
+                    kind="error" if next_state == "failed" else "done",
+                    text=summary[:500],
+                    meta={"stage": "turn_finished", "outcome": result.outcome, "interrupted": result.interrupted, "state": next_state},
+                )
+                updated_row = await db_live_workers.update_dispatch(
                     handle.dispatch_id,
                     {
                         "provider_session_id": sid,
@@ -1537,6 +2034,8 @@ class LiveWorkerPool:
                         "ended_at": datetime.now(timezone.utc) if next_state == "failed" else None,
                     },
                 )
+                if updated_row is not None:
+                    self._publish_state(updated_row)
                 current_prompt = None
 
             if handle.role_kind == "review":
@@ -1570,6 +2069,7 @@ class LiveWorkerPool:
         persist: bool = True,
         cleanup_worktree: bool = False,
     ) -> dict[str, Any] | None:
+        self._flush_dispatch_deltas(dispatch_id)
         handle = self._handles.pop(dispatch_id, None)
         if handle is not None:
             self._archived_events[dispatch_id] = handle.events
@@ -1600,6 +2100,8 @@ class LiveWorkerPool:
             )
             if cleanup_worktree and row is not None and handle is None:
                 await self._cleanup_dispatch_worktree(row)
+            if row is not None:
+                self._publish_state(row)
             return row
         return await db_live_workers.get_dispatch(dispatch_id)
 
@@ -1715,10 +2217,12 @@ class LiveWorkerPool:
                         handle.keep_open = bool(keep_open)
 
                     if handle.state == "idle":
-                        await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
+                        updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
                         ev_kind = "room" if kind == "room" else "turn_start"
                         handle.append_event(ev_kind, formatted[:500], {"kind": kind, "message_id": message_id})
                         self._launch_turn_locked(handle, formatted)
+                        if updated_row is not None:
+                            self._publish_state(updated_row)
                         delivery_modes.append("dispatched_idle")
                         interrupt_statuses.append("dispatched_idle")
                         continue
@@ -1738,6 +2242,14 @@ class LiveWorkerPool:
                             res = await handle.session.steer(formatted)
                             if res is DeliveryResult.ACCEPTED:
                                 handle.append_event("steer", formatted[:500], {"kind": kind, "message_id": message_id})
+                                self._publish_delta(
+                                    task_id=task_id,
+                                    dispatch_id=did,
+                                    seat_key=handle.seat_key,
+                                    kind="steer",
+                                    text=formatted[:500],
+                                    meta={"kind": kind, "message_id": message_id},
+                                )
                                 delivery_modes.append("steered")
                                 interrupt_statuses.append("steered")
                                 continue
@@ -2025,6 +2537,7 @@ class LiveWorkerPool:
                 self._maybe_schedule_async_review(task_id, did, turn_count=effective_turn)
                 result_extra["async_review_triggered"] = True
 
+        self._publish_state(updated or row)
         return {
             "task_id": task_id,
             "dispatch_id": did,

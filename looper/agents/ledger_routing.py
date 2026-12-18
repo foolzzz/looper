@@ -21,6 +21,11 @@ _SOURCE = {"gate": "请到关卡页处理。", "task": "请到任务页处理。
 logger = logging.getLogger(__name__)
 
 
+def is_reply(text: str) -> bool:
+    """In-memory 0-DB check: whether text matches the exact ledger confirmation grammar."""
+    return bool(_CONFIRM.fullmatch(text.strip())) if isinstance(text, str) else False
+
+
 async def route(envelope: MessageEnvelope) -> RouteResult | None:
     text = envelope.payload.get("text", "")
     match = _CONFIRM.fullmatch(text.strip()) if isinstance(text, str) else None

@@ -108,6 +108,13 @@ def dashboard(static_dashboard):
                 result = {"open": 0, "acknowledged": 0, "resolved": 0, "active": 0, "latest_active": None}
             elif path == "/api/v1/provider_pool/list":
                 result = {"accounts": []}
+            elif path == "/api/v1/events/stream":
+                route.fulfill(
+                    status=503,
+                    content_type="application/json",
+                    body='{"error":"sse unavailable in browser fixture"}',
+                )
+                return
             elif path in ("/api/v1/operator_chat/targets", "/api/v1/operator_chat/sessions",
                           "/api/v1/operator_chat/messages", "/api/v1/roles/list",
                           "/api/v1/manager_session/get", "/api/v1/chat_settings/get"):

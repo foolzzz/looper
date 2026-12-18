@@ -100,6 +100,8 @@ async def insert_manager(values: Mapping[str, Any], *, conn: asyncpg.Connection)
                        *(values[name] for name in columns))
     row = await get_manager(values["id"], pool=conn)
     assert row is not None
+    from ..agents import config_revision
+    config_revision.bump("db.managers.insert")
     return row
 
 
@@ -120,6 +122,9 @@ async def update_manager(manager_id: str, values: Mapping[str, Any], *,
     updated = await conn.fetchval(
         f"UPDATE managers SET {', '.join(sets)} WHERE id = $1 AND deleted_at IS NULL RETURNING id",
         manager_id, *(values[name] for name in names))
+    if updated:
+        from ..agents import config_revision
+        config_revision.bump(f"db.managers.update:{manager_id}")
     return await get_manager(manager_id, pool=conn) if updated else None
 
 

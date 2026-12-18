@@ -16,20 +16,28 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _BUFFER_SIZE = 256
 DEFAULT_RING_SIZE = 500
+DEFAULT_MAX_TASK_RINGS = 256
 
 
 class Broadcaster:
     """Fan-out activity events to SSE subscribers, with bounded replay and device stream tracking."""
 
-    def __init__(self, *, ring_size: int = DEFAULT_RING_SIZE, epoch: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ring_size: int = DEFAULT_RING_SIZE,
+        max_task_rings: int = DEFAULT_MAX_TASK_RINGS,
+        epoch: str | None = None,
+    ) -> None:
         self._ring_size = max(1, int(ring_size))
+        self._max_task_rings = max(1, int(max_task_rings))
         self._epoch = epoch or secrets.token_hex(6)
         self._seq = 0
         # Legacy per-task queues carrying raw event dicts (or None on task close).
@@ -38,10 +46,10 @@ class Broadcaster:
         self._id_subs: dict[str, set[asyncio.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
         # Device-owned queues so revoking a mobile device closes all of its live SSE streams immediately.
         self._device_queues: dict[str, set[asyncio.Queue[Any]]] = {}
-        # Bounded ring buffers for Last-Event-ID replay.
+        # Bounded ring buffers for Last-Event-ID replay (LRU-capped per-task rings).
         self._ring: deque[tuple[str, int, str, dict[str, Any]]] = deque(maxlen=self._ring_size)
         self._evicted_seq = 0
-        self._task_rings: dict[str, deque[tuple[str, int, dict[str, Any]]]] = {}
+        self._task_rings: OrderedDict[str, deque[tuple[str, int, dict[str, Any]]]] = OrderedDict()
         self._task_evicted_seq: dict[str, int] = {}
 
     @property
@@ -138,13 +146,19 @@ class Broadcaster:
             self._evicted_seq = max(self._evicted_seq, self._ring[0][1])
         self._ring.append((event_id, seq, task_id, snapshot))
 
-        task_ring = self._task_rings.get(task_id)
-        if task_ring is None:
-            task_ring = deque(maxlen=self._ring_size)
-            self._task_rings[task_id] = task_ring
-        if len(task_ring) == self._ring_size:
-            self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
-        task_ring.append((event_id, seq, snapshot))
+        if task_id != "*":
+            task_ring = self._task_rings.get(task_id)
+            if task_ring is None:
+                while len(self._task_rings) >= self._max_task_rings:
+                    evicted_tid, _ = self._task_rings.popitem(last=False)
+                    self._task_evicted_seq.pop(evicted_tid, None)
+                task_ring = deque(maxlen=self._ring_size)
+                self._task_rings[task_id] = task_ring
+            else:
+                self._task_rings.move_to_end(task_id)
+            if len(task_ring) == self._ring_size:
+                self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
+            task_ring.append((event_id, seq, snapshot))
 
         subs = self._subs.get(task_id)
         if subs:
@@ -155,7 +169,8 @@ class Broadcaster:
                     logger.debug("dropping event for slow subscriber on task %s", task_id)
 
         envelope = (event_id, task_id, snapshot)
-        for key in (task_id, "*"):
+        keys = ("*",) if task_id == "*" else (task_id, "*")
+        for key in keys:
             id_subs = self._id_subs.get(key)
             if not id_subs:
                 continue
@@ -165,6 +180,12 @@ class Broadcaster:
                 except asyncio.QueueFull:
                     logger.debug("dropping event %s for slow subscriber on %s", event_id, key)
         return event_id
+
+    def publish_topic(self, topic: str, payload: dict[str, Any], *, task_id: str = "*") -> str:
+        """Record and fan out a typed topic event (storing ``type: topic``) in the monotonic ring buffer."""
+        event = dict(payload)
+        event["type"] = topic
+        return self.publish(task_id, event)
 
     def replay_since(
         self,

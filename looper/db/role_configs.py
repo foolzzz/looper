@@ -78,6 +78,8 @@ async def set_config(
 
     sql = f"UPDATE role_configs SET {', '.join(set_clauses)} WHERE role = $1"
     await pool.execute(sql, role, *values)
+    from ..agents import config_revision
+    config_revision.bump(f"db.role_configs.set:{role}")
     return await get_config(role, pool=pool)
 
 
@@ -105,6 +107,8 @@ async def reset_prompt(
     )
     if result != "UPDATE 1":
         return None
+    from ..agents import config_revision
+    config_revision.bump(f"db.role_configs.reset:{role}")
     return await get_config(role, pool=pool)
 
 

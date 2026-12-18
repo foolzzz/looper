@@ -101,6 +101,12 @@ URL_ENV = "LOOPER_AGENT_URL"
 TOKEN_ENV = "LOOPER_AGENT_TOKEN"
 TURN_FILE_ENV = "LOOPER_AGENT_TURN_FILE"
 TRACE_ENV = "LOOPER_MCP_TRACE"  # the bridge's trace of each call's ``_meta`` keys (``mcp_server._trace_meta``)
+MCP_TRANSPORT_ENV = "LOOPER_MCP_TRANSPORT"  # "http" | "stdio" | "" (auto)
+HTTP_MCP_RUNTIMES = frozenset({"claude-code", "agy", "codex"})
+_CONFIG_BUMP_TOOLS = frozenset({
+    "looper_settings", "looper_agent_profiles", "looper_providers", "looper_models",
+    "looper_projects", "looper_concurrency", "looper_schedules", "looper_skill_propose",
+})
 BINDINGS_KEPT = 64
 # The tools that put what a turn says into a task (``looper_task_update`` only with a new requirement): in a session
 # that found leads, the task they write is marked (RFC section 6.3).
@@ -344,8 +350,14 @@ class ManagerOps:
                 self._executing += 1
                 admitted = True
             if watch is not None and receipts_settings.enabled():
-                return await receipts.run_watched(tool, call, watch)
-            return await tool.run(call)
+                result = await receipts.run_watched(tool, call, watch)
+            else:
+                result = await tool.run(call)
+            if tool.name in _CONFIG_BUMP_TOOLS and tool.risk_of(call.arguments) is not Risk.READ:
+                from .. import config_revision
+
+                config_revision.bump(f"tool:{tool.name}")
+            return result
         finally:
             if admitted:
                 self._executing -= 1
@@ -375,7 +387,10 @@ class ManagerOps:
 
     def set_scope(self, scope: OpsScope) -> None:
         """Judge calls by ``scope`` from now on (one assignment), and drop the confirmations of a tool it lacks."""
+        from .. import config_revision
+
         self._scope = scope
+        config_revision.bump(f"manager.scope:{scope.manager_id}")
         for key, pending in list(self._pending.items()):
             if pending.tool.name not in scope.tools:
                 del self._pending[key]
@@ -696,6 +711,8 @@ class ManagerOps:
     def _probe(self) -> str | None:
         """Start the MCP entry's command as a runtime would, and list the tools through it."""
         config = self.server_config()
+        if config.get("type") == "http":
+            return None if config.get("url") and (config.get("headers") or {}).get("Authorization") else "http MCP server config is incomplete"
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
                      "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "looper"}}},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}]
@@ -1634,6 +1651,10 @@ class ManagerOps:
             tmp.unlink(missing_ok=True)
             raise
 
+    def published_binding(self, session_key: str | None = None) -> str | None:
+        """The turn binding currently published for ``session_key``, or ``None`` when idle."""
+        return self._published_bindings.get(session_key or MAIN_SESSION)
+
     def clear_binding(self, binding: str, *, session_key: str = MAIN_SESSION) -> None:
         """Clear only this turn's published binding; a later turn may already own the bridge."""
         if self._published_bindings.get(session_key) == binding:
@@ -2037,11 +2058,26 @@ class ManagerOps:
 
     # --- The Manager's MCP entry ---
 
-    def server_config(self, *, session_key: str = MAIN_SESSION) -> dict[str, Any]:
-        """Looper's MCP entry for the runtime of the Manager session ``session_key``, naming its binding file."""
+    def _session_token(self, session_key: str = MAIN_SESSION) -> str:
         token = self._session_tokens.get(session_key)
         if token is None:
             token = self._session_tokens[session_key] = secrets.token_urlsafe(32)
+        return token
+
+    def http_mcp_config(self, *, session_key: str = MAIN_SESSION) -> dict[str, Any]:
+        """In-process Streamable HTTP MCP entry for the Manager session ``session_key``."""
+        return http_server_config(self._url, self._session_token(session_key))
+
+    @staticmethod
+    def uses_http_mcp(runtime_type: str | None = None, *, transport: str | None = None) -> bool:
+        """Whether this Manager should use the in-process HTTP MCP endpoint for ``runtime_type``."""
+        return http_mcp_enabled(runtime_type, transport=transport)
+
+    def server_config(self, *, session_key: str = MAIN_SESSION, transport: str | None = None) -> dict[str, Any]:
+        """Looper's MCP entry for the runtime of the Manager session ``session_key``, naming its binding file."""
+        if transport == "http":
+            return self.http_mcp_config(session_key=session_key)
+        token = self._session_token(session_key)
         config = server_config(self._url, token)
         if (turn_file := self.turn_file_for(session_key)) is not None:
             config["env"][TURN_FILE_ENV] = str(turn_file)
@@ -2049,18 +2085,58 @@ class ManagerOps:
             config["env"][TRACE_ENV] = trace
         return config
 
-    async def library_with_server(self, library: Any, runtime_root: Path, *, session_key: str = MAIN_SESSION) -> Any:
+    async def library_with_server(self, library: Any, runtime_root: Path, *, session_key: str = MAIN_SESSION,
+                                  runtime_type: str | None = None, transport: str | None = None) -> Any:
         """``library`` (``AgentLibrary``) with Looper's own MCP server for the Manager session ``session_key``
         added: always there for the Manager, and over a catalog server of the same name."""
-        library = await library_with_server(library, runtime_root, self.server_config(session_key=session_key),
-                                            who="the Manager")
+        config = (self.http_mcp_config(session_key=session_key)
+                  if http_mcp_enabled(runtime_type, transport=transport)
+                  else self.server_config(session_key=session_key))
+        library = await library_with_server(library, runtime_root, config, who="the Manager")
         if self._scope.manager_id != DEFAULT_MANAGER_ID:
             library = replace(library, manager_tools=tuple(self._scope.tools))
         return library
 
 
-def server_config(url: str, token: str, *, reconnect_seconds: int | None = None) -> dict[str, Any]:
-    """Looper's MCP entry for an agent with ``token``: ``looper mcp-server``, reaching the server at ``url``."""
+def http_mcp_enabled(runtime_type: str | None = None, *, transport: str | None = None) -> bool:
+    """Whether to emit an in-process Streamable HTTP MCP server entry instead of ``looper mcp-server`` stdio.
+
+    Explicit ``transport`` wins, then ``LOOPER_MCP_TRANSPORT`` (``http`` or ``stdio``).
+    In normal server execution, runtimes in ``HTTP_MCP_RUNTIMES`` (Claude Code, Agy, Codex)
+    use HTTP MCP directly; under pytest, default to stdio unless explicitly requested so
+    existing stdio-bridge test fixtures remain unaffected.
+    """
+    if transport is not None:
+        normalized = transport.strip().lower()
+        if normalized == "http":
+            return True
+        if normalized == "stdio":
+            return False
+    env_val = os.environ.get(MCP_TRANSPORT_ENV, "").strip().lower()
+    if env_val == "http":
+        return True
+    if env_val == "stdio":
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    return runtime_type in HTTP_MCP_RUNTIMES
+
+
+def http_server_config(url: str, token: str, *, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Looper's in-process Streamable HTTP MCP entry pointing at ``<url>/api/agent/v1/mcp``."""
+    all_headers = {"Authorization": f"Bearer {token}", **(dict(headers) if headers else {})}
+    return {
+        "type": "http",
+        "url": f"{url.rstrip('/')}/api/agent/v1/mcp",
+        "headers": all_headers,
+    }
+
+
+def server_config(url: str, token: str, *, reconnect_seconds: int | None = None,
+                  transport: str | None = None) -> dict[str, Any]:
+    """Looper's MCP entry for an agent with ``token``: ``looper mcp-server`` stdio or HTTP MCP when requested."""
+    if transport == "http":
+        return http_server_config(url, token)
     env = {URL_ENV: url, TOKEN_ENV: token}
     if reconnect_seconds is not None:
         env["LOOPER_AGENT_RECONNECT_SECONDS"] = str(reconnect_seconds)
@@ -2088,7 +2164,8 @@ async def library_with_server(library: Any, runtime_root: Path, config: Mapping[
     sha = hashlib.sha256(json.dumps(servers[SERVER_NAME], sort_keys=True).encode("utf-8")).hexdigest()
     items = tuple(item for item in library.items if not (item.kind is ItemKind.MCP and item.name == SERVER_NAME))
     own = LoadedItem(ItemKind.MCP, SERVER_NAME, sha, plugin="", scope="builtin")
-    return replace(library, items=(*items, own), mcp_config=str(path))
+    transport = "http" if servers[SERVER_NAME].get("type") == "http" else "stdio"
+    return replace(library, items=(*items, own), mcp_config=str(path), mcp_transport=transport)
 
 
 class _Recorded(OpError):

@@ -278,9 +278,25 @@ def _gate(script: dict[str, Any], message: str) -> dict[str, Any]:
 def _mcp(args: list[str]) -> Any:
     """A call of a tool on the ``looper`` MCP server of the ``--mcp-config`` in ``args``: ``rpc(method, params)``."""
     config = json.load(open(args[args.index("--mcp-config") + 1], encoding="utf-8"))["mcpServers"]["looper"]
+    ids = iter(range(1, 1_000_000))
+    if config.get("type") == "http" or ("url" in config and "command" not in config):
+        import urllib.request
+
+        url = str(config["url"])
+        headers = {"Content-Type": "application/json", **dict(config.get("headers") or {})}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+            body = json.dumps({"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params}).encode("utf-8")
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            with opener.open(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake"}})
+        return rpc
+
     server = subprocess.Popen([config["command"], *config["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env={**os.environ, **config.get("env", {})}, text=True)
-    ids = iter(range(1, 1_000_000))
 
     def rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert server.stdin is not None and server.stdout is not None

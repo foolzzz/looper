@@ -355,6 +355,9 @@ async def import_from_machine(config_dir: Path | None = None) -> dict[str, Any]:
             "skipped_count": len(scan.skipped),
         }
         await system_settings.put_settings({LAST_IMPORT_KEY: json.dumps(report, ensure_ascii=False)})
+    from . import config_revision
+
+    config_revision.bump("library.import")
     logger.info("library import: %s", {k: v for k, v in report.items() if k != "skipped"})
     from .catalog import catalog_view
 
@@ -409,6 +412,8 @@ class AgentLibrary:
     manager_tools: tuple[str, ...] | None = None
     # Names of deprecated installs this load dropped. Not part of view() or record().
     skipped_deprecated: tuple[str, ...] = ()
+    # Transport of Looper's own MCP entry ("http" or "stdio"); None when unset. Not part of view() or record().
+    mcp_transport: str | None = None
 
     @property
     def sha256(self) -> str | None:

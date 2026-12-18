@@ -50,7 +50,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
@@ -546,10 +546,12 @@ class RoomService:
     """The rooms of every task: what the tools call (``ops.room``, ``ops.planner``) and what the WorkerPool and the
     Planner ask."""
 
-    def __init__(self, *, bus: Any = None, worker_pool: Any = None, batch_seconds: float = ROOM_BATCH_SECONDS) -> None:
+    def __init__(self, *, bus: Any = None, worker_pool: Any = None, batch_seconds: float = ROOM_BATCH_SECONDS,
+                 broadcaster: Any = None) -> None:
         self._bus = bus
         self.worker_pool = worker_pool
         self._batch_seconds = batch_seconds
+        self.broadcaster = broadcaster
         self._events: dict[str, asyncio.Event] = {}  # a task's waiting inboxes wake when it gets a message
         # The consults (``consult.ConsultService``); without them a question for a seat no run is in goes to the
         # Planner.
@@ -558,6 +560,25 @@ class RoomService:
         self._wake_deadlines: dict[str, float] = {}
         self.live_workers_provider: Any = None
         self.live_worker_pool: Any = None
+
+    def _publish_room_message(self, task_id: str, stored: Mapping[str, Any] | None) -> None:
+        if self.broadcaster is None or stored is None:
+            return
+        created = stored.get("created_at")
+        ts = created.isoformat() if isinstance(created, datetime) else datetime.now(timezone.utc).isoformat()
+        payload = {
+            "type": "room.message",
+            "task_id": task_id,
+            "message_id": stored["id"],
+            "sender": str(stored.get("sender_seat") or ""),
+            "kind": str(stored.get("kind") or "info"),
+            "body": str(stored.get("body") or ""),
+            "ts": ts,
+        }
+        if hasattr(self.broadcaster, "publish_topic"):
+            self.broadcaster.publish_topic("room.message", payload, task_id=task_id)
+        else:
+            self.broadcaster.publish(task_id, payload)
 
     # --- Context ---
 
@@ -705,6 +726,7 @@ class RoomService:
             raise OpError(ErrorCode.RATE_LIMITED, f"this task's room is full ({limits.messages_per_task} messages, "
                                                   "room_messages_per_task); tell what you need in your report, and "
                                                   "the Planner was told")
+        self._publish_room_message(task_id, stored)
         if to_planner:
             self._wake_planner(task_id)
         try:
@@ -783,6 +805,7 @@ class RoomService:
                 ErrorCode.RATE_LIMITED,
                 f"this task's room is full ({limits.messages_per_task} messages, room_messages_per_task)",
             )
+        self._publish_room_message(task_id, stored)
         if to_planner:
             self._wake_planner(task_id)
         try:
@@ -899,20 +922,27 @@ class RoomService:
         self._wake_inboxes(task_id)
 
     async def _planner_fallback(self, task_id: str, message: Mapping[str, Any], target: str, reason: FallbackReason,
-                                why: str, *, pool: Any = None) -> None:
+                                why: str, *, pool: Any = None) -> list[dict[str, Any]]:
         """Store the escalation and the asker's notice for a question the seat cannot answer."""
         asker = str(message["sender_seat"])
-        await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
-                          kind=MessageKind.ESCALATION.value, via="looper", reason=Reason.CONSULT_FALLBACK.value,
-                          body=f"{asker} asked {target} (message {message['id']}), but {why} ({reason.value}). Answer "
-                               f"it, or say who will and when. The question: {_line(message['body'], 600)}",
-                          audience=[PLANNER], reply_to=message["id"], planner_pending=True, pool=pool)
+        added: list[dict[str, Any]] = []
+        esc = await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
+                                kind=MessageKind.ESCALATION.value, via="looper", reason=Reason.CONSULT_FALLBACK.value,
+                                body=f"{asker} asked {target} (message {message['id']}), but {why} ({reason.value}). Answer "
+                                     f"it, or say who will and when. The question: {_line(message['body'], 600)}",
+                                audience=[PLANNER], reply_to=message["id"], planner_pending=True, pool=pool)
+        added.append(esc)
         if asker != PLANNER:
-            await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
-                              kind=MessageKind.NOTICE.value, via="looper", reason=Reason.CONSULT_FALLBACK.value,
-                              body=f"{target} cannot take your question {message['id']} now ({reason.value}): the "
-                                   f"Planner has it and will answer in the room. Reason: {_line(why, 600)}.",
-                              audience=[asker], reply_to=message["id"], pool=pool)
+            notice = await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
+                                       kind=MessageKind.NOTICE.value, via="looper", reason=Reason.CONSULT_FALLBACK.value,
+                                       body=f"{target} cannot take your question {message['id']} now ({reason.value}): the "
+                                            f"Planner has it and will answer in the room. Reason: {_line(why, 600)}.",
+                                       audience=[asker], reply_to=message["id"], pool=pool)
+            added.append(notice)
+        if pool is None:
+            for item in added:
+                self._publish_room_message(task_id, item)
+        return added
 
     async def finish_consult(self, task_id: str, consult_id: int, seat: str, *, state: str, expect: Sequence[str],
                              answers: Sequence[tuple[Mapping[str, Any], str]],
@@ -945,13 +975,18 @@ class RoomService:
                     question = await db_room.get(task_id, int(question_id), pool=conn)
                     if question is not None:
                         to_planner.append(question)
+            published_rows: list[dict[str, Any]] = []
             for question, body in answers:
                 asker = str(question["sender_seat"])
-                await db_room.add(task_id, sender_seat=seat, sender_kind=kind.value, kind=MessageKind.ANSWER.value,
-                                  body=body[: context.limits.message_max_chars], audience=[asker], via="consult",
-                                  cc_planner=True, reply_to=question["id"], planner_pending=asker == PLANNER, pool=conn)
+                published_rows.append(
+                    await db_room.add(task_id, sender_seat=seat, sender_kind=kind.value, kind=MessageKind.ANSWER.value,
+                                      body=body[: context.limits.message_max_chars], audience=[asker], via="consult",
+                                      cc_planner=True, reply_to=question["id"], planner_pending=asker == PLANNER, pool=conn)
+                )
             for question in to_planner:
-                await self._planner_fallback(task_id, question, seat, reason, why, pool=conn)
+                published_rows.extend(await self._planner_fallback(task_id, question, seat, reason, why, pool=conn))
+        for item in published_rows:
+            self._publish_room_message(task_id, item)
         if to_planner or any(question["sender_seat"] == PLANNER for question, _ in answers):
             self._wake_planner(task_id)
         for question, _ in answers:
@@ -1004,16 +1039,19 @@ class RoomService:
         stored = await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value, kind=kind.value,
                                    body=body, audience=audience, via="looper", reason=reason.value,
                                    reply_to=reply_to, planner_pending=pending)
+        self._publish_room_message(task_id, stored)
         self._wake_inboxes(task_id)
         return stored
 
     async def _escalate_once(self, task_id: str, reason: Reason, body: str) -> None:
+        stored = None
         async with db_room.task_transaction(task_id) as conn:
             if await db_room.has_escalation(task_id, reason.value, pool=conn):
                 return
-            await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
-                              kind=MessageKind.ESCALATION.value, body=body, audience=[PLANNER], via="looper",
-                              reason=reason.value, planner_pending=True, pool=conn)
+            stored = await db_room.add(task_id, sender_seat=LOOPER, sender_kind=MemberKind.LOOPER.value,
+                                       kind=MessageKind.ESCALATION.value, body=body, audience=[PLANNER], via="looper",
+                                       reason=reason.value, planner_pending=True, pool=conn)
+        self._publish_room_message(task_id, stored)
         self._wake_inboxes(task_id)
         self._wake_planner(task_id)
 
@@ -1365,6 +1403,7 @@ class RoomService:
             reply_to=max(m["id"] for m in questions) if questions else None,
             answers_ids=sorted({m["id"] for m in questions}),
             cc_planner=any(s.startswith(("reviewer@",)) for s in audience))
+        self._publish_room_message(task_id, stored)
         for member in context.members:
             if member.seat in audience:
                 await self._remind(task_id, member)

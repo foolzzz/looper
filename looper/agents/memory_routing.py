@@ -43,6 +43,17 @@ def _state_reply(row: Mapping[str, Any], action: str) -> str | None:
     return None
 
 
+def is_reply(text: str) -> bool:
+    """In-memory 0-DB check: whether text starts with an explicit memory candidate command."""
+    return bool(_CLAIM.match(text.strip()))
+
+
+def matches_quick_syntax(envelope: MessageEnvelope) -> bool:
+    """In-memory 0-DB guard: whether the message could be a memory candidate reply or quoted reply."""
+    text = str(envelope.payload.get("text") or "").strip()
+    return bool(_CLAIM.match(text)) or gate_routing.references(envelope) is not None
+
+
 async def route(envelope: MessageEnvelope) -> RouteResult | None:
     # The stored switch is the only read on the disabled path; never load a vault or inspect a post/channel.
     raw = await memory_settings.stored()

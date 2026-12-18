@@ -38,7 +38,7 @@ from . import subagents as subagent_ops
 from .vault import TOOL_NAMES as VAULT_TOOL_NAMES, VaultUsage
 from ..room import POSTABLE, MemberKind, MessageKind, RoomInput, RoomService, Seat
 from . import ErrorCode, OpError, RetrySafety, Risk, Tool, check_arguments, optional_capabilities
-from .service import library_with_server, server_config
+from .service import http_mcp_enabled, http_server_config, library_with_server, server_config
 
 logger = logging.getLogger(__name__)
 
@@ -552,11 +552,14 @@ class RoomOps:
         return answer
 
     async def library_with_server(self, library: Any, runtime_root: Path, token: str, run: str, *,
-                                  reconnect_seconds: int | None = None) -> Any:
+                                  reconnect_seconds: int | None = None, runtime_type: str | None = None,
+                                  transport: str | None = None) -> Any:
         """``library`` with Looper's MCP server for the run holding ``token``; its file goes when the run ends."""
         grant = self._grants.get(_digest(token))
         who = grant.seat.key if grant is not None else "a run"
-        config = server_config(self._url, token, reconnect_seconds=reconnect_seconds)
+        config = (http_server_config(self._url, token)
+                  if http_mcp_enabled(runtime_type, transport=transport)
+                  else server_config(self._url, token, reconnect_seconds=reconnect_seconds))
         with_server = await library_with_server(library, runtime_root, config, who=who)
         if with_server.mcp_config:
             self._files.setdefault(run, set()).add(str(with_server.mcp_config))
