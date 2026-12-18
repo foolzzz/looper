@@ -806,7 +806,12 @@ export async function fetchTasks(
 }
 
 /** Who a chat message goes to: the Manager, a running task's Planner, or that task's own thread. */
-export type ChatTarget = { kind: "manager"; id?: string } | { kind: "planner"; task_id: string } | { kind: "task"; task_id: string };
+export type ChatTarget =
+  | { kind: "manager"; id?: string }
+  | { kind: "planner"; task_id: string }
+  | { kind: "task"; task_id: string }
+  | { kind: "live_worker"; dispatch_id: string }
+  | { kind: "specialist"; specialist_id: string; project_id?: string };
 
 /**
  * An agent on the Chat page: the global Manager, each task's Planner and the
@@ -3194,7 +3199,10 @@ export type RoomPresence = "online" | "waiting" | "offline" | "planned" | "dropp
 export type RoomMessageKind = "info" | "question" | "answer" | "interface" | "announce" | "notice" | "escalation";
 
 /** Why Looper wrote a notice or an escalation. */
-export type RoomReason = "ping_pong" | "consult_fallback" | "interface_changed" | "room_full" | "watch";
+export type RoomReason = "ping_pong" | "ping_pong_circuit_break" | "consult_fallback" | "interface_changed" | "room_full" | "watch";
+
+export type RoomDeliveryState = "pending" | "steered" | "woken" | "resumed" | "queued" | "circuit_broken" | "ignored";
+export type RoomResolvedBy = "peer" | "coordinator" | "operator" | "timed_out" | null;
 
 /** A step's seat: `<role>@<step key>` (worker@s2, backend_rd@s2, reviewer@s2). Gates have none; the Planner is not
  * listed. */
@@ -3222,9 +3230,19 @@ export interface RoomMessage {
   files?: string[];
   commits?: string[];
   reason?: RoomReason;
-  /** How it came other than posted by its sender's run: the Planner's reply in a [ROOM] turn, Looper's own, or a
-   * consult of an offline seat. */
-  via?: "planner_reply" | "looper" | "consult";
+  /** How it came other than posted by its sender's run: the Planner's reply in a [ROOM] turn, Looper's own, a
+   * consult of an offline seat, or mirrored from direct operator chat. */
+  via?: "planner_reply" | "looper" | "consult" | "operator_direct";
+  /** Root message id for multi-turn collaboration threads. */
+  thread_id?: number;
+  /** Exchange round number inside the thread. */
+  round_no?: number;
+  /** Wake-on-mention delivery outcome. */
+  delivery_state?: RoomDeliveryState;
+  /** Deterministic thread resolution actor. */
+  resolved_by?: RoomResolvedBy;
+  /** Question ids answered by this message. */
+  answers_ids?: number[];
   at: string;
   /** A Reviewer's question or answer, which the Planner sees too. */
   cc_planner: boolean;
@@ -6932,11 +6950,11 @@ export interface TaskRoomPostResult {
 
 export async function postTaskRoomMessage(
   taskId: string,
-  payload: { to: string[]; body: string; kind?: "announce" | "info" | "question" },
+  payload: { to?: string[]; body: string; kind?: "announce" | "info" | "question" },
 ): Promise<TaskRoomPostResult> {
   const result = await callV1<TaskRoomPostResult>("/api/v1/tasks/room_post", {
     task_id: taskId,
-    to: payload.to,
+    ...(payload.to && payload.to.length > 0 ? { to: payload.to } : {}),
     body: payload.body,
     kind: payload.kind ?? "announce",
   });

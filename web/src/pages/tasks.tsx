@@ -1542,8 +1542,21 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 value={newWorkspace}
                 onChange={setNewWorkspace}
               />
-              <WorkflowField rows={workflows.rows} value={workflowKey} onChange={setNewWorkflow}
-                preview={{ projectId: isNewProject ? null : newProject || null, profiles: newProfiles }} />
+              {workflows.rows.length > 0 && (
+                <details
+                  data-legacy-workflow-disclosure=""
+                  open={workflowKey !== "none"}
+                  className="rounded-md border border-border/70 bg-muted/20 px-3 py-2"
+                >
+                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                    {tx("历史工作流配置（已下线，默认使用数字员工自治模式）", "Legacy workflow preset (deprecated; employee mode is default)")}
+                  </summary>
+                  <div className="mt-2">
+                    <WorkflowField rows={workflows.rows} value={workflowKey} onChange={setNewWorkflow}
+                      preview={{ projectId: isNewProject ? null : newProject || null, profiles: newProfiles }} />
+                  </div>
+                </details>
+              )}
               {workflows.error && <p role="alert" className="text-xs text-destructive">{workflows.error}</p>}
               <TaskProfilesField
                 value={newProfiles}

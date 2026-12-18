@@ -19,6 +19,8 @@ import {
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
+import { ConsensusStatusBadge } from "@/components/consensus-badge";
+import { DirectWorkerChatView } from "@/components/direct-worker-chat-view";
 import {
   LiveWorkerPanel,
   LiveWorkerReviewToggle,
@@ -55,7 +57,7 @@ import { WorkControls, type WorkControlResult } from "@/components/work-controls
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
 import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
-import { listLiveWorkers, stopLiveWorker, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
+import { listLiveWorkers, stopLiveWorker, type LiveWorkerConsensus, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
 import { startRealtimeTopic } from "@/lib/polling";
 import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { callV1, V1Error } from "@/lib/v1";
@@ -74,7 +76,7 @@ import { IncidentsPage } from "@/pages/incidents";
 import {
   archiveManagerSession, archiveTask, awaitingTaskWorkspace, fitWorkColumns, isArchivableTaskStatus, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
-  workProjectSub, workSelection, workStatusLabel, workStorage, workSubFromHash, workTaskSub, workViewSub,
+  workProjectSub, workSelection, workSpecialistSub, workStatusLabel, workStorage, workSubFromHash, workTaskSub, workViewSub,
   type WorkEmbeddedViewPage,
 } from "@/lib/work";
 import { useWorkLocale } from "@/lib/i18n";
@@ -360,6 +362,7 @@ function WorkPageContent({
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
   const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
+  const [liveWorkersConsensus, setLiveWorkersConsensus] = useState<LiveWorkerConsensus | null>(null);
   const [liveWorkersCoordinatorMode, setLiveWorkersCoordinatorMode] = useState<"employee" | "planner" | null>(null);
   const [liveWorkersReviewEnabled, setLiveWorkersReviewEnabled] = useState(false);
   const [liveWorkersGlobalReviewEnabled, setLiveWorkersGlobalReviewEnabled] = useState(false);
@@ -547,6 +550,7 @@ function WorkPageContent({
     } else {
       setSelectedLiveWorkerId(null);
       setLiveWorkers([]);
+      setLiveWorkersConsensus(null);
       setLiveWorkersCoordinatorMode(null);
       setLiveWorkersReviewEnabled(false);
       setLiveWorkersGlobalReviewEnabled(false);
@@ -792,6 +796,7 @@ function WorkPageContent({
     listLiveWorkers(taskId, ctrl.signal).then((res) => {
       if (!live || ctrl.signal.aborted) return;
       setLiveWorkers(res.workers);
+      setLiveWorkersConsensus(res.consensus ?? null);
       setLiveWorkersCoordinatorMode(res.coordinator_mode);
       setLiveWorkersReviewEnabled(res.review_enabled === true);
       setLiveWorkersGlobalReviewEnabled(res.global_review_enabled === true);
@@ -1727,6 +1732,10 @@ function WorkPageContent({
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
           onSelectLiveWorker={handleSelectLiveWorker}
+          onOpenSpecialist={(spec) => {
+            closeDrawer("list");
+            onNavigate(workSpecialistSub(spec.id, spec.project_id ?? undefined));
+          }}
           onOpenProject={openProject}
           onOpenGates={openGatesInWork}
           onCollapseLeft={listInFlow ? () => collapseLeft(true) : undefined}
@@ -1918,6 +1927,14 @@ function WorkPageContent({
                 onArtifactsChange={handleManagerArtifactsChange}
               />
             </>
+          ) : selection.kind === "specialist" ? (
+            <DirectWorkerChatView
+              key={`${selection.specialistId}:${selection.projectId ?? ""}`}
+              specialistId={selection.specialistId}
+              projectId={selection.projectId}
+              leadingControl={listButton}
+              onBack={() => openManager("manager")}
+            />
           ) : selection.kind === "project" ? (() => {
             const activeProjectName = projects?.find((p) => p.project_id === selection.projectId)?.name ?? selection.projectId;
             return (
@@ -2328,6 +2345,9 @@ function WorkPageContent({
                         </button>
                       );
                     })}
+                    {liveWorkersConsensus && (
+                      <ConsensusStatusBadge consensus={liveWorkersConsensus} />
+                    )}
                     <LiveWorkerReviewToggle
                       taskId={taskId}
                       reviewEnabled={liveWorkersReviewEnabled}
@@ -2411,7 +2431,7 @@ function WorkPageContent({
                       onClick={() => openTaskAgent(taskId)}
                       className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                     >
-                      {tx("规划者会话", "Planner session")}
+                      {isEmployeeMode ? tx("数字员工会话", "Employee session") : tx("规划者会话", "Planner session")}
                     </button>
                     {stepAgents.map((agent) => {
                       const activeTab = selectedStepAgent?.id === agent.id;
@@ -2451,6 +2471,8 @@ function WorkPageContent({
                       key={selectedLiveWorker.dispatch_id}
                       taskId={taskId}
                       worker={selectedLiveWorker}
+                      projectId={selected.project_id}
+                      consensus={liveWorkersConsensus}
                       onWorkerUpdated={(updated) => {
                         setLiveWorkers((prev) =>
                           prev.map((w) => (w.dispatch_id === updated.dispatch_id ? updated : w)),

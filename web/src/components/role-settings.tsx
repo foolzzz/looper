@@ -599,9 +599,19 @@ export function RolesSection({ sub }: { sub: string }) {
             </a>
           );
           const archetype = ROLE_ARCHETYPES[config.role];
-          const rowMarks = (archetype || (!layerOnly && !config.enabled)) ? (
+          const isLegacyPlanner = config.role === "planner";
+          const rowMarks = (archetype || isLegacyPlanner || (!layerOnly && !config.enabled)) ? (
             <span className="inline-flex shrink-0 items-center gap-1">
-              {archetype && (
+              {isLegacyPlanner && (
+                <Badge
+                  variant="secondary"
+                  data-role-legacy="planner"
+                  className="shrink-0 text-[10px] font-normal text-muted-foreground"
+                >
+                  {tx("历史遗留", "Legacy")}
+                </Badge>
+              )}
+              {archetype && !isLegacyPlanner && (
                 <Badge
                   variant="outline"
                   data-role-archetype={config.role}

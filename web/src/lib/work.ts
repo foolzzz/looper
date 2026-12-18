@@ -505,6 +505,7 @@ const WORK_EMBEDDED_VIEW_PAGES = new Set<WorkEmbeddedViewPage>([
 export type WorkSelection =
   | { kind: "manager"; managerId?: string; sessionId?: string }
   | { kind: "task"; taskId: string; agentId?: string }
+  | { kind: "specialist"; specialistId: string; projectId?: string }
   | { kind: "project"; projectId: string; projectSub: string }
   | { kind: "view"; page: WorkEmbeddedViewPage; sub: string; query: string };
 
@@ -521,6 +522,11 @@ export function workManagerSub(managerId = "manager", sessionId?: string): strin
 export function workTaskSub(taskId: string, agentId?: string): string {
   if (agentId) return `task/${encodeURIComponent(taskId)}/agent/${encodeURIComponent(agentId)}`;
   return `task/${encodeURIComponent(taskId)}`;
+}
+
+export function workSpecialistSub(specialistId: string, projectId?: string): string {
+  const base = `specialist/${encodeURIComponent(specialistId)}`;
+  return projectId ? `${base}?project=${encodeURIComponent(projectId)}` : base;
 }
 
 export function workProjectSub(projectId: string, tail = ""): string {
@@ -598,6 +604,13 @@ export function workSelection(sub: string): WorkSelection | null {
   const match = /^task\/([^/?#]+)$/.exec(sub);
   if (match) {
     return { kind: "task", taskId: decodeURIComponent(match[1]) };
+  }
+  const specialistMatch = /^specialist\/([^/?#]+)(?:\?(.*))?$/.exec(sub);
+  if (specialistMatch) {
+    const specialistId = decodeURIComponent(specialistMatch[1]);
+    const params = new URLSearchParams(specialistMatch[2] ?? "");
+    const projectId = params.get("project") || undefined;
+    return { kind: "specialist", specialistId, ...(projectId ? { projectId } : {}) };
   }
   const projectMatch = /^project\/([^/?#]+)(?:\/(.*))?$/.exec(sub);
   if (projectMatch) {

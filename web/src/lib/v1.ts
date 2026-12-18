@@ -8,6 +8,12 @@ export interface V1ErrorDetails {
   phase?: string | null;
   method?: string | null;
   reason?: string;
+  branch?: string | null;
+  work_dir?: string | null;
+  dirty_files?: string[];
+  unmerged_commits?: string[];
+  files?: string[];
+  [key: string]: unknown;
 }
 
 export class V1Error extends Error {

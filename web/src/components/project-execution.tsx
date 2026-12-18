@@ -2,6 +2,7 @@ import { WorkflowField, useWorkflows } from "@/components/workflows";
 import type { Project, ProjectExecution, ProjectUpdate } from "@/lib/api";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
+import { useLocale } from "@/lib/i18n";
 import { ADVISOR_LIMITS, ROOM_LIMITS } from "@/lib/room";
 
 const SUBAGENT_LIMITS = [
@@ -102,6 +103,7 @@ export function ProjectExecutionFields({
   draft: ExecutionDraft;
   onChange: (draft: ExecutionDraft) => void;
 }) {
+  const { tx } = useLocale();
   const workflows = useWorkflows();
   const set = (field: keyof ProjectExecution) => (e: { target: { value: string } }) =>
     onChange({ ...draft, [field]: e.target.value });
@@ -114,9 +116,8 @@ export function ProjectExecutionFields({
     <fieldset className="space-y-3 rounded-md border border-border px-3 py-3">
       <legend className="px-1 text-xs font-medium text-muted-foreground">Execution</legend>
       <p className="text-xs text-muted-foreground">
-        How this project&apos;s Planner, Workers and Reviewers run. Empty fields inherit; changes apply to the next run.
+        How this project&apos;s Workers and Reviewers run. Empty fields inherit; changes apply to the next run.
       </p>
-      <WorkflowField rows={workflows.rows} label="Default workflow" value={draft.default_workflow || "none"} onChange={(key) => onChange({ ...draft, default_workflow: key === "none" ? "" : key })} />
       {workflows.error && <p role="alert" className="text-xs text-destructive">{workflows.error}</p>}
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1">
@@ -278,51 +279,64 @@ export function ProjectExecutionFields({
             (its auto memory) for the directory they work in, whichever runtime runs the step. Looper never changes them.
           </p>
         </div>
-        <div className="space-y-1">
-          {label("planner_roles", "Planner roles")}
-          {/* Not set is off; there is no layer to inherit from. */}
-          <select
-            id={`${idPrefix}-planner_roles`}
-            value={draft.planner_roles || "off"}
-            onChange={set("planner_roles")}
-            aria-describedby={`${idPrefix}-planner_roles-help`}
-            className={SELECT}
-          >
-            <option value="off">Off</option>
-            <option value="on">On</option>
-          </select>
-          <p id={`${idPrefix}-planner_roles-help`} className="text-xs text-muted-foreground">
-            When on, the project&apos;s Planners may define roles for their steps: an Agent Profile from the
-            project&apos;s allowed list, a role prompt and a harness. A review role adds a review after the built-in
-            Reviewer and never replaces it.
-          </p>
-        </div>
-        <div className="space-y-1">
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs font-medium text-muted-foreground">Dependency conditions</span>
-            <Switch label="Dependency conditions" checked={draft.dependency_conditions === "on"}
-              onChange={(checked) => onChange({ ...draft, dependency_conditions: checked ? "on" : "off" })} />
+        <details
+          data-legacy-planner-execution=""
+          open={Boolean(draft.default_workflow || draft.planner_roles === "on" || draft.dependency_conditions === "on" || draft.wait_commands === "on")}
+          className="rounded-md border border-border/75 bg-muted/20 px-3 py-2 sm:col-span-2"
+        >
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+            {tx("历史 Planner 与工作流设置（已下线，兼容只读）", "Legacy Planner & Workflow settings (deprecated — read-only compatibility)")}
+          </summary>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <WorkflowField rows={workflows.rows} label="Default workflow" value={draft.default_workflow || "none"} onChange={(key) => onChange({ ...draft, default_workflow: key === "none" ? "" : key })} />
+            </div>
+            <div className="space-y-1">
+              {label("planner_roles", "Planner roles")}
+              {/* Not set is off; there is no layer to inherit from. */}
+              <select
+                id={`${idPrefix}-planner_roles`}
+                value={draft.planner_roles || "off"}
+                onChange={set("planner_roles")}
+                aria-describedby={`${idPrefix}-planner_roles-help`}
+                className={SELECT}
+              >
+                <option value="off">Off</option>
+                <option value="on">On</option>
+              </select>
+              <p id={`${idPrefix}-planner_roles-help`} className="text-xs text-muted-foreground">
+                When on, legacy Planners may define roles for their steps: an Agent Profile from the
+                project&apos;s allowed list, a role prompt and a harness.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-medium text-muted-foreground">Dependency conditions</span>
+                <Switch label="Dependency conditions" checked={draft.dependency_conditions === "on"}
+                  onChange={(checked) => onChange({ ...draft, dependency_conditions: checked ? "on" : "off" })} />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Off by default. Lets legacy Planners start steps when all, any, or a chosen number of dependencies are ready.
+              </p>
+            </div>
+            <div className="space-y-1">
+              {label("wait_commands", "Wait commands")}
+              <select
+                id={`${idPrefix}-wait_commands`}
+                value={draft.wait_commands || "off"}
+                onChange={set("wait_commands")}
+                aria-describedby={`${idPrefix}-wait_commands-help`}
+                className={SELECT}
+              >
+                <option value="off">Off by default</option>
+                <option value="on">On</option>
+              </select>
+              <p id={`${idPrefix}-wait_commands-help`} className="text-xs text-muted-foreground">
+                Lets legacy Planners use a shell command as a wait&apos;s check. It runs as the server&apos;s user in the task&apos;s directory.
+              </p>
+            </div>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Off by default. Lets Planners start steps when all, any, or a chosen number of dependencies are ready.
-          </p>
-        </div>
-        <div className="space-y-1">
-          {label("wait_commands", "Wait commands")}
-          <select
-            id={`${idPrefix}-wait_commands`}
-            value={draft.wait_commands || "off"}
-            onChange={set("wait_commands")}
-            aria-describedby={`${idPrefix}-wait_commands-help`}
-            className={SELECT}
-          >
-            <option value="off">Off by default</option>
-            <option value="on">On</option>
-          </select>
-          <p id={`${idPrefix}-wait_commands-help`} className="text-xs text-muted-foreground">
-            Lets this project&apos;s Planners use a shell command as a wait&apos;s check. It runs as the server&apos;s user in the task&apos;s directory.
-          </p>
-        </div>
+        </details>
         <div className="space-y-1">
           {label("role_text_max_chars", "Role text limit (characters)")}
           <Input
