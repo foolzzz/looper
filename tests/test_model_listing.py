@@ -13,6 +13,13 @@ from looper.agents.runtimes import ApiFamily, AuthKind, VendorType
 from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICE_FIELDS, model_price
 
 
+@pytest.fixture(autouse=True)
+def _fresh_model_listing_cache():
+    listing.clear_model_listing_cache()
+    yield
+    listing.clear_model_listing_cache()
+
+
 def _list(handler, *, family=ApiFamily.OPENAI, key="test-key", base_url="https://example.invalid/v1/"):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

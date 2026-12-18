@@ -9,10 +9,13 @@ returned or included in a problem; response bodies and exceptions stay private.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -30,8 +33,56 @@ MAX_PAGES = 10
 MAX_MODELS = 1000
 MAX_BYTES = 2_000_000
 ANTHROPIC_VERSION = "2023-06-01"
+MODEL_LISTING_CACHE_TTL_S = 300.0
+MODEL_LISTING_CACHE_MAX_ENTRIES = 128
 
 logger = logging.getLogger(__name__)
+
+
+class _ModelListingCache:
+    """Bounded short-TTL LRU cache for remote ``/models`` responses keyed by credential/endpoint hash."""
+
+    def __init__(self, maxsize: int = MODEL_LISTING_CACHE_MAX_ENTRIES) -> None:
+        self._maxsize = maxsize
+        self._entries: OrderedDict[str, tuple[Listing, float]] = OrderedDict()
+
+    def get(self, key: str) -> Listing | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        listing, expires_at = item
+        if monotonic() >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return listing
+
+    def set(self, key: str, listing: Listing, *, ttl: float) -> None:
+        if ttl <= 0:
+            return
+        self._entries[key] = (listing, monotonic() + ttl)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._maxsize:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+_LISTING_CACHE = _ModelListingCache()
+
+
+def clear_model_listing_cache() -> None:
+    """Drop all cached remote model listings."""
+    _LISTING_CACHE.clear()
+
+
+def _endpoint_fingerprint(provider_id: str, family: ApiFamily, base_url: str, api_key: str | None) -> str:
+    payload = f"{provider_id}\0{family.value}\0{base_url}\0{api_key or ''}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class ListingProblem(str, Enum):
@@ -150,8 +201,18 @@ async def list_models_at(family: ApiFamily, base_url: str, api_key: str | None, 
         return Listing(problem=ListingProblem.BAD_RESPONSE)
 
 
-async def fetch_provider_models(provider_id: str, *, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
-    """List each account format/URL once using its saved key, independently of its other endpoints."""
+async def fetch_provider_models(
+    provider_id: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """List each account format/URL once using its saved key, independently of its other endpoints.
+
+    Caches successful remote ``/models`` responses for ``MODEL_LISTING_CACHE_TTL_S`` keyed on a SHA-256
+    fingerprint of ``(provider_id, family, base_url, api_key)``. Pass ``force_refresh=True`` to bypass
+    the cache and refresh from the remote endpoint.
+    """
     row = await db.get_provider(provider_id)
     if row is None:
         raise RegistryNotFound("provider not found")
@@ -173,16 +234,26 @@ async def fetch_provider_models(provider_id: str, *, client: httpx.AsyncClient |
 
     async def fetch(family: ApiFamily, base_url: str, protocols: list[ApiProtocol],
                     http: httpx.AsyncClient) -> dict[str, Any]:
+        cached_hit = False
         if not base_url:
             listing = Listing(problem=ListingProblem.NO_URL)
         else:
-            try:
-                async with asyncio.timeout(LISTING_BUDGET_S):
-                    listing = await list_models_at(family, base_url, api_key, client=http)
-            except TimeoutError:
-                listing = Listing(problem=ListingProblem.TIMEOUT)
-        logger.info("Provider model listing provider=%s family=%s host=%s result=%s", provider_id, family.value,
-                    urlsplit(base_url).netloc, listing.problem.value if listing.problem else len(listing.models))
+            cache_key = _endpoint_fingerprint(provider_id, family, base_url, api_key)
+            cached = None if force_refresh else _LISTING_CACHE.get(cache_key)
+            if cached is not None:
+                listing = cached
+                cached_hit = True
+            else:
+                try:
+                    async with asyncio.timeout(LISTING_BUDGET_S):
+                        listing = await list_models_at(family, base_url, api_key, client=http)
+                except TimeoutError:
+                    listing = Listing(problem=ListingProblem.TIMEOUT)
+                if listing.problem is None:
+                    _LISTING_CACHE.set(cache_key, listing, ttl=MODEL_LISTING_CACHE_TTL_S)
+        logger.info("Provider model listing provider=%s family=%s host=%s result=%s cached=%s", provider_id, family.value,
+                    urlsplit(base_url).netloc, listing.problem.value if listing.problem else len(listing.models),
+                    cached_hit)
         models = []
         for model in listing.models:
             problem = None

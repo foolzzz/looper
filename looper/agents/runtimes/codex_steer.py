@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 
@@ -17,6 +19,8 @@ from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call
 
 logger = logging.getLogger(__name__)
 _REQUEST_TIMEOUT_SEC = 4.0
+SHARED_SERVER_IDLE_TIMEOUT_SEC = 60.0
+SHARED_SERVER_MAX_PROCESSES = 16
 
 
 def exec_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -426,12 +430,588 @@ class CodexChannel:
             self._process.stdin.close()
 
 
+def shared_server_key(
+    command: list[str] | tuple[str, ...],
+    *,
+    cwd_root: str = "",
+    env: Mapping[str, str] | None = None,
+    launch_key: str | None = None,
+) -> str:
+    """Compute a secret-safe SHA-256 pool key from ``(launch_key/command, cwd_root, env_sig)``."""
+    hasher = hashlib.sha256()
+    if launch_key is not None:
+        hasher.update(f"lk={launch_key}\0".encode("utf-8", "surrogateescape"))
+    else:
+        for arg in command:
+            hasher.update(arg.encode("utf-8", "surrogateescape"))
+            hasher.update(b"\x1f")
+        hasher.update(b"\0")
+    hasher.update(f"cwd={cwd_root}\0".encode("utf-8", "surrogateescape"))
+    if env is not None:
+        env_hasher = hashlib.sha256()
+        for key, value in sorted(env.items()):
+            env_hasher.update(f"{key}={value}\0".encode("utf-8", "surrogateescape"))
+        hasher.update(env_hasher.digest())
+    return hasher.hexdigest()
+
+
+@dataclass
+class _ThreadSlot:
+    thread_id: str
+    stream: CodexStream
+    queue: asyncio.Queue[dict[str, Any] | None] | None = None
+    turn_id: str | None = None
+    last_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_notification_thread_id(params: Mapping[str, Any]) -> str | None:
+    tid = params.get("threadId")
+    if isinstance(tid, str) and tid:
+        return tid
+    thread = params.get("thread")
+    if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
+        return thread["id"]
+    turn = params.get("turn")
+    if isinstance(turn, Mapping) and isinstance(turn.get("threadId"), str) and turn["threadId"]:
+        return turn["threadId"]
+    return None
+
+
+def _extract_notification_turn_id(params: Mapping[str, Any]) -> str | None:
+    tid = params.get("turnId")
+    if isinstance(tid, str) and tid:
+        return tid
+    turn = params.get("turn")
+    if isinstance(turn, Mapping) and isinstance(turn.get("id"), str) and turn["id"]:
+        return turn["id"]
+    return None
+
+
+class _SharedAppServer:
+    """One persistent ``codex app-server`` subprocess multiplexing multiple concurrent threads/turns."""
+
+    def __init__(
+        self,
+        key: str,
+        command: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str] | None,
+        request_timeout: float,
+        loop: asyncio.AbstractEventLoop,
+        on_exit: Callable[[str, _SharedAppServer], None],
+        process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
+    ) -> None:
+        self.key = key
+        self.command = list(command)
+        self.cwd = cwd
+        self.env = dict(env) if env is not None else None
+        self.request_timeout = request_timeout
+        self.loop = loop
+        self._on_exit = on_exit
+        self._process_factory = process_factory or asyncio.create_subprocess_exec
+
+        self.process: asyncio.subprocess.Process | None = None
+        self._write_lock = asyncio.Lock()
+        self._init_lock = asyncio.Lock()
+        self._initialized = False
+        self._dead = False
+        self._next_id = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._slots: dict[str, _ThreadSlot] = {}
+        self._turn_to_thread: dict[str, str] = {}
+        self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail = bytearray()
+        self.leases = 0
+        self.last_active = monotonic()
+
+    @property
+    def alive(self) -> bool:
+        return (
+            not self._dead
+            and self.process is not None
+            and self.process.returncode is None
+            and self.process.stdin is not None
+            and not self.process.stdin.is_closing()
+        )
+
+    @property
+    def usable(self) -> bool:
+        """True while the server is either initializing or initialized and alive."""
+        if self._dead:
+            return False
+        if not self._initialized:
+            return True
+        return self.alive
+
+    async def _write(self, message: dict[str, Any]) -> None:
+        if self._dead or self.process is None or self.process.stdin is None or self.process.stdin.is_closing():
+            raise ConnectionResetError("shared Codex app-server stdin is closed")
+        self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        await self.process.stdin.drain()
+
+    async def rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        if self._dead:
+            raise ConnectionResetError("shared Codex app-server is closed")
+        async with self._write_lock:
+            self._next_id += 1
+            request_id = self._next_id
+            future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._pending[request_id] = future
+            try:
+                await self._write({"id": request_id, "method": method, "params": params})
+            except BaseException:
+                self._pending.pop(request_id, None)
+                future.cancel()
+                raise
+        try:
+            async with asyncio.timeout(timeout or self.request_timeout):
+                return await future
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def ensure_initialized(self) -> None:
+        async with self._init_lock:
+            if self._dead:
+                raise ConnectionResetError("shared Codex app-server has exited")
+            if self._initialized and self.alive:
+                return
+            self.process = await self._process_factory(
+                *self.command,
+                cwd=self.cwd or None,
+                env=self.env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._reader_task = asyncio.create_task(self._read_loop(), name=f"codex-shared-reader-{self.key[:8]}")
+            if self.process.stderr is not None:
+                self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"codex-shared-stderr-{self.key[:8]}")
+            init_resp = await self.rpc(
+                "initialize",
+                {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
+            )
+            if "error" in init_resp:
+                raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
+            async with self._write_lock:
+                await self._write({"method": "initialized"})
+            self._initialized = True
+            self.last_active = monotonic()
+
+    def register_slot(self, slot: _ThreadSlot) -> None:
+        self._slots[slot.thread_id] = slot
+
+    def unregister_slot(self, thread_id: str) -> None:
+        slot = self._slots.pop(thread_id, None)
+        if slot is not None and slot.turn_id is not None:
+            self._turn_to_thread.pop(slot.turn_id, None)
+
+    def bind_turn(self, thread_id: str, turn_id: str) -> None:
+        self._turn_to_thread[turn_id] = thread_id
+
+    def unbind_turn(self, turn_id: str | None) -> None:
+        if turn_id:
+            self._turn_to_thread.pop(turn_id, None)
+
+    async def _drain_stderr(self) -> None:
+        if self.process is None or self.process.stderr is None:
+            return
+        max_bytes = 16384
+        try:
+            while chunk := await self.process.stderr.read(4096):
+                self._stderr_tail.extend(chunk)
+                if len(self._stderr_tail) > max_bytes:
+                    del self._stderr_tail[:-max_bytes]
+        except (OSError, asyncio.CancelledError):
+            pass
+
+    def _target_slots(self, method: str, params: Mapping[str, Any]) -> list[_ThreadSlot]:
+        thread_id = _extract_notification_thread_id(params)
+        if thread_id is not None:
+            slot = self._slots.get(thread_id)
+            return [slot] if slot is not None else []
+        turn_id = _extract_notification_turn_id(params)
+        if turn_id is not None:
+            mapped_tid = self._turn_to_thread.get(turn_id)
+            if mapped_tid is not None:
+                slot = self._slots.get(mapped_tid)
+                return [slot] if slot is not None else []
+        active = [slot for slot in self._slots.values() if slot.queue is not None]
+        if method == "account/rateLimits/updated":
+            return active
+        if len(active) == 1:
+            return active
+        return []
+
+    async def _read_loop(self) -> None:
+        assert self.process is not None and self.process.stdout is not None
+        try:
+            async for line in iter_lines(self.process.stdout):
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                self.last_active = monotonic()
+                request_id = message.get("id")
+                if "method" in message:
+                    method = message["method"]
+                    if not isinstance(method, str):
+                        continue
+                    params = message.get("params") if isinstance(message.get("params"), Mapping) else {}
+                    if "id" in message:
+                        async with self._write_lock:
+                            await self._write({
+                                "id": request_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Looper runs Codex without interactive requests",
+                                },
+                            })
+                        for slot in self._target_slots(method, params):
+                            if slot.queue is not None:
+                                slot.queue.put_nowait({
+                                    "type": "system",
+                                    "subtype": "codex_server_request",
+                                    "method": method,
+                                })
+                        continue
+
+                    targets = self._target_slots(method, params)
+                    if not targets:
+                        continue
+                    for slot in targets:
+                        if method == "thread/tokenUsage/updated":
+                            token_usage = params.get("tokenUsage")
+                            total = token_usage.get("total") if isinstance(token_usage, Mapping) else None
+                            if isinstance(total, Mapping):
+                                slot.last_usage = dict(total)
+                                if slot.queue is not None:
+                                    slot.queue.put_nowait({
+                                        "type": "system",
+                                        "subtype": "codex_usage",
+                                        "usage": dict(slot.last_usage),
+                                    })
+                            continue
+                        translated: list[dict[str, Any]] = []
+                        try:
+                            translated.extend(codex_stream_events(method, params))
+                            for raw in exec_events(method, params, slot.last_usage):
+                                item = raw.get("item") or {}
+                                if item.get("type") == "user_message":
+                                    translated.append({
+                                        "type": "system",
+                                        "subtype": "user_message_receipt",
+                                        "text": item["text"],
+                                    })
+                                else:
+                                    translated.extend(slot.stream.translate(raw))
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        queue = slot.queue
+                        if queue is not None:
+                            for event in translated:
+                                queue.put_nowait(event)
+                        if method == "turn/completed":
+                            self.unbind_turn(slot.turn_id)
+                            slot.turn_id = None
+                            if queue is not None:
+                                queue.put_nowait(None)
+                    continue
+
+                if isinstance(request_id, int) and not isinstance(request_id, bool):
+                    future = self._pending.pop(request_id, None)
+                    if future is not None and not future.done():
+                        future.set_result(message)
+        except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            self._dead = True
+            self._on_exit(self.key, self)
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionResetError("Codex app-server closed its output"))
+            self._pending.clear()
+            for slot in list(self._slots.values()):
+                queue = slot.queue
+                had_active_turn = slot.turn_id is not None
+                self.unbind_turn(slot.turn_id)
+                slot.turn_id = None
+                if queue is not None:
+                    if had_active_turn:
+                        queue.put_nowait({
+                            "type": "result",
+                            "subtype": "error_during_execution",
+                            "is_error": True,
+                            "result": "",
+                            "errors": ["Codex app-server exited unexpectedly"],
+                        })
+                    queue.put_nowait(None)
+
+    async def stop(self) -> None:
+        self._dead = True
+        proc = self.process
+        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        if self._reader_task is not None and not self._reader_task.done():
+            self._reader_task.cancel()
+            await asyncio.gather(self._reader_task, return_exceptions=True)
+        self._reader_task = None
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+        self._stderr_task = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                async with asyncio.timeout(2.0):
+                    await proc.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+        self.process = None
+
+
+class CodexSharedServerPool:
+    """Multiplex concurrent Codex threads/turns onto shared persistent ``codex app-server`` processes.
+
+    Servers are keyed by ``(launch_key / command, cwd_root, env_sig)``, auto-stopped after
+    ``idle_timeout_sec`` (default 60s) with zero active leases, and automatically evicted on crash
+    so subsequent turns start cleanly on a fresh process.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_timeout_sec: float = SHARED_SERVER_IDLE_TIMEOUT_SEC,
+        request_timeout_sec: float = _REQUEST_TIMEOUT_SEC,
+        max_servers: int = SHARED_SERVER_MAX_PROCESSES,
+        process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
+    ) -> None:
+        self._idle_timeout_sec = idle_timeout_sec
+        self._request_timeout_sec = request_timeout_sec
+        self._max_servers = max(1, max_servers)
+        self._process_factory = process_factory
+        self._servers: dict[str, _SharedAppServer] = {}
+        self._idle_timers: dict[str, asyncio.Task[None]] = {}
+        self._spawn_count = 0
+        self._reuse_count = 0
+        self._evicted_count = 0
+
+    @property
+    def spawn_count(self) -> int:
+        return self._spawn_count
+
+    @property
+    def reuse_count(self) -> int:
+        return self._reuse_count
+
+    @property
+    def evicted_count(self) -> int:
+        return self._evicted_count
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "servers": len(self._servers),
+            "spawn_count": self._spawn_count,
+            "reuse_count": self._reuse_count,
+            "evicted_count": self._evicted_count,
+        }
+
+    def _cancel_idle_timer(self, key: str) -> None:
+        timer = self._idle_timers.pop(key, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    def _on_server_exit(self, key: str, server: _SharedAppServer) -> None:
+        if self._servers.get(key) is server:
+            self._servers.pop(key, None)
+            self._cancel_idle_timer(key)
+
+    async def _evict_oldest_idle(self) -> None:
+        idle = [srv for srv in self._servers.values() if srv.leases == 0]
+        if not idle:
+            return
+        oldest = min(idle, key=lambda srv: srv.last_active)
+        self._servers.pop(oldest.key, None)
+        self._cancel_idle_timer(oldest.key)
+        self._evicted_count += 1
+        await oldest.stop()
+
+    async def acquire(
+        self,
+        command: list[str] | tuple[str, ...],
+        *,
+        cwd_root: str = "",
+        env: Mapping[str, str] | None = None,
+        launch_key: str | None = None,
+    ) -> _SharedAppServer:
+        loop = asyncio.get_running_loop()
+        key = shared_server_key(command, cwd_root=cwd_root, env=env, launch_key=launch_key)
+        server = self._servers.get(key)
+        reused = False
+        if server is not None and (server.loop is not loop or not server.usable):
+            self._servers.pop(key, None)
+            self._cancel_idle_timer(key)
+            await server.stop()
+            server = None
+
+        if server is None:
+            if len(self._servers) >= self._max_servers:
+                await self._evict_oldest_idle()
+            server = _SharedAppServer(
+                key,
+                list(command),
+                cwd=cwd_root,
+                env=dict(env) if env is not None else None,
+                request_timeout=self._request_timeout_sec,
+                loop=loop,
+                on_exit=self._on_server_exit,
+                process_factory=self._process_factory,
+            )
+            self._servers[key] = server
+            self._spawn_count += 1
+        else:
+            reused = True
+            self._reuse_count += 1
+
+        self._cancel_idle_timer(key)
+        server.leases += 1
+        server.last_active = monotonic()
+        try:
+            await server.ensure_initialized()
+        except BaseException:
+            server.leases = max(0, server.leases - 1)
+            if self._servers.get(key) is server:
+                self._servers.pop(key, None)
+            await server.stop()
+            raise
+        if reused:
+            server.last_active = monotonic()
+        return server
+
+    def release(self, server: _SharedAppServer) -> None:
+        server.leases = max(0, server.leases - 1)
+        server.last_active = monotonic()
+        if server.leases > 0:
+            return
+        if not server.alive:
+            if self._servers.get(server.key) is server:
+                self._servers.pop(server.key, None)
+            self._cancel_idle_timer(server.key)
+            return
+        self._schedule_idle_stop(server)
+
+    def _schedule_idle_stop(self, server: _SharedAppServer) -> None:
+        if self._idle_timeout_sec < 0:
+            return
+        self._cancel_idle_timer(server.key)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _idle_stop() -> None:
+            try:
+                await asyncio.sleep(self._idle_timeout_sec)
+                if (
+                    self._servers.get(server.key) is server
+                    and server.leases == 0
+                    and (monotonic() - server.last_active) >= self._idle_timeout_sec - 0.005
+                ):
+                    self._servers.pop(server.key, None)
+                    self._evicted_count += 1
+                    await server.stop()
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._idle_timers.get(server.key) is asyncio.current_task():
+                    self._idle_timers.pop(server.key, None)
+
+        self._idle_timers[server.key] = loop.create_task(_idle_stop(), name=f"codex-shared-idle-{server.key[:8]}")
+
+    async def evict_idle(self) -> int:
+        now = monotonic()
+        evicted = 0
+        for key, server in list(self._servers.items()):
+            if server.leases == 0 and (not server.alive or (now - server.last_active) >= self._idle_timeout_sec):
+                self._servers.pop(key, None)
+                self._cancel_idle_timer(key)
+                await server.stop()
+                self._evicted_count += 1
+                evicted += 1
+        return evicted
+
+    async def close(self) -> None:
+        timers = list(self._idle_timers.values())
+        self._idle_timers.clear()
+        for timer in timers:
+            if not timer.done():
+                timer.cancel()
+        if timers:
+            await asyncio.gather(*timers, return_exceptions=True)
+        servers = list(self._servers.values())
+        self._servers.clear()
+        for server in servers:
+            await server.stop()
+
+    def open_session(
+        self,
+        command: list[str] | tuple[str, ...],
+        *,
+        cwd: str,
+        model: str,
+        effort: str = "",
+        keep_session: bool = True,
+        runtime: str = "codex",
+        env: Mapping[str, str] | None = None,
+        resume_session_id: str | None = None,
+        launch_key: str | None = None,
+        cwd_root: str | None = None,
+        request_timeout: float | None = None,
+        fallback_to_dedicated: bool = True,
+    ) -> CodexAppServerSession:
+        return CodexAppServerSession(
+            command,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            keep_session=keep_session,
+            runtime=runtime,
+            env=env,
+            resume_session_id=resume_session_id,
+            request_timeout=request_timeout if request_timeout is not None else self._request_timeout_sec,
+            shared_pool=self,
+            launch_key=launch_key,
+            cwd_root=cwd_root,
+            fallback_to_dedicated=fallback_to_dedicated,
+        )
+
+
+_DEFAULT_SHARED_POOL = CodexSharedServerPool()
+
+
+def get_shared_server_pool() -> CodexSharedServerPool:
+    return _DEFAULT_SHARED_POOL
+
+
+async def close_shared_server_pool() -> None:
+    await _DEFAULT_SHARED_POOL.close()
+
+
 class CodexAppServerSession:
     """Multi-turn resident ``codex app-server`` duplex Chat session.
 
     Performs JSON-RPC ``initialize`` + ``thread/start`` (or ``thread/resume``) once,
     then serves multiple sequential ``run_turn`` calls on the same warm process while
-    allowing immediate mid-turn ``turn/steer`` and ``turn/interrupt`` RPCs.
+    allowing immediate mid-turn ``turn/steer`` and ``turn/interrupt`` RPCs. When given
+    a ``shared_pool``, multiplexes its thread/turns onto a shared persistent app-server
+    process with crash isolation and optional fallback to a dedicated process.
     """
 
     def __init__(
@@ -447,6 +1027,10 @@ class CodexAppServerSession:
         resume_session_id: str | None = None,
         process: asyncio.subprocess.Process | None = None,
         request_timeout: float = _REQUEST_TIMEOUT_SEC,
+        shared_pool: CodexSharedServerPool | None = None,
+        launch_key: str | None = None,
+        cwd_root: str | None = None,
+        fallback_to_dedicated: bool = True,
     ) -> None:
         self._command = list(command)
         self._cwd = cwd
@@ -458,6 +1042,12 @@ class CodexAppServerSession:
         self._resume_session_id = resume_session_id
         self._process = process
         self._request_timeout = request_timeout
+        self._shared_pool = shared_pool if process is None else None
+        self._launch_key = launch_key
+        self._cwd_root = cwd_root if cwd_root is not None else cwd
+        self._fallback_to_dedicated = fallback_to_dedicated
+        self._shared_server: _SharedAppServer | None = None
+        self._shared_slot: _ThreadSlot | None = None
         self._stream = CodexStream(model=model, runtime=runtime)
         self._lock = asyncio.Lock()
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -478,17 +1068,26 @@ class CodexAppServerSession:
 
     @property
     def active_turn_id(self) -> str | None:
+        if self._shared_slot is not None:
+            return self._shared_slot.turn_id
         return self._turn_id
 
     @property
     def alive(self) -> bool:
+        if self._closed:
+            return False
+        if self._shared_server is not None:
+            return self._shared_server.alive
         return (
-            not self._closed
-            and self._process is not None
+            self._process is not None
             and self._process.returncode is None
             and self._process.stdin is not None
             and not self._process.stdin.is_closing()
         )
+
+    @property
+    def using_shared_server(self) -> bool:
+        return self._shared_server is not None
 
     async def _write(self, message: dict[str, Any]) -> None:
         if self._process is None or self._process.stdin is None or self._process.stdin.is_closing():
@@ -497,6 +1096,8 @@ class CodexAppServerSession:
         await self._process.stdin.drain()
 
     async def _rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        if self._shared_server is not None:
+            return await self._shared_server.rpc(method, params, timeout=timeout or self._request_timeout)
         async with self._lock:
             self._next_id += 1
             request_id = self._next_id
@@ -514,12 +1115,81 @@ class CodexAppServerSession:
         finally:
             self._pending.pop(request_id, None)
 
-    async def start(self) -> str:
-        """Spawn (if needed) and perform ``initialize`` + ``thread/start`` or ``thread/resume`` once."""
-        if self._started and self._thread_id and self.alive:
-            return self._thread_id
-        if self._closed:
-            raise RuntimeError("CodexAppServerSession is closed")
+    def _release_shared(self) -> None:
+        server = self._shared_server
+        slot = self._shared_slot
+        self._shared_server = None
+        self._shared_slot = None
+        if server is not None:
+            if slot is not None:
+                server.unregister_slot(slot.thread_id)
+            if self._shared_pool is not None:
+                self._shared_pool.release(server)
+
+    async def _start_thread_via_rpc(self, resume_id: str | None) -> str:
+        thread_id: str | None = None
+        if resume_id:
+            resume_resp = await self._rpc(
+                "thread/resume",
+                {
+                    "threadId": resume_id,
+                    "cwd": self._cwd,
+                    "model": self._model,
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                },
+            )
+            if "error" not in resume_resp:
+                thread = (resume_resp.get("result") or {}).get("thread")
+                if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
+                    thread_id = thread["id"]
+                else:
+                    thread_id = resume_id
+            else:
+                logger.info("Codex app-server thread/resume failed (%s); falling back to thread/start", resume_resp.get("error"))
+
+        if not thread_id:
+            start_resp = await self._rpc(
+                "thread/start",
+                {
+                    "cwd": self._cwd,
+                    "model": self._model,
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                    "ephemeral": not self._keep_session,
+                },
+            )
+            if "error" in start_resp:
+                raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
+            thread = (start_resp.get("result") or {}).get("thread")
+            thread_id = thread.get("id") if isinstance(thread, Mapping) else None
+            if not isinstance(thread_id, str) or not thread_id:
+                raise RuntimeError("Codex app-server thread/start returned no thread id")
+        return thread_id
+
+    async def _start_shared(self) -> str:
+        assert self._shared_pool is not None
+        server = await self._shared_pool.acquire(
+            self._command,
+            cwd_root=self._cwd_root,
+            env=self._env,
+            launch_key=self._launch_key,
+        )
+        self._shared_server = server
+        try:
+            resume_id = self._thread_id or self._resume_session_id
+            thread_id = await self._start_thread_via_rpc(resume_id)
+            slot = _ThreadSlot(thread_id=thread_id, stream=self._stream)
+            server.register_slot(slot)
+            self._shared_slot = slot
+            self._thread_id = thread_id
+            self._started = True
+            return thread_id
+        except BaseException:
+            self._release_shared()
+            raise
+
+    async def _start_dedicated(self) -> str:
         if self._process is None:
             self._process = await asyncio.create_subprocess_exec(
                 *self._command,
@@ -543,52 +1213,32 @@ class CodexAppServerSession:
                 raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
             async with self._lock:
                 await self._write({"method": "initialized"})
-
-            thread_id: str | None = None
-            if self._resume_session_id:
-                resume_resp = await self._rpc(
-                    "thread/resume",
-                    {
-                        "threadId": self._resume_session_id,
-                        "cwd": self._cwd,
-                        "model": self._model,
-                        "approvalPolicy": "never",
-                        "sandbox": "danger-full-access",
-                    },
-                )
-                if "error" not in resume_resp:
-                    thread = (resume_resp.get("result") or {}).get("thread")
-                    if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
-                        thread_id = thread["id"]
-                    else:
-                        thread_id = self._resume_session_id
-                else:
-                    logger.info("Codex app-server thread/resume failed (%s); falling back to thread/start", resume_resp.get("error"))
-
-            if not thread_id:
-                start_resp = await self._rpc(
-                    "thread/start",
-                    {
-                        "cwd": self._cwd,
-                        "model": self._model,
-                        "approvalPolicy": "never",
-                        "sandbox": "danger-full-access",
-                        "ephemeral": not self._keep_session,
-                    },
-                )
-                if "error" in start_resp:
-                    raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
-                thread = (start_resp.get("result") or {}).get("thread")
-                thread_id = thread.get("id") if isinstance(thread, Mapping) else None
-                if not isinstance(thread_id, str) or not thread_id:
-                    raise RuntimeError("Codex app-server thread/start returned no thread id")
-
+            thread_id = await self._start_thread_via_rpc(self._thread_id or self._resume_session_id)
             self._thread_id = thread_id
             self._started = True
             return thread_id
         except BaseException:
             await self.stop()
             raise
+
+    async def start(self) -> str:
+        """Spawn or acquire a pooled server and perform ``thread/start`` or ``thread/resume`` once."""
+        if self._started and self._thread_id and self.alive:
+            return self._thread_id
+        if self._closed:
+            raise RuntimeError("CodexAppServerSession is closed")
+        # Clean up any dead shared server reference before starting/re-acquiring.
+        if self._shared_server is not None and not self._shared_server.alive:
+            self._release_shared()
+        if self._shared_pool is not None and self._process is None:
+            try:
+                return await self._start_shared()
+            except (ConnectionError, OSError, TimeoutError, RuntimeError) as exc:
+                if not self._fallback_to_dedicated:
+                    raise
+                logger.warning("Shared Codex app-server unavailable (%s); falling back to dedicated process", exc)
+                self._shared_pool = None
+        return await self._start_dedicated()
 
     async def _drain_stderr(self) -> None:
         if self._process is None or self._process.stderr is None:
@@ -690,19 +1340,35 @@ class CodexAppServerSession:
         """Run one turn on the persistent ``threadId`` and keep the process alive afterward."""
         thread_id = await self.start()
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        self._turn_queue = queue
-        self._last_usage = {}
+        slot = self._shared_slot
+        server = self._shared_server
+        if slot is not None:
+            slot.queue = queue
+            slot.last_usage = {}
+        else:
+            self._turn_queue = queue
+            self._last_usage = {}
         try:
             for init_event in self._stream.translate({"type": "thread.started", "thread_id": thread_id}):
                 yield init_event
-            resp = await self._rpc(
-                "turn/start",
-                {
-                    "threadId": thread_id,
-                    "input": [{"type": "text", "text": prompt}],
-                    **({"effort": self._effort} if self._effort else {}),
-                },
-            )
+            try:
+                resp = await self._rpc(
+                    "turn/start",
+                    {
+                        "threadId": thread_id,
+                        "input": [{"type": "text", "text": prompt}],
+                        **({"effort": self._effort} if self._effort else {}),
+                    },
+                )
+            except (ConnectionError, OSError, TimeoutError) as exc:
+                yield {
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "",
+                    "errors": [f"Codex app-server: {exc}"],
+                }
+                return
             if "error" in resp:
                 err = resp["error"]
                 msg = err.get("message") if isinstance(err, Mapping) else str(err)
@@ -715,8 +1381,8 @@ class CodexAppServerSession:
                 }
                 return
             turn = (resp.get("result") or {}).get("turn")
-            self._turn_id = turn.get("id") if isinstance(turn, Mapping) else None
-            if not self._turn_id:
+            turn_id = turn.get("id") if isinstance(turn, Mapping) else None
+            if not turn_id:
                 yield {
                     "type": "result",
                     "subtype": "error_during_execution",
@@ -725,23 +1391,35 @@ class CodexAppServerSession:
                     "errors": ["Codex app-server: turn/start returned no turn id"],
                 }
                 return
+            if slot is not None and server is not None:
+                slot.turn_id = turn_id
+                server.bind_turn(thread_id, turn_id)
+            else:
+                self._turn_id = turn_id
             while (event := await queue.get()) is not None:
                 yield event
         finally:
-            self._turn_id = None
-            if self._turn_queue is queue:
-                self._turn_queue = None
+            if slot is not None and server is not None:
+                server.unbind_turn(slot.turn_id)
+                slot.turn_id = None
+                if slot.queue is queue:
+                    slot.queue = None
+            else:
+                self._turn_id = None
+                if self._turn_queue is queue:
+                    self._turn_queue = None
 
     async def steer(self, text: str) -> DeliveryResult:
         """Send an immediate ``turn/steer`` JSON-RPC message on the active turn (no tool-window gate)."""
-        if not self.alive or not self._thread_id or not self._turn_id:
+        turn_id = self.active_turn_id
+        if not self.alive or not self._thread_id or not turn_id:
             return DeliveryResult.REJECTED
         try:
             resp = await self._rpc(
                 "turn/steer",
                 {
                     "threadId": self._thread_id,
-                    "expectedTurnId": self._turn_id,
+                    "expectedTurnId": turn_id,
                     "input": [{"type": "text", "text": text}],
                 },
             )
@@ -753,12 +1431,13 @@ class CodexAppServerSession:
 
     async def interrupt(self, *, timeout: float = GRACEFUL_INTERRUPT_TIMEOUT_SEC) -> bool:
         """Send ``turn/interrupt`` for the active turn without tearing down the persistent process."""
-        if not self.alive or not self._thread_id or not self._turn_id:
+        turn_id = self.active_turn_id
+        if not self.alive or not self._thread_id or not turn_id:
             return False
         try:
             resp = await self._rpc(
                 "turn/interrupt",
-                {"threadId": self._thread_id, "turnId": self._turn_id},
+                {"threadId": self._thread_id, "turnId": turn_id},
                 timeout=timeout,
             )
             return isinstance(resp, dict) and "error" not in resp
@@ -766,9 +1445,12 @@ class CodexAppServerSession:
             return False
 
     async def stop(self) -> None:
-        """Gracefully close stdin and terminate the persistent app-server process."""
+        """Detach from a shared server or terminate the dedicated persistent app-server process."""
         self._closed = True
         self._turn_id = None
+        if self._shared_server is not None:
+            self._release_shared()
+            return
         proc = self._process
         if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
             try:
