@@ -95,6 +95,44 @@ async def _task_finish(call: Call) -> dict[str, Any]:
     )
 
 
+async def _specialist_list(call: Call) -> dict[str, Any]:
+    from ...db import managers as db_managers, specialists as db_specialists
+
+    args = call.arguments
+    allowed_projects: list[str] | None = None
+    mgr = await db_managers.get_manager(call.manager_id)
+    if mgr is not None and mgr.get("task_scope") == "projects":
+        allowed_projects = list(mgr.get("scope_project_ids") or ())
+    scope = args.get("scope")
+    rows = await db_specialists.list_specialists(
+        scope=None if scope in (None, "all") else str(scope),
+        project_id=args.get("project_id"),
+        status="active",
+        role_kind=args.get("role_kind"),
+        allowed_project_ids=allowed_projects,
+    )
+    return {
+        "specialists": [
+            {
+                "id": r["id"],
+                "scope": r["scope"],
+                "project_id": r["project_id"],
+                "slug": r["slug"],
+                "display_name": r["display_name"],
+                "role_kind": r["role_kind"],
+                "role_key": r["role_key"],
+                "charter": r["charter"],
+                "owned_paths": r["owned_paths"],
+                "worktree_mode": r["worktree_mode"],
+                "max_concurrency": r["max_concurrency"],
+                "active_dispatch_count": r["active_dispatch_count"],
+                "memory_version": r["memory_version"],
+            }
+            for r in rows
+        ],
+    }
+
+
 async def _never_worker_done(call: Call) -> dict[str, Any]:
     raise AssertionError("looper_worker_done runs through RoomOps.call")
 
@@ -104,6 +142,12 @@ _WORKER_SPEC_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "required": ["spec"],
     "properties": {
+        "specialist_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 96,
+            "description": "Optional resident specialist ID from looper_specialist_list to inherit charter, owned_paths, and frozen module memory.",
+        },
         "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "seat_key": {"type": "string", "minLength": 1, "maxLength": 80},
         "role_kind": {"type": "string", "enum": ["work", "review"]},
@@ -253,6 +297,24 @@ TOOLS: tuple[Tool, ...] = (
         risk=Risk.WRITE,
         run=_task_finish,
         task_id=lambda args: args.get("task_id") if isinstance(args.get("task_id"), str) else None,
+    ),
+    Tool(
+        name="looper_specialist_list",
+        description=(
+            "List active Global and Project Resident Specialists visible to this Digital Employee "
+            "(filtered by managers.scope_project_ids) so you can dispatch them via looper_worker_start(specialist_id=...)."
+        ),
+        schema={
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "scope": {"type": "string", "enum": ["global", "project", "all"]},
+                "project_id": {"type": "string", "minLength": 1, "maxLength": 96},
+                "role_kind": {"type": "string", "enum": ["work", "review"]},
+            },
+        },
+        risk=Risk.READ,
+        run=_specialist_list,
     ),
 )
 

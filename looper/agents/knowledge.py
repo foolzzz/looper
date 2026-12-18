@@ -469,6 +469,29 @@ async def load_knowledge(runtime_root: Path, project: Mapping[str, Any] | None, 
     return replace(knowledge, notes=await load_notes(work_dir))
 
 
+async def for_project(
+    project_id: str | None,
+    runtime_root: Path,
+    *,
+    work_dir: str | None = None,
+    notes: bool = False,
+) -> AgentKnowledge:
+    """Load materialized ``AgentKnowledge`` by ``project_id`` (returning ``EMPTY_KNOWLEDGE`` if absent)."""
+    if not project_id:
+        return EMPTY_KNOWLEDGE
+    from ..db import projects as db_projects
+
+    try:
+        project = await db_projects.get_project(project_id)
+    except Exception:
+        logger.warning("cannot look up project %s for knowledge; continuing without it", project_id, exc_info=True)
+        return EMPTY_KNOWLEDGE
+    if project is None:
+        return EMPTY_KNOWLEDGE
+    effective_dir = work_dir or str(project.get("work_dir") or "")
+    return await load_knowledge(runtime_root, project, effective_dir, notes=notes)
+
+
 def _needs_project_dir(project_dir: str, work_dir: str) -> bool:
     return Path(project_dir).is_dir() and not _same_directory(project_dir, work_dir)
 

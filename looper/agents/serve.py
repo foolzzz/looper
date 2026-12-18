@@ -1280,7 +1280,7 @@ async def _run_agent_system_watched(
     starting = True
     stop_event = asyncio.Event()
     shutdown_timer: asyncio.TimerHandle | None = None
-    bus = registry = supervisor = fleet = worker_pool = task_managers = live_workers = None
+    bus = registry = supervisor = fleet = worker_pool = task_managers = live_workers = specialist_distill = None
     scheduler = gate_reminders = container_steward = gate_courier = None
     failure_service = wait_service = completion_service = source_service = None
     intent_rule_service = intent_push_service = reminder_service = None
@@ -1369,6 +1369,7 @@ async def _run_agent_system_watched(
         await stop_component(scheduler)
         await stop_component(http_server)
         projects.set_live_workers(None)
+        await stop_component(specialist_distill)
         await stop_component(live_workers, "stop_all")
         await stop_component(fleet)
         await stop_component(supervisor, "stop_all")
@@ -1825,9 +1826,16 @@ async def _run_agent_system_watched(
             from .live_workers import LiveWorkerPool
             from .ops.planner import PlannerOps
             from .ops.service import Platform
+            from .specialist_memory_distill import SpecialistMemoryDistillService
             from . import managers_api
             from .managers import ManagerFleet
-            live_workers = LiveWorkerPool(runtime_root=runtime_root, bus=bus, broadcaster=broadcaster)
+            specialist_distill = SpecialistMemoryDistillService(runtime_root=runtime_root, claude_bin=claude_bin)
+            await specialist_distill.start()
+            if ownership is not None:
+                ownership.push_async_callback(specialist_distill.stop)
+            live_workers = LiveWorkerPool(
+                runtime_root=runtime_root, bus=bus, broadcaster=broadcaster, memory_distill=specialist_distill,
+            )
             live_workers.scheduler = scheduler
             scheduler._live_workers = live_workers
             projects.set_live_workers(live_workers)

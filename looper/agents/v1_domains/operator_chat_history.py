@@ -164,8 +164,9 @@ async def _fork_session(server, arguments):
     manager_id = (arguments.get("manager") or "manager").strip() or "manager"
     source_session_id = arguments["session_id"]
     if (source_session_id.startswith(chat.TASK_THREAD_PREFIX)
-            or source_session_id.startswith(chat.PLANNER_THREAD_PREFIX)):
-        raise OpError(ErrorCode.INVALID, "cannot fork a task or planner thread", field="session_id")
+            or source_session_id.startswith(chat.PLANNER_THREAD_PREFIX)
+            or source_session_id.startswith(chat.WORKER_CHAT_PREFIX)):
+        raise OpError(ErrorCode.INVALID, "cannot fork a task, planner, or worker-chat thread", field="session_id")
     if manager_id != "manager" and await db_managers.get_manager(manager_id) is None:
         raise OpError(ErrorCode.NOT_FOUND, f"no Manager '{manager_id}'")
     if (server is not None and hasattr(server, "_thread_owner_elsewhere")
@@ -340,9 +341,10 @@ async def run(server, operation, arguments, principal, headers):
     session_id = arguments.get("session_id") or None
     if action == "sessions" and manager_id != "manager" and await db_managers.get_manager(manager_id) is None:
         raise OpError(ErrorCode.NOT_FOUND, f"no Manager '{manager_id}'")
-    # A task conversation belongs to its task. The operation is already operator-only.
+    # A task or direct worker-chat conversation belongs to its task/dispatch, not a Manager.
     task_thread = action == "messages" and bool(session_id) and session_id.startswith(chat.TASK_THREAD_PREFIX)
-    if session_id and not task_thread and (owner := await server._thread_owner_elsewhere(session_id, manager_id)):
+    worker_thread = bool(session_id) and session_id.startswith(chat.WORKER_CHAT_PREFIX)
+    if session_id and not task_thread and not worker_thread and (owner := await server._thread_owner_elsewhere(session_id, manager_id)):
         raise await server._foreign_thread_error(owner)
     if action == "sessions":
         sessions = await chat.list_sessions(session_id=session_id, manager_id=manager_id)

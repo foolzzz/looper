@@ -3,12 +3,15 @@
 import asyncio
 import base64
 import binascii
+from datetime import datetime, timezone
 import json
 import logging
 import shutil
 from uuid import uuid4
 
+from ...db import chat as db_chat
 from .. import chat_attachments, profile_registry
+from ..channels.web import _enqueue_sse_event, reply_message_id
 from ..chat_attachments import AttachmentState, PER_MESSAGE_MAX, WEB_TOTAL_MAX_BYTES
 from ..api_v1 import Operation, _array, _object, _STR
 from ..chat_targets import HTTP_409, ChatTargetError, resolve_chat_target
@@ -33,6 +36,8 @@ CHAT_TARGET = {"oneOf": [
     _object({"kind": {"const": "manager"}, "id": _STR}, ["kind"], closed=True),
     _object({"kind": {"const": "planner"}, "task_id": _ID}, closed=True),
     _object({"kind": {"const": "task"}, "task_id": _ID}, closed=True),
+    _object({"kind": {"const": "live_worker"}, "dispatch_id": _ID}, ["kind", "dispatch_id"], closed=True),
+    _object({"kind": {"const": "specialist"}, "specialist_id": _ID, "project_id": _ID}, ["kind", "specialist_id"], closed=True),
 ]}
 SCHEMAS = {
     "OperatorChatAnswerDelta": _object({"text": _STR}, closed=True),
@@ -130,6 +135,137 @@ OPERATIONS = (
 )
 
 
+class _LiveWorkerChatSink:
+    """Streams live worker turn events directly into WebChannelAdapter's SSE queue and saves final reply."""
+
+    def __init__(self, adapter: object | None, correlation_id: str, session_id: str, message_id: str) -> None:
+        self._adapter = adapter
+        self._correlation_id = correlation_id
+        self._session_id = session_id
+        self._message_id = message_id
+        self._finalized = False
+
+    def set_session_id(self, session_id: str) -> None:
+        self._session_id = session_id
+
+    def _push(self, kind: str, payload: dict) -> None:
+        if self._adapter is None:
+            return
+        sse_q = getattr(self._adapter, "_sse_queues", {}).get(self._correlation_id)
+        if sse_q is not None:
+            _enqueue_sse_event(sse_q, {"kind": kind, "payload": payload})
+
+    async def on_turn_started(self, *, can_stop: bool = True, can_steer: bool = False) -> None:
+        self._push("turn.started", {"can_stop": bool(can_stop), "can_steer": bool(can_steer)})
+
+    async def on_thinking(self, delta: str) -> None:
+        if delta:
+            self._push("answer.thinking", {"delta": delta})
+
+    async def on_delta(self, text: str) -> None:
+        if text:
+            self._push("answer.delta", {"text": text})
+
+    async def on_tool_start(self, tool_use_id: str, name: str, label: str) -> None:
+        self._push("agent.tool.start", {"tool_use_id": tool_use_id, "name": name, "label": label})
+
+    async def on_tool_end(self, tool_use_id: str, name: str, args: str, result: str, is_error: bool) -> None:
+        self._push("agent.tool", {
+            "tool_use_id": tool_use_id,
+            "name": name,
+            "args": args,
+            "result": result,
+            "is_error": bool(is_error),
+        })
+
+    async def on_final(self, text: str, outcome: str = "answered") -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        reply_id = reply_message_id(self._message_id)
+        try:
+            await db_chat.save_message(
+                session_id=self._session_id,
+                message_id=reply_id,
+                role="assistant",
+                content=text,
+            )
+        except Exception:
+            logger.debug("failed to persist live worker assistant reply", exc_info=True)
+        if self._adapter is not None:
+            chats = getattr(self._adapter, "_chats", None)
+            if chats is not None:
+                chats.publish(self._session_id, {
+                    "kind": "chat.message",
+                    "payload": {
+                        "message_id": reply_id,
+                        "role": "assistant",
+                        "content": text,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                })
+        self._push("answer.final", {
+            "text": text,
+            "response": {"message": text},
+            "outcome": outcome,
+        })
+
+
+async def _deliver_live_worker_chat(
+    server,
+    *,
+    target_arg: dict,
+    text: str,
+    session_id: str | None,
+    message_id: str | None,
+    delivery: str | None,
+    new_session_profile_id: str | None,
+    attachments,
+) -> dict[str, str]:
+    if new_session_profile_id is not None:
+        raise OpError(ErrorCode.INVALID, "new_session_profile_id goes only with /new to the Manager")
+    if attachments:
+        raise OpError(ErrorCode.INVALID, "attachments go only to a Manager")
+    pool = getattr(server, "_live_workers", None) or getattr(server, "live_workers", None)
+    if pool is None:
+        raise OpError(ErrorCode.UNAVAILABLE, "live worker pool is not running")
+    adapter = getattr(server, "_web_adapter", None)
+    msg_id = message_id or uuid4().hex
+    correlation_id = (
+        await adapter.begin_reply(None, msg_id, persist=False)
+        if adapter is not None
+        else str(uuid4())
+    )
+    # Create sink with a placeholder thread until operator_send resolves the exact dispatch_id.
+    initial_thread = (
+        db_chat.worker_chat_thread(str(target_arg["dispatch_id"]))
+        if target_arg.get("kind") == "live_worker" and target_arg.get("dispatch_id")
+        else (session_id or f"{db_chat.WORKER_CHAT_PREFIX}pending")
+    )
+    sink = _LiveWorkerChatSink(adapter, correlation_id, initial_thread, msg_id)
+    res = await pool.operator_send(
+        target_kind=str(target_arg["kind"]),
+        text=text,
+        dispatch_id=target_arg.get("dispatch_id"),
+        specialist_id=target_arg.get("specialist_id"),
+        project_id=target_arg.get("project_id"),
+        delivery=delivery,
+        chat_sink=sink,
+    )
+    resolved_thread = str(res["session_id"])
+    sink._session_id = resolved_thread
+    try:
+        await db_chat.save_message(
+            session_id=resolved_thread,
+            message_id=msg_id,
+            role="user",
+            content=text,
+        )
+    except Exception:
+        logger.debug("failed to persist live worker user chat message", exc_info=True)
+    return {"correlation_id": correlation_id}
+
+
 async def run(server, operation, arguments, principal, headers):
     raw_text = arguments["text"]
     # Manager and Planner messages stay trimmed. A task message is stored and delivered unchanged; only the empty
@@ -137,6 +273,18 @@ async def run(server, operation, arguments, principal, headers):
     text = raw_text.strip()
     if not text:
         raise OpError(ErrorCode.INVALID, "text is required")
+    raw_target = arguments.get("target")
+    if isinstance(raw_target, dict) and raw_target.get("kind") in ("live_worker", "specialist"):
+        return await _deliver_live_worker_chat(
+            server,
+            target_arg=raw_target,
+            text=text,
+            session_id=arguments.get("session_id"),
+            message_id=arguments.get("message_id"),
+            delivery=arguments.get("delivery"),
+            new_session_profile_id=arguments.get("new_session_profile_id"),
+            attachments=arguments.get("attachments"),
+        )
     try:
         target = await resolve_chat_target(arguments.get("target"), server._task_router, server._managers)
     except ChatTargetError as exc:
@@ -219,8 +367,9 @@ async def stream(server, operation, arguments, principal, headers, writer):
     correlation_id = arguments.get("correlation_id")
     if correlation_id is None:
         session_id = arguments["session_id"]
-        if owner := await server._thread_owner_elsewhere(session_id, arguments.get("manager") or "manager"):
-            raise await server._foreign_thread_error(owner)
+        if not session_id.startswith(db_chat.WORKER_CHAT_PREFIX):
+            if owner := await server._thread_owner_elsewhere(session_id, arguments.get("manager") or "manager"):
+                raise await server._foreign_thread_error(owner)
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                  b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
     events = (server._web_adapter.iter_chat_events(session_id) if correlation_id is None

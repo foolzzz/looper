@@ -827,7 +827,7 @@ async def _upsert_active_memory(
         )
         VALUES (
             $1, $2, $3::jsonb, $4, $5,
-            $6, CASE WHEN $6 IS NOT NULL THEN now() ELSE NULL END, $7, now()
+            $6::text, CASE WHEN $6::text IS NOT NULL THEN now() ELSE NULL END, $7, now()
         )
         ON CONFLICT (specialist_id) DO UPDATE SET
             version = EXCLUDED.version,
