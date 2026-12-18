@@ -6,21 +6,76 @@ import Foundation
 public struct APIErrorDetails: Codable, Sendable, Equatable {
     public let reason: String?
     public let state: String?
+    public let branch: String?
+    public let dirtyFiles: [String]?
+    public let unmergedCommits: [String]?
+    public let worktreePath: String?
 
     enum CodingKeys: String, CodingKey {
         case reason
         case state
+        case branch
+        case dirtyFiles = "dirty_files"
+        case unmergedCommits = "unmerged_commits"
+        case worktreePath = "worktree_path"
     }
 
-    public init(reason: String? = nil, state: String? = nil) {
+    public init(
+        reason: String? = nil,
+        state: String? = nil,
+        branch: String? = nil,
+        dirtyFiles: [String]? = nil,
+        unmergedCommits: [String]? = nil,
+        worktreePath: String? = nil
+    ) {
         self.reason = reason
         self.state = state
+        self.branch = branch
+        self.dirtyFiles = dirtyFiles
+        self.unmergedCommits = unmergedCommits
+        self.worktreePath = worktreePath
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.reason = try? container.decodeIfPresent(String.self, forKey: .reason)
         self.state = try? container.decodeIfPresent(String.self, forKey: .state)
+        self.branch = try? container.decodeIfPresent(String.self, forKey: .branch)
+        self.dirtyFiles = try? container.decodeIfPresent([String].self, forKey: .dirtyFiles)
+        self.unmergedCommits = try? container.decodeIfPresent([String].self, forKey: .unmergedCommits)
+        self.worktreePath = try? container.decodeIfPresent(String.self, forKey: .worktreePath)
+    }
+}
+
+/// Structured HTTP 409 conflict payload returned by `POST /api/v1/specialists/direct_chat/close`
+/// when a direct-chat worktree has uncommitted files or unmerged commits.
+public struct WorktreeDirtyConflict: Codable, Sendable, Equatable {
+    public let branch: String
+    public let dirtyFiles: [String]
+    public let unmergedCommits: [String]
+    public let worktreePath: String
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case branch
+        case dirtyFiles = "dirty_files"
+        case unmergedCommits = "unmerged_commits"
+        case worktreePath = "worktree_path"
+        case message
+    }
+
+    public init(
+        branch: String = "",
+        dirtyFiles: [String] = [],
+        unmergedCommits: [String] = [],
+        worktreePath: String = "",
+        message: String = ""
+    ) {
+        self.branch = branch
+        self.dirtyFiles = dirtyFiles
+        self.unmergedCommits = unmergedCommits
+        self.worktreePath = worktreePath
+        self.message = message
     }
 }
 
@@ -400,6 +455,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
     public let changedFilesCount: Int?
     public let createdAt: String?
     public let updatedAt: String?
+    public let coordinatorMode: String?
     public let steps: [TaskStepSummary]
 
     enum CodingKeys: String, CodingKey {
@@ -425,6 +481,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         case changedFilesCount = "changed_files_count"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case coordinatorMode = "coordinator_mode"
         case steps
     }
 
@@ -485,7 +542,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         createdAt: String? = nil,
         updatedAt: String? = nil,
         steps: [TaskStepSummary] = [],
-        projectId: String? = nil
+        projectId: String? = nil,
+        coordinatorMode: String? = nil
     ) {
         self.taskId = taskId
         self.name = name
@@ -507,6 +565,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         self.changedFilesCount = changedFilesCount
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.coordinatorMode = coordinatorMode
         self.steps = steps
     }
 
@@ -547,6 +606,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         self.changedFilesCount = try container.decodeIfPresent(Int.self, forKey: .changedFilesCount)
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+        self.coordinatorMode = try container.decodeIfPresent(String.self, forKey: .coordinatorMode)
         self.steps = try container.decodeIfPresent([TaskStepSummary].self, forKey: .steps) ?? []
     }
 
@@ -572,6 +632,7 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         try container.encodeIfPresent(changedFilesCount, forKey: .changedFilesCount)
         try container.encodeIfPresent(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try container.encodeIfPresent(coordinatorMode, forKey: .coordinatorMode)
         try container.encode(steps, forKey: .steps)
     }
 
@@ -3616,6 +3677,83 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+/// Unresolved peer or reviewer question blocking all-workers consensus.
+public struct ConsensusConcern: Identifiable, Codable, Sendable, Equatable {
+    public var id: Int { messageId > 0 ? messageId : threadId }
+
+    public let threadId: Int
+    public let messageId: Int
+    public let from: String
+    public let to: [String]
+    public let bodyPreview: String
+
+    enum CodingKeys: String, CodingKey {
+        case threadId = "thread_id"
+        case messageId = "message_id"
+        case from
+        case to
+        case bodyPreview = "body_preview"
+    }
+
+    public init(
+        threadId: Int,
+        messageId: Int,
+        from: String,
+        to: [String] = [],
+        bodyPreview: String = ""
+    ) {
+        self.threadId = threadId
+        self.messageId = messageId
+        self.from = from
+        self.to = to
+        self.bodyPreview = bodyPreview
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.threadId = try container.decodeIfPresent(Int.self, forKey: .threadId) ?? 0
+        self.messageId = try container.decodeIfPresent(Int.self, forKey: .messageId) ?? 0
+        self.from = try container.decodeIfPresent(String.self, forKey: .from) ?? ""
+        self.to = try container.decodeIfPresent([String].self, forKey: .to) ?? []
+        self.bodyPreview = try container.decodeIfPresent(String.self, forKey: .bodyPreview) ?? ""
+    }
+}
+
+/// All-workers consensus status included in `POST /api/v1/live_workers/list`.
+public struct LiveWorkerConsensus: Codable, Sendable, Equatable {
+    public let ready: Bool
+    public let agreedSeats: [String]
+    public let workingSeats: [String]
+    public let openConcerns: [ConsensusConcern]
+
+    enum CodingKeys: String, CodingKey {
+        case ready
+        case agreedSeats = "agreed_seats"
+        case workingSeats = "working_seats"
+        case openConcerns = "open_concerns"
+    }
+
+    public init(
+        ready: Bool = false,
+        agreedSeats: [String] = [],
+        workingSeats: [String] = [],
+        openConcerns: [ConsensusConcern] = []
+    ) {
+        self.ready = ready
+        self.agreedSeats = agreedSeats
+        self.workingSeats = workingSeats
+        self.openConcerns = openConcerns
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ready = try container.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        self.agreedSeats = try container.decodeIfPresent([String].self, forKey: .agreedSeats) ?? []
+        self.workingSeats = try container.decodeIfPresent([String].self, forKey: .workingSeats) ?? []
+        self.openConcerns = try container.decodeIfPresent([ConsensusConcern].self, forKey: .openConcerns) ?? []
+    }
+}
+
 /// Response from `POST /api/v1/live_workers/list`.
 public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
     public let taskId: String
@@ -3624,6 +3762,7 @@ public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
     public let reviewEnabled: Bool
     public let globalReviewEnabled: Bool
     public let taskReviewOverride: Bool?
+    public let consensus: LiveWorkerConsensus?
     public let workers: [LiveWorkerSummary]
 
     enum CodingKeys: String, CodingKey {
@@ -3633,6 +3772,7 @@ public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
         case reviewEnabled = "review_enabled"
         case globalReviewEnabled = "global_review_enabled"
         case taskReviewOverride = "task_review_override"
+        case consensus
         case workers
     }
 
@@ -3643,7 +3783,8 @@ public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
         reviewEnabled: Bool = false,
         globalReviewEnabled: Bool = false,
         taskReviewOverride: Bool? = nil,
-        workers: [LiveWorkerSummary] = []
+        workers: [LiveWorkerSummary] = [],
+        consensus: LiveWorkerConsensus? = nil
     ) {
         self.taskId = taskId
         self.coordinatorMode = coordinatorMode
@@ -3651,6 +3792,7 @@ public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
         self.reviewEnabled = reviewEnabled
         self.globalReviewEnabled = globalReviewEnabled
         self.taskReviewOverride = taskReviewOverride
+        self.consensus = consensus
         self.workers = workers
     }
 
@@ -3662,6 +3804,7 @@ public struct LiveWorkersListResponse: Codable, Sendable, Equatable {
         self.reviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .reviewEnabled) ?? false
         self.globalReviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .globalReviewEnabled) ?? false
         self.taskReviewOverride = try container.decodeIfPresent(Bool.self, forKey: .taskReviewOverride)
+        self.consensus = try container.decodeIfPresent(LiveWorkerConsensus.self, forKey: .consensus)
         self.workers = try container.decodeIfPresent([LiveWorkerSummary].self, forKey: .workers) ?? []
     }
 }
@@ -3972,5 +4115,621 @@ public struct SetLiveWorkerReviewResponse: Codable, Sendable, Equatable {
         self.globalReviewEnabled = try container.decodeIfPresent(Bool.self, forKey: .globalReviewEnabled) ?? false
         self.taskReviewOverride = try container.decodeIfPresent(Bool.self, forKey: .taskReviewOverride)
         self.reviewerDispatchId = try container.decodeIfPresent(String.self, forKey: .reviewerDispatchId)
+    }
+}
+
+// MARK: - Resident Specialists, Direct Chat & 4-Dimension Collaboration Scorecard
+
+/// Target routing selector for `POST /api/v1/operator_chat/send`.
+public enum OperatorChatTarget: Sendable, Equatable {
+    case manager(id: String? = nil)
+    case liveWorker(dispatchId: String)
+    case specialist(specialistId: String, projectId: String? = nil)
+}
+
+/// Global or Project Resident Specialist returned by `POST /api/v1/specialists/list` and `/get`.
+public struct WorkerSpecialist: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let scope: String
+    public let projectId: String?
+    public let parentSpecialistId: String?
+    public let slug: String
+    public let displayName: String
+    public let roleKind: String
+    public let roleKey: String
+    public let charter: String
+    public let ownedPaths: [String]
+    public let profileId: String?
+    public let worktreeMode: String
+    public let maxConcurrency: Int
+    public let directChatEnabled: Bool
+    public let memoryDistillMode: String
+    public let status: String
+    public let memoryVersion: Int?
+    public let memoryUpdatedAt: String?
+    public let hasPendingDraft: Bool
+    public let activeDispatchCount: Int
+    public let activeDirectChatDispatchId: String?
+    public let activeDirectChatSessionId: String?
+    public let archivedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case scope
+        case projectId = "project_id"
+        case parentSpecialistId = "parent_specialist_id"
+        case slug
+        case displayName = "display_name"
+        case roleKind = "role_kind"
+        case roleKey = "role_key"
+        case charter
+        case ownedPaths = "owned_paths"
+        case profileId = "profile_id"
+        case worktreeMode = "worktree_mode"
+        case maxConcurrency = "max_concurrency"
+        case directChatEnabled = "direct_chat_enabled"
+        case memoryDistillMode = "memory_distill_mode"
+        case status
+        case memoryVersion = "memory_version"
+        case memoryUpdatedAt = "memory_updated_at"
+        case hasPendingDraft = "has_pending_draft"
+        case activeDispatchCount = "active_dispatch_count"
+        case activeDirectChatDispatchId = "active_direct_chat_dispatch_id"
+        case activeDirectChatSessionId = "active_direct_chat_session_id"
+        case archivedAt = "archived_at"
+    }
+
+    public var isReviewer: Bool {
+        roleKind.lowercased() == "review"
+    }
+
+    public var isArchived: Bool {
+        status.lowercased() == "archived" || (archivedAt?.isEmpty == false)
+    }
+
+    public init(
+        id: String,
+        scope: String = "global",
+        projectId: String? = nil,
+        parentSpecialistId: String? = nil,
+        slug: String = "",
+        displayName: String,
+        roleKind: String = "work",
+        roleKey: String = "worker",
+        charter: String = "",
+        ownedPaths: [String] = [],
+        profileId: String? = nil,
+        worktreeMode: String = "worktree",
+        maxConcurrency: Int = 2,
+        directChatEnabled: Bool = true,
+        memoryDistillMode: String = "auto",
+        status: String = "active",
+        memoryVersion: Int? = nil,
+        memoryUpdatedAt: String? = nil,
+        hasPendingDraft: Bool = false,
+        activeDispatchCount: Int = 0,
+        activeDirectChatDispatchId: String? = nil,
+        activeDirectChatSessionId: String? = nil,
+        archivedAt: String? = nil
+    ) {
+        self.id = id
+        self.scope = scope
+        self.projectId = projectId
+        self.parentSpecialistId = parentSpecialistId
+        self.slug = slug.isEmpty ? id : slug
+        self.displayName = displayName
+        self.roleKind = roleKind
+        self.roleKey = roleKey
+        self.charter = charter
+        self.ownedPaths = ownedPaths
+        self.profileId = profileId
+        self.worktreeMode = worktreeMode
+        self.maxConcurrency = maxConcurrency
+        self.directChatEnabled = directChatEnabled
+        self.memoryDistillMode = memoryDistillMode
+        self.status = status
+        self.memoryVersion = memoryVersion
+        self.memoryUpdatedAt = memoryUpdatedAt
+        self.hasPendingDraft = hasPendingDraft
+        self.activeDispatchCount = activeDispatchCount
+        self.activeDirectChatDispatchId = activeDirectChatDispatchId
+        self.activeDirectChatSessionId = activeDirectChatSessionId
+        self.archivedAt = archivedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        self.id = id
+        self.scope = try container.decodeIfPresent(String.self, forKey: .scope) ?? "global"
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
+        self.parentSpecialistId = try container.decodeIfPresent(String.self, forKey: .parentSpecialistId)
+        let slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? id
+        self.slug = slug
+        self.displayName = try container.decodeIfPresent(String.self, forKey: .displayName) ?? slug
+        self.roleKind = try container.decodeIfPresent(String.self, forKey: .roleKind) ?? "work"
+        self.roleKey = try container.decodeIfPresent(String.self, forKey: .roleKey) ?? "worker"
+        self.charter = try container.decodeIfPresent(String.self, forKey: .charter) ?? ""
+        self.ownedPaths = try container.decodeIfPresent([String].self, forKey: .ownedPaths) ?? []
+        self.profileId = try container.decodeIfPresent(String.self, forKey: .profileId)
+        self.worktreeMode = try container.decodeIfPresent(String.self, forKey: .worktreeMode) ?? "worktree"
+        self.maxConcurrency = try container.decodeIfPresent(Int.self, forKey: .maxConcurrency) ?? 2
+        self.directChatEnabled = try container.decodeIfPresent(Bool.self, forKey: .directChatEnabled) ?? true
+        self.memoryDistillMode = try container.decodeIfPresent(String.self, forKey: .memoryDistillMode) ?? "auto"
+        let archivedAt = try container.decodeIfPresent(String.self, forKey: .archivedAt)
+        self.archivedAt = archivedAt
+        if let explicitStatus = try container.decodeIfPresent(String.self, forKey: .status) {
+            self.status = explicitStatus
+        } else {
+            self.status = (archivedAt?.isEmpty == false) ? "archived" : "active"
+        }
+        self.memoryVersion = try container.decodeIfPresent(Int.self, forKey: .memoryVersion)
+        self.memoryUpdatedAt = try container.decodeIfPresent(String.self, forKey: .memoryUpdatedAt)
+        self.hasPendingDraft = try container.decodeIfPresent(Bool.self, forKey: .hasPendingDraft) ?? false
+        self.activeDispatchCount = try container.decodeIfPresent(Int.self, forKey: .activeDispatchCount) ?? 0
+        self.activeDirectChatDispatchId = try container.decodeIfPresent(String.self, forKey: .activeDirectChatDispatchId)
+        self.activeDirectChatSessionId = try container.decodeIfPresent(String.self, forKey: .activeDirectChatSessionId)
+    }
+}
+
+/// Response from `POST /api/v1/specialists/list`.
+public struct SpecialistsListResponse: Codable, Sendable, Equatable {
+    public let specialists: [WorkerSpecialist]
+
+    public init(specialists: [WorkerSpecialist] = []) {
+        self.specialists = specialists
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.specialists = try container.decodeIfPresent([WorkerSpecialist].self, forKey: .specialists) ?? []
+    }
+}
+
+/// 4-section bounded module memory for a Resident Specialist.
+public struct SpecialistMemory: Codable, Sendable, Equatable {
+    public let specialistId: String
+    public let version: Int
+    public let sections: [String: String]
+    public let renderedMarkdown: String
+    public let contentSha256: String
+    public let lastDistilledDispatchId: String?
+    public let lastDistilledAt: String?
+    public let updatedBy: String
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case specialistId = "specialist_id"
+        case version
+        case sections
+        case renderedMarkdown = "rendered_markdown"
+        case contentSha256 = "content_sha256"
+        case lastDistilledDispatchId = "last_distilled_dispatch_id"
+        case lastDistilledAt = "last_distilled_at"
+        case updatedBy = "updated_by"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        specialistId: String,
+        version: Int = 1,
+        sections: [String: String] = [:],
+        renderedMarkdown: String = "",
+        contentSha256: String = "",
+        lastDistilledDispatchId: String? = nil,
+        lastDistilledAt: String? = nil,
+        updatedBy: String = "system",
+        updatedAt: String? = nil
+    ) {
+        self.specialistId = specialistId
+        self.version = version
+        self.sections = sections
+        self.renderedMarkdown = renderedMarkdown
+        self.contentSha256 = contentSha256
+        self.lastDistilledDispatchId = lastDistilledDispatchId
+        self.lastDistilledAt = lastDistilledAt
+        self.updatedBy = updatedBy
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.specialistId = try container.decodeIfPresent(String.self, forKey: .specialistId) ?? ""
+        self.version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.sections = (try? container.decodeIfPresent([String: String].self, forKey: .sections)) ?? [:]
+        self.renderedMarkdown = try container.decodeIfPresent(String.self, forKey: .renderedMarkdown) ?? ""
+        self.contentSha256 = try container.decodeIfPresent(String.self, forKey: .contentSha256) ?? ""
+        self.lastDistilledDispatchId = try container.decodeIfPresent(String.self, forKey: .lastDistilledDispatchId)
+        self.lastDistilledAt = try container.decodeIfPresent(String.self, forKey: .lastDistilledAt)
+        self.updatedBy = try container.decodeIfPresent(String.self, forKey: .updatedBy) ?? "system"
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+/// Historical or draft revision entry for a Specialist's module memory.
+public struct SpecialistMemoryRevision: Identifiable, Codable, Sendable, Equatable {
+    public let id: Int
+    public let specialistId: String
+    public let version: Int
+    public let baseVersion: Int
+    public let state: String
+    public let sourceDispatchId: String?
+    public let sourceTaskId: String?
+    public let sections: [String: String]
+    public let diffSummary: String
+    public let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case specialistId = "specialist_id"
+        case version
+        case baseVersion = "base_version"
+        case state
+        case sourceDispatchId = "source_dispatch_id"
+        case sourceTaskId = "source_task_id"
+        case sections
+        case diffSummary = "diff_summary"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: Int,
+        specialistId: String,
+        version: Int,
+        baseVersion: Int = 0,
+        state: String = "applied",
+        sourceDispatchId: String? = nil,
+        sourceTaskId: String? = nil,
+        sections: [String: String] = [:],
+        diffSummary: String = "",
+        createdAt: String? = nil
+    ) {
+        self.id = id
+        self.specialistId = specialistId
+        self.version = version
+        self.baseVersion = baseVersion
+        self.state = state
+        self.sourceDispatchId = sourceDispatchId
+        self.sourceTaskId = sourceTaskId
+        self.sections = sections
+        self.diffSummary = diffSummary
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        self.specialistId = try container.decodeIfPresent(String.self, forKey: .specialistId) ?? ""
+        self.version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.baseVersion = try container.decodeIfPresent(Int.self, forKey: .baseVersion) ?? 0
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "applied"
+        self.sourceDispatchId = try container.decodeIfPresent(String.self, forKey: .sourceDispatchId)
+        self.sourceTaskId = try container.decodeIfPresent(String.self, forKey: .sourceTaskId)
+        self.sections = (try? container.decodeIfPresent([String: String].self, forKey: .sections)) ?? [:]
+        self.diffSummary = try container.decodeIfPresent(String.self, forKey: .diffSummary) ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+}
+
+/// Response from `POST /api/v1/specialists/get`.
+public struct SpecialistDetailResponse: Codable, Sendable, Equatable {
+    public let specialist: WorkerSpecialist
+    public let memory: SpecialistMemory?
+    public let revisions: [SpecialistMemoryRevision]
+    public let activeDispatches: [LiveWorkerSummary]
+    public let activeDirectChatDispatchId: String?
+    public let activeDirectChatSessionId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case specialist
+        case memory
+        case revisions
+        case activeDispatches = "active_dispatches"
+        case activeDirectChatDispatchId = "active_direct_chat_dispatch_id"
+        case activeDirectChatSessionId = "active_direct_chat_session_id"
+    }
+
+    public init(
+        specialist: WorkerSpecialist,
+        memory: SpecialistMemory? = nil,
+        revisions: [SpecialistMemoryRevision] = [],
+        activeDispatches: [LiveWorkerSummary] = [],
+        activeDirectChatDispatchId: String? = nil,
+        activeDirectChatSessionId: String? = nil
+    ) {
+        self.specialist = specialist
+        self.memory = memory
+        self.revisions = revisions
+        self.activeDispatches = activeDispatches
+        self.activeDirectChatDispatchId = activeDirectChatDispatchId
+        self.activeDirectChatSessionId = activeDirectChatSessionId
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.specialist = try container.decode(WorkerSpecialist.self, forKey: .specialist)
+        self.memory = try container.decodeIfPresent(SpecialistMemory.self, forKey: .memory)
+        self.revisions = try container.decodeIfPresent([SpecialistMemoryRevision].self, forKey: .revisions) ?? []
+        self.activeDispatches = (try? container.decodeIfPresent([LiveWorkerSummary].self, forKey: .activeDispatches)) ?? []
+        self.activeDirectChatDispatchId = try container.decodeIfPresent(String.self, forKey: .activeDirectChatDispatchId)
+        self.activeDirectChatSessionId = try container.decodeIfPresent(String.self, forKey: .activeDirectChatSessionId)
+    }
+}
+
+/// Response from `POST /api/v1/specialists/direct_chat/close`.
+public struct DirectChatCloseResponse: Codable, Sendable, Equatable {
+    public let dispatchId: String
+    public let state: String
+    public let worktreeRemoved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case dispatchId = "dispatch_id"
+        case state
+        case worktreeRemoved = "worktree_removed"
+    }
+
+    public init(dispatchId: String, state: String = "released", worktreeRemoved: Bool = false) {
+        self.dispatchId = dispatchId
+        self.state = state
+        self.worktreeRemoved = worktreeRemoved
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.dispatchId = try container.decodeIfPresent(String.self, forKey: .dispatchId) ?? ""
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "released"
+        self.worktreeRemoved = try container.decodeIfPresent(Bool.self, forKey: .worktreeRemoved) ?? false
+    }
+}
+
+/// Dimension 1 of `TaskCollaborationScorecard`: delivery speed & parallelism.
+public struct CollaborationDeliverySpeed: Codable, Sendable, Equatable {
+    public let endToEndWallClockMs: Int
+    public let activeWallClockMs: Int
+    public let firstWorkerQueueMs: Int?
+    public let effectiveConcurrencyRatio: Double
+
+    enum CodingKeys: String, CodingKey {
+        case endToEndWallClockMs = "end_to_end_wall_clock_ms"
+        case activeWallClockMs = "active_wall_clock_ms"
+        case firstWorkerQueueMs = "first_worker_queue_ms"
+        case effectiveConcurrencyRatio = "effective_concurrency_ratio"
+    }
+
+    public init(
+        endToEndWallClockMs: Int = 0,
+        activeWallClockMs: Int = 0,
+        firstWorkerQueueMs: Int? = nil,
+        effectiveConcurrencyRatio: Double = 0
+    ) {
+        self.endToEndWallClockMs = endToEndWallClockMs
+        self.activeWallClockMs = activeWallClockMs
+        self.firstWorkerQueueMs = firstWorkerQueueMs
+        self.effectiveConcurrencyRatio = effectiveConcurrencyRatio
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.endToEndWallClockMs = try container.decodeIfPresent(Int.self, forKey: .endToEndWallClockMs) ?? 0
+        self.activeWallClockMs = try container.decodeIfPresent(Int.self, forKey: .activeWallClockMs) ?? 0
+        self.firstWorkerQueueMs = try container.decodeIfPresent(Int.self, forKey: .firstWorkerQueueMs)
+        self.effectiveConcurrencyRatio = try container.decodeIfPresent(Double.self, forKey: .effectiveConcurrencyRatio) ?? 0
+    }
+}
+
+/// Compact consensus summary nested inside `CollaborationAutonomy`.
+public struct CollaborationConsensusStatus: Codable, Sendable, Equatable {
+    public let ready: Bool
+    public let agreedSeats: [String]
+    public let workingSeats: [String]
+    public let openConcernsCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case ready
+        case agreedSeats = "agreed_seats"
+        case workingSeats = "working_seats"
+        case openConcernsCount = "open_concerns_count"
+    }
+
+    public init(
+        ready: Bool = false,
+        agreedSeats: [String] = [],
+        workingSeats: [String] = [],
+        openConcernsCount: Int = 0
+    ) {
+        self.ready = ready
+        self.agreedSeats = agreedSeats
+        self.workingSeats = workingSeats
+        self.openConcernsCount = openConcernsCount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ready = try container.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        self.agreedSeats = try container.decodeIfPresent([String].self, forKey: .agreedSeats) ?? []
+        self.workingSeats = try container.decodeIfPresent([String].self, forKey: .workingSeats) ?? []
+        self.openConcernsCount = try container.decodeIfPresent(Int.self, forKey: .openConcernsCount) ?? 0
+    }
+}
+
+/// Dimension 2 of `TaskCollaborationScorecard`: peer autonomy & communication health.
+public struct CollaborationAutonomy: Codable, Sendable, Equatable {
+    public let roomMessageCount: Int
+    public let peerMessageCount: Int
+    public let peerResolutionRate: Double?
+    public let circuitBreakCount: Int
+    public let ignoredMentionRate: Double
+    public let consensusStatus: CollaborationConsensusStatus?
+    public let humanInterventions: Int
+
+    enum CodingKeys: String, CodingKey {
+        case roomMessageCount = "room_message_count"
+        case peerMessageCount = "peer_message_count"
+        case peerResolutionRate = "peer_resolution_rate"
+        case circuitBreakCount = "circuit_break_count"
+        case ignoredMentionRate = "ignored_mention_rate"
+        case consensusStatus = "consensus_status"
+        case humanInterventions = "human_interventions"
+    }
+
+    public init(
+        roomMessageCount: Int = 0,
+        peerMessageCount: Int = 0,
+        peerResolutionRate: Double? = nil,
+        circuitBreakCount: Int = 0,
+        ignoredMentionRate: Double = 0,
+        consensusStatus: CollaborationConsensusStatus? = nil,
+        humanInterventions: Int = 0
+    ) {
+        self.roomMessageCount = roomMessageCount
+        self.peerMessageCount = peerMessageCount
+        self.peerResolutionRate = peerResolutionRate
+        self.circuitBreakCount = circuitBreakCount
+        self.ignoredMentionRate = ignoredMentionRate
+        self.consensusStatus = consensusStatus
+        self.humanInterventions = humanInterventions
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.roomMessageCount = try container.decodeIfPresent(Int.self, forKey: .roomMessageCount) ?? 0
+        self.peerMessageCount = try container.decodeIfPresent(Int.self, forKey: .peerMessageCount) ?? 0
+        self.peerResolutionRate = try container.decodeIfPresent(Double.self, forKey: .peerResolutionRate)
+        self.circuitBreakCount = try container.decodeIfPresent(Int.self, forKey: .circuitBreakCount) ?? 0
+        self.ignoredMentionRate = try container.decodeIfPresent(Double.self, forKey: .ignoredMentionRate) ?? 0
+        self.consensusStatus = try? container.decodeIfPresent(CollaborationConsensusStatus.self, forKey: .consensusStatus)
+        self.humanInterventions = try container.decodeIfPresent(Int.self, forKey: .humanInterventions) ?? 0
+    }
+}
+
+/// Dimension 3 of `TaskCollaborationScorecard`: outcome quality & review loops.
+public struct CollaborationQuality: Codable, Sendable, Equatable {
+    public let firstPassRate: Double?
+    public let totalFastFixRounds: Int
+    public let reviewRejections: Int
+    public let hasAlerts: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case firstPassRate = "first_pass_rate"
+        case totalFastFixRounds = "total_fast_fix_rounds"
+        case reviewRejections = "review_rejections"
+        case hasAlerts = "has_alerts"
+    }
+
+    public init(
+        firstPassRate: Double? = nil,
+        totalFastFixRounds: Int = 0,
+        reviewRejections: Int = 0,
+        hasAlerts: Bool = false
+    ) {
+        self.firstPassRate = firstPassRate
+        self.totalFastFixRounds = totalFastFixRounds
+        self.reviewRejections = reviewRejections
+        self.hasAlerts = hasAlerts
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.firstPassRate = try container.decodeIfPresent(Double.self, forKey: .firstPassRate)
+        self.totalFastFixRounds = try container.decodeIfPresent(Int.self, forKey: .totalFastFixRounds) ?? 0
+        self.reviewRejections = try container.decodeIfPresent(Int.self, forKey: .reviewRejections) ?? 0
+        self.hasAlerts = try container.decodeIfPresent(Bool.self, forKey: .hasAlerts) ?? false
+    }
+}
+
+/// Dimension 4 of `TaskCollaborationScorecard`: coordination tax, cache hit & wasted work.
+public struct CollaborationCostEfficiency: Codable, Sendable, Equatable {
+    public let coordinationTaxPct: Double
+    public let totalCostUsd: Double
+    public let wastedWorkPct: Double
+    public let promptCacheHitRate: Double
+
+    enum CodingKeys: String, CodingKey {
+        case coordinationTaxPct = "coordination_tax_pct"
+        case totalCostUsd = "total_cost_usd"
+        case wastedWorkPct = "wasted_work_pct"
+        case promptCacheHitRate = "prompt_cache_hit_rate"
+    }
+
+    public init(
+        coordinationTaxPct: Double = 0,
+        totalCostUsd: Double = 0,
+        wastedWorkPct: Double = 0,
+        promptCacheHitRate: Double = 0
+    ) {
+        self.coordinationTaxPct = coordinationTaxPct
+        self.totalCostUsd = totalCostUsd
+        self.wastedWorkPct = wastedWorkPct
+        self.promptCacheHitRate = promptCacheHitRate
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.coordinationTaxPct = try container.decodeIfPresent(Double.self, forKey: .coordinationTaxPct) ?? 0
+        self.totalCostUsd = try container.decodeIfPresent(Double.self, forKey: .totalCostUsd) ?? 0
+        self.wastedWorkPct = try container.decodeIfPresent(Double.self, forKey: .wastedWorkPct) ?? 0
+        self.promptCacheHitRate = try container.decodeIfPresent(Double.self, forKey: .promptCacheHitRate) ?? 0
+    }
+}
+
+/// 4-Dimension task collaboration scorecard returned by `POST /api/v1/metrics/task_collaboration`.
+public struct TaskCollaborationScorecard: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let coordinatorMode: String
+    public let status: String
+    public let deliverySpeed: CollaborationDeliverySpeed
+    public let collaborationAutonomy: CollaborationAutonomy
+    public let quality: CollaborationQuality
+    public let costEfficiency: CollaborationCostEfficiency
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case coordinatorMode = "coordinator_mode"
+        case status
+        case deliverySpeed = "delivery_speed"
+        case collaborationAutonomy = "collaboration_autonomy"
+        case quality
+        case costEfficiency = "cost_efficiency"
+    }
+
+    /// True whenever circuit breaks, ignored mentions, or review rejections require operator visibility.
+    public var hasAlerts: Bool {
+        quality.hasAlerts
+            || collaborationAutonomy.circuitBreakCount > 0
+            || collaborationAutonomy.ignoredMentionRate > 0
+            || quality.reviewRejections > 0
+    }
+
+    public init(
+        taskId: String,
+        coordinatorMode: String = "employee",
+        status: String = "running",
+        deliverySpeed: CollaborationDeliverySpeed = CollaborationDeliverySpeed(),
+        collaborationAutonomy: CollaborationAutonomy = CollaborationAutonomy(),
+        quality: CollaborationQuality = CollaborationQuality(),
+        costEfficiency: CollaborationCostEfficiency = CollaborationCostEfficiency()
+    ) {
+        self.taskId = taskId
+        self.coordinatorMode = coordinatorMode
+        self.status = status
+        self.deliverySpeed = deliverySpeed
+        self.collaborationAutonomy = collaborationAutonomy
+        self.quality = quality
+        self.costEfficiency = costEfficiency
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try container.decodeIfPresent(String.self, forKey: .taskId) ?? ""
+        self.coordinatorMode = try container.decodeIfPresent(String.self, forKey: .coordinatorMode) ?? "planner"
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
+        self.deliverySpeed = try container.decodeIfPresent(CollaborationDeliverySpeed.self, forKey: .deliverySpeed)
+            ?? CollaborationDeliverySpeed()
+        self.collaborationAutonomy = try container.decodeIfPresent(CollaborationAutonomy.self, forKey: .collaborationAutonomy)
+            ?? CollaborationAutonomy()
+        self.quality = try container.decodeIfPresent(CollaborationQuality.self, forKey: .quality)
+            ?? CollaborationQuality()
+        self.costEfficiency = try container.decodeIfPresent(CollaborationCostEfficiency.self, forKey: .costEfficiency)
+            ?? CollaborationCostEfficiency()
     }
 }

@@ -196,6 +196,9 @@ public final class LooperStore {
     public private(set) var liveWorkerBuffers: [String: LiveWorkerStreamBuffer] = [:]
     public private(set) var liveWorkersByTaskId: [String: LiveWorkersListResponse] = [:]
     public private(set) var liveWorkerStatesByDispatchId: [String: LiveWorkerStateEvent] = [:]
+    public private(set) var specialists: [WorkerSpecialist] = []
+    public private(set) var specialistsSupported: Bool = true
+    public private(set) var taskCollaborationByTaskId: [String: TaskCollaborationScorecard] = [:]
     public private(set) var liveRoomMessagesByTaskId: [String: [LiveWorkerRoomMessage]] = [:]
     public private(set) var sseResyncRevision: Int = 0
     public private(set) var taskChangedRevision: Int = 0
@@ -785,7 +788,7 @@ public final class LooperStore {
         guard activeServerId == serverId else { return }
         connectionManager.hysteresisTracker.resetToDirect()
         Task { [weak self] in
-            await self?.refreshBootstrap()
+            await self?.refreshBootstrap(force: true)
         }
     }
 
@@ -832,12 +835,12 @@ public final class LooperStore {
 
     // MARK: - Bootstrap, Health, Task Detail, Foreground Resume & SSE Resync
 
-    public func refreshBootstrap() async {
+    public func refreshBootstrap(force: Bool = false) async {
         guard let server = activeServer else {
             connectionState = .disconnected
             return
         }
-        if let inflight = inflightBootstrap, inflight.serverId == server.id {
+        if !force, let inflight = inflightBootstrap, inflight.serverId == server.id {
             await inflight.task.value
             return
         }
@@ -1318,7 +1321,8 @@ public final class LooperStore {
                 reviewEnabled: stateEvent.reviewEnabled ?? existing.reviewEnabled,
                 globalReviewEnabled: existing.globalReviewEnabled,
                 taskReviewOverride: existing.taskReviewOverride,
-                workers: updatedWorkers
+                workers: updatedWorkers,
+                consensus: existing.consensus
             )
 
             if !matched, let resolvedServerId = serverId ?? activeServerId {
@@ -2115,6 +2119,116 @@ public final class LooperStore {
         )
     }
 
+    // MARK: - Resident Specialists, Direct Chat & Collaboration Scorecard
+
+    public func refreshSpecialists(
+        scope: String = "all",
+        projectId: String? = nil,
+        status: String = "active"
+    ) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let list = try await client.listSpecialists(
+                scope: scope,
+                projectId: projectId,
+                status: status,
+                roleKind: nil,
+                managerId: nil
+            )
+            guard activeServerId == serverId else { return }
+            specialistsSupported = true
+            specialists = list.filter { $0.directChatEnabled && !$0.isArchived }
+        } catch let apiError as LooperAPIError where Self.isUnsupportedEndpointError(apiError) {
+            guard activeServerId == serverId else { return }
+            specialistsSupported = false
+            specialists = []
+        } catch {
+            // Non-fatal: keep existing cached specialists without disrupting Workbench tasks.
+        }
+    }
+
+    public func getSpecialist(
+        specialistId: String,
+        revisionsLimit: Int? = nil
+    ) async throws -> SpecialistDetailResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.getSpecialist(specialistId: specialistId, revisionsLimit: revisionsLimit)
+    }
+
+    public func closeSpecialistDirectChat(
+        dispatchId: String,
+        force: Bool = false
+    ) async throws -> DirectChatCloseResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.closeDirectChat(dispatchId: dispatchId, force: force)
+    }
+
+    public func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let card = try await client.fetchTaskCollaboration(taskId: taskId)
+        if activeServerId == server.id {
+            taskCollaborationByTaskId[taskId] = card
+        }
+        return card
+    }
+
+    public func sendOperatorChat(
+        text: String,
+        target: OperatorChatTarget,
+        sessionId: String? = nil,
+        messageId: String? = nil,
+        delivery: ChatDeliveryMode? = nil
+    ) async throws -> ChatSendResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.sendOperatorChat(
+            text: text,
+            target: target,
+            sessionId: sessionId,
+            messageId: messageId,
+            language: languagePreference.resolvedCode(),
+            delivery: delivery
+        )
+    }
+
+    public func fetchDirectChatHistory(sessionId: String, limit: Int = 50) async throws -> ChatHistoryResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.fetchChatHistory(sessionId: sessionId, managerId: nil, limit: limit)
+    }
+
+    public func streamDirectChatReply(correlationId: String) -> AsyncThrowingStream<ManagerReplyEvent, any Error> {
+        guard let server = activeServer else {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: LooperAPIError.missingToken)
+            }
+        }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return client.streamManagerReply(correlationId: correlationId)
+    }
+
+    private static func isUnsupportedEndpointError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _):
+            return statusCode == 404 || statusCode == 501
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404
+                || statusCode == 501
+                || code == "not_found"
+                || code == "unknown_operation"
+                || code == "unsupported"
+        default:
+            return false
+        }
+    }
+
     public func controlTask(taskId: String, action: String) async {
         guard let server = activeServer else { return }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
@@ -2774,6 +2888,9 @@ public final class LooperStore {
         liveWorkersByTaskId = [:]
         liveWorkerStatesByDispatchId = [:]
         liveRoomMessagesByTaskId = [:]
+        specialists = []
+        specialistsSupported = true
+        taskCollaborationByTaskId = [:]
         messages = []
         lastEventId = nil
         lastErrorMessage = nil

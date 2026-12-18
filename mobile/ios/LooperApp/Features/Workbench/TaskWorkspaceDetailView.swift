@@ -55,6 +55,11 @@ struct TaskWorkspaceDetailView: View {
     @State private var liveWorkersNotice: String?
     @State private var selectedLiveWorker: LiveWorkerSummary?
 
+    // 4-Dimension Collaboration Scorecard & Consensus state
+    @State private var collaborationScorecard: TaskCollaborationScorecard?
+    @State private var isScorecardExpanded = false
+    @State private var isConcernsExpanded = false
+
     // Quick instruction & voice dictation composer state
     @State private var instructionDraft = ""
     @State private var dictationController = VoiceDictationController()
@@ -70,6 +75,9 @@ struct TaskWorkspaceDetailView: View {
     private var isReadOnly: Bool { store.activeServer?.scope.allowsWrites == false }
     private var resolvedLiveWorkersResponse: LiveWorkersListResponse? {
         store.liveWorkersByTaskId[initialTask.taskId] ?? liveWorkersResponse
+    }
+    private var resolvedScorecard: TaskCollaborationScorecard? {
+        store.taskCollaborationByTaskId[initialTask.taskId] ?? collaborationScorecard
     }
 
     var body: some View {
@@ -120,13 +128,15 @@ struct TaskWorkspaceDetailView: View {
             .task(id: initialTask.taskId) {
                 async let detailLoad: Void = loadFullDetail()
                 async let workersLoad: Void = loadLiveWorkers()
-                _ = await (detailLoad, workersLoad)
+                async let collabLoad: Void = loadCollaborationScorecard()
+                _ = await (detailLoad, workersLoad, collabLoad)
             }
             .onChange(of: store.sseResyncRevision) { _, _ in
                 Task {
                     async let detailLoad: Void = loadFullDetail()
                     async let workersLoad: Void = loadLiveWorkers()
-                    _ = await (detailLoad, workersLoad)
+                    async let collabLoad: Void = loadCollaborationScorecard()
+                    _ = await (detailLoad, workersLoad, collabLoad)
                 }
             }
             .onChange(of: store.taskChangedRevision) { _, _ in
@@ -299,6 +309,10 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
+                if let scorecard = resolvedScorecard {
+                    collaborationScorecardStrip(scorecard)
+                }
+
                 if resolvedLiveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
                     liveWorkersSection
                 }
@@ -311,7 +325,8 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                let hideEmptyLegacySteps = resolvedLiveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
+                let effectiveCoordinatorMode = task.coordinatorMode ?? resolvedLiveWorkersResponse?.coordinatorMode
+                let hideEmptyLegacySteps = effectiveCoordinatorMode == "employee" && task.steps.isEmpty
                 if !hideEmptyLegacySteps && !task.steps.isEmpty {
                     detailSection(title: store.tx("步骤", "Steps")) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -780,7 +795,8 @@ struct TaskWorkspaceDetailView: View {
         case .control:
             async let detailLoad: Void = loadFullDetail()
             async let workersLoad: Void = loadLiveWorkers()
-            _ = await (detailLoad, workersLoad)
+            async let collabLoad: Void = loadCollaborationScorecard()
+            _ = await (detailLoad, workersLoad, collabLoad)
         case .diff: await loadDiff()
         case .files: await loadFiles()
         case .gitPR: await loadGitAndPR()
@@ -826,6 +842,17 @@ struct TaskWorkspaceDetailView: View {
         }
     }
 
+    private func loadCollaborationScorecard() async {
+        do {
+            collaborationScorecard = try await store.fetchTaskCollaboration(taskId: initialTask.taskId)
+        } catch let apiError as LooperAPIError where Self.isUnsupportedLiveWorkersError(apiError) {
+            // Older Looper servers without metrics/task_collaboration stay silent.
+            collaborationScorecard = nil
+        } catch {
+            // Non-fatal: scorecard is supplementary telemetry.
+        }
+    }
+
     private func updateLiveWorkerReview(enabled: Bool, applyGlobally: Bool?) async {
         guard !isReadOnly else { return }
         isUpdatingReviewToggle = true
@@ -847,7 +874,8 @@ struct TaskWorkspaceDetailView: View {
                     reviewEnabled: response.reviewEnabled,
                     globalReviewEnabled: response.globalReviewEnabled,
                     taskReviewOverride: response.taskReviewOverride,
-                    workers: existing.workers
+                    workers: existing.workers,
+                    consensus: existing.consensus
                 )
                 liveWorkersResponse = updated
                 store.cacheLiveWorkersResponse(updated)
@@ -881,6 +909,237 @@ struct TaskWorkspaceDetailView: View {
         default:
             return false
         }
+    }
+
+    // MARK: - 4-Dimension Collaboration Scorecard Strip
+
+    @ViewBuilder
+    private func collaborationScorecardStrip(_ card: TaskCollaborationScorecard) -> some View {
+        let cbCount = card.collaborationAutonomy.circuitBreakCount
+        let ignoredRate = card.collaborationAutonomy.ignoredMentionRate
+        let rejections = card.quality.reviewRejections
+
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                LooperHaptics.impactLight()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isScorecardExpanded.toggle()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: card.hasAlerts ? "exclamationmark.triangle.fill" : "chart.bar.xaxis")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(card.hasAlerts ? LooperTheme.warning : LooperTheme.accent)
+                        Text(store.tx("协作体检单", "Collaboration Scorecard"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        Spacer(minLength: 4)
+
+                        Text(
+                            String(
+                                format: "ECR %.1fx · %@ %.0f%%",
+                                card.deliverySpeed.effectiveConcurrencyRatio,
+                                store.tx("税", "Tax"),
+                                card.costEfficiency.coordinationTaxPct
+                            )
+                        )
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                        Image(systemName: isScorecardExpanded ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // Always show alert badges even in collapsed state (never hide anomalies).
+                    if cbCount > 0 || ignoredRate > 0 || rejections > 0 {
+                        HStack(spacing: 6) {
+                            if cbCount > 0 {
+                                StatusPill(
+                                    store.tx("熔断 \(cbCount)", "Circuit Break \(cbCount)"),
+                                    color: LooperTheme.danger
+                                )
+                            }
+                            if ignoredRate > 0 {
+                                StatusPill(
+                                    store.tx(
+                                        String(format: "忽略 %.0f%%", ignoredRate * 100),
+                                        String(format: "Ignored %.0f%%", ignoredRate * 100)
+                                    ),
+                                    color: LooperTheme.warning
+                                )
+                            }
+                            if rejections > 0 {
+                                StatusPill(
+                                    store.tx("质询打回 \(rejections)", "Rejections \(rejections)"),
+                                    color: LooperTheme.danger
+                                )
+                            }
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isScorecardExpanded {
+                Divider()
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8)
+                    ],
+                    spacing: 8
+                ) {
+                    scorecardQuadCard(
+                        title: store.tx("速度与并发", "Delivery Speed"),
+                        icon: "bolt.fill",
+                        tint: LooperTheme.info
+                    ) {
+                        scorecardMetricRow(
+                            store.tx("有效并发度", "Effective Concurrency"),
+                            value: String(format: "%.2fx", card.deliverySpeed.effectiveConcurrencyRatio)
+                        )
+                        scorecardMetricRow(
+                            store.tx("活跃耗时", "Active Wall"),
+                            value: formatDurationMs(card.deliverySpeed.activeWallClockMs)
+                        )
+                        scorecardMetricRow(
+                            store.tx("总耗时", "End-to-End"),
+                            value: formatDurationMs(card.deliverySpeed.endToEndWallClockMs)
+                        )
+                    }
+
+                    scorecardQuadCard(
+                        title: store.tx("自治与协同", "Autonomy"),
+                        icon: "bubble.left.and.bubble.right.fill",
+                        tint: LooperTheme.accent
+                    ) {
+                        scorecardMetricRow(
+                            store.tx("房间 / 对等消息", "Room / Peer Msgs"),
+                            value: "\(card.collaborationAutonomy.roomMessageCount) / \(card.collaborationAutonomy.peerMessageCount)"
+                        )
+                        scorecardMetricRow(
+                            store.tx("对等闭环率", "Peer Resolution"),
+                            value: card.collaborationAutonomy.peerResolutionRate.map {
+                                String(format: "%.0f%%", $0 * 100)
+                            } ?? "—"
+                        )
+                        scorecardMetricRow(
+                            store.tx("人工介入", "Human Touches"),
+                            value: "\(card.collaborationAutonomy.humanInterventions)"
+                        )
+                    }
+
+                    scorecardQuadCard(
+                        title: store.tx("交付质量", "Quality"),
+                        icon: "checkmark.seal.fill",
+                        tint: card.quality.reviewRejections > 0 ? LooperTheme.warning : LooperTheme.success
+                    ) {
+                        scorecardMetricRow(
+                            store.tx("一次通过率", "First-Pass Rate"),
+                            value: card.quality.firstPassRate.map {
+                                String(format: "%.0f%%", $0 * 100)
+                            } ?? "—"
+                        )
+                        scorecardMetricRow(
+                            store.tx("快修轮次", "Fast-Fix Rounds"),
+                            value: "\(card.quality.totalFastFixRounds)"
+                        )
+                        scorecardMetricRow(
+                            store.tx("质询打回", "Review Rejections"),
+                            value: "\(card.quality.reviewRejections)"
+                        )
+                    }
+
+                    scorecardQuadCard(
+                        title: store.tx("成本与缓存", "Cost Efficiency"),
+                        icon: "dollarsign.circle.fill",
+                        tint: LooperTheme.success
+                    ) {
+                        scorecardMetricRow(
+                            store.tx("协调税", "Coord. Tax"),
+                            value: String(format: "%.1f%%", card.costEfficiency.coordinationTaxPct)
+                        )
+                        scorecardMetricRow(
+                            store.tx("缓存命中", "Cache Hit"),
+                            value: String(format: "%.0f%%", card.costEfficiency.promptCacheHitRate * 100)
+                        )
+                        scorecardMetricRow(
+                            store.tx("浪费占比 / 花费", "Wasted / Cost"),
+                            value: String(
+                                format: "%.1f%% · $%.2f",
+                                card.costEfficiency.wastedWorkPct,
+                                card.costEfficiency.totalCostUsd
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LooperTheme.secondaryBackground,
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(
+                    card.hasAlerts ? LooperTheme.warning.opacity(0.45) : Color.clear,
+                    lineWidth: 1
+                )
+        )
+    }
+
+    @ViewBuilder
+    private func scorecardQuadCard<Content: View>(
+        title: String,
+        icon: String,
+        tint: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+            content()
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func scorecardMetricRow(_ label: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Text(value)
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+    }
+
+    private func formatDurationMs(_ ms: Int) -> String {
+        let totalSeconds = max(0, ms / 1000)
+        if totalSeconds < 60 {
+            return "\(totalSeconds)s"
+        }
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        if minutes < 60 {
+            return "\(minutes)m \(seconds)s"
+        }
+        let hours = minutes / 60
+        return "\(hours)h \(minutes % 60)m"
     }
 
     // MARK: - Live Workers & Auto-Review Section
@@ -1045,6 +1304,10 @@ struct TaskWorkspaceDetailView: View {
 
                     Divider()
 
+                    if let consensus = resp.consensus {
+                        consensusStatusBanner(consensus)
+                    }
+
                     if resp.workers.isEmpty {
                         Text(
                             store.tx(
@@ -1078,6 +1341,113 @@ struct TaskWorkspaceDetailView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func consensusStatusBanner(_ consensus: LiveWorkerConsensus) -> some View {
+        let openCount = consensus.openConcerns.count
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if openCount > 0 {
+                    Label(
+                        store.tx(
+                            "\(openCount) 条同行质询待收敛",
+                            "\(openCount) Open Peer \(openCount == 1 ? "Concern" : "Concerns")"
+                        ),
+                        systemImage: "exclamationmark.bubble.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LooperTheme.warning)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(LooperTheme.warning.opacity(0.14), in: Capsule())
+                } else if consensus.ready {
+                    Label(
+                        store.tx("全员共识就绪", "Consensus Ready"),
+                        systemImage: "checkmark.seal.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LooperTheme.success)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(LooperTheme.success.opacity(0.14), in: Capsule())
+                } else {
+                    Label(
+                        store.tx(
+                            "\(consensus.workingSeats.count) 席位协同中",
+                            "\(consensus.workingSeats.count) Working"
+                        ),
+                        systemImage: "person.2.wave.2.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(LooperTheme.info)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(LooperTheme.info.opacity(0.14), in: Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                if openCount > 0 {
+                    Button {
+                        LooperHaptics.impactLight()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isConcernsExpanded.toggle()
+                        }
+                    } label: {
+                        Text(isConcernsExpanded ? store.tx("收起", "Hide") : store.tx("查看质询", "Inspect"))
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else if !consensus.agreedSeats.isEmpty {
+                    Text(
+                        store.tx(
+                            "已达成：\(consensus.agreedSeats.count)",
+                            "Agreed: \(consensus.agreedSeats.count)"
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if openCount > 0 && isConcernsExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(consensus.openConcerns) { concern in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text(concern.from.isEmpty ? "peer" : concern.from)
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .foregroundStyle(LooperTheme.warning)
+                                if !concern.to.isEmpty {
+                                    Text("→ \(concern.to.joined(separator: ", "))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if !concern.bodyPreview.isEmpty {
+                                Text(concern.bodyPreview)
+                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(3)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            (openCount > 0 ? LooperTheme.warning : (consensus.ready ? LooperTheme.success : LooperTheme.info))
+                .opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
     private func liveWorkerSeatRow(_ worker: LiveWorkerSummary) -> some View {
@@ -1206,10 +1576,12 @@ struct TaskWorkspaceDetailView: View {
             return store.tx("启动中", "Starting")
         case "working":
             return worker.isReviewer
-                ? store.tx("异步跟审", "Async Review")
+                ? store.tx("同行质询中", "Peer Critic")
                 : store.tx("工作中", "Working")
         case "idle":
-            return store.tx("待命保活", "Idle Warm")
+            return worker.isReviewer
+                ? store.tx("质询待命", "Critic Ready")
+                : store.tx("待命保活", "Idle Warm")
         case "stopping":
             return store.tx("停止中", "Stopping")
         case "released":

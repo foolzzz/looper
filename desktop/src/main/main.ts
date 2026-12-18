@@ -85,6 +85,7 @@ import {
   PopoutBoundsStore,
   PopoutRegistry,
   buildPopoutUrl,
+  buildSpecialistPopoutHash,
   derivePopoutKeyFromHash,
   isSameOriginPopoutUrl,
   normalizePopoutKey,
@@ -101,6 +102,7 @@ import {
 import {
   buildCreateManagerSessionBody,
   fetchLiveWorkers,
+  fetchResidentSpecialists,
   parseManagerSessionRows,
   sendLiveWorkerMessage,
   setLiveWorkersReview,
@@ -243,6 +245,7 @@ let latestSummary: ServerLiveSummary = {
 let latestWaitingUserGates: TrayGateItem[] = [];
 let latestWaitingUserGatesTotal = 0;
 let latestRunningTasks: TrayRunningTaskItem[] = [];
+const latestConsensusConcernsByTask = new Map<string, number>();
 let lastRunningTasksMap = new Map<string, TrayRunningTaskItem>();
 let lastRunningTasksCount = 0;
 let hasCompletedInitialPoll = false;
@@ -252,12 +255,21 @@ const desktopServiceManager = new DesktopServiceManager();
 let latestDesktopServiceRunning = false;
 
 interface QuickAskIpcTargetItem {
-  kind: "manager" | "planner" | "session" | "new-session";
+  kind: "manager" | "planner" | "session" | "new-session" | "specialist";
   id: string;
   taskId?: string;
   sessionId?: string;
   sessionKind?: "operator" | "task";
   managerId?: string;
+  specialistId?: string;
+  projectId?: string | null;
+  scope?: "global" | "project";
+  roleKind?: "work" | "review";
+  charter?: string;
+  memoryVersion?: number | null;
+  activeDispatchCount?: number;
+  activeDirectChatDispatchId?: string | null;
+  activeDirectChatSessionId?: string | null;
   channel?: string;
   name: string;
   status?: string;
@@ -269,10 +281,13 @@ interface QuickAskIpcTargetItem {
 }
 
 interface QuickAskIpcTargetRef {
-  kind: "manager" | "planner" | "task" | "session" | "new-session";
+  kind: "manager" | "planner" | "task" | "session" | "new-session" | "specialist" | "live_worker";
   id?: string;
   taskId?: string;
   sessionId?: string;
+  specialistId?: string;
+  projectId?: string | null;
+  dispatchId?: string;
 }
 
 function buildJsonAuthHeaders(
@@ -1463,11 +1478,18 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
     latestRunningTasks = runningTasks;
+    const activeTaskIds = new Set(runningTasks.map((t) => t.taskId));
+    for (const tid of latestConsensusConcernsByTask.keys()) {
+      if (!activeTaskIds.has(tid)) {
+        latestConsensusConcernsByTask.delete(tid);
+      }
+    }
   } else {
     latestWaitingUserGates = [];
     latestWaitingUserGatesTotal = 0;
     latestAttentionTotal = null;
     latestRunningTasks = [];
+    latestConsensusConcernsByTask.clear();
   }
 
   const nextNeedsYou = getCurrentNeedsYouCount();
@@ -2472,6 +2494,15 @@ function updateTrayMenu(): void {
   const active = getActiveServer();
   const servers = serverStore.list();
 
+  const runningTasksWithConsensus = latestRunningTasks.map((task) => {
+    const openConcernsCount = latestConsensusConcernsByTask.get(task.taskId) ?? 0;
+    return openConcernsCount > 0 ? { ...task, openConcernsCount } : task;
+  });
+  let totalOpenConsensusConcerns = 0;
+  for (const count of latestConsensusConcernsByTask.values()) {
+    totalOpenConsensusConcerns += count;
+  }
+
   const presentation = buildTrayPresentation({
     activeServer: {
       id: active.id,
@@ -2494,7 +2525,8 @@ function updateTrayMenu(): void {
     attentionTotal: latestAttentionTotal,
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
-    runningTasks: latestRunningTasks,
+    runningTasks: runningTasksWithConsensus,
+    openConsensusConcernsCount: totalOpenConsensusConcerns,
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
     locale: currentLocale,
@@ -3043,11 +3075,35 @@ function registerIpcHandlers(): void {
       const planners = baseTargets.filter((t) => t.kind === "planner");
       const effectiveManagers: QuickAskIpcTargetItem[] =
         managers.length > 0 ? managers : [defaultManagerItem];
-      const sessionTargets = await fetchQuickAskSessionTargets(
-        auth,
-        12,
-        effectiveManagers.map((m) => m.id),
-      ).catch(() => []);
+      const [sessionTargets, specialistsRes] = await Promise.all([
+        fetchQuickAskSessionTargets(
+          auth,
+          12,
+          effectiveManagers.map((m) => m.id),
+        ).catch(() => []),
+        fetchResidentSpecialists({ ...auth, scope: "all", status: "active" }).catch(() => ({
+          supported: false,
+          specialists: [],
+        })),
+      ]);
+      const specialistItems: QuickAskIpcTargetItem[] = specialistsRes.specialists
+        .filter((s) => s.directChatEnabled && s.status === "active")
+        .map((s) => ({
+          kind: "specialist",
+          id: s.id,
+          specialistId: s.id,
+          projectId: s.projectId,
+          scope: s.scope,
+          roleKind: s.roleKind,
+          charter: s.charter,
+          memoryVersion: s.memoryVersion,
+          activeDispatchCount: s.activeDispatchCount,
+          activeDirectChatDispatchId: s.activeDirectChatDispatchId,
+          activeDirectChatSessionId: s.activeDirectChatSessionId,
+          sessionId: s.activeDirectChatSessionId ?? undefined,
+          name: s.displayName,
+          canSend: true,
+        }));
       const newSessionItems: QuickAskIpcTargetItem[] = effectiveManagers.map((m) =>
         m.id === "manager"
           ? newSessionItem
@@ -3062,6 +3118,7 @@ function registerIpcHandlers(): void {
       const combined: QuickAskIpcTargetItem[] = [
         ...effectiveManagers,
         ...newSessionItems,
+        ...specialistItems,
         ...sessionTargets,
         ...planners,
       ];
@@ -3083,6 +3140,18 @@ function registerIpcHandlers(): void {
       if (target?.kind === "session" && target.sessionId) {
         const messages = await fetchMessagesForSessionId(auth, target.sessionId, target.id, 3);
         return { ok: true, sessionId: target.sessionId, messages };
+      }
+      if (target?.kind === "specialist") {
+        if (target.sessionId) {
+          const messages = await fetchMessagesForSessionId(auth, target.sessionId, undefined, 3);
+          return { ok: true, sessionId: target.sessionId, messages };
+        }
+        return { ok: true, sessionId: null, messages: [] };
+      }
+      if (target?.kind === "live_worker" && target.dispatchId) {
+        const workerSession = `worker-chat:${target.dispatchId}`;
+        const messages = await fetchMessagesForSessionId(auth, workerSession, undefined, 3);
+        return { ok: true, sessionId: workerSession, messages };
       }
       const normalizedTarget: QuickAskTargetRef =
         target?.kind === "planner" || target?.kind === "task"
@@ -3209,6 +3278,7 @@ function registerIpcHandlers(): void {
             text: string;
             target?: QuickAskIpcTargetRef;
             sessionId?: string | null;
+            delivery?: "steer" | "queue";
             attachments?: QuickAskAttachmentPayload[];
             openMainAfter?: boolean;
           },
@@ -3232,9 +3302,22 @@ function registerIpcHandlers(): void {
           const managerId = req.target.id || "manager";
           effectiveSessionId = req.target.sessionId || req.sessionId || null;
           sendTarget = { kind: "manager", id: managerId };
+        } else if (req.target?.kind === "specialist" && req.target.specialistId) {
+          effectiveSessionId = req.target.sessionId || req.sessionId || null;
+          sendTarget = {
+            kind: "specialist",
+            specialistId: req.target.specialistId,
+            projectId: req.target.projectId ?? null,
+          };
+        } else if (req.target?.kind === "live_worker" && req.target.dispatchId) {
+          effectiveSessionId = null;
+          sendTarget = {
+            kind: "live_worker",
+            dispatchId: req.target.dispatchId,
+          };
         } else if (req.target) {
           sendTarget = {
-            kind: req.target.kind,
+            kind: req.target.kind === "planner" || req.target.kind === "task" ? req.target.kind : "manager",
             id: req.target.id,
             taskId: req.target.taskId,
           };
@@ -3245,6 +3328,7 @@ function registerIpcHandlers(): void {
           text: req.text,
           target: sendTarget,
           sessionId: effectiveSessionId,
+          delivery: req.delivery,
           attachments: req.attachments,
         });
         if (req.openMainAfter) {
@@ -3252,6 +3336,10 @@ function registerIpcHandlers(): void {
             navigateMainWindowToHash(`#tasks/${encodeURIComponent(req.target.taskId)}`);
           } else if (req.target?.kind === "session" && req.target.taskId) {
             navigateMainWindowToHash(`#work/task/${encodeURIComponent(req.target.taskId)}`);
+          } else if (req.target?.kind === "specialist" && req.target.specialistId) {
+            navigateMainWindowToHash(
+              buildSpecialistPopoutHash(req.target.specialistId, req.target.projectId),
+            );
           } else {
             showAndFocusMainWindow();
           }
@@ -3374,6 +3462,13 @@ function registerIpcHandlers(): void {
       try {
         const auth = await getActiveServerAuthParams();
         const result = await fetchLiveWorkers({ ...auth, taskId: cleanTaskId });
+        const concernCount = result.consensus?.openConcerns.length ?? 0;
+        if (concernCount > 0) {
+          latestConsensusConcernsByTask.set(cleanTaskId, concernCount);
+        } else {
+          latestConsensusConcernsByTask.delete(cleanTaskId);
+        }
+        updateTrayMenu();
         return { ok: true, ...result };
       } catch (err) {
         return {
@@ -3440,6 +3535,28 @@ function registerIpcHandlers(): void {
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
+    },
+  );
+
+  ipcMain.handle(
+    "looper-shell:open-popout-route",
+    async (
+      event,
+      input: { routeHash?: string; key?: string; title?: string },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:open-popout-route");
+      }
+      const routeHash = typeof input?.routeHash === "string" ? input.routeHash.trim() : "#work";
+      const key =
+        typeof input?.key === "string" && input.key.trim()
+          ? input.key.trim()
+          : derivePopoutKeyFromHash(routeHash);
+      return openRegisteredPopoutWindow({
+        key,
+        routeHash,
+        title: typeof input?.title === "string" ? input.title : undefined,
+      });
     },
   );
 

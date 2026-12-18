@@ -383,4 +383,68 @@ describe("local-auth", () => {
       requirement: "Fix login flaky test",
     });
   });
+
+  it("sends direct specialist and live_worker targets with steer/queue delivery without leaking attachments", async () => {
+    const sentPayloads: Record<string, unknown>[] = [];
+    const { url } = await startTestServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        if (req.url === "/api/v1/operator_chat/send") {
+          sentPayloads.push(JSON.parse(body) as Record<string, unknown>);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { correlation_id: "corr-spec" } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const specRes = await sendQuickAskMessage({
+      baseUrl: url,
+      bearerToken: "tok",
+      text: "Check migration safety",
+      target: { kind: "specialist", specialistId: "spec-db", projectId: "proj-1" },
+      delivery: "steer",
+      attachments: [{ filename: "ignored.png", content_base64: "AAAA" }],
+    });
+    expect(specRes.correlationId).toBe("corr-spec");
+
+    await sendQuickAskMessage({
+      baseUrl: url,
+      bearerToken: "tok",
+      text: "Run follow-up tests",
+      target: { kind: "specialist", specialistId: "spec-global", projectId: null },
+      delivery: "queue",
+    });
+
+    await sendQuickAskMessage({
+      baseUrl: url,
+      bearerToken: "tok",
+      text: "Fix lint warning",
+      target: { kind: "live_worker", dispatchId: "disp-42" },
+      delivery: "steer",
+    });
+
+    expect(sentPayloads).toEqual([
+      {
+        text: "Check migration safety",
+        target: { kind: "specialist", specialist_id: "spec-db", project_id: "proj-1" },
+        delivery: "steer",
+      },
+      {
+        text: "Run follow-up tests",
+        target: { kind: "specialist", specialist_id: "spec-global" },
+        delivery: "queue",
+      },
+      {
+        text: "Fix lint warning",
+        target: { kind: "live_worker", dispatch_id: "disp-42" },
+        delivery: "steer",
+      },
+    ]);
+  });
 });

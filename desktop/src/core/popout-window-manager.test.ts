@@ -13,6 +13,7 @@ import {
   PopoutBoundsStore,
   PopoutRegistry,
   buildPopoutUrl,
+  buildSpecialistPopoutHash,
   derivePopoutKeyFromHash,
   isSameOriginPopoutUrl,
   normalizePopoutKey,
@@ -153,6 +154,25 @@ describe("isSameOriginPopoutUrl", () => {
     ).toEqual({
       routeHash: "#work/manager/mgr-ops?session=task%3Aweb%3At-7",
       key: "manager:mgr-ops:task:web:t-7",
+    });
+
+    // Resident Specialist direct-chat pop-out keys (#work?specialist=<id>)
+    expect(buildSpecialistPopoutHash("spec-backend")).toBe("#work?specialist=spec-backend");
+    expect(buildSpecialistPopoutHash("spec-backend", "proj-1")).toBe(
+      "#work?specialist=spec-backend&project=proj-1",
+    );
+    expect(derivePopoutKeyFromHash("#work?specialist=spec-backend")).toBe("specialist:spec-backend");
+    expect(derivePopoutKeyFromHash("#work?specialist=spec-backend&project=proj-1")).toBe(
+      "specialist:spec-backend",
+    );
+    expect(
+      isSameOriginPopoutUrl(
+        "http://127.0.0.1:8767/?popout=1#work?specialist=spec-backend&project=proj-1",
+        origin,
+      ),
+    ).toEqual({
+      routeHash: "#work?specialist=spec-backend&project=proj-1",
+      key: "specialist:spec-backend",
     });
   });
 

@@ -5,20 +5,30 @@ import type {
   ContextSnapSelection,
 } from "../core/context-snap";
 import type {
+  CloseDirectChatResult,
+  LiveWorkerConsensus,
+  LiveWorkerConsensusConcern,
   LiveWorkerSeatItem,
   LiveWorkerSendResult,
   LiveWorkersListResult,
   LiveWorkersSetReviewResult,
+  ResidentSpecialistItem,
+  TaskCollaborationScorecard,
 } from "../core/live-workers";
 
 export type {
+  CloseDirectChatResult,
   ContextSnapLocale,
   ContextSnapPayload,
   ContextSnapSelection,
+  LiveWorkerConsensus,
+  LiveWorkerConsensusConcern,
   LiveWorkerSeatItem,
   LiveWorkerSendResult,
   LiveWorkersListResult,
   LiveWorkersSetReviewResult,
+  ResidentSpecialistItem,
+  TaskCollaborationScorecard,
 };
 
 export interface ShellGatePreview {
@@ -35,12 +45,21 @@ export interface ShellGatePreview {
 }
 
 export interface QuickAskTarget {
-  kind: "manager" | "planner" | "session" | "new-session";
+  kind: "manager" | "planner" | "session" | "new-session" | "specialist";
   id: string;
   taskId?: string;
   sessionId?: string;
   sessionKind?: "operator" | "task";
   managerId?: string;
+  specialistId?: string;
+  projectId?: string | null;
+  scope?: "global" | "project";
+  roleKind?: "work" | "review";
+  charter?: string;
+  memoryVersion?: number | null;
+  activeDispatchCount?: number;
+  activeDirectChatDispatchId?: string | null;
+  activeDirectChatSessionId?: string | null;
   channel?: string;
   name: string;
   status?: string;
@@ -65,10 +84,13 @@ export interface QuickAskSetReviewInput {
 }
 
 export interface QuickAskTargetRef {
-  kind: "manager" | "planner" | "task" | "session" | "new-session";
+  kind: "manager" | "planner" | "task" | "session" | "new-session" | "specialist" | "live_worker";
   id?: string;
   taskId?: string;
   sessionId?: string;
+  specialistId?: string;
+  projectId?: string | null;
+  dispatchId?: string;
 }
 
 export interface QuickAskMessagePreview {
@@ -103,6 +125,7 @@ export interface QuickAskSendInput {
   text: string;
   target?: QuickAskTargetRef;
   sessionId?: string | null;
+  delivery?: "steer" | "queue";
   attachments?: QuickAskAttachmentInput[];
   openMainAfter?: boolean;
 }
@@ -195,6 +218,12 @@ contextBridge.exposeInMainWorld("looperShell", {
   openQuickAsk: (): Promise<void> => ipcRenderer.invoke("looper-shell:open-quick-ask"),
   openMainRoute: (hash?: string): Promise<void> =>
     ipcRenderer.invoke("looper-shell:open-main-route", hash ?? ""),
+  openPopoutRoute: (input: {
+    routeHash: string;
+    key?: string;
+    title?: string;
+  }): Promise<{ ok: boolean; reused?: boolean; windowId?: number; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:open-popout-route", input),
   reloadWorkspace: (): Promise<void> => ipcRenderer.invoke("looper-shell:reload-workspace"),
   setLocale: (locale: "zh" | "en"): Promise<void> =>
     ipcRenderer.invoke("looper-desktop:set-locale", locale),

@@ -352,4 +352,64 @@ describe("tray-controller", () => {
       claimedWorkbench.items.find((i) => i.action?.type === "open-workbench")?.accelerator,
     ).toBeUndefined();
   });
+
+  it("surfaces open peer-critic consensus concerns and collaboration alerts in tray menu in zh and en", () => {
+    const runningTasks: TrayRunningTaskItem[] = [
+      {
+        taskId: "t-cons-1",
+        name: "Autonomous Room",
+        projectName: "Core",
+        status: "running",
+        openConcernsCount: 2,
+      },
+      {
+        taskId: "t-alert-2",
+        name: "Refactor API",
+        status: "running",
+        hasCollaborationAlert: true,
+      },
+    ];
+
+    const en = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 2,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      runningTasks,
+      openConsensusConcernsCount: 2,
+      locale: "en",
+    });
+
+    expect(en.items.some((i) => i.label === "⚠ Open Peer Concerns: 2")).toBe(true);
+    const enRunning = en.items.find((i) => i.label === "Running Tasks (2)");
+    expect(enRunning?.submenu?.[0].label).toContain("⚠ 2 concerns");
+    expect(enRunning?.submenu?.[1].label).toContain("⚠ Alert");
+
+    const zh = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 2,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      runningTasks,
+      openConsensusConcernsCount: 2,
+      locale: "zh",
+    });
+
+    expect(zh.items.some((i) => i.label === "⚠ 同行质询待收敛: 2")).toBe(true);
+    const zhRunning = zh.items.find((i) => i.label === "运行中任务 (2)");
+    expect(zhRunning?.submenu?.[0].label).toContain("⚠ 2 质询");
+    expect(zhRunning?.submenu?.[1].label).toContain("⚠ 协作告警");
+  });
 });

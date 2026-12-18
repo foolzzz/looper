@@ -433,9 +433,10 @@ struct ManagerChatView: View {
             }
 
             HStack(alignment: .bottom, spacing: 10) {
+                let photoLibraryLabel = store.tx("相册图片", "Photo Library")
                 Menu {
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                        Label(store.tx("相册图片", "Photo Library"), systemImage: "photo")
+                        Label(photoLibraryLabel, systemImage: "photo")
                     }
                     Button {
                         isShowingFileImporter = true

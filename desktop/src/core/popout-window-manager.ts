@@ -171,6 +171,12 @@ export function derivePopoutKeyFromHash(routeHash: string): string {
     }
     return normalizePopoutKey(`task:${taskId}`);
   }
+  if (head === "work" && segments.length === 1) {
+    const specialistId = hashParams?.get("specialist")?.trim();
+    if (specialistId) {
+      return normalizePopoutKey(`specialist:${specialistId}`);
+    }
+  }
   if (head === "work" && segments.length >= 3 && segments[1].toLowerCase() === "manager") {
     const managerId = safeDecode(segments[2]);
     const sessionKey = hashParams?.get("session")?.trim();
@@ -179,6 +185,24 @@ export function derivePopoutKeyFromHash(routeHash: string): string {
     }
   }
   return normalizePopoutKey(segments.map(safeDecode).join(":"));
+}
+
+/**
+ * Build the canonical route hash for popping out a Resident Specialist direct-chat window
+ * (`#work?specialist=<id>` or `#work?specialist=<id>&project=<project_id>`).
+ */
+export function buildSpecialistPopoutHash(
+  specialistId: string,
+  projectId?: string | null,
+): string {
+  const cleanId = specialistId.trim();
+  if (!cleanId) return "#work";
+  const params = new URLSearchParams();
+  params.set("specialist", cleanId);
+  if (typeof projectId === "string" && projectId.trim()) {
+    params.set("project", projectId.trim());
+  }
+  return `#work?${params.toString()}`;
 }
 
 /**

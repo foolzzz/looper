@@ -21,6 +21,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case forbidden(code: String, message: String)
     case tunnelOffline(slug: String?)
     case fileConflict(currentSha256: String?, message: String)
+    case worktreeDirty(WorktreeDirtyConflict)
     case apiError(code: String, message: String, statusCode: Int)
     case needsConfirmation(confirmationId: String, impact: String)
     case httpError(statusCode: Int, message: String)
@@ -33,6 +34,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return true
         }
         return false
+    }
+
+    /// Extracts a typed `WorktreeDirtyConflict` when this error is `.worktreeDirty`.
+    public var worktreeDirtyConflict: WorktreeDirtyConflict? {
+        if case .worktreeDirty(let conflict) = self {
+            return conflict
+        }
+        return nil
     }
 
     /// Extracts a typed `ConfirmationChallenge` when this error is `.needsConfirmation`.
@@ -102,6 +111,10 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return message.isEmpty
                 ? "File changed on disk since it was loaded. Reload the latest version before saving."
                 : message
+        case .worktreeDirty(let conflict):
+            return conflict.message.isEmpty
+                ? "Direct-chat worktree has uncommitted changes or unmerged commits."
+                : conflict.message
         case .apiError(_, let message, _):
             return message
         case .needsConfirmation(_, let impact):
@@ -251,6 +264,25 @@ public protocol LooperClientProtocol: Sendable {
     func sendToLiveWorker(_ request: LiveWorkerSendRequest) async throws -> LiveWorkerSendResponse
     func stopLiveWorker(_ request: LiveWorkerStopRequest) async throws -> LiveWorkerStopResponse
     func setLiveWorkerReview(_ request: SetLiveWorkerReviewRequest) async throws -> SetLiveWorkerReviewResponse
+
+    func listSpecialists(
+        scope: String?,
+        projectId: String?,
+        status: String?,
+        roleKind: String?,
+        managerId: String?
+    ) async throws -> [WorkerSpecialist]
+    func getSpecialist(specialistId: String, revisionsLimit: Int?) async throws -> SpecialistDetailResponse
+    func closeDirectChat(dispatchId: String, force: Bool) async throws -> DirectChatCloseResponse
+    func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard
+    func sendOperatorChat(
+        text: String,
+        target: OperatorChatTarget,
+        sessionId: String?,
+        messageId: String?,
+        language: String,
+        delivery: ChatDeliveryMode?
+    ) async throws -> ChatSendResponse
 
     func replyGate(
         taskId: String,
@@ -480,6 +512,58 @@ public extension LooperClientProtocol {
 
     func setLiveWorkerReview(_ request: SetLiveWorkerReviewRequest) async throws -> SetLiveWorkerReviewResponse {
         throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func listSpecialists(
+        scope: String? = "all",
+        projectId: String? = nil,
+        status: String? = "active",
+        roleKind: String? = nil,
+        managerId: String? = nil
+    ) async throws -> [WorkerSpecialist] {
+        []
+    }
+
+    func getSpecialist(
+        specialistId: String,
+        revisionsLimit: Int? = nil
+    ) async throws -> SpecialistDetailResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func closeDirectChat(
+        dispatchId: String,
+        force: Bool = false
+    ) async throws -> DirectChatCloseResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func sendOperatorChat(
+        text: String,
+        target: OperatorChatTarget,
+        sessionId: String? = nil,
+        messageId: String? = nil,
+        language: String = "zh",
+        delivery: ChatDeliveryMode? = nil
+    ) async throws -> ChatSendResponse {
+        switch target {
+        case .manager(let id):
+            return try await sendOperatorMessage(
+                text: text,
+                sessionId: sessionId,
+                managerId: id,
+                messageId: messageId,
+                attachments: [],
+                language: language,
+                delivery: delivery
+            )
+        case .liveWorker, .specialist:
+            throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+        }
     }
 }
 
@@ -1391,6 +1475,160 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         return try await execute(request, expecting: SetLiveWorkerReviewResponse.self)
     }
 
+    // MARK: - Resident Specialists, Direct Chat & Collaboration Scorecard
+
+    public func listSpecialists(
+        scope: String? = "all",
+        projectId: String? = nil,
+        status: String? = "active",
+        roleKind: String? = nil,
+        managerId: String? = nil
+    ) async throws -> [WorkerSpecialist] {
+        struct Payload: Encodable {
+            let scope: String?
+            let project_id: String?
+            let status: String?
+            let role_kind: String?
+            let manager_id: String?
+        }
+        func clean(_ raw: String?) -> String? {
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/specialists/list",
+            body: Payload(
+                scope: clean(scope),
+                project_id: clean(projectId),
+                status: clean(status),
+                role_kind: clean(roleKind),
+                manager_id: clean(managerId)
+            )
+        )
+        let response = try await execute(request, expecting: SpecialistsListResponse.self)
+        return response.specialists
+    }
+
+    public func getSpecialist(
+        specialistId: String,
+        revisionsLimit: Int? = nil
+    ) async throws -> SpecialistDetailResponse {
+        struct Payload: Encodable {
+            let specialist_id: String
+            let revisions_limit: Int?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/specialists/get",
+            body: Payload(
+                specialist_id: specialistId,
+                revisions_limit: revisionsLimit
+            )
+        )
+        return try await execute(request, expecting: SpecialistDetailResponse.self)
+    }
+
+    public func closeDirectChat(
+        dispatchId: String,
+        force: Bool = false
+    ) async throws -> DirectChatCloseResponse {
+        struct Payload: Encodable {
+            let dispatch_id: String
+            let force: Bool
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/specialists/direct_chat/close",
+            body: Payload(dispatch_id: dispatchId, force: force)
+        )
+        return try await execute(request, expecting: DirectChatCloseResponse.self)
+    }
+
+    public func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/metrics/task_collaboration",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: TaskCollaborationScorecard.self)
+    }
+
+    public func sendOperatorChat(
+        text: String,
+        target: OperatorChatTarget,
+        sessionId: String? = nil,
+        messageId: String? = nil,
+        language: String = "zh",
+        delivery: ChatDeliveryMode? = nil
+    ) async throws -> ChatSendResponse {
+        struct TargetPayload: Encodable {
+            let kind: String
+            let id: String?
+            let dispatch_id: String?
+            let specialist_id: String?
+            let project_id: String?
+        }
+        struct Payload: Encodable {
+            let text: String
+            let session_id: String?
+            let message_id: String?
+            let target: TargetPayload?
+            let language: String
+            let delivery: String?
+        }
+
+        let targetPayload: TargetPayload?
+        let effectiveSessionId: String?
+        switch target {
+        case .manager(let id):
+            let cleaned = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            targetPayload = (!cleaned.isEmpty && cleaned != "manager")
+                ? TargetPayload(kind: "manager", id: cleaned, dispatch_id: nil, specialist_id: nil, project_id: nil)
+                : nil
+            effectiveSessionId = sessionId
+        case .liveWorker(let dispatchId):
+            let cleaned = dispatchId.trimmingCharacters(in: .whitespacesAndNewlines)
+            targetPayload = TargetPayload(
+                kind: "live_worker",
+                id: nil,
+                dispatch_id: cleaned,
+                specialist_id: nil,
+                project_id: nil
+            )
+            effectiveSessionId = sessionId
+        case .specialist(let specialistId, let projectId):
+            let cleanedSpec = specialistId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            targetPayload = TargetPayload(
+                kind: "specialist",
+                id: nil,
+                dispatch_id: nil,
+                specialist_id: cleanedSpec,
+                project_id: cleanedProject.isEmpty ? nil : cleanedProject
+            )
+            effectiveSessionId = sessionId
+        }
+
+        let payload = Payload(
+            text: text,
+            session_id: effectiveSessionId,
+            message_id: messageId,
+            target: targetPayload,
+            language: language,
+            delivery: delivery?.rawValue
+        )
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/operator_chat/send",
+            body: payload
+        )
+        return try await execute(request, expecting: ChatSendResponse.self)
+    }
+
     private static func isNotFoundError(_ error: LooperAPIError) -> Bool {
         switch error {
         case .httpError(let statusCode, _):
@@ -1642,8 +1880,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     code: code,
                     message: message,
                     statusCode: http.statusCode,
-                    reason: envelope.error?.details?.reason,
-                    state: envelope.error?.details?.state
+                    details: envelope.error?.details
                 )
             default:
                 throw LooperAPIError.decodingError("Unexpected API envelope status '\(envelope.status)'.")
@@ -1772,8 +2009,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     code: errorDetail.code,
                     message: errorDetail.message,
                     statusCode: http.statusCode,
-                    reason: errorDetail.details?.reason,
-                    state: errorDetail.details?.state
+                    details: errorDetail.details
                 )
             }
             let rawText = String(data: data, encoding: .utf8) ?? ""
@@ -1826,14 +2062,27 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         message: String,
         statusCode: Int,
         reason: String? = nil,
-        state: String? = nil
+        state: String? = nil,
+        details: APIErrorDetails? = nil
     ) -> LooperAPIError {
-        let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedState = state?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedReason = (details?.reason ?? reason)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedState = (details?.state ?? state)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let primaryKey = (normalizedReason?.isEmpty == false) ? normalizedReason! : code
 
         func resolvedMessage(for key: String) -> String {
             message == key ? "" : message
+        }
+
+        if statusCode == 409 && normalizedReason == "worktree_dirty" {
+            return .worktreeDirty(
+                WorktreeDirtyConflict(
+                    branch: details?.branch ?? "",
+                    dirtyFiles: details?.dirtyFiles ?? [],
+                    unmergedCommits: details?.unmergedCommits ?? [],
+                    worktreePath: details?.worktreePath ?? "",
+                    message: message
+                )
+            )
         }
 
         if statusCode == 409 && (code == "conflict" || normalizedReason == "sha256_mismatch") {

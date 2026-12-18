@@ -554,6 +554,83 @@
         border-color: var(--chip-border);
         color: var(--accent);
       }
+      .lw-consensus-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        font-size: 10.5px;
+        font-weight: 600;
+        flex-shrink: 0;
+      }
+      .lw-consensus-badge.ok {
+        border-color: var(--ok-border);
+        color: var(--ok);
+      }
+      .lw-consensus-badge.warn {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+        color: var(--warn);
+      }
+      .lw-consensus-badge.working {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
+      .specialist-bar {
+        display: none;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        font-size: 11px;
+      }
+      .specialist-bar.visible {
+        display: flex;
+      }
+      .specialist-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--muted);
+        min-width: 0;
+        flex: 1;
+        overflow: hidden;
+      }
+      .specialist-tag {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 6px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--fg);
+        white-space: nowrap;
+      }
+      .specialist-tag.accent {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
+      .specialist-charter {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .specialist-controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
 
       /* Attached Chips */
       .chips {
@@ -874,6 +951,7 @@
       <div id="recent-box" class="recent-box" aria-label="Recent messages"></div>
 
       <div id="live-workers-bar" class="live-workers-bar" role="region" aria-label="Live workers"></div>
+      <div id="specialist-bar" class="specialist-bar" role="region" aria-label="Resident specialist"></div>
       <div id="lw-live-preview" class="lw-live-preview" aria-live="polite"></div>
 
       <div id="chips" class="chips" aria-label="Attached files"></div>
@@ -932,6 +1010,7 @@
       const thinkingBodyEl = document.getElementById("thinking-body");
       const toolBadgesEl = document.getElementById("tool-badges");
       const liveWorkersBarEl = document.getElementById("live-workers-bar");
+      const specialistBarEl = document.getElementById("specialist-bar");
       const lwLivePreviewEl = document.getElementById("lw-live-preview");
       const chipsEl = document.getElementById("chips");
       const inputEl = document.getElementById("prompt");
@@ -982,7 +1061,9 @@
       let liveWorkersTaskId = null;
       let liveWorkersSupported = false;
       let liveWorkersList = [];
+      let liveWorkersConsensus = null;
       let liveWorkersReviewEnabled = false;
+      let specialistDeliveryMode = "steer"; // "steer" | "queue"
       let selectedLiveWorkerSeat = null;
       let liveWorkersFetchSeq = 0;
       let liveWorkersReviewBusy = false;
@@ -1097,6 +1178,7 @@
         renderStreamMeta();
         renderRecentMessages(latestMessages);
         renderLiveWorkersBar();
+        renderSpecialistBar();
         renderLiveWorkerPreview();
         applyLiveWorkerInputMode();
         renderChips();
@@ -1133,6 +1215,9 @@
         }
         if (t.kind === "session") {
           return `session:${t.managerId || t.id || "manager"}:${t.sessionId || t.id}`;
+        }
+        if (t.kind === "specialist") {
+          return `specialist:${t.specialistId || t.id}`;
         }
         if (t.kind === "planner") return `planner:${t.taskId || t.id}`;
         return `manager:${t.id}`;
@@ -1177,6 +1262,16 @@
         if (t.kind === "planner") {
           return { kind: "planner", taskId: t.taskId };
         }
+        if (t.kind === "specialist") {
+          return {
+            kind: "specialist",
+            specialistId: t.specialistId || t.id,
+            ...(t.projectId ? { projectId: t.projectId } : {}),
+            ...(t.activeDirectChatSessionId || t.sessionId
+              ? { sessionId: t.activeDirectChatSessionId || t.sessionId }
+              : {}),
+          };
+        }
         return { kind: "manager", id: t.id };
       }
 
@@ -1186,6 +1281,7 @@
 
         const managers = targets.filter((t) => t.kind === "manager");
         const newSessions = targets.filter((t) => t.kind === "new-session");
+        const specialists = targets.filter((t) => t.kind === "specialist");
         const sessions = targets.filter((t) => t.kind === "session");
         const taskSessions = sessions.filter((s) => s.sessionKind === "task" || Boolean(s.taskId));
         const namedSessions = sessions.filter((s) => s.sessionKind !== "task" && !s.taskId);
@@ -1215,6 +1311,28 @@
             const opt = document.createElement("option");
             opt.value = targetKey(ns);
             opt.textContent = localizeTargetName(ns);
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (specialists.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = tx("常驻专岗", "Resident Specialists");
+          for (const sp of specialists) {
+            orderedTargets.push(sp);
+            const opt = document.createElement("option");
+            opt.value = targetKey(sp);
+            const scopeTag = sp.scope === "project" ? tx("项目", "Project") : tx("全局", "Global");
+            const activeTag =
+              typeof sp.activeDispatchCount === "number" && sp.activeDispatchCount > 0
+                ? tx(` · ${sp.activeDispatchCount} 运行中`, ` · ${sp.activeDispatchCount} active`)
+                : "";
+            const memTag =
+              typeof sp.memoryVersion === "number" && sp.memoryVersion > 0
+                ? ` · v${sp.memoryVersion}`
+                : "";
+            opt.textContent = `[${scopeTag}] ${sp.name}${memTag}${activeTag}`;
             group.appendChild(opt);
           }
           targetSelect.appendChild(group);
@@ -2119,7 +2237,7 @@
       function localizeWorkerState(worker) {
         const state = worker && worker.state ? worker.state : "idle";
         if (worker && worker.roleKind === "review") {
-          if (state === "working" || state === "idle") return tx("异步跟审", "Async Review");
+          if (state === "working" || state === "idle") return tx("同行质询", "Peer Critic");
         }
         switch (state) {
           case "working":
@@ -2139,8 +2257,106 @@
         }
       }
 
+      function renderSpecialistBar() {
+        specialistBarEl.textContent = "";
+        specialistBarEl.setAttribute("aria-label", tx("常驻专岗直聊", "Resident specialist direct chat"));
+        const target = getSelectedTarget();
+        if (!target || target.kind !== "specialist") {
+          specialistBarEl.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "specialist-meta";
+
+        const scopeTag = document.createElement("span");
+        scopeTag.className = "specialist-tag accent";
+        scopeTag.textContent = target.scope === "project" ? tx("项目常驻", "Project") : tx("全局常驻", "Global");
+        meta.appendChild(scopeTag);
+
+        if (target.roleKind === "review") {
+          const roleTag = document.createElement("span");
+          roleTag.className = "specialist-tag";
+          roleTag.textContent = tx("同行质询者", "Peer Critic");
+          meta.appendChild(roleTag);
+        }
+
+        if (typeof target.memoryVersion === "number" && target.memoryVersion > 0) {
+          const memTag = document.createElement("span");
+          memTag.className = "specialist-tag";
+          memTag.textContent = tx(`记忆 v${target.memoryVersion}`, `Memory v${target.memoryVersion}`);
+          meta.appendChild(memTag);
+        }
+
+        if (target.charter) {
+          const charterEl = document.createElement("span");
+          charterEl.className = "specialist-charter";
+          charterEl.textContent = target.charter;
+          charterEl.title = target.charter;
+          meta.appendChild(charterEl);
+        }
+        specialistBarEl.appendChild(meta);
+
+        const controls = document.createElement("div");
+        controls.className = "specialist-controls";
+
+        const deliveryBtn = document.createElement("button");
+        deliveryBtn.id = "btn-specialist-delivery";
+        deliveryBtn.type = "button";
+        deliveryBtn.className = "sm" + (specialistDeliveryMode === "steer" ? " toggle-active" : "");
+        deliveryBtn.textContent =
+          specialistDeliveryMode === "steer" ? tx("直连: 转向", "Mode: Steer") : tx("直连: 排队", "Mode: Queue");
+        deliveryBtn.title =
+          specialistDeliveryMode === "steer"
+            ? tx("当前为柔顺转向模式，点击切换为排队", "Steer mode active; click to switch to queue")
+            : tx("当前为排队模式，点击切换为柔顺转向", "Queue mode active; click to switch to steer");
+        deliveryBtn.addEventListener("click", () => {
+          specialistDeliveryMode = specialistDeliveryMode === "steer" ? "queue" : "steer";
+          renderSpecialistBar();
+          applyLiveWorkerInputMode();
+          inputEl.focus();
+        });
+        controls.appendChild(deliveryBtn);
+
+        const popoutBtn = document.createElement("button");
+        popoutBtn.id = "btn-specialist-popout";
+        popoutBtn.type = "button";
+        popoutBtn.className = "sm";
+        popoutBtn.textContent = tx("独立窗口", "Pop Out");
+        popoutBtn.title = tx("在独立工作台窗口打开该专岗直聊", "Open dedicated pop-out window for this specialist");
+        popoutBtn.addEventListener("click", () => {
+          const sid = target.specialistId || target.id;
+          const params = new URLSearchParams();
+          params.set("specialist", sid);
+          if (target.projectId) {
+            params.set("project", target.projectId);
+          }
+          const routeHash = `#work?${params.toString()}`;
+          if (typeof api.openPopoutRoute === "function") {
+            void api
+              .openPopoutRoute({
+                routeHash,
+                key: `specialist:${sid}`,
+                title: `${target.name} · Looper`,
+              })
+              .then(() => api.closeQuickAsk())
+              .catch(() => {});
+          } else {
+            void api.openMainRoute(routeHash);
+            void api.closeQuickAsk();
+          }
+        });
+        controls.appendChild(popoutBtn);
+
+        specialistBarEl.appendChild(controls);
+        specialistBarEl.classList.add("visible");
+        scheduleResize();
+      }
+
       function applyLiveWorkerInputMode() {
         const seat = selectedLiveWorkerSeat;
+        const selectedTarget = getSelectedTarget();
         if (seat && liveWorkersTaskId && liveWorkersSupported) {
           btnInterrupt.style.display = "inline-flex";
           btnInterrupt.textContent = tx("⚡ 打断转向", "⚡ Interrupt");
@@ -2156,6 +2372,18 @@
           inputEl.placeholder = tx(
             `直连 ${seat}：输入指令按 ↵ 柔顺转向，或点击「⚡ 打断转向」（再次点击工位取消直连）`,
             `Direct to ${seat}: press ↵ to steer or click ⚡ Interrupt (click seat again to exit)`,
+          );
+        } else if (selectedTarget && selectedTarget.kind === "specialist") {
+          btnInterrupt.style.display = "none";
+          btnSend.textContent =
+            specialistDeliveryMode === "steer" ? tx("直连转向", "Steer") : tx("排队发送", "Queue");
+          btnSend.title = tx(
+            `直连专岗 ${selectedTarget.name} (${specialistDeliveryMode})`,
+            `Direct message specialist ${selectedTarget.name} (${specialistDeliveryMode})`,
+          );
+          inputEl.placeholder = tx(
+            `直连常驻专岗 ${selectedTarget.name}…（↵ 发送 · ⌥↵ 实时流式守候 · ⌘↵ 窗口打开）`,
+            `Direct chat with ${selectedTarget.name}… (↵ send · ⌥↵ live stream · ⌘↵ open window)`,
           );
         } else {
           btnInterrupt.style.display = "none";
@@ -2173,6 +2401,7 @@
         liveWorkersTaskId = null;
         liveWorkersSupported = false;
         liveWorkersList = [];
+        liveWorkersConsensus = null;
         liveWorkersReviewEnabled = false;
         selectedLiveWorkerSeat = null;
         liveWorkersReviewBusy = false;
@@ -2416,6 +2645,38 @@
           liveWorkersBarEl.appendChild(pill);
         }
 
+        if (liveWorkersConsensus) {
+          const openConcerns = Array.isArray(liveWorkersConsensus.openConcerns)
+            ? liveWorkersConsensus.openConcerns
+            : [];
+          const workingSeats = Array.isArray(liveWorkersConsensus.workingSeats)
+            ? liveWorkersConsensus.workingSeats
+            : [];
+          if (openConcerns.length > 0) {
+            const badge = document.createElement("span");
+            badge.className = "lw-consensus-badge warn";
+            badge.textContent = tx(
+              `⚠ ${openConcerns.length} 条同行质询`,
+              `⚠ ${openConcerns.length} peer ${openConcerns.length === 1 ? "concern" : "concerns"}`,
+            );
+            badge.title = openConcerns
+              .slice(0, 4)
+              .map((c) => `${c.from || "peer"} → ${(c.to || []).join(",")}: ${c.bodyPreview || ""}`)
+              .join("\n");
+            liveWorkersBarEl.appendChild(badge);
+          } else if (liveWorkersConsensus.ready) {
+            const badge = document.createElement("span");
+            badge.className = "lw-consensus-badge ok";
+            badge.textContent = tx("✓ 全员共识", "✓ Consensus Ready");
+            liveWorkersBarEl.appendChild(badge);
+          } else if (workingSeats.length > 0) {
+            const badge = document.createElement("span");
+            badge.className = "lw-consensus-badge working";
+            badge.textContent = tx(`${workingSeats.length} 席位协同中`, `${workingSeats.length} working`);
+            liveWorkersBarEl.appendChild(badge);
+          }
+        }
+
         const reviewBtn = document.createElement("button");
         reviewBtn.id = "btn-review-toggle";
         reviewBtn.type = "button";
@@ -2456,16 +2717,19 @@
           if (res && res.ok && res.supported) {
             liveWorkersSupported = true;
             liveWorkersList = Array.isArray(res.workers) ? res.workers : [];
+            liveWorkersConsensus = res.consensus || null;
             liveWorkersReviewEnabled = Boolean(res.reviewEnabled);
           } else {
             liveWorkersSupported = false;
             liveWorkersList = [];
+            liveWorkersConsensus = null;
             selectedLiveWorkerSeat = null;
           }
         } catch {
           if (seq !== liveWorkersFetchSeq) return;
           liveWorkersSupported = false;
           liveWorkersList = [];
+          liveWorkersConsensus = null;
           selectedLiveWorkerSeat = null;
         }
         renderLiveWorkersBar();
@@ -2511,8 +2775,15 @@
 
       async function loadRecentForCurrentTarget() {
         const target = getSelectedTarget();
-        currentSessionId = target.kind === "session" ? target.sessionId || null : null;
+        currentSessionId =
+          target.kind === "session"
+            ? target.sessionId || null
+            : target.kind === "specialist"
+              ? target.activeDirectChatSessionId || target.sessionId || null
+              : null;
         recentBox.classList.remove("reply-ready");
+        renderSpecialistBar();
+        applyLiveWorkerInputMode();
         const activeTaskId = getActiveTaskIdForTarget(target);
         if (activeTaskId) {
           void loadLiveWorkersForTask(activeTaskId);
@@ -2713,6 +2984,7 @@
             text,
             target: toTargetRef(target),
             sessionId: targetSessionId,
+            delivery: target.kind === "specialist" ? specialistDeliveryMode : undefined,
             attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
             openMainAfter: openAfter,
           });

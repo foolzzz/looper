@@ -37,6 +37,21 @@ export interface LiveWorkerSeatItem {
   lastSummary: string | null;
 }
 
+export interface LiveWorkerConsensusConcern {
+  threadId: number;
+  messageId: number;
+  from: string;
+  to: string[];
+  bodyPreview: string;
+}
+
+export interface LiveWorkerConsensus {
+  ready: boolean;
+  agreedSeats: string[];
+  workingSeats: string[];
+  openConcerns: LiveWorkerConsensusConcern[];
+}
+
 export interface LiveWorkersListResult {
   supported: boolean;
   taskId: string;
@@ -45,7 +60,97 @@ export interface LiveWorkersListResult {
   reviewEnabled: boolean;
   globalReviewEnabled: boolean;
   taskReviewOverride: boolean | null;
+  consensus?: LiveWorkerConsensus;
   workers: LiveWorkerSeatItem[];
+}
+
+export type ResidentSpecialistScope = "global" | "project";
+
+export interface ResidentSpecialistItem {
+  id: string;
+  scope: ResidentSpecialistScope;
+  projectId: string | null;
+  slug: string;
+  displayName: string;
+  roleKind: LiveWorkerRoleKind;
+  roleKey: string;
+  charter: string;
+  ownedPaths: string[];
+  status: "active" | "archived";
+  directChatEnabled: boolean;
+  memoryVersion: number | null;
+  memoryUpdatedAt: string | null;
+  hasPendingDraft: boolean;
+  activeDispatchCount: number;
+  activeDirectChatDispatchId: string | null;
+  activeDirectChatSessionId: string | null;
+}
+
+export interface ResidentSpecialistsListResult {
+  supported: boolean;
+  specialists: ResidentSpecialistItem[];
+}
+
+export interface WorktreeDirtyConflictDetails {
+  reason: "worktree_dirty";
+  branch: string;
+  dirtyFiles: string[];
+  unmergedCommits: string[];
+  worktreePath: string;
+}
+
+export type CloseDirectChatResult =
+  | {
+      ok: true;
+      dispatchId: string;
+      state: string;
+      worktreeRemoved: boolean;
+    }
+  | {
+      ok: false;
+      conflict: WorktreeDirtyConflictDetails;
+      message: string;
+    };
+
+export interface TaskCollaborationScorecard {
+  taskId: string;
+  coordinatorMode: string;
+  status: string;
+  deliverySpeed: {
+    endToEndWallClockMs: number;
+    activeWallClockMs: number;
+    firstWorkerQueueMs: number | null;
+    effectiveConcurrencyRatio: number;
+  };
+  collaborationAutonomy: {
+    roomMessageCount: number;
+    peerMessageCount: number;
+    peerResolutionRate: number | null;
+    circuitBreakCount: number;
+    ignoredMentionRate: number;
+    consensusReady: boolean | null;
+    openConcernsCount: number;
+    humanInterventions: number;
+  };
+  quality: {
+    firstPassRate: number | null;
+    totalFastFixRounds: number;
+    reviewRejections: number;
+    hasAlerts: boolean;
+  };
+  costEfficiency: {
+    coordinationTaxPct: number;
+    totalCostUsd: number;
+    wastedWorkPct: number;
+    promptCacheHitRate: number;
+  };
+  hasAlerts: boolean;
+}
+
+export interface ConsensusBadgePresentation {
+  tone: "ok" | "warn" | "working";
+  label: string;
+  openConcernsCount: number;
 }
 
 export interface LiveWorkerSendResult {
@@ -324,6 +429,18 @@ export async function fetchLiveWorkers(
       review_enabled?: boolean;
       global_review_enabled?: boolean;
       task_review_override?: boolean | null;
+      consensus?: {
+        ready?: boolean;
+        agreed_seats?: unknown[];
+        working_seats?: unknown[];
+        open_concerns?: Array<{
+          thread_id?: unknown;
+          message_id?: unknown;
+          from?: unknown;
+          to?: unknown[];
+          body_preview?: unknown;
+        }>;
+      } | null;
       workers?: Array<{
         dispatch_id?: string;
         task_id?: string;
@@ -375,6 +492,37 @@ export async function fetchLiveWorkers(
     });
   }
 
+  const rawConsensus = parsed.result.consensus;
+  let consensus: LiveWorkerConsensus | undefined;
+  if (rawConsensus && typeof rawConsensus === "object") {
+    const agreedSeats = Array.isArray(rawConsensus.agreed_seats)
+      ? rawConsensus.agreed_seats.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
+    const workingSeats = Array.isArray(rawConsensus.working_seats)
+      ? rawConsensus.working_seats.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
+    const openConcerns: LiveWorkerConsensusConcern[] = [];
+    if (Array.isArray(rawConsensus.open_concerns)) {
+      for (const item of rawConsensus.open_concerns) {
+        if (!item || typeof item !== "object") continue;
+        const threadId = toNonNegativeInt(item.thread_id);
+        const messageId = toNonNegativeInt(item.message_id);
+        const from = typeof item.from === "string" ? item.from.trim() : "";
+        const to = Array.isArray(item.to)
+          ? item.to.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+          : [];
+        const bodyPreview = typeof item.body_preview === "string" ? item.body_preview.trim() : "";
+        openConcerns.push({ threadId, messageId, from, to, bodyPreview });
+      }
+    }
+    consensus = {
+      ready: Boolean(rawConsensus.ready),
+      agreedSeats,
+      workingSeats,
+      openConcerns,
+    };
+  }
+
   return {
     supported: true,
     taskId:
@@ -392,6 +540,7 @@ export async function fetchLiveWorkers(
       typeof parsed.result.task_review_override === "boolean"
         ? parsed.result.task_review_override
         : null,
+    ...(consensus ? { consensus } : {}),
     workers,
   };
 }
@@ -553,5 +702,363 @@ export async function setLiveWorkersReview(
       typeof parsed.result.reviewer_dispatch_id === "string"
         ? parsed.result.reviewer_dispatch_id
         : null,
+  };
+}
+
+/**
+ * Format a compact consensus / peer-critic status badge for Quick Ask, popouts, and tray tooltips.
+ */
+export function formatConsensusSummaryBadge(
+  consensus: LiveWorkerConsensus | null | undefined,
+  locale: "zh" | "en" = "en",
+): ConsensusBadgePresentation | null {
+  if (!consensus) return null;
+  const isZh = locale === "zh";
+  const openCount = consensus.openConcerns.length;
+  if (openCount > 0) {
+    return {
+      tone: "warn",
+      label: isZh
+        ? `⚠ ${openCount} 条同行质询`
+        : `⚠ ${openCount} peer ${openCount === 1 ? "concern" : "concerns"}`,
+      openConcernsCount: openCount,
+    };
+  }
+  if (consensus.ready) {
+    return {
+      tone: "ok",
+      label: isZh ? "✓ 全员共识" : "✓ Consensus Ready",
+      openConcernsCount: 0,
+    };
+  }
+  if (consensus.workingSeats.length > 0) {
+    const count = consensus.workingSeats.length;
+    return {
+      tone: "working",
+      label: isZh
+        ? `${count} 席位协同中`
+        : `${count} ${count === 1 ? "seat" : "seats"} working`,
+      openConcernsCount: 0,
+    };
+  }
+  return null;
+}
+
+/**
+ * Lazily list Resident Specialists via `POST /api/v1/specialists/list`.
+ * Strictly obeys the closed server schema (`scope`, `project_id`, `status`, `role_kind`, `manager_id`)
+ * and degrades cleanly on 404 against older Looper hosts.
+ */
+export async function fetchResidentSpecialists(
+  params: ServerAuthParams & {
+    scope?: "global" | "project" | "all";
+    projectId?: string;
+    status?: "active" | "archived" | "all";
+    roleKind?: LiveWorkerRoleKind;
+    managerId?: string;
+  },
+): Promise<ResidentSpecialistsListResult> {
+  const payload: Record<string, string> = {};
+  payload.scope = params.scope ?? "all";
+  payload.status = params.status ?? "active";
+  if (typeof params.projectId === "string" && params.projectId.trim()) {
+    payload.project_id = params.projectId.trim();
+  }
+  if (params.roleKind === "work" || params.roleKind === "review") {
+    payload.role_kind = params.roleKind;
+  }
+  if (typeof params.managerId === "string" && params.managerId.trim()) {
+    payload.manager_id = params.managerId.trim();
+  }
+
+  const origin = new URL(params.baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/specialists/list`,
+    method: "POST",
+    headers: buildJsonAuthHeaders(params.bearerToken, params.cookieHeader),
+    body: JSON.stringify(payload),
+    timeoutMs: params.timeoutMs ?? 4000,
+    pinnedSha256: params.pinnedSha256,
+  });
+
+  if (res.statusCode === 404) {
+    return { supported: false, specialists: [] };
+  }
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Failed to fetch resident specialists (HTTP ${res.statusCode})`);
+  }
+
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    error?: { message?: string };
+    result?: {
+      specialists?: Array<{
+        id?: unknown;
+        scope?: unknown;
+        project_id?: unknown;
+        slug?: unknown;
+        display_name?: unknown;
+        role_kind?: unknown;
+        role_key?: unknown;
+        charter?: unknown;
+        owned_paths?: unknown[];
+        status?: unknown;
+        archived_at?: unknown;
+        direct_chat_enabled?: unknown;
+        memory_version?: unknown;
+        memory_updated_at?: unknown;
+        has_pending_draft?: unknown;
+        active_dispatch_count?: unknown;
+        active_direct_chat_dispatch_id?: unknown;
+        active_direct_chat_session_id?: unknown;
+      }>;
+    };
+  };
+
+  if (parsed.status !== "ok" || !parsed.result) {
+    throw new Error(parsed.error?.message || "Server rejected resident specialists list request");
+  }
+
+  const rawList = Array.isArray(parsed.result.specialists) ? parsed.result.specialists : [];
+  const specialists: ResidentSpecialistItem[] = [];
+  for (const row of rawList) {
+    if (!row || typeof row !== "object") continue;
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    const slug = typeof row.slug === "string" && row.slug.trim() ? row.slug.trim() : id;
+    const displayName =
+      typeof row.display_name === "string" && row.display_name.trim()
+        ? row.display_name.trim()
+        : slug;
+    const isArchived =
+      row.status === "archived" ||
+      (typeof row.archived_at === "string" && row.archived_at.trim().length > 0);
+    specialists.push({
+      id,
+      scope: row.scope === "project" ? "project" : "global",
+      projectId: typeof row.project_id === "string" && row.project_id.trim() ? row.project_id.trim() : null,
+      slug,
+      displayName,
+      roleKind: normalizeWorkerRoleKind(row.role_kind),
+      roleKey: typeof row.role_key === "string" ? row.role_key.trim() : "",
+      charter: typeof row.charter === "string" ? row.charter : "",
+      ownedPaths: Array.isArray(row.owned_paths)
+        ? row.owned_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : [],
+      status: isArchived ? "archived" : "active",
+      directChatEnabled: row.direct_chat_enabled !== false,
+      memoryVersion:
+        typeof row.memory_version === "number" && Number.isFinite(row.memory_version)
+          ? Math.floor(row.memory_version)
+          : null,
+      memoryUpdatedAt:
+        typeof row.memory_updated_at === "string" && row.memory_updated_at.trim()
+          ? row.memory_updated_at.trim()
+          : null,
+      hasPendingDraft: Boolean(row.has_pending_draft),
+      activeDispatchCount: toNonNegativeInt(row.active_dispatch_count),
+      activeDirectChatDispatchId:
+        typeof row.active_direct_chat_dispatch_id === "string" && row.active_direct_chat_dispatch_id.trim()
+          ? row.active_direct_chat_dispatch_id.trim()
+          : null,
+      activeDirectChatSessionId:
+        typeof row.active_direct_chat_session_id === "string" && row.active_direct_chat_session_id.trim()
+          ? row.active_direct_chat_session_id.trim()
+          : null,
+    });
+  }
+
+  return { supported: true, specialists };
+}
+
+/**
+ * Close a specialist direct-chat dispatch safely via `POST /api/v1/specialists/direct_chat/close`.
+ * On HTTP 409 with `reason === "worktree_dirty"`, returns structured dirty files/commits so callers
+ * can prompt for explicit confirmation before passing `force: true`.
+ */
+export async function closeSpecialistDirectChat(
+  params: ServerAuthParams & { dispatchId: string; force?: boolean },
+): Promise<CloseDirectChatResult> {
+  const dispatchId = typeof params.dispatchId === "string" ? params.dispatchId.trim() : "";
+  if (!dispatchId) {
+    throw new Error("Specialist direct-chat dispatchId must not be empty");
+  }
+  const payload: Record<string, unknown> = { dispatch_id: dispatchId };
+  if (typeof params.force === "boolean") {
+    payload.force = params.force;
+  }
+
+  const origin = new URL(params.baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/specialists/direct_chat/close`,
+    method: "POST",
+    headers: buildJsonAuthHeaders(params.bearerToken, params.cookieHeader),
+    body: JSON.stringify(payload),
+    timeoutMs: params.timeoutMs ?? 8000,
+    pinnedSha256: params.pinnedSha256,
+  });
+
+  if (res.statusCode === 409) {
+    try {
+      const parsedErr = JSON.parse(res.body) as {
+        error?: {
+          message?: string;
+          details?: {
+            reason?: string;
+            branch?: string;
+            dirty_files?: unknown[];
+            unmerged_commits?: unknown[];
+            worktree_path?: string;
+          };
+        };
+      };
+      const details = parsedErr.error?.details;
+      if (details?.reason === "worktree_dirty") {
+        return {
+          ok: false,
+          message: parsedErr.error?.message || "Direct-chat worktree has uncommitted changes.",
+          conflict: {
+            reason: "worktree_dirty",
+            branch: typeof details.branch === "string" ? details.branch : "",
+            dirtyFiles: Array.isArray(details.dirty_files)
+              ? details.dirty_files.filter((f): f is string => typeof f === "string")
+              : [],
+            unmergedCommits: Array.isArray(details.unmerged_commits)
+              ? details.unmerged_commits.filter((c): c is string => typeof c === "string")
+              : [],
+            worktreePath: typeof details.worktree_path === "string" ? details.worktree_path : "",
+          },
+        };
+      }
+    } catch {
+      // Fall through to generic error below
+    }
+  }
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Close direct chat failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    error?: { message?: string };
+    result?: { dispatch_id?: string; state?: string; worktree_removed?: boolean };
+  };
+  if (parsed.status !== "ok" || !parsed.result) {
+    throw new Error(parsed.error?.message || "Server rejected close direct chat request");
+  }
+  return {
+    ok: true,
+    dispatchId: typeof parsed.result.dispatch_id === "string" ? parsed.result.dispatch_id : dispatchId,
+    state: typeof parsed.result.state === "string" ? parsed.result.state : "released",
+    worktreeRemoved: Boolean(parsed.result.worktree_removed),
+  };
+}
+
+/**
+ * Fetch 4-dimension collaboration scorecard for a task via `POST /api/v1/metrics/task_collaboration`.
+ * Returns `null` on 404 against older servers.
+ */
+export async function fetchTaskCollaboration(
+  params: ServerAuthParams & { taskId: string },
+): Promise<TaskCollaborationScorecard | null> {
+  const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+  if (!taskId) return null;
+
+  const origin = new URL(params.baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/metrics/task_collaboration`,
+    method: "POST",
+    headers: buildJsonAuthHeaders(params.bearerToken, params.cookieHeader),
+    body: JSON.stringify({ task_id: taskId }),
+    timeoutMs: params.timeoutMs ?? 4000,
+    pinnedSha256: params.pinnedSha256,
+  });
+
+  if (res.statusCode === 404) {
+    return null;
+  }
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Failed to fetch task collaboration metrics (HTTP ${res.statusCode})`);
+  }
+
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    error?: { message?: string };
+    result?: {
+      task_id?: string;
+      coordinator_mode?: string;
+      status?: string;
+      delivery_speed?: Record<string, unknown>;
+      collaboration_autonomy?: Record<string, unknown>;
+      quality?: Record<string, unknown>;
+      cost_efficiency?: Record<string, unknown>;
+    };
+  };
+  if (parsed.status !== "ok" || !parsed.result) {
+    throw new Error(parsed.error?.message || "Server rejected task collaboration metrics request");
+  }
+
+  const r = parsed.result;
+  const ds = (r.delivery_speed && typeof r.delivery_speed === "object" ? r.delivery_speed : {}) as Record<string, unknown>;
+  const ca = (r.collaboration_autonomy && typeof r.collaboration_autonomy === "object" ? r.collaboration_autonomy : {}) as Record<string, unknown>;
+  const q = (r.quality && typeof r.quality === "object" ? r.quality : {}) as Record<string, unknown>;
+  const ce = (r.cost_efficiency && typeof r.cost_efficiency === "object" ? r.cost_efficiency : {}) as Record<string, unknown>;
+
+  const cs = (ca.consensus_status && typeof ca.consensus_status === "object"
+    ? ca.consensus_status
+    : null) as Record<string, unknown> | null;
+
+  const circuitBreakCount = toNonNegativeInt(ca.circuit_break_count);
+  const ignoredMentionRate = toFiniteRatio(ca.ignored_mention_rate);
+  const reviewRejections = toNonNegativeInt(q.review_rejections);
+  const hasAlerts =
+    Boolean(q.has_alerts) ||
+    circuitBreakCount > 0 ||
+    ignoredMentionRate > 0 ||
+    reviewRejections > 0;
+
+  return {
+    taskId: typeof r.task_id === "string" && r.task_id.trim() ? r.task_id.trim() : taskId,
+    coordinatorMode: typeof r.coordinator_mode === "string" ? r.coordinator_mode : "planner",
+    status: typeof r.status === "string" ? r.status : "",
+    deliverySpeed: {
+      endToEndWallClockMs: toNonNegativeInt(ds.end_to_end_wall_clock_ms),
+      activeWallClockMs: toNonNegativeInt(ds.active_wall_clock_ms),
+      firstWorkerQueueMs:
+        typeof ds.first_worker_queue_ms === "number" && Number.isFinite(ds.first_worker_queue_ms)
+          ? Math.max(0, Math.floor(ds.first_worker_queue_ms))
+          : null,
+      effectiveConcurrencyRatio: toFiniteRatio(ds.effective_concurrency_ratio),
+    },
+    collaborationAutonomy: {
+      roomMessageCount: toNonNegativeInt(ca.room_message_count),
+      peerMessageCount: toNonNegativeInt(ca.peer_message_count),
+      peerResolutionRate:
+        typeof ca.peer_resolution_rate === "number" && Number.isFinite(ca.peer_resolution_rate)
+          ? ca.peer_resolution_rate
+          : null,
+      circuitBreakCount,
+      ignoredMentionRate,
+      consensusReady: typeof cs?.ready === "boolean" ? cs.ready : null,
+      openConcernsCount: toNonNegativeInt(cs?.open_concerns_count),
+      humanInterventions: toNonNegativeInt(ca.human_interventions),
+    },
+    quality: {
+      firstPassRate:
+        typeof q.first_pass_rate === "number" && Number.isFinite(q.first_pass_rate)
+          ? q.first_pass_rate
+          : null,
+      totalFastFixRounds: toNonNegativeInt(q.total_fast_fix_rounds),
+      reviewRejections,
+      hasAlerts,
+    },
+    costEfficiency: {
+      coordinationTaxPct: toFiniteRatio(ce.coordination_tax_pct),
+      totalCostUsd: toFiniteRatio(ce.total_cost_usd),
+      wastedWorkPct: toFiniteRatio(ce.wasted_work_pct),
+      promptCacheHitRate: toFiniteRatio(ce.prompt_cache_hit_rate),
+    },
+    hasAlerts,
   };
 }
