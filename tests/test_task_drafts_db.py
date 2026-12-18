@@ -483,6 +483,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "eval_flywheel.capture", "eval_flywheel.list", "eval_flywheel.run_smoke",
         "no_progress.evaluate",
         "smart_routing.get", "smart_routing.preview", "smart_routing.update",
+        # Live Digital Employee coordinator & duplex LiveWorkerPool: operator-only; coordinator tools are dynamically mounted.
+        "live_workers.list", "live_workers.read", "live_workers.start",
+        "live_workers.send", "live_workers.stop", "live_workers.set_review",
         # Multi-Repo Workspace Groups (W14-B): operator-only companion repo config, atomic worktrees, status & cleanup; no Manager tool.
         "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
         "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees",
@@ -508,5 +511,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
             return replacements.get(str(value), str(value))
         assert _canonical(normalize(result)) == _canonical(frozen["create_result"])
         assert row.pop("delivery") is None
+        assert row.pop("coordinator_mode") == "planner"
+        assert row.pop("coordinator_session_key") is None
+        assert row.pop("review_enabled") is None
         assert _canonical(normalize(row)) == _canonical(frozen["create_row"])
     run_db(check, monkeypatch)

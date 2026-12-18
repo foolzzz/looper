@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 import textwrap
 from dataclasses import replace
@@ -24,13 +25,22 @@ from looper.agents.ops import delegate as ops_delegate
 from looper.agents.ops.room import RoomOps
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform
 from looper.agents.room import MemberKind, RoomService, Seat
+from looper.agents.runtimes import ADAPTERS
 from looper.agents.runtimes.acp_resident import AcpResidentSession, AcpResidentSpec
 from looper.agents.runtimes.agy import parse_resident_command as parse_agy_resident
 from looper.agents.runtimes.channel import DeliveryResult
 from looper.agents.runtimes.codex_steer import CodexAppServerSession
-from looper.agents.runtimes.live_session import LiveTurnResult
+from looper.agents.runtimes.live_session import LiveTurnResult, ResidentFallbackLiveSession, build_live_session
 from looper.agents.session_routing import SessionKind, parse_key_text, task_key
-from looper.db import connection, live_workers as db_live_workers, managers as db_managers, projects as db_projects, tasks as db_tasks
+from looper.db import (
+    connection,
+    live_workers as db_live_workers,
+    managers as db_managers,
+    projects as db_projects,
+    room as db_room,
+    task_archive as db_task_archive,
+    tasks as db_tasks,
+)
 from looper.db.migrations import live_employee_coordinator as migration_2760
 from tests.db_support import DSN, fresh_connection, run_db
 from tests.test_api_v1_auth import _bearer, _send, _serving
@@ -126,6 +136,18 @@ async def _wait_for_state(dispatch_id: str, expected: str | set[str], *, timeout
     raise AssertionError(f"dispatch {dispatch_id} did not reach {wanted}; last={await db_live_workers.get_dispatch(dispatch_id)}")
 
 
+def _init_git_repo(repo_dir: Path) -> Path:
+    """Create a real minimal git repository with one commit for worktree tests."""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo_dir)], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test User"], check=True)
+    (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "initial"], check=True)
+    return repo_dir
+
+
 # --- 1. Migration 2760 apply & rollback ---
 
 
@@ -157,35 +179,104 @@ def test_migration_2760_apply_idempotent_and_rollback():
 
 def test_task_session_routing_and_dynamic_tool_mounting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     async def check(pool):
-        # Fail-closed text parsing
+        # Fail-closed text parsing & path-traversal rejection in TASK_THREAD
         with pytest.raises(ValueError, match="never parsed"):
             parse_key_text("task:web:task-abc")
+        for bad_tid in (".", "..", ".hidden", "../escape", "a/b"):
+            with pytest.raises(ValueError):
+                task_key(bad_tid)
+
+        proj = await db_projects.create_project(name="route-proj", work_dir=str(tmp_path))
+        async with pool.acquire() as conn:
+            await db_managers.insert_manager(
+                {
+                    "id": "manager-other",
+                    "name": "Other Lead",
+                    "description": "Other employee",
+                    "system_prompt": "Other prompt",
+                    "tools": "all",
+                    "task_scope": "all",
+                    "task_policy": "free",
+                    "enabled": True,
+                },
+                conn=conn,
+            )
+        # Seed owned employee task, planner task, and another employee's task
+        owned_tid = "task-owned-1"
+        await db_tasks.create_task(
+            task_id=owned_tid,
+            project_id=proj["id"],
+            requirement="Owned employee task",
+            work_dir=str(tmp_path),
+            title="Owned employee task",
+            manager_id="manager",
+        )
+        await db_live_workers.set_task_coordinator(
+            owned_tid,
+            coordinator_mode="employee",
+            coordinator_session_key=f"task:web:{owned_tid}",
+        )
+        planner_tid = "task-planner-1"
+        await db_tasks.create_task(
+            task_id=planner_tid,
+            project_id=proj["id"],
+            requirement="Planner task",
+            work_dir=str(tmp_path),
+            title="Planner task",
+            manager_id="manager",
+        )
+        other_tid = "task-other-1"
+        await db_tasks.create_task(
+            task_id=other_tid,
+            project_id=proj["id"],
+            requirement="Other employee task",
+            work_dir=str(tmp_path),
+            title="Other employee task",
+            manager_id="manager-other",
+        )
+        await db_live_workers.set_task_coordinator(
+            other_tid,
+            coordinator_mode="employee",
+            coordinator_session_key=f"task:web:{other_tid}",
+        )
 
         mgr = _manager(tmp_path, monkeypatch)
         ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:1")
         mgr.ops = ops
 
         # Unbound task key fails closed to non-main
-        assert ops.route_of("task:web:task-abc").kind is SessionKind.DM
+        assert ops.route_of(f"task:web:{owned_tid}").kind is SessionKind.DM
 
-        # SessionRouter.target routes target_session_key directly to task:web:<task_id>
+        # Non-existent, planner-mode, and foreign-owned task sessions are refused by _task_session!
+        for rejected_tid in ("does-not-exist", planner_tid, other_tid):
+            bad_env = MessageEnvelope.create(
+                source=channel_address("web", "channel-web"),
+                target=manager_address("manager"),
+                message_type=MessageType.USER_MESSAGE,
+                payload={"text": "Unauthorized task route"},
+                metadata={"target_session_key": f"task:web:{rejected_tid}"},
+            )
+            assert await mgr._router._task_session(bad_env) is None
+            assert ops.route_of(f"task:web:{rejected_tid}").kind is SessionKind.DM
+
+        # SessionRouter.target routes owned employee target_session_key directly to task:web:<task_id>
         env = MessageEnvelope.create(
             source=channel_address("web", "channel-web"),
             target=manager_address("manager"),
             message_type=MessageType.USER_MESSAGE,
             payload={"text": "Coordinate workers"},
-            metadata={"target_session_key": "task:web:task-abc"},
+            metadata={"target_session_key": f"task:web:{owned_tid}"},
         )
         sess = await mgr._router.target(env)
-        assert sess is not None and sess.key == "task:web:task-abc"
-        assert sess.route == task_key("task-abc")
-        assert ops.route_of("task:web:task-abc") == task_key("task-abc")
+        assert sess is not None and sess.key == f"task:web:{owned_tid}"
+        assert sess.route == task_key(owned_tid)
+        assert ops.route_of(f"task:web:{owned_tid}") == task_key(owned_tid)
 
         # Static MANAGER_TOOLS unchanged; baseline off mounts none on main; task session mounts all 6!
         assert "looper_worker_start" not in {t.name for t in MANAGER_TOOLS}
         main_scope = await ops._with_live_worker_tools(await ops.current_scope(), session_key="main")
         assert "looper_worker_start" not in main_scope.tools
-        task_scope = await ops._with_live_worker_tools(await ops.current_scope(), session_key="task:web:task-abc")
+        task_scope = await ops._with_live_worker_tools(await ops.current_scope(), session_key=f"task:web:{owned_tid}")
         assert {
             "looper_worker_start",
             "looper_worker_send",
@@ -203,7 +294,8 @@ def test_task_session_routing_and_dynamic_tool_mounting(tmp_path: Path, monkeypa
 
 def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     async def check(pool):
-        proj = await db_projects.create_project(name="live-proj", work_dir=str(tmp_path))
+        repo_dir = _init_git_repo(tmp_path / "repo")
+        proj = await db_projects.create_project(name="live-proj", work_dir=str(repo_dir))
         proj_id = proj["id"]
         sessions: list[_FakeLiveSession] = []
         gates: dict[str, asyncio.Event] = {}
@@ -232,6 +324,34 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
         room_ops.live_workers = lw_pool
 
         try:
+            # Reject invalid seat_key (path traversal) and non-existent work_dir early
+            with pytest.raises(OpError) as bad_seat:
+                await lw_pool.start_workers(
+                    title="Bad seat",
+                    project=proj_id,
+                    workers=[{"seat_key": "../evil", "spec": "Should fail"}],
+                )
+            assert bad_seat.value.code is ErrorCode.INVALID
+
+            with pytest.raises(OpError) as bad_dir:
+                await lw_pool.start_workers(
+                    title="Bad work_dir",
+                    work_dir=str(tmp_path / "does-not-exist"),
+                    workers=[{"seat_key": "ok@w1", "spec": "Should fail"}],
+                )
+            assert bad_dir.value.code is ErrorCode.INVALID_PATH
+
+            # Non-git directory refuses worktree_mode='worktree' with INVALID
+            non_git_dir = tmp_path / "non-git"
+            non_git_dir.mkdir()
+            with pytest.raises(OpError) as non_git_exc:
+                await lw_pool.start_workers(
+                    title="Non-git worktree",
+                    work_dir=str(non_git_dir),
+                    workers=[{"seat_key": "wt@bad", "worktree_mode": "worktree", "spec": "Needs git"}],
+                )
+            assert non_git_exc.value.code is ErrorCode.INVALID
+
             # 1) Start without task_id -> atomically creates employee task without Planner, review_enabled defaults False
             started = await lw_pool.start_workers(
                 title="Implement auth",
@@ -251,13 +371,28 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             assert row1["turn_count"] == 1
             assert row1["provider_session_id"]
 
-            # 2) Shared owned_paths mutual exclusion: overlapping or empty rejected with CONFLICT
+            # 2) Shared owned_paths mutual exclusion: overlapping, glob overlap, traversal, and empty rejected!
+            for bad_path in ("../secret", "..", "looper/../auth", "*", "**"):
+                with pytest.raises(OpError) as trav_exc:
+                    await lw_pool.start_workers(
+                        task_id=tid,
+                        workers=[{"seat_key": "backend@badpath", "spec": "Bad path", "owned_paths": [bad_path]}],
+                    )
+                assert trav_exc.value.code is ErrorCode.INVALID
+
             with pytest.raises(OpError) as overlap_exc:
                 await lw_pool.start_workers(
                     task_id=tid,
                     workers=[{"seat_key": "backend@w2", "spec": "Touch auth", "owned_paths": ["looper/auth/token.py"]}],
                 )
             assert overlap_exc.value.code is ErrorCode.CONFLICT
+
+            with pytest.raises(OpError) as glob_overlap_exc:
+                await lw_pool.start_workers(
+                    task_id=tid,
+                    workers=[{"seat_key": "backend@w2", "spec": "Glob auth", "owned_paths": ["looper/auth/*"]}],
+                )
+            assert glob_overlap_exc.value.code is ErrorCode.CONFLICT
 
             with pytest.raises(OpError) as empty_exc:
                 await lw_pool.start_workers(
@@ -282,6 +417,21 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             assert listed["task_review_override"] is None
             assert listed["workers"][0]["cache_hit_ratio"] > 0
 
+            # 3b) fresh_session=True overwrites prompt_file & recomputes prompt_signature
+            fresh = await lw_pool.start_workers(
+                task_id=tid,
+                workers=[{
+                    "seat_key": "backend@w1",
+                    "role_charter": "New stricter charter v2",
+                    "spec": "Start clean",
+                    "fresh_session": True,
+                }],
+            )
+            assert fresh["workers"][0]["reused"] is False
+            row1_fresh = await _wait_for_state(did1, "idle")
+            assert row1_fresh["prompt_signature"] != sig1
+            sig1_fresh = row1_fresh["prompt_signature"]
+
             # 4) Spawn second disjoint seat -> triggers LRU eviction of w1 (max_idle_override=1), preserving provider_session_id
             started2 = await lw_pool.start_workers(
                 task_id=tid,
@@ -291,30 +441,36 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             await _wait_for_state(did2, "idle")
             evicted = await db_live_workers.get_dispatch(did1)
             assert evicted is not None and evicted["state"] == "released"
-            assert evicted["provider_session_id"] == row1["provider_session_id"]
-            assert evicted["prompt_signature"] == sig1
+            assert evicted["provider_session_id"] == row1_fresh["provider_session_id"]
+            assert evicted["prompt_signature"] == sig1_fresh
 
             # 5) Send to released seat -> resumes using preserved provider_session_id!
             resumed_send = await lw_pool.send_to_worker(task_id=tid, to="backend@w1", body="Fix edge case")
             assert resumed_send["delivery_mode"] == "resumed"
+            assert resumed_send["interrupt_status"] == "resumed"
+            assert isinstance(resumed_send["message_id"], int)
             await _wait_for_state(did1, "idle")
-            assert sessions[-1].spec.resume_session_id == row1["provider_session_id"]
+            assert sessions[-1].spec.resume_session_id == row1_fresh["provider_session_id"]
 
-            # 6) Mid-turn steer + interrupt on working duplex seat, and queued_after_turn on per_turn_fallback
+            # 6) Real git worktree_mode='worktree' + mid-turn steer + interrupt on working duplex seat + per_turn_fallback
             gates["live@steer"] = asyncio.Event()
             st_steer = await lw_pool.start_workers(
                 task_id=tid,
                 workers=[{"seat_key": "live@steer", "worktree_mode": "worktree", "spec": "Long task"}],
             )
             steer_did = st_steer["workers"][0]["dispatch_id"]
+            steer_wt_path = Path(st_steer["workers"][0]["work_dir"])
+            assert steer_wt_path.is_dir() and steer_wt_path.resolve() != repo_dir.resolve()
+            assert (steer_wt_path / "README.md").is_file()
             steer_sess = sessions[-1]
             await asyncio.wait_for(steer_sess.turn_started.wait(), timeout=2.0)
 
             steered = await lw_pool.send_to_worker(task_id=tid, to=steer_did, body="Use strict typing", delivery="steer")
             assert steered["delivery_mode"] == "steered" and steered["interrupt_status"] == "steered"
+            assert isinstance(steered["message_id"], int)
             assert steer_sess.steers == ["Use strict typing"]
 
-            interrupted = await lw_pool.send_to_worker(task_id=tid, to=steer_did, body="Switch plan", interrupt=True)
+            interrupted = await lw_pool.send_to_worker(task_id=tid, to=steer_did, body="Switch plan", delivery="interrupt")
             assert interrupted["delivery_mode"] == "interrupted" and interrupted["interrupt_status"] == "interrupted"
             await _wait_for_state(steer_did, "idle")
             assert len(steer_sess.prompts) == 2
@@ -326,6 +482,8 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
                 workers=[{"seat_key": "fallback@s", "worktree_mode": "worktree", "spec": "Slow fallback"}],
             )
             fb_did = st_fb["workers"][0]["dispatch_id"]
+            fb_wt_path = Path(st_fb["workers"][0]["work_dir"])
+            assert fb_wt_path.is_dir()
             fb_sess = sessions[-1]
             await asyncio.wait_for(fb_sess.turn_started.wait(), timeout=2.0)
             queued = await lw_pool.send_to_worker(task_id=tid, to=fb_did, body="After current turn", delivery="steer")
@@ -334,17 +492,36 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             await _wait_for_state(fb_did, "idle")
             assert len(fb_sess.prompts) == 2
 
-            # 7) Read worker events
+            # 7) Read worker events + real db_room.messages serialization + worker.spec + canonical event kinds
+            await db_room.add(
+                tid,
+                sender_seat="backend@w1",
+                sender_kind=MemberKind.WORK.value,
+                kind="info",
+                body="API routes ready for frontend",
+                audience_all=True,
+            )
             read_out = await lw_pool.read_worker(did1, limit=20)
             assert read_out["worker"]["dispatch_id"] == did1
+            assert isinstance(read_out["worker"]["spec"], str) and read_out["worker"]["spec"]
             assert len(read_out["events"]) >= 2
+            canonical_kinds = {"turn_start", "assistant", "tool", "steer", "interrupt", "room", "done", "error"}
+            assert all(ev["kind"] in canonical_kinds for ev in read_out["events"])
+            assert len(read_out["room_messages"]) == 1
+            rm0 = read_out["room_messages"][0]
+            assert isinstance(rm0["id"], int)
+            assert rm0["sender_seat"] == "backend@w1"
+            assert rm0["kind"] == "info"
+            assert rm0["body"] == "API routes ready for frontend"
 
-            # 8) Default review_enabled=False -> finish_task completes in 0ms with zero review gate!
+            # 8) Default review_enabled=False -> finish_task completes in 0ms and cleans up git worktrees!
             finished = await lw_pool.finish_task(task_id=tid, status="completed", summary="Auth shipped")
             assert finished["status"] == "completed"
             assert finished["finish_blocked_by_review"] is False
             task_after = await db_tasks.get_task(tid)
             assert task_after is not None and task_after["status"] == "completed"
+            assert not steer_wt_path.exists()
+            assert not fb_wt_path.exists()
         finally:
             await lw_pool.stop_all()
 
@@ -923,7 +1100,208 @@ def test_live_workers_api_and_non_default_employee_sessions(tmp_path: Path, monk
                 assert st == 200 and arch_op["result"]["state"] == "archived"
                 st, rest_op = await call("manager_sessions.restore", {"session_id": op_id, "manager_id": "manager-backend"})
                 assert st == 200 and rest_op["result"]["state"] == "active"
+
+                # Wire parity: live_workers.start accepts "name" without "seat_key"
+                st, by_name = await call(
+                    "live_workers.start",
+                    {
+                        "task_id": tid,
+                        "workers": [{"name": "qa-1", "role_key": "qa", "spec": "Verify API", "owned_paths": ["tests/api"]}],
+                    },
+                )
+                assert st == 200, by_name
+                qa_w = by_name["result"]["workers"][0]
+                assert qa_w["seat_key"] == "qa@qa-1"
+                await _wait_for_state(qa_w["dispatch_id"], "idle")
+
+                # Wire parity: live_workers.send with delivery='interrupt' returns integer message_id & canonical interrupt_status
+                st, send_int = await call(
+                    "live_workers.send",
+                    {"task_id": tid, "to": "qa@qa-1", "body": "Re-run smoke", "delivery": "interrupt"},
+                )
+                assert st == 200, send_int
+                assert isinstance(send_int["result"]["message_id"], int)
+                assert send_int["result"]["interrupt_status"] == "dispatched_idle"
+                await _wait_for_state(qa_w["dispatch_id"], "idle")
+
+                # Wire parity: live_workers.read includes worker.spec & room_messages with sender_seat
+                await db_room.add(
+                    tid,
+                    sender_seat="qa@qa-1",
+                    sender_kind=MemberKind.WORK.value,
+                    kind="info",
+                    body="All green",
+                    audience_all=True,
+                )
+                st, qa_read = await call("live_workers.read", {"dispatch_id": qa_w["dispatch_id"], "limit": 10})
+                assert st == 200, qa_read
+                assert qa_read["result"]["worker"]["spec"]
+                assert qa_read["result"]["room_messages"][0]["sender_seat"] == "qa@qa-1"
+
+                # Lazy review toggle on a task with 0 active work dispatches returns 200 OK & reviewer_dispatch_id=None!
+                empty_tid = "task-empty-lazy"
+                await db_tasks.create_task(
+                    task_id=empty_tid,
+                    project_id=proj_id,
+                    requirement="Empty task",
+                    work_dir=str(tmp_path),
+                    title="Empty task",
+                    manager_id="manager-backend",
+                )
+                st, lazy_rev = await call("live_workers.set_review", {"enabled": True, "task_id": empty_tid})
+                assert st == 200, lazy_rev
+                assert lazy_rev["result"]["review_enabled"] is True
+                assert lazy_rev["result"]["task_review_override"] is True
+                assert lazy_rev["result"]["reviewer_dispatch_id"] is None
+
+                # Ownership guard: default manager cannot reset manager-backend's task session (404)!
+                st, bad_reset = await call(
+                    "manager_sessions.reset",
+                    {"key": f"task:web:{tid}"},
+                )
+                assert st == 404, bad_reset
         finally:
             await lw_pool.stop_all()
+
+    run_db(check, monkeypatch, timeout=60)
+
+
+# --- 9. Regression tests: fail-fast profile resolution, steers guard, review non-resurrection, delegate validation ---
+
+
+def test_live_worker_hardening_profile_failfast_steers_guard_review_non_resurrection_and_delegate_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # build_live_session falls back to ResidentFallbackLiveSession when launch.steers is False for codex
+    codex_adapter = ADAPTERS["codex"]
+    fake_launch = SimpleNamespace(
+        profile=SimpleNamespace(runtime=SimpleNamespace(type="codex", executable="codex")),
+        runtime=codex_adapter,
+        steers=False,
+        model="gpt-5-codex",
+        effort="medium",
+    )
+    monkeypatch.setattr(codex_adapter, "environment", lambda _l: {})
+    monkeypatch.setattr(codex_adapter, "resident_command", lambda *a, **kw: ["codex", "exec"])
+    prompt_file = tmp_path / "p.md"
+    prompt_file.write_text("prompt", encoding="utf-8")
+    built = build_live_session(
+        launch=fake_launch,
+        work_dir=str(tmp_path),
+        prompt_file=prompt_file,
+        label="codex-nosteer",
+        signature="sig-1",
+    )
+    assert isinstance(built, ResidentFallbackLiveSession)
+
+    async def check(pool):
+        proj = await db_projects.create_project(name="audit-proj", work_dir=str(tmp_path))
+        proj_id = proj["id"]
+
+        # Unknown explicit profile_id fails fast with NOT_FOUND (never falls back to default runtime)
+        lw_real = LiveWorkerPool(runtime_root=tmp_path)
+        with pytest.raises(OpError) as prof_exc:
+            await lw_real._resolve_settings(
+                role_kind="work",
+                project_id=proj_id,
+                task_id="task-audit-1",
+                profile_id="nonexistent-profile-xyz",
+            )
+        assert prof_exc.value.code is ErrorCode.NOT_FOUND
+
+        # set_review(False) cancels in-flight async review diff and NEVER resurrects released reviewer
+        diff_started = asyncio.Event()
+        release_diff = asyncio.Event()
+
+        def _slow_diff(work_dir: str, base_sha: str | None):
+            diff_started.set()
+            # Block briefly so set_review(False) runs while diff is in flight
+            import time
+
+            deadline = time.monotonic() + 2.0
+            while not release_diff.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return ("deadbeef", "+added line")
+
+        monkeypatch.setattr(live_workers_mod, "_git_incremental_diff", _slow_diff)
+        lw_pool = LiveWorkerPool(
+            runtime_root=tmp_path,
+            session_factory=lambda spec: _FakeLiveSession(spec),
+        )
+        try:
+            started = await lw_pool.start_workers(
+                title="Non-resurrection check",
+                project=proj_id,
+                review_enabled=True,
+                workers=[{"seat_key": "dev@w1", "spec": "Work"}],
+            )
+            tid = started["task_id"]
+            work = next(w for w in started["workers"] if w["role_kind"] == "work")
+            rev = next(w for w in started["workers"] if w["role_kind"] == "review")
+            await _wait_for_state(work["dispatch_id"], "idle")
+            await _wait_for_state(rev["dispatch_id"], "idle")
+
+            # Launch an in-flight async diff review and toggle review OFF mid-flight
+            lw_pool._maybe_schedule_async_review(tid, work["dispatch_id"], turn_count=99)
+            await asyncio.wait_for(diff_started.wait(), timeout=2.0)
+            release_diff.set()
+            await lw_pool.set_review(enabled=False, task_id=tid)
+            await asyncio.sleep(0.05)
+            rev_after = await db_live_workers.get_dispatch(rev["dispatch_id"])
+            assert rev_after is not None and rev_after["state"] == "released"
+        finally:
+            await lw_pool.stop_all()
+
+        # looper_delegate validates target manager BEFORE unarchiving task or mutating coordinator_mode
+        async with pool.acquire() as conn:
+            await db_managers.insert_manager(
+                {
+                    "id": "manager-disabled",
+                    "name": "Disabled Lead",
+                    "description": "Disabled",
+                    "system_prompt": "Disabled",
+                    "tools": "all",
+                    "task_scope": "all",
+                    "task_policy": "free",
+                    "enabled": False,
+                },
+                conn=conn,
+            )
+        archived_tid = "task-archived-del"
+        await db_tasks.create_task(
+            task_id=archived_tid,
+            project_id=proj_id,
+            requirement="Archived task",
+            work_dir=str(tmp_path),
+            title="Archived task",
+            manager_id="manager-disabled",
+        )
+        await db_task_archive.archive_task(archived_tid, status="completed")
+        monkeypatch.setattr("looper.agents.ops.service.operator_call", AsyncMock(return_value=True))
+        monkeypatch.setattr("looper.agents.ops.delegate.list_archived_manager_ids", AsyncMock(return_value=frozenset()))
+        origin = replace(
+            MessageEnvelope.create(
+                source=channel_address("web", "channel-web"),
+                target=manager_address("manager"),
+                message_type=MessageType.USER_MESSAGE,
+                payload={"text": "delegate", "channel_context": {"session_id": "web-s1"}},
+                metadata={"origin_channel_id": "channel-web"},
+            ),
+            message_id="msg-del-disabled",
+        )
+        turn = Turn(channel="web", chat="web-s1", message_id="msg-del-disabled", envelope=origin)
+        call_obj = Call(
+            arguments={"task_id": archived_tid, "subject": "Ping", "brief": "Should reject"},
+            turn=turn,
+            platform=Platform(bus=None, task_router=None, managers=SimpleNamespace(get=lambda _: None), runtime_root=tmp_path),
+            scope=SimpleNamespace(manager_id="manager"),
+        )
+        with pytest.raises(OpError) as del_exc:
+            await ops_delegate._run(call_obj)
+        assert del_exc.value.code is ErrorCode.CONFLICT
+        # Task must STILL be archived and untouched (planner mode)!
+        assert archived_tid in await db_task_archive.archived_ids()
+        coord_after = await db_live_workers.get_task_coordinator(archived_tid)
+        assert coord_after is not None and coord_after["coordinator_mode"] == "planner"
 
     run_db(check, monkeypatch, timeout=60)
