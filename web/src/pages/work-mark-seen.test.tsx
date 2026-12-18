@@ -185,3 +185,74 @@ it("follows a waiting task from its own stream and still marks the burst once", 
   await settle();
   expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }, { task_id: "open", seq: 12 }]);
 });
+
+it("blocks auto-ack when window lacks focus and flushes once focused and interacted", async () => {
+  let focused = true;
+  vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+
+  await openTask();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }]);
+
+  // Window loses focus -> new activity must remain unread (no mark_seen call).
+  focused = false;
+  await emit(14);
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  await settle();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }]);
+
+  // User refocuses window -> deferred seq=14 is acknowledged.
+  focused = true;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await settle();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }, { task_id: "open", seq: 14 }]);
+});
+
+it("blocks auto-ack when browser user is idle beyond threshold until pointer/key interaction", async () => {
+  await openTask();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }]);
+
+  // Advance clock past the 180s browser idle threshold with zero user input.
+  await act(async () => { await vi.advanceTimersByTimeAsync(185_000); });
+  await emit(19);
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+  await settle();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }]);
+
+  // User returns and presses a key -> deferred seq=19 is now marked seen.
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Shift" })); });
+  await settle();
+  expect(seenBodies()).toEqual([{ task_id: "open", seq: 7 }, { task_id: "open", seq: 19 }]);
+});
+
+it("blocks auto-ack when Electron desktop bridge reports operator is away until return", async () => {
+  let presenceCb: ((snap: { idleSeconds: number; away: boolean; active: boolean }) => void) | null = null;
+  (window as unknown as { looperDesktop?: unknown }).looperDesktop = {
+    isDesktop: true,
+    getContext: vi.fn(),
+    listApps: vi.fn(),
+    openPath: vi.fn(),
+    getPresence: vi.fn().mockResolvedValue({ idleSeconds: 240, away: true, active: false }),
+    onPresenceChange: vi.fn((cb) => {
+      presenceCb = cb;
+      return () => { presenceCb = null; };
+    }),
+  };
+
+  try {
+    await openTask();
+    // Initial desktop presence reported away:true -> initial seq=7 stays pending until user returns!
+    await emit(25);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    await settle();
+    expect(seenBodies()).toEqual([]);
+
+    // Desktop reports operator returned (away: false) -> flushes latest pending seq=25.
+    await act(async () => {
+      presenceCb?.({ idleSeconds: 0, away: false, active: true });
+    });
+    await settle();
+    expect(seenBodies()).toEqual([{ task_id: "open", seq: 25 }]);
+  } finally {
+    delete (window as unknown as { looperDesktop?: unknown }).looperDesktop;
+  }
+});

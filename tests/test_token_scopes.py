@@ -242,7 +242,7 @@ def test_tokens_work_from_the_machine_itself_on_a_real_socket(tmp_path: Path, bi
                 # What Looper's own callers send: the address the server was told to use, as Host.
                 reader, writer = await asyncio.open_connection(host, port)
                 authority = f"{host}:{port}"
-                writer.write(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\r\n"
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
                              .encode())
                 await writer.drain()
                 raw = await asyncio.wait_for(reader.read(), timeout=5)

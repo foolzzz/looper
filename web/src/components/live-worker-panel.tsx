@@ -13,11 +13,15 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ConsensusStatusBadge } from "@/components/consensus-badge";
+import { PromoteSpecialistModal } from "@/components/promote-specialist-modal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +29,7 @@ import {
   sendToLiveWorker,
   setLiveWorkerReview,
   stopLiveWorker,
+  type LiveWorkerConsensus,
   type LiveWorkerDetail,
   type LiveWorkerEvent,
   type LiveWorkerEventKind,
@@ -35,6 +40,7 @@ import {
   type LiveWorkerSummary,
   type SetLiveWorkerReviewResponse,
 } from "@/lib/api-live-workers";
+import type { WorkerSpecialist } from "@/lib/specialists-api";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
 import {
   realtimeHub,
@@ -583,12 +589,15 @@ export function LiveWorkerReviewToggle({
 export interface LiveWorkerPanelProps {
   taskId: string;
   worker: LiveWorkerSummary;
+  projectId?: string | null;
+  consensus?: LiveWorkerConsensus | null;
   reviewEnabled?: boolean;
   globalReviewEnabled?: boolean;
   onReviewChanged?: (res: SetLiveWorkerReviewResponse) => void;
   onBack?: () => void;
   onWorkerUpdated?: (worker: LiveWorkerSummary) => void;
   onWorkersChanged?: () => void;
+  onPromoted?: (specialist: WorkerSpecialist) => void;
   hub?: RealtimeHub;
   className?: string;
 }
@@ -596,12 +605,15 @@ export interface LiveWorkerPanelProps {
 export function LiveWorkerPanel({
   taskId,
   worker,
+  projectId,
+  consensus,
   reviewEnabled,
   globalReviewEnabled,
   onReviewChanged,
   onBack,
   onWorkerUpdated,
   onWorkersChanged,
+  onPromoted,
   hub = realtimeHub,
   className,
 }: LiveWorkerPanelProps) {
@@ -621,6 +633,7 @@ export function LiveWorkerPanel({
   const [draft, setDraft] = useState("");
   const [sendingMode, setSendingMode] = useState<"steer" | "interrupt" | null>(null);
   const [releasing, setReleasing] = useState(false);
+  const [promoteOpen, setPromoteOpen] = useState(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -1001,7 +1014,7 @@ export function LiveWorkerPanel({
             </Badge>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <Badge variant="outline" className="text-[11px]">
               {transportLabel}
             </Badge>
@@ -1021,6 +1034,19 @@ export function LiveWorkerPanel({
                 {tx(`缓存 ${cachePct}%`, `Cache ${cachePct}%`)}
               </Badge>
             )}
+            <button
+              type="button"
+              data-live-worker-promote=""
+              onClick={() => setPromoteOpen(true)}
+              title={tx("将此席位沉淀为常驻专岗", "Promote this seat to a Resident Specialist")}
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/18 pointer-coarse:h-11",
+                FOCUS,
+              )}
+            >
+              <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{tx("沉淀为常驻专岗", "Promote to Specialist")}</span>
+            </button>
             <button
               type="button"
               onClick={() => void fetchSnapshot(undefined, true)}
@@ -1062,6 +1088,10 @@ export function LiveWorkerPanel({
           <p className="truncate text-xs text-muted-foreground" title={detail.title}>
             {detail.title}
           </p>
+        )}
+
+        {consensus && (
+          <ConsensusStatusBadge consensus={consensus} />
         )}
 
         {/* Collapsible low-frequency metadata — strictly collapsed by default */}
@@ -1443,7 +1473,7 @@ export function LiveWorkerPanel({
                     "Sending delivers directly to this seat and resumes its context.",
                   )}
             </span>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 variant="outline"
@@ -1484,6 +1514,23 @@ export function LiveWorkerPanel({
           </div>
         </div>
       </footer>
+      {promoteOpen && createPortal(
+        <PromoteSpecialistModal
+          worker={detail}
+          projectId={projectId ?? detail.project_id ?? null}
+          onClose={() => setPromoteOpen(false)}
+          onPromoted={(specialist) => {
+            setStatusNotice(
+              tx(
+                `已沉淀为常驻专岗：${specialist.display_name} (@${specialist.slug})`,
+                `Promoted to Resident Specialist: ${specialist.display_name} (@${specialist.slug})`,
+              ),
+            );
+            onPromoted?.(specialist);
+          }}
+        />,
+        document.body,
+      )}
     </section>
   );
 }

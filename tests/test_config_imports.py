@@ -60,7 +60,7 @@ async def _request(port: int, method: str, path: str, body: bytes | Path = b"", 
     size = body.stat().st_size if isinstance(body, Path) else len(body)
     writer.write(f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
                  f"Authorization: Bearer {TOKEN}\r\n"
-                 f"Content-Length: {size if length is None else length}\r\n{headers}\r\n".encode())
+                 f"Content-Length: {size if length is None else length}\r\nConnection: close\r\n{headers}\r\n".encode())
     if isinstance(body, Path):
         with body.open("rb") as handle:
             while chunk := handle.read(1024 * 1024):

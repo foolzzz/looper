@@ -27,15 +27,23 @@ prompts, a time limit, Looper's identity for its commits.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import logging
 import os
 import shlex
 import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from . import git_jail, git_safe, workspace_hooks
@@ -48,6 +56,11 @@ logger = logging.getLogger(__name__)
 
 TASK_WORKTREES_DIR = "task-worktrees"
 FILES_SHOWN = 10
+CHECKOUT_WORKERS = 4
+TRASH_PREFIX = ".looper-trash-"
+PREPARED_DIR_NAME = ".looper-prepared"
+COW_TEMPLATE_DIR_NAME = ".looper-templates"
+_INTERNAL_DIR_PREFIXES = (TRASH_PREFIX, PREPARED_DIR_NAME, COW_TEMPLATE_DIR_NAME)
 
 
 class TaskWorkspaceError(Exception):
@@ -421,6 +434,623 @@ def _remove_worktree_dir(path: Path, *, ignore_errors: bool = True) -> None:
     ws._remove_empty(path.parent)
 
 
+def _trash_rename_sync(path: Path) -> tuple[Path | None, bool]:
+    """Atomically move ``path`` to a same-volume sibling ``.looper-trash-<uuid>`` (<1ms O(1)).
+
+    Returns ``(trash_path, True)`` on success, ``(None, False)`` if ``path`` does not exist,
+    or ``(path, False)`` if cross-device or permission errors prevent renaming.
+    """
+    if not os.path.lexists(path):
+        return None, False
+    trash = path.parent / f"{TRASH_PREFIX}{uuid.uuid4().hex[:12]}"
+    try:
+        os.rename(path, trash)
+        return trash, True
+    except OSError:
+        return path, False
+
+
+def _find_trash_dirs_sync(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.name.startswith(TRASH_PREFIX):
+                found.append(entry)
+    except OSError:
+        return found
+    return found
+
+
+def _remove_trash_entry_sync(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        with contextlib.suppress(OSError):
+            path.unlink()
+    elif path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    ws._remove_empty(path.parent)
+
+
+class WorktreeTrashReaper:
+    """Bounded asynchronous background reaper for O(1) trash-renamed worktree directories."""
+
+    def __init__(self, *, max_pending: int = 512) -> None:
+        self._max_pending = max(1, max_pending)
+        self._pending: deque[Path] = deque()
+        self._worker_task: asyncio.Task[None] | None = None
+        self._worker_loop: asyncio.AbstractEventLoop | None = None
+        self._idle_event: asyncio.Event | None = None
+        self._reaped_count = 0
+        self._active = False
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending) + (1 if self._active else 0)
+
+    @property
+    def reaped_count(self) -> int:
+        return self._reaped_count
+
+    def _ensure_worker(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._worker_task is not None and not self._worker_task.done() and self._worker_loop is loop:
+            return
+        self._worker_loop = loop
+        self._idle_event = asyncio.Event()
+        if not self._pending and not self._active:
+            self._idle_event.set()
+        self._worker_task = loop.create_task(self._run(), name="worktree-trash-reaper")
+
+    def enqueue(self, trash_path: Path) -> None:
+        """Schedule ``trash_path`` for background removal without blocking the caller."""
+        if len(self._pending) >= self._max_pending:
+            logger.warning("worktree trash reaper queue at capacity (%d); dropping oldest reference", self._max_pending)
+            self._pending.popleft()
+        self._pending.append(trash_path)
+        if self._idle_event is not None:
+            self._idle_event.clear()
+        self._ensure_worker()
+
+    async def _run(self) -> None:
+        try:
+            while self._pending:
+                target = self._pending.popleft()
+                self._active = True
+                try:
+                    await asyncio.to_thread(_remove_trash_entry_sync, target)
+                    self._reaped_count += 1
+                except Exception:
+                    logger.debug("worktree trash reaper failed to remove %s", target, exc_info=True)
+                finally:
+                    self._active = False
+        except asyncio.CancelledError:
+            return
+        finally:
+            if not self._pending and not self._active and self._idle_event is not None:
+                self._idle_event.set()
+
+    async def drain(self, *, timeout: float = 30.0) -> int:
+        """Wait until all queued trash directories have been removed."""
+        before = self._reaped_count
+        if not self._pending and not self._active:
+            return 0
+        self._ensure_worker()
+        task = self._worker_task
+        if task is not None and not task.done():
+            async with asyncio.timeout(timeout):
+                await task
+        return self._reaped_count - before
+
+    async def sweep_dir(self, root: Path) -> int:
+        """Find leftover ``.looper-trash-*`` directories under ``root`` and enqueue them for cleanup."""
+        found = await asyncio.to_thread(_find_trash_dirs_sync, root)
+        for item in found:
+            self.enqueue(item)
+        return len(found)
+
+
+_TRASH_REAPER = WorktreeTrashReaper()
+
+
+def get_trash_reaper() -> WorktreeTrashReaper:
+    return _TRASH_REAPER
+
+
+async def _fast_remove_worktree(repo_dir: str, path: Path, *, repo_exists: bool) -> None:
+    """Remove ``path`` off the hot path via O(1) same-volume trash rename + fast worktree forget.
+
+    Moves ``path`` aside in <1ms before forgetting git's worktree metadata so neither ``git worktree remove``
+    nor ``shutil.rmtree`` blocks the caller or any enclosing DB transaction. Falls back to threaded ``rmtree``
+    only if atomic rename fails (e.g. cross-device).
+    """
+    trash_path, renamed = await asyncio.to_thread(_trash_rename_sync, path)
+    if repo_exists:
+        await ws.forget_worktree(repo_dir, path)
+    if renamed and trash_path is not None:
+        _TRASH_REAPER.enqueue(trash_path)
+    elif trash_path is not None:
+        await asyncio.to_thread(_remove_worktree_dir, path, ignore_errors=True)
+
+
+# --- 3-layer worktree creation acceleration ---
+
+
+_APFS_CLONE_SUPPORT: dict[int, bool] = {}
+
+
+def _supports_apfs_clone_sync(directory: Path) -> bool:
+    """Return True if ``directory`` is on macOS APFS supporting ``/bin/cp -c`` CoW clones."""
+    if sys.platform != "darwin":
+        return False
+    if not Path("/bin/cp").is_file():
+        return False
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        dev = os.stat(directory).st_dev
+    except OSError:
+        return False
+    cached = _APFS_CLONE_SUPPORT.get(dev)
+    if cached is not None:
+        return cached
+    supported = False
+    probe_dir: Path | None = None
+    try:
+        probe_dir = Path(tempfile.mkdtemp(prefix=".looper-apfs-probe-", dir=directory))
+        src = probe_dir / "src"
+        dst = probe_dir / "dst"
+        src.write_bytes(b"looper-cow-probe")
+        res = subprocess.run(
+            ["/bin/cp", "-c", str(src), str(dst)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        supported = res.returncode == 0 and dst.is_file()
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    finally:
+        if probe_dir is not None:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+    _APFS_CLONE_SUPPORT[dev] = supported
+    return supported
+
+
+def _same_device_sync(a: Path, b: Path) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def _template_dir_sync(runtime_root: Path, repo_dir: str, commit: str) -> Path:
+    repo_hash = hashlib.sha256(os.path.realpath(repo_dir).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return runtime_root / TASK_WORKTREES_DIR / COW_TEMPLATE_DIR_NAME / f"{repo_hash}-{commit[:16]}"
+
+
+def _list_non_git_entries_sync(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    return [entry for entry in sorted(directory.iterdir()) if entry.name != ".git"]
+
+
+def _prepare_template_staging_sync(templates_root: Path, template_dir: Path) -> tuple[Path | None, list[Path]]:
+    """Create a staging directory beside ``template_dir`` and return stale sibling templates for the same repo."""
+    templates_root.mkdir(parents=True, exist_ok=True)
+    if template_dir.is_dir():
+        return None, []
+    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=templates_root))
+    repo_prefix = template_dir.name.split("-", 1)[0] + "-"
+    stale = [
+        item for item in templates_root.iterdir()
+        if item.is_dir() and item.name.startswith(repo_prefix) and item.name != template_dir.name
+    ]
+    return staging, stale
+
+
+def _finalize_template_sync(staging: Path, template_dir: Path) -> bool:
+    try:
+        os.rename(staging, template_dir)
+        return True
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        return template_dir.is_dir()
+
+
+async def _clone_tree_cow(src_dir: Path, dst_dir: Path) -> bool:
+    """Copy all non-.git entries from ``src_dir`` into ``dst_dir`` via macOS ``/bin/cp -cRP``."""
+    entries = await asyncio.to_thread(_list_non_git_entries_sync, src_dir)
+    if not entries:
+        return True
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/cp",
+            "-cRP",
+            *[str(entry) for entry in entries],
+            str(dst_dir),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        async with asyncio.timeout(30.0):
+            rc = await proc.wait()
+        return rc == 0
+    except (OSError, TimeoutError):
+        return False
+
+
+async def _populate_cow_template(src_worktree: Path, runtime_root: Path, repo_dir: str, commit: str) -> bool:
+    """Cache a clean CoW template copy of ``src_worktree`` for future APFS worktrees at ``commit``."""
+    if sys.platform != "darwin" or not commit:
+        return False
+    template_dir = await asyncio.to_thread(_template_dir_sync, runtime_root, repo_dir, commit)
+    templates_root = template_dir.parent
+    if not await asyncio.to_thread(_supports_apfs_clone_sync, templates_root):
+        return False
+    if not await asyncio.to_thread(_same_device_sync, src_worktree, templates_root):
+        return False
+    staging, stale = await asyncio.to_thread(_prepare_template_staging_sync, templates_root, template_dir)
+    if staging is None:
+        return True
+    ok = await _clone_tree_cow(src_worktree, staging)
+    if not ok:
+        await asyncio.to_thread(_rmtree_if_exists, staging, ignore_errors=True)
+        return False
+    finalized = await asyncio.to_thread(_finalize_template_sync, staging, template_dir)
+    for old_tpl in stale:
+        trash, renamed = await asyncio.to_thread(_trash_rename_sync, old_tpl)
+        if renamed and trash is not None:
+            _TRASH_REAPER.enqueue(trash)
+    return finalized
+
+
+async def _try_apfs_cow_worktree(
+    repo_dir: str,
+    path: Path,
+    branch: str,
+    base: str,
+    *,
+    create_branch: bool,
+    runtime_root: Path,
+) -> bool:
+    """Create a worktree at ``path`` using ``--no-checkout`` + macOS APFS CoW template clone + index refresh.
+
+    Returns True on success, or False (after cleaning up any partial state) to fall back to cold checkout.
+    """
+    if sys.platform != "darwin" or not base:
+        return False
+    template_dir = await asyncio.to_thread(_template_dir_sync, runtime_root, repo_dir, base)
+    if not await asyncio.to_thread(template_dir.is_dir):
+        return False
+    if not await asyncio.to_thread(_same_device_sync, template_dir, path.parent):
+        return False
+    if not await asyncio.to_thread(_supports_apfs_clone_sync, path.parent):
+        return False
+    try:
+        if create_branch:
+            await ws._git(repo_dir, "worktree", "add", "--no-checkout", "-q", "-b", branch, str(path), base)
+        else:
+            await ws._git(repo_dir, "worktree", "add", "--no-checkout", "-q", str(path), branch)
+        if not await _clone_tree_cow(template_dir, path):
+            raise OSError("APFS CoW clone failed")
+        await ws._git(path, "reset", "--mixed", "-q", "HEAD")
+        return True
+    except (ws.GitError, OSError, TimeoutError):
+        await _fast_remove_worktree(repo_dir, path, repo_exists=True)
+        if create_branch:
+            await ws._git(repo_dir, "branch", "-D", branch, check=False)
+        return False
+
+
+@dataclass
+class _PreparedWorktree:
+    path: Path
+    repo_dir: str
+    commit: str
+    created_at: float
+
+
+class WorktreePreparationPool:
+    """Optional lightweight per-repo background pool of clean detached worktrees.
+
+    Holds up to ``max_prepared`` (default 2) detached checkouts per ``(repo, runtime_root)``,
+    evicts idle entries past ``idle_timeout_sec``, and cleans up safely on ``shutdown()``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_prepared: int = 2,
+        idle_timeout_sec: float = 300.0,
+        auto_refill: bool = False,
+    ) -> None:
+        self._max_prepared = max(1, max_prepared)
+        self._idle_timeout_sec = idle_timeout_sec
+        self._auto_refill = auto_refill
+        self._entries: dict[tuple[str, str], deque[_PreparedWorktree]] = {}
+        self._refill_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._reaper_task: asyncio.Task[None] | None = None
+        self._reaper_loop: asyncio.AbstractEventLoop | None = None
+        self._claimed_count = 0
+
+    @property
+    def max_prepared(self) -> int:
+        return self._max_prepared
+
+    @property
+    def claimed_count(self) -> int:
+        return self._claimed_count
+
+    @property
+    def auto_refill(self) -> bool:
+        return self._auto_refill
+
+    def set_auto_refill(self, enabled: bool) -> None:
+        self._auto_refill = enabled
+
+    def _arm_reaper(self) -> None:
+        if self._idle_timeout_sec <= 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._reaper_task is not None and not self._reaper_task.done() and self._reaper_loop is loop:
+            return
+        self._reaper_loop = loop
+        self._reaper_task = loop.create_task(self._reaper_run(), name="worktree-prep-pool-reaper")
+
+    async def _reaper_run(self) -> None:
+        try:
+            while True:
+                interval = max(0.05, min(self._idle_timeout_sec / 2.0, 30.0))
+                await asyncio.sleep(interval)
+                await self.evict_idle()
+                if not any(self._entries.values()):
+                    return
+        except asyncio.CancelledError:
+            return
+
+    async def _key(self, repo_dir: str, runtime_root: Path) -> tuple[str, str]:
+        return (
+            await asyncio.to_thread(os.path.realpath, repo_dir),
+            await asyncio.to_thread(os.path.realpath, str(runtime_root)),
+        )
+
+    async def _create_detached(self, repo_dir: str, commit: str, runtime_root: Path) -> _PreparedWorktree:
+        git_jail.add_workspace_root(runtime_root)
+        prep_root = runtime_root / TASK_WORKTREES_DIR / PREPARED_DIR_NAME
+        await asyncio.to_thread(prep_root.mkdir, parents=True, exist_ok=True)
+        prep_path = prep_root / f"prep-{uuid.uuid4().hex[:12]}"
+        await ws._git(
+            repo_dir,
+            "-c",
+            f"checkout.workers={CHECKOUT_WORKERS}",
+            "worktree",
+            "add",
+            "--detach",
+            "-q",
+            str(prep_path),
+            commit,
+        )
+        return _PreparedWorktree(path=prep_path, repo_dir=repo_dir, commit=commit, created_at=monotonic())
+
+    async def warm(self, repo_dir: str, commit: str, runtime_root: Path, *, count: int = 1) -> int:
+        """Pre-create up to ``count`` clean detached worktrees for ``(repo_dir, commit)``."""
+        key = await self._key(repo_dir, runtime_root)
+        bucket = self._entries.setdefault(key, deque())
+        # Discard entries for older commits before warming the new HEAD.
+        stale: list[_PreparedWorktree] = []
+        matching: deque[_PreparedWorktree] = deque()
+        while bucket:
+            item = bucket.popleft()
+            if item.commit == commit and await asyncio.to_thread((item.path / ".git").exists):
+                matching.append(item)
+            else:
+                stale.append(item)
+        self._entries[key] = matching
+        for item in stale:
+            await _fast_remove_worktree(item.repo_dir, item.path, repo_exists=True)
+
+        target = min(max(0, count), self._max_prepared - len(matching))
+        created = 0
+        for _ in range(target):
+            try:
+                entry = await self._create_detached(repo_dir, commit, runtime_root)
+            except (ws.GitError, OSError):
+                logger.debug("worktree preparation failed for %s at %s", repo_dir, commit[:12], exc_info=True)
+                break
+            matching.append(entry)
+            created += 1
+        if matching:
+            self._arm_reaper()
+        return created
+
+    def schedule_warm(self, repo_dir: str, commit: str, runtime_root: Path) -> None:
+        """Trigger a deduplicated background warm-up up to ``max_prepared``."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task_key = (repo_dir, str(runtime_root))
+        existing = self._refill_tasks.get(task_key)
+        if existing is not None and not existing.done():
+            return
+
+        async def _run() -> None:
+            try:
+                await self.warm(repo_dir, commit, runtime_root, count=1)
+            except Exception:
+                logger.debug("background worktree warm failed for %s", repo_dir, exc_info=True)
+            finally:
+                self._refill_tasks.pop(task_key, None)
+
+        self._refill_tasks[task_key] = loop.create_task(_run(), name="worktree-prep-warm")
+
+    async def claim(
+        self,
+        repo_dir: str,
+        commit: str,
+        runtime_root: Path,
+        dest_path: Path,
+        branch: str,
+    ) -> bool:
+        """Claim a ready detached worktree matching ``commit``, move it to ``dest_path``, and attach ``branch``."""
+        key = await self._key(repo_dir, runtime_root)
+        bucket = self._entries.get(key)
+        if not bucket:
+            return False
+
+        claimed: _PreparedWorktree | None = None
+        stale: list[_PreparedWorktree] = []
+        kept: deque[_PreparedWorktree] = deque()
+        while bucket:
+            item = bucket.popleft()
+            if claimed is None and item.commit == commit and await asyncio.to_thread((item.path / ".git").exists):
+                claimed = item
+            elif item.commit != commit or not await asyncio.to_thread((item.path / ".git").exists):
+                stale.append(item)
+            else:
+                kept.append(item)
+        if kept:
+            self._entries[key] = kept
+        else:
+            self._entries.pop(key, None)
+
+        for item in stale:
+            await _fast_remove_worktree(item.repo_dir, item.path, repo_exists=True)
+
+        if claimed is None:
+            return False
+
+        try:
+            await ws._git(repo_dir, "worktree", "move", str(claimed.path), str(dest_path))
+            await ws._git(dest_path, "checkout", "-q", "-b", branch)
+            self._claimed_count += 1
+            if self._auto_refill:
+                self.schedule_warm(repo_dir, commit, runtime_root)
+            return True
+        except (ws.GitError, OSError):
+            await _fast_remove_worktree(repo_dir, claimed.path, repo_exists=True)
+            await _fast_remove_worktree(repo_dir, dest_path, repo_exists=True)
+            await ws._git(repo_dir, "branch", "-D", branch, check=False)
+            return False
+
+    async def evict_idle(self) -> int:
+        """Remove prepared worktrees older than ``idle_timeout_sec``."""
+        now = monotonic()
+        evicted = 0
+        for key, bucket in list(self._entries.items()):
+            kept: deque[_PreparedWorktree] = deque()
+            while bucket:
+                item = bucket.popleft()
+                if (now - item.created_at) >= self._idle_timeout_sec or not await asyncio.to_thread((item.path / ".git").exists):
+                    await _fast_remove_worktree(item.repo_dir, item.path, repo_exists=True)
+                    evicted += 1
+                else:
+                    kept.append(item)
+            if kept:
+                self._entries[key] = kept
+            else:
+                self._entries.pop(key, None)
+        return evicted
+
+    async def shutdown(self) -> int:
+        """Cancel pending warm tasks and cleanly remove all prepared worktrees."""
+        reaper = self._reaper_task
+        self._reaper_task = None
+        if reaper is not None and not reaper.done():
+            reaper.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reaper
+        refills = list(self._refill_tasks.values())
+        self._refill_tasks.clear()
+        for task in refills:
+            if not task.done():
+                task.cancel()
+        if refills:
+            await asyncio.gather(*refills, return_exceptions=True)
+
+        removed = 0
+        for bucket in list(self._entries.values()):
+            while bucket:
+                item = bucket.popleft()
+                await _fast_remove_worktree(item.repo_dir, item.path, repo_exists=True)
+                removed += 1
+        self._entries.clear()
+        return removed
+
+
+_PREPARATION_POOL = WorktreePreparationPool(auto_refill=False)
+
+
+def get_preparation_pool() -> WorktreePreparationPool:
+    return _PREPARATION_POOL
+
+
+async def create_worktree(
+    repo_dir: str,
+    path: Path,
+    branch: str,
+    base: str,
+    *,
+    runtime_root: Path,
+    create_branch: bool = True,
+    prep_pool: WorktreePreparationPool | None = None,
+) -> str:
+    """Create a worktree at ``path`` using 3-layer acceleration:
+
+    1. Claim a matching clean detached checkout from ``prep_pool`` when available;
+    2. Otherwise use macOS APFS CoW template clone + index refresh when cached on the same APFS volume;
+    3. Otherwise run cold ``git -c checkout.workers=4 worktree add`` (and cache an APFS CoW template).
+
+    Returns which layer succeeded: ``"prepared"``, ``"apfs_cow"``, or ``"cold"``.
+    """
+    pool = prep_pool if prep_pool is not None else _PREPARATION_POOL
+    if create_branch:
+        if await pool.claim(repo_dir, base, runtime_root, path, branch):
+            return "prepared"
+        if await _try_apfs_cow_worktree(repo_dir, path, branch, base, create_branch=True, runtime_root=runtime_root):
+            if pool.auto_refill:
+                pool.schedule_warm(repo_dir, base, runtime_root)
+            return "apfs_cow"
+        await ws._git(
+            repo_dir,
+            "-c",
+            f"checkout.workers={CHECKOUT_WORKERS}",
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            str(path),
+            base,
+        )
+        # Best-effort CoW template population for subsequent worktrees at the same commit.
+        with contextlib.suppress(Exception):
+            await _populate_cow_template(path, runtime_root, repo_dir, base)
+        if pool.auto_refill:
+            pool.schedule_warm(repo_dir, base, runtime_root)
+        return "cold"
+
+    await ws._git(
+        repo_dir,
+        "-c",
+        f"checkout.workers={CHECKOUT_WORKERS}",
+        "worktree",
+        "add",
+        "-q",
+        str(path),
+        branch,
+    )
+    return "cold"
+
+
 def _has_git_and_repo(path: Path, repo_dir: Path) -> bool:
     return (path / ".git").exists() and repo_dir.is_dir()
 
@@ -436,7 +1066,10 @@ def _resolve_paths(paths: Sequence[str]) -> set[Path]:
 def _find_orphan_task_worktrees(root: Path, known: set[Path]) -> list[Path]:
     if not root.is_dir():
         return []
-    return [path for path in sorted(p for p in root.iterdir() if p.is_dir()) if path.resolve() not in known]
+    return [
+        path for path in sorted(p for p in root.iterdir() if p.is_dir())
+        if not path.name.startswith(_INTERNAL_DIR_PREFIXES) and path.resolve() not in known
+    ]
 
 
 def _recover_orphan_links(path: Path, candidate_fields: Sequence[str], sources: Sequence[Path]) -> list[str]:
@@ -509,9 +1142,9 @@ async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequenc
         await ws._git(repo.toplevel, "worktree", "remove", "--force", str(path), check=False)  # a stale record
         await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
         if await ws.branch_exists(repo.toplevel, branch):  # made before a restart cut this off
-            await ws._git(repo.toplevel, "worktree", "add", "-q", str(path), branch)
+            await create_worktree(repo.toplevel, path, branch, base, runtime_root=runtime_root, create_branch=False)
         elif create_branch:
-            await ws._git(repo.toplevel, "worktree", "add", "-q", "-b", branch, str(path), base)
+            await create_worktree(repo.toplevel, path, branch, base, runtime_root=runtime_root, create_branch=True)
         else:
             refused = "branch_gone"  # reopen checks out the branch it had; it does not start another from the base
     except (ws.GitError, OSError) as exc:
@@ -578,7 +1211,16 @@ async def _restore(worktree: TaskWorktree) -> None:
     try:
         await ws._git(worktree.repo_dir, "worktree", "remove", "--force", worktree.path, check=False)
         await asyncio.to_thread(Path(worktree.path).parent.mkdir, parents=True, exist_ok=True)
-        await ws._git(worktree.repo_dir, "worktree", "add", "-q", worktree.path, worktree.branch)
+        await ws._git(
+            worktree.repo_dir,
+            "-c",
+            f"checkout.workers={CHECKOUT_WORKERS}",
+            "worktree",
+            "add",
+            "-q",
+            worktree.path,
+            worktree.branch,
+        )
     except (ws.GitError, OSError) as exc:
         raise TaskWorkspaceError(f"cannot make the task's worktree again: {exc}") from None
     if worktree.links:
@@ -637,12 +1279,12 @@ async def finish(task_id: str, *, completed: bool = False, deleted: bool = False
         except ws.GitError as exc:
             raise TaskWorkspaceError(f"cannot commit what the task left in its worktree: {exc}") from None
     tip = None
-    if await asyncio.to_thread(Path(worktree.repo_dir).is_dir):
+    repo_exists = await asyncio.to_thread(Path(worktree.repo_dir).is_dir)
+    if repo_exists:
         found = await ws._git(worktree.repo_dir, "rev-parse", "--verify", "-q",
                               f"refs/heads/{worktree.branch}^{{commit}}", check=False)
         tip = found.text if found.returncode == 0 else None
-        await ws.forget_worktree(worktree.repo_dir, path)
-    await asyncio.to_thread(_remove_worktree_dir, path, ignore_errors=True)
+    await _fast_remove_worktree(worktree.repo_dir, path, repo_exists=repo_exists)
     worktree = replace(worktree, state=WorktreeState.REMOVED, result_commit=tip, removed_at=ws.now())
     await _save(worktree, pool=pool)
     return worktree
@@ -664,6 +1306,7 @@ async def sweep(runtime_root: Path) -> int:
             except (TaskWorkspaceError, ws.GitError, OSError, asyncio.TimeoutError):  # one does not stop the others
                 logger.warning("cannot finish the worktree of task %s", row["task_id"], exc_info=True)
     root = runtime_root / TASK_WORKTREES_DIR
+    await _TRASH_REAPER.sweep_dir(root)
     for path in await asyncio.to_thread(_find_orphan_task_worktrees, root, known):
         try:
             if not await asyncio.to_thread((path / ".git").is_file):

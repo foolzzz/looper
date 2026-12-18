@@ -175,7 +175,7 @@ def test_public_delete_preserves_turn_and_admitted_task_creation(tmp_path, monke
                                    'workspace_mode':'in_place'}).encode()
                 reader, writer = await asyncio.open_connection('127.0.0.1', server._port)
                 writer.write((f'POST /api/agent/v1/ops/looper_task_create HTTP/1.1\r\nHost: 127.0.0.1\r\n'
-                              f'Authorization: Bearer {ops._token}\r\nContent-Length: {len(body)}\r\n\r\n').encode() + body)
+                              f'Authorization: Bearer {ops._token}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode() + body)
                 await writer.drain()
                 await entered.wait()
                 if phase == 'disconnected':

@@ -364,6 +364,64 @@ class CodexRuntime(RuntimeAdapter):
         return CodexChannel(process, model=launch.model, effort=launch.effort, cwd=str(cwd),
                             keep_session=session_dir is not None, runtime=self.type)
 
+    def shared_server_launch_key(
+        self,
+        executable: str,
+        *,
+        launch: Launch,
+        home: Path | None = None,
+    ) -> str:
+        """Stable launch fingerprint for sharing a persistent ``codex app-server`` across turns."""
+        parts = [
+            self.type,
+            executable,
+            launch.profile.runtime.launcher.value,
+            launch.profile.provider.id,
+            launch.effort or "",
+            str(home) if home is not None else "",
+        ]
+        return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
+
+    def app_server_session(
+        self,
+        executable: str,
+        *,
+        cwd: str | Path,
+        prompt_file: Path,
+        launch: Launch,
+        env: Mapping[str, str] | None = None,
+        session_dir: Path | None = None,
+        resume_session_id: str | None = None,
+        shared_pool: Any | None = None,
+        use_shared_pool: bool = True,
+    ) -> Any:
+        """Create a ``CodexAppServerSession``, multiplexing via ``CodexSharedServerPool`` when enabled."""
+        from .codex_steer import CodexAppServerSession, get_shared_server_pool
+
+        command = self.steer_command(
+            executable,
+            cwd=cwd,
+            prompt_file=prompt_file,
+            launch=launch,
+            session_dir=session_dir,
+        )
+        home = self._home_arg(command)
+        pool = shared_pool if shared_pool is not None else (get_shared_server_pool() if use_shared_pool else None)
+        launch_key = self.shared_server_launch_key(executable, launch=launch, home=home) if pool is not None else None
+        return CodexAppServerSession(
+            command,
+            cwd=str(cwd),
+            model=launch.model,
+            effort=launch.effort,
+            keep_session=True,
+            runtime=self.type,
+            env=self.environment(launch) if env is None else env,
+            resume_session_id=resume_session_id,
+            shared_pool=pool,
+            launch_key=launch_key,
+            cwd_root=str(cwd),
+        )
+
     def consult_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                         session_id: str, session_dir: Path | None, fork_dir: Path, max_turns: int = 0) -> list[str]:
         """A run that resumes a fork of a finished run's session: the session files of its home (``session_dir``,

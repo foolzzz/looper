@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 SESSION_PREFS_KEY = "chat.session_prefs"
 _SESSION_PREFS_LOCK = asyncio.Lock()
+WIRE_DIET_MAX_CHARS = 2048
 
 
 _ID = {"type": "string", "minLength": 1}
@@ -64,7 +65,8 @@ CHAT_SESSION = _object({
     "state": {"enum": ["active", "archived"]},
 }, _CHAT_SESSION_REQUIRED, closed=True)
 DB_CHAT_MESSAGE = _object({**dict.fromkeys(("message_id", "role", "content", "created_at", "channel"), _STR),
-    "delivery_failure": {"enum": ["no_chat", "send_failed", None]}, "delivery_error": _NULL_STR},
+    "delivery_failure": {"enum": ["no_chat", "send_failed", None]}, "delivery_error": _NULL_STR,
+    "content_truncated": _BOOL, "full_content_length": _INT},
     ["message_id", "role", "content", "created_at"], closed=True)
 
 
@@ -79,11 +81,15 @@ OPERATIONS = (
     _op("targets", {}, _object({"targets": _array(CHAT_TARGET_INFO)})),
     _op("sessions", {"manager": _STR, "session_id": _STR}, _object({"sessions": _array(CHAT_SESSION)}), []),
     _op("messages", {"session_id": _ID, "manager": _STR, "before": _STR,
-        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 200}},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 200},
+        "wire_diet": {"type": "boolean", "default": False}},
         _object({"messages": _array(DB_CHAT_MESSAGE), "has_more": _BOOL, "next_before": _NULL_STR,
                  "turn_state": {"enum": ["idle", "running", "interrupted"]}},
                 ["messages", "has_more", "next_before"], closed=True),
         ["session_id"]),
+    _op("message_detail", {"session_id": _ID, "message_id": _ID, "manager": _STR},
+        _object({"message": DB_CHAT_MESSAGE}, ["message"], closed=True),
+        ["session_id", "message_id"]),
     _op("save_message", {"session_id": _ID, "message_id": _ID, "role": _ID, "content": _STR},
         _object({"ok": _BOOL}), risk="write"),
     _op("fork_session", {
@@ -324,6 +330,22 @@ async def _update_session(arguments: dict[str, Any]) -> dict[str, Any]:
     })
 
 
+def _apply_wire_diet(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trimmed: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str) and len(content) > WIRE_DIET_MAX_CHARS:
+            trimmed.append({
+                **msg,
+                "content": content[:WIRE_DIET_MAX_CHARS],
+                "content_truncated": True,
+                "full_content_length": len(content),
+            })
+        else:
+            trimmed.append(msg)
+    return trimmed
+
+
 async def run(server, operation, arguments, principal, headers):
     action = operation.operation_id.removeprefix("operator_chat.")
     if action == "targets":
@@ -342,9 +364,18 @@ async def run(server, operation, arguments, principal, headers):
     if action == "sessions" and manager_id != "manager" and await db_managers.get_manager(manager_id) is None:
         raise OpError(ErrorCode.NOT_FOUND, f"no Manager '{manager_id}'")
     # A task or direct worker-chat conversation belongs to its task/dispatch, not a Manager.
-    task_thread = action == "messages" and bool(session_id) and session_id.startswith(chat.TASK_THREAD_PREFIX)
+    task_thread = (
+        action in ("messages", "message_detail")
+        and bool(session_id)
+        and session_id.startswith(chat.TASK_THREAD_PREFIX)
+    )
     worker_thread = bool(session_id) and session_id.startswith(chat.WORKER_CHAT_PREFIX)
-    if session_id and not task_thread and not worker_thread and (owner := await server._thread_owner_elsewhere(session_id, manager_id)):
+    if (
+        session_id
+        and not task_thread
+        and not worker_thread
+        and (owner := await server._thread_owner_elsewhere(session_id, manager_id))
+    ):
         raise await server._foreign_thread_error(owner)
     if action == "sessions":
         sessions = await chat.list_sessions(session_id=session_id, manager_id=manager_id)
@@ -358,8 +389,15 @@ async def run(server, operation, arguments, principal, headers):
             session["title"] = raw_title if isinstance(raw_title, str) and raw_title else None
             session["state"] = "archived" if raw_state == "archived" else "active"
         return _plain({"sessions": sessions})
+    if action == "message_detail":
+        row = await chat.get_message(session_id, arguments["message_id"])
+        if row is None:
+            raise OpError(ErrorCode.NOT_FOUND, "message not found")
+        return _plain({"message": row})
     before = _read_cursor(server, arguments["before"], session_id) if "before" in arguments else None
     messages, has_more, next_id = await chat.older_messages(session_id, before=before, limit=arguments.get("limit", 200))
+    if arguments.get("wire_diet"):
+        messages = _apply_wire_diet(messages)
     next_before = ("v1." + _cursor_codec(server).encrypt(json.dumps({"id": next_id, "session": session_id}).encode()).decode()
                    if next_id is not None else None)
     result = {"messages": messages, "has_more": has_more, "next_before": next_before}

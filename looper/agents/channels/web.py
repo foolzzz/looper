@@ -12,7 +12,7 @@ import logging
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator, AsyncIterator
 
 from ..broadcast import Broadcaster
@@ -39,6 +39,19 @@ _ANSWERS = (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
 _TERMINAL_SSE_KINDS = frozenset({"answer.final", "turn.completed", "turn.failed"})
 # At most this many messages wait for their answer to be saved; the oldest is forgotten past it.
 AWAITING_MAX = 1000
+# Coalesce high-frequency answer.delta / answer.thinking tokens before redacting and enqueuing.
+DELTA_COALESCE_SECONDS = 0.030
+DELTA_COALESCE_MAX_CHARS = 256
+
+
+@dataclass
+class _DeltaBuffer:
+    kind: str
+    field: str
+    chunks: list[str]
+    length: int
+    paths: list[str]
+    timer: asyncio.TimerHandle | None = None
 
 
 def _enqueue_sse_event(sse_q: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> bool:
@@ -113,6 +126,9 @@ class WebChannelAdapter(ChannelAdapter):
         self._attachment_paths: OrderedDict[str, list[str]] = OrderedDict()
         # Open chat pages, keyed by chat session: what reaches a chat outside any message's stream.
         self._chats = Broadcaster()
+        self._delta_buffers: dict[str, _DeltaBuffer] = {}
+        self._delta_coalesce_seconds: float = DELTA_COALESCE_SECONDS
+        self._delta_coalesce_max_chars: int = DELTA_COALESCE_MAX_CHARS
         self._outbound_task: asyncio.Task[Any] | None = None
         self._running = False
 
@@ -132,9 +148,47 @@ class WebChannelAdapter(ChannelAdapter):
 
     async def stop(self) -> None:
         self._running = False
+        for corr_id in list(getattr(self, "_delta_buffers", {})):
+            self._cancel_delta(corr_id)
         if self._outbound_task:
             await cancel_tasks([self._outbound_task], raise_errors=True)
         logger.info("web channel adapter stopped")
+
+    def _flush_delta(self, corr_id: str) -> None:
+        """Redact once and enqueue any buffered delta chunks for ``corr_id``."""
+        buf = self._delta_buffers.pop(corr_id, None)
+        if buf is None:
+            return
+        if buf.timer is not None:
+            buf.timer.cancel()
+            buf.timer = None
+        sse_q = self._sse_queues.get(corr_id)
+        if sse_q is None:
+            return
+        joined = "".join(buf.chunks)
+        if self._bus is not None:
+            joined = chat_attachments.redact(joined, self._bus.runtime_root, paths=buf.paths)
+        _enqueue_sse_event(sse_q, {"kind": buf.kind, "payload": {buf.field: joined}})
+
+    def _cancel_delta(self, corr_id: str) -> None:
+        buf = self._delta_buffers.pop(corr_id, None)
+        if buf is not None and buf.timer is not None:
+            buf.timer.cancel()
+            buf.timer = None
+
+    @staticmethod
+    def _coalescible_delta(envelope: MessageEnvelope) -> tuple[str, str, str] | None:
+        if envelope.message_type is not MessageType.STATUS_UPDATE:
+            return None
+        payload = envelope.payload
+        if payload.get("turn_started") is not None or payload.get("tool_start") is not None or payload.get("tool_record") is not None or payload.get("task_event") is not None:
+            return None
+        thinking = payload.get("thinking_delta")
+        if isinstance(thinking, str) and thinking:
+            return ("answer.thinking", "delta", thinking)
+        if payload.get("delta"):
+            return ("answer.delta", "text", str(payload.get("text") or ""))
+        return None
 
     async def post(self, target: NotifyTarget, text: str, *, reply_to: str | None = None,
                    idempotency_key: str | None = None) -> PostReceipt:
@@ -155,11 +209,43 @@ class WebChannelAdapter(ChannelAdapter):
             return DeliveryReceipt(channel="web", success=True)
         if self.outbound_gate is not None:
             await self.outbound_gate.wait("channel-web.deliver")
+        corr_id = envelope.correlation_id
+        delta_info = self._coalescible_delta(envelope)
+        if delta_info is not None:
+            sse_q = self._sse_queues.get(corr_id)
+            if sse_q is None:
+                return DeliveryReceipt(
+                    channel="web",
+                    success=False,
+                    error=f"no active SSE stream for correlation {corr_id}",
+                )
+            if sse_q.full():
+                return DeliveryReceipt(channel="web", success=False, error="SSE queue full")
+            kind, field_name, chunk = delta_info
+            buf = self._delta_buffers.get(corr_id)
+            if buf is not None and buf.kind != kind:
+                self._flush_delta(corr_id)
+                buf = None
+            if buf is None:
+                buf = _DeltaBuffer(kind=kind, field=field_name, chunks=[chunk], length=len(chunk), paths=list(paths))
+                self._delta_buffers[corr_id] = buf
+            else:
+                buf.chunks.append(chunk)
+                buf.length += len(chunk)
+            if self._delta_coalesce_seconds <= 0 or buf.length >= self._delta_coalesce_max_chars:
+                self._flush_delta(corr_id)
+            elif buf.timer is None:
+                buf.timer = asyncio.get_running_loop().call_later(
+                    self._delta_coalesce_seconds, self._flush_delta, corr_id
+                )
+            return DeliveryReceipt(channel="web", success=True)
+
+        # Non-delta barrier event: flush any pending delta chunks first to preserve strict ordering.
+        self._flush_delta(corr_id)
         if self._bus:
             envelope = replace(envelope, payload={
                 key: chat_attachments.redact(value, self._bus.runtime_root, paths=paths)
                 if isinstance(value, str) else value for key, value in envelope.payload.items()})
-        corr_id = envelope.correlation_id
         saved: DeliveryReceipt | None = None
         if _ephemeral_chat(envelope):
             # Shown on the live stream only. A journal replay after restart has no awaiting entry and would
@@ -413,10 +499,12 @@ class WebChannelAdapter(ChannelAdapter):
             else:
                 self._active_sse_consumers.pop(correlation_id, None)
             if remaining_consumers <= 0 and self._sse_queues.get(correlation_id) is sse_q:
+                self._cancel_delta(correlation_id)
                 self._sse_queues.pop(correlation_id, None)
 
     def close_sse_stream(self, correlation_id: str) -> None:
         if self._active_sse_consumers.get(correlation_id, 0) <= 0:
+            self._cancel_delta(correlation_id)
             self._sse_queues.pop(correlation_id, None)
 
     # --- Outbound: Bus → SSE ---

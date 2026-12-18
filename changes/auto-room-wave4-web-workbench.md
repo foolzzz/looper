@@ -1,0 +1,9 @@
+### Added
+
+- **Autonomous Room Workbench, 4D Collaboration Metrics & Resident Specialists UI**:
+  - Added typed client wrappers (`web/src/lib/specialists-api.ts`) for collaboration metrics, resident specialists CRUD, 4-section bounded module memory revisions, direct worker chat close with structured `409 Conflict` handling, and extended `operator_chat.send` (`live_worker` / `specialist` targets + `steer` delivery) with graceful degradation on older servers.
+  - Upgraded Task Room (`WorkRoomPanel` & `TaskRoomTab`) with live roster `@mention` autocomplete (Chinese IME composition-safe + keyboard navigation), thread grouping (`#T`), round counters, 3-round circuit-break badges, wake-on-mention `delivery_state`, deterministic `resolved_by` chips, and `operator_direct` tags.
+  - Added All-Workers Consensus status badge (`ConsensusStatusBadge`) with expandable Peer Critic concerns and a 1-click "Promote to Resident Specialist" modal in `LiveWorkerPanel` and task headers.
+  - Added 4-dimension `<CollaborationMetricsSection />` (Delivery Speed, Collaboration Autonomy, Quality & Friction, Cost Efficiency, `employee` vs `planner` comparison, low-sample `n < 10` notice) on Dashboard and default-collapsed `<TaskCollaborationScorecard />` (with always-visible alert badges and `2×2` mobile grid) on Task Detail.
+  - Added a lazy, default-collapsed Resident Specialists section in `WorkList` (indexed into `Cmd+K` when loaded), `<ProjectSpecialistsPanel />` with 4-section bounded module memory editor + draft approval/rollback in Project settings, and `<DirectWorkerChatView />` with streaming + `steer` and `409 Conflict` dirty-worktree Force Close confirmation.
+  - Hid legacy Pipeline/Workflow/Planner creation UI for `employee` tasks while preserving read-only historical `PipelineTab` when `steps.length > 0` or `coordinator_mode === "planner"`.

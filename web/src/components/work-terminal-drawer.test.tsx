@@ -6,6 +6,7 @@ import {
   buildCliResumeCommand,
   extractTerminalErrorSnippet,
   stripAnsi,
+  TerminalOutputDrainQueue,
   WorkTerminalDrawer,
   type DesktopTerminalBridge,
 } from "@/components/work-terminal-drawer";
@@ -463,5 +464,167 @@ describe("WorkTerminalDrawer", () => {
 
     expect(openPath).toHaveBeenCalledWith("/tmp/worktree-a", "vscode");
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("VS Code binary not found");
+  });
+
+  it("keeps PTY sessions alive across drawer collapse and task switches, and evicts LRU at pool cap", async () => {
+    let seq = 0;
+    const dataListeners = new Set<(ev: { sessionId: string; data: string }) => void>();
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn(async (cwd: string) => {
+        seq += 1;
+        return { ok: true, sessionId: `term-pool-${seq}`, cwd };
+      }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn((cb) => { dataListeners.add(cb); return () => { dataListeners.delete(cb); }; }),
+      onExit: vi.fn(() => () => {}),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+
+    // Open terminal for task-a.
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer taskId="task-a" cwd="/tmp/repo-a" open maxPoolSessions={2} onClose={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(bridge.open).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      for (const cb of dataListeners) cb({ sessionId: "term-pool-1", data: "task-a-live-buffer\n" });
+    });
+    expect(host.textContent).toContain("task-a-live-buffer");
+
+    // Collapse drawer -> PTY stays alive (bridge.close NOT called).
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer taskId="task-a" cwd="/tmp/repo-a" open={false} maxPoolSessions={2} onClose={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(bridge.close).not.toHaveBeenCalled();
+
+    // Switch to task-b and open drawer -> opens term-pool-2 without killing term-pool-1.
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer taskId="task-b" cwd="/tmp/repo-b" open maxPoolSessions={2} onClose={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(bridge.open).toHaveBeenCalledTimes(2);
+    expect(bridge.close).not.toHaveBeenCalled();
+
+    // Switch back to task-a -> restores live buffer instantaneously with 0 new bridge.open calls,
+    // and promotes task-a to MRU so task-b becomes the LRU eviction candidate.
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer taskId="task-a" cwd="/tmp/repo-a" open maxPoolSessions={2} onClose={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(bridge.open).toHaveBeenCalledTimes(2);
+    expect(bridge.close).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("task-a-live-buffer");
+
+    // Open task-c at maxPoolSessions=2 -> evicts LRU session (task-b: term-pool-2), keeps task-a alive.
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer taskId="task-c" cwd="/tmp/repo-c" open maxPoolSessions={2} onClose={vi.fn()} />,
+      );
+    });
+    await settle();
+    expect(bridge.open).toHaveBeenCalledTimes(3);
+    expect(bridge.close).toHaveBeenCalledWith("term-pool-2");
+    expect(bridge.close).not.toHaveBeenCalledWith("term-pool-1");
+  });
+
+  it("drains large PTY output bursts cooperatively within the per-frame time budget", () => {
+    let clock = 0;
+    const frames: Array<() => void> = [];
+    const drained: string[] = [];
+
+    const queue = new TerminalOutputDrainQueue(
+      (chunk) => {
+        drained.push(chunk);
+        // Simulate 5ms write cost per slice so an 8ms budget drains at most 2 slices per frame.
+        clock += 5;
+      },
+      {
+        budgetMs: 8,
+        sliceChars: 64,
+        now: () => clock,
+        scheduleFrame: (cb) => {
+          frames.push(cb);
+          return frames.length;
+        },
+        cancelFrame: () => {},
+      },
+    );
+
+    // A 320-char burst splits into five 64-char slices -> schedules frame without blocking synchronously.
+    queue.enqueue("A".repeat(64) + "B".repeat(64) + "C".repeat(64) + "D".repeat(64) + "E".repeat(64));
+    expect(drained).toHaveLength(0);
+    expect(queue.pendingCount()).toBe(5);
+    expect(frames).toHaveLength(1);
+
+    // Frame 1 drains 2 slices (10ms >= 8ms budget) and yields the remaining 3 slices to frame 2.
+    frames.shift()!();
+    expect(drained).toHaveLength(2);
+    expect(drained[0][0]).toBe("A");
+    expect(drained[1][0]).toBe("B");
+    expect(queue.pendingCount()).toBe(3);
+    expect(frames).toHaveLength(1);
+
+    // Frame 2 drains 2 more slices (C, D) and schedules frame 3 for E.
+    frames.shift()!();
+    expect(drained).toHaveLength(4);
+    expect(queue.pendingCount()).toBe(1);
+    expect(frames).toHaveLength(1);
+
+    // Frame 3 drains the final slice E.
+    frames.shift()!();
+    expect(drained).toHaveLength(5);
+    expect(drained[4][0]).toBe("E");
+    expect(queue.pendingCount()).toBe(0);
+    expect(frames).toHaveLength(0);
+
+    queue.dispose();
+  });
+
+  it("localizes TerminalTabPane placeholder, aria-label, connecting, exited, and error strings in en locale", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const exitListeners = new Set<(ev: { sessionId: string; code: number | null }) => void>();
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn()
+        .mockResolvedValueOnce({ ok: true, sessionId: "term-en-1", cwd: "/tmp/en-repo" })
+        .mockResolvedValueOnce({ ok: false }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn(() => () => {}),
+      onExit: vi.fn((cb) => { exitListeners.add(cb); return () => { exitListeners.delete(cb); }; }),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+
+    await act(async () => {
+      root.render(<WorkTerminalDrawer taskId="t-en" cwd="/tmp/en-repo" open onClose={vi.fn()} />);
+    });
+    await settle();
+
+    expect(host.textContent).toContain("Connecting to terminal…");
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Terminal command input"]')!;
+    expect(input).not.toBeNull();
+    expect(input.placeholder).toBe("Type a command and press Enter…");
+
+    act(() => {
+      for (const cb of exitListeners) cb({ sessionId: "term-en-1", code: 0 });
+    });
+    expect(input.placeholder).toBe("Terminal exited. Click Restart above to reopen.");
+
+    // Failed open shows localized English fallback error message.
+    await act(async () => {
+      root.render(<WorkTerminalDrawer taskId="t-en-err" cwd="/tmp/en-err" open onClose={vi.fn()} />);
+    });
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Unable to start local terminal");
   });
 });

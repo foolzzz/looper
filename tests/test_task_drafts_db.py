@@ -418,8 +418,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.oauth_start", "provider_pool.oauth_poll", "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
         "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
-        # Operator session forking and session rename/archive prefs: operator-only; no Manager tool.
-        "operator_chat.fork_session", "operator_chat.update_session",
+        # Operator session forking, session rename/archive prefs, and single-message Wire-Diet detail: operator-only; no Manager tool.
+        "operator_chat.fork_session", "operator_chat.update_session", "operator_chat.message_detail",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
         "tasks.diff",
         # Declarative worktree lifecycle hooks & pluggable remote env provider (Phase E5): operator-only, no Manager tool.
@@ -490,7 +490,13 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
         "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees",
         # Read-only token & budget spend analytics by time range, project, and task; no Manager tool.
-        "cost_analytics"}
+        "cost_analytics",
+        # 4-dimension collaboration efficiency metrics & global/project resident specialists + direct workbench chat.
+        "metrics.collaboration_overview", "metrics.task_collaboration",
+        "specialists.archive", "specialists.create", "specialists.direct_chat.close",
+        "specialists.get", "specialists.list",
+        "specialists.memory.approve_draft", "specialists.memory.rollback", "specialists.memory.update",
+        "specialists.promote_from_dispatch", "specialists.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

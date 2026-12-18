@@ -1591,6 +1591,61 @@ async def _model_name_parameters_pending(conn: asyncpg.Connection) -> bool:
         "AND strpos(pg_get_constraintdef(oid), $1) = 0)", MODEL_NAME_PATTERN)
 
 
+_RE_MIGRATION_EXISTS_PARAM = re.compile(
+    r"^\s*SELECT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+schema_migrations\s+WHERE\s+name\s*=\s*\$1\s*\)\s*;?\s*$",
+    re.I,
+)
+_RE_MIGRATION_EXISTS_LITERAL = re.compile(
+    r"^\s*SELECT\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+schema_migrations\s+WHERE\s+name\s*=\s*'([^']+)'\s*\)\s*;?\s*$",
+    re.I,
+)
+_RE_MIGRATION_INSERT_PARAM = re.compile(
+    r"^\s*INSERT\s+INTO\s+schema_migrations\s*\(\s*name\s*\)\s*VALUES\s*\(\s*\$1\s*\)"
+    r"(?:\s+ON\s+CONFLICT(?:\s*\([^)]*\))?\s+DO\s+NOTHING)?\s*;?\s*$",
+    re.I,
+)
+_RE_MIGRATION_DELETE_PARAM = re.compile(
+    r"^\s*DELETE\s+FROM\s+schema_migrations\s+WHERE\s+name\s*=\s*\$1\s*;?\s*$",
+    re.I,
+)
+
+
+class _MigrationConn:
+    """Connection proxy that serves ``schema_migrations`` existence probes from one preloaded set."""
+
+    def __init__(self, conn: asyncpg.Connection, applied: set[str]) -> None:
+        self._conn = conn
+        self._applied = applied
+
+    async def fetchval(self, query: str, *args: object, **kwargs: object) -> object:
+        if not kwargs:
+            if len(args) == 1 and isinstance(args[0], str) and _RE_MIGRATION_EXISTS_PARAM.match(query):
+                return args[0] in self._applied
+            if not args and (match := _RE_MIGRATION_EXISTS_LITERAL.match(query)):
+                return match.group(1) in self._applied
+        return await self._conn.fetchval(query, *args, **kwargs)
+
+    async def execute(self, query: str, *args: object, **kwargs: object) -> object:
+        result = await self._conn.execute(query, *args, **kwargs)
+        if "schema_migrations" in query.lower():
+            if not kwargs and len(args) == 1 and isinstance(args[0], str):
+                if _RE_MIGRATION_INSERT_PARAM.match(query):
+                    self._applied.add(args[0])
+                    return result
+                if _RE_MIGRATION_DELETE_PARAM.match(query):
+                    self._applied.discard(args[0])
+                    return result
+            self._applied = {row["name"] for row in await self._conn.fetch("SELECT name FROM schema_migrations")}
+        return result
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+async def _load_applied_migrations(conn: asyncpg.Connection) -> set[str]:
+    return {row["name"] for row in await conn.fetch("SELECT name FROM schema_migrations")}
+
+
 async def ensure_schema(pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
     from .bridge_upgrade import BASELINE, upgrade_from_bridge
 
@@ -1603,11 +1658,13 @@ async def ensure_schema(pool: asyncpg.Pool | asyncpg.Connection | None = None) -
             await conn.execute(sql)
         elif state == "bridge":
             await upgrade_from_bridge(conn)
+        applied = await _load_applied_migrations(conn)
+        migration_conn = _MigrationConn(conn, applied)
         for migration in _MIGRATIONS:
             started = time.monotonic()
             # The timing line follows what apply actually did: a satisfied pending() probe does not
             # rule out constraint-validation and marker-repair branches, so apply reports work itself.
-            did_work = await migration.apply(conn, sql=sql, state=state)
+            did_work = await migration.apply(migration_conn, sql=sql, state=state)
             if did_work:
                 logger.info("migration applied: %s order=%d in %.3fs",
                             migration.name, migration.order, time.monotonic() - started)
@@ -1646,8 +1703,10 @@ async def schema_change_pending(conn: asyncpg.Connection) -> bool:
         if state == "bridge":
             return True
         if state == "current":
+            applied = await _load_applied_migrations(conn)
+            migration_conn = _MigrationConn(conn, applied)
             for migration in _PENDING_MIGRATIONS:
-                if await migration.pending(conn):
+                if await migration.pending(migration_conn):
                     return True
         return False
 
