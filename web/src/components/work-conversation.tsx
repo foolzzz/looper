@@ -6,6 +6,7 @@ import { ComposerProfilePill } from "@/components/composer-profile-pill";
 import type { MarkdownArtifactRef } from "@/components/markdown";
 import { CliSessionRelayBar } from "@/components/import-session-dialog";
 import { SelectionQuoteButton } from "@/components/selection-quote-button";
+import { VirtualizedFeedList } from "@/components/virtualized-feed";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
 import { extractArtifactsFromMessages, type ArtifactCollection } from "@/lib/artifacts";
@@ -52,7 +53,7 @@ import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkManagerConversation, type UseWorkManagerConversationOptions } from "@/lib/use-work-manager-conversation";
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
 import { errorText } from "@/lib/use-action";
-import { clearWorkConversationMemory, useWorkConversationState, useWorkConversationViewport } from "@/lib/use-work-conversation-state";
+import { clearWorkConversationMemory, useWorkConversationState, useWorkConversationViewport, workConversationKey } from "@/lib/use-work-conversation-state";
 import { formatBytes } from "@/lib/utils";
 import { V1Error } from "@/lib/v1";
 import { isMissingOperation } from "@/lib/work";
@@ -404,10 +405,23 @@ function sendFailure(error: unknown): string {
 const NEAR_BOTTOM = 48;
 
 /** Shows "跳到最新" after new rows arrive while the reader is away from the bottom. */
-function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
+function useJumpToLatest(
+  viewport: { current: HTMLDivElement | null },
+  contentSignature: string,
+  ownerKey: string,
+) {
   const [show, setShow] = useState(false);
   const away = useRef(false);
   const height = useRef<number | null>(null);
+  const prevOwnerRef = useRef(ownerKey);
+  if (prevOwnerRef.current !== ownerKey) {
+    prevOwnerRef.current = ownerKey;
+    away.current = false;
+    height.current = null;
+  }
+  useEffect(() => {
+    setShow(false);
+  }, [ownerKey]);
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element || element.clientHeight <= 0) return;
@@ -424,7 +438,7 @@ function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
       away.current = false;
       setShow(false);
     } else if (grew && away.current) setShow(true);
-  });
+  }, [viewport, contentSignature, ownerKey]);
   useEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -434,9 +448,9 @@ function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
       away.current = gap > NEAR_BOTTOM;
       if (!away.current) setShow(false);
     };
-    element.addEventListener("scroll", onScroll);
+    element.addEventListener("scroll", onScroll, { passive: true });
     return () => element.removeEventListener("scroll", onScroll);
-  }, [viewport]);
+  }, [viewport, ownerKey]);
   const jump = () => {
     const element = viewport.current;
     if (!element) return;
@@ -722,8 +736,6 @@ export function WorkConversation(props: WorkConversationProps) {
       || Boolean(previewAttachment)
     ),
   );
-  const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
-  const jump = useJumpToLatest(position.viewport);
   const folded = useMemo(
     () => (missing ? { messages: [] as WorkPaneMessage[], phase: "", thinking: "", liveTools: [] as LiveToolCall[] } : foldStream(messages, events ?? [])),
     [missing, messages, events],
@@ -732,6 +744,37 @@ export function WorkConversation(props: WorkConversationProps) {
   const shownThinking = thinking ?? folded.thinking;
   const shownLiveTools = liveTools ?? folded.liveTools;
   const shown = folded.messages;
+  const threadStorageKey = useMemo(() => workConversationKey(identity), [
+    identity.kind,
+    identity.kind === "manager" ? identity.managerId : identity.taskId,
+    identity.sessionId,
+  ]);
+  const contentSignature = useMemo(() => {
+    const first = shown[0];
+    const last = shown[shown.length - 1];
+    const lastRecord = props.records?.[props.records.length - 1];
+    return [
+      history,
+      shown.length,
+      first?.id ?? "",
+      last?.id ?? "",
+      last?.content.length ?? 0,
+      props.records?.length ?? 0,
+      lastRecord ? `${lastRecord.source}:${lastRecord.id}:${"result" in lastRecord && lastRecord.result !== undefined ? 1 : 0}` : "",
+    ].join("|");
+  }, [history, shown, props.records]);
+  const position = useWorkConversationViewport(
+    identity,
+    history === "ready" || history === "empty" || messages.length > 0,
+    contentSignature,
+  );
+  const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+  const setViewportRef = useCallback((node: HTMLDivElement | null) => {
+    position.viewport.current = node;
+    setViewportEl(node);
+  }, [position.viewport]);
+  const jump = useJumpToLatest(position.viewport, contentSignature, ownerKey);
+  const getMessageKey = useCallback((message: WorkPaneMessage) => `message:${message.id}`, []);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [expandedToolId, setExpandedToolId] = useState<string | null>(null);
   const prevReplyingRef = useRef(Boolean(replying));
@@ -802,7 +845,7 @@ export function WorkConversation(props: WorkConversationProps) {
         </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={position.viewport} aria-label="对话历史" className="min-h-0 flex-1 overflow-y-auto px-5 py-6 [overflow-anchor:none]">
+      <div ref={setViewportRef} aria-label="对话历史" className="min-h-0 flex-1 overflow-y-auto px-5 py-6 [overflow-anchor:none]">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
         {history === "loading" && shown.length === 0 && <p role="status" className="text-sm text-muted-foreground">{loadingText ?? LOADING}</p>}
         {history === "error" && (
@@ -834,17 +877,32 @@ export function WorkConversation(props: WorkConversationProps) {
             dividerBefore={position.divider}
             onOpenArtifact={props.onOpenArtifact}
             artifactsByMessage={artifactCollection?.byMessage}
+            scrollElement={viewportEl}
           />
-        ) : (history !== "error" || shown.length > 0) && shown.map(message => <div key={message.id} data-feed-key={`message:${message.id}`}
-            data-row-time={Date.parse(message.created_at ?? "") || undefined} className="shrink-0">
-            {position.divider === `message:${message.id}` && <WorkSinceAway />}
-            <WorkMessageRow
-              message={message}
-              onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
-              onOpenArtifact={props.onOpenArtifact}
-              messageArtifacts={artifactCollection?.byMessage.get(message.id)}
-            />
-          </div>)}
+        ) : (history !== "error" || shown.length > 0) && (
+          <VirtualizedFeedList
+            items={shown}
+            getKey={getMessageKey}
+            scrollElement={viewportEl}
+            threadKey={threadStorageKey}
+            renderItem={(message) => (
+              <div
+                key={message.id}
+                data-feed-key={`message:${message.id}`}
+                data-row-time={Date.parse(message.created_at ?? "") || undefined}
+                className="shrink-0"
+              >
+                {position.divider === `message:${message.id}` && <WorkSinceAway />}
+                <WorkMessageRow
+                  message={message}
+                  onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
+                  onOpenArtifact={props.onOpenArtifact}
+                  messageArtifacts={artifactCollection?.byMessage.get(message.id)}
+                />
+              </div>
+            )}
+          />
+        )}
         </div>
       </div>
       <SelectionQuoteButton
@@ -1353,10 +1411,13 @@ export function PlannerWorkConversation({
   const taskStatus = detail?.status;
 
   useEffect(() => () => {
+    if (!missing && liveRef.current.taskId === taskId && liveRef.current.history !== "loading" && liveRef.current.messages.length > 0) {
+      store.cache(cacheKey, { messages: liveRef.current.messages });
+    }
     replyRef.current.cancel();
     for (const cancel of [...steersRef.current]) cancel();
     steersRef.current.clear();
-  }, [taskId]);
+  }, [taskId, missing, store, cacheKey]);
 
   useEffect(() => {
     if (missing) return;
@@ -1411,10 +1472,11 @@ export function PlannerWorkConversation({
 
   useEffect(() => {
     if (live.taskId !== taskId || missing || live.history === "loading") return;
+    if (live.messages.some((message) => message.streaming)) return;
     store.cache(cacheKey, { messages: live.messages });
     const history = historyFrom(live.messages);
     if (history.length) conversation.rememberHistory(history);
-  }, [live, taskId, missing, store, cacheKey]);
+  }, [live.taskId, live.history, live.messages, taskId, missing, store, cacheKey]);
 
   const restoreDraft = (extra: string[] = []) => {
     const list = [...extra, ...stagedRef.current];

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey } from "react";
 import {
   BookOpen,
   Bot,
@@ -78,6 +78,84 @@ interface PaletteItem {
 const DEBOUNCE_MS = 160;
 const EMPTY_QUERY_TOTAL_CAP = 60;
 const EMPTY_QUERY_DYNAMIC_GROUP_CAP = 6;
+export const COMMAND_PALETTE_CACHE_TTL_MS = 30_000;
+
+export interface CommandPaletteSessionEntry {
+  managerId: string;
+  managerName: string;
+  session: UnifiedManagerSession;
+}
+
+interface CommandPaletteIndexCache {
+  managers: ManagerRosterItem[];
+  sessions: CommandPaletteSessionEntry[];
+  poolAccounts: ProviderPoolAccount[];
+  playbooks: DigitalEmployeePlaybook[];
+  fetchedAt: number;
+  hasData: boolean;
+}
+
+const paletteIndexCache: CommandPaletteIndexCache = {
+  managers: [],
+  sessions: [],
+  poolAccounts: [],
+  playbooks: [],
+  fetchedAt: 0,
+  hasData: false,
+};
+
+export function clearCommandPaletteCache(): void {
+  paletteIndexCache.managers = [];
+  paletteIndexCache.sessions = [];
+  paletteIndexCache.poolAccounts = [];
+  paletteIndexCache.playbooks = [];
+  paletteIndexCache.fetchedAt = 0;
+  paletteIndexCache.hasData = false;
+}
+
+export function warmCommandPaletteCache(
+  partial: Partial<Omit<CommandPaletteIndexCache, "hasData">>,
+): void {
+  if (partial.managers !== undefined) paletteIndexCache.managers = partial.managers;
+  if (partial.sessions !== undefined) paletteIndexCache.sessions = partial.sessions;
+  if (partial.poolAccounts !== undefined) paletteIndexCache.poolAccounts = partial.poolAccounts;
+  if (partial.playbooks !== undefined) paletteIndexCache.playbooks = partial.playbooks;
+  paletteIndexCache.fetchedAt = partial.fetchedAt ?? Date.now();
+  paletteIndexCache.hasData = true;
+}
+
+function scheduleAfterFirstPaint(callback: () => void): () => void {
+  let timerId: number | null = null;
+  let frameId: number | null = null;
+  let cancelled = false;
+
+  const scheduleTask = () => {
+    if (cancelled) return;
+    frameId = null;
+    timerId = window.setTimeout(() => {
+      timerId = null;
+      if (!cancelled) callback();
+    }, 0);
+  };
+
+  if (typeof window.requestAnimationFrame === "function") {
+    frameId = window.requestAnimationFrame(scheduleTask);
+  } else {
+    scheduleTask();
+  }
+
+  return () => {
+    cancelled = true;
+    if (frameId !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(frameId);
+      frameId = null;
+    }
+    if (timerId !== null) {
+      window.clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+}
 
 function useSafeWaitingGateCount(): number {
   try {
@@ -182,78 +260,117 @@ export function CommandPalette({
   const waitingGatesCount = useSafeWaitingGateCount();
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
-  const [managers, setManagers] = useState<ManagerRosterItem[]>([]);
-  const [sessions, setSessions] = useState<{ managerId: string; managerName: string; session: UnifiedManagerSession }[]>([]);
-  const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>([]);
-  const [playbooks, setPlaybooks] = useState<DigitalEmployeePlaybook[]>([]);
+  const [managers, setManagers] = useState<ManagerRosterItem[]>(() => paletteIndexCache.managers);
+  const [sessions, setSessions] = useState<CommandPaletteSessionEntry[]>(() => paletteIndexCache.sessions);
+  const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>(() => paletteIndexCache.poolAccounts);
+  const [playbooks, setPlaybooks] = useState<DigitalEmployeePlaybook[]>(() => paletteIndexCache.playbooks);
   const [taskMatches, setTaskMatches] = useState<SelectCandidate[]>([]);
   const [searchingTasks, setSearchingTasks] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Focus immediately on Frame 1 before paint so Cmd+K is interactive in <16ms.
+  useLayoutEffect(() => {
+    if (!open) return;
+    inputRef.current?.focus();
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setIndex(0);
     setTaskMatches([]);
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
+
+    if (paletteIndexCache.hasData) {
+      setManagers(paletteIndexCache.managers);
+      setSessions(paletteIndexCache.sessions);
+      setPoolAccounts(paletteIndexCache.poolAccounts);
+      setPlaybooks(paletteIndexCache.playbooks);
+      if (Date.now() - paletteIndexCache.fetchedAt < COMMAND_PALETTE_CACHE_TTL_MS) {
+        return;
+      }
+    }
+
     const ctrl = new AbortController();
     let live = true;
 
-    fetchManagerRoster(ctrl.signal).then(async (roster) => {
+    // Zero blocking HTTP requests on open: refresh stale index lazily after first paint (rAF -> setTimeout(0)).
+    const cancelSchedule = scheduleAfterFirstPaint(() => {
       if (!live || ctrl.signal.aborted) return;
-      setManagers(roster);
-      const rosterNames = new Map(roster.map((m) => [m.id, m.name]));
-      const sessionBatches = await Promise.all(
-        roster.slice(0, 6).map(async (m) => {
-          const rows = await fetchUnifiedManagerSessions(m.id, ctrl.signal).catch(() => []);
-          return rows.slice(0, 8).map((session) => {
-            const targetMgrId = session.originManagerId || m.id;
-            const targetMgrName = session.originManagerLabel || rosterNames.get(targetMgrId) || m.name;
-            return { managerId: targetMgrId, managerName: targetMgrName, session };
+
+      const rosterTask = fetchManagerRoster(ctrl.signal).then(async (roster) => {
+        if (!live || ctrl.signal.aborted) return;
+        paletteIndexCache.managers = roster;
+        setManagers(roster);
+        const rosterNames = new Map(roster.map((m) => [m.id, m.name]));
+        const sessionBatches = await Promise.all(
+          roster.slice(0, 6).map(async (m) => {
+            const rows = await fetchUnifiedManagerSessions(m.id, ctrl.signal).catch(() => []);
+            return rows.slice(0, 8).map((session) => {
+              const targetMgrId = session.originManagerId || m.id;
+              const targetMgrName = session.originManagerLabel || rosterNames.get(targetMgrId) || m.name;
+              return { managerId: targetMgrId, managerName: targetMgrName, session };
+            });
+          }),
+        );
+        if (!live || ctrl.signal.aborted) return;
+        const seen = new Set<string>();
+        const flat = sessionBatches
+          .flat()
+          .filter((entry) => {
+            if (entry.session.state === "archived") return false;
+            const key = `${entry.managerId}:${entry.session.sessionId}`;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          })
+          .sort((a, b) => {
+            const ta = a.session.lastActivityAt ? Date.parse(a.session.lastActivityAt) || 0 : 0;
+            const tb = b.session.lastActivityAt ? Date.parse(b.session.lastActivityAt) || 0 : 0;
+            return tb - ta;
           });
-        }),
-      );
-      if (!live || ctrl.signal.aborted) return;
-      const seen = new Set<string>();
-      const flat = sessionBatches
-        .flat()
-        .filter((entry) => {
-          if (entry.session.state === "archived") return false;
-          const key = `${entry.managerId}:${entry.session.sessionId}`;
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
+        paletteIndexCache.sessions = flat;
+        setSessions(flat);
+      }).catch(() => {});
+
+      const poolTask = fetchProviderPoolAccounts(undefined, ctrl.signal)
+        .then((rows) => {
+          if (!live || ctrl.signal.aborted) return;
+          const next = Array.isArray(rows) ? rows : [];
+          paletteIndexCache.poolAccounts = next;
+          setPoolAccounts(next);
         })
-        .sort((a, b) => {
-          const ta = a.session.lastActivityAt ? Date.parse(a.session.lastActivityAt) || 0 : 0;
-          const tb = b.session.lastActivityAt ? Date.parse(b.session.lastActivityAt) || 0 : 0;
-          return tb - ta;
+        .catch(() => {
+          if (live && !ctrl.signal.aborted) {
+            paletteIndexCache.poolAccounts = [];
+            setPoolAccounts([]);
+          }
         });
-      setSessions(flat);
-    }).catch(() => {});
 
-    fetchProviderPoolAccounts(undefined, ctrl.signal)
-      .then((rows) => {
-        if (!live || ctrl.signal.aborted) return;
-        setPoolAccounts(Array.isArray(rows) ? rows : []);
-      })
-      .catch(() => {
-        if (live && !ctrl.signal.aborted) setPoolAccounts([]);
-      });
+      const playbooksTask = listPlaybooks("manager", ctrl.signal)
+        .then((rows) => {
+          if (!live || ctrl.signal.aborted) return;
+          const next = Array.isArray(rows) ? rows : [];
+          paletteIndexCache.playbooks = next;
+          setPlaybooks(next);
+        })
+        .catch(() => {
+          if (live && !ctrl.signal.aborted) {
+            paletteIndexCache.playbooks = [];
+            setPlaybooks([]);
+          }
+        });
 
-    listPlaybooks("manager", ctrl.signal)
-      .then((rows) => {
+      void Promise.all([rosterTask, poolTask, playbooksTask]).then(() => {
         if (!live || ctrl.signal.aborted) return;
-        setPlaybooks(Array.isArray(rows) ? rows : []);
-      })
-      .catch(() => {
-        if (live && !ctrl.signal.aborted) setPlaybooks([]);
+        paletteIndexCache.hasData = true;
+        paletteIndexCache.fetchedAt = Date.now();
       });
+    });
 
     return () => {
       live = false;
+      cancelSchedule();
       ctrl.abort();
-      window.clearTimeout(focusTimer);
     };
   }, [open]);
 
