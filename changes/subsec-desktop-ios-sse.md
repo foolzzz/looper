@@ -1,3 +1,0 @@
-### Changed
-
-- **Sub-second SSE realtime streaming on macOS Desktop and iOS**: Added a persistent main-process SSE client (`GET /api/v1/events/stream`) in Looper Desktop with `Last-Event-ID` reconnect backoff, downgraded the 15s tray poll timer to disconnected-fallback only, replaced Quick Ask's 1.5s reply polling loop with live `POST /api/v1/operator_chat/reply_events` streaming (including collapsible `answer.thinking` and live `agent.tool.start` badges) plus IPC-forwarded `live_worker.delta` / `live_worker.state` / `room.message` updates; updated Looper iOS (`LooperKit` + `LooperApp`) to decode and render `answer.thinking`, `agent.tool.start`, `live_worker.delta`, `live_worker.state`, and `room.message` directly from SSE with zero polling.
