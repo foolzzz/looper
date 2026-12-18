@@ -47,6 +47,14 @@ struct TaskWorkspaceDetailView: View {
     @State private var isLoadingGitPR = false
     @State private var gitPRError: String?
 
+    // Live Workers & Auto-Review state
+    @State private var liveWorkersResponse: LiveWorkersListResponse?
+    @State private var isLoadingLiveWorkers = false
+    @State private var isUpdatingReviewToggle = false
+    @State private var liveWorkersError: String?
+    @State private var liveWorkersNotice: String?
+    @State private var selectedLiveWorker: LiveWorkerSummary?
+
     // Quick instruction & voice dictation composer state
     @State private var instructionDraft = ""
     @State private var dictationController = VoiceDictationController()
@@ -107,7 +115,9 @@ struct TaskWorkspaceDetailView: View {
                 }
             }
             .task(id: initialTask.taskId) {
-                await loadFullDetail()
+                async let detailLoad: Void = loadFullDetail()
+                async let workersLoad: Void = loadLiveWorkers()
+                _ = await (detailLoad, workersLoad)
             }
             .onChange(of: selectedTab) { _, newTab in
                 Task { await ensureTabLoaded(newTab) }
@@ -129,6 +139,16 @@ struct TaskWorkspaceDetailView: View {
                 ) { confirmation in
                     diffCommentBanner = confirmation
                 }
+            }
+            .sheet(item: $selectedLiveWorker) { worker in
+                LiveWorkerDetailSheet(
+                    initialWorker: worker,
+                    isReadOnly: isReadOnly,
+                    store: store,
+                    onMutated: {
+                        Task { await loadLiveWorkers() }
+                    }
+                )
             }
         }
     }
@@ -264,6 +284,10 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
+                if liveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
+                    liveWorkersSection
+                }
+
                 if let progress = task.latestProgress, !progress.isEmpty {
                     detailSection(title: store.tx("最新进展", "Latest Progress")) {
                         Text(progress)
@@ -272,7 +296,8 @@ struct TaskWorkspaceDetailView: View {
                     }
                 }
 
-                if !task.steps.isEmpty {
+                let hideEmptyLegacySteps = liveWorkersResponse?.coordinatorMode == "employee" && task.steps.isEmpty
+                if !hideEmptyLegacySteps && !task.steps.isEmpty {
                     detailSection(title: store.tx("步骤", "Steps")) {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(task.steps) { step in
@@ -737,7 +762,10 @@ struct TaskWorkspaceDetailView: View {
 
     private func reloadActiveTab() async {
         switch selectedTab {
-        case .control: await loadFullDetail()
+        case .control:
+            async let detailLoad: Void = loadFullDetail()
+            async let workersLoad: Void = loadLiveWorkers()
+            _ = await (detailLoad, workersLoad)
         case .diff: await loadDiff()
         case .files: await loadFiles()
         case .gitPR: await loadGitAndPR()
@@ -765,6 +793,414 @@ struct TaskWorkspaceDetailView: View {
             displayedTask = try await store.fetchTaskDetail(taskId: initialTask.taskId)
         } catch {
             detailError = error.localizedDescription
+        }
+    }
+
+    private func loadLiveWorkers() async {
+        isLoadingLiveWorkers = true
+        liveWorkersError = nil
+        defer { isLoadingLiveWorkers = false }
+        do {
+            liveWorkersResponse = try await store.listLiveWorkers(taskId: initialTask.taskId)
+        } catch let apiError as LooperAPIError where Self.isUnsupportedLiveWorkersError(apiError) {
+            // Older Looper servers without live_workers endpoints stay silent and clean.
+            liveWorkersResponse = nil
+            liveWorkersError = nil
+        } catch {
+            liveWorkersError = error.localizedDescription
+        }
+    }
+
+    private func updateLiveWorkerReview(enabled: Bool, applyGlobally: Bool?) async {
+        guard !isReadOnly else { return }
+        isUpdatingReviewToggle = true
+        liveWorkersError = nil
+        liveWorkersNotice = nil
+        defer { isUpdatingReviewToggle = false }
+        do {
+            let response = try await store.setLiveWorkerReview(
+                enabled: enabled,
+                taskId: task.taskId,
+                applyGlobally: applyGlobally
+            )
+            LooperHaptics.success()
+            if let existing = liveWorkersResponse {
+                liveWorkersResponse = LiveWorkersListResponse(
+                    taskId: existing.taskId,
+                    coordinatorMode: existing.coordinatorMode,
+                    coordinatorSessionKey: existing.coordinatorSessionKey,
+                    reviewEnabled: response.reviewEnabled,
+                    globalReviewEnabled: response.globalReviewEnabled,
+                    taskReviewOverride: response.taskReviewOverride,
+                    workers: existing.workers
+                )
+            }
+            if applyGlobally == true {
+                liveWorkersNotice = response.globalReviewEnabled
+                    ? store.tx("已设为全局默认：自动跟审开启", "Saved as global default: Auto-Review On")
+                    : store.tx("已设为全局默认：自动跟审关闭", "Saved as global default: Auto-Review Off")
+            } else {
+                liveWorkersNotice = response.reviewEnabled
+                    ? store.tx("已为当前任务开启异步跟审", "Async review enabled for this task")
+                    : store.tx("已为当前任务关闭自动跟审", "Auto-review disabled for this task")
+            }
+            await loadLiveWorkers()
+        } catch {
+            LooperHaptics.error()
+            liveWorkersError = error.localizedDescription
+        }
+    }
+
+    private static func isUnsupportedLiveWorkersError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _):
+            return statusCode == 404 || statusCode == 501
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404
+                || statusCode == 501
+                || code == "not_found"
+                || code == "unknown_operation"
+                || code == "unsupported"
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Live Workers & Auto-Review Section
+
+    @ViewBuilder
+    private var liveWorkersSection: some View {
+        detailSection(title: store.tx("实时执行席位与自动跟审", "Live Workers & Auto-Review"), trailing: {
+            if isLoadingLiveWorkers {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Button {
+                    LooperHaptics.impactLight()
+                    Task { await loadLiveWorkers() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
+                }
+                .accessibilityLabel(store.tx("刷新实时席位", "Refresh live workers"))
+            }
+        }) {
+            VStack(alignment: .leading, spacing: 12) {
+                if let error = liveWorkersError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(LooperTheme.danger)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(LooperTheme.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(store.tx("重试", "Retry")) {
+                            Task { await loadLiveWorkers() }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button {
+                            liveWorkersError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(store.tx("关闭错误", "Dismiss error"))
+                    }
+                    .padding(10)
+                    .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let notice = liveWorkersNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(LooperTheme.success)
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            liveWorkersNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(store.tx("关闭提示", "Dismiss notice"))
+                    }
+                    .padding(10)
+                    .background(LooperTheme.success.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                if let resp = liveWorkersResponse {
+                    // 1-tap Review Toggle Bar
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Button {
+                                LooperHaptics.impactLight()
+                                Task {
+                                    await updateLiveWorkerReview(
+                                        enabled: !resp.reviewEnabled,
+                                        applyGlobally: nil
+                                    )
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isUpdatingReviewToggle {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                    } else {
+                                        Image(systemName: resp.reviewEnabled ? "checkmark.shield.fill" : "shield.slash")
+                                            .font(.caption)
+                                    }
+                                    Text(
+                                        resp.reviewEnabled
+                                            ? store.tx("自动跟审：异步开", "Review: Async On")
+                                            : store.tx("自动跟审：关", "Review: Off")
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                }
+                                .foregroundStyle(resp.reviewEnabled ? .white : .primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    resp.reviewEnabled
+                                        ? LooperTheme.success
+                                        : LooperTheme.separator.opacity(0.25),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isReadOnly || isUpdatingReviewToggle)
+
+                            if !isReadOnly {
+                                Button {
+                                    LooperHaptics.impactLight()
+                                    Task {
+                                        await updateLiveWorkerReview(
+                                            enabled: resp.reviewEnabled,
+                                            applyGlobally: true
+                                        )
+                                    }
+                                } label: {
+                                    Text(store.tx("设为全局默认", "Set as global default"))
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(isUpdatingReviewToggle)
+                            }
+
+                            Spacer(minLength: 0)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(
+                                resp.globalReviewEnabled
+                                    ? store.tx("全局默认：开", "Global default: On")
+                                    : store.tx("全局默认：关", "Global default: Off")
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            if resp.taskReviewOverride != nil {
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(store.tx("当前任务已单独配置", "Task override active"))
+                                    .font(.caption2)
+                                    .foregroundStyle(LooperTheme.accent)
+                            }
+                            if isReadOnly {
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Label(store.tx("只读", "Read-only"), systemImage: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(LooperTheme.warning)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    if resp.workers.isEmpty {
+                        Text(
+                            store.tx(
+                                "当前任务暂无活跃执行席位。",
+                                "No live worker seats attached to this task yet."
+                            )
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(resp.workers) { worker in
+                                Button {
+                                    LooperHaptics.impactLight()
+                                    selectedLiveWorker = worker
+                                } label: {
+                                    liveWorkerSeatRow(worker)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                } else if isLoadingLiveWorkers {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(store.tx("正在加载执行席位...", "Loading live workers..."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func liveWorkerSeatRow(_ worker: LiveWorkerSummary) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: worker.isReviewer ? "magnifyingglass.circle.fill" : "cpu.fill")
+                .font(.body)
+                .foregroundStyle(worker.isReviewer ? Color.indigo : LooperTheme.accent)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(worker.seatKey)
+                        .font(.subheadline.monospaced().weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    StatusPill(
+                        localizedWorkerState(worker),
+                        color: colorForWorkerState(worker)
+                    )
+                }
+
+                if !worker.title.isEmpty && worker.title != worker.seatKey {
+                    Text(worker.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 6) {
+                    Label(
+                        worker.isDuplex
+                            ? store.tx("双工", "Duplex")
+                            : store.tx("单轮", "Per-turn"),
+                        systemImage: worker.isDuplex ? "bolt.horizontal.fill" : "arrow.triangle.2.circlepath"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(worker.isDuplex ? LooperTheme.accent : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (worker.isDuplex ? LooperTheme.accent : Color.secondary).opacity(0.12),
+                        in: Capsule()
+                    )
+
+                    Text(store.tx("\(worker.turnCount) 轮", "\(worker.turnCount) turns"))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    if let cachePct = worker.cacheHitPercent {
+                        Text("Cache \(cachePct)%")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(cachePct >= 50 ? LooperTheme.success : .secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (cachePct >= 50 ? LooperTheme.success : Color.secondary).opacity(0.12),
+                                in: Capsule()
+                            )
+                    }
+
+                    if let verdict = worker.reviewVerdict, !verdict.isEmpty {
+                        StatusPill(
+                            verdict,
+                            color: verdictColor(verdict)
+                        )
+                    }
+                }
+
+                if let summary = worker.lastSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !summary.isEmpty {
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.top, 5)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(LooperTheme.separator.opacity(0.35), lineWidth: 0.6)
+        )
+    }
+
+    private func localizedWorkerState(_ worker: LiveWorkerSummary) -> String {
+        switch worker.state.lowercased() {
+        case "starting":
+            return store.tx("启动中", "Starting")
+        case "working":
+            return worker.isReviewer
+                ? store.tx("异步跟审", "Async Review")
+                : store.tx("工作中", "Working")
+        case "idle":
+            return store.tx("待命保活", "Idle Warm")
+        case "stopping":
+            return store.tx("停止中", "Stopping")
+        case "released":
+            return store.tx("已释放", "Released")
+        case "failed":
+            return store.tx("失败", "Failed")
+        default:
+            return worker.state
+        }
+    }
+
+    private func colorForWorkerState(_ worker: LiveWorkerSummary) -> Color {
+        switch worker.state.lowercased() {
+        case "starting":
+            return LooperTheme.info
+        case "working":
+            return worker.isReviewer ? Color.indigo : LooperTheme.info
+        case "idle":
+            return LooperTheme.success
+        case "stopping":
+            return LooperTheme.warning
+        case "released":
+            return .secondary
+        case "failed":
+            return LooperTheme.danger
+        default:
+            return .secondary
+        }
+    }
+
+    private func verdictColor(_ verdict: String) -> Color {
+        switch verdict.lowercased() {
+        case "pass", "approve", "approved", "lgtm", "ok":
+            return LooperTheme.success
+        case "changes_requested", "reject", "rejected", "fail", "failed":
+            return LooperTheme.danger
+        default:
+            return LooperTheme.warning
         }
     }
 
@@ -1448,6 +1884,556 @@ private struct TaskFilePreviewSheet: View {
         } catch {
             LooperHaptics.error()
             saveErrorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Native detail sheet for inspecting a single live worker seat, its stream events,
+/// modified files, room messages, collapsed technical metadata, and direct steer/interrupt/release controls.
+private struct LiveWorkerDetailSheet: View {
+    let initialWorker: LiveWorkerSummary
+    let isReadOnly: Bool
+    @Bindable var store: LooperStore
+    let onMutated: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var workerDetail: LiveWorkerReadResponse?
+    @State private var isLoading = false
+    @State private var isSubmittingAction = false
+    @State private var errorMessage: String?
+    @State private var actionNotice: String?
+    @State private var isMetadataExpanded = false
+    @State private var messageDraft = ""
+    @FocusState private var isDraftFocused: Bool
+
+    private var worker: LiveWorkerSummary {
+        workerDetail?.worker ?? initialWorker
+    }
+
+    private var events: [LiveWorkerEvent] {
+        workerDetail?.events ?? []
+    }
+
+    private var roomMessages: [LiveWorkerRoomMessage] {
+        workerDetail?.roomMessages ?? []
+    }
+
+    private var isReleased: Bool {
+        worker.state.lowercased() == "released"
+    }
+
+    private var canSendMessage: Bool {
+        !isReadOnly
+            && !isReleased
+            && !isSubmittingAction
+            && !messageDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let errorMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(LooperTheme.danger)
+                                Text(errorMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(LooperTheme.danger)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button(store.tx("重试", "Retry")) {
+                                    Task { await loadDetail() }
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                Button {
+                                    self.errorMessage = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(store.tx("关闭错误", "Dismiss error"))
+                            }
+                            .padding(10)
+                            .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if let actionNotice {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(LooperTheme.success)
+                                Text(actionNotice)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    self.actionNotice = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(store.tx("关闭提示", "Dismiss notice"))
+                            }
+                            .padding(10)
+                            .background(LooperTheme.success.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        // Header card
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: worker.isReviewer ? "magnifyingglass.circle.fill" : "cpu.fill")
+                                    .foregroundStyle(worker.isReviewer ? Color.indigo : LooperTheme.accent)
+                                Text(worker.seatKey)
+                                    .font(.headline.monospaced())
+                                Spacer()
+                                StatusPill(localizedState, color: stateColor)
+                            }
+
+                            if !worker.title.isEmpty && worker.title != worker.seatKey {
+                                Text(worker.title)
+                                    .font(.subheadline.weight(.medium))
+                            }
+
+                            HStack(spacing: 8) {
+                                Label(
+                                    worker.isDuplex
+                                        ? store.tx("双工长连接", "Duplex Chat")
+                                        : store.tx("单轮回退", "Per-turn Fallback"),
+                                    systemImage: worker.isDuplex ? "bolt.horizontal.fill" : "arrow.triangle.2.circlepath"
+                                )
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(worker.isDuplex ? LooperTheme.accent : .secondary)
+
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+
+                                Text(store.tx("\(worker.turnCount) 轮", "\(worker.turnCount) turns"))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+
+                                if let cachePct = worker.cacheHitPercent {
+                                    Text("·")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("Cache \(cachePct)%")
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(cachePct >= 50 ? LooperTheme.success : .secondary)
+                                }
+                            }
+
+                            if let summary = worker.lastSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !summary.isEmpty {
+                                Text(summary)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        // Low-frequency metadata collapsed by default (UX Evaluator Gate)
+                        DisclosureGroup(
+                            store.tx("席位元数据（路径、工作区与审阅记录）", "Seat Metadata (Paths, Workspace & Review)"),
+                            isExpanded: $isMetadataExpanded
+                        ) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                metadataRow(store.tx("工作区模式", "Worktree Mode"), value: worker.worktreeMode)
+                                if !worker.workDir.isEmpty {
+                                    metadataRow(store.tx("工作目录", "Work Dir"), value: worker.workDir, monospaced: true)
+                                }
+                                if !worker.ownedPaths.isEmpty {
+                                    metadataRow(
+                                        store.tx("归属路径", "Owned Paths"),
+                                        value: worker.ownedPaths.joined(separator: ", "),
+                                        monospaced: true
+                                    )
+                                }
+                                if let sha = worker.lastReviewedSha, !sha.isEmpty {
+                                    metadataRow(store.tx("最近审阅 SHA", "Last Reviewed SHA"), value: sha, monospaced: true)
+                                }
+                                if let verdict = worker.reviewVerdict, !verdict.isEmpty {
+                                    metadataRow(store.tx("审阅结论", "Review Verdict"), value: verdict)
+                                }
+                                if worker.fastFixRounds > 0 {
+                                    metadataRow(store.tx("快修轮次", "Fast-Fix Rounds"), value: "\(worker.fastFixRounds)")
+                                }
+                                if !worker.roleCharter.isEmpty {
+                                    metadataRow(store.tx("职责说明", "Charter"), value: worker.roleCharter)
+                                }
+                                metadataRow(
+                                    store.tx("保活状态", "Keep Open"),
+                                    value: worker.keepOpen ? store.tx("是", "Yes") : store.tx("否", "No")
+                                )
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                        .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        // Modified files
+                        if !worker.filesModified.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(store.tx("已修改文件 (\(worker.filesModified.count))", "Files Modified (\(worker.filesModified.count))"))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .textCase(.uppercase)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(worker.filesModified, id: \.self) { filePath in
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "doc.badge.gearshape")
+                                                .font(.caption2)
+                                                .foregroundStyle(LooperTheme.accent)
+                                            Text(filePath)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.primary)
+                                                .textSelection(.enabled)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+
+                        // Live stream events
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(store.tx("实时输出流", "Live Stream Events"))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .textCase(.uppercase)
+                                Spacer()
+                                if isLoading {
+                                    ProgressView().controlSize(.mini)
+                                }
+                            }
+                            if events.isEmpty {
+                                Text(
+                                    isLoading
+                                        ? store.tx("正在加载事件流...", "Loading events...")
+                                        : store.tx("暂无输出事件。", "No stream events yet.")
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            } else {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(events) { ev in
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text("#\(ev.seq)")
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                StatusPill(ev.kind, color: colorForEventKind(ev.kind))
+                                                Spacer()
+                                                if !ev.createdAt.isEmpty {
+                                                    Text(shortTimestamp(ev.createdAt))
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                            }
+                                            if !ev.text.isEmpty {
+                                                Text(ev.text)
+                                                    .font(.caption.monospaced())
+                                                    .foregroundStyle(.primary)
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                }
+                                .padding(10)
+                                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+
+                        // Room messages
+                        if !roomMessages.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(store.tx("协作消息 (\(roomMessages.count))", "Room Messages (\(roomMessages.count))"))
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .textCase(.uppercase)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(roomMessages) { msg in
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 6) {
+                                                Text(msg.senderSeat.isEmpty ? "operator" : msg.senderSeat)
+                                                    .font(.caption.monospaced().weight(.semibold))
+                                                    .foregroundStyle(LooperTheme.accent)
+                                                StatusPill(msg.kind, color: .secondary)
+                                                Spacer()
+                                                if !msg.createdAt.isEmpty {
+                                                    Text(shortTimestamp(msg.createdAt))
+                                                        .font(.caption2.monospacedDigit())
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                            }
+                                            Text(msg.body)
+                                                .font(.caption)
+                                                .foregroundStyle(.primary)
+                                                .textSelection(.enabled)
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                }
+                                .padding(10)
+                                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+
+                // Bottom direct steer / interrupt / release intervention bar
+                interventionBar
+            }
+            .navigationTitle(worker.seatKey)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        LooperHaptics.impactLight()
+                        Task { await loadDetail() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(isLoading)
+                    .accessibilityLabel(store.tx("刷新席位详情", "Refresh live worker"))
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(store.tx("完成", "Done")) { dismiss() }
+                }
+            }
+            .task(id: initialWorker.dispatchId) {
+                await loadDetail()
+            }
+        }
+    }
+
+    private var interventionBar: some View {
+        VStack(spacing: 8) {
+            Divider()
+            if isReadOnly {
+                Label(
+                    store.tx("只读配对设备，已禁用席位干预。", "Read-only device pairing. Live worker intervention is disabled."),
+                    systemImage: "lock.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(LooperTheme.warning)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            } else if isReleased {
+                Text(store.tx("该席位已释放。", "This worker seat has been released."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            } else {
+                VStack(spacing: 8) {
+                    TextField(
+                        store.tx(
+                            "向 \(worker.seatKey) 发送追改或打断指令...",
+                            "Send steer or interrupt instruction to \(worker.seatKey)..."
+                        ),
+                        text: $messageDraft,
+                        axis: .vertical
+                    )
+                    .lineLimit(1 ... 4)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .focused($isDraftFocused)
+                    .disabled(isSubmittingAction)
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await sendInstruction(interrupt: false) }
+                        } label: {
+                            Label(store.tx("发送 / 追改", "Send / Steer"), systemImage: "paperplane.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LooperTheme.accent)
+                        .controlSize(.small)
+                        .disabled(!canSendMessage)
+
+                        Button {
+                            Task { await sendInstruction(interrupt: true) }
+                        } label: {
+                            Text(store.tx("⚡ 打断并转向", "⚡ Interrupt"))
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LooperTheme.warning)
+                        .controlSize(.small)
+                        .disabled(!canSendMessage)
+
+                        Button(role: .destructive) {
+                            Task { await releaseWorker() }
+                        } label: {
+                            Text(store.tx("释放", "Release"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isSubmittingAction)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+        }
+        .background(LooperTheme.background)
+    }
+
+    private func metadataRow(_ label: String, value: String, monospaced: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(monospaced ? .caption2.monospaced() : .caption2)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var localizedState: String {
+        switch worker.state.lowercased() {
+        case "starting": return store.tx("启动中", "Starting")
+        case "working":
+            return worker.isReviewer
+                ? store.tx("异步跟审", "Async Review")
+                : store.tx("工作中", "Working")
+        case "idle": return store.tx("待命保活", "Idle Warm")
+        case "stopping": return store.tx("停止中", "Stopping")
+        case "released": return store.tx("已释放", "Released")
+        case "failed": return store.tx("失败", "Failed")
+        default: return worker.state
+        }
+    }
+
+    private var stateColor: Color {
+        switch worker.state.lowercased() {
+        case "starting": return LooperTheme.info
+        case "working": return worker.isReviewer ? Color.indigo : LooperTheme.info
+        case "idle": return LooperTheme.success
+        case "stopping": return LooperTheme.warning
+        case "released": return .secondary
+        case "failed": return LooperTheme.danger
+        default: return .secondary
+        }
+    }
+
+    private func colorForEventKind(_ kind: String) -> Color {
+        switch kind.lowercased() {
+        case "error", "stderr", "failed": return LooperTheme.danger
+        case "tool", "tool_use": return LooperTheme.info
+        case "result", "completed", "done": return LooperTheme.success
+        case "steer", "interrupt": return LooperTheme.warning
+        default: return .secondary
+        }
+    }
+
+    private func shortTimestamp(_ raw: String) -> String {
+        if let tIndex = raw.firstIndex(of: "T") {
+            let afterT = raw[raw.index(after: tIndex)...]
+            return String(afterT.prefix(8))
+        }
+        return String(raw.suffix(8))
+    }
+
+    private func loadDetail() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            workerDetail = try await store.readLiveWorker(dispatchId: initialWorker.dispatchId, limit: 80)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func sendInstruction(interrupt: Bool) async {
+        let trimmed = messageDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isReadOnly else { return }
+        isSubmittingAction = true
+        errorMessage = nil
+        actionNotice = nil
+        isDraftFocused = false
+        defer { isSubmittingAction = false }
+        do {
+            let response = try await store.sendToLiveWorker(
+                taskId: worker.taskId,
+                to: worker.seatKey,
+                body: trimmed,
+                kind: nil,
+                delivery: interrupt ? "interrupt" : "steer",
+                interrupt: interrupt,
+                keepOpen: nil
+            )
+            messageDraft = ""
+            LooperHaptics.success()
+            actionNotice = interrupt
+                ? store.tx(
+                    "已打断并转向（\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus)）",
+                    "Interrupted & redirected (\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus))"
+                )
+                : store.tx(
+                    "已发送追改指令（\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode)）",
+                    "Sent steer instruction (\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode))"
+                )
+            await loadDetail()
+            onMutated()
+        } catch {
+            LooperHaptics.error()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func releaseWorker() async {
+        guard !isReadOnly else { return }
+        isSubmittingAction = true
+        errorMessage = nil
+        actionNotice = nil
+        defer { isSubmittingAction = false }
+        do {
+            _ = try await store.stopLiveWorker(
+                taskId: worker.taskId,
+                dispatchId: worker.dispatchId,
+                action: "release"
+            )
+            LooperHaptics.warning()
+            actionNotice = store.tx("已发送释放指令", "Release requested")
+            await loadDetail()
+            onMutated()
+        } catch {
+            LooperHaptics.error()
+            errorMessage = error.localizedDescription
         }
     }
 }

@@ -174,7 +174,12 @@ struct WorkbenchView: View {
                     }
                 }
             }
-            .sheet(item: $selectedTask) { task in
+            .sheet(item: $selectedTask, onDismiss: {
+                if let current = store.highlightedTaskId,
+                   !current.isEmpty {
+                    store.highlightedTaskId = nil
+                }
+            }) { task in
                 TaskWorkspaceDetailView(task: task, store: store)
             }
             .task(id: store.activeServerId) {

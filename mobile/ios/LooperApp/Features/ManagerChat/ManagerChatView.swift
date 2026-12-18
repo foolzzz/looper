@@ -699,9 +699,26 @@ private struct DelegationCapsuleCard: View {
     @State private var isLoadingDetail: Bool = false
     @State private var fetchedDetail: EmployeeCollabRequest?
     @State private var didAttemptFetch: Bool = false
+    @State private var presentedTask: TaskSummary?
 
     private var resolvedDetail: EmployeeCollabRequest? {
         fetchedDetail ?? store.collabRequestsById[capsule.collabId]
+    }
+
+    private func openTaskWorkspace(taskId: String) {
+        LooperHaptics.impactLight()
+        if let existing = store.workbenchTasks.first(where: { $0.taskId == taskId })
+            ?? store.snapshot?.activeTasks.first(where: { $0.taskId == taskId }) {
+            presentedTask = existing
+        } else {
+            presentedTask = TaskSummary(
+                taskId: taskId,
+                name: capsule.subject.isEmpty ? taskId : capsule.subject,
+                status: "running",
+                managerId: capsule.managerId,
+                managerName: capsule.targetName
+            )
+        }
     }
 
     var body: some View {
@@ -767,6 +784,30 @@ private struct DelegationCapsuleCard: View {
                     .font(.footnote)
                     .foregroundStyle(.primary)
                     .lineLimit(isExpanded ? 6 : 2)
+            }
+
+            if let taskId = capsule.taskId, !taskId.isEmpty {
+                HStack(spacing: 8) {
+                    Button {
+                        openTaskWorkspace(taskId: taskId)
+                    } label: {
+                        Label(
+                            store.tx("打开任务", "Open Task"),
+                            systemImage: "arrow.up.right.square"
+                        )
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LooperTheme.accent)
+                    .controlSize(.small)
+
+                    Text("#\(shortTaskId(taskId))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+                }
             }
 
             if isExpanded {
@@ -858,6 +899,9 @@ private struct DelegationCapsuleCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(LooperTheme.accent.opacity(0.25), lineWidth: 0.8)
         )
+        .sheet(item: $presentedTask) { task in
+            TaskWorkspaceDetailView(task: task, store: store)
+        }
     }
 
     private var openEmployeeChatButton: some View {
@@ -1288,8 +1332,16 @@ private struct ManagerSessionSwitcherSheet: View {
         store.managerSessions.filter(\.isSelectableOperatorSession)
     }
 
+    private var taskSessions: [ManagerSessionInfo] {
+        selectableSessions.filter(\.isTaskSession)
+    }
+
+    private var operatorSessions: [ManagerSessionInfo] {
+        selectableSessions.filter { !$0.isTaskSession }
+    }
+
     private var hasExplicitMainSession: Bool {
-        selectableSessions.contains { ($0.sessionId ?? $0.key) == "main" }
+        operatorSessions.contains { ($0.sessionId ?? $0.key) == "main" }
     }
 
     var body: some View {
@@ -1455,7 +1507,91 @@ private struct ManagerSessionSwitcherSheet: View {
                     }
                 }
 
-                // Section 3: Sessions
+                // Section 3: Per-Task Sessions (Digital Employee task:web:<task_id> threads)
+                if !taskSessions.isEmpty {
+                    Section(store.tx("任务会话", "Task Sessions")) {
+                        ForEach(taskSessions) { session in
+                            let targetId = session.sessionId ?? session.key
+                            let activeWorkers = session.activeWorkerCount ?? 0
+                            Button {
+                                LooperHaptics.impactLight()
+                                Task {
+                                    await store.selectSession(targetId)
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "hammer.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.indigo)
+                                            Text(session.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(session.isArchived ? Color.secondary : Color.primary)
+                                                .lineLimit(1)
+                                            if activeWorkers > 0 {
+                                                Text(store.tx("\(activeWorkers) 席位", "\(activeWorkers) active"))
+                                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                                    .foregroundStyle(Color.indigo)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.indigo.opacity(0.14), in: Capsule())
+                                            }
+                                            if let status = session.taskStatus, !status.isEmpty {
+                                                StatusPill(
+                                                    store.localizedStatusLabel(status),
+                                                    color: LooperTheme.statusColor(for: status)
+                                                )
+                                            }
+                                            if session.resident {
+                                                StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
+                                            }
+                                        }
+                                        HStack(spacing: 6) {
+                                            if let taskId = session.taskId, !taskId.isEmpty {
+                                                Text("#\(taskId.count > 12 ? String(taskId.prefix(12)) : taskId)")
+                                                    .font(.caption2.monospaced())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if let total = session.totalWorkerCount, total > 0 {
+                                                Text(store.tx("共 \(total) 席位", "\(total) workers"))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if let cost = session.costUsd {
+                                                Text(String(format: "$%.2f", cost))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    if store.chatSessionId == targetId {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(LooperTheme.accent)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .swipeActions(edge: .trailing) {
+                                if let taskId = session.taskId, !taskId.isEmpty {
+                                    Button {
+                                        LooperHaptics.impactLight()
+                                        dismiss()
+                                        store.jumpToWorkbenchTask(taskId)
+                                    } label: {
+                                        Label(store.tx("打开任务", "Open Task"), systemImage: "arrow.up.right.square")
+                                    }
+                                    .tint(LooperTheme.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Section 4: Sessions
                 Section(store.tx("会话", "Sessions")) {
                     if store.isCurrentTargetFrontDeskSecretary {
                         if !isReadOnly {
@@ -1518,70 +1654,25 @@ private struct ManagerSessionSwitcherSheet: View {
                             .buttonStyle(.plain)
                         }
 
-                        ForEach(selectableSessions) { session in
-                            let targetId = session.sessionId ?? session.key
-                            Button {
-                                LooperHaptics.impactLight()
-                                Task {
-                                    await store.selectSession(targetId)
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(session.name)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(session.isArchived ? Color.secondary : Color.primary)
-                                            if session.resident {
-                                                StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
-                                            }
-                                            if session.isArchived {
-                                                StatusPill(store.tx("已归档", "archived"), color: .secondary)
-                                            }
-                                        }
-                                        if let cost = session.costUsd {
-                                            Text(String(format: "$%.2f", cost))
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if store.chatSessionId == targetId {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(LooperTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing) {
-                                if !isReadOnly, let sid = session.sessionId, !session.isArchived {
-                                    Button(role: .destructive) {
-                                        Task { await store.archiveSession(sessionId: sid) }
-                                    } label: {
-                                        Label(store.tx("归档", "Archive"), systemImage: "archivebox")
-                                    }
-                                    Button {
-                                        renamingSession = session
-                                        renameDraft = session.name
-                                    } label: {
-                                        Label(store.tx("重命名", "Rename"), systemImage: "pencil")
-                                    }
-                                    .tint(LooperTheme.info)
-                                }
-                            }
+                        ForEach(operatorSessions) { session in
+                            operatorSessionRow(session)
+                        }
+                    } else if !operatorSessions.isEmpty {
+                        ForEach(operatorSessions) { session in
+                            operatorSessionRow(session)
                         }
                     } else {
-                        Label(
-                            store.tx(
-                                "后台数字员工通过直连领域会话接收委派与指令；多会话管理请切换回前台秘书。",
-                                "Digital Employees use a direct domain thread for handoffs and instructions. Switch to Front-Desk Secretary for multi-session management."
-                            ),
-                            systemImage: "info.circle"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        if taskSessions.isEmpty {
+                            Label(
+                                store.tx(
+                                    "后台数字员工通过直连领域会话接收委派与指令；多会话管理请切换回前台秘书。",
+                                    "Digital Employees use a direct domain thread for handoffs and instructions. Switch to Front-Desk Secretary for multi-session management."
+                                ),
+                                systemImage: "info.circle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
 
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1638,5 +1729,70 @@ private struct ManagerSessionSwitcherSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder
+    private func operatorSessionRow(_ session: ManagerSessionInfo) -> some View {
+        let targetId = session.sessionId ?? session.key
+        Button {
+            LooperHaptics.impactLight()
+            Task {
+                await store.selectSession(targetId)
+                dismiss()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(session.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(session.isArchived ? Color.secondary : Color.primary)
+                        if session.resident {
+                            StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
+                        }
+                        if session.isArchived {
+                            StatusPill(store.tx("已归档", "archived"), color: .secondary)
+                        }
+                    }
+                    if let cost = session.costUsd {
+                        Text(String(format: "$%.2f", cost))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if store.chatSessionId == targetId {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(LooperTheme.accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing) {
+            if !isReadOnly, let sid = session.sessionId {
+                if session.isArchived {
+                    Button {
+                        Task { await store.restoreSession(sessionId: sid) }
+                    } label: {
+                        Label(store.tx("恢复", "Restore"), systemImage: "arrow.uturn.backward")
+                    }
+                    .tint(LooperTheme.success)
+                } else {
+                    Button(role: .destructive) {
+                        Task { await store.archiveSession(sessionId: sid) }
+                    } label: {
+                        Label(store.tx("归档", "Archive"), systemImage: "archivebox")
+                    }
+                    Button {
+                        renamingSession = session
+                        renameDraft = session.name
+                    } label: {
+                        Label(store.tx("重命名", "Rename"), systemImage: "pencil")
+                    }
+                    .tint(LooperTheme.info)
+                }
+            }
+        }
     }
 }
