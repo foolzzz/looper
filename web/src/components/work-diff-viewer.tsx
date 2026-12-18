@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, Columns2, FileCode2, MessageSquarePlus, RefreshCw, Rows2, Send, Trash2, Zap } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Columns2, FileCode2, Files, MessageSquarePlus, RefreshCw, Rows2, Search, Send, Trash2, X, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { sendChat } from "@/lib/api";
 import { useWorkLocale } from "@/lib/i18n";
@@ -53,6 +53,38 @@ export interface ReviewDraftComment {
   body: string;
 }
 
+interface ReviewDraftAnchor {
+  path: string;
+  line: number;
+  side: "new" | "old";
+  codeLine: string;
+}
+
+const DIFF_SWR_CACHE_MAX = 30;
+const diffSwrCache = new Map<string, TaskDiffResponse>();
+
+function readDiffSwrCache(taskId: string): TaskDiffResponse | null {
+  const hit = diffSwrCache.get(taskId);
+  if (!hit) return null;
+  diffSwrCache.delete(taskId);
+  diffSwrCache.set(taskId, hit);
+  return hit;
+}
+
+function writeDiffSwrCache(taskId: string, response: TaskDiffResponse): void {
+  diffSwrCache.delete(taskId);
+  diffSwrCache.set(taskId, response);
+  while (diffSwrCache.size > DIFF_SWR_CACHE_MAX) {
+    const oldest = diffSwrCache.keys().next().value;
+    if (oldest === undefined) break;
+    diffSwrCache.delete(oldest);
+  }
+}
+
+export function clearWorkDiffCache(): void {
+  diffSwrCache.clear();
+}
+
 export function diffFileSignature(
   file: Pick<TaskDiffFile, "status" | "additions" | "deletions" | "patch">,
 ): string {
@@ -61,6 +93,142 @@ export function diffFileSignature(
 
 export function diffViewedStorageKey(taskId: string): string {
   return `looper.diff.viewed:${taskId}`;
+}
+
+export function diffDraftStorageKey(
+  taskId: string,
+  filePath: string,
+  side: "new" | "old",
+  line: number,
+): string {
+  return `looper.diff.draft:${taskId}:${filePath}:${side}:${line}`;
+}
+
+export function diffCommentsStorageKey(taskId: string): string {
+  return `looper.diff.comments:${taskId}`;
+}
+
+function diffActiveAnchorStorageKey(taskId: string): string {
+  return `looper.diff.anchor:${taskId}`;
+}
+
+function readLineDraft(taskId: string, filePath: string, side: "new" | "old", line: number): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(diffDraftStorageKey(taskId, filePath, side, line)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLineDraft(
+  taskId: string,
+  filePath: string,
+  side: "new" | "old",
+  line: number,
+  body: string,
+): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = diffDraftStorageKey(taskId, filePath, side, line);
+    if (!body) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, body);
+    }
+  } catch {
+    // Storage unavailable: keep in-memory state only.
+  }
+}
+
+function readPersistedAnchor(taskId: string): ReviewDraftAnchor | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(diffActiveAnchorStorageKey(taskId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Partial<ReviewDraftAnchor>;
+    if (
+      typeof rec.path !== "string"
+      || !rec.path
+      || typeof rec.line !== "number"
+      || !Number.isFinite(rec.line)
+      || (rec.side !== "new" && rec.side !== "old")
+    ) {
+      return null;
+    }
+    return {
+      path: rec.path,
+      line: rec.line,
+      side: rec.side,
+      codeLine: typeof rec.codeLine === "string" ? rec.codeLine : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedAnchor(taskId: string, anchor: ReviewDraftAnchor | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = diffActiveAnchorStorageKey(taskId);
+    if (!anchor) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, JSON.stringify(anchor));
+    }
+  } catch {
+    // Storage unavailable.
+  }
+}
+
+function readPersistedComments(taskId: string): ReviewDraftComment[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.sessionStorage.getItem(diffCommentsStorageKey(taskId));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: ReviewDraftComment[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Partial<ReviewDraftComment>;
+      if (
+        typeof rec.id === "string"
+        && typeof rec.path === "string"
+        && typeof rec.line === "number"
+        && (rec.side === "new" || rec.side === "old")
+        && typeof rec.body === "string"
+      ) {
+        out.push({
+          id: rec.id,
+          path: rec.path,
+          line: rec.line,
+          side: rec.side,
+          codeLine: typeof rec.codeLine === "string" ? rec.codeLine : "",
+          body: rec.body,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writePersistedComments(taskId: string, comments: ReviewDraftComment[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = diffCommentsStorageKey(taskId);
+    if (comments.length === 0) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, JSON.stringify(comments));
+    }
+  } catch {
+    // Storage unavailable.
+  }
 }
 
 function readViewedMap(taskId: string): Record<string, string> {
@@ -183,21 +351,27 @@ export function buildSplitRows(lines: DiffLine[]): SplitDiffRow[] {
   return rows;
 }
 
-export function formatReviewFeedback(comments: ReviewDraftComment[]): string {
+export function formatReviewFeedback(
+  comments: ReviewDraftComment[],
+  locale: "zh" | "en" = "zh",
+): string {
+  const isZh = locale === "zh";
   const items = comments.map((c, idx) => {
-    const loc = c.side === "old" ? `旧行 L${c.line}` : `L${c.line}`;
+    const loc = c.side === "old" ? (isZh ? `旧行 L${c.line}` : `old L${c.line}`) : `L${c.line}`;
     const snippet = c.codeLine.trim();
     return `${idx + 1}. \`${c.path}\` (${loc}):\n${snippet ? `   > \`${snippet}\`\n` : ""}   ${c.body.trim()}`;
   });
-  return `请根据以下行级代码评审意见修改并重新验证：\n\n${items.join("\n\n")}`;
+  return isZh
+    ? `请根据以下行级代码评审意见修改并重新验证：\n\n${items.join("\n\n")}`
+    : `Please address the following line-level code review comments and re-verify:\n\n${items.join("\n\n")}`;
 }
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  added: { label: "A", cls: "text-emerald-500" },
-  untracked: { label: "U", cls: "text-emerald-500" },
-  modified: { label: "M", cls: "text-amber-500" },
-  deleted: { label: "D", cls: "text-rose-500" },
-  renamed: { label: "R", cls: "text-sky-500" },
+  added: { label: "A", cls: "text-success" },
+  untracked: { label: "U", cls: "text-success" },
+  modified: { label: "M", cls: "text-warning" },
+  deleted: { label: "D", cls: "text-destructive" },
+  renamed: { label: "R", cls: "text-primary" },
 };
 
 export function WorkDiffViewer({
@@ -211,42 +385,117 @@ export function WorkDiffViewer({
   dispatchMode?: "task" | "planner";
   onSentToAgent?: () => void;
 }) {
-  const { tx } = useWorkLocale();
-  const [data, setData] = useState<TaskDiffResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { isZh, tx } = useWorkLocale();
+  const [data, setData] = useState<TaskDiffResponse | null>(() => readDiffSwrCache(taskId));
+  const [loading, setLoading] = useState<boolean>(() => !readDiffSwrCache(taskId));
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const [fileScope, setFileScope] = useState<"all" | "single">(() => (initialPath ? "single" : "all"));
+  const [fileFilter, setFileFilter] = useState("");
   const [selectedPath, setSelectedPath] = useState<string>(initialPath || "");
-  const [activeAnchor, setActiveAnchor] = useState<{ path: string; line: number; side: "new" | "old"; codeLine: string } | null>(null);
-  const [draftBody, setDraftBody] = useState("");
-  const [comments, setComments] = useState<ReviewDraftComment[]>([]);
+  const [activeAnchor, setActiveAnchor] = useState<ReviewDraftAnchor | null>(() => {
+    const restored = readPersistedAnchor(taskId);
+    if (!restored) return null;
+    return readLineDraft(taskId, restored.path, restored.side, restored.line) ? restored : null;
+  });
+  const [draftBody, setDraftBody] = useState<string>(() => {
+    const restored = readPersistedAnchor(taskId);
+    return restored ? readLineDraft(taskId, restored.path, restored.side, restored.line) : "";
+  });
+  const [comments, setComments] = useState<ReviewDraftComment[]>(() => readPersistedComments(taskId));
   const [sendingMode, setSendingMode] = useState<"chat" | "steer" | null>(null);
   const [sendError, setSendError] = useState("");
   const [sendStatus, setSendStatus] = useState("");
   const [viewedMap, setViewedMap] = useState<Record<string, string>>(() => readViewedMap(taskId));
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const jumpBarRef = useRef<HTMLDivElement>(null);
 
   const sending = sendingMode !== null;
 
+  const commitComments = useCallback(
+    (updater: ReviewDraftComment[] | ((prev: ReviewDraftComment[]) => ReviewDraftComment[])) => {
+      setComments((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        writePersistedComments(taskId, next);
+        return next;
+      });
+    },
+    [taskId],
+  );
+
+  const updateDraftBody = useCallback(
+    (nextBody: string) => {
+      setDraftBody(nextBody);
+      if (activeAnchor) {
+        writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, nextBody);
+        writePersistedAnchor(taskId, nextBody.trim() ? activeAnchor : null);
+      }
+    },
+    [activeAnchor, taskId],
+  );
+
+  // Explicit Cancel discards the unsent line draft from sessionStorage.
+  const cancelActiveAnchor = useCallback(() => {
+    if (activeAnchor) {
+      writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, "");
+    }
+    writePersistedAnchor(taskId, null);
+    setDraftBody("");
+    setActiveAnchor(null);
+  }, [activeAnchor, taskId]);
+
+  // Escape closes the inline editor safely without erasing the persisted line draft.
+  const closeAnchorPreserveDraft = useCallback(() => {
+    writePersistedAnchor(taskId, null);
+    setActiveAnchor(null);
+  }, [taskId]);
+
+  // Restore per-task SWR cache, viewed map, staged comments, and in-progress line draft on taskId change.
   useEffect(() => {
+    const cached = readDiffSwrCache(taskId);
+    setData(cached);
+    setLoading(!cached);
+    setError("");
+    setFileFilter("");
     setViewedMap(readViewedMap(taskId));
+    setComments(readPersistedComments(taskId));
+    const restoredAnchor = readPersistedAnchor(taskId);
+    const restoredDraft = restoredAnchor
+      ? readLineDraft(taskId, restoredAnchor.path, restoredAnchor.side, restoredAnchor.line)
+      : "";
+    if (restoredAnchor && restoredDraft) {
+      setActiveAnchor(restoredAnchor);
+      setDraftBody(restoredDraft);
+    } else {
+      setActiveAnchor(null);
+      setDraftBody("");
+    }
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0;
+    }
     setSendError("");
     setSendStatus("");
   }, [taskId]);
 
   useEffect(() => {
-    if (initialPath) setSelectedPath(initialPath);
+    if (initialPath) {
+      setSelectedPath(initialPath);
+      setFileScope("single");
+    }
   }, [initialPath]);
 
   useEffect(() => {
     const ctrl = new AbortController();
     let live = true;
-    setLoading(true);
+    const hasCached = Boolean(readDiffSwrCache(taskId));
+    setLoading(!hasCached);
     setError("");
     callV1<TaskDiffResponse>("/api/v1/tasks/diff", { task_id: taskId, context_lines: 3 }, { signal: ctrl.signal })
       .then((res) => {
         if (!live || ctrl.signal.aborted) return;
         if ("status" in res) throw new V1Error(202, "unavailable", res.impact);
+        writeDiffSwrCache(taskId, res);
         setData(res);
         setLoading(false);
         if (res.kind === "ok") {
@@ -285,8 +534,31 @@ export function WorkDiffViewer({
 
   const files = data?.kind === "ok" ? data.files : [];
   const activeFile = files.find((f) => f.path === selectedPath) ?? files[0] ?? null;
-  const parsedLines = useMemo(() => (activeFile ? parseUnifiedPatch(activeFile.patch) : []), [activeFile]);
-  const splitRows = useMemo(() => (viewMode === "split" ? buildSplitRows(parsedLines) : []), [viewMode, parsedLines]);
+
+  const filteredFiles = useMemo(() => {
+    const q = fileFilter.trim().toLowerCase();
+    if (!q) return files;
+    return files.filter((f) => f.path.toLowerCase().includes(q) || (f.old_path?.toLowerCase().includes(q) ?? false));
+  }, [files, fileFilter]);
+
+  const visibleFiles = useMemo(() => {
+    if (fileScope === "single") {
+      return activeFile ? [activeFile] : [];
+    }
+    return filteredFiles;
+  }, [fileScope, activeFile, filteredFiles]);
+
+  const parsedByPath = useMemo(() => {
+    const map = new Map<string, { lines: DiffLine[]; splitRows: SplitDiffRow[] }>();
+    for (const file of visibleFiles) {
+      const lines = parseUnifiedPatch(file.patch);
+      map.set(file.path, {
+        lines,
+        splitRows: viewMode === "split" ? buildSplitRows(lines) : [],
+      });
+    }
+    return map;
+  }, [visibleFiles, viewMode]);
 
   const totalAdds = files.reduce((sum, f) => sum + f.additions, 0);
   const totalDels = files.reduce((sum, f) => sum + f.deletions, 0);
@@ -300,7 +572,20 @@ export function WorkDiffViewer({
     [files, isFileViewed],
   );
   const unviewedCount = files.length - viewedCount;
-  const activeFileViewed = activeFile ? isFileViewed(activeFile) : false;
+
+  const scrollToFileSection = useCallback((filePath: string) => {
+    const root = scrollerRef.current;
+    if (!root) return;
+    const sections = root.querySelectorAll<HTMLElement>("[data-diff-file-section]");
+    for (const section of sections) {
+      if (section.dataset.diffFileSection === filePath) {
+        if (typeof section.scrollIntoView === "function") {
+          section.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        break;
+      }
+    }
+  }, []);
 
   const toggleFileViewed = useCallback(
     (file: TaskDiffFile, checked: boolean) => {
@@ -317,22 +602,50 @@ export function WorkDiffViewer({
         const nextPath = findNextUnviewedPath(files, file.path, nextMap);
         if (nextPath && nextPath !== file.path) {
           setSelectedPath(nextPath);
+          if (fileScope === "all") {
+            scrollToFileSection(nextPath);
+          }
         }
       }
     },
-    [files, taskId, viewedMap],
+    [fileScope, files, scrollToFileSection, taskId, viewedMap],
   );
 
   const jumpToNextUnviewed = useCallback(() => {
     const nextPath = findNextUnviewedPath(files, activeFile?.path ?? "", viewedMap);
     if (nextPath) {
       setSelectedPath(nextPath);
+      if (fileScope === "all") {
+        scrollToFileSection(nextPath);
+      }
     }
-  }, [activeFile?.path, files, viewedMap]);
+  }, [activeFile?.path, fileScope, files, scrollToFileSection, viewedMap]);
+
+  const showJumpBar = fileScope === "all" && files.length > 1;
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    const bar = jumpBarRef.current;
+    if (!scroller) return;
+    if (!showJumpBar || !bar) {
+      scroller.style.removeProperty("--diff-jump-bar-h");
+      return;
+    }
+    const syncHeight = () => {
+      const h = Math.ceil(bar.getBoundingClientRect().height);
+      if (h > 0) {
+        scroller.style.setProperty("--diff-jump-bar-h", `${h}px`);
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [showJumpBar, files.length]);
 
   const saveComment = useCallback(() => {
     if (!activeAnchor || !draftBody.trim()) return;
-    setComments((prev) => [
+    commitComments((prev) => [
       ...prev,
       {
         id: randomId(),
@@ -343,11 +656,13 @@ export function WorkDiffViewer({
         body: draftBody.trim(),
       },
     ]);
+    writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, "");
+    writePersistedAnchor(taskId, null);
     setDraftBody("");
     setActiveAnchor(null);
     setSendError("");
     setSendStatus("");
-  }, [activeAnchor, draftBody]);
+  }, [activeAnchor, commitComments, draftBody, taskId]);
 
   const dispatchComments = async (strategy: "chat" | "steer" = "chat") => {
     if (comments.length === 0 || sending) return;
@@ -355,7 +670,7 @@ export function WorkDiffViewer({
     setSendError("");
     setSendStatus("");
     try {
-      const text = formatReviewFeedback(comments);
+      const text = formatReviewFeedback(comments, isZh ? "zh" : "en");
       const target = dispatchMode === "task"
         ? { kind: "task" as const, task_id: taskId }
         : { kind: "planner" as const, task_id: taskId };
@@ -364,7 +679,7 @@ export function WorkDiffViewer({
       if (strategy === "steer") {
         try {
           await sendChat(text, sessionId, randomId(), target, { delivery: "steer" });
-          setComments([]);
+          commitComments([]);
           setSendStatus(tx(
             "已通过中段纠偏发送评审意见，运行中智能体将立即处理。",
             "Review sent via mid-turn steer to the running agent.",
@@ -374,7 +689,7 @@ export function WorkDiffViewer({
         } catch {
           // Task is idle or steer delivery is unavailable: gracefully fall back to standard chat send.
           await sendChat(text, sessionId, randomId(), target);
-          setComments([]);
+          commitComments([]);
           setSendStatus(tx(
             "当前任务空闲或纠偏通道不可用，已回退为常规对话发送。",
             "Task idle or steer unavailable; sent via regular chat instead.",
@@ -385,7 +700,7 @@ export function WorkDiffViewer({
       }
 
       await sendChat(text, sessionId, randomId(), target);
-      setComments([]);
+      commitComments([]);
       setSendStatus(tx("已发送评审意见给智能体。", "Review comments sent to agent."));
       onSentToAgent?.();
     } catch (err) {
@@ -395,19 +710,39 @@ export function WorkDiffViewer({
     }
   };
 
-  const openAnchorForLine = (line: DiffLine) => {
-    if (!activeFile || line.kind === "hunk") return;
+  const openAnchorForLine = (file: TaskDiffFile, line: DiffLine) => {
+    if (line.kind === "hunk") return;
     const side: "new" | "old" = line.newLine !== null ? "new" : "old";
     const lineNo = side === "new" ? (line.newLine ?? 1) : (line.oldLine ?? 1);
-    setActiveAnchor({ path: activeFile.path, line: lineNo, side, codeLine: line.text });
-    setDraftBody("");
+    const nextAnchor: ReviewDraftAnchor = { path: file.path, line: lineNo, side, codeLine: line.text };
+    const restoredDraft = readLineDraft(taskId, file.path, side, lineNo);
+    setActiveAnchor(nextAnchor);
+    setDraftBody(restoredDraft);
+    writePersistedAnchor(taskId, restoredDraft.trim() ? nextAnchor : null);
+  };
+
+  const handleDraftTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      saveComment();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAnchorPreserveDraft();
+    }
   };
 
   const commentsForLine = (path: string, lineNo: number | null, side: "new" | "old") =>
     lineNo === null ? [] : comments.filter((c) => c.path === path && c.line === lineNo && c.side === side);
 
   return (
-    <section aria-label={tx("代码改动查看器", "Code diff viewer")} className="flex h-full min-h-0 flex-1 flex-col">
+    <section
+      aria-label={tx("代码改动查看器", "Code diff viewer")}
+      data-diff-viewer=""
+      data-diff-scope={fileScope}
+      className="flex h-full min-h-0 flex-1 flex-col"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-muted/20 px-4 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="font-medium text-foreground">
@@ -417,8 +752,8 @@ export function WorkDiffViewer({
           </span>
           {files.length > 0 && (
             <span className="font-mono text-muted-foreground">
-              {tx(`${files.length} 个文件`, `${files.length} files`)} · <span className="text-emerald-500">+{totalAdds}</span>{" "}
-              <span className="text-rose-500">-{totalDels}</span>
+              {tx(`${files.length} 个文件`, `${files.length} files`)} · <span className="text-success">+{totalAdds}</span>{" "}
+              <span className="text-destructive">-{totalDels}</span>
             </span>
           )}
           {files.length > 0 && (
@@ -427,7 +762,7 @@ export function WorkDiffViewer({
               className={cn(
                 "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]",
                 unviewedCount === 0
-                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                  ? "border-success/35 bg-success/10 text-success"
                   : "border-border bg-background/70 text-muted-foreground",
               )}
             >
@@ -447,15 +782,44 @@ export function WorkDiffViewer({
             </Button>
           )}
           {data?.truncated && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-500">
+            <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning">
               {tx("内容已截断", "Truncated")}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {files.length > 1 && (
+            <div role="group" aria-label={tx("文件展示方式", "File layout mode")} className="inline-flex rounded-md border border-border bg-background/70 p-0.5">
+              <button
+                type="button"
+                aria-pressed={fileScope === "all"}
+                onClick={() => setFileScope("all")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs transition-colors",
+                  fileScope === "all" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Files className="h-3 w-3" aria-hidden="true" />
+                {tx("连续全部", "All files")}
+              </button>
+              <button
+                type="button"
+                aria-pressed={fileScope === "single"}
+                onClick={() => setFileScope("single")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs transition-colors",
+                  fileScope === "single" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <FileCode2 className="h-3 w-3" aria-hidden="true" />
+                {tx("单文件", "Single")}
+              </button>
+            </div>
+          )}
           <div role="group" aria-label={tx("Diff 视图模式", "Diff view mode")} className="inline-flex rounded-md border border-border bg-background/70 p-0.5">
             <button
               type="button"
+              data-diff-view-mode="unified"
               aria-pressed={viewMode === "unified"}
               onClick={() => setViewMode("unified")}
               className={cn(
@@ -464,10 +828,11 @@ export function WorkDiffViewer({
               )}
             >
               <Rows2 className="h-3 w-3" aria-hidden="true" />
-              Unified
+              {tx("合并", "Unified")}
             </button>
             <button
               type="button"
+              data-diff-view-mode="split"
               aria-pressed={viewMode === "split"}
               onClick={() => setViewMode("split")}
               className={cn(
@@ -476,7 +841,7 @@ export function WorkDiffViewer({
               )}
             >
               <Columns2 className="h-3 w-3" aria-hidden="true" />
-              Split
+              {tx("分栏", "Split")}
             </button>
           </div>
           <Button type="button" variant="ghost" size="sm" disabled={loading} onClick={() => setRevision((n) => n + 1)} className="h-7 px-2 text-xs">
@@ -488,7 +853,7 @@ export function WorkDiffViewer({
 
       {loading && !data ? (
         <p role="status" className="p-4 text-sm text-muted-foreground">{tx("正在读取代码改动…", "Loading code diff…")}</p>
-      ) : error ? (
+      ) : error && !data ? (
         <div role="alert" className="space-y-2 p-4 text-sm text-destructive">
           <p>{error}</p>
           <Button type="button" variant="outline" size="sm" onClick={() => setRevision((n) => n + 1)}>
@@ -504,18 +869,44 @@ export function WorkDiffViewer({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <aside aria-label={tx("改动文件列表", "Changed files")} className="max-h-40 shrink-0 overflow-y-auto border-b border-border/80 bg-muted/15 p-2 md:max-h-none md:w-60 md:border-b-0 md:border-r">
+            {files.length > 1 && (
+              <button
+                type="button"
+                data-diff-scope-all=""
+                aria-pressed={fileScope === "all"}
+                onClick={() => {
+                  setFileScope("all");
+                  setFileFilter("");
+                }}
+                className={cn(
+                  "mb-1 flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+                  fileScope === "all"
+                    ? "bg-primary/12 font-medium text-foreground"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Files className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  <span>{tx("全部改动文件", "All changed files")}</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{files.length}</span>
+              </button>
+            )}
             <ul className="space-y-0.5">
               {files.map((file) => {
                 const badge = STATUS_BADGE[file.status] ?? { label: "M", cls: "text-muted-foreground" };
                 const fileCommentCount = comments.filter((c) => c.path === file.path).length;
-                const active = activeFile?.path === file.path;
+                const active = fileScope === "single" && activeFile?.path === file.path;
                 const viewed = isFileViewed(file);
                 return (
                   <li key={file.path}>
                     <button
                       type="button"
                       data-viewed={viewed ? "true" : "false"}
-                      onClick={() => setSelectedPath(file.path)}
+                      onClick={() => {
+                        setSelectedPath(file.path);
+                        setFileScope("single");
+                      }}
                       className={cn(
                         "flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
                         active ? "bg-primary/12 font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -525,7 +916,7 @@ export function WorkDiffViewer({
                       <span className={cn("w-3 shrink-0 font-mono font-semibold", badge.cls)}>{badge.label}</span>
                       <span className="min-w-0 flex-1 truncate font-mono" title={file.path}>{file.path}</span>
                       {viewed && (
-                        <span className="inline-flex shrink-0 items-center text-emerald-500" title={tx("已阅", "Viewed")}>
+                        <span className="inline-flex shrink-0 items-center text-success" title={tx("已阅", "Viewed")}>
                           <Check className="h-3 w-3" aria-hidden="true" />
                           <span className="sr-only">{tx("已阅", "Viewed")}</span>
                         </span>
@@ -535,9 +926,9 @@ export function WorkDiffViewer({
                           {fileCommentCount}
                         </span>
                       )}
-                      <span className="shrink-0 font-mono text-[10px] opacity-80">
-                        {file.additions > 0 && <span className="text-emerald-500">+{file.additions}</span>}
-                        {file.deletions > 0 && <span className="ml-0.5 text-rose-500">-{file.deletions}</span>}
+                      <span className="shrink-0 font-mono text-[10px]">
+                        {file.additions > 0 && <span className="text-success">+{file.additions}</span>}
+                        {file.deletions > 0 && <span className="ml-0.5 text-destructive">-{file.deletions}</span>}
                       </span>
                     </button>
                   </li>
@@ -546,201 +937,281 @@ export function WorkDiffViewer({
             </ul>
           </aside>
 
-          <div className="min-h-0 flex-1 overflow-auto">
-            {activeFile && (
-              <div className="min-w-0">
-                <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-3 py-1.5 font-mono text-xs backdrop-blur">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="truncate">{activeFile.old_path ? `${activeFile.old_path} → ${activeFile.path}` : activeFile.path}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    <span className="hidden text-[11px] font-sans text-muted-foreground sm:inline">
-                      {tx("点击行号旁「+」添加行级评审意见", "Click \"+\" next to a line to add a review comment")}
-                    </span>
-                    <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2 py-0.5 font-sans text-[11px] text-foreground transition-colors hover:bg-accent/60">
-                      <input
-                        type="checkbox"
-                        checked={activeFileViewed}
-                        onChange={(e) => toggleFileViewed(activeFile, e.target.checked)}
-                        className="h-3.5 w-3.5 accent-primary"
-                      />
-                      <span>{tx("已阅", "Viewed")}</span>
-                    </label>
-                  </div>
+          <div ref={scrollerRef} className="min-h-0 flex-1 overflow-auto">
+            {error && data && (
+              <div role="alert" className="flex items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+                <span>{tx("后台刷新失败，当前展示缓存内容：", "Background refresh failed; showing cached diff: ")}{error}</span>
+                <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setRevision((n) => n + 1)}>
+                  {tx("重试", "Retry")}
+                </Button>
+              </div>
+            )}
+
+            {showJumpBar && (
+              <div
+                ref={jumpBarRef}
+                data-diff-jump-bar=""
+                className="sticky top-0 z-20 flex flex-wrap items-center gap-2 border-b border-border/80 bg-background/95 px-3 py-1.5 text-xs backdrop-blur"
+              >
+                <div className="relative flex min-w-[10rem] max-w-xs flex-1 items-center">
+                  <Search className="pointer-events-none absolute left-2 h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                  <input
+                    type="text"
+                    value={fileFilter}
+                    onChange={(e) => setFileFilter(e.target.value)}
+                    placeholder={tx("筛选或跳转文件…", "Filter or jump to file…")}
+                    aria-label={tx("筛选改动文件", "Filter changed files")}
+                    className="min-h-7 w-full rounded-md border border-input bg-card/70 py-1 pl-6 pr-6 text-[11px] text-foreground placeholder:text-muted-foreground outline-none focus:ring-1 focus:ring-ring pointer-coarse:min-h-10"
+                  />
+                  {fileFilter && (
+                    <button
+                      type="button"
+                      aria-label={tx("清除文件筛选", "Clear file filter")}
+                      onClick={() => setFileFilter("")}
+                      className="absolute right-1.5 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
                 </div>
+                <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+                  {filteredFiles.map((file) => {
+                    const shortName = file.path.split("/").pop() || file.path;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        onClick={() => {
+                          setSelectedPath(file.path);
+                          scrollToFileSection(file.path);
+                        }}
+                        title={file.path}
+                        className="shrink-0 rounded border border-border/70 bg-card/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                      >
+                        {shortName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
-                {activeFile.binary ? (
-                  <p className="p-4 text-xs text-muted-foreground">{tx("二进制文件，不展示文本 Diff。", "Binary file; text diff unavailable.")}</p>
-                ) : parsedLines.length === 0 ? (
-                  <p className="p-4 text-xs text-muted-foreground">{tx("该文件无文本行级变更。", "No line-level text changes in this file.")}</p>
-                ) : viewMode === "unified" ? (
-                  <div className="font-mono text-xs leading-5">
-                    {parsedLines.map((line) => {
-                      const side: "new" | "old" = line.newLine !== null ? "new" : "old";
-                      const lineNo = side === "new" ? line.newLine : line.oldLine;
-                      const isAnchored =
-                        activeAnchor !== null
-                        && activeAnchor.path === activeFile.path
-                        && activeAnchor.line === lineNo
-                        && activeAnchor.side === side;
-                      const lineComments = commentsForLine(activeFile.path, lineNo, side);
+            {visibleFiles.length === 0 ? (
+              <p role="status" className="p-4 text-xs text-muted-foreground">
+                {tx("没有匹配当前筛选条件的文件。", "No changed files match the current filter.")}
+              </p>
+            ) : (
+              visibleFiles.map((file) => {
+                const parsed = parsedByPath.get(file.path);
+                const fileLines = parsed?.lines ?? [];
+                const fileSplitRows = parsed?.splitRows ?? [];
+                const fileViewed = isFileViewed(file);
 
-                      if (line.kind === "hunk") {
-                        return (
-                          <div key={line.id} className="bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
-                            {line.text}
-                          </div>
-                        );
-                      }
+                return (
+                  <div
+                    key={file.path}
+                    data-diff-file-section={file.path}
+                    style={showJumpBar ? { scrollMarginTop: "var(--diff-jump-bar-h, 36px)" } : undefined}
+                    className="min-w-0 border-b border-border/70 last:border-b-0"
+                  >
+                    <div
+                      style={showJumpBar ? { top: "var(--diff-jump-bar-h, 36px)" } : undefined}
+                      className={cn(
+                        "sticky z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-3 py-1.5 font-mono text-xs backdrop-blur",
+                        !showJumpBar && "top-0",
+                      )}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <span className="truncate">{file.old_path ? `${file.old_path} → ${file.path}` : file.path}</span>
+                        <span className="shrink-0 text-[10px]">
+                          {file.additions > 0 && <span className="text-success">+{file.additions}</span>}
+                          {file.deletions > 0 && <span className="ml-1 text-destructive">-{file.deletions}</span>}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        <span className="hidden text-[11px] font-sans text-muted-foreground sm:inline">
+                          {tx("点击行号旁「+」添加行级评审意见", "Click \"+\" next to a line to add a review comment")}
+                        </span>
+                        <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2 py-0.5 font-sans text-[11px] text-foreground transition-colors hover:bg-accent/60">
+                          <input
+                            type="checkbox"
+                            data-diff-file-viewed={file.path}
+                            checked={fileViewed}
+                            onChange={(e) => toggleFileViewed(file, e.target.checked)}
+                            className="h-3.5 w-3.5 accent-primary"
+                          />
+                          <span>{tx("已阅", "Viewed")}</span>
+                        </label>
+                      </div>
+                    </div>
 
-                      return (
-                        <div key={line.id}>
-                          <div
-                            className={cn(
-                              "group flex items-stretch border-b border-border/20",
-                              line.kind === "add" && "bg-emerald-500/10",
-                              line.kind === "del" && "bg-rose-500/10",
-                            )}
-                          >
-                            <button
-                              type="button"
-                              aria-label={tx(`在 ${activeFile.path} 第 ${lineNo} 行添加评审意见`, `Add review comment on ${activeFile.path} line ${lineNo}`)}
-                              title={tx("添加行级评审意见", "Add line review comment")}
-                              onClick={() => openAnchorForLine(line)}
-                              className="flex w-7 shrink-0 items-center justify-center text-muted-foreground/40 transition-colors hover:bg-primary/15 hover:text-primary group-hover:text-muted-foreground"
-                            >
-                              <MessageSquarePlus className="h-3 w-3" aria-hidden="true" />
-                            </button>
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
-                              {line.oldLine ?? ""}
-                            </span>
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
-                              {line.newLine ?? ""}
-                            </span>
-                            <span className="w-4 shrink-0 select-none text-center opacity-75">
-                              {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
-                            </span>
-                            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-3">{line.text}</pre>
-                          </div>
+                    {file.binary ? (
+                      <p className="p-4 text-xs text-muted-foreground">{tx("二进制文件，不展示文本 Diff。", "Binary file; text diff unavailable.")}</p>
+                    ) : fileLines.length === 0 ? (
+                      <p className="p-4 text-xs text-muted-foreground">{tx("该文件无文本行级变更。", "No line-level text changes in this file.")}</p>
+                    ) : viewMode === "unified" ? (
+                      <div className="font-mono text-xs leading-5">
+                        {fileLines.map((line) => {
+                          const side: "new" | "old" = line.newLine !== null ? "new" : "old";
+                          const lineNo = side === "new" ? line.newLine : line.oldLine;
+                          const isAnchored =
+                            activeAnchor !== null
+                            && activeAnchor.path === file.path
+                            && activeAnchor.line === lineNo
+                            && activeAnchor.side === side;
+                          const lineComments = commentsForLine(file.path, lineNo, side);
 
-                          {lineComments.map((comment) => (
-                            <div key={comment.id} className="mx-8 my-1.5 flex items-start justify-between gap-2 rounded-lg border border-primary/30 bg-primary/8 px-3 py-2 font-sans text-xs">
-                              <div className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{comment.body}</div>
-                              <button
-                                type="button"
-                                aria-label={tx("删除评审意见", "Delete review comment")}
-                                onClick={() => setComments((prev) => prev.filter((c) => c.id !== comment.id))}
-                                className="shrink-0 text-muted-foreground hover:text-destructive"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          ))}
-
-                          {isAnchored && (
-                            <div className="mx-8 my-2 space-y-2 rounded-lg border border-border bg-card p-3 font-sans shadow-sm">
-                              <div className="text-[11px] text-muted-foreground">
-                                {tx("行级评审意见", "Line review comment")} · {activeFile.path}:{activeAnchor.line}
+                          if (line.kind === "hunk") {
+                            return (
+                              <div key={line.id} className="bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+                                {line.text}
                               </div>
-                              <textarea
-                                rows={2}
-                                value={draftBody}
-                                onChange={(e) => setDraftBody(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                                    e.preventDefault();
-                                    saveComment();
-                                  } else if (e.key === "Escape") {
-                                    e.preventDefault();
-                                    setActiveAnchor(null);
-                                  }
-                                }}
-                                placeholder={tx("输入修改建议（⌘Enter 保存）…", "Enter review suggestion (⌘Enter to save)…")}
-                                aria-label={tx("输入行级评审意见", "Enter line review comment")}
-                                className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                                autoFocus
-                              />
-                              <div className="flex justify-end gap-1.5">
-                                <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setActiveAnchor(null)}>
-                                  {tx("取消", "Cancel")}
-                                </Button>
-                                <Button type="button" size="sm" className="h-7 text-xs" disabled={!draftBody.trim()} onClick={saveComment}>
-                                  {tx("保存意见", "Save comment")}
-                                </Button>
+                            );
+                          }
+
+                          return (
+                            <div key={line.id}>
+                              <div
+                                className={cn(
+                                  "group flex items-stretch border-b border-border/20",
+                                  line.kind === "add" && "bg-emerald-500/10",
+                                  line.kind === "del" && "bg-rose-500/10",
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={tx(`在 ${file.path} 第 ${lineNo} 行添加评审意见`, `Add review comment on ${file.path} line ${lineNo}`)}
+                                  title={tx("添加行级评审意见", "Add line review comment")}
+                                  onClick={() => openAnchorForLine(file, line)}
+                                  className="flex w-7 shrink-0 items-center justify-center text-muted-foreground/40 transition-colors hover:bg-primary/15 hover:text-primary group-hover:text-muted-foreground"
+                                >
+                                  <MessageSquarePlus className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                                <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
+                                  {line.oldLine ?? ""}
+                                </span>
+                                <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
+                                  {line.newLine ?? ""}
+                                </span>
+                                <span className="w-4 shrink-0 select-none text-center opacity-75">
+                                  {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
+                                </span>
+                                <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-3">{line.text}</pre>
+                              </div>
+
+                              {lineComments.map((comment) => (
+                                <div key={comment.id} className="mx-8 my-1.5 flex items-start justify-between gap-2 rounded-lg border border-primary/30 bg-primary/8 px-3 py-2 font-sans text-xs">
+                                  <div className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{comment.body}</div>
+                                  <button
+                                    type="button"
+                                    aria-label={tx("删除评审意见", "Delete review comment")}
+                                    onClick={() => commitComments((prev) => prev.filter((c) => c.id !== comment.id))}
+                                    className="shrink-0 text-muted-foreground hover:text-destructive"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              ))}
+
+                              {isAnchored && (
+                                <div className="mx-8 my-2 space-y-2 rounded-lg border border-border bg-card p-3 font-sans shadow-sm">
+                                  <div className="text-[11px] text-muted-foreground">
+                                    {tx("行级评审意见", "Line review comment")} · {file.path}:{activeAnchor.line}
+                                  </div>
+                                  <textarea
+                                    rows={2}
+                                    value={draftBody}
+                                    onChange={(e) => updateDraftBody(e.target.value)}
+                                    onKeyDown={handleDraftTextareaKeyDown}
+                                    placeholder={tx("输入修改建议（⌘Enter 保存）…", "Enter review suggestion (⌘Enter to save)…")}
+                                    aria-label={tx("输入行级评审意见", "Enter line review comment")}
+                                    className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                                    autoFocus
+                                  />
+                                  <div className="flex justify-end gap-1.5">
+                                    <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={cancelActiveAnchor}>
+                                      {tx("取消", "Cancel")}
+                                    </Button>
+                                    <Button type="button" size="sm" className="h-7 text-xs" disabled={!draftBody.trim()} onClick={saveComment}>
+                                      {tx("保存意见", "Save comment")}
+                                    </Button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="font-mono text-xs leading-5">
+                        {fileSplitRows.map((row) => {
+                          if (row.hunk) {
+                            return (
+                              <div key={row.key} className="bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+                                {row.hunk}
+                              </div>
+                            );
+                          }
+                          return (
+                            <div key={row.key} className="grid grid-cols-2 border-b border-border/20">
+                              <div className={cn("flex min-w-0 border-r border-border/40", row.left?.kind === "del" && "bg-rose-500/10")}>
+                                <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
+                                  {row.left?.oldLine ?? ""}
+                                </span>
+                                <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">{row.left?.text ?? ""}</pre>
+                              </div>
+                              <div className={cn("flex min-w-0", row.right?.kind === "add" && "bg-emerald-500/10")}>
+                                {row.right ? (
+                                  <button
+                                    type="button"
+                                    aria-label={tx(`在 ${file.path} 第 ${row.right.newLine} 行添加评审意见`, `Add review comment on ${file.path} line ${row.right.newLine}`)}
+                                    onClick={() => row.right && openAnchorForLine(file, row.right)}
+                                    className="flex w-6 shrink-0 items-center justify-center text-muted-foreground/45 hover:text-primary"
+                                  >
+                                    <MessageSquarePlus className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                ) : (
+                                  <span className="w-6 shrink-0" />
+                                )}
+                                <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
+                                  {row.right?.newLine ?? ""}
+                                </span>
+                                <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">{row.right?.text ?? ""}</pre>
                               </div>
                             </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="font-mono text-xs leading-5">
-                    {splitRows.map((row) => {
-                      if (row.hunk) {
-                        return (
-                          <div key={row.key} className="bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
-                            {row.hunk}
+                          );
+                        })}
+                        {activeAnchor && activeAnchor.path === file.path && (
+                          <div className="m-3 space-y-2 rounded-lg border border-border bg-card p-3 font-sans shadow-sm">
+                            <div className="text-[11px] text-muted-foreground">
+                              {tx("行级评审意见", "Line review comment")} · {file.path}:{activeAnchor.line}
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={draftBody}
+                              onChange={(e) => updateDraftBody(e.target.value)}
+                              onKeyDown={handleDraftTextareaKeyDown}
+                              placeholder={tx("输入修改建议（⌘Enter 保存）…", "Enter review suggestion (⌘Enter to save)…")}
+                              aria-label={tx("输入行级评审意见", "Enter line review comment")}
+                              className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
+                              autoFocus
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={cancelActiveAnchor}>
+                                {tx("取消", "Cancel")}
+                              </Button>
+                              <Button type="button" size="sm" className="h-7 text-xs" disabled={!draftBody.trim()} onClick={saveComment}>
+                                {tx("保存意见", "Save comment")}
+                              </Button>
+                            </div>
                           </div>
-                        );
-                      }
-                      return (
-                        <div key={row.key} className="grid grid-cols-2 border-b border-border/20">
-                          <div className={cn("flex min-w-0 border-r border-border/40", row.left?.kind === "del" && "bg-rose-500/10")}>
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
-                              {row.left?.oldLine ?? ""}
-                            </span>
-                            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">{row.left?.text ?? ""}</pre>
-                          </div>
-                          <div className={cn("flex min-w-0", row.right?.kind === "add" && "bg-emerald-500/10")}>
-                            {row.right ? (
-                              <button
-                                type="button"
-                                aria-label={tx(`在 ${activeFile.path} 第 ${row.right.newLine} 行添加评审意见`, `Add review comment on ${activeFile.path} line ${row.right.newLine}`)}
-                                onClick={() => row.right && openAnchorForLine(row.right)}
-                                className="flex w-6 shrink-0 items-center justify-center text-muted-foreground/45 hover:text-primary"
-                              >
-                                <MessageSquarePlus className="h-3 w-3" aria-hidden="true" />
-                              </button>
-                            ) : (
-                              <span className="w-6 shrink-0" />
-                            )}
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[11px] text-muted-foreground/65">
-                              {row.right?.newLine ?? ""}
-                            </span>
-                            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all pr-2">{row.right?.text ?? ""}</pre>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {activeAnchor && activeAnchor.path === activeFile.path && (
-                      <div className="m-3 space-y-2 rounded-lg border border-border bg-card p-3 font-sans shadow-sm">
-                        <div className="text-[11px] text-muted-foreground">
-                          {tx("行级评审意见", "Line review comment")} · {activeFile.path}:{activeAnchor.line}
-                        </div>
-                        <textarea
-                          rows={2}
-                          value={draftBody}
-                          onChange={(e) => setDraftBody(e.target.value)}
-                          placeholder={tx("输入修改建议…", "Enter review suggestion…")}
-                          aria-label={tx("输入行级评审意见", "Enter line review comment")}
-                          className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
-                          autoFocus
-                        />
-                        <div className="flex justify-end gap-1.5">
-                          <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => setActiveAnchor(null)}>
-                            {tx("取消", "Cancel")}
-                          </Button>
-                          <Button type="button" size="sm" className="h-7 text-xs" disabled={!draftBody.trim()} onClick={saveComment}>
-                            {tx("保存意见", "Save comment")}
-                          </Button>
-                        </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
+                );
+              })
             )}
           </div>
         </div>
@@ -768,7 +1239,7 @@ export function WorkDiffViewer({
             {sendError && <p role="alert" className="text-destructive">{sendError}</p>}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" variant="ghost" size="sm" disabled={sending} onClick={() => setComments([])}>
+            <Button type="button" variant="ghost" size="sm" disabled={sending} onClick={() => commitComments([])}>
               {tx("清空", "Clear")}
             </Button>
             <Button type="button" variant="outline" size="sm" disabled={sending} onClick={() => void dispatchComments("steer")}>

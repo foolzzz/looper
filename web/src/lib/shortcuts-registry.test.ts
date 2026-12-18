@@ -21,7 +21,7 @@ describe("shortcuts-registry", () => {
     window.localStorage.clear();
   });
 
-  it("exposes all six Workbench default shortcuts with zero default conflicts", () => {
+  it("exposes all Workbench default shortcuts with zero default conflicts and zh/en labels", () => {
     expect(DEFAULT_BINDINGS).toEqual({
       command_palette: "Mod+K",
       terminal_drawer: "Mod+J",
@@ -29,8 +29,20 @@ describe("shortcuts-registry", () => {
       save_file: "Mod+S",
       pop_out_window: "Mod+Shift+N",
       quick_ask: "Option+Space",
+      prev_work_item: "Mod+Shift+ArrowUp",
+      next_work_item: "Mod+Shift+ArrowDown",
+      history_back: "Mod+[",
+      history_forward: "Mod+]",
+      find_in_chat: "Mod+F",
+      shortcuts_help: "Mod+/",
     });
-    expect(DEFAULT_SHORTCUTS).toHaveLength(6);
+    expect(DEFAULT_SHORTCUTS).toHaveLength(12);
+    for (const item of DEFAULT_SHORTCUTS) {
+      expect(item.label.trim().length).toBeGreaterThan(0);
+      expect(item.labelZh.trim().length).toBeGreaterThan(0);
+      expect(item.description.trim().length).toBeGreaterThan(0);
+      expect(item.descriptionZh.trim().length).toBeGreaterThan(0);
+    }
     expect(detectShortcutConflicts(DEFAULT_BINDINGS)).toEqual([]);
   });
 
@@ -132,5 +144,24 @@ describe("shortcuts-registry", () => {
     expect(formatBindingForDisplay("Mod+Shift+N", false)).toBe("Ctrl+Shift+N");
     expect(formatBindingForDisplay("Option+Space", true)).toBe("⌥Space");
     expect(formatBindingForDisplay("Option+Space", false)).toBe("Alt+Space");
+    expect(formatBindingForDisplay("Mod+Shift+ArrowUp", true)).toBe("⌘⇧↑");
+    expect(formatBindingForDisplay("Mod+Shift+ArrowDown", false)).toBe("Ctrl+Shift+Down");
+    expect(formatBindingForDisplay("Mod+[", true)).toBe("⌘[");
+    expect(formatBindingForDisplay("Mod+]", false)).toBe("Ctrl+]");
+
+    expect(
+      matchesShortcutEvent(
+        { key: "[", code: "BracketLeft", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+        "Mod+[",
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      matchesShortcutEvent(
+        { key: "ArrowDown", code: "ArrowDown", metaKey: false, ctrlKey: true, altKey: false, shiftKey: true },
+        "Mod+Shift+ArrowDown",
+        false,
+      ),
+    ).toBe(true);
   });
 });

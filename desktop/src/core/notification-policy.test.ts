@@ -3,7 +3,10 @@ import {
   DEFAULT_COALESCE_WINDOW_MS,
   NotificationCoalescer,
   extractHashFromUrl,
+  getPresenceSnapshot,
+  isOperatorAway,
   parseRouteHash,
+  shouldAutoAckUnread,
   shouldSuppressDesktopNotification,
   shouldSuppressForFocusedWindows,
 } from "./notification-policy";
@@ -235,5 +238,25 @@ describe("notification-policy", () => {
     // Manual reset clears bucket immediately
     coalescer.reset("task");
     expect(coalescer.check("task").allow).toBe(true);
+  });
+
+  it("computes presence snapshots and guards auto-ack unread clearing when hidden, unfocused, or away", () => {
+    expect(isOperatorAway(0)).toBe(false);
+    expect(isOperatorAway(179)).toBe(false);
+    expect(isOperatorAway(180)).toBe(true);
+
+    expect(getPresenceSnapshot(12)).toEqual({ idleSeconds: 12, away: false, active: true });
+    expect(getPresenceSnapshot(90)).toEqual({ idleSeconds: 90, away: false, active: false });
+    expect(getPresenceSnapshot(200)).toEqual({ idleSeconds: 200, away: true, active: false });
+    expect(getPresenceSnapshot(5, { lockedOrSuspended: true })).toEqual({
+      idleSeconds: 5,
+      away: true,
+      active: false,
+    });
+
+    expect(shouldAutoAckUnread({ documentVisible: true, windowFocused: true, away: false })).toBe(true);
+    expect(shouldAutoAckUnread({ documentVisible: false, windowFocused: true, away: false })).toBe(false);
+    expect(shouldAutoAckUnread({ documentVisible: true, windowFocused: false, away: false })).toBe(false);
+    expect(shouldAutoAckUnread({ documentVisible: true, windowFocused: true, away: true })).toBe(false);
   });
 });

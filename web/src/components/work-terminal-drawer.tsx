@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import { Check, Copy, CornerDownLeft, FolderOpen, Play, Plus, RotateCcw, Send, Square, Terminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,8 +12,22 @@ import { randomId } from "@/lib/ids";
 import { SessionEndedError } from "@/lib/session";
 import { cn } from "@/lib/utils";
 
+export interface DesktopTerminalOpenOptions {
+  key?: string;
+  reuse?: boolean;
+}
+
+export interface DesktopTerminalOpenResult {
+  ok: boolean;
+  sessionId?: string;
+  cwd?: string;
+  reused?: boolean;
+  buffer?: string;
+  error?: string;
+}
+
 export interface DesktopTerminalBridge {
-  open: (cwd: string) => Promise<{ ok: boolean; sessionId?: string; cwd?: string; error?: string }>;
+  open: (cwd: string, options?: DesktopTerminalOpenOptions) => Promise<DesktopTerminalOpenResult>;
   write: (sessionId: string, data: string) => Promise<boolean>;
   resize?: (sessionId: string, cols: number, rows: number) => Promise<boolean>;
   close: (sessionId: string) => Promise<boolean>;
@@ -60,7 +75,122 @@ export function stripAnsi(raw: string): string {
 
 const MAX_OUTPUT_CHARS = 80_000;
 const MAX_TABS = 6;
+export const MAX_PTY_POOL_SESSIONS = 6;
+export const TERMINAL_DRAIN_BUDGET_MS = 8;
+const TERMINAL_CHUNK_SLICE_CHARS = 4096;
 const SAFE_CLI_SESSION_ID = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+export interface TerminalOutputDrainOptions {
+  budgetMs?: number;
+  sliceChars?: number;
+  now?: () => number;
+  scheduleFrame?: (cb: () => void) => number;
+  cancelFrame?: (handle: number) => void;
+}
+
+/**
+ * Cooperative time-budget output drain queue so high-volume build/test terminal bursts
+ * yield between animation frames (default 8ms/frame) instead of blocking typing or UI paint.
+ */
+export class TerminalOutputDrainQueue {
+  private readonly onDrain: (batch: string) => void;
+  private readonly chunks: string[] = [];
+  private readonly budgetMs: number;
+  private readonly sliceChars: number;
+  private readonly now: () => number;
+  private readonly scheduleFrame: (cb: () => void) => number;
+  private readonly cancelFrame: (handle: number) => void;
+  private frameHandle: number | null = null;
+  private disposed = false;
+
+  constructor(
+    onDrain: (batch: string) => void,
+    options: TerminalOutputDrainOptions = {},
+  ) {
+    this.onDrain = onDrain;
+    this.budgetMs =
+      typeof options.budgetMs === "number" && Number.isFinite(options.budgetMs) && options.budgetMs > 0
+        ? options.budgetMs
+        : TERMINAL_DRAIN_BUDGET_MS;
+    this.sliceChars =
+      typeof options.sliceChars === "number" && Number.isFinite(options.sliceChars) && options.sliceChars >= 64
+        ? Math.floor(options.sliceChars)
+        : TERMINAL_CHUNK_SLICE_CHARS;
+    this.now = options.now ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+    this.scheduleFrame =
+      options.scheduleFrame
+      ?? ((cb) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : window.setTimeout(cb, 0)));
+    this.cancelFrame =
+      options.cancelFrame
+      ?? ((handle) => {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle);
+        else window.clearTimeout(handle);
+      });
+  }
+
+  enqueue(raw: string): void {
+    if (this.disposed || !raw) return;
+    if (raw.length <= this.sliceChars) {
+      this.chunks.push(raw);
+    } else {
+      for (let offset = 0; offset < raw.length; offset += this.sliceChars) {
+        this.chunks.push(raw.slice(offset, offset + this.sliceChars));
+      }
+    }
+
+    // Interactive fast path: when idle and only a single small slice arrived,
+    // flush immediately for 0ms keystroke echo latency; larger bursts drain cooperatively across frames.
+    if (this.frameHandle === null && this.chunks.length === 1) {
+      const single = this.chunks.shift()!;
+      this.onDrain(single);
+      return;
+    }
+
+    this.ensureScheduled();
+  }
+
+  pendingCount(): number {
+    return this.chunks.length;
+  }
+
+  clear(): void {
+    this.chunks.length = 0;
+    if (this.frameHandle !== null) {
+      this.cancelFrame(this.frameHandle);
+      this.frameHandle = null;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.clear();
+  }
+
+  private ensureScheduled(): void {
+    if (this.disposed || this.frameHandle !== null || this.chunks.length === 0) return;
+    this.frameHandle = this.scheduleFrame(() => {
+      this.frameHandle = null;
+      this.drainSlice();
+    });
+  }
+
+  private drainSlice(): void {
+    if (this.disposed || this.chunks.length === 0) return;
+    const start = this.now();
+    let drainedCount = 0;
+    while (this.chunks.length > 0) {
+      const chunk = this.chunks.shift()!;
+      this.onDrain(chunk);
+      drainedCount += 1;
+      if (drainedCount > 0 && this.now() - start >= this.budgetMs) {
+        break;
+      }
+    }
+    if (this.chunks.length > 0) {
+      this.ensureScheduled();
+    }
+  }
+}
 const DEFAULT_ERROR_SNIPPET_MAX_CHARS = 4000;
 const FALLBACK_TRAILING_LINES = 40;
 const ERROR_BLOCK_LOOKBACK_LINES = 60;
@@ -225,9 +355,20 @@ function canMountXterm(): boolean {
 
 interface TerminalTabSpec {
   id: string;
+  /** Globally unique key across pooled workspaces for bridge keep-alive and React identity. */
+  poolKey: string;
   title: string;
   kind: "shell" | "resume";
   initialCommand: string | null;
+}
+
+interface WorkspaceTerminalGroup {
+  key: string;
+  cwd: string;
+  tabs: TerminalTabSpec[];
+  activeTabId: string;
+  nextSeq: number;
+  lastUsedAt: number;
 }
 
 interface TerminalTabState {
@@ -263,6 +404,7 @@ function TerminalTabPane({
   onStateChange: (tabId: string, state: TerminalTabState) => void;
   registerHandle: (tabId: string, handle: TerminalPaneHandle | null) => void;
 }) {
+  const { tx } = useWorkLocale();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [output, setOutput] = useState("");
   const [error, setError] = useState("");
@@ -277,16 +419,24 @@ function TerminalTabPane({
   const outputRef = useRef<HTMLPreElement>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const webglAddonRef = useRef<WebglAddon | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const exitedRef = useRef(false);
   const hasOutputRef = useRef(false);
-  const plainBufferRef = useRef("");
+  const rawBufferRef = useRef("");
+  const plainFallbackRef = useRef("");
+  const drainQueueRef = useRef<TerminalOutputDrainQueue | null>(null);
   const pendingCmdRef = useRef<string | null>(tab.initialCommand);
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
 
   sessionIdRef.current = sessionId;
   exitedRef.current = exited;
   hasOutputRef.current = hasOutput;
+
+  const getPlainBuffer = useCallback((): string => {
+    if (!rawBufferRef.current) return "";
+    return stripAnsi(rawBufferRef.current);
+  }, []);
 
   const readSelectionText = useCallback((): string => {
     const xtermSel = xtermRef.current?.getSelection();
@@ -304,8 +454,8 @@ function TerminalTabPane({
   }, []);
 
   useEffect(() => {
-    onStateChange(tab.id, { sessionId, exited, error, hasOutput, hasSelection });
-  }, [tab.id, sessionId, exited, error, hasOutput, hasSelection, onStateChange]);
+    onStateChange(tab.poolKey, { sessionId, exited, error, hasOutput, hasSelection });
+  }, [tab.poolKey, sessionId, exited, error, hasOutput, hasSelection, onStateChange]);
 
   const sendResize = useCallback((sid: string | null, cols: number, rows: number) => {
     if (!sid || !bridge.resize) return;
@@ -343,6 +493,7 @@ function TerminalTabPane({
 
     let term: XTerm | null = null;
     let fit: FitAddon | null = null;
+    let webgl: WebglAddon | null = null;
     try {
       term = new XTerm({
         cursorBlink: true,
@@ -360,8 +511,29 @@ function TerminalTabPane({
       fit = new FitAddon();
       term.loadAddon(fit);
       term.open(hostEl);
+      // Enable WebGL renderer with automatic graceful fallback to default canvas/DOM renderer.
+      try {
+        const candidate = new WebglAddon();
+        candidate.onContextLoss(() => {
+          try {
+            candidate.dispose();
+          } catch {
+            // Ignore disposal failure after context loss.
+          }
+          if (webglAddonRef.current === candidate) {
+            webglAddonRef.current = null;
+          }
+        });
+        term.loadAddon(candidate);
+        webgl = candidate;
+      } catch {
+        webgl = null;
+      }
       fit.fit();
     } catch {
+      if (webgl) {
+        (webgl as WebglAddon).dispose();
+      }
       term?.dispose();
       setUseXterm(false);
       return;
@@ -369,6 +541,7 @@ function TerminalTabPane({
 
     xtermRef.current = term;
     fitAddonRef.current = fit;
+    webglAddonRef.current = webgl;
 
     const dataDisposable = term.onData((data) => {
       const sid = sessionIdRef.current;
@@ -385,14 +558,20 @@ function TerminalTabPane({
       setHasSelection(Boolean(term?.getSelection().trim()));
     });
 
-    if (plainBufferRef.current) {
-      term.write(plainBufferRef.current);
+    if (rawBufferRef.current) {
+      term.write(rawBufferRef.current);
     }
 
     return () => {
       dataDisposable.dispose();
       resizeDisposable.dispose();
       selectionDisposable.dispose();
+      try {
+        webglAddonRef.current?.dispose();
+      } catch {
+        // Ignore addon cleanup error.
+      }
+      webglAddonRef.current = null;
       term?.dispose();
       xtermRef.current = null;
       fitAddonRef.current = null;
@@ -444,25 +623,41 @@ function TerminalTabPane({
     setHasOutput(false);
     setHasSelection(false);
     hasOutputRef.current = false;
-    plainBufferRef.current = "";
+    rawBufferRef.current = "";
+    plainFallbackRef.current = "";
     lastSizeRef.current = null;
     xtermRef.current?.reset();
 
-    const unsubData = bridge.onData((ev) => {
-      if (!alive || ev.sessionId !== openedId) return;
+    const drainQueue = new TerminalOutputDrainQueue((chunk) => {
+      if (!alive) return;
       if (xtermRef.current) {
-        xtermRef.current.write(ev.data);
+        xtermRef.current.write(chunk);
+      } else {
+        // Strip ANSI only when rendering the plain-text fallback <pre> (off the xterm hot path).
+        const cleaned = stripAnsi(chunk);
+        const nextPlain = plainFallbackRef.current + cleaned;
+        plainFallbackRef.current =
+          nextPlain.length > MAX_OUTPUT_CHARS ? nextPlain.slice(-MAX_OUTPUT_CHARS) : nextPlain;
+        setOutput(plainFallbackRef.current);
       }
-      const cleaned = stripAnsi(ev.data);
-      const next = plainBufferRef.current + cleaned;
-      plainBufferRef.current = next.length > MAX_OUTPUT_CHARS ? next.slice(-MAX_OUTPUT_CHARS) : next;
-      if (!hasOutputRef.current && plainBufferRef.current.trim().length > 0) {
+      if (!hasOutputRef.current && chunk.trim().length > 0) {
         hasOutputRef.current = true;
         setHasOutput(true);
       }
-      if (!xtermRef.current) {
-        setOutput(plainBufferRef.current);
-      }
+    });
+    drainQueueRef.current = drainQueue;
+
+    const appendIncoming = (rawChunk: string) => {
+      if (!rawChunk) return;
+      const nextRaw = rawBufferRef.current + rawChunk;
+      rawBufferRef.current =
+        nextRaw.length > MAX_OUTPUT_CHARS ? nextRaw.slice(-MAX_OUTPUT_CHARS) : nextRaw;
+      drainQueue.enqueue(rawChunk);
+    };
+
+    const unsubData = bridge.onData((ev) => {
+      if (!alive || ev.sessionId !== openedId) return;
+      appendIncoming(ev.data);
     });
 
     const unsubExit = bridge.onExit((ev) => {
@@ -473,18 +668,25 @@ function TerminalTabPane({
       }
     });
 
-    bridge.open(cwd).then((res) => {
+    const openPromise = bridge.open.length >= 2
+      ? bridge.open(cwd, { key: tab.poolKey, reuse: restartToken === 0 })
+      : bridge.open(cwd);
+
+    openPromise.then((res) => {
       if (!alive) {
         if (res.ok && res.sessionId) void bridge.close(res.sessionId);
         return;
       }
       if (!res.ok || !res.sessionId) {
-        setError(res.error || "无法启动本地终端");
+        setError(res.error || tx("无法启动本地终端", "Unable to start local terminal"));
         return;
       }
       openedId = res.sessionId;
       sessionIdRef.current = res.sessionId;
       setSessionId(res.sessionId);
+      if (res.reused && res.buffer) {
+        appendIncoming(res.buffer);
+      }
       if (xtermRef.current) {
         sendResize(res.sessionId, xtermRef.current.cols, xtermRef.current.rows);
       }
@@ -499,20 +701,24 @@ function TerminalTabPane({
 
     return () => {
       alive = false;
+      drainQueue.dispose();
+      drainQueueRef.current = null;
       unsubData();
       unsubExit();
       if (openedId) void bridge.close(openedId);
       sessionIdRef.current = null;
       setSessionId(null);
     };
-  }, [bridge, cwd, restartToken, sendResize]);
+  }, [bridge, cwd, restartToken, sendResize, tab.poolKey, tx]);
 
   // Register imperative handle for toolbar controls.
   useEffect(() => {
-    registerHandle(tab.id, {
+    registerHandle(tab.poolKey, {
       clear: () => {
+        drainQueueRef.current?.clear();
         xtermRef.current?.clear();
-        plainBufferRef.current = "";
+        rawBufferRef.current = "";
+        plainFallbackRef.current = "";
         hasOutputRef.current = false;
         setHasOutput(false);
         setHasSelection(false);
@@ -521,10 +727,10 @@ function TerminalTabPane({
       getCopyText: () => {
         const sel = readSelectionText();
         if (sel) return sel;
-        return plainBufferRef.current;
+        return getPlainBuffer();
       },
       getSelectionText: () => readSelectionText(),
-      getBufferText: () => plainBufferRef.current,
+      getBufferText: () => getPlainBuffer(),
       sendInterrupt: () => {
         if (sessionIdRef.current && !exitedRef.current) {
           void bridge.write(sessionIdRef.current, "\x03");
@@ -542,8 +748,8 @@ function TerminalTabPane({
         setRestartToken((n) => n + 1);
       },
     });
-    return () => registerHandle(tab.id, null);
-  }, [tab.id, bridge, readSelectionText, registerHandle]);
+    return () => registerHandle(tab.poolKey, null);
+  }, [tab.poolKey, bridge, getPlainBuffer, readSelectionText, registerHandle]);
 
   useEffect(() => {
     const el = outputRef.current;
@@ -579,7 +785,7 @@ function TerminalTabPane({
               ref={outputRef}
               className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all bg-background/80 px-3 py-2 font-mono text-xs leading-5 text-foreground/90"
             >
-              {output || "正在连接终端…"}
+              {output || tx("正在连接终端…", "Connecting to terminal…")}
             </pre>
           </div>
           <form onSubmit={sendLine} className="flex items-center gap-1.5 border-t border-border/80 bg-card px-2.5 py-1.5">
@@ -589,8 +795,12 @@ function TerminalTabPane({
               value={command}
               disabled={!sessionId || exited}
               onChange={(e) => setCommand(e.target.value)}
-              placeholder={exited ? "终端已退出，点击上方「重启」重新打开" : "输入命令后按 Enter 执行…"}
-              aria-label="终端命令输入"
+              placeholder={
+                exited
+                  ? tx("终端已退出，点击上方「重启」重新打开", "Terminal exited. Click Restart above to reopen.")
+                  : tx("输入命令后按 Enter 执行…", "Type a command and press Enter…")
+              }
+              aria-label={tx("终端命令输入", "Terminal command input")}
               className="min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
             <Button type="submit" variant="ghost" size="sm" disabled={!sessionId || exited} className="h-6 px-2 text-xs">
@@ -603,6 +813,38 @@ function TerminalTabPane({
   );
 }
 
+function totalPooledTabs(groups: WorkspaceTerminalGroup[]): number {
+  let count = 0;
+  for (const group of groups) count += group.tabs.length;
+  return count;
+}
+
+function evictLruTerminalTabs(
+  groups: WorkspaceTerminalGroup[],
+  protectedWorkspaceKey: string,
+  maxPoolSessions: number,
+): WorkspaceTerminalGroup[] {
+  if (totalPooledTabs(groups) <= maxPoolSessions) return groups;
+  const copy = groups.map((g) => ({ ...g, tabs: [...g.tabs] }));
+  while (totalPooledTabs(copy) > maxPoolSessions) {
+    // Prefer evicting from the least-recently-used inactive workspace.
+    const inactive = copy
+      .filter((g) => g.key !== protectedWorkspaceKey && g.tabs.length > 0)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const victim = inactive[0];
+    if (!victim) break;
+    const evictedTab = victim.tabs.shift();
+    if (evictedTab && victim.activeTabId === evictedTab.id) {
+      victim.activeTabId = victim.tabs[0]?.id ?? "";
+    }
+    if (victim.tabs.length === 0) {
+      const idx = copy.indexOf(victim);
+      if (idx >= 0) copy.splice(idx, 1);
+    }
+  }
+  return copy;
+}
+
 export function WorkTerminalDrawer({
   cwd,
   open,
@@ -610,6 +852,7 @@ export function WorkTerminalDrawer({
   resumeCommand,
   taskId,
   onSendToAgent,
+  maxPoolSessions = MAX_PTY_POOL_SESSIONS,
 }: {
   cwd: string;
   open: boolean;
@@ -617,12 +860,16 @@ export function WorkTerminalDrawer({
   resumeCommand?: string | null;
   taskId?: string | null;
   onSendToAgent?: (prompt: string) => void | Promise<void>;
+  maxPoolSessions?: number;
 }) {
   const { isZh, tx } = useWorkLocale();
   const bridge = getDesktopTerminalBridge();
-  const nextSeqRef = useRef(1);
-  const [tabs, setTabs] = useState<TerminalTabSpec[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string>("");
+  const clockRef = useRef(0);
+  const nextTick = () => {
+    clockRef.current += 1;
+    return clockRef.current;
+  };
+  const [workspaces, setWorkspaces] = useState<WorkspaceTerminalGroup[]>([]);
   const [tabStates, setTabStates] = useState<Record<string, TerminalTabState>>({});
   const [copied, setCopied] = useState(false);
   const [pathCopied, setPathCopied] = useState(false);
@@ -637,6 +884,8 @@ export function WorkTerminalDrawer({
 
   const trimmedCwd = cwd.trim();
   const trimmedTaskId = (taskId || "").trim();
+  const workspaceKey = trimmedTaskId ? `task:${trimmedTaskId}` : trimmedCwd ? `cwd:${trimmedCwd}` : "";
+  const effectivePoolCap = Math.max(1, Math.floor(maxPoolSessions));
 
   const clearFeedback = useCallback(() => {
     if (feedbackTimerRef.current !== null) {
@@ -663,21 +912,61 @@ export function WorkTerminalDrawer({
     setFeedback({ kind: "error", text });
   }, []);
 
+  // Keep live PTY sessions pooled across task switches and drawer collapse (LRU max 6);
+  // lazily create a workspace group only when the drawer is opened for that workspace.
   useEffect(() => {
-    if (!open || !bridge || !cwd) {
-      setTabs([]);
-      setActiveTabId("");
-      setTabStates({});
-      clearFeedback();
-      nextSeqRef.current = 1;
+    clearFeedback();
+    if (!open || !bridge || !workspaceKey || !trimmedCwd) {
       return;
     }
-    const firstId = "tab-1";
-    nextSeqRef.current = 2;
-    setTabs([{ id: firstId, title: "Shell 1", kind: "shell", initialCommand: null }]);
-    setActiveTabId(firstId);
-    setTabStates({});
-  }, [open, bridge, cwd, clearFeedback]);
+    setWorkspaces((prev) => {
+      const stamp = nextTick();
+      const existingIdx = prev.findIndex((g) => g.key === workspaceKey);
+      if (existingIdx >= 0) {
+        const existing = prev[existingIdx];
+        if (existing.cwd === trimmedCwd && existing.tabs.length > 0) {
+          const updated = prev.map((g, idx) =>
+            idx === existingIdx ? { ...g, lastUsedAt: stamp } : g,
+          );
+          return updated;
+        }
+        // Workspace cwd changed or had no tabs: replace with a fresh initial shell.
+        const firstTab: TerminalTabSpec = {
+          id: "tab-1",
+          poolKey: `${workspaceKey}:tab-1`,
+          title: "Shell 1",
+          kind: "shell",
+          initialCommand: null,
+        };
+        const replaced = prev.map((g, idx) =>
+          idx === existingIdx
+            ? { ...g, cwd: trimmedCwd, tabs: [firstTab], activeTabId: firstTab.id, nextSeq: 2, lastUsedAt: stamp }
+            : g,
+        );
+        return evictLruTerminalTabs(replaced, workspaceKey, effectivePoolCap);
+      }
+
+      const firstTab: TerminalTabSpec = {
+        id: "tab-1",
+        poolKey: `${workspaceKey}:tab-1`,
+        title: "Shell 1",
+        kind: "shell",
+        initialCommand: null,
+      };
+      const next: WorkspaceTerminalGroup[] = [
+        ...prev,
+        {
+          key: workspaceKey,
+          cwd: trimmedCwd,
+          tabs: [firstTab],
+          activeTabId: firstTab.id,
+          nextSeq: 2,
+          lastUsedAt: stamp,
+        },
+      ];
+      return evictLruTerminalTabs(next, workspaceKey, effectivePoolCap);
+    });
+  }, [open, bridge, workspaceKey, trimmedCwd, effectivePoolCap, clearFeedback]);
 
   useEffect(() => {
     if (!open || !trimmedCwd) {
@@ -721,9 +1010,9 @@ export function WorkTerminalDrawer({
     if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
   }, []);
 
-  const handleStateChange = useCallback((tabId: string, state: TerminalTabState) => {
+  const handleStateChange = useCallback((poolKey: string, state: TerminalTabState) => {
     setTabStates((prev) => {
-      const cur = prev[tabId];
+      const cur = prev[poolKey];
       if (
         cur
         && cur.sessionId === state.sessionId
@@ -734,77 +1023,125 @@ export function WorkTerminalDrawer({
       ) {
         return prev;
       }
-      return { ...prev, [tabId]: state };
+      return { ...prev, [poolKey]: state };
     });
   }, []);
 
-  const registerHandle = useCallback((tabId: string, handle: TerminalPaneHandle | null) => {
+  const registerHandle = useCallback((poolKey: string, handle: TerminalPaneHandle | null) => {
     if (handle) {
-      handlesRef.current.set(tabId, handle);
+      handlesRef.current.set(poolKey, handle);
     } else {
-      handlesRef.current.delete(tabId);
+      handlesRef.current.delete(poolKey);
     }
   }, []);
 
-  if (!open || !bridge) return null;
+  if (!bridge) return null;
+  if (!open && workspaces.length === 0) return null;
 
+  const activeWorkspace = workspaces.find((g) => g.key === workspaceKey) ?? null;
+  const tabs = activeWorkspace?.tabs ?? [];
+  const activeTabId = activeWorkspace?.activeTabId ?? "";
+  const activeTabSpec = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
+  const activePoolKey = activeTabSpec?.poolKey ?? "";
   const trimmedResume = (resumeCommand || "").trim();
-  const activeState = tabStates[activeTabId];
+  const activeState = activePoolKey ? tabStates[activePoolKey] : undefined;
+
+  const setActiveTabId = (nextTabId: string) => {
+    if (!workspaceKey) return;
+    setWorkspaces((prev) =>
+      prev.map((g) => (g.key === workspaceKey ? { ...g, activeTabId: nextTabId, lastUsedAt: nextTick() } : g)),
+    );
+  };
 
   const handleAddTab = () => {
-    if (tabs.length >= MAX_TABS) return;
-    const seq = nextSeqRef.current;
-    nextSeqRef.current += 1;
-    const newTab: TerminalTabSpec = {
-      id: `tab-${seq}`,
-      title: `Shell ${seq}`,
-      kind: "shell",
-      initialCommand: null,
-    };
-    setTabs((prev) => [...prev, newTab]);
-    setActiveTabId(newTab.id);
+    if (!activeWorkspace || activeWorkspace.tabs.length >= MAX_TABS) return;
+    setWorkspaces((prev) => {
+      const stamp = nextTick();
+      const updated = prev.map((g) => {
+        if (g.key !== workspaceKey || g.tabs.length >= MAX_TABS) return g;
+        const seq = g.nextSeq;
+        const newTab: TerminalTabSpec = {
+          id: `tab-${seq}`,
+          poolKey: `${workspaceKey}:tab-${seq}`,
+          title: `Shell ${seq}`,
+          kind: "shell",
+          initialCommand: null,
+        };
+        return {
+          ...g,
+          tabs: [...g.tabs, newTab],
+          activeTabId: newTab.id,
+          nextSeq: seq + 1,
+          lastUsedAt: stamp,
+        };
+      });
+      return evictLruTerminalTabs(updated, workspaceKey, effectivePoolCap);
+    });
   };
 
   const handleCloseTab = (tabId: string) => {
-    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (!activeWorkspace) return;
+    const idx = activeWorkspace.tabs.findIndex((t) => t.id === tabId);
     if (idx === -1) return;
-    const remaining = tabs.filter((t) => t.id !== tabId);
-    setTabs(remaining);
+    const targetTab = activeWorkspace.tabs[idx];
+    const remaining = activeWorkspace.tabs.filter((t) => t.id !== tabId);
+
     setTabStates((prev) => {
       const copy = { ...prev };
-      delete copy[tabId];
+      delete copy[targetTab.poolKey];
       return copy;
     });
+
     if (remaining.length === 0) {
+      setWorkspaces((prev) => prev.filter((g) => g.key !== workspaceKey));
       onClose();
       return;
     }
-    if (activeTabId === tabId) {
-      const fallback = remaining[Math.max(0, idx - 1)] ?? remaining[0];
-      setActiveTabId(fallback.id);
-    }
+
+    const nextActiveId = activeWorkspace.activeTabId === tabId
+      ? (remaining[Math.max(0, idx - 1)] ?? remaining[0]).id
+      : activeWorkspace.activeTabId;
+    setWorkspaces((prev) =>
+      prev.map((g) =>
+        g.key === workspaceKey
+          ? { ...g, tabs: remaining, activeTabId: nextActiveId, lastUsedAt: nextTick() }
+          : g,
+      ),
+    );
   };
 
   const handleResumeNativeCli = () => {
-    if (!trimmedResume) return;
-    if (tabs.length >= MAX_TABS) {
-      handlesRef.current.get(activeTabId)?.sendCommand(trimmedResume);
+    if (!trimmedResume || !activeWorkspace) return;
+    if (activeWorkspace.tabs.length >= MAX_TABS) {
+      if (activePoolKey) handlesRef.current.get(activePoolKey)?.sendCommand(trimmedResume);
       return;
     }
-    const seq = nextSeqRef.current;
-    nextSeqRef.current += 1;
-    const resumeTab: TerminalTabSpec = {
-      id: `tab-${seq}`,
-      title: "Agent CLI",
-      kind: "resume",
-      initialCommand: trimmedResume,
-    };
-    setTabs((prev) => [...prev, resumeTab]);
-    setActiveTabId(resumeTab.id);
+    setWorkspaces((prev) => {
+      const stamp = nextTick();
+      const updated = prev.map((g) => {
+        if (g.key !== workspaceKey || g.tabs.length >= MAX_TABS) return g;
+        const seq = g.nextSeq;
+        const resumeTab: TerminalTabSpec = {
+          id: `tab-${seq}`,
+          poolKey: `${workspaceKey}:tab-${seq}`,
+          title: "Agent CLI",
+          kind: "resume",
+          initialCommand: trimmedResume,
+        };
+        return {
+          ...g,
+          tabs: [...g.tabs, resumeTab],
+          activeTabId: resumeTab.id,
+          nextSeq: seq + 1,
+          lastUsedAt: stamp,
+        };
+      });
+      return evictLruTerminalTabs(updated, workspaceKey, effectivePoolCap);
+    });
   };
 
   const handleCopy = async () => {
-    const text = handlesRef.current.get(activeTabId)?.getCopyText() ?? "";
+    const text = activePoolKey ? (handlesRef.current.get(activePoolKey)?.getCopyText() ?? "") : "";
     if (!text) return;
     try {
       await navigator.clipboard?.writeText(text);
@@ -858,7 +1195,7 @@ export function WorkTerminalDrawer({
 
   const handleSendErrorToAgent = async () => {
     if (sendingToAgent) return;
-    const handle = handlesRef.current.get(activeTabId);
+    const handle = activePoolKey ? handlesRef.current.get(activePoolKey) : undefined;
     if (!handle) return;
     const selected = stripAnsi(handle.getSelectionText()).trim();
     const snippet = selected
@@ -897,10 +1234,18 @@ export function WorkTerminalDrawer({
     }
   };
 
+  const visible = Boolean(open && workspaceKey && trimmedCwd);
+
   return (
     <section
       aria-label={tx("工作区终端", "Workspace terminal")}
-      className="flex h-64 shrink-0 flex-col border-t border-border bg-card/95"
+      hidden={!visible}
+      data-terminal-drawer-open={visible ? "true" : "false"}
+      data-terminal-pool-size={String(totalPooledTabs(workspaces))}
+      className={cn(
+        "h-64 shrink-0 flex-col border-t border-border bg-card/95",
+        visible ? "flex" : "hidden",
+      )}
     >
       <div className="flex items-center justify-between gap-2 border-b border-border/80 bg-muted/30 px-2.5 py-1 text-xs">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
@@ -908,10 +1253,10 @@ export function WorkTerminalDrawer({
           <div role="tablist" aria-label={tx("终端标签", "Terminal tabs")} className="flex items-center gap-1">
             {tabs.map((tab) => {
               const isSelected = tab.id === activeTabId;
-              const st = tabStates[tab.id];
+              const st = tabStates[tab.poolKey];
               return (
                 <div
-                  key={tab.id}
+                  key={tab.poolKey}
                   className={cn(
                     "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors",
                     isSelected
@@ -1043,7 +1388,7 @@ export function WorkTerminalDrawer({
               size="sm"
               className="h-6 px-1.5 text-[11px]"
               title={tx("发送 Ctrl+C", "Send Ctrl+C")}
-              onClick={() => handlesRef.current.get(activeTabId)?.sendInterrupt()}
+              onClick={() => activePoolKey && handlesRef.current.get(activePoolKey)?.sendInterrupt()}
             >
               <Square className="mr-1 h-3 w-3" aria-hidden="true" />
               Ctrl+C
@@ -1066,7 +1411,7 @@ export function WorkTerminalDrawer({
             size="sm"
             aria-label={tx("清空终端", "Clear terminal")}
             className="h-6 px-1.5 text-[11px]"
-            onClick={() => handlesRef.current.get(activeTabId)?.clear()}
+            onClick={() => activePoolKey && handlesRef.current.get(activePoolKey)?.clear()}
           >
             <Trash2 className="mr-1 h-3 w-3" aria-hidden="true" />
             {tx("清屏", "Clear")}
@@ -1077,7 +1422,7 @@ export function WorkTerminalDrawer({
               variant="ghost"
               size="sm"
               className="h-6 px-1.5 text-[11px]"
-              onClick={() => handlesRef.current.get(activeTabId)?.restart()}
+              onClick={() => activePoolKey && handlesRef.current.get(activePoolKey)?.restart()}
             >
               <RotateCcw className="mr-1 h-3 w-3" aria-hidden="true" />
               {tx("重启", "Restart")}
@@ -1111,17 +1456,19 @@ export function WorkTerminalDrawer({
         </div>
       )}
 
-      {tabs.map((tab) => (
-        <TerminalTabPane
-          key={tab.id}
-          tab={tab}
-          cwd={cwd}
-          bridge={bridge}
-          active={tab.id === activeTabId}
-          onStateChange={handleStateChange}
-          registerHandle={registerHandle}
-        />
-      ))}
+      {workspaces.map((ws) =>
+        ws.tabs.map((tab) => (
+          <TerminalTabPane
+            key={tab.poolKey}
+            tab={tab}
+            cwd={ws.cwd}
+            bridge={bridge}
+            active={visible && ws.key === workspaceKey && tab.id === ws.activeTabId}
+            onStateChange={handleStateChange}
+            registerHandle={registerHandle}
+          />
+        )),
+      )}
     </section>
   );
 }

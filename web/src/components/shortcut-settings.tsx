@@ -22,32 +22,9 @@ import {
   type ShortcutId,
 } from "@/lib/shortcuts-registry";
 
-const SHORTCUT_COPY_ZH: Record<ShortcutId, { label: string; description: string }> = {
-  command_palette: {
-    label: "命令面板",
-    description: "打开任务、会话、页面导航与主题的快速切换面板。",
-  },
-  terminal_drawer: {
-    label: "终端抽屉",
-    description: "切换工作台底部的终端抽屉。",
-  },
-  split_pane: {
-    label: "分屏预览",
-    description: "在当前视图旁切换分屏工作区预览。",
-  },
-  save_file: {
-    label: "保存文件",
-    description: "保存当前面板中的活动文件或表单改动。",
-  },
-  pop_out_window: {
-    label: "弹出独立窗口",
-    description: "在独立窗口中打开当前任务或对话。",
-  },
-  quick_ask: {
-    label: "快速提问",
-    description: "聚焦或唤起当前管家的快速提问输入框。",
-  },
-};
+const SHORTCUT_COPY_ZH = Object.fromEntries(
+  DEFAULT_SHORTCUTS.map((item) => [item.id, { label: item.labelZh, description: item.descriptionZh }]),
+) as Record<ShortcutId, { label: string; description: string }>;
 
 const CATEGORY_ZH: Record<ShortcutCategory, string> = {
   Navigation: "导航",

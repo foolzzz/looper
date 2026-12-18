@@ -7,6 +7,22 @@ import crypto from "node:crypto";
 export interface TerminalSessionInfo {
   sessionId: string;
   cwd: string;
+  key?: string;
+  reused?: boolean;
+  buffer?: string;
+}
+
+export interface TerminalOpenOptions {
+  /** Logical keep-alive key (e.g. taskId or `cwd:<path>`) for reusing an existing live PTY. */
+  key?: string;
+  /** Reuse an existing live session matching `key` and `cwd` when available (default: true). */
+  reuse?: boolean;
+}
+
+export interface TerminalManagerOptions {
+  maxSessions?: number;
+  maxReplayBufferChars?: number;
+  shell?: string;
 }
 
 export interface TerminalCallbacks {
@@ -14,7 +30,8 @@ export interface TerminalCallbacks {
   onExit: (sessionId: string, code: number | null) => void;
 }
 
-const MAX_TERMINAL_SESSIONS = 6;
+export const MAX_TERMINAL_SESSIONS = 6;
+export const MAX_TERMINAL_REPLAY_CHARS = 80_000;
 export const MIN_TERMINAL_COLS = 20;
 export const MAX_TERMINAL_COLS = 500;
 export const MIN_TERMINAL_ROWS = 5;
@@ -133,19 +150,146 @@ export function validateTerminalCwd(rawPath: string): string {
   return resolved;
 }
 
+interface ManagedTerminalSession {
+  sessionId: string;
+  proc: ChildProcess;
+  ctrl: Writable | null;
+  cwd: string;
+  key?: string;
+  buffer: string;
+  lastUsedAt: number;
+  exitNotified: boolean;
+}
+
 export class DesktopTerminalManager {
-  private readonly sessions = new Map<string, { proc: ChildProcess; ctrl: Writable | null; cwd: string }>();
+  private readonly sessions = new Map<string, ManagedTerminalSession>();
+  private readonly maxSessions: number;
+  private readonly maxReplayBufferChars: number;
+  private readonly shellOverride?: string;
 
-  constructor(private readonly callbacks: TerminalCallbacks) {}
+  constructor(
+    private readonly callbacks: TerminalCallbacks,
+    options: TerminalManagerOptions = {},
+  ) {
+    const maxRaw = options.maxSessions;
+    this.maxSessions =
+      typeof maxRaw === "number" && Number.isFinite(maxRaw) && maxRaw >= 1
+        ? Math.floor(maxRaw)
+        : MAX_TERMINAL_SESSIONS;
+    const bufRaw = options.maxReplayBufferChars;
+    this.maxReplayBufferChars =
+      typeof bufRaw === "number" && Number.isFinite(bufRaw) && bufRaw >= 0
+        ? Math.floor(bufRaw)
+        : MAX_TERMINAL_REPLAY_CHARS;
+    this.shellOverride = options.shell?.trim() || undefined;
+  }
 
-  open(rawCwd: string): TerminalSessionInfo {
-    if (this.sessions.size >= MAX_TERMINAL_SESSIONS) {
-      throw new Error(`Too many open terminal sessions (max ${MAX_TERMINAL_SESSIONS})`);
+  private promote(sessionId: string): ManagedTerminalSession | undefined {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return undefined;
+    entry.lastUsedAt = Date.now();
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, entry);
+    return entry;
+  }
+
+  private appendBuffer(entry: ManagedTerminalSession, chunk: string): void {
+    if (this.maxReplayBufferChars <= 0 || !chunk) return;
+    const next = entry.buffer + chunk;
+    entry.buffer =
+      next.length > this.maxReplayBufferChars
+        ? next.slice(-this.maxReplayBufferChars)
+        : next;
+  }
+
+  private notifyExitOnce(entry: ManagedTerminalSession, code: number | null): void {
+    if (entry.exitNotified) return;
+    entry.exitNotified = true;
+    this.callbacks.onExit(entry.sessionId, code);
+  }
+
+  private terminateEntry(entry: ManagedTerminalSession, notifyExit: boolean): void {
+    this.sessions.delete(entry.sessionId);
+    try {
+      entry.ctrl?.end();
+    } catch {
+      // Control stream already closed.
     }
+    try {
+      entry.proc.kill("SIGTERM");
+    } catch {
+      // Process already exited.
+    }
+    if (notifyExit) {
+      this.notifyExitOnce(entry, null);
+    }
+  }
+
+  findByKey(rawKey: string): TerminalSessionInfo | null {
+    const key = rawKey.trim();
+    if (!key) return null;
+    for (const entry of this.sessions.values()) {
+      if (entry.key === key) {
+        return {
+          sessionId: entry.sessionId,
+          cwd: entry.cwd,
+          key: entry.key,
+          reused: true,
+          buffer: entry.buffer,
+        };
+      }
+    }
+    return null;
+  }
+
+  getBuffer(sessionId: string): string {
+    return this.sessions.get(sessionId)?.buffer ?? "";
+  }
+
+  listSessions(): TerminalSessionInfo[] {
+    return [...this.sessions.values()].map((entry) => ({
+      sessionId: entry.sessionId,
+      cwd: entry.cwd,
+      ...(entry.key ? { key: entry.key } : {}),
+    }));
+  }
+
+  open(rawCwd: string, options: TerminalOpenOptions = {}): TerminalSessionInfo {
     const cwd = validateTerminalCwd(rawCwd);
+    const key = options.key?.trim() || undefined;
+    const reuse = options.reuse !== false;
+
+    if (key && reuse) {
+      for (const existing of this.sessions.values()) {
+        if (existing.key === key && existing.cwd === cwd) {
+          this.promote(existing.sessionId);
+          return {
+            sessionId: existing.sessionId,
+            cwd: existing.cwd,
+            key: existing.key,
+            reused: true,
+            buffer: existing.buffer,
+          };
+        }
+      }
+    }
+
+    // Evict least-recently-used live sessions when pool reaches capacity.
+    while (this.sessions.size >= this.maxSessions) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.sessions.get(oldestKey);
+      if (!oldest) {
+        this.sessions.delete(oldestKey);
+        continue;
+      }
+      this.terminateEntry(oldest, true);
+    }
+
     const sessionId = `term-${crypto.randomBytes(6).toString("hex")}`;
     const env = {
       ...process.env,
+      ...(this.shellOverride ? { SHELL: this.shellOverride } : {}),
       TERM: "xterm-256color",
       COLORTERM: "truecolor",
     };
@@ -158,36 +302,56 @@ export class DesktopTerminalManager {
     });
     const ctrl = (proc.stdio[3] as Writable | null) ?? null;
 
-    this.sessions.set(sessionId, { proc, ctrl, cwd });
+    const entry: ManagedTerminalSession = {
+      sessionId,
+      proc,
+      ctrl,
+      cwd,
+      key,
+      buffer: "",
+      lastUsedAt: Date.now(),
+      exitNotified: false,
+    };
+    this.sessions.set(sessionId, entry);
 
     proc.stdout?.on("data", (buf: Buffer) => {
-      this.callbacks.onData(sessionId, buf.toString("utf-8"));
+      const chunk = buf.toString("utf-8");
+      this.appendBuffer(entry, chunk);
+      this.callbacks.onData(sessionId, chunk);
     });
     proc.stderr?.on("data", (buf: Buffer) => {
-      this.callbacks.onData(sessionId, buf.toString("utf-8"));
+      const chunk = buf.toString("utf-8");
+      this.appendBuffer(entry, chunk);
+      this.callbacks.onData(sessionId, chunk);
     });
     proc.on("exit", (code) => {
       this.sessions.delete(sessionId);
-      this.callbacks.onExit(sessionId, code);
+      this.notifyExitOnce(entry, code);
     });
     proc.on("error", (err) => {
-      this.callbacks.onData(sessionId, `\r\n[terminal error: ${err.message}]\r\n`);
+      const msg = `\r\n[terminal error: ${err.message}]\r\n`;
+      this.appendBuffer(entry, msg);
+      this.callbacks.onData(sessionId, msg);
       this.sessions.delete(sessionId);
-      this.callbacks.onExit(sessionId, 1);
+      this.notifyExitOnce(entry, 1);
     });
 
-    return { sessionId, cwd };
+    return { sessionId, cwd, ...(key ? { key } : {}), reused: false, buffer: "" };
+  }
+
+  touch(sessionId: string): boolean {
+    return Boolean(this.promote(sessionId));
   }
 
   write(sessionId: string, data: string): boolean {
-    const entry = this.sessions.get(sessionId);
+    const entry = this.promote(sessionId);
     if (!entry || !entry.proc.stdin || entry.proc.stdin.destroyed) return false;
     entry.proc.stdin.write(data);
     return true;
   }
 
   resize(sessionId: string, cols: number, rows: number): boolean {
-    const entry = this.sessions.get(sessionId);
+    const entry = this.promote(sessionId);
     if (!entry || !entry.ctrl || entry.ctrl.destroyed) return false;
     const clamped = clampTerminalSize(cols, rows);
     try {
@@ -201,17 +365,7 @@ export class DesktopTerminalManager {
   close(sessionId: string): boolean {
     const entry = this.sessions.get(sessionId);
     if (!entry) return false;
-    this.sessions.delete(sessionId);
-    try {
-      entry.ctrl?.end();
-    } catch {
-      // Control stream already closed.
-    }
-    try {
-      entry.proc.kill("SIGTERM");
-    } catch {
-      // Process already exited.
-    }
+    this.terminateEntry(entry, false);
     return true;
   }
 
