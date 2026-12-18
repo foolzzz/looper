@@ -394,8 +394,15 @@ struct RealtimeStreamingEventsTests {
         await store.refreshBootstrap()
         let bootstrapCountAfterInit = stub.bootstrapCallCount
 
-        // Allow SSE stream task to drain
-        try await Task.sleep(nanoseconds: 50_000_000)
+        // Wait (up to 2.0s in 20ms increments) for the SSE stream task to drain all 6 frames
+        for _ in 0 ..< 100 {
+            if store.liveRoomMessagesByTaskId["t-1"]?.count == 1
+                && store.liveWorkersByTaskId["t-1"]?.workers.first?.state == "idle"
+                && store.liveWorkerBuffers["d-1"]?.assistantText == "Fixed!" {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         // Zero extra bootstrap HTTP calls for live_worker.* / room.message!
         #expect(stub.bootstrapCallCount == bootstrapCountAfterInit)
@@ -424,7 +431,12 @@ struct RealtimeStreamingEventsTests {
             SSEEvent(event: "task.changed", data: #"{"type":"task.changed","task_id":"t-1"}"#)
         )
         #expect(store.taskChangedRevision == 1)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        for _ in 0 ..< 100 {
+            if stub.bootstrapCallCount >= bootstrapCountAfterInit + 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         #expect(stub.bootstrapCallCount == bootstrapCountAfterInit + 1)
     }
 }
