@@ -390,9 +390,13 @@ export interface ServerAuthParams {
 }
 
 export interface QuickAskTargetRef {
-  kind: "manager" | "planner" | "task";
+  kind: "manager" | "planner" | "task" | "specialist" | "live_worker";
   id?: string;
   taskId?: string;
+  specialistId?: string;
+  projectId?: string | null;
+  dispatchId?: string;
+  sessionId?: string | null;
 }
 
 export interface OperatorChatTargetItem {
@@ -669,6 +673,10 @@ export async function fetchTargetRecentMessages(
     sessionId = `planner-${target.taskId}`;
   } else if (target.kind === "task" && target.taskId) {
     sessionId = `task-chat:${target.taskId}`;
+  } else if (target.kind === "live_worker" && target.dispatchId) {
+    sessionId = `worker-chat:${target.dispatchId}`;
+  } else if (target.kind === "specialist" && target.sessionId) {
+    sessionId = target.sessionId;
   }
 
   if (!sessionId) {
@@ -788,12 +796,23 @@ export async function sendQuickAskMessage(params: {
   text: string;
   target?: QuickAskTargetRef;
   sessionId?: string | null;
+  delivery?: "steer" | "queue";
   attachments?: QuickAskAttachmentPayload[];
   bearerToken?: string | null;
   cookieHeader?: string | null;
   pinnedSha256?: string | null;
 }): Promise<{ messageId?: string; sessionId?: string; correlationId?: string }> {
-  const { baseUrl, text, target, sessionId, attachments, bearerToken, cookieHeader, pinnedSha256 } = params;
+  const {
+    baseUrl,
+    text,
+    target,
+    sessionId,
+    delivery,
+    attachments,
+    bearerToken,
+    cookieHeader,
+    pinnedSha256,
+  } = params;
   const trimmed = text.trim();
   if (!trimmed) {
     throw new Error("Quick-Ask prompt must not be empty");
@@ -809,6 +828,16 @@ export async function sendQuickAskMessage(params: {
     targetPayload = { kind: "planner", task_id: target.taskId };
   } else if (target.kind === "task" && target.taskId) {
     targetPayload = { kind: "task", task_id: target.taskId };
+  } else if (target.kind === "live_worker" && target.dispatchId?.trim()) {
+    targetPayload = { kind: "live_worker", dispatch_id: target.dispatchId.trim() };
+  } else if (target.kind === "specialist" && target.specialistId?.trim()) {
+    const cleanProject =
+      typeof target.projectId === "string" && target.projectId.trim()
+        ? target.projectId.trim()
+        : "";
+    targetPayload = cleanProject
+      ? { kind: "specialist", specialist_id: target.specialistId.trim(), project_id: cleanProject }
+      : { kind: "specialist", specialist_id: target.specialistId.trim() };
   } else {
     targetPayload = { kind: "manager" };
   }
@@ -819,6 +848,9 @@ export async function sendQuickAskMessage(params: {
   };
   if (sessionId && targetPayload.kind === "manager") {
     payload.session_id = sessionId;
+  }
+  if (delivery === "steer" || delivery === "queue") {
+    payload.delivery = delivery;
   }
   if (attachments && attachments.length > 0 && targetPayload.kind === "manager") {
     payload.attachments = attachments;

@@ -43,6 +43,8 @@ export interface TrayRunningTaskItem {
   name: string;
   projectName?: string | null;
   status: string;
+  openConcernsCount?: number;
+  hasCollaborationAlert?: boolean;
 }
 
 export interface TrayServerOption {
@@ -74,6 +76,8 @@ export interface TrayStatusInput {
   waitingUserGates: TrayGateItem[];
   waitingUserGatesTotal: number;
   runningTasks?: TrayRunningTaskItem[];
+  /** Total open Peer Critic / consensus concerns across running tasks (optional). */
+  openConsensusConcernsCount?: number;
   poolProviders?: TrayPoolProviderSummary[];
   desktopServiceRunning?: boolean;
   locale?: DesktopLocale;
@@ -394,6 +398,22 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   const activeRunningTasks = input.reachable && Array.isArray(input.runningTasks)
     ? input.runningTasks.slice(0, MAX_TRAY_RUNNING_TASKS)
     : [];
+  const taskDerivedConcerns = activeRunningTasks.reduce(
+    (acc, task) => acc + Math.max(0, Math.floor(task.openConcernsCount ?? 0)),
+    0,
+  );
+  const openConsensusConcerns = input.reachable
+    ? Math.max(Math.max(0, Math.floor(input.openConsensusConcernsCount ?? 0)), taskDerivedConcerns)
+    : 0;
+  if (openConsensusConcerns > 0) {
+    items.push({
+      label: tx(
+        `⚠ 同行质询待收敛: ${openConsensusConcerns}`,
+        `⚠ Open Peer Concerns: ${openConsensusConcerns}`,
+      ),
+      action: { type: "open-workbench", hash: "#work" },
+    });
+  }
   const runningDisplayCount = input.reachable
     ? Math.max(input.runningTasksCount, activeRunningTasks.length)
     : 0;
@@ -402,6 +422,13 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
       const taskHash = `#work/task/${encodeURIComponent(task.taskId)}`;
       const projectPrefix = task.projectName?.trim() ? `[${task.projectName.trim()}] ` : "";
       const statusSuffix = task.status?.trim() ? ` · ${task.status.trim()}` : "";
+      const concernCount = Math.max(0, Math.floor(task.openConcernsCount ?? 0));
+      const alertSuffix =
+        concernCount > 0
+          ? tx(` · ⚠ ${concernCount} 质询`, ` · ⚠ ${concernCount} concern${concernCount === 1 ? "" : "s"}`)
+          : task.hasCollaborationAlert
+            ? tx(" · ⚠ 协作告警", " · ⚠ Alert")
+            : "";
       const taskSubmenu: TrayMenuNode[] = [
         {
           label: tx("在工作台打开", "Open in Workbench"),
@@ -413,7 +440,7 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
         },
       ];
       return {
-        label: truncateLabel(`${projectPrefix}${task.name}${statusSuffix}`, 52),
+        label: truncateLabel(`${projectPrefix}${task.name}${statusSuffix}${alertSuffix}`, 56),
         submenu: taskSubmenu,
       };
     });

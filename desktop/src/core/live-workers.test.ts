@@ -2,8 +2,12 @@ import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildCreateManagerSessionBody,
+  closeSpecialistDirectChat,
   extractTaskIdFromSessionKey,
   fetchLiveWorkers,
+  fetchResidentSpecialists,
+  fetchTaskCollaboration,
+  formatConsensusSummaryBadge,
   parseManagerSessionRows,
   sendLiveWorkerMessage,
   setLiveWorkersReview,
@@ -392,5 +396,284 @@ describe("live-workers HTTP client", () => {
         body: "   ",
       }),
     ).rejects.toThrow(/body/i);
+  });
+
+  it("parses optional consensus payload from live_workers/list and formats zh/en consensus badges", async () => {
+    const { url } = await startTestServer((req, res) => {
+      if (req.url === "/api/v1/live_workers/list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            result: {
+              task_id: "t-cons",
+              coordinator_mode: "employee",
+              coordinator_session_key: "task:web:t-cons",
+              review_enabled: true,
+              global_review_enabled: false,
+              task_review_override: true,
+              consensus: {
+                ready: false,
+                agreed_seats: ["web"],
+                working_seats: ["backend"],
+                open_concerns: [
+                  {
+                    thread_id: 12,
+                    message_id: 34,
+                    from: "reviewer",
+                    to: ["backend"],
+                    body_preview: "Missing 409 dirty-worktree check",
+                  },
+                ],
+              },
+              workers: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const list = await fetchLiveWorkers({ baseUrl: url, taskId: "t-cons" });
+    expect(list.consensus).toEqual({
+      ready: false,
+      agreedSeats: ["web"],
+      workingSeats: ["backend"],
+      openConcerns: [
+        {
+          threadId: 12,
+          messageId: 34,
+          from: "reviewer",
+          to: ["backend"],
+          bodyPreview: "Missing 409 dirty-worktree check",
+        },
+      ],
+    });
+
+    expect(formatConsensusSummaryBadge(list.consensus, "en")).toEqual({
+      tone: "warn",
+      label: "⚠ 1 peer concern",
+      openConcernsCount: 1,
+    });
+    expect(formatConsensusSummaryBadge(list.consensus, "zh")).toEqual({
+      tone: "warn",
+      label: "⚠ 1 条同行质询",
+      openConcernsCount: 1,
+    });
+    expect(
+      formatConsensusSummaryBadge(
+        { ready: true, agreedSeats: ["backend", "web"], workingSeats: [], openConcerns: [] },
+        "zh",
+      ),
+    ).toEqual({
+      tone: "ok",
+      label: "✓ 全员共识",
+      openConcernsCount: 0,
+    });
+  });
+
+  it("lists resident specialists with closed schema, handles 404 fallback, closes direct chat with 409 dirty conflict, and fetches 4-dim scorecard", async () => {
+    const received: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const { url } = await startTestServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        received.push({ url: req.url || "", body });
+
+        if (req.url === "/api/v1/specialists/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                specialists: [
+                  {
+                    id: "spec-backend",
+                    scope: "project",
+                    project_id: "proj-1",
+                    slug: "backend-go",
+                    display_name: "Backend Specialist",
+                    role_kind: "work",
+                    role_key: "backend",
+                    charter: "Own API routes and DB migrations",
+                    owned_paths: ["looper/"],
+                    status: "active",
+                    direct_chat_enabled: true,
+                    memory_version: 3,
+                    memory_updated_at: "2026-12-18T12:00:00Z",
+                    has_pending_draft: false,
+                    active_dispatch_count: 1,
+                    active_direct_chat_dispatch_id: "disp-dc-1",
+                    active_direct_chat_session_id: "worker-chat:disp-dc-1",
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+
+        if (req.url === "/api/v1/specialists/direct_chat/close") {
+          if (body.force !== true) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                status: "error",
+                error: {
+                  code: "conflict",
+                  message: "direct-chat worktree has uncommitted changes",
+                  details: {
+                    reason: "worktree_dirty",
+                    branch: "looper/spec-backend-disp-dc-1",
+                    dirty_files: ["M looper/api.py"],
+                    unmerged_commits: ["abc1234 wip"],
+                    worktree_path: "/tmp/wt-1",
+                  },
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                dispatch_id: body.dispatch_id,
+                state: "released",
+                worktree_removed: true,
+              },
+            }),
+          );
+          return;
+        }
+
+        if (req.url === "/api/v1/metrics/task_collaboration") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                task_id: "t-collab",
+                coordinator_mode: "employee",
+                status: "completed",
+                delivery_speed: {
+                  end_to_end_wall_clock_ms: 120_000,
+                  active_wall_clock_ms: 45_000,
+                  first_worker_queue_ms: 1_500,
+                  effective_concurrency_ratio: 2.4,
+                },
+                collaboration_autonomy: {
+                  room_message_count: 8,
+                  peer_message_count: 6,
+                  peer_resolution_rate: 0.85,
+                  circuit_break_count: 1,
+                  ignored_mention_rate: 0.0,
+                  consensus_status: {
+                    ready: true,
+                    agreed_seats: ["backend", "web"],
+                    working_seats: [],
+                    open_concerns_count: 0,
+                  },
+                  human_interventions: 1,
+                },
+                quality: {
+                  first_pass_rate: 1.0,
+                  total_fast_fix_rounds: 0,
+                  review_rejections: 0,
+                  has_alerts: true,
+                },
+                cost_efficiency: {
+                  coordination_tax_pct: 12.5,
+                  total_cost_usd: 0.42,
+                  wasted_work_pct: 3.1,
+                  prompt_cache_hit_rate: 0.88,
+                },
+              },
+            }),
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const specs = await fetchResidentSpecialists({ baseUrl: url, bearerToken: "tok" });
+    expect(specs.supported).toBe(true);
+    expect(specs.specialists).toHaveLength(1);
+    expect(specs.specialists[0]).toMatchObject({
+      id: "spec-backend",
+      scope: "project",
+      projectId: "proj-1",
+      displayName: "Backend Specialist",
+      memoryVersion: 3,
+      activeDirectChatDispatchId: "disp-dc-1",
+      activeDirectChatSessionId: "worker-chat:disp-dc-1",
+    });
+    // Verify closed schema: NEVER send include_global or include_archived
+    expect(received[0].body).toEqual({ scope: "all", status: "active" });
+
+    const dirtyRes = await closeSpecialistDirectChat({
+      baseUrl: url,
+      bearerToken: "tok",
+      dispatchId: "disp-dc-1",
+      force: false,
+    });
+    expect(dirtyRes).toEqual({
+      ok: false,
+      message: "direct-chat worktree has uncommitted changes",
+      conflict: {
+        reason: "worktree_dirty",
+        branch: "looper/spec-backend-disp-dc-1",
+        dirtyFiles: ["M looper/api.py"],
+        unmergedCommits: ["abc1234 wip"],
+        worktreePath: "/tmp/wt-1",
+      },
+    });
+
+    const forcedRes = await closeSpecialistDirectChat({
+      baseUrl: url,
+      bearerToken: "tok",
+      dispatchId: "disp-dc-1",
+      force: true,
+    });
+    expect(forcedRes).toEqual({
+      ok: true,
+      dispatchId: "disp-dc-1",
+      state: "released",
+      worktreeRemoved: true,
+    });
+
+    const scorecard = await fetchTaskCollaboration({
+      baseUrl: url,
+      bearerToken: "tok",
+      taskId: "t-collab",
+    });
+    expect(scorecard).toMatchObject({
+      taskId: "t-collab",
+      coordinatorMode: "employee",
+      hasAlerts: true,
+      deliverySpeed: { effectiveConcurrencyRatio: 2.4 },
+      collaborationAutonomy: { circuitBreakCount: 1, peerResolutionRate: 0.85 },
+      costEfficiency: { coordinationTaxPct: 12.5, promptCacheHitRate: 0.88 },
+    });
+
+    // Graceful 404 fallback on older servers
+    const { url: oldUrl } = await startTestServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    expect(await fetchResidentSpecialists({ baseUrl: oldUrl })).toEqual({
+      supported: false,
+      specialists: [],
+    });
+    expect(await fetchTaskCollaboration({ baseUrl: oldUrl, taskId: "t-old" })).toBeNull();
   });
 });
