@@ -138,13 +138,14 @@ class Broadcaster:
             self._evicted_seq = max(self._evicted_seq, self._ring[0][1])
         self._ring.append((event_id, seq, task_id, snapshot))
 
-        task_ring = self._task_rings.get(task_id)
-        if task_ring is None:
-            task_ring = deque(maxlen=self._ring_size)
-            self._task_rings[task_id] = task_ring
-        if len(task_ring) == self._ring_size:
-            self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
-        task_ring.append((event_id, seq, snapshot))
+        if task_id != "*":
+            task_ring = self._task_rings.get(task_id)
+            if task_ring is None:
+                task_ring = deque(maxlen=self._ring_size)
+                self._task_rings[task_id] = task_ring
+            if len(task_ring) == self._ring_size:
+                self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
+            task_ring.append((event_id, seq, snapshot))
 
         subs = self._subs.get(task_id)
         if subs:
@@ -155,7 +156,8 @@ class Broadcaster:
                     logger.debug("dropping event for slow subscriber on task %s", task_id)
 
         envelope = (event_id, task_id, snapshot)
-        for key in (task_id, "*"):
+        keys = ("*",) if task_id == "*" else (task_id, "*")
+        for key in keys:
             id_subs = self._id_subs.get(key)
             if not id_subs:
                 continue
@@ -165,6 +167,12 @@ class Broadcaster:
                 except asyncio.QueueFull:
                     logger.debug("dropping event %s for slow subscriber on %s", event_id, key)
         return event_id
+
+    def publish_topic(self, topic: str, payload: dict[str, Any], *, task_id: str = "*") -> str:
+        """Record and fan out a typed topic event (storing ``type: topic``) in the monotonic ring buffer."""
+        event = dict(payload)
+        event["type"] = topic
+        return self.publish(task_id, event)
 
     def replay_since(
         self,

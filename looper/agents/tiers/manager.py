@@ -41,6 +41,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from difflib import SequenceMatcher
 from enum import Enum
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,7 +81,7 @@ from .. import admission, turn_admission, session_visibility, chat_scopes
 from ..session_visibility import Input as SessionInput
 from .. import failures
 from ..failures import FailureClass
-from .. import attention, chat_attachments, chat_commands, chat_settings, completion_events, employee_collab, gate_commands, ledger_routing, memory_routing, outbound_hook, status_card, turn_metrics
+from .. import attention, chat_attachments, chat_commands, chat_settings, completion_events, config_revision, employee_collab, gate_commands, gate_routing, intent_routing, ledger_routing, memory_routing, outbound_hook, status_card, turn_metrics
 from ..turn_metrics import TurnDelivery, TurnTimes, AckKind, ChatKind, ProactiveSource
 from .. import delivery_guard_manager as delivery_guard
 from ..delivery_guard import GuardState
@@ -471,6 +472,46 @@ class RunState:
     state: Rendered | None = None  # what the turn starts with, with manager.stable_context on (``state_view``)
     persona_scope: manager_persona_context.Scope = manager_persona_context.Scope.FULL
     state_generation: int = 0  # the Manager's ``_state_generation`` when ``state`` was rendered
+    sections_snapshot: tuple[str | None, str, tuple[str, ...]] | None = None
+
+
+@dataclass(frozen=True)
+class _PreparedConfigSnapshot:
+    """In-process prepared-config snapshot invalidated monotonically by ``config_revision``."""
+
+    revision: int
+    session_key: str
+    restricted: bool
+    background: bool
+    scope_key: tuple[str, int, str, str] | None
+    sticky_account_id: str | None
+    pool_override_id: str | None
+    has_session_id: bool
+    outbound_known_enabled: bool
+    research_order: bool
+    turn_context_enabled: bool
+    turn_audience: tuple[bool, bool, str | None]
+    stable_context: bool
+    profile_enabled: bool
+    leads_on: bool
+    vault_on: bool
+    system_prompt_raw: str
+    prompt_recommended: bool
+    definition: ManagerDefinition
+    has_templates: bool
+    agent_settings: AgentSettings
+    library: Any
+    launch: Launch
+    tools: list[dict[str, Any]]
+    recognize_on: bool
+    delegate_on: bool
+    memory_contract: str | None
+    attention_contract: str | None
+    research: ResearchSources | None
+    system_prompt: SystemPrompt
+    prompt_file: Path
+    signature: Any
+    signature_components: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -498,6 +539,7 @@ class Prepared:
     state: tuple[str, ...] | None = None
     session: ManagerSession | None = None  # the session the model turn runs on, set by ``_prepare_turn``
     delivery_followup: int = 0
+    turn_started_sent: bool = False
 
 
 def api_handoff_prompt(reason: str, max_chars: int) -> str:
@@ -617,6 +659,60 @@ STOP_SETTLE_TIMEOUT_SEC: float = 5.0
 
 def is_stop_command(text: str) -> bool:
     return text.strip().lower() == STOP_COMMAND
+
+
+def _is_instant_ack_eligible(text: str, envelope: MessageEnvelope) -> bool:
+    """True for ordinary chat messages eligible for immediate T+0ms turn.started + thinking ack."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if (
+        is_new_session_command(stripped)
+        or chat_commands.is_help(stripped)
+        or is_stop_command(stripped)
+        or chat_commands.is_status(stripped)
+        or attention.is_command(stripped)
+        or gate_commands.is_command(stripped)
+        or parse_profile_command(stripped) is not None
+    ):
+        return False
+    if envelope.payload.get("quote_ref"):
+        return False
+    if (
+        gate_routing.matches_quick_syntax(envelope)
+        or intent_routing.matches_quick_syntax(envelope)
+        or ledger_routing.is_reply(stripped)
+        or memory_routing.is_reply(stripped)
+    ):
+        return False
+    normalized = " ".join(stripped.split())
+    if cost_hold_routing._CONTINUE.fullmatch(normalized) or cost_hold_routing._STOP.fullmatch(normalized):
+        return False
+    return True
+
+
+def _compute_state_delta(prev_lines: Sequence[str], current_lines: Sequence[str]) -> str:
+    """Render a compact ``<state_delta>`` block describing changes between two rendered section snapshots."""
+    changes: list[str] = []
+    heading_shown: str | None = None
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, prev_lines, current_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for lines, start, end, sign in ((prev_lines, i1, i2, "-"), (current_lines, j1, j2, "+")):
+            for idx in range(start, end):
+                line = lines[idx]
+                if not line.strip():
+                    continue
+                heading = state_view._heading(lines, idx)
+                if heading is None:
+                    heading_shown = line
+                elif heading != heading_shown:
+                    changes.append(f" {heading}")
+                    heading_shown = heading
+                changes.append(f"{sign}{line}")
+    if not changes:
+        return ""
+    return "<state_delta>\n" + "\n".join(changes) + "\n</state_delta>"
 
 
 # How the line before each message names the channel it came from (``AgentAddress.channel``); for Telegram and
@@ -1208,6 +1304,9 @@ class ManagerAgent:
         self._handling: MessageEnvelope | None = None
         self.stopped_in_flight: tuple[tuple[MessageEnvelope, str], ...] = ()
         self.stopped_in_flight_sessions: dict[str, str] = {}
+        # Cut 3 & Cut 4 hot-turn caches: prepared config snapshots by session key and resident sections digest.
+        self._prepared_config_cache: dict[str, _PreparedConfigSnapshot] = {}
+        self._resident_sections_state: dict[str, tuple[str | None, str, tuple[str, ...]]] = {}
 
     @property
     def name(self) -> str:
@@ -2253,10 +2352,11 @@ class ManagerAgent:
                 operator_configured=operator_configured)
         return ProfileUnavailable(text, Layer.ROLE, reason=reason)
 
-    async def _library_with_server(self, library: Any) -> Any:
+    async def _library_with_server(self, library: Any, *, runtime_type: str | None = None) -> Any:
         if self.ops is None:
             return library
-        return await self.ops.library_with_server(library, self._session_root(), session_key=self._session_now().key)
+        extra = filter_supported_kwargs(self.ops.library_with_server, {"runtime_type": runtime_type}) if runtime_type else {}
+        return await self.ops.library_with_server(library, self._session_root(), session_key=self._session_now().key, **extra)
 
     async def _settle_native_inputs(self, token: TurnToken) -> None:
         if isinstance(self._claude, ResidentClaude):
@@ -2272,11 +2372,30 @@ class ManagerAgent:
         activity = list(ask.activity) if ask is not None else []
         activity_cursor = None
         handoff_context_block = ask.handoff if ask is not None else ""
+        early_status_thinking_sent = False
+        early_turn_started_sent = False
         if restricted and ask is not None and ask.turn is not None and (
                 lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND):
             raise _CompletionNotTaken()  # no background model input is on the allowlist
         if ask is None:
             text = envelope.payload.get("text", "")
+            # Cut 1: Instant T+0ms ack for non-command, non-quick-reply operator messages before DB/prep work.
+            if (
+                self._bus is not None
+                and not self._turned_off
+                and _is_instant_ack_eligible(text, envelope)
+            ):
+                channel_context = envelope.payload.get("channel_context")
+                is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
+                if _message_origin(envelope)["channel"] == "web" and not is_api_client:
+                    await self._send_turn_started(
+                        envelope,
+                        can_stop=bool(getattr(self._claude, "can_interrupt", False) or token.admission_waiting),
+                        can_steer=mid_turn_input.can_steer(self),
+                    )
+                    early_turn_started_sent = True
+                await token.step("status_thinking", self._send_status(envelope, "thinking", phase=True, activity="thinking"))
+                early_status_thinking_sent = True
             if is_new_session_command(text):
                 await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
                 self._acting(token)
@@ -2422,13 +2541,20 @@ class ManagerAgent:
                         logger.warning("%s: cannot load cross-manager handoff context", self._log, exc_info=True)
                         handoff_context_block = ""
             await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
-            await token.step("status_thinking", self._send_status(envelope, "thinking", phase=True, activity="thinking"))
+            if not early_status_thinking_sent:
+                await token.step("status_thinking", self._send_status(envelope, "thinking", phase=True, activity="thinking"))
             # Read after the status, in the message's turn: in order, stoppable, and again on restart replay.
             quoted = await token.step("read_quote", self._read_quote(envelope, quote_ref)) if quote_ref else None
             # Claude can do nothing without Looper's tools, and might say it did: the user hears that they are down.
+            uses_http_mcp = (
+                self.ops is not None
+                and callable(getattr(self.ops, "uses_http_mcp", None))
+                and self.ops.uses_http_mcp(getattr(self._claude_runtime, "type", None))
+            )
             problem = (await token.step("tools_probe", self._tools_problem())
                        if not (self._claude_runtime.in_process
-                               or self._claude_runtime.platform_tools_in_process) else None)
+                               or self._claude_runtime.platform_tools_in_process
+                               or uses_http_mcp) else None)
             if problem is not None:
                 logger.error("%s: Looper's tools do not work (%s); %s was not answered", self._log, problem,
                              envelope.message_id)
@@ -2458,128 +2584,231 @@ class ManagerAgent:
         if restricted:
             ask = replace(ask, note=ask.stop_notice)
         token.prepared_ask = ask
-        await token.step("load_db_config", self._load_db_config())
-        if self._turned_off:  # the fleet has not stopped this instance yet: it must not act as the Manager
-            self._acting(token)
-            if not self._turned_off_told and self.on_turned_off is not None:
-                self._turned_off_told = True
-                self.on_turned_off(self.agent_id)
-            return Prepared(action=lambda: self._send_reply(envelope, TURNED_OFF_REPLY))
+        session = self._session_now()
+        scope = session.scope
+        restricted = self._launches_restricted()
+        background = ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND
         if not self._session_loaded:
             await token.step("load_session_state", self._load_session_state())
-        agent_settings = await token.step("agent_settings", self._load_agent_settings(fallback=False))
-        if agent_settings.error:  # the session's choice may be among what could not be read
-            raise ProfileUnavailable(agent_settings.error, agent_settings.profile_source)
-        if agent_settings.profile_error:  # answered as an error; never another profile
-            raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
-        scope = self._session_now().scope
-        restricted = self._launches_restricted()
-        if not restricted:
-            await token.step("templates", self._read_templates())
-        library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
-            self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id))
-        library = await token.step("library_server", self._library_with_server(library))
-        background = ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND
-        launch = Launch(agent_settings, library, role=AgentType.MANAGER,
-                        use_id="manager.background" if background else "manager",
-                        access=Access.PLATFORM_TOOLS if restricted else None)
-        if scope is not None and scope.mode not in launch.runtime.launch_modes:
-            from .. import chat_scope_metrics
 
-            chat_scope_metrics.start_refused(self.agent_id, launch.runtime.type, scope.mode.value)
-            logger.error("scoped runtime refused", extra={
-                "manager_id": self.agent_id, "chat_digest": session_routing.key_digest(self._session_now().key),
-                "runtime": launch.runtime.type, "scope": f"{scope.resolved.scope_id}@{scope.version}",
-                "mode": scope.mode.value})
-            raise ScopeStartRefused(runtime=launch.runtime.type, scope=f"{scope.resolved.scope_id}@{scope.version}",
-                                    mode=scope.mode.value)
-        if scope is None and restricted and LaunchMode.PLATFORM_TOOLS not in launch.runtime.launch_modes:
-            # A named step like every other preparation await: a stop abandons the operator-id read and the refusal.
-            raise await token.step(
-                "restricted_profile", self._restricted_platform_tools_refusal(launch.runtime, envelope))
-        if self.ops is not None and await token.step("outbound_review", outbound_hook.enabled()):
-            # The review hooks every tool call of the Manager; a runtime it cannot hook does not run while it is on.
-            if not launch.runtime.tool_hook:
-                raise ProfileUnavailable(
-                    f"the outbound review is on, and this Manager's Agent Profile runs on {launch.runtime.label}, "
-                    "which has no tool hook: choose a Claude Code profile, or turn the review off",
-                    agent_settings.profile_source)
-            launch = replace(launch, tool_hook=self.ops.tool_hook(self._runtime_root, self._config.claude_bin,
-                                                                   launch.library, session_key=self._session_now().key))
-        launch = await token.step("llmrec_attach", llmrec.attach(
-            launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
-        if manager_shell_sandbox.applies(self.agent_id, key=self._session_now().route):
-            if problem := manager_shell_sandbox.unsupported(launch):
-                refusal = manager_shell_sandbox.SandboxRefused(
-                    manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
-                raise TurnFailed(refusal.reply, refusal.error)
-            try:
-                launch = await token.step("shell_sandbox", manager_shell_sandbox.attach(
-                    launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),
-                    config_file=self._config.ops_file))
-            except manager_shell_sandbox.SandboxRefused as exc:
-                raise TurnFailed(exc.reply, exc.error) from None
-        if ask.turn is not None:
-            ask.turn.runtime = launch.runtime.type  # named in what the turn binding logs
-        # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
-        tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
-        self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
-        self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
-        self._memory_contract = ops_memory.contract_for(tools)
-        self._attention_contract = ops_attention_ack.contract_for(tools)
-        self._research = self._research_sources(tools, launch)
-        system_prompt = self._composed_prompt(agent_settings)
-        if launch.shell_sandbox is not None:
-            system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
-                manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
-        try:
-            prompt_file = system_prompt.write_file(self._session_root())
-        except OSError as exc:
-            raise RuntimeError(f"无法写入 system prompt 文件：{exc}") from None
-        # The command carries the model, the effort and the library's directories; the file is named by
-        # its content's hash, kept beside it all the same; the environment and the library are compared
-        # by their hashes. The recording URL lives in the environment: toggles, bypass and port
-        # changes must restart the resident, while a reused route keeps its process.
-        signature = (
-            tuple(await token.step("claude_command", asyncio.to_thread(
-                self._claude_command, prompt_file, launch, resume=False))),
-            system_prompt.sha256, launch.env_sha256,
-            launch.library.sha256, launch.binding_sha256,
-            launch.llmrec.url if isinstance(launch.llmrec, LlmrecRoute) else None,
+        # Cut 3: In-process config_revision prepared-config snapshot cache for hot turns.
+        rev_now = config_revision.current()
+        scope_key = (
+            (scope.resolved.scope_id, scope.version, scope.fingerprint, scope.mode.value)
+            if scope is not None
+            else None
         )
-        components = dict(zip(("launch_args", "system_prompt", "env", "library", "provider_binding", "llmrec_url"),
-                              signature))
-        components["tools"] = None
-        has_workflows = any("workflow" in t["inputSchema"].get("properties", {}) for t in tools)
-        has_leads = any(t["name"] in (ops_leads.LEADS_TOOL, *ops_vault.TOOL_NAMES) for t in tools)
-        has_ledger = any(t["name"].startswith("looper_ledger_") for t in tools)
-        has_sessions = any(t["name"] == ops_sessions.TOOL_NAME for t in tools)
-        has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
-        if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
-                or self._recognize_on or getattr(self, "_delegate_on", False)
-                or any(t["name"] == "looper_skill_propose" for t in tools)
-                or self._memory_contract is not None or self._attention_contract is not None
-                or self.agent_id != DEFAULT_MANAGER_ID):
-            # The MCP tool list is read when the process starts: a changed one restarts it.
-            listing = json.dumps(tools, sort_keys=True) if self.ops is not None else ""
-            signature += (hashlib.sha256(listing.encode("utf-8")).hexdigest(),)
-            components["tools"] = signature[-1]
-        if scope is not None:
-            signature += (scope.fingerprint, scope.mode.value)
-            components["scope"] = (scope.fingerprint, scope.mode.value)
-        try:
-            chat_scopes.check_launch(scope, launch, command=list(signature[0]))
-        except ScopeInvariantViolation as exc:
-            logger.critical("scoped launch invariant failed", extra={
-                "manager_id": self.agent_id, "chat_digest": session_routing.key_digest(self._session_now().key),
-                "runtime": launch.runtime.type, "scope": f"{scope.resolved.scope_id}@{scope.version}" if scope else None,
-                "mode": scope.mode.value if scope else None}, exc_info=True)
-            raise TurnFailed("这条消息没有处理：启动检查没有通过。", "scope_invariant", invariant=(
-                exc, "launch", f"{scope.resolved.scope_id}@{scope.version}" if scope else None)) from None
-        # Diagnostic hashes are separate from the unchanged resident comparison. Hash even absent components
-        # and existing digests so no command, URL or provider binding value can reach the restart log.
-        signature_components = {name: hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
-                                for name, value in components.items()}
+        pool_override = (
+            session.pool_account_override
+            if session.pool_account_override is not None
+            else getattr(self, "_pool_account_override", None)
+        )
+        pool_override_id = getattr(pool_override, "account_id", None) if pool_override is not None else None
+        turn_audience = (
+            bool(ask.turn.group) if ask.turn is not None else False,
+            (ask.turn.speaker.value == "operator") if (ask.turn is not None and ask.turn.speaker is not None) else False,
+            ask.turn.client_id if ask.turn is not None else None,
+        )
+        cached = self._prepared_config_cache.get(session.key)
+        cache_hit = (
+            cached is not None
+            and not self._turned_off
+            and cached.revision == rev_now
+            and cached.session_key == session.key
+            and cached.restricted == restricted
+            and cached.background == background
+            and cached.scope_key == scope_key
+            and cached.sticky_account_id == (session.sticky_pool_account_id if session.session_id else None)
+            and cached.pool_override_id == pool_override_id
+            and cached.has_session_id == bool(session.session_id)
+            and cached.outbound_known_enabled == outbound_hook.known_enabled()
+            and cached.research_order == chat_settings.research_order()
+            and cached.turn_context_enabled == chat_settings.turn_context_enabled()
+            and cached.turn_audience == turn_audience
+            and await asyncio.to_thread(cached.prompt_file.is_file)
+        )
+        if cache_hit:
+            assert cached is not None
+            self._stable_context = cached.stable_context
+            self._profile_enabled = cached.profile_enabled
+            self._leads_on = cached.leads_on
+            self._vault_on = cached.vault_on
+            self._system_prompt = cached.system_prompt_raw
+            self._prompt_recommended = cached.prompt_recommended
+            self._definition = cached.definition
+            self._has_templates = cached.has_templates
+            self._recognize_on = cached.recognize_on
+            self._delegate_on = cached.delegate_on
+            self._memory_contract = cached.memory_contract
+            self._attention_contract = cached.attention_contract
+            self._research = cached.research
+            agent_settings = cached.agent_settings
+            library = cached.library
+            launch = cached.launch
+            tools = cached.tools
+            system_prompt = cached.system_prompt
+            prompt_file = cached.prompt_file
+            signature = cached.signature
+            signature_components = cached.signature_components
+            if ask.turn is not None:
+                ask.turn.runtime = launch.runtime.type
+        else:
+            await token.step("load_db_config", self._load_db_config())
+            if self._turned_off:  # the fleet has not stopped this instance yet: it must not act as the Manager
+                self._acting(token)
+                if not self._turned_off_told and self.on_turned_off is not None:
+                    self._turned_off_told = True
+                    self.on_turned_off(self.agent_id)
+                return Prepared(action=lambda: self._send_reply(envelope, TURNED_OFF_REPLY))
+            agent_settings = await token.step("agent_settings", self._load_agent_settings(fallback=False))
+            if agent_settings.error:  # the session's choice may be among what could not be read
+                raise ProfileUnavailable(agent_settings.error, agent_settings.profile_source)
+            if agent_settings.profile_error:  # answered as an error; never another profile
+                raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
+            if not restricted:
+                await token.step("templates", self._read_templates())
+            library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
+                self._runtime_root, AgentType.MANAGER.value, manager_id=self.agent_id))
+            library = await token.step(
+                "library_server",
+                self._library_with_server(library, runtime_type=agent_settings.profile.runtime.type),
+            )
+            launch = Launch(agent_settings, library, role=AgentType.MANAGER,
+                            use_id="manager.background" if background else "manager",
+                            access=Access.PLATFORM_TOOLS if restricted else None)
+            if scope is not None and scope.mode not in launch.runtime.launch_modes:
+                from .. import chat_scope_metrics
+
+                chat_scope_metrics.start_refused(self.agent_id, launch.runtime.type, scope.mode.value)
+                logger.error("scoped runtime refused", extra={
+                    "manager_id": self.agent_id, "chat_digest": session_routing.key_digest(self._session_now().key),
+                    "runtime": launch.runtime.type, "scope": f"{scope.resolved.scope_id}@{scope.version}",
+                    "mode": scope.mode.value})
+                raise ScopeStartRefused(runtime=launch.runtime.type, scope=f"{scope.resolved.scope_id}@{scope.version}",
+                                        mode=scope.mode.value)
+            if scope is None and restricted and LaunchMode.PLATFORM_TOOLS not in launch.runtime.launch_modes:
+                # A named step like every other preparation await: a stop abandons the operator-id read and the refusal.
+                raise await token.step(
+                    "restricted_profile", self._restricted_platform_tools_refusal(launch.runtime, envelope))
+            if self.ops is not None and await token.step("outbound_review", outbound_hook.enabled()):
+                # The review hooks every tool call of the Manager; a runtime it cannot hook does not run while it is on.
+                if not launch.runtime.tool_hook:
+                    raise ProfileUnavailable(
+                        f"the outbound review is on, and this Manager's Agent Profile runs on {launch.runtime.label}, "
+                        "which has no tool hook: choose a Claude Code profile, or turn the review off",
+                        agent_settings.profile_source)
+                launch = replace(launch, tool_hook=self.ops.tool_hook(self._runtime_root, self._config.claude_bin,
+                                                                       launch.library, session_key=self._session_now().key))
+            launch = await token.step("llmrec_attach", llmrec.attach(
+                launch, agent_id=self.agent_id, task_id=None, reuse=True, cwd=self._session_work_dir()))
+            if manager_shell_sandbox.applies(self.agent_id, key=self._session_now().route):
+                if problem := manager_shell_sandbox.unsupported(launch):
+                    refusal = manager_shell_sandbox.SandboxRefused(
+                        manager_shell_sandbox.RefusalReason.RUNTIME_UNSUPPORTED, problem)
+                    raise TurnFailed(refusal.reply, refusal.error)
+                try:
+                    launch = await token.step("shell_sandbox", manager_shell_sandbox.attach(
+                        launch, runtime_root=self._runtime_root, work_dir=self._session_work_dir(),
+                        config_file=self._config.ops_file))
+                except manager_shell_sandbox.SandboxRefused as exc:
+                    raise TurnFailed(exc.reply, exc.error) from None
+            if ask.turn is not None:
+                ask.turn.runtime = launch.runtime.type  # named in what the turn binding logs
+            # The turn's own tools: a change of them between turns (a group turn after the user's own) restarts the process.
+            tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
+            self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
+            self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
+            self._memory_contract = ops_memory.contract_for(tools)
+            self._attention_contract = ops_attention_ack.contract_for(tools)
+            self._research = self._research_sources(tools, launch)
+            system_prompt = self._composed_prompt(agent_settings)
+            if launch.shell_sandbox is not None:
+                system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
+                    manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
+            try:
+                prompt_file = system_prompt.write_file(self._session_root())
+            except OSError as exc:
+                raise RuntimeError(f"无法写入 system prompt 文件：{exc}") from None
+            # The command carries the model, the effort and the library's directories; the file is named by
+            # its content's hash, kept beside it all the same; the environment and the library are compared
+            # by their hashes. The recording URL lives in the environment: toggles, bypass and port
+            # changes must restart the resident, while a reused route keeps its process.
+            signature = (
+                tuple(await token.step("claude_command", asyncio.to_thread(
+                    self._claude_command, prompt_file, launch, resume=False))),
+                system_prompt.sha256, launch.env_sha256,
+                launch.library.sha256, launch.binding_sha256,
+                launch.llmrec.url if isinstance(launch.llmrec, LlmrecRoute) else None,
+            )
+            components = dict(zip(("launch_args", "system_prompt", "env", "library", "provider_binding", "llmrec_url"),
+                                  signature))
+            components["tools"] = None
+            has_workflows = any("workflow" in t["inputSchema"].get("properties", {}) for t in tools)
+            has_leads = any(t["name"] in (ops_leads.LEADS_TOOL, *ops_vault.TOOL_NAMES) for t in tools)
+            has_ledger = any(t["name"].startswith("looper_ledger_") for t in tools)
+            has_sessions = any(t["name"] == ops_sessions.TOOL_NAME for t in tools)
+            has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
+            if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
+                    or self._recognize_on or getattr(self, "_delegate_on", False)
+                    or any(t["name"] == "looper_skill_propose" for t in tools)
+                    or self._memory_contract is not None or self._attention_contract is not None
+                    or self.agent_id != DEFAULT_MANAGER_ID):
+                # The MCP tool list is read when the process starts: a changed one restarts it.
+                listing = json.dumps(tools, sort_keys=True) if self.ops is not None else ""
+                signature += (hashlib.sha256(listing.encode("utf-8")).hexdigest(),)
+                components["tools"] = signature[-1]
+            if scope is not None:
+                signature += (scope.fingerprint, scope.mode.value)
+                components["scope"] = (scope.fingerprint, scope.mode.value)
+            try:
+                chat_scopes.check_launch(scope, launch, command=list(signature[0]))
+            except ScopeInvariantViolation as exc:
+                logger.critical("scoped launch invariant failed", extra={
+                    "manager_id": self.agent_id, "chat_digest": session_routing.key_digest(self._session_now().key),
+                    "runtime": launch.runtime.type, "scope": f"{scope.resolved.scope_id}@{scope.version}" if scope else None,
+                    "mode": scope.mode.value if scope else None}, exc_info=True)
+                raise TurnFailed("这条消息没有处理：启动检查没有通过。", "scope_invariant", invariant=(
+                    exc, "launch", f"{scope.resolved.scope_id}@{scope.version}" if scope else None)) from None
+            # Diagnostic hashes are separate from the unchanged resident comparison. Hash even absent components
+            # and existing digests so no command, URL or provider binding value can reach the restart log.
+            signature_components = {name: hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
+                                    for name, value in components.items()}
+            if config_revision.current() == rev_now:
+                self._prepared_config_cache[session.key] = _PreparedConfigSnapshot(
+                    revision=rev_now,
+                    session_key=session.key,
+                    restricted=restricted,
+                    background=background,
+                    scope_key=scope_key,
+                    sticky_account_id=session.sticky_pool_account_id if session.session_id else None,
+                    pool_override_id=pool_override_id,
+                    has_session_id=bool(session.session_id),
+                    outbound_known_enabled=outbound_hook.known_enabled(),
+                    research_order=chat_settings.research_order(),
+                    turn_context_enabled=chat_settings.turn_context_enabled(),
+                    turn_audience=turn_audience,
+                    stable_context=self._stable_context,
+                    profile_enabled=self._profile_enabled,
+                    leads_on=self._leads_on,
+                    vault_on=self._vault_on,
+                    system_prompt_raw=self._system_prompt,
+                    prompt_recommended=self._prompt_recommended,
+                    definition=self._definition,
+                    has_templates=self._has_templates,
+                    agent_settings=agent_settings,
+                    library=library,
+                    launch=launch,
+                    tools=tools,
+                    recognize_on=self._recognize_on,
+                    delegate_on=self._delegate_on,
+                    memory_contract=self._memory_contract,
+                    attention_contract=self._attention_contract,
+                    research=self._research,
+                    system_prompt=system_prompt,
+                    prompt_file=prompt_file,
+                    signature=signature,
+                    signature_components=signature_components,
+                )
         session = self._session_now()
         switch = session_switch.profile_switch(session.session_id, session.session_runtime, self._session_profile,
                                                launch, session_provider=self._session_provider,
@@ -2642,6 +2871,7 @@ class ManagerAgent:
                 self._claude.context_tokens, self._claude.context_limit, runtime=session.session_runtime,
                 profile=self._session_profile, provider=self._session_provider)
         state: list[str] | None = None
+        sections_snapshot: tuple[str | None, str, tuple[str, ...]] | None = None
         persona_scope = manager_persona_context.Scope.FULL
         if ask.turn is not None and lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND:
             turn_text = ask.message  # Looper's own message, without the sections before a user's
@@ -2654,18 +2884,34 @@ class ManagerAgent:
                     self._state_shown and operator_profile.HEADING in self._state_shown.lines)))
             if self._stable_context:  # the sections go in the turn's state block (``_start_turn``)
                 state = await token.step("build_user_message", self._sections(envelope, persona_scope=persona_scope))
-            turn_text = await token.step("build_user_message", self._build_user_message(
-                ask.message, ask.note, channel=channel_line(envelope), envelope=envelope,
-                attachments=[*attachments, *(ask.quoted.attachments if ask.quoted else ())],
-                quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
-                sections=state is None, turn=ask.turn, persona_scope=persona_scope, activity=activity,
-                handoff=handoff_context_block))
+                turn_text = await token.step("build_user_message", self._build_user_message(
+                    ask.message, ask.note, channel=channel_line(envelope), envelope=envelope,
+                    attachments=[*attachments, *(ask.quoted.attachments if ask.quoted else ())],
+                    quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
+                    sections=False, turn=ask.turn, persona_scope=persona_scope, activity=activity,
+                    handoff=handoff_context_block))
+            else:
+                turn_text, sections_snapshot = await token.step(
+                    "build_user_message",
+                    self._build_user_message_with_delta(
+                        ask.message, ask.note, channel=channel_line(envelope), envelope=envelope,
+                        attachments=[*attachments, *(ask.quoted.attachments if ask.quoted else ())],
+                        quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
+                        turn=ask.turn, persona_scope=persona_scope, activity=activity,
+                        handoff=handoff_context_block, switch=switch,
+                    ),
+                )
         return Prepared(
             envelope=envelope, turn=ask.turn, message=ask.message, note=ask.note, retried=ask.retried, system_prompt=system_prompt,
             launch=launch, prompt_file=prompt_file, signature=signature, switch=switch, turn_text=turn_text,
             signature_components=signature_components,
-            run=RunState(persona_scope=persona_scope), quoted=ask.quoted,
-            state=tuple(state) if state is not None else None, session=session)
+            run=RunState(
+                persona_scope=persona_scope,
+                state_generation=self._state_generation,
+                sections_snapshot=sections_snapshot,
+            ), quoted=ask.quoted,
+            state=tuple(state) if state is not None else None, session=session,
+            turn_started_sent=early_turn_started_sent)
 
     def _record_restored_process(
         self, command: list[str], signature: Any, system_prompt: SystemPrompt, launch: Launch,
@@ -2730,6 +2976,8 @@ class ManagerAgent:
         """The outbound review was turned on: a process of this Manager started without its hook stops now, whatever
         holds its lifecycle (a turn or a handoff it runs ends failed), with its whole tree and the cleanup of the
         processes it replaced before; the next turn starts one with the hook."""
+        config_revision.bump("outbound_review.enabled")
+        self._prepared_config_cache.clear()
         for session in self._sessions.values():
             if session.claude.started and session.process is not None and session.process.launch.tool_hook is not None:
                 continue
@@ -3604,7 +3852,9 @@ class ManagerAgent:
         task_id = context_envelope.metadata.get("task_id")
         text_parts: list[str] = []
         streamed_partials = False
+        streamed_thinking = False
         thinking_announced = False
+        tool_starts_announced: set[str] = set()
         model_output = False  # Any text or tool call makes retrying the user turn unsafe.
         guard = GuardState(ops_turn.debt if ops_turn is not None else None)
 
@@ -3700,7 +3950,7 @@ class ManagerAgent:
                     token.partial += text
 
         async def handle(payload: dict[str, Any]) -> None:
-            nonlocal streamed_partials, thinking_announced, session_unsaved, guard
+            nonlocal streamed_partials, streamed_thinking, thinking_announced, session_unsaved, guard
             await recorder.persist(payload)
 
             if session_unsaved and not token.abandoned:
@@ -3718,6 +3968,30 @@ class ManagerAgent:
                 if subtype == "init":
                     await show("thinking", phase=True, activity="thinking")
 
+            elif event_type == "thinking_delta":
+                if top_level:
+                    chunk = str(payload.get("delta") or payload.get("thinking") or payload.get("text") or "")
+                    if not thinking_announced:
+                        thinking_announced = True
+                        await show("thinking", phase=True, activity="thinking")
+                    if chunk and not token.cancel.requested and not quiet:
+                        streamed_thinking = True
+                        await self._send_thinking_delta(context_envelope, chunk)
+
+            elif event_type == "tool_call_start":
+                if top_level:
+                    thinking_announced = False
+                    tool_use_id = str(payload.get("tool_use_id") or payload.get("id") or "")
+                    tool_name = str(payload.get("name") or "tool")
+                    label = str(payload.get("label") or f"正在使用工具: {tool_name}")
+                    if not tool_use_id or tool_use_id not in tool_starts_announced:
+                        if tool_use_id:
+                            tool_starts_announced.add(tool_use_id)
+                        if not token.cancel.requested and not quiet:
+                            await self._send_tool_start(
+                                context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
+                            )
+
             elif event_type == "stream_event":
                 event = payload.get("event")
                 delta = event.get("delta") if isinstance(event, dict) else None
@@ -3731,6 +4005,24 @@ class ManagerAgent:
                     if not thinking_announced:
                         thinking_announced = True
                         await show("thinking", phase=True, activity="thinking")
+                    thinking_chunk = str(delta.get("thinking") or delta.get("text") or delta.get("delta") or "")
+                    if thinking_chunk and not token.cancel.requested and not quiet:
+                        streamed_thinking = True
+                        await self._send_thinking_delta(context_envelope, thinking_chunk)
+                elif top_level and isinstance(event, dict) and event.get("type") == "content_block_start":
+                    block = event.get("content_block")
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        thinking_announced = False
+                        tool_use_id = str(block.get("id") or "")
+                        tool_name = str(block.get("name") or "tool")
+                        label = f"正在使用工具: {tool_name}"
+                        if not tool_use_id or tool_use_id not in tool_starts_announced:
+                            if tool_use_id:
+                                tool_starts_announced.add(tool_use_id)
+                            if not token.cancel.requested and not quiet:
+                                await self._send_tool_start(
+                                    context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
+                                )
 
             elif event_type == "assistant":
                 msg = payload.get("message")
@@ -3755,14 +4047,26 @@ class ManagerAgent:
                             thinking_announced = False
                             if token.times is not None:
                                 token.times.tool_calls += 1
-                            tool_name = block.get("name", "tool")
+                            tool_use_id = str(block.get("id") or "")
+                            tool_name = str(block.get("name") or "tool")
+                            label = f"正在使用工具: {tool_name}"
+                            if not tool_use_id or tool_use_id not in tool_starts_announced:
+                                if tool_use_id:
+                                    tool_starts_announced.add(tool_use_id)
+                                if not token.cancel.requested and not quiet:
+                                    await self._send_tool_start(
+                                        context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
+                                    )
                             await show(
-                                f"正在使用工具: {tool_name}",
+                                label,
                                 phase=True,
                                 activity="tool",
-                                tool=str(tool_name),
+                                tool=tool_name,
                             )
                         elif block_type == "thinking":
+                            thinking_text = str(block.get("thinking") or block.get("text") or "")
+                            if thinking_text and not streamed_thinking and not token.cancel.requested and not quiet:
+                                await self._send_thinking_delta(context_envelope, thinking_text)
                             await show("thinking", phase=True, activity="thinking")
 
         try:
@@ -3803,7 +4107,7 @@ class ManagerAgent:
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
                 channel_context = context_envelope.payload.get("channel_context")
                 is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
-                if (not quiet and not token.cancel.requested
+                if (not prepared.turn_started_sent and not quiet and not token.cancel.requested
                         and _message_origin(context_envelope)["channel"] == "web"
                         and not is_api_client):
                     claude = self._claude
@@ -4103,6 +4407,9 @@ class ManagerAgent:
         self._stopped_notes = []
         session.side_run_notes = []
         session.background_generation += 1
+        self._prepared_config_cache.pop(session.key, None)
+        self._resident_sections_state.pop(session.key, None)
+        config_revision.bump("session.reset")
         if main and self.agent_id == DEFAULT_MANAGER_ID:
             try:  # a clean new session holds no profile; a failed write keeps the group turns out of main
                 await operator_profile.clear_main_holds()
@@ -4285,7 +4592,9 @@ class ManagerAgent:
         if not matched:
             return {"manager_id": self.agent_id, "session_key": session_key, "action": "ready_next_turn"}
         results: list[dict[str, Any]] = []
+        config_revision.bump("session.rotate_account")
         for session in matched:
+            self._prepared_config_cache.pop(session.key, None)
             session.pool_account_override = None
             if getattr(self, "_pool_account_override", None) is not None:
                 self._pool_account_override = None
@@ -4437,6 +4746,8 @@ class ManagerAgent:
         except Exception:
             logger.exception("%s: could not save the Agent Profile chosen for its session", self._log)
             raise
+        config_revision.bump("session.select_profile")
+        self._prepared_config_cache.pop(MAIN_SESSION, None)
         # The saved session's own profile is not "current": choosing the one it ran on resumes it.
         change = profile_effect(saved or None, "", candidate)
         text = PROFILE_EFFECT_REPLIES[change].format(name=name)
@@ -4466,6 +4777,8 @@ class ManagerAgent:
             return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
                                         PROFILE_CURRENT_REPLY.format(name=name))
         await db_operator_sessions.select_profile(self.agent_id, row["thread_id"], profile_id)
+        config_revision.bump("operator_session.select_profile")
+        self._prepared_config_cache.pop(session_routing.operator_key(row["thread_id"]).text, None)
         change = profile_effect(saved or None, "", candidate)
         text = PROFILE_EFFECT_REPLIES[change].format(name=name)
         text = (f"已切换到「{name}」。" if profile_id else f"已改为跟随设置，现在是「{name}」。") + text
@@ -4866,7 +5179,85 @@ class ManagerAgent:
     async def _listed(self) -> db_tasks.TaskFilter:
         if self.ops is None:
             return db_tasks.TaskFilter(manager_id=self.agent_id)
+        session = self._session_now()
+        cached = self._prepared_config_cache.get(session.key)
+        if cached is not None and cached.revision == config_revision.current():
+            return self.ops.scope.listed
         return (await self.ops.current_scope()).listed
+
+    async def _build_user_message_with_delta(
+        self,
+        user_message: str,
+        note: str = "",
+        *,
+        channel: str = "",
+        envelope: MessageEnvelope | None = None,
+        attachments: Sequence[Attachment] = (),
+        quoted: Sequence[lark_quote.Quote] = (),
+        image_input: ImageInput = ImageInput.NONE,
+        turn: Turn | None = None,
+        persona_scope: manager_persona_context.Scope | None = None,
+        activity: Sequence[str] = (),
+        handoff: str = "",
+        switch: SessionSwitch | None = None,
+    ) -> tuple[str, tuple[str | None, str, tuple[str, ...]] | None]:
+        """Build the user message while applying Cut 4 ``<state_delta>`` hash diff on active resident sessions."""
+        session = self._session_now()
+        scope = session.scope
+        # Parallelize independent dynamic reads: _sections + untrusted fence + turn context identification.
+        async def _load_fence() -> bool:
+            return True if scope is not None else await untrusted_text.enabled()
+
+        raw_sections, fence, context = await asyncio.gather(
+            self._sections(envelope, persona_scope=persona_scope),
+            _load_fence(),
+            manager_turn_context.identify(envelope, turn),
+        )
+        normalized = tuple(raw_sections)
+        digest = hashlib.sha256("\n".join(normalized).encode("utf-8")).hexdigest()
+        snapshot = (session.session_id, digest, normalized)
+
+        prev = self._resident_sections_state.get(session.key)
+        isolated = persona_scope is not None and persona_scope.isolated
+        same_resident = (
+            self._claude.started
+            and switch is None
+            and not isolated
+            and prev is not None
+            and prev[0] == session.session_id
+        )
+        delta_block = ""
+        if same_resident:
+            assert prev is not None
+            if prev[1] == digest:
+                # Unchanged from previous turn on same resident session -> inject 0 chars!
+                injected_sections: list[str] = []
+            else:
+                injected_sections = []
+                delta_block = _compute_state_delta(prev[2], normalized)
+        else:
+            injected_sections = list(normalized)
+
+        body = await self._build_user_message(
+            user_message,
+            note,
+            channel=channel,
+            envelope=envelope,
+            attachments=attachments,
+            quoted=quoted,
+            image_input=image_input,
+            sections=False,
+            turn=turn,
+            persona_scope=persona_scope,
+            activity=activity,
+            handoff=handoff,
+            _prefetched_sections=injected_sections,
+            _prefetched_fence=fence,
+            _prefetched_context=context,
+        )
+        if delta_block:
+            body = f"{body}\n\n{delta_block}" if body else delta_block
+        return body, (None if isolated else snapshot)
 
     async def _build_user_message(self, user_message: str, note: str = "", *, channel: str = "",
                                   envelope: MessageEnvelope | None = None, attachments: Sequence[Attachment] = (),
@@ -4875,7 +5266,10 @@ class ManagerAgent:
                                   turn: Turn | None = None,
                                   persona_scope: manager_persona_context.Scope | None = None,
                                   activity: Sequence[str] = (),
-                                  handoff: str = "") -> str:
+                                  handoff: str = "",
+                                  _prefetched_sections: Sequence[str] | None = None,
+                                  _prefetched_fence: bool | None = None,
+                                  _prefetched_context: Any = None) -> str:
         scope = self._session_now().scope
         policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
@@ -4883,16 +5277,36 @@ class ManagerAgent:
         def allowed(item: SessionInput) -> bool:
             return policy is None or item in policy.inputs
 
-        parts = await self._sections(envelope, persona_scope=persona_scope) if sections else []
+        if _prefetched_sections is not None:
+            parts = list(_prefetched_sections)
+            fence = _prefetched_fence if _prefetched_fence is not None else (
+                True if scope is not None else await untrusted_text.enabled()
+            )
+            context = _prefetched_context
+        elif sections:
+            async def _read_fence() -> bool:
+                return True if scope is not None else await untrusted_text.enabled()
+
+            parts, fence, context = await asyncio.gather(
+                self._sections(envelope, persona_scope=persona_scope),
+                _read_fence(),
+                manager_turn_context.identify(envelope, turn),
+            )
+            parts = list(parts)
+        else:
+            parts = []
+            async def _read_fence() -> bool:
+                return True if scope is not None else await untrusted_text.enabled()
+
+            fence, context = await asyncio.gather(
+                _read_fence(),
+                manager_turn_context.identify(envelope, turn),
+            )
         if note and allowed(SessionInput.STOP_NOTICE):
             parts += [note, ""]
-        # The untrusted fence (``untrusted``): a chat message from someone other than the operator, its quotes and
-        # its attachments' names go in <untrusted> blocks, after one line saying how to read them.
-        fence = True if scope is not None else await untrusted_text.enabled()
         # The shared turn context includes operator timezone/language settings.
         # A routed chat receives only the provenance of its current message.
         # The speaker is set for every user turn (authorization); only the rendering depends on the switch/policy.
-        context = await manager_turn_context.identify(envelope, turn)
         if policy is not None or not chat_settings.turn_context_enabled():
             context = None
         if context is not None:
@@ -5047,12 +5461,19 @@ class ManagerAgent:
         self._state_generation += 1
         self._state_shown, self._state_lost = None, reason
         self._state_pending_whole = None
+        self._resident_sections_state.pop(self._session_now().key, None)
 
     def _state_turn_ended(self, run: RunState, *, seen: bool) -> None:
         """After a turn that started with the state: the session holds its whole block once the turn went through
         (``seen``) with the generation it was rendered for. A turn that did not go through leaves no block a later
         turn may refer to; a compaction or a turn of its own meanwhile forgot it already (``_context_changed``)."""
         session = self._session_now()
+        if run.sections_snapshot is not None:
+            if seen and run.state_generation == self._state_generation and not run.persona_scope.isolated:
+                _, digest, lines = run.sections_snapshot
+                self._resident_sections_state[session.key] = (session.session_id, digest, lines)
+            elif not seen:
+                self._resident_sections_state.pop(session.key, None)
         if run.state is None:
             return
         if run.persona_scope.isolated:
@@ -5291,15 +5712,17 @@ class ManagerAgent:
         await self._send_reply(envelope, reply)
 
     async def _route_intent(self, envelope: MessageEnvelope):
-        from .. import intent_routing
-
-        if self.ops is None or not await leads_model.intents_enabled():
+        if self.ops is None or not intent_routing.matches_quick_syntax(envelope):
+            return None
+        if not await leads_model.intents_enabled():
             return None
         return await intent_routing.route(envelope, platform=self.ops.platform)
 
     async def _route_to_gate(self, envelope: MessageEnvelope) -> Route:
         """Where a reply to a user gate's message goes (``gate_routing``); any other message is the Manager's."""
         if self._bus is None or self.ops is None:
+            return NOT_A_REPLY
+        if not gate_routing.matches_quick_syntax(envelope):
             return NOT_A_REPLY
         router = self.ops.platform.task_router
         try:
@@ -5332,6 +5755,36 @@ class ManagerAgent:
             target=original.source,
             message_type=MessageType.STATUS_UPDATE,
             payload={"turn_started": {"can_stop": can_stop, "can_steer": can_steer}},
+            correlation_id=original.correlation_id,
+            reply_to=original.message_id,
+            metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original)},
+        ))
+
+    async def _send_thinking_delta(self, original: MessageEnvelope, delta: str) -> None:
+        """Stream a reasoning/thinking delta chunk to the originating channel."""
+        if not delta or self._bus is None or self._delegated_handoff(original) is not None:
+            return
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address,
+            target=original.source,
+            message_type=MessageType.STATUS_UPDATE,
+            payload={"thinking_delta": delta},
+            correlation_id=original.correlation_id,
+            reply_to=original.message_id,
+            metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original)},
+        ))
+
+    async def _send_tool_start(
+        self, original: MessageEnvelope, *, tool_use_id: str, name: str, label: str
+    ) -> None:
+        """Stream an immediate tool-call start event before the tool finishes."""
+        if self._bus is None or self._delegated_handoff(original) is not None:
+            return
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address,
+            target=original.source,
+            message_type=MessageType.STATUS_UPDATE,
+            payload={"tool_start": {"tool_use_id": tool_use_id, "name": name, "label": label}},
             correlation_id=original.correlation_id,
             reply_to=original.message_id,
             metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original)},

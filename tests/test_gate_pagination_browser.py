@@ -108,6 +108,16 @@ def dashboard(static_dashboard):
                 result = {"open": 0, "acknowledged": 0, "resolved": 0, "active": 0, "latest_active": None}
             elif path == "/api/v1/provider_pool/list":
                 result = {"accounts": []}
+            elif path == "/api/v1/events/stream":
+                route.fulfill(
+                    status=200,
+                    headers={
+                        "Content-Type": "text/event-stream",
+                        "Cache-Control": "no-store",
+                    },
+                    body='id: test:0\nevent: connected\ndata: {"server_epoch":"test","seq":0,"event_id":"test:0"}\n\n',
+                )
+                return
             elif path in ("/api/v1/operator_chat/targets", "/api/v1/operator_chat/sessions",
                           "/api/v1/operator_chat/messages", "/api/v1/roles/list",
                           "/api/v1/manager_session/get", "/api/v1/chat_settings/get"):

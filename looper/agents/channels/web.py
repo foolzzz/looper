@@ -459,6 +459,22 @@ class WebChannelAdapter(ChannelAdapter):
                             "can_steer": bool(turn_started.get("can_steer", False)),
                         },
                     }
+                thinking_delta = envelope.payload.get("thinking_delta")
+                if isinstance(thinking_delta, str) and thinking_delta:
+                    return {
+                        "kind": "answer.thinking",
+                        "payload": {"delta": thinking_delta},
+                    }
+                tool_start = envelope.payload.get("tool_start")
+                if isinstance(tool_start, dict):
+                    return {
+                        "kind": "agent.tool.start",
+                        "payload": {
+                            "tool_use_id": str(tool_start.get("tool_use_id") or ""),
+                            "name": str(tool_start.get("name") or ""),
+                            "label": str(tool_start.get("label") or ""),
+                        },
+                    }
                 record = envelope.payload.get("tool_record")
                 if isinstance(record, dict):
                     return {"kind": "agent.tool", "payload": {

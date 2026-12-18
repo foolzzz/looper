@@ -193,6 +193,14 @@ async def _deliver(
     return _closed(task_id, label, f"gate {label} is {gate['state']}")
 
 
+def matches_quick_syntax(envelope: MessageEnvelope) -> bool:
+    """In-memory 0-DB check: True only when the message carries a reply reference or short gate id."""
+    if references(envelope) is not None:
+        return True
+    raw_text = str(envelope.payload.get("text") or "")
+    return parse_short_id(raw_text) is not None
+
+
 async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus, source: AgentAddress,
                 scope: db_tasks.TaskFilter | None = None) -> Route:
     """Where the user's message goes (module docstring). ``has_planner(task_id)`` says whether the task's Planner

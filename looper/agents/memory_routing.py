@@ -43,14 +43,23 @@ def _state_reply(row: Mapping[str, Any], action: str) -> str | None:
     return None
 
 
+def is_reply(text: str) -> bool:
+    """In-memory 0-DB check: whether text starts with an explicit memory candidate command."""
+    return bool(_CLAIM.match(text.strip()))
+
+
 async def route(envelope: MessageEnvelope) -> RouteResult | None:
+    # Memory-first 0-DB guard: plain chat text with neither an explicit memory command nor a quoted reference
+    # returns None immediately without touching PostgreSQL.
+    text = str(envelope.payload.get("text") or "").strip()
+    explicit = bool(_CLAIM.match(text))
+    reference = gate_routing.references(envelope)
+    if not explicit and reference is None:
+        return None
     # The stored switch is the only read on the disabled path; never load a vault or inspect a post/channel.
     raw = await memory_settings.stored()
     if raw is None or raw.get("enabled") is not True or not raw.get("push_channel"):
         return None
-    text = str(envelope.payload.get("text") or "").strip()
-    explicit = bool(_CLAIM.match(text))
-    reference = gate_routing.references(envelope)
     quoted = None
     if reference is not None:
         _, channel_id, chat, external_id, _ = reference

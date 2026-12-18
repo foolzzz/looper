@@ -43,6 +43,7 @@ from . import (
     self_check, webhooks,
 )
 from .remote_access import RemoteAccessController
+from . import config_revision, http_mcp
 from .broadcast import Broadcaster
 from .chat_targets import ChatTargetError, resolve_chat_target
 from .message import AgentAddress
@@ -414,6 +415,16 @@ class AgentHTTPServer:
         from .pool_quota import PoolQuotaPoller
 
         self._pool_quota_poller = PoolQuotaPoller(runtime_root=runtime_root)
+        self._events_stream_heartbeat: float = 15.0
+        self._wire_broadcaster()
+
+    def _wire_broadcaster(self) -> None:
+        if self._live_workers is not None and getattr(self._live_workers, "broadcaster", None) is None:
+            self._live_workers.broadcaster = self._broadcaster
+        for ops_obj in (self._room_ops, self._planner_ops):
+            room_obj = getattr(ops_obj, "room", None) if ops_obj is not None else None
+            if room_obj is not None and getattr(room_obj, "broadcaster", None) is None:
+                room_obj.broadcaster = self._broadcaster
 
     @property
     def listening(self) -> bool:
@@ -457,6 +468,7 @@ class AgentHTTPServer:
         self._ops_config = ops_config
         self._channels = channels
         self._startup_steps = startup_steps
+        self._wire_broadcaster()
         if self.listening:
             # The degraded start registered the status checks before any channel existed, so the Lark catch-up
             # windows a recovery's channels report (dropped ones are a Needs-you item) are registered here.
@@ -904,7 +916,27 @@ class AgentHTTPServer:
                 v1_headers = headers
                 if "last-event-id" not in headers and query.get("last_event_id"):
                     v1_headers = {**headers, "last-event-id": query["last_event_id"]}
-                if method == "POST" and path in ("/api/v1/tasks/activity_stream",
+                if method == "GET" and path == "/api/v1/events/stream":
+                    if principal.kind != "operator":
+                        status, answer = api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+                        writer.write(_json_response(status, answer, headers=V1_HEADERS))
+                        await writer.drain()
+                    else:
+                        stream = asyncio.create_task(self._v1_events_stream(query, v1_headers, principal, writer))
+                        device_id = principal.device_id if principal is not None else None
+                        if device_id:
+                            self._register_device_stream(device_id, stream, writer)
+                        disconnected = asyncio.create_task(reader.read())
+                        try:
+                            await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if device_id:
+                                self._unregister_device_stream(device_id, stream, writer)
+                            for task in (stream, disconnected):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(stream, disconnected, return_exceptions=True)
+                elif method == "POST" and path in ("/api/v1/tasks/activity_stream",
                         "/api/v1/operator_chat/reply_events", "/api/v1/operator_chat/thread_events"):
                     stream = asyncio.create_task(self._handle_v1(method, path, query, v1_headers, body, writer, principal))
                     device_id = principal.device_id if principal is not None else None
@@ -1120,9 +1152,36 @@ class AgentHTTPServer:
             return outcome  # A failed export stays visibly truncated; never send a second response.
         if operation is not None and operation.stream and refused is None and answer.get("status") == "ok":
             return outcome  # the stream is written
+        if method == "POST" and answer.get("status") == "ok":
+            self._on_v1_mutation(path, operation, answer)
         writer.write(_json_response(status, answer, headers=V1_HEADERS))
         await writer.drain()
         return outcome
+
+    def _on_v1_mutation(self, path: str, operation: api_v1.Operation | None, answer: Mapping[str, Any]) -> None:
+        """Emit lightweight ``*.changed`` SSE events and bump ``config_revision`` after successful v1 writes."""
+        if operation is not None and operation.risk == "read":
+            return
+        if operation is None and path not in ("/api/v1/system/capability_settings", "/api/v1/confirm"):
+            return
+        op_id = operation.operation_id if operation is not None else path.removeprefix("/api/v1/").replace("/", ".")
+        topics = _v1_change_topics(path, op_id)
+        if topics:
+            ts = datetime.now(timezone.utc).isoformat()
+            result = answer.get("result")
+            task_id = (
+                str(result.get("task_id") or "")
+                if isinstance(result, Mapping) and isinstance(result.get("task_id"), str)
+                else "*"
+            ) or "*"
+            for topic in topics:
+                self._broadcaster.publish_topic(
+                    topic,
+                    {"type": topic, "operation": op_id, "path": path, "ts": ts},
+                    task_id=task_id if topic == "task.changed" else "*",
+                )
+        if _v1_bumps_config_revision(path, op_id):
+            config_revision.bump(op_id)
 
     @staticmethod
     def _v1_body(body: bytes) -> dict[str, Any] | None:
@@ -2629,6 +2688,117 @@ class AgentHTTPServer:
         finally:
             self._broadcaster.unsubscribe_events(sub, task_id=task_filter, device_id=device_id)
 
+    async def _v1_events_stream(
+        self,
+        query: Mapping[str, str],
+        headers: Mapping[str, str],
+        principal: api_v1.Principal,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Unified global SSE bus ``GET /api/v1/events/stream`` with optional topic filter and replay."""
+        raw_topics = (query.get("topics") or "").strip()
+        topic_filter: set[str] | None = (
+            {item.strip() for item in raw_topics.split(",") if item.strip()} if raw_topics else None
+        )
+        last_event_id = (query.get("last_event_id") or headers.get("last-event-id") or "").strip()
+        device_id = principal.device_id
+        sub = self._broadcaster.subscribe_events("*", device_id=device_id)
+        try:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+                b"X-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+            )
+            current_id = self._broadcaster.current_event_id
+            connected_data = json.dumps(
+                {
+                    "server_epoch": self._broadcaster.server_epoch,
+                    "seq": self._broadcaster.seq,
+                    "event_id": current_id,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            writer.write(f"id: {current_id}\nevent: connected\ndata: {connected_data}\n\n".encode("utf-8"))
+            await writer.drain()
+
+            replayed_ids: set[str] = set()
+            if last_event_id:
+                missed, needs_resync = self._broadcaster.replay_since(last_event_id)
+                if needs_resync:
+                    resync_id = self._broadcaster.current_event_id
+                    resync_data = json.dumps(
+                        {
+                            "reason": "resync",
+                            "server_epoch": self._broadcaster.server_epoch,
+                            "seq": self._broadcaster.seq,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    writer.write(f"id: {resync_id}\nevent: resync_required\ndata: {resync_data}\n\n".encode("utf-8"))
+                    await writer.drain()
+                else:
+                    for eid, tid, ev in missed:
+                        replayed_ids.add(eid)
+                        topic = str(ev.get("type") or "task.activity")
+                        if topic_filter is not None and topic not in topic_filter:
+                            continue
+                        payload = {**({"task_id": tid} if tid and tid != "*" and "task_id" not in ev else {}), **ev}
+                        frame_data = json.dumps(_serialize(payload), ensure_ascii=False, separators=(",", ":"))
+                        writer.write(f"id: {eid}\nevent: {topic}\ndata: {frame_data}\n\n".encode("utf-8"))
+                        await writer.drain()
+
+            heartbeat = self._events_stream_heartbeat
+            while True:
+                try:
+                    async with asyncio.timeout(heartbeat):
+                        item = await sub.get()
+                except TimeoutError:
+                    writer.write(b": ping\n\n")
+                    await writer.drain()
+                    continue
+                if item is None:
+                    return
+                eid, tid, ev = item
+                if eid in replayed_ids:
+                    replayed_ids.discard(eid)
+                    continue
+                topic = str(ev.get("type") or "task.activity")
+                if topic_filter is not None and topic not in topic_filter:
+                    continue
+                payload = {**({"task_id": tid} if tid and tid != "*" and "task_id" not in ev else {}), **ev}
+                frame_data = json.dumps(_serialize(payload), ensure_ascii=False, separators=(",", ":"))
+                writer.write(f"id: {eid}\nevent: {topic}\ndata: {frame_data}\n\n".encode("utf-8"))
+                await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            self._broadcaster.unsubscribe_events(sub, task_id="*", device_id=device_id)
+
+    async def _write_mcp_response(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        *,
+        list_tools: Callable[[], Any],
+        call_tool: Callable[[str, dict[str, Any], str | None, str | None], Any],
+    ) -> None:
+        if method != "POST":
+            writer.write(_json_response(HTTP_405, {"error": "method not allowed; use POST"}, headers={"Allow": "POST"}))
+            return
+        status, payload = await http_mcp.handle_mcp_request(
+            body,
+            headers,
+            list_tools=list_tools,
+            call_tool=call_tool,
+        )
+        if payload is None:
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii"))
+        else:
+            writer.write(_json_response(status, payload))
+
     # --- API handlers ---
 
     async def _handle_agent_api(
@@ -2665,6 +2835,18 @@ class AgentHTTPServer:
             ops = None
             writer.write(_json_response(HTTP_401, {"error": "this endpoint is the Manager's: a valid token is "
                                                             "required"}))
+        elif path == f"{AGENT_API}mcp":
+            session_key = ops.session_for(authorization)
+            await self._write_mcp_response(
+                writer,
+                method,
+                headers,
+                body,
+                list_tools=lambda: ops.current_listing(session_key=session_key),
+                call_tool=lambda name, args, binding, call_id: ops.call(
+                    name, args, binding=binding, call_id=call_id, session_key=session_key
+                ),
+            )
         elif path == f"{AGENT_API}tools" and method == "GET":
             try:
                 writer.write(_json_response(HTTP_200, {"tools": await ops.current_listing(
@@ -2698,6 +2880,15 @@ class AgentHTTPServer:
         assert ops is not None
         if not ops.authorized(header) or not await ops.task_exists(header):
             writer.write(_json_response(HTTP_401, {"error": "this task Manager's token no longer works"}))
+        elif path == f"{AGENT_API}mcp":
+            await self._write_mcp_response(
+                writer,
+                method,
+                headers,
+                body,
+                list_tools=lambda: ops.listing(header),
+                call_tool=lambda name, args, _binding, call_id: ops.call(header, name, args, call_id=call_id),
+            )
         elif path == f"{AGENT_API}tools" and method == "GET":
             writer.write(_json_response(HTTP_200, {"tools": await ops.listing(header)}))
         elif method == "POST" and (path == f"{AGENT_API}outbound/check" or _RE_AGENT_OP.match(path)):
@@ -2727,6 +2918,18 @@ class AgentHTTPServer:
             writer.write(_json_response(
                 HTTP_503, {"error": "this run is being adopted after a restart; retry shortly"},
                 headers={"Retry-After": "2"}))
+        elif path == f"{AGENT_API}mcp":
+            async def _room_list_tools() -> list[dict[str, Any]]:
+                return ops.listing(header)
+
+            await self._write_mcp_response(
+                writer,
+                method,
+                headers,
+                body,
+                list_tools=_room_list_tools,
+                call_tool=lambda name, args, _binding, call_id: ops.call(header, name, args, call_id=call_id),
+            )
         elif path == f"{AGENT_API}outbound/check" and method == "POST":
             # The outbound review's hook in a step's run of a task outside content went into (RFC section 6.3).
             try:
@@ -2760,6 +2963,15 @@ class AgentHTTPServer:
         if not await ops.works(header):
             writer.write(_json_response(HTTP_401, {"error": "this Planner's token no longer works: its task ended or "
                                                             "a new Planner took over"}))
+        elif path == f"{AGENT_API}mcp":
+            await self._write_mcp_response(
+                writer,
+                method,
+                headers,
+                body,
+                list_tools=lambda: ops.listing(header),
+                call_tool=lambda name, args, _binding, call_id: ops.call(header, name, args, call_id=call_id),
+            )
         elif path == f"{AGENT_API}tools" and method == "GET":
             answer = {"tools": await ops.listing(header)}
             if (retry_safety := await ops.retry_safety(header)) is not None:
@@ -3631,3 +3843,84 @@ def _resolve_static_file(static_dir: Path, path: str) -> tuple[str, Path | None,
     except (OSError, ValueError):
         return ("error", None, None, False)
     return ("ok", file_path, resolved, page)
+
+
+_V1_CHANGE_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("/api/v1/ops/tasks/", "/api/v1/ops/task_", "/api/v1/tasks/", "/api/v1/task_",
+      "/api/v1/workspaces/", "/api/v1/quick_squad/", "/api/v1/live_workers/"), "task.changed"),
+    (("/api/v1/ops/gates/", "/api/v1/gates/"), "gate.changed"),
+    (("/api/v1/attention/", "/api/v1/card_actions/", "/api/v1/client_requests/", "/api/v1/incidents/"),
+     "attention.changed"),
+    (("/api/v1/ops/schedules/", "/api/v1/schedules/"), "schedule.changed"),
+    (("/api/v1/memory/", "/api/v1/memory_"), "memory.changed"),
+    (("/api/v1/intents/", "/api/v1/intent_rules/", "/api/v1/leads/", "/api/v1/leads_"), "intent.changed"),
+    (("/api/v1/ledger/",), "ledger.changed"),
+    (("/api/v1/ops/projects/", "/api/v1/project_", "/api/v1/projects/"), "project.changed"),
+    (("/api/v1/desktop_approvals/", "/api/v1/browser/", "/api/v1/ops/desktop"), "desktop_approval.changed"),
+    (("/api/v1/system/", "/api/v1/drain/", "/api/v1/provider_pool/", "/api/v1/provider_limits/",
+      "/api/v1/managers/", "/api/v1/manager_", "/api/v1/digital_employees/", "/api/v1/mobile_devices/",
+      "/api/v1/settings/", "/api/v1/profiles/", "/api/v1/model_uses/", "/api/v1/model_modes/",
+      "/api/v1/models/", "/api/v1/providers/", "/api/v1/catalog/", "/api/v1/workflows/",
+      "/api/v1/outbound_review/", "/api/v1/chat_settings/", "/api/v1/ops/settings/",
+      "/api/v1/ops/agent_profiles/", "/api/v1/ops/providers/", "/api/v1/ops/models/",
+      "/api/v1/ops/concurrency/", "/api/v1/config/", "/api/v1/confirm"), "system.changed"),
+)
+
+_CONFIG_REVISION_PREFIXES: tuple[str, ...] = (
+    "/api/v1/settings/",
+    "/api/v1/profiles/",
+    "/api/v1/model_uses/",
+    "/api/v1/model_modes/",
+    "/api/v1/models/",
+    "/api/v1/providers/",
+    "/api/v1/provider_pool/",
+    "/api/v1/managers/",
+    "/api/v1/manager_",
+    "/api/v1/digital_employees/",
+    "/api/v1/catalog/",
+    "/api/v1/catalog_sources/",
+    "/api/v1/project_skills/",
+    "/api/v1/project_roles/",
+    "/api/v1/project_settings/",
+    "/api/v1/project_admin/",
+    "/api/v1/projects/",
+    "/api/v1/workflows/",
+    "/api/v1/outbound_review/",
+    "/api/v1/chat_settings/",
+    "/api/v1/chat_bindings/",
+    "/api/v1/chat_scopes/",
+    "/api/v1/stable_context_settings/",
+    "/api/v1/turn_context_settings/",
+    "/api/v1/untrusted_fence/",
+    "/api/v1/operator_profile/",
+    "/api/v1/profile/",
+    "/api/v1/attention/settings",
+    "/api/v1/reminders_settings/",
+    "/api/v1/leads_search_settings/",
+    "/api/v1/intents/settings",
+    "/api/v1/memory/",
+    "/api/v1/ledger/",
+    "/api/v1/system/capability_settings",
+    "/api/v1/config/",
+    "/api/v1/confirm",
+    "/api/v1/ops/settings/",
+    "/api/v1/ops/agent_profiles/",
+    "/api/v1/ops/providers/",
+    "/api/v1/ops/models/",
+    "/api/v1/ops/projects/",
+    "/api/v1/ops/concurrency/",
+)
+
+
+def _v1_change_topics(path: str, op_id: str) -> tuple[str, ...]:
+    del op_id
+    topics: list[str] = []
+    for prefixes, topic in _V1_CHANGE_PREFIXES:
+        if any(path.startswith(prefix) for prefix in prefixes):
+            topics.append(topic)
+    return tuple(topics)
+
+
+def _v1_bumps_config_revision(path: str, op_id: str) -> bool:
+    del op_id
+    return any(path.startswith(prefix) for prefix in _CONFIG_REVISION_PREFIXES)

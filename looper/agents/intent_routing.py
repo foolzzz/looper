@@ -66,6 +66,22 @@ def is_reply(text: str) -> bool:
     return bool(_BUILD.fullmatch(text) or _REJECT.fullmatch(text))
 
 
+def is_revoke_syntax(text: str) -> bool:
+    """Whether text matches the exact revoke command grammar, without any DB lookup."""
+    return bool(_REVOKE.fullmatch(" ".join(text.split())))
+
+
+def matches_quick_syntax(envelope: MessageEnvelope) -> bool:
+    """In-memory 0-DB check: True only when the message could possibly be an intent or revoke command."""
+    text = " ".join(str(envelope.payload.get("text") or "").split())
+    if _REVOKE.fullmatch(text):
+        return True
+    match = _BUILD.fullmatch(text) or _REJECT.fullmatch(text)
+    if match is None:
+        return False
+    return bool(match.group(1)) or gate_routing.references(envelope) is not None
+
+
 def _quoted_chat(channel: str, chat: str, context: dict[str, Any]) -> str:
     """Lark private pushes use the recipient open id instead of the incoming chat id."""
     if is_lark(channel) and not gate_routing._group(channel, context):
@@ -74,18 +90,20 @@ def _quoted_chat(channel: str, chat: str, context: dict[str, Any]) -> str:
 
 
 async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | None:
-    revoke = _REVOKE.fullmatch(" ".join(str(envelope.payload.get("text") or "").split()))
+    text = " ".join(str(envelope.payload.get("text") or "").split())
+    revoke = _REVOKE.fullmatch(text)
     if revoke:
         return await _prepare_revoke(envelope, revoke.group(1).lower(), platform=platform)
-    if not await leads_model.intents_enabled():
-        return None
-    text = " ".join(str(envelope.payload.get("text") or "").split())
     build = _BUILD.fullmatch(text)
     match = build or _REJECT.fullmatch(text)
     if match is None:
         return None
-    pool = get_pool()
     explicit = match.group(1)
+    if not explicit and gate_routing.references(envelope) is None:
+        return None
+    if not await leads_model.intents_enabled():
+        return None
+    pool = get_pool()
     wrong_chat = False
     if explicit:
         # The command grammar also accepts I42; foundation's parser intentionally accepts I-42 only.

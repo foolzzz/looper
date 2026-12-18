@@ -417,19 +417,36 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             assert listed["task_review_override"] is None
             assert listed["workers"][0]["cache_hit_ratio"] > 0
 
-            # 3b) fresh_session=True overwrites prompt_file & recomputes prompt_signature
+            # 3b) Reuse with evolving role_charter preserves prompt_signature & KV-Cache and injects <assignment_update>
+            evolved = await lw_pool.start_workers(
+                task_id=tid,
+                workers=[{
+                    "seat_key": "backend@w1",
+                    "role_charter": "Evolved backend charter v2",
+                    "spec": "Add webhook verification",
+                }],
+            )
+            assert evolved["workers"][0]["reused"] is True
+            row1_evolved = await _wait_for_state(did1, "idle")
+            assert row1_evolved["prompt_signature"] == sig1
+            assert row1_evolved["role_charter"] == "Evolved backend charter v2"
+            assert "<assignment_update>" in sessions[0].prompts[-1]
+            assert "Evolved backend charter v2" in sessions[0].prompts[-1]
+
+            # 3c) fresh_session=True starts a clean session (reused=False) and overwrites prompt_file
             fresh = await lw_pool.start_workers(
                 task_id=tid,
                 workers=[{
                     "seat_key": "backend@w1",
-                    "role_charter": "New stricter charter v2",
+                    "role_charter": "New stricter charter v3",
                     "spec": "Start clean",
                     "fresh_session": True,
                 }],
             )
             assert fresh["workers"][0]["reused"] is False
             row1_fresh = await _wait_for_state(did1, "idle")
-            assert row1_fresh["prompt_signature"] != sig1
+            assert row1_fresh["prompt_signature"] == sig1
+            assert row1_fresh["role_charter"] == "New stricter charter v3"
             sig1_fresh = row1_fresh["prompt_signature"]
 
             # 4) Spawn second disjoint seat -> triggers LRU eviction of w1 (max_idle_override=1), preserving provider_session_id
