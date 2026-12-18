@@ -752,7 +752,7 @@ struct LooperStoreTests {
 
         let ep3 = try ServerEndpoint(url: URL(string: "https://100.64.1.2:8767")!, kind: .directLAN)
         try store.addEndpoint(ep3, to: server.id)
-        try await waitUntil { stub.bootstrapCallCount >= 1 }
+        try await waitUntil { stub.bootstrapCallCount >= 1 && !store.isRefreshing }
         let countAfterAdd = stub.bootstrapCallCount
         #expect(countAfterAdd >= 1)
 
@@ -762,17 +762,17 @@ struct LooperStoreTests {
             pinnedCertSHA256: String(repeating: "a", count: 64)
         )
         try store.updateEndpoint(updatedEP3, in: server.id)
-        try await waitUntil { stub.bootstrapCallCount > countAfterAdd }
+        try await waitUntil { stub.bootstrapCallCount > countAfterAdd && !store.isRefreshing }
         let countAfterUpdate = stub.bootstrapCallCount
         #expect(countAfterUpdate > countAfterAdd)
 
         store.moveEndpoints(fromOffsets: IndexSet(integer: 2), toOffset: 0, in: server.id)
-        try await waitUntil { stub.bootstrapCallCount > countAfterUpdate }
+        try await waitUntil { stub.bootstrapCallCount > countAfterUpdate && !store.isRefreshing }
         let countAfterMove = stub.bootstrapCallCount
         #expect(countAfterMove > countAfterUpdate)
 
         store.removeEndpoint(url: ep3.url, from: server.id)
-        try await waitUntil { stub.bootstrapCallCount > countAfterMove }
+        try await waitUntil { stub.bootstrapCallCount > countAfterMove && !store.isRefreshing }
         #expect(stub.bootstrapCallCount > countAfterMove)
         store.stopEventStream()
     }

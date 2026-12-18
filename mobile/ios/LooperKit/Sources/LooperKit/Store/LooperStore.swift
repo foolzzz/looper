@@ -788,7 +788,7 @@ public final class LooperStore {
         guard activeServerId == serverId else { return }
         connectionManager.hysteresisTracker.resetToDirect()
         Task { [weak self] in
-            await self?.refreshBootstrap()
+            await self?.refreshBootstrap(force: true)
         }
     }
 
@@ -835,12 +835,12 @@ public final class LooperStore {
 
     // MARK: - Bootstrap, Health, Task Detail, Foreground Resume & SSE Resync
 
-    public func refreshBootstrap() async {
+    public func refreshBootstrap(force: Bool = false) async {
         guard let server = activeServer else {
             connectionState = .disconnected
             return
         }
-        if let inflight = inflightBootstrap, inflight.serverId == server.id {
+        if !force, let inflight = inflightBootstrap, inflight.serverId == server.id {
             await inflight.task.value
             return
         }
