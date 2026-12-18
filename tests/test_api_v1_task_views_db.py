@@ -173,7 +173,8 @@ def test_full_detail_retains_history_ownership_workspaces_and_saved_core_fields(
             assert detail["cost"]["cost_usd"] == 0.5 and detail["agents"]["roles"]["worker"]["concurrency"]
             assert detail["profile_overrides"]["worker"]["profile_id"] == "profile-choice"
             assert detail["agents"]["roles"]["worker"]["concurrency"]["task"] == 2
-            assert set(detail) == set(api_v1.find("POST", "/api/v1/tasks/detail").result["required"])
+            assert detail["coordinator_mode"] in ("planner", "employee")
+            assert set(detail) - {"coordinator_mode"} == set(api_v1.find("POST", "/api/v1/tasks/detail").result["required"])
             assert detail["task_workspace"]["worktree"]["commands"]
             assert detail["step_workspaces"]["workspaces"][0]["step_key"] == "s1"
             assert status == 200 and compact["result"] == _plain(await projects.task_detail("task-a", compact=True))

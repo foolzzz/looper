@@ -184,7 +184,8 @@ def _serve(root, url):
            and not key.endswith("_API_KEY") and not key.startswith(("LOOPER_", "LOOPX_", "TELEGRAM_", "LARK_",
                "FEISHU_", "CLAUDE_", "ANTHROPIC_", "OPENAI_", "GROK_", "CODEX_"))}
     env.update(HOME=str(home), PATH=str(binary) + os.pathsep + os.environ["PATH"], PYTHONPATH=str(ROOT),
-        CLAUDE_CONFIG_DIR=str(home / ".claude"), CODEX_HOME=str(home / ".codex"), GROK_HOME=str(home / ".grok"))
+        CLAUDE_CONFIG_DIR=str(home / ".claude"), CODEX_HOME=str(home / ".codex"), GROK_HOME=str(home / ".grok"),
+        LOOPER_DEFAULT_COORDINATOR_MODE="planner")
     log = (root / "serve.log").open("w")
     bootstrap = f"""
 from pathlib import Path

@@ -177,7 +177,7 @@ def serve(root, url):
                                    'ANTHROPIC_', 'OPENAI_', 'GROK_', 'CODEX_'))}
     env.update(HOME=str(home), PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], PYTHONPATH=str(ROOT),
         CLAUDE_CONFIG_DIR=str(home / '.claude'), CODEX_HOME=str(home / '.codex'), GROK_HOME=str(home / '.grok'),
-        FAILURE_SMOKE_NOTICE=str(root / 'notices.jsonl'))
+        FAILURE_SMOKE_NOTICE=str(root / 'notices.jsonl'), LOOPER_DEFAULT_COORDINATOR_MODE='planner')
     dashboard = ROOT / 'web' / 'dist'
     if (dashboard / 'index.html').is_file():
         env['PYTEST_LOOPER_STATIC_DIR'] = str(dashboard)
