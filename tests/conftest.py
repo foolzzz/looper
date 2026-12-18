@@ -156,6 +156,17 @@ def _no_real_coco(tmp_path_factory: pytest.TempPathFactory):
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _default_legacy_coordinator_mode():
+    """Pin legacy test fixtures to ``planner`` unless explicitly overridden so existing Planner/Scheduler tests stay isolated."""
+    if os.environ.get("LOOPER_DEFAULT_COORDINATOR_MODE"):
+        yield
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("LOOPER_DEFAULT_COORDINATOR_MODE", "planner")
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _staged_dashboard_environment():
     # All serve subprocesses must inherit this, including independent installed smokes.
     with pytest.MonkeyPatch.context() as patch:
