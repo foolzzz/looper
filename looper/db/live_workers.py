@@ -1,0 +1,413 @@
+"""CRUD helpers for ``live_worker_dispatches`` and Digital Employee coordinator columns on ``tasks``."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Collection, Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+import asyncpg
+
+from .connection import get_pool
+
+_COLUMNS = (
+    "id, task_id, manager_id, coordinator_session_key, seat_key, role_kind, role_key, "
+    "role_charter, title, spec, profile_id, worktree_mode, work_dir, workspace_id, "
+    "owned_paths, state, keep_open, transport_mode, prompt_signature, provider_session_id, "
+    "runtime_type, turn_count, cached_input_tokens, total_input_tokens, last_outcome, "
+    "last_summary, files_modified, review_mode, review_verdict, last_reviewed_sha, "
+    "fast_fix_rounds, idle_expires_at, created_at, updated_at, ended_at"
+)
+
+_ACTIVE_STATES = ("starting", "working", "idle", "stopping")
+
+
+def _parse_json_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if item is not None]
+
+
+def _row(record: asyncpg.Record) -> dict[str, Any]:
+    row = dict(record)
+    row["owned_paths"] = _parse_json_list(row.get("owned_paths"))
+    row["files_modified"] = _parse_json_list(row.get("files_modified"))
+    return row
+
+
+async def upsert_dispatch(
+    row: Mapping[str, Any],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any]:
+    """Insert or update a live worker dispatch keyed by ``(task_id, seat_key)``."""
+    conn = pool or get_pool()
+    owned_paths = json.dumps(list(row.get("owned_paths") or ()))
+    files_modified = json.dumps(list(row.get("files_modified") or ()))
+    record = await conn.fetchrow(
+        f"""
+        INSERT INTO live_worker_dispatches (
+            id, task_id, manager_id, coordinator_session_key, seat_key, role_kind, role_key,
+            role_charter, title, spec, profile_id, worktree_mode, work_dir, workspace_id,
+            owned_paths, state, keep_open, transport_mode, prompt_signature, provider_session_id,
+            runtime_type, turn_count, cached_input_tokens, total_input_tokens, last_outcome,
+            last_summary, files_modified, review_mode, review_verdict, last_reviewed_sha,
+            fast_fix_rounds, idle_expires_at, ended_at
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12, $13, $14,
+            $15::jsonb, $16, $17, $18, $19, $20,
+            $21, $22, $23, $24, $25,
+            $26, $27::jsonb, $28, $29, $30,
+            $31, $32, $33
+        )
+        ON CONFLICT (task_id, seat_key) DO UPDATE SET
+            manager_id = EXCLUDED.manager_id,
+            coordinator_session_key = EXCLUDED.coordinator_session_key,
+            role_kind = EXCLUDED.role_kind,
+            role_key = EXCLUDED.role_key,
+            role_charter = EXCLUDED.role_charter,
+            title = EXCLUDED.title,
+            spec = EXCLUDED.spec,
+            profile_id = COALESCE(EXCLUDED.profile_id, live_worker_dispatches.profile_id),
+            worktree_mode = EXCLUDED.worktree_mode,
+            work_dir = EXCLUDED.work_dir,
+            workspace_id = COALESCE(EXCLUDED.workspace_id, live_worker_dispatches.workspace_id),
+            owned_paths = EXCLUDED.owned_paths,
+            state = EXCLUDED.state,
+            keep_open = EXCLUDED.keep_open,
+            transport_mode = EXCLUDED.transport_mode,
+            prompt_signature = COALESCE(EXCLUDED.prompt_signature, live_worker_dispatches.prompt_signature),
+            provider_session_id = COALESCE(EXCLUDED.provider_session_id, live_worker_dispatches.provider_session_id),
+            runtime_type = COALESCE(EXCLUDED.runtime_type, live_worker_dispatches.runtime_type),
+            turn_count = EXCLUDED.turn_count,
+            cached_input_tokens = EXCLUDED.cached_input_tokens,
+            total_input_tokens = EXCLUDED.total_input_tokens,
+            last_outcome = EXCLUDED.last_outcome,
+            last_summary = EXCLUDED.last_summary,
+            files_modified = EXCLUDED.files_modified,
+            review_mode = EXCLUDED.review_mode,
+            review_verdict = EXCLUDED.review_verdict,
+            last_reviewed_sha = COALESCE(EXCLUDED.last_reviewed_sha, live_worker_dispatches.last_reviewed_sha),
+            fast_fix_rounds = EXCLUDED.fast_fix_rounds,
+            idle_expires_at = EXCLUDED.idle_expires_at,
+            ended_at = EXCLUDED.ended_at,
+            updated_at = now()
+        RETURNING {_COLUMNS}
+        """,
+        row["id"],
+        row["task_id"],
+        row["manager_id"],
+        row["coordinator_session_key"],
+        row["seat_key"],
+        row["role_kind"],
+        row.get("role_key") or "worker",
+        row.get("role_charter") or "",
+        row.get("title") or "",
+        row["spec"],
+        row.get("profile_id"),
+        row.get("worktree_mode") or "shared",
+        row["work_dir"],
+        row.get("workspace_id"),
+        owned_paths,
+        row.get("state") or "starting",
+        bool(row.get("keep_open", False)),
+        row.get("transport_mode") or "duplex_chat",
+        row.get("prompt_signature"),
+        row.get("provider_session_id"),
+        row.get("runtime_type"),
+        int(row.get("turn_count") or 0),
+        int(row.get("cached_input_tokens") or 0),
+        int(row.get("total_input_tokens") or 0),
+        row.get("last_outcome"),
+        row.get("last_summary"),
+        files_modified,
+        row.get("review_mode") or "async",
+        row.get("review_verdict"),
+        row.get("last_reviewed_sha"),
+        int(row.get("fast_fix_rounds") or 0),
+        row.get("idle_expires_at"),
+        row.get("ended_at"),
+    )
+    assert record is not None
+    return _row(record)
+
+
+async def get_dispatch(
+    dispatch_id: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    conn = pool or get_pool()
+    record = await conn.fetchrow(
+        f"SELECT {_COLUMNS} FROM live_worker_dispatches WHERE id = $1",
+        dispatch_id,
+    )
+    return None if record is None else _row(record)
+
+
+async def get_dispatch_by_seat(
+    task_id: str,
+    seat_key: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    conn = pool or get_pool()
+    record = await conn.fetchrow(
+        f"SELECT {_COLUMNS} FROM live_worker_dispatches WHERE task_id = $1 AND seat_key = $2",
+        task_id,
+        seat_key,
+    )
+    return None if record is None else _row(record)
+
+
+async def list_dispatches(
+    task_id: str | None = None,
+    *,
+    manager_id: str | None = None,
+    states: Sequence[str] | None = None,
+    role_kind: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    conn = pool or get_pool()
+    clauses: list[str] = []
+    args: list[Any] = []
+    if task_id is not None:
+        args.append(task_id)
+        clauses.append(f"task_id = ${len(args)}")
+    if manager_id is not None:
+        args.append(manager_id)
+        clauses.append(f"manager_id = ${len(args)}")
+    if states:
+        args.append(list(states))
+        clauses.append(f"state = ANY(${len(args)}::text[])")
+    if role_kind is not None:
+        args.append(role_kind)
+        clauses.append(f"role_kind = ${len(args)}")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    records = await conn.fetch(
+        f"SELECT {_COLUMNS} FROM live_worker_dispatches {where} ORDER BY created_at ASC, id ASC",
+        *args,
+    )
+    return [_row(record) for record in records]
+
+
+async def count_by_tasks(
+    task_ids: Collection[str],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Return ``{task_id: (active_worker_count, total_worker_count)}``."""
+    ids = [tid for tid in task_ids if tid]
+    if not ids:
+        return {}
+    conn = pool or get_pool()
+    rows = await conn.fetch(
+        """
+        SELECT task_id,
+               count(*) FILTER (WHERE state IN ('starting', 'working', 'idle'))::int AS active_count,
+               count(*)::int AS total_count
+        FROM live_worker_dispatches
+        WHERE task_id = ANY($1::text[])
+        GROUP BY task_id
+        """,
+        ids,
+    )
+    return {str(r["task_id"]): (int(r["active_count"]), int(r["total_count"])) for r in rows}
+
+
+_UPDATABLE_FIELDS = frozenset({
+    "title",
+    "spec",
+    "profile_id",
+    "worktree_mode",
+    "work_dir",
+    "workspace_id",
+    "owned_paths",
+    "state",
+    "keep_open",
+    "transport_mode",
+    "prompt_signature",
+    "provider_session_id",
+    "runtime_type",
+    "turn_count",
+    "cached_input_tokens",
+    "total_input_tokens",
+    "last_outcome",
+    "last_summary",
+    "files_modified",
+    "review_mode",
+    "review_verdict",
+    "last_reviewed_sha",
+    "fast_fix_rounds",
+    "idle_expires_at",
+    "ended_at",
+    "role_charter",
+    "role_key",
+})
+_JSON_LIST_FIELDS = frozenset({"owned_paths", "files_modified"})
+
+
+async def update_dispatch(
+    dispatch_id: str,
+    fields: Mapping[str, Any],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    if not fields:
+        return await get_dispatch(dispatch_id, pool=pool)
+    unknown = set(fields) - _UPDATABLE_FIELDS
+    if unknown:
+        raise ValueError(f"unsupported live_worker_dispatches fields: {sorted(unknown)}")
+    conn = pool or get_pool()
+    assignments: list[str] = []
+    args: list[Any] = [dispatch_id]
+    for key, value in fields.items():
+        if key in _JSON_LIST_FIELDS:
+            args.append(json.dumps(list(value or ())))
+            assignments.append(f"{key} = ${len(args)}::jsonb")
+        else:
+            args.append(value)
+            assignments.append(f"{key} = ${len(args)}")
+    assignments.append("updated_at = now()")
+    record = await conn.fetchrow(
+        f"UPDATE live_worker_dispatches SET {', '.join(assignments)} WHERE id = $1 RETURNING {_COLUMNS}",
+        *args,
+    )
+    return None if record is None else _row(record)
+
+
+async def list_expired_idle(
+    *,
+    now: datetime | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    conn = pool or get_pool()
+    cutoff = now or datetime.now(timezone.utc)
+    records = await conn.fetch(
+        f"""
+        SELECT {_COLUMNS} FROM live_worker_dispatches
+        WHERE state = 'idle'
+          AND NOT keep_open
+          AND idle_expires_at IS NOT NULL
+          AND idle_expires_at <= $1
+        ORDER BY idle_expires_at ASC
+        """,
+        cutoff,
+    )
+    return [_row(record) for record in records]
+
+
+async def recover_orphaned_on_startup(
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Release any live worker rows left in active in-memory states across a server restart.
+
+    Preserves ``provider_session_id`` and ``prompt_signature`` so subsequent dispatches can
+    resume the provider session seamlessly.
+    """
+    conn = pool or get_pool()
+    rows = await conn.fetch(
+        """
+        UPDATE live_worker_dispatches
+        SET state = 'released',
+            idle_expires_at = NULL,
+            ended_at = COALESCE(ended_at, now()),
+            updated_at = now()
+        WHERE state = ANY($1::text[])
+        RETURNING id
+        """,
+        list(_ACTIVE_STATES),
+    )
+    return len(rows)
+
+
+async def set_task_coordinator(
+    task_id: str,
+    *,
+    coordinator_mode: str,
+    coordinator_session_key: str | None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> None:
+    conn = pool or get_pool()
+    await conn.execute(
+        """
+        UPDATE tasks
+        SET coordinator_mode = $2,
+            coordinator_session_key = $3,
+            updated_at = now()
+        WHERE id = $1
+        """,
+        task_id,
+        coordinator_mode,
+        coordinator_session_key,
+    )
+
+
+async def set_task_review_enabled(
+    task_id: str,
+    review_enabled: bool | None,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> None:
+    conn = pool or get_pool()
+    await conn.execute(
+        "UPDATE tasks SET review_enabled = $2, updated_at = now() WHERE id = $1",
+        task_id,
+        review_enabled,
+    )
+
+
+async def get_task_coordinator(
+    task_id: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    conn = pool or get_pool()
+    record = await conn.fetchrow(
+        "SELECT id, manager_id, status, title, requirement, project_id, work_dir, "
+        "coordinator_mode, coordinator_session_key, review_enabled, created_at, updated_at "
+        "FROM tasks WHERE id = $1",
+        task_id,
+    )
+    return None if record is None else dict(record)
+
+
+async def list_employee_tasks_for_manager(
+    manager_id: str,
+    *,
+    limit: int = 50,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    from . import task_archive
+
+    conn = pool or get_pool()
+    records = await conn.fetch(
+        """
+        SELECT id, manager_id, status, title, requirement, project_id, work_dir,
+               coordinator_mode, coordinator_session_key, review_enabled, created_at, updated_at
+        FROM tasks
+        WHERE manager_id = $1
+          AND (coordinator_mode = 'employee' OR coordinator_session_key IS NOT NULL)
+        ORDER BY updated_at DESC, created_at DESC
+        LIMIT $2
+        """,
+        manager_id,
+        limit,
+    )
+    archived = await task_archive.archived_ids(pool=pool)
+    return [dict(record) for record in records if str(record["id"]) not in archived]

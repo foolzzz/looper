@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -364,3 +365,349 @@ class CodexChannel:
         assert self._process.stdin is not None
         if not self._process.stdin.is_closing():
             self._process.stdin.close()
+
+
+class CodexAppServerSession:
+    """Multi-turn resident ``codex app-server`` duplex Chat session.
+
+    Performs JSON-RPC ``initialize`` + ``thread/start`` (or ``thread/resume``) once,
+    then serves multiple sequential ``run_turn`` calls on the same warm process while
+    allowing immediate mid-turn ``turn/steer`` and ``turn/interrupt`` RPCs.
+    """
+
+    def __init__(
+        self,
+        command: list[str] | tuple[str, ...],
+        *,
+        cwd: str,
+        model: str,
+        effort: str = "",
+        keep_session: bool = True,
+        runtime: str = "codex",
+        env: Mapping[str, str] | None = None,
+        resume_session_id: str | None = None,
+        process: asyncio.subprocess.Process | None = None,
+        request_timeout: float = _REQUEST_TIMEOUT_SEC,
+    ) -> None:
+        self._command = list(command)
+        self._cwd = cwd
+        self._model = model
+        self._effort = effort
+        self._keep_session = keep_session
+        self._runtime = runtime
+        self._env = dict(env) if env is not None else None
+        self._resume_session_id = resume_session_id
+        self._process = process
+        self._request_timeout = request_timeout
+        self._stream = CodexStream(model=model, runtime=runtime)
+        self._lock = asyncio.Lock()
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._next_id = 0
+        self._thread_id: str | None = None
+        self._turn_id: str | None = None
+        self._turn_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._started = False
+        self._closed = False
+        self._last_usage: dict[str, Any] = {}
+
+    @property
+    def session_id(self) -> str | None:
+        return self._thread_id
+
+    @property
+    def active_turn_id(self) -> str | None:
+        return self._turn_id
+
+    @property
+    def alive(self) -> bool:
+        return (
+            not self._closed
+            and self._process is not None
+            and self._process.returncode is None
+            and self._process.stdin is not None
+            and not self._process.stdin.is_closing()
+        )
+
+    async def _write(self, message: dict[str, Any]) -> None:
+        if self._process is None or self._process.stdin is None or self._process.stdin.is_closing():
+            raise ConnectionResetError("Codex app-server stdin is closed")
+        self._process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        await self._process.stdin.drain()
+
+    async def _rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        async with self._lock:
+            self._next_id += 1
+            request_id = self._next_id
+            future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._pending[request_id] = future
+            try:
+                await self._write({"id": request_id, "method": method, "params": params})
+            except BaseException:
+                self._pending.pop(request_id, None)
+                future.cancel()
+                raise
+        try:
+            async with asyncio.timeout(timeout or self._request_timeout):
+                return await future
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def start(self) -> str:
+        """Spawn (if needed) and perform ``initialize`` + ``thread/start`` or ``thread/resume`` once."""
+        if self._started and self._thread_id and self.alive:
+            return self._thread_id
+        if self._closed:
+            raise RuntimeError("CodexAppServerSession is closed")
+        if self._process is None:
+            self._process = await asyncio.create_subprocess_exec(
+                *self._command,
+                cwd=self._cwd,
+                env=self._env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        if self._reader_task is None or self._reader_task.done():
+            self._reader_task = asyncio.create_task(self._read_loop(), name="codex-app-server-reader")
+
+        init_resp = await self._rpc(
+            "initialize",
+            {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
+        )
+        if "error" in init_resp:
+            raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
+        async with self._lock:
+            await self._write({"method": "initialized"})
+
+        thread_id: str | None = None
+        if self._resume_session_id:
+            resume_resp = await self._rpc(
+                "thread/resume",
+                {
+                    "threadId": self._resume_session_id,
+                    "cwd": self._cwd,
+                    "model": self._model,
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                },
+            )
+            if "error" not in resume_resp:
+                thread = (resume_resp.get("result") or {}).get("thread")
+                if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
+                    thread_id = thread["id"]
+                else:
+                    thread_id = self._resume_session_id
+            else:
+                logger.info("Codex app-server thread/resume failed (%s); falling back to thread/start", resume_resp.get("error"))
+
+        if not thread_id:
+            start_resp = await self._rpc(
+                "thread/start",
+                {
+                    "cwd": self._cwd,
+                    "model": self._model,
+                    "approvalPolicy": "never",
+                    "sandbox": "danger-full-access",
+                    "ephemeral": not self._keep_session,
+                },
+            )
+            if "error" in start_resp:
+                raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
+            thread = (start_resp.get("result") or {}).get("thread")
+            thread_id = thread.get("id") if isinstance(thread, Mapping) else None
+            if not isinstance(thread_id, str) or not thread_id:
+                raise RuntimeError("Codex app-server thread/start returned no thread id")
+
+        self._thread_id = thread_id
+        self._started = True
+        return thread_id
+
+    async def _read_loop(self) -> None:
+        assert self._process is not None and self._process.stdout is not None
+        try:
+            async for line in iter_lines(self._process.stdout):
+                try:
+                    message = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                request_id = message.get("id")
+                if "method" in message:
+                    method = message["method"]
+                    if not isinstance(method, str):
+                        continue
+                    if "id" in message:
+                        async with self._lock:
+                            await self._write({
+                                "id": request_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Looper runs Codex without interactive requests",
+                                },
+                            })
+                        if self._turn_queue is not None:
+                            self._turn_queue.put_nowait({
+                                "type": "system",
+                                "subtype": "codex_server_request",
+                                "method": method,
+                            })
+                        continue
+                    params = message.get("params") if isinstance(message.get("params"), Mapping) else {}
+                    if method == "thread/tokenUsage/updated":
+                        token_usage = params.get("tokenUsage")
+                        total = token_usage.get("total") if isinstance(token_usage, Mapping) else None
+                        if isinstance(total, Mapping):
+                            self._last_usage = dict(total)
+                            if self._turn_queue is not None:
+                                self._turn_queue.put_nowait({
+                                    "type": "system",
+                                    "subtype": "codex_usage",
+                                    "usage": dict(self._last_usage),
+                                })
+                        continue
+                    translated: list[dict[str, Any]] = []
+                    try:
+                        for raw in exec_events(method, params, self._last_usage):
+                            item = raw.get("item") or {}
+                            if item.get("type") == "user_message":
+                                translated.append({
+                                    "type": "system",
+                                    "subtype": "user_message_receipt",
+                                    "text": item["text"],
+                                })
+                            else:
+                                translated.extend(self._stream.translate(raw))
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    queue = self._turn_queue
+                    if queue is not None:
+                        for event in translated:
+                            queue.put_nowait(event)
+                    if method == "turn/completed":
+                        self._turn_id = None
+                        if queue is not None:
+                            queue.put_nowait(None)
+                    continue
+
+                if isinstance(request_id, int):
+                    future = self._pending.pop(request_id, None)
+                    if future is not None and not future.done():
+                        future.set_result(message)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            self._turn_id = None
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionResetError("Codex app-server closed its output"))
+            self._pending.clear()
+            if self._turn_queue is not None:
+                self._turn_queue.put_nowait(None)
+
+    async def run_turn(self, prompt: str) -> AsyncIterator[dict[str, Any]]:
+        """Run one turn on the persistent ``threadId`` and keep the process alive afterward."""
+        thread_id = await self.start()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._turn_queue = queue
+        self._last_usage = {}
+        try:
+            for init_event in self._stream.translate({"type": "thread.started", "thread_id": thread_id}):
+                yield init_event
+            resp = await self._rpc(
+                "turn/start",
+                {
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": prompt}],
+                    **({"effort": self._effort} if self._effort else {}),
+                },
+            )
+            if "error" in resp:
+                err = resp["error"]
+                msg = err.get("message") if isinstance(err, Mapping) else str(err)
+                yield {
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "",
+                    "errors": [f"Codex app-server: {msg}"],
+                }
+                return
+            turn = (resp.get("result") or {}).get("turn")
+            self._turn_id = turn.get("id") if isinstance(turn, Mapping) else None
+            if not self._turn_id:
+                yield {
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "",
+                    "errors": ["Codex app-server: turn/start returned no turn id"],
+                }
+                return
+            while (event := await queue.get()) is not None:
+                yield event
+        finally:
+            self._turn_id = None
+            if self._turn_queue is queue:
+                self._turn_queue = None
+
+    async def steer(self, text: str) -> DeliveryResult:
+        """Send an immediate ``turn/steer`` JSON-RPC message on the active turn (no tool-window gate)."""
+        if not self.alive or not self._thread_id or not self._turn_id:
+            return DeliveryResult.REJECTED
+        try:
+            resp = await self._rpc(
+                "turn/steer",
+                {
+                    "threadId": self._thread_id,
+                    "expectedTurnId": self._turn_id,
+                    "input": [{"type": "text", "text": text}],
+                },
+            )
+        except (TimeoutError, OSError, RuntimeError, ConnectionError):
+            return DeliveryResult.REJECTED
+        if not isinstance(resp, dict) or "error" in resp:
+            return DeliveryResult.REJECTED
+        return DeliveryResult.ACCEPTED
+
+    async def interrupt(self, *, timeout: float = GRACEFUL_INTERRUPT_TIMEOUT_SEC) -> bool:
+        """Send ``turn/interrupt`` for the active turn without tearing down the persistent process."""
+        if not self.alive or not self._thread_id or not self._turn_id:
+            return False
+        try:
+            resp = await self._rpc(
+                "turn/interrupt",
+                {"threadId": self._thread_id, "turnId": self._turn_id},
+                timeout=timeout,
+            )
+            return isinstance(resp, dict) and "error" not in resp
+        except (TimeoutError, OSError, RuntimeError, ConnectionError):
+            return False
+
+    async def stop(self) -> None:
+        """Gracefully close stdin and terminate the persistent app-server process."""
+        self._closed = True
+        self._turn_id = None
+        proc = self._process
+        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if self._reader_task is not None and not self._reader_task.done():
+            self._reader_task.cancel()
+            await asyncio.gather(self._reader_task, return_exceptions=True)
+        self._reader_task = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                async with asyncio.timeout(2.0):
+                    await proc.wait()
+            except (TimeoutError, ProcessLookupError, OSError):
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+        self._process = None
+

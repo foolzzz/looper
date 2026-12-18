@@ -1280,7 +1280,7 @@ async def _run_agent_system_watched(
     starting = True
     stop_event = asyncio.Event()
     shutdown_timer: asyncio.TimerHandle | None = None
-    bus = registry = supervisor = fleet = worker_pool = task_managers = None
+    bus = registry = supervisor = fleet = worker_pool = task_managers = live_workers = None
     scheduler = gate_reminders = container_steward = gate_courier = None
     failure_service = wait_service = completion_service = source_service = None
     intent_rule_service = intent_push_service = reminder_service = None
@@ -1367,6 +1367,7 @@ async def _run_agent_system_watched(
         await stop_component(container_steward)
         await stop_component(scheduler)
         await stop_component(http_server)
+        await stop_component(live_workers, "stop_all")
         await stop_component(fleet)
         await stop_component(supervisor, "stop_all")
         for runner_supervisor in runner_supervisors:
@@ -1812,12 +1813,17 @@ async def _run_agent_system_watched(
 
             # The Manager's platform tools: its MCP server reaches this server with a token made now. Each task's Planner
             # has its own, with a token for its task made when it starts.
+            from .live_workers import LiveWorkerPool
             from .ops.planner import PlannerOps
             from .ops.service import Platform
             from . import managers_api
             from .managers import ManagerFleet
+            live_workers = LiveWorkerPool(runtime_root=runtime_root, bus=bus)
+            if ownership is not None:
+                ownership.push_async_callback(live_workers.stop_all)
             platform = Platform(bus=bus, task_router=task_router, worker_pool=worker_pool, manager=None,
-                                supervisor=supervisor, scheduler=scheduler, runtime_root=runtime_root)
+                                supervisor=supervisor, scheduler=scheduler, runtime_root=runtime_root,
+                                live_workers=live_workers)
             tools_ready = asyncio.Event()
             fleet = ManagerFleet(platform=platform, supervisor=supervisor, runtime_root=runtime_root,
                                  url=_local_url(host, port), config=manager_config, broadcaster=broadcaster, drain=drain,
@@ -1892,6 +1898,17 @@ async def _run_agent_system_watched(
             room.consults = consults
             planner_ops.room = room
             room_ops = RoomOps(room, url=_local_url(host, port), runtime_root=runtime_root)
+            room_ops.live_workers = live_workers
+            live_workers.room = room
+            live_workers.room_ops = room_ops
+            setattr(room, "live_workers_provider", live_workers.room_members)
+            setattr(room, "live_worker_pool", live_workers)
+            try:
+                if orphaned := await live_workers.recover_orphaned_on_startup():
+                    logger.info("released %d orphaned live worker dispatch(es) from previous server", orphaned)
+            except Exception:
+                logger.warning("could not recover orphaned live worker dispatches", exc_info=True)
+            live_workers.start_reaper()
             from .subagents import SpawnService
             from .ops.subagents import PlannerSubagents, WorkerSubagents
             explorers = WorkerSubagents(SpawnService(runtime_root, claude_bin=claude_bin,
@@ -1908,6 +1925,7 @@ async def _run_agent_system_watched(
                 await explorers.service.cascade(task_id=task_id, reason=CancelReason.TASK_ENDED)
 
             task_rows.task_ended_listeners.append(end_explorers)
+            task_rows.task_ended_listeners.append(live_workers.on_task_ended)
             worker_pool.room_ops = room_ops
             for candidate in scan.candidates:
                 if candidate.grant:
@@ -1942,6 +1960,7 @@ async def _run_agent_system_watched(
                     task_manager_ops=task_manager_ops,
                     room_ops=room_ops,
                     client_ops=client_ops,
+                    live_workers=live_workers,
                     ops_config=ops,
                     channels=registry,
                     startup_steps=startup.steps,
@@ -1968,6 +1987,7 @@ async def _run_agent_system_watched(
                     task_manager_ops=task_manager_ops,
                     room_ops=room_ops,
                     client_ops=client_ops,
+                    live_workers=live_workers,
                     ops_config=ops,
                     channels=registry,
                     startup_steps=startup.steps,
