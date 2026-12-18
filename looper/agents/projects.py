@@ -1127,7 +1127,7 @@ SELECT
        FROM task_worktrees WHERE task_id = $1) AS worktree_sig,
     (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
        FROM step_workspaces WHERE task_id = $1) AS step_ws_sig,
-    (SELECT COALESCE(p.updated_at::text, '') || ':' || COALESCE(m.updated_at::text, '')
+    (SELECT COALESCE(md5(row_to_json(p)::text), '') || ':' || COALESCE(md5(row_to_json(m)::text), '')
             || ':' || COALESCE(t.delivery::text, '')
        FROM tasks t
        LEFT JOIN projects p ON p.id = t.project_id

@@ -565,6 +565,7 @@ class MessageBus:
         self._save_reply_parts = False
         self._flush_task: asyncio.Task[None] | None = None
         self._pending_publishes: list[tuple[MessageEnvelope, asyncio.Future[None]]] = []
+        self._publish_leader_active = False
         self._publish_drainer: asyncio.Task[None] | None = None
 
     @property
@@ -759,47 +760,58 @@ class MessageBus:
         async with self._journal_lock:
             await self._journal_io(self._journal.mark_consumed, envelope.message_id, turn_id)
 
+    def _pop_live_pending_publishes(self) -> list[tuple[MessageEnvelope, asyncio.Future[None]]]:
+        if not self._pending_publishes:
+            return []
+        queued = self._pending_publishes
+        self._pending_publishes = []
+        return [(env, fut) for env, fut in queued if not fut.cancelled()]
+
+    async def _commit_envelopes(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        if len(envelopes) == 1:
+            await self._journal_io(self._journal.append, envelopes[0])
+        elif "append" in self._journal.__dict__:
+            for env in envelopes:
+                await self._journal_io(self._journal.append, env)
+        else:
+            await self._journal_io(self._journal.append_batch, envelopes)
+
+    async def _deliver_followers(self, followers: Sequence[tuple[MessageEnvelope, asyncio.Future[None]]]) -> None:
+        for env, fut in followers:
+            if fut.cancelled():
+                continue
+            try:
+                await self._deliver(
+                    env,
+                    journaled=True,
+                    on_delivered=lambda f=fut: (None if f.done() else f.set_result(None)),
+                )
+            except Exception as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+            else:
+                if not fut.done():
+                    fut.set_result(None)
+
     async def _drain_pending_publishes(self) -> None:
-        """WAL group-commit drainer: batches concurrent journaled publishes into one write + fsync."""
+        """Fallback drainer if a leader publisher was cancelled while followers were still queued."""
+        self._publish_leader_active = True
         try:
             while self._pending_publishes:
                 async with self._journal_lock:
-                    if not self._pending_publishes:
-                        continue
-                    queued = self._pending_publishes
-                    self._pending_publishes = []
-                    batch = [(env, fut) for env, fut in queued if not fut.cancelled()]
+                    batch = self._pop_live_pending_publishes()
                     if not batch:
                         continue
                     try:
-                        if len(batch) == 1:
-                            await self._journal_io(self._journal.append, batch[0][0])
-                        elif "append" in self._journal.__dict__:
-                            for env, _ in batch:
-                                await self._journal_io(self._journal.append, env)
-                        else:
-                            await self._journal_io(self._journal.append_batch, [env for env, _ in batch])
+                        await self._commit_envelopes([env for env, _ in batch])
                     except Exception as exc:
                         for _, fut in batch:
                             if not fut.done():
                                 fut.set_exception(exc)
                         continue
-                    for env, fut in batch:
-                        if fut.cancelled():
-                            continue
-                        try:
-                            await self._deliver(
-                                env,
-                                journaled=True,
-                                on_delivered=lambda f=fut: (None if f.done() else f.set_result(None)),
-                            )
-                        except Exception as exc:
-                            if not fut.done():
-                                fut.set_exception(exc)
-                        else:
-                            if not fut.done():
-                                fut.set_result(None)
+                    await self._deliver_followers(batch)
         finally:
+            self._publish_leader_active = False
             if self._publish_drainer is asyncio.current_task():
                 self._publish_drainer = None
             if self._pending_publishes and self._publish_drainer is None:
@@ -807,16 +819,52 @@ class MessageBus:
                     self._drain_pending_publishes(), name="bus-publish-commit")
 
     async def publish(self, envelope: MessageEnvelope) -> None:
-        """Publish a message. Journaled with WAL group-commit before delivery (a status is not: ``_TRANSIENT``)."""
+        """Publish a message with inline leader-follower WAL group-commit (a status is not journaled: ``_TRANSIENT``)."""
         if not _journaled(envelope):
             await self._deliver(envelope)
             return
-        committed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._pending_publishes.append((envelope, committed))
-        if self._publish_drainer is None or self._publish_drainer.done():
-            self._publish_drainer = asyncio.create_task(
-                self._drain_pending_publishes(), name="bus-publish-commit")
-        await committed
+        if self._publish_leader_active:
+            committed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._pending_publishes.append((envelope, committed))
+            await committed
+            return
+        self._publish_leader_active = True
+        try:
+            # The lock also keeps replay/compaction from racing a write, including
+            # a write whose publisher was cancelled while fsync was in flight.
+            async with self._journal_lock:
+                followers = self._pop_live_pending_publishes()
+                if not followers:
+                    await self._journal_io(self._journal.append, envelope)
+                    await self._deliver(envelope, journaled=True)
+                else:
+                    try:
+                        await self._commit_envelopes([envelope, *(env for env, _ in followers)])
+                    except Exception as exc:
+                        for _, fut in followers:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        raise
+                    await self._deliver(envelope, journaled=True)
+                    await self._deliver_followers(followers)
+                # Batch-commit any followers that arrived while our fsync was running off-loop.
+                while True:
+                    more = self._pop_live_pending_publishes()
+                    if not more:
+                        break
+                    try:
+                        await self._commit_envelopes([env for env, _ in more])
+                    except Exception as exc:
+                        for _, fut in more:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        continue
+                    await self._deliver_followers(more)
+        finally:
+            self._publish_leader_active = False
+            if self._pending_publishes and (self._publish_drainer is None or self._publish_drainer.done()):
+                self._publish_drainer = asyncio.create_task(
+                    self._drain_pending_publishes(), name="bus-publish-commit")
 
     async def _deliver(
         self,
