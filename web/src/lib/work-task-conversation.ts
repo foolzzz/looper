@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { WorkFeedRecord } from "@/components/work-activity-feed";
-import type {
-  WorkConversationDetail,
-  WorkConversationProps,
-  WorkIdentity,
-  WorkPaneMessage,
+import {
+  mergeLiveToolResult,
+  upsertLiveToolStart,
+  type LiveToolCall,
+  type WorkConversationDetail,
+  type WorkConversationProps,
+  type WorkIdentity,
+  type WorkPaneMessage,
 } from "@/components/work-conversation";
 import {
   fetchChatHistory,
@@ -95,6 +98,8 @@ interface Live {
   history: WorkConversationProps["history"];
   historyError: string;
   phase: string;
+  thinking: string;
+  liveTools: LiveToolCall[];
   notice: string;
   replying: boolean;
   canSteer: boolean;
@@ -450,6 +455,15 @@ function foldLive(records: WorkFeedRecord[], keys: Map<string, string>, kind: st
   keys: Map<string, string>;
   stopped: boolean;
 } {
+  if (kind === "agent.tool.start") {
+    if (!isRecord(payload) || !isString(payload.tool_use_id) || payload.tool_use_id === "") {
+      return { records, keys, stopped: false };
+    }
+    const name = isString(payload.name) && payload.name.trim() ? payload.name.trim() : "tool";
+    const next = records.slice();
+    upsertTool(next, { tool_use_id: payload.tool_use_id, name, args: "", result: "", is_error: false });
+    return { records: next, keys, stopped: false };
+  }
   if (kind === "agent.tool") {
     const tool = asTool(payload);
     if (!tool) return addBad(records, keys, payload);
@@ -590,6 +604,8 @@ function blank(taskId: string, cached?: { messages: WorkPaneMessage[]; messagesL
     history: cached?.messagesLoaded ? (messages.length ? "ready" : "empty") : "loading",
     historyError: "",
     phase: "",
+    thinking: "",
+    liveTools: [],
     notice: "",
     replying: false,
     canSteer: false,
@@ -740,7 +756,7 @@ export function useWorkTaskConversation({
     const handleEvent = (event: SSEEvent) => {
       if (!isActive()) return;
       delayMs = THREAD_RETRY_INITIAL_MS;
-      if (event.kind !== "agent.tool" && event.kind !== "task.event") return;
+      if (event.kind !== "agent.tool" && event.kind !== "agent.tool.start" && event.kind !== "task.event") return;
       if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") {
         turnStopped.current = true;
         sending.current = false;
@@ -751,9 +767,15 @@ export function useWorkTaskConversation({
         if (current.taskId !== taskId) return current;
         const folded = foldLive(current.records, current.eventKeys, event.kind, event.payload);
         const ended = folded.stopped && !sending.current;
+        const liveTools = event.kind === "agent.tool.start"
+          ? upsertLiveToolStart(current.liveTools, event.payload)
+          : event.kind === "agent.tool"
+            ? mergeLiveToolResult(current.liveTools, event.payload)
+            : current.liveTools;
         return {
           ...current,
           records: folded.records,
+          liveTools,
           eventKeys: folded.keys,
           messages: folded.stopped ? withStopped(current.messages) : current.messages,
           replying: ended ? false : current.replying,
@@ -841,17 +863,28 @@ export function useWorkTaskConversation({
   restoreDraftRef.current = restoreDraft;
 
   const applyStream = (current: Live, event: SSEEvent, assistantId: string): Live => {
-    if (event.kind === "agent.tool" || event.kind === "task.event") {
+    if (event.kind === "agent.tool.start" || event.kind === "agent.tool" || event.kind === "task.event") {
       const folded = foldLive(current.records, current.eventKeys, event.kind, event.payload);
+      const liveTools = event.kind === "agent.tool.start"
+        ? upsertLiveToolStart(current.liveTools, event.payload)
+        : event.kind === "agent.tool"
+          ? mergeLiveToolResult(current.liveTools, event.payload)
+          : current.liveTools;
       return {
         ...current,
         records: folded.records,
+        liveTools,
         eventKeys: folded.keys,
         messages: folded.stopped ? withStopped(current.messages) : current.messages,
         replying: folded.stopped ? false : current.replying,
         stopping: folded.stopped ? false : current.stopping,
         notice: folded.stopped && current.notice === STOPPING ? "" : current.notice,
       };
+    }
+    if (event.kind === "answer.thinking") {
+      const delta = String(event.payload.delta ?? event.payload.text ?? "");
+      if (!delta) return current;
+      return { ...current, thinking: current.thinking + delta };
     }
     if (event.kind === "answer.delta") {
       const chunk = String(event.payload.text ?? "");
@@ -893,6 +926,8 @@ export function useWorkTaskConversation({
       history: current.history === "loading" || current.history === "empty" ? "ready" : current.history,
       notice: "",
       phase: "",
+      thinking: "",
+      liveTools: [],
       replying: true,
       canSteer: false,
       messages: [
@@ -1301,6 +1336,8 @@ export function useWorkTaskConversation({
     historyError: view.historyError,
     onRetry: () => setRetry((value) => value + 1),
     phase: view.phase,
+    thinking: view.thinking,
+    liveTools: view.liveTools,
     replying: view.replying,
     draft: shownDraft,
     onDraft: setDraft,

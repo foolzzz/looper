@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AtSign, Download, Eye, FileImage, FileText, Loader2, Paperclip, Trash2, X } from "lucide-react";
+import { AlertCircle, AtSign, Brain, CheckCircle2, ChevronDown, ChevronRight, Download, Eye, FileImage, FileText, Loader2, Paperclip, Trash2, X } from "lucide-react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import type { ComposerMentionItem } from "@/components/composer-autocomplete";
 import { ComposerProfilePill } from "@/components/composer-profile-pill";
@@ -81,6 +81,15 @@ export interface WorkConversationDetail {
   group?: string;
 }
 
+export interface LiveToolCall {
+  tool_use_id: string;
+  name: string;
+  label: string;
+  status: "running" | "completed" | "error";
+  args?: unknown;
+  result?: unknown;
+}
+
 export interface WorkConversationProps {
   identity: WorkIdentity;
   missing?: boolean;
@@ -97,6 +106,8 @@ export interface WorkConversationProps {
   loadingText?: string;
   onRetry?: () => void;
   phase?: string;
+  thinking?: string;
+  liveTools?: LiveToolCall[];
   replying?: boolean;
   draft: string;
   onDraft: (draft: string) => void;
@@ -250,10 +261,91 @@ function fromDb(rows: DbChatMessage[]): WorkPaneMessage[] {
   }));
 }
 
+export function upsertLiveToolStart(tools: LiveToolCall[], payload: Record<string, unknown>): LiveToolCall[] {
+  const id = typeof payload.tool_use_id === "string" ? payload.tool_use_id.trim() : "";
+  if (!id) return tools;
+  const name = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
+  const label = typeof payload.label === "string" && payload.label.trim() ? payload.label.trim() : name;
+  const idx = tools.findIndex((item) => item.tool_use_id === id);
+  if (idx >= 0) {
+    const existing = tools[idx];
+    const next = tools.slice();
+    next[idx] = {
+      ...existing,
+      name: existing.name || name,
+      label: label || existing.label || name,
+    };
+    return next;
+  }
+  return [...tools, { tool_use_id: id, name, label, status: "running" }];
+}
+
+export function mergeLiveToolResult(tools: LiveToolCall[], payload: Record<string, unknown>): LiveToolCall[] {
+  const id = typeof payload.tool_use_id === "string" ? payload.tool_use_id.trim() : "";
+  if (!id) return tools;
+  const name = typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "";
+  const label = typeof payload.label === "string" && payload.label.trim() ? payload.label.trim() : "";
+  const isError = payload.is_error === true;
+  const hasResult = payload.result !== undefined && payload.result !== "";
+  const incomingStatus: LiveToolCall["status"] = isError ? "error" : hasResult ? "completed" : "running";
+  const idx = tools.findIndex((item) => item.tool_use_id === id);
+  if (idx >= 0) {
+    const existing = tools[idx];
+    const next = tools.slice();
+    const status = existing.status !== "running" && incomingStatus === "running" ? existing.status : incomingStatus;
+    next[idx] = {
+      ...existing,
+      name: name || existing.name,
+      label: label || existing.label || name || existing.name,
+      status,
+      args: payload.args !== undefined ? payload.args : existing.args,
+      result: hasResult || isError ? payload.result : existing.result,
+    };
+    return next;
+  }
+  const resolvedName = name || "tool";
+  return [
+    ...tools,
+    {
+      tool_use_id: id,
+      name: resolvedName,
+      label: label || resolvedName,
+      status: incomingStatus,
+      ...(payload.args !== undefined ? { args: payload.args } : {}),
+      ...(hasResult || isError ? { result: payload.result } : {}),
+    },
+  ];
+}
+
+export function thinkingPreviewLine(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function formatToolDetailValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
 /** Fold a turn's stream onto messages. Unknown kinds are not messages. */
-function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): { messages: WorkPaneMessage[]; phase: string } {
+function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): {
+  messages: WorkPaneMessage[];
+  phase: string;
+  thinking: string;
+  liveTools: LiveToolCall[];
+} {
   const next = messages.map((message) => ({ ...message }));
   let phase = "";
+  let thinking = "";
+  let liveTools: LiveToolCall[] = [];
   const streaming = () => {
     let row = [...next].reverse().find((message) => message.role === "assistant" && message.streaming);
     if (!row) {
@@ -266,6 +358,12 @@ function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): { messages
     if (event.kind === "answer.delta") {
       const row = streaming();
       row.content += String(event.payload.text ?? "");
+    } else if (event.kind === "answer.thinking") {
+      thinking += String(event.payload.delta ?? event.payload.text ?? "");
+    } else if (event.kind === "agent.tool.start") {
+      liveTools = upsertLiveToolStart(liveTools, event.payload);
+    } else if (event.kind === "agent.tool") {
+      liveTools = mergeLiveToolResult(liveTools, event.payload);
     } else if (event.kind === "answer.final") {
       const row = streaming();
       const text = String(event.payload.text ?? "");
@@ -277,7 +375,7 @@ function foldStream(messages: WorkPaneMessage[], events: SSEEvent[]): { messages
       phase = String(event.payload.label ?? "");
     }
   }
-  return { messages: next, phase };
+  return { messages: next, phase, thinking, liveTools };
 }
 
 function sendFailure(error: unknown): string {
@@ -340,7 +438,7 @@ function useJumpToLatest(viewport: { current: HTMLDivElement | null }) {
 export function WorkConversation(props: WorkConversationProps) {
   const {
     identity, missing, canSend, refusal, detail, messages, events, history, historyError, loadingText, onRetry,
-    phase, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
+    phase, thinking, liveTools, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable,
   } = props;
   const { locale, tx } = useWorkLocale();
@@ -608,9 +706,35 @@ export function WorkConversation(props: WorkConversationProps) {
   );
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
   const jump = useJumpToLatest(position.viewport);
-  const folded = useMemo(() => (missing ? { messages: [] as WorkPaneMessage[], phase: "" } : foldStream(messages, events ?? [])), [missing, messages, events]);
+  const folded = useMemo(
+    () => (missing ? { messages: [] as WorkPaneMessage[], phase: "", thinking: "", liveTools: [] as LiveToolCall[] } : foldStream(messages, events ?? [])),
+    [missing, messages, events],
+  );
   const shownPhase = phase || folded.phase;
+  const shownThinking = thinking ?? folded.thinking;
+  const shownLiveTools = liveTools ?? folded.liveTools;
   const shown = folded.messages;
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [expandedToolId, setExpandedToolId] = useState<string | null>(null);
+  const prevReplyingRef = useRef(Boolean(replying));
+  useEffect(() => {
+    setThinkingExpanded(false);
+    setExpandedToolId(null);
+  }, [ownerKey]);
+  useEffect(() => {
+    if (prevReplyingRef.current && !replying) {
+      setThinkingExpanded(false);
+    }
+    prevReplyingRef.current = Boolean(replying);
+  }, [replying]);
+  useEffect(() => {
+    if (!shownThinking) setThinkingExpanded(false);
+  }, [shownThinking]);
+  useEffect(() => {
+    if (expandedToolId && !shownLiveTools.some((tool) => tool.tool_use_id === expandedToolId)) {
+      setExpandedToolId(null);
+    }
+  }, [expandedToolId, shownLiveTools]);
   const loaded = history === "ready" || history === "empty";
   const trackArtifacts = Boolean(!missing && (props.onOpenArtifact || props.onArtifactsChange));
   const artifactCollection = useMemo(
@@ -632,7 +756,12 @@ export function WorkConversation(props: WorkConversationProps) {
   const awaitingFirstChunk = Boolean(
     replying && (!streamingAssistant || streamingAssistant.content.trim().length === 0),
   );
-  const optimisticStageLabel = awaitingFirstChunk && !shownPhase
+  const hasThinking = shownThinking.trim().length > 0;
+  const hasLiveTools = shownLiveTools.length > 0;
+  const isThinkingLive = Boolean(replying && hasThinking && awaitingFirstChunk);
+  const thinkingPreview = hasThinking ? thinkingPreviewLine(shownThinking) : "";
+  const expandedTool = expandedToolId ? shownLiveTools.find((tool) => tool.tool_use_id === expandedToolId) ?? null : null;
+  const optimisticStageLabel = awaitingFirstChunk && !shownPhase && !hasThinking && !hasLiveTools
     ? (streamingAssistant ? tx("思考中…", "Thinking…") : tx("连接中…", "Connecting…"))
     : "";
 
@@ -714,6 +843,123 @@ export function WorkConversation(props: WorkConversationProps) {
         <div className="mx-auto w-full max-w-3xl space-y-2">
         {refusal && <p role="status" className="px-1 text-xs text-muted-foreground">{refusal}</p>}
         {shownPhase && <p role="status" data-phase={shownPhase} className="px-1 text-xs text-muted-foreground">{shownPhase}</p>}
+        {hasThinking && (
+          <div
+            data-thinking-strip=""
+            className="overflow-hidden rounded-lg border border-border/60 bg-muted/25 text-xs text-muted-foreground"
+          >
+            <button
+              type="button"
+              data-thinking-toggle=""
+              aria-expanded={thinkingExpanded}
+              onClick={() => setThinkingExpanded((prev) => !prev)}
+              className="flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+            >
+              <Brain
+                className={`h-3.5 w-3.5 shrink-0 ${isThinkingLive ? "text-primary/80 motion-safe:animate-pulse" : "text-muted-foreground"}`}
+                aria-hidden="true"
+              />
+              <span className="shrink-0 font-medium text-foreground/80">
+                {isThinkingLive ? tx("思考中", "Thinking") : tx("思考过程", "Thought")}
+              </span>
+              {!thinkingExpanded && thinkingPreview && (
+                <span
+                  data-thinking-preview=""
+                  className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground/85"
+                >
+                  {thinkingPreview}
+                </span>
+              )}
+              {thinkingExpanded ? (
+                <ChevronDown className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              )}
+            </button>
+            {thinkingExpanded && (
+              <div
+                data-thinking-content=""
+                className="max-h-48 overflow-y-auto border-t border-border/50 px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]"
+              >
+                {shownThinking}
+              </div>
+            )}
+          </div>
+        )}
+        {hasLiveTools && (
+          <div data-live-tools="" className="space-y-1.5 px-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {shownLiveTools.map((tool) => {
+                const isRunning = tool.status === "running";
+                const isError = tool.status === "error";
+                const hasDetails = tool.args !== undefined || tool.result !== undefined;
+                const isExpanded = expandedToolId === tool.tool_use_id;
+                const statusText = isRunning
+                  ? tx("运行中", "Running")
+                  : isError
+                    ? tx("失败", "Failed")
+                    : tx("完成", "Done");
+                return (
+                  <button
+                    key={tool.tool_use_id}
+                    type="button"
+                    data-live-tool={tool.tool_use_id}
+                    data-live-tool-status={tool.status}
+                    aria-expanded={hasDetails ? isExpanded : undefined}
+                    disabled={!hasDetails}
+                    onClick={() => {
+                      if (!hasDetails) return;
+                      setExpandedToolId((prev) => (prev === tool.tool_use_id ? null : tool.tool_use_id));
+                    }}
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default ${
+                      isRunning
+                        ? "border-primary/35 bg-primary/10 text-foreground"
+                        : isError
+                          ? "border-destructive/40 bg-destructive/10 text-destructive"
+                          : "border-border/70 bg-muted/35 text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                    }`}
+                  >
+                    {isRunning ? (
+                      <Loader2 className="h-3 w-3 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
+                    ) : isError ? (
+                      <AlertCircle className="h-3 w-3 shrink-0 text-destructive" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-success" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{tool.label || tool.name}</span>
+                    <span className="sr-only">({statusText})</span>
+                  </button>
+                );
+              })}
+            </div>
+            {expandedTool && (
+              <div
+                data-live-tool-detail={expandedTool.tool_use_id}
+                className="max-h-40 space-y-1.5 overflow-y-auto rounded-lg border border-border/60 bg-card/70 p-2.5 font-mono text-[11px] text-muted-foreground"
+              >
+                <div className="flex items-center justify-between gap-2 text-foreground">
+                  <span className="truncate font-medium">{expandedTool.label || expandedTool.name}</span>
+                  <button
+                    type="button"
+                    aria-label={tx("关闭工具详情", "Close tool details")}
+                    onClick={() => setExpandedToolId(null)}
+                    className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+                {expandedTool.args !== undefined && expandedTool.args !== "" && (
+                  <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{formatToolDetailValue(expandedTool.args)}</pre>
+                )}
+                {expandedTool.result !== undefined && expandedTool.result !== "" && (
+                  <pre className="border-t border-border/50 pt-1.5 whitespace-pre-wrap text-foreground/85 [overflow-wrap:anywhere]">
+                    {formatToolDetailValue(expandedTool.result)}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {optimisticStageLabel && (
           <div role="status" data-optimistic-stage="" className="px-1">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/40 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
@@ -1045,6 +1291,8 @@ export function PlannerWorkConversation({
     history: (missing ? "empty" : cached?.messagesLoaded ? (cached.messages.length ? "ready" : "empty") : "loading") as WorkConversationProps["history"],
     historyError: "",
     phase: "",
+    thinking: "",
+    liveTools: [] as LiveToolCall[],
     notice: "",
     replying: false,
     canSteer: false,
@@ -1056,6 +1304,8 @@ export function PlannerWorkConversation({
       history: missing ? "empty" : cached?.messagesLoaded ? (cached.messages.length ? "ready" : "empty") : "loading",
       historyError: "",
       phase: "",
+      thinking: "",
+      liveTools: [],
       notice: "",
       replying: false,
       canSteer: false,
@@ -1063,7 +1313,7 @@ export function PlannerWorkConversation({
   }
   const liveRef = useRef(live);
   liveRef.current = live.taskId === taskId ? live : {
-    taskId, messages: cached?.messages ?? [], history: "loading" as const, historyError: "", phase: "", notice: "", replying: false, canSteer: false,
+    taskId, messages: cached?.messages ?? [], history: "loading" as const, historyError: "", phase: "", thinking: "", liveTools: [], notice: "", replying: false, canSteer: false,
   };
 
   const [availability, setAvailability] = useState({ canSend: false, reason: missing ? "" : CHECKING });
@@ -1171,6 +1421,8 @@ export function PlannerWorkConversation({
       history: current.history === "loading" ? "ready" : current.history === "empty" ? "ready" : current.history,
       notice: "",
       phase: "",
+      thinking: "",
+      liveTools: [],
       replying: true,
       canSteer: false,
       messages: [
@@ -1199,6 +1451,15 @@ export function PlannerWorkConversation({
               ? { ...message, content: message.content + chunk }
               : message),
           }));
+        } else if (event.kind === "answer.thinking") {
+          const delta = String(event.payload.delta ?? event.payload.text ?? "");
+          if (delta) {
+            setLive((current) => ({ ...current, thinking: current.thinking + delta }));
+          }
+        } else if (event.kind === "agent.tool.start") {
+          setLive((current) => ({ ...current, liveTools: upsertLiveToolStart(current.liveTools, event.payload) }));
+        } else if (event.kind === "agent.tool") {
+          setLive((current) => ({ ...current, liveTools: mergeLiveToolResult(current.liveTools, event.payload) }));
         } else if (event.kind === "agent.phase") {
           setLive((current) => ({ ...current, phase: String(event.payload.label ?? "") }));
         } else if (event.kind === "answer.final") {
@@ -1385,6 +1646,8 @@ export function PlannerWorkConversation({
       historyError={view.historyError}
       onRetry={() => setRetry((n) => n + 1)}
       phase={view.phase}
+      thinking={view.thinking}
+      liveTools={view.liveTools}
       replying={view.replying}
       draft={shownDraft}
       onDraft={setDraft}

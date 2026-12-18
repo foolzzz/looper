@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
+  Brain,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -35,12 +36,136 @@ import {
   type SetLiveWorkerReviewResponse,
 } from "@/lib/api-live-workers";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
+import {
+  realtimeHub,
+  type LiveWorkerDeltaEvent,
+  type LiveWorkerStateEvent,
+  type RealtimeHub,
+  type RoomMessageEvent,
+} from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
 import { formatWhen } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
-const POLL_INTERVAL_MS = 2500;
+const DISCONNECTED_FALLBACK_POLL_MS = 10_000;
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+function nextEventSeq(events: LiveWorkerEvent[]): number {
+  let max = 0;
+  for (const ev of events) {
+    if (ev.seq > max) max = ev.seq;
+  }
+  return max + 1;
+}
+
+export function applyLiveWorkerDelta(
+  events: LiveWorkerEvent[],
+  delta: LiveWorkerDeltaEvent,
+): LiveWorkerEvent[] {
+  const ts = typeof delta.ts === "string" && delta.ts ? delta.ts : new Date().toISOString();
+  const meta = delta.meta && typeof delta.meta === "object" ? delta.meta : undefined;
+  const text = typeof delta.text === "string" ? delta.text : "";
+
+  if (delta.kind === "assistant" || delta.kind === "thinking") {
+    const last = events[events.length - 1];
+    if (last && last.kind === delta.kind && last.metadata?.live_stream === true) {
+      const next = events.slice();
+      next[next.length - 1] = {
+        ...last,
+        text: last.text + text,
+        created_at: ts,
+        metadata: { ...last.metadata, ...(meta ?? {}), live_stream: true },
+      };
+      return next;
+    }
+    return [
+      ...events,
+      {
+        seq: nextEventSeq(events),
+        kind: delta.kind,
+        text,
+        created_at: ts,
+        metadata: { ...(meta ?? {}), live_stream: true },
+      },
+    ];
+  }
+
+  if (delta.kind === "tool_start" || delta.kind === "tool_end") {
+    const toolUseId = typeof meta?.tool_use_id === "string" ? meta.tool_use_id : "";
+    const running = delta.kind === "tool_start";
+    const fallbackLabel = typeof meta?.label === "string" && meta.label
+      ? meta.label
+      : typeof meta?.name === "string" && meta.name
+        ? meta.name
+        : "";
+    const resolvedText = text || fallbackLabel;
+    if (toolUseId) {
+      const idx = events.findIndex(
+        (ev) => ev.kind === "tool" && ev.metadata?.tool_use_id === toolUseId,
+      );
+      if (idx >= 0) {
+        const existing = events[idx];
+        const next = events.slice();
+        next[idx] = {
+          ...existing,
+          text: resolvedText || existing.text,
+          created_at: ts,
+          metadata: {
+            ...(existing.metadata ?? {}),
+            ...(meta ?? {}),
+            tool_use_id: toolUseId,
+            running: existing.metadata?.running === false && running ? false : running,
+          },
+        };
+        return next;
+      }
+    }
+    return [
+      ...events,
+      {
+        seq: nextEventSeq(events),
+        kind: "tool",
+        text: resolvedText,
+        created_at: ts,
+        metadata: { ...(meta ?? {}), running },
+      },
+    ];
+  }
+
+  const mappedKind: LiveWorkerEventKind =
+    delta.kind === "steer" || delta.kind === "done" || delta.kind === "error"
+      ? delta.kind
+      : "assistant";
+  return [
+    ...events,
+    {
+      seq: nextEventSeq(events),
+      kind: mappedKind,
+      text,
+      created_at: ts,
+      ...(meta ? { metadata: meta } : {}),
+    },
+  ];
+}
+
+export function applyLiveWorkerState(
+  prev: LiveWorkerDetail,
+  payload: LiveWorkerStateEvent,
+): LiveWorkerDetail {
+  const next: LiveWorkerDetail = payload.worker && typeof payload.worker === "object"
+    ? { ...prev, ...payload.worker, spec: prev.spec }
+    : { ...prev };
+  if (typeof payload.state === "string" && payload.state) {
+    next.state = payload.state as LiveWorkerState;
+  }
+  if (payload.review_verdict !== undefined) {
+    next.review_verdict = payload.review_verdict as LiveWorkerReviewVerdict;
+  }
+  if (typeof payload.ts === "string" && payload.ts) {
+    next.updated_at = payload.ts;
+  }
+  return next;
+}
 
 export function liveWorkerStateLabel(state: LiveWorkerState, locale: Locale = "zh"): string {
   const en = locale === "en";
@@ -171,6 +296,8 @@ function eventKindMeta(
       return { label: en ? "Turn" : "新轮次", variant: "secondary" };
     case "assistant":
       return { label: en ? "Output" : "输出", variant: "outline" };
+    case "thinking":
+      return { label: en ? "Thinking" : "思考", variant: "secondary" };
     case "tool":
       return { label: en ? "Tool" : "工具", variant: "secondary" };
     case "steer":
@@ -413,6 +540,7 @@ export interface LiveWorkerPanelProps {
   onBack?: () => void;
   onWorkerUpdated?: (worker: LiveWorkerSummary) => void;
   onWorkersChanged?: () => void;
+  hub?: RealtimeHub;
   className?: string;
 }
 
@@ -425,6 +553,7 @@ export function LiveWorkerPanel({
   onBack,
   onWorkerUpdated,
   onWorkersChanged,
+  hub = realtimeHub,
   className,
 }: LiveWorkerPanelProps) {
   const { locale, tx } = useWorkLocale();
@@ -503,45 +632,149 @@ export function LiveWorkerPanel({
   }, [worker.dispatch_id, fetchSnapshot]);
 
   const shouldPoll = detail.state === "starting" || detail.state === "working";
+  const shouldPollRef = useRef(shouldPoll);
+  shouldPollRef.current = shouldPoll;
+  const onWorkersChangedRef = useRef(onWorkersChanged);
+  onWorkersChangedRef.current = onWorkersChanged;
 
+  // Direct SSE push for live_worker.delta, live_worker.state, and room.message.
+  // ZERO periodic polling while SSE is open; slow 10s fallback ONLY when SSE is disconnected.
   useEffect(() => {
-    if (!shouldPoll) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlight: AbortController | null = null;
 
-    const schedule = () => {
-      clearTimeout(timer);
-      if (cancelled || document.visibilityState === "hidden") return;
-      timer = setTimeout(async () => {
-        if (cancelled || document.visibilityState === "hidden") return;
+    const clearFallback = () => {
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
+
+    const scheduleFallback = () => {
+      clearFallback();
+      if (
+        cancelled
+        || !shouldPollRef.current
+        || hub.getState() === "open"
+        || document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      fallbackTimer = setTimeout(async () => {
+        fallbackTimer = undefined;
+        if (cancelled || !shouldPollRef.current || hub.getState() === "open" || document.visibilityState === "hidden") {
+          return;
+        }
         inFlight = new AbortController();
         const latest = await fetchSnapshot(inFlight.signal, false);
         inFlight = null;
         if (cancelled) return;
-        if (latest && (latest.state === "starting" || latest.state === "working")) {
-          schedule();
+        if (latest && (latest.state === "starting" || latest.state === "working") && hub.getState() !== "open") {
+          scheduleFallback();
         }
-      }, POLL_INTERVAL_MS);
+      }, DISCONNECTED_FALLBACK_POLL_MS);
     };
+
+    const unsubTopics = hub.subscribe(
+      ["live_worker.delta", "live_worker.state", "room.message"],
+      (topic, data) => {
+        if (cancelled) return;
+        if (topic === "live_worker.delta") {
+          if (data.dispatch_id !== worker.dispatch_id) return;
+          setEvents((prev) => applyLiveWorkerDelta(prev, data as unknown as LiveWorkerDeltaEvent));
+          return;
+        }
+        if (topic === "live_worker.state") {
+          if (data.dispatch_id !== worker.dispatch_id) return;
+          setDetail((prev) => {
+            const next = applyLiveWorkerState(prev, data as unknown as LiveWorkerStateEvent);
+            onWorkerUpdatedRef.current?.(next);
+            return next;
+          });
+          if (typeof data.review_enabled === "boolean") {
+            onWorkersChangedRef.current?.();
+          }
+          return;
+        }
+        if (topic === "room.message") {
+          const ev = data as unknown as RoomMessageEvent;
+          if (ev.task_id !== taskId) return;
+          const numericId = typeof ev.message_id === "number" ? ev.message_id : Number(ev.message_id);
+          const body = typeof ev.body === "string"
+            ? ev.body
+            : typeof ev.message?.body === "string"
+              ? ev.message.body
+              : "";
+          const sender = typeof ev.sender === "string" && ev.sender
+            ? ev.sender
+            : typeof ev.message?.from === "string"
+              ? ev.message.from
+              : "";
+          if (Number.isFinite(numericId) && numericId > 0 && body && sender) {
+            setRoomMessages((prev) => {
+              if (prev.some((m) => m.id === numericId)) return prev;
+              return [
+                ...prev,
+                {
+                  id: numericId,
+                  sender_seat: sender,
+                  kind: typeof ev.kind === "string" ? ev.kind : ev.message?.kind ?? "info",
+                  body,
+                  created_at: typeof ev.ts === "string" ? ev.ts : ev.message?.at ?? new Date().toISOString(),
+                },
+              ];
+            });
+          }
+        }
+      },
+    );
+
+    let sawDisconnect = hub.getState() === "disconnected";
+
+    const unsubResync = hub.onResync(() => {
+      if (!cancelled) void fetchSnapshot(undefined, false);
+    });
+
+    const unsubConn = hub.onConnectionChange((nextState, prevState) => {
+      if (cancelled) return;
+      if (nextState === "open") {
+        clearFallback();
+        if (sawDisconnect || prevState === "disconnected") {
+          sawDisconnect = false;
+          void fetchSnapshot(undefined, false);
+        }
+        return;
+      }
+      if (nextState === "disconnected") {
+        sawDisconnect = true;
+      }
+      scheduleFallback();
+    });
 
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        clearTimeout(timer);
-      } else {
-        schedule();
+        clearFallback();
+      } else if (hub.getState() !== "open") {
+        scheduleFallback();
       }
     };
 
     document.addEventListener("visibilitychange", onVisibility);
-    schedule();
+    if (hub.getState() !== "open") {
+      scheduleFallback();
+    }
+
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      clearFallback();
       inFlight?.abort();
+      unsubTopics();
+      unsubResync();
+      unsubConn();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [worker.dispatch_id, shouldPoll, fetchSnapshot]);
+  }, [worker.dispatch_id, taskId, shouldPoll, hub, fetchSnapshot]);
 
   const canRelease =
     detail.state === "starting" || detail.state === "working" || detail.state === "idle";
@@ -1017,7 +1250,14 @@ export function LiveWorkerPanel({
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5">
                         {ev.kind === "tool" && (
-                          <Wrench className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                          ev.metadata?.running === true ? (
+                            <Loader2 className="h-3 w-3 text-primary motion-safe:animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Wrench className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                          )
+                        )}
+                        {ev.kind === "thinking" && (
+                          <Brain className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
                         )}
                         <Badge variant={meta.variant} className="h-4 px-1.5 text-[10px]">
                           {meta.label}
@@ -1027,9 +1267,20 @@ export function LiveWorkerPanel({
                         {formatClock(ev.created_at, locale)}
                       </span>
                     </div>
-                    <p className="whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
-                      {ev.text}
-                    </p>
+                    {ev.kind === "thinking" ? (
+                      <details className="text-muted-foreground">
+                        <summary className="cursor-pointer truncate font-mono text-[11px] hover:text-foreground">
+                          {ev.text.split(/\r?\n/).filter((line) => line.trim()).slice(-1)[0] || ev.text}
+                        </summary>
+                        <p className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] [overflow-wrap:anywhere]">
+                          {ev.text}
+                        </p>
+                      </details>
+                    ) : (
+                      <p className="whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
+                        {ev.text}
+                      </p>
+                    )}
                   </li>
                 );
               })}

@@ -66,6 +66,67 @@ export function mergeRoom(prev: RoomView | null, next: RoomView, appended: boole
   return { ...next, messages: [...earlier, ...added], more: prev.more };
 }
 
+/** Extract a complete RoomMessage from a `room.message` SSE payload if present. */
+export function extractPushedRoomMessage(data: Record<string, unknown>): RoomMessage | null {
+  const candidate = data.message;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const raw = candidate as Record<string, unknown>;
+  const id = typeof raw.id === "number" ? raw.id : Number(raw.id);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (typeof raw.from !== "string" || typeof raw.body !== "string" || typeof raw.kind !== "string") return null;
+  const to = raw.to === "all"
+    ? "all"
+    : Array.isArray(raw.to) && raw.to.every((item) => typeof item === "string")
+      ? (raw.to as string[])
+      : null;
+  if (!to) return null;
+  return {
+    id,
+    from: raw.from,
+    to,
+    kind: raw.kind as RoomMessageKind,
+    body: raw.body,
+    at: typeof raw.at === "string" ? raw.at : typeof data.ts === "string" ? data.ts : new Date().toISOString(),
+    cc_planner: raw.cc_planner === true,
+    answered: raw.answered === true,
+    ...(typeof raw.reply_to === "number" ? { reply_to: raw.reply_to } : {}),
+    ...(typeof raw.via === "string" ? { via: raw.via as RoomMessage["via"] } : {}),
+    ...(typeof raw.reason === "string" ? { reason: raw.reason as RoomMessage["reason"] } : {}),
+    ...(Array.isArray(raw.files) ? { files: raw.files.filter((f): f is string => typeof f === "string") } : {}),
+    ...(Array.isArray(raw.commits) ? { commits: raw.commits.filter((c): c is string => typeof c === "string") } : {}),
+  };
+}
+
+/** Directly append a pushed RoomMessage into the current RoomView without an extra HTTP fetch. */
+export function appendPushedRoomMessage(prev: RoomView | null, msg: RoomMessage): RoomView | null {
+  if (!prev) return prev;
+  if (prev.messages.some((m) => m.id === msg.id)) return prev;
+  let answeredOne = false;
+  const earlier = msg.kind === "answer" && msg.reply_to != null
+    ? prev.messages.map((m) => {
+        if (m.kind === "question" && m.id === msg.reply_to && !m.answered) {
+          answeredOne = true;
+          return { ...m, answered: true };
+        }
+        return m;
+      })
+    : prev.messages;
+  const nextByKind = { ...prev.counts.by_kind, [msg.kind]: (prev.counts.by_kind[msg.kind] ?? 0) + 1 };
+  const addedQuestion = msg.kind === "question" ? 1 : 0;
+  const addedUnanswered = msg.kind === "question" && !msg.answered ? 1 : 0;
+  return {
+    ...prev,
+    messages: [...earlier, msg],
+    counts: {
+      ...prev.counts,
+      messages: prev.counts.messages + 1,
+      by_kind: nextByKind,
+      questions: prev.counts.questions + addedQuestion,
+      unanswered: Math.max(0, prev.counts.unanswered + addedUnanswered - (answeredOne ? 1 : 0)),
+    },
+  };
+}
+
 export type RoomFilter = "all" | "interface" | "unanswered";
 
 /** The filter an address names; anything else is all. */

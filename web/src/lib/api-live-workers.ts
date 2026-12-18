@@ -13,6 +13,7 @@ export type LiveWorkerCoordinatorMode = "employee" | "planner";
 export type LiveWorkerEventKind =
   | "turn_start"
   | "assistant"
+  | "thinking"
   | "tool"
   | "steer"
   | "interrupt"

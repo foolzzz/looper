@@ -32,11 +32,13 @@ import {
   type RoomView,
   type TaskDetail,
 } from "@/lib/api";
-import { startPolling } from "@/lib/polling";
+import { realtimeHub, type RealtimeHub } from "@/lib/realtime-hub";
 import {
   PRESENCE_LABELS,
   ROOM_KIND_LABELS,
+  appendPushedRoomMessage,
   audienceText,
+  extractPushedRoomMessage,
   filterMessages,
   mergeRoom,
   type RoomFilter,
@@ -44,7 +46,7 @@ import {
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 
-const ROOM_POLL_MS = 3000;
+const ROOM_FALLBACK_POLL_MS = 10_000;
 
 const PRESENCE_UI: Record<RoomPresence, { icon: LucideIcon; tone: string }> = {
   online: { icon: CircleDot, tone: "text-success" },
@@ -88,9 +90,11 @@ interface TopologyPill {
 export function WorkRoomPanel({
   taskId,
   task,
+  hub = realtimeHub,
 }: {
   taskId: string;
   task: Pick<TaskDetail, "status"> & Partial<Pick<TaskDetail, "group" | "roles">>;
+  hub?: RealtimeHub;
 }) {
   const active = task.group
     ? isActiveTask({ group: task.group })
@@ -126,31 +130,109 @@ export function WorkRoomPanel({
     setSendError("");
     let stopped = false;
     let busy = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+
+    const clearFallback = () => {
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
 
     const run = async (signal?: AbortSignal) => {
-      if (busy) return;
+      if (busy || stopped) return;
       busy = true;
+      clearFallback();
       try {
-        await loadRoom(signal);
+        await loadRoom(signal ?? controller.signal);
       } catch (err) {
-        if (!stopped && !signal?.aborted) setError(errorText(err));
+        if (!stopped && !(signal ?? controller.signal).aborted) setError(errorText(err));
       } finally {
         busy = false;
+        if (!stopped && active && hub.getState() !== "open" && document.visibilityState !== "hidden") {
+          scheduleFallback();
+        }
       }
+    };
+
+    const scheduleDebounced = () => {
+      if (stopped) return;
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        void run();
+      }, 80);
+    };
+
+    const scheduleFallback = () => {
+      clearFallback();
+      if (stopped || !active || busy || hub.getState() === "open" || document.visibilityState === "hidden") return;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = undefined;
+        void run();
+      }, ROOM_FALLBACK_POLL_MS);
     };
 
     if (!active) {
       void run();
-      return () => { stopped = true; };
+      return () => {
+        stopped = true;
+        controller.abort();
+      };
     }
-    const stop = startPolling(async (signal) => {
-      await run(signal);
-    }, ROOM_POLL_MS);
+
+    const unsubRoom = hub.subscribe(["room.message"], (_topic, data) => {
+      if (stopped || data.task_id !== taskId) return;
+      const pushed = extractPushedRoomMessage(data);
+      if (pushed) {
+        lastIdRef.current = Math.max(lastIdRef.current, pushed.id);
+        setView((prev) => appendPushedRoomMessage(prev, pushed));
+        return;
+      }
+      scheduleDebounced();
+    });
+
+    let sawDisconnect = hub.getState() === "disconnected";
+
+    const unsubResync = hub.onResync(() => {
+      if (!stopped) scheduleDebounced();
+    });
+
+    const unsubConn = hub.onConnectionChange((nextState, prevState) => {
+      if (stopped) return;
+      if (nextState === "open") {
+        clearFallback();
+        if (sawDisconnect || prevState === "disconnected") {
+          sawDisconnect = false;
+          scheduleDebounced();
+        }
+        return;
+      }
+      if (nextState === "disconnected") sawDisconnect = true;
+      scheduleFallback();
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") clearFallback();
+      else if (hub.getState() !== "open") void run();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    void run();
+
     return () => {
       stopped = true;
-      stop();
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      clearFallback();
+      unsubRoom();
+      unsubResync();
+      unsubConn();
+      document.removeEventListener("visibilitychange", onVisibility);
+      controller.abort();
     };
-  }, [taskId, active, refreshTick, loadRoom]);
+  }, [taskId, active, refreshTick, loadRoom, hub]);
 
   const topologyPills = useMemo<TopologyPill[]>(() => {
     const pills: TopologyPill[] = [
