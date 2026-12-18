@@ -27,6 +27,7 @@ import { ContextUsagePanel } from "@/components/context-usage";
 import { LlmRequestExport } from "@/components/llm-request-export";
 import { cacheHit, formatHit, cacheHitTitle, CACHE_HIT_TITLE } from "@/lib/cache-hit";
 import { resolveLocale, useLocale, type Locale } from "@/lib/i18n";
+import { startRealtimeTopic } from "@/lib/polling";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { cn, formatBytes } from "@/lib/utils";
 import { compactionChange, formatTokens, formatUsd, runCostLabel } from "@/lib/usage";
@@ -436,8 +437,13 @@ function ModelRequests({ record }: { record: RunRecord }) {
       finally { pending = false; if (!controller.signal.aborted) setLoading(false); }
     };
     void load();
-    const timer = record.status === "running" ? setInterval(() => void load(), POLL_MS) : undefined;
-    return () => { controller.abort(); clearInterval(timer); };
+    const stop = record.status === "running"
+      ? startRealtimeTopic(["task.changed", "task.activity", "system.changed"], () => load(), {
+          immediate: false,
+          fallbackPollMs: POLL_MS,
+        })
+      : undefined;
+    return () => { controller.abort(); stop?.(); };
   }, [record.id, record.status, state, attempt]);
   if (!state) return null;
   if (state === "skipped" || state === "bypassed") {
@@ -1337,15 +1343,14 @@ function ClaudeRunCard({ initial, defaultOpen }: { initial: RunRecord; defaultOp
     return () => clearInterval(timer);
   }, [record.status]);
 
-  // Full records and events are fetched only while expanded; the page polls summaries.
+  // Full records and events are fetched only while expanded; updates arrive via SSE (fallback poll only when disconnected).
   useEffect(() => {
     if (record.status !== "running" || !open || details !== "loaded") return;
-    const timer = setInterval(async () => {
+    return startRealtimeTopic(["task.changed", "task.activity", "system.changed"], async () => {
       const latest = await fetchLlmRecord(initial.id).catch(() => null);
       if (latest) setRecord(latest);
       if (open) await load();
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    }, { immediate: false, fallbackPollMs: POLL_MS });
   }, [record.status, open, details, load, initial.id]);
 
   const started = new Date(record.created_at).getTime();
@@ -1490,12 +1495,12 @@ function RoleHistory({ role }: { role: HistoryRole | null }) {
   useEffect(() => {
     if (!role || !hasRunning) return;
     let active = true;
-    const timer = setInterval(() => {
+    const stop = startRealtimeTopic(["task.changed", "task.activity", "system.changed"], () =>
       fetchLlmRecords({ role, limit: ROLE_RUN_LIMIT })
         .then((next) => { if (active) setRuns(next); })
-        .catch(() => {});
-    }, POLL_MS);
-    return () => { active = false; clearInterval(timer); };
+        .catch(() => {}),
+    { immediate: false, fallbackPollMs: POLL_MS });
+    return () => { active = false; stop(); };
   }, [role, hasRunning]);
 
   return (
@@ -1584,12 +1589,12 @@ function OneAgentHistory({ agentId, routeTaskId }: { agentId: string; routeTaskI
   useEffect(() => {
     if (!hasRunning) return;
     let active = true;
-    const timer = setInterval(() => {
+    const stop = startRealtimeTopic(["task.changed", "task.activity", "system.changed"], () =>
       fetchLlmRecords({ agent_id: agentId, limit: 50 })
         .then((next) => { if (active) setRuns(next); })
-        .catch(() => {});
-    }, POLL_MS);
-    return () => { active = false; clearInterval(timer); };
+        .catch(() => {}),
+    { immediate: false, fallbackPollMs: POLL_MS });
+    return () => { active = false; stop(); };
   }, [agentId, hasRunning]);
 
   useEffect(() => {

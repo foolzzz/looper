@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { txStatic, useLocale, type Locale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { fetchStatusCard, isStatusCardOff, type StatusManager, type StatusSection, type StatusSession,
   type StatusSnapshot } from "@/lib/status-card";
 import { cn } from "@/lib/utils";
@@ -161,7 +161,7 @@ export function StatusCard() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["system.changed", "task.changed", "gate.changed", "schedule.changed"], async (signal) => {
       try {
         const next = await fetchStatusCard(signal);
         if (signal.aborted) return;
@@ -172,7 +172,7 @@ export function StatusCard() {
         if (isStatusCardOff(e)) { setSnapshot(null); setError(""); return true; }
         setError(e instanceof Error ? e.message : String(e));
       }
-    }, REFRESH_MS);
+    }, { fallbackPollMs: REFRESH_MS });
   }, []);
 
   if (!snapshot && !error) return null;

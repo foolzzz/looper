@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useLocale } from "@/lib/i18n";
 import { fetchMetricsAlerts, updateMetricsAlerts, type MetricsAlertsSettings } from "@/lib/metrics-alerts";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import type { V1PendingConfirmation } from "@/lib/v1";
 
@@ -16,14 +16,14 @@ export function MetricsAlertsControl() {
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<{ enabled: boolean; confirmation: V1PendingConfirmation } | null>(null);
 
-  useEffect(() => startPolling(async (signal) => {
+  useEffect(() => startRealtimeTopic(["system.changed", "attention.changed"], async (signal) => {
     try {
       const answer = await fetchMetricsAlerts(signal);
       if (!signal.aborted) { setSettings(answer); setError(""); }
     } catch (err) {
       if (!signal.aborted) setError(errorText(err));
     }
-  }, 60_000), [attempt]);
+  }, { fallbackPollMs: 60_000 }), [attempt]);
 
   const save = async (enabled: boolean, confirmation?: V1PendingConfirmation) => {
     setSaving(true); setError("");

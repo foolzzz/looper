@@ -7,6 +7,7 @@ import { DeleteSchedule, LastRun, NoticeText, RunHistory, ScheduleTime, usageWin
 import { fetchSchedule, runSchedule, updateSchedule, type ScheduleInfo, type TaskRole } from "@/lib/api";
 import { channelLabel } from "@/lib/chat-channels";
 import { useLocale } from "@/lib/i18n";
+import { startRealtimeTopic } from "@/lib/polling";
 import { roleLabel } from "@/lib/runtime-catalog";
 import { scheduleNotifyOptions, TASK_LIMIT_ROLES, runNotice, useNotices } from "@/lib/schedules";
 import { errorText } from "@/lib/use-action";
@@ -63,9 +64,9 @@ export function ScheduleDetail({ scheduleId, onDeleted }: { scheduleId: string; 
   }, [scheduleId]);
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startRealtimeTopic(["schedule.changed", "task.changed"], () => {
+      load();
+    }, { fallbackPollMs: REFRESH_MS });
   }, [load]);
 
   const put = (next: ScheduleInfo) => {

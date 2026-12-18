@@ -5,6 +5,7 @@ import { Switch } from "@/components/ui/switch";
 import { clearProviderLimits, fetchAdmissionSettings, fetchProviderLimits, updateAdmissionSettings,
   type ProviderAdmissionStatus } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
+import { startRealtimeTopic } from "@/lib/polling";
 import type { V1PendingConfirmation } from "@/lib/v1";
 
 function Confirmation({ pending, busy, label, confirm, cancel }: {
@@ -63,12 +64,17 @@ export function ProviderAdmission({ providerId, enabled }: { providerId: string;
   const [pending, setPending] = useState<V1PendingConfirmation | null>(null);
   useEffect(() => {
     if (!enabled) { setStatus(null); setError(""); return; }
-    const controller = new AbortController();
-    fetchProviderLimits(providerId, controller.signal).then((result) => {
-      if (!controller.signal.aborted) { setStatus(result.providers.find((provider) => provider.provider_id === providerId)?.admission ?? null); setError(""); }
-    }).catch((err) => { if (!controller.signal.aborted) setError(errorText(err)); });
-    const timer = window.setInterval(() => setAttempt((value) => value + 1), 30_000);
-    return () => { controller.abort(); window.clearInterval(timer); };
+    return startRealtimeTopic(["system.changed"], async (signal) => {
+      try {
+        const result = await fetchProviderLimits(providerId, signal);
+        if (!signal.aborted) {
+          setStatus(result.providers.find((provider) => provider.provider_id === providerId)?.admission ?? null);
+          setError("");
+        }
+      } catch (err) {
+        if (!signal.aborted) setError(errorText(err));
+      }
+    }, { fallbackPollMs: 30_000 });
   }, [providerId, enabled, attempt]);
   const clear = async (confirmation?: V1PendingConfirmation) => {
     setBusy(true); setError("");

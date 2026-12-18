@@ -2,9 +2,18 @@ import { useEffect, useState } from "react";
 import { BellRing } from "lucide-react";
 import { attentionSettingsGet, fetchAttention } from "@/lib/api-attention";
 import { useWorkLocale } from "@/lib/i18n";
+import { startRealtimeTopic } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 
-const POLL_INTERVAL_MS = 30_000;
+const FALLBACK_POLL_INTERVAL_MS = 30_000;
+const ATTENTION_TOPICS = [
+  "attention.changed",
+  "gate.changed",
+  "task.changed",
+  "schedule.changed",
+  "intent.changed",
+  "ledger.changed",
+] as const;
 
 interface GlobalAttentionPillProps {
   collapsed?: boolean;
@@ -20,37 +29,39 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
     let live = true;
     let activeController: AbortController | null = null;
 
-    const load = () => {
+    const load = (externalSignal?: AbortSignal) => {
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
-      attentionSettingsGet(controller.signal)
+      const signal = externalSignal ?? controller.signal;
+      return attentionSettingsGet(signal)
         .then((settings) => {
-          if (!live || controller.signal.aborted) return;
+          if (!live || signal.aborted) return;
           if (!settings?.enabled) {
             setTotal(0);
             return;
           }
-          return fetchAttention(controller.signal).then((summary) => {
-            if (live && !controller.signal.aborted) {
+          return fetchAttention(signal).then((summary) => {
+            if (live && !signal.aborted) {
               setTotal(Math.max(0, Number(summary?.total) || 0));
             }
           });
         })
         .catch(() => {
-          if (live && !controller.signal.aborted) setTotal(0);
+          if (live && !signal.aborted) setTotal(0);
         });
     };
 
-    load();
-    const timer = window.setInterval(load, POLL_INTERVAL_MS);
-    const onRefresh = () => load();
+    const stop = startRealtimeTopic(ATTENTION_TOPICS, (signal) => load(signal), {
+      fallbackPollMs: FALLBACK_POLL_INTERVAL_MS,
+    });
+    const onRefresh = () => { void load(); };
     window.addEventListener("looper:attention-changed", onRefresh);
     window.addEventListener("looper:gates-changed", onRefresh);
     return () => {
       live = false;
       activeController?.abort();
-      window.clearInterval(timer);
+      stop();
       window.removeEventListener("looper:attention-changed", onRefresh);
       window.removeEventListener("looper:gates-changed", onRefresh);
     };

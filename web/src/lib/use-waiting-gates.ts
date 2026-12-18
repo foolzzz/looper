@@ -1,4 +1,4 @@
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { createContext, createElement, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchGates, GATES_CHANGED_EVENT } from "@/lib/api";
 
@@ -31,7 +31,7 @@ export function WaitingGatesProvider({ children }: { children: ReactNode }) {
           // Unknown stays unknown: no badge rather than a wrong 0.
         });
     };
-    const stop = startPolling(reload, REFRESH_MS);
+    const stop = startRealtimeTopic(["gate.changed", "task.changed"], reload, { fallbackPollMs: REFRESH_MS });
     window.addEventListener(GATES_CHANGED_EVENT, reload);
     return () => {
       alive = false;

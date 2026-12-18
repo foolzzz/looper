@@ -65,7 +65,7 @@ import { downloadResultMarkdown, fileDeliveryDegradationText, fullResultMarkdown
 import { TabStrip } from "@/components/tab-strip";
 import { GATE_STATES, GATE_TURNS, gateAnchor, gateLook, gateTurn, stepAnchor } from "@/lib/gates";
 import { useEventWindow } from "@/lib/use-event-window";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useTaskRuns } from "@/lib/use-task-runs";
 import { type NodeCard, type TaskRuns, gateCard, waitCard, nodeCardId, plannerCard, resultCard, stepCard, stepSpan } from "@/lib/node-cards";
 import { FIT_PADDING, conditionNodes, conditionState, dependencyEdges, fitMinZoom, shownSteps, stepColumns, stepLevels, storeHideSkipped, storedHideSkipped } from "@/lib/pipeline-layout";
@@ -2091,7 +2091,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
 
   useEffect(() => {
     let stopped = false;
-    const stop = startPolling(async (signal) => {
+    const stop = startRealtimeTopic(["task.changed", "gate.changed", "task.activity"], async (signal) => {
       const request = restart.current;
       try {
         const t = await fetchTaskDetail(taskId, signal);
@@ -2123,7 +2123,10 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
       } catch (e) {
         if (!stopped) setError(e instanceof Error ? e.message : String(e));
       }
-    }, 2000);
+    }, {
+      fallbackPollMs: 2000,
+      filter: (_topic, data) => !data.task_id || data.task_id === taskId,
+    });
     return () => { stopped = true; stop(); };
   }, [taskId, runs]);
 

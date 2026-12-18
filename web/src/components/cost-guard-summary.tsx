@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchCostGuard, fetchCostHolds, type CostGuardCounter, type CostGuardView, type CostHold } from "@/lib/api-cost-guard";
 import { txStatic, useLocale, type Locale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { SessionEndedError } from "@/lib/session";
 import { V1Error } from "@/lib/v1";
 import { cn } from "@/lib/utils";
@@ -89,7 +89,7 @@ export function CostGuardSummary() {
   const [holdsFailed, setHoldsFailed] = useState(false);
   const [holdsSettled, setHoldsSettled] = useState(false);
 
-  useEffect(() => startPolling(async (signal) => {
+  useEffect(() => startRealtimeTopic(["system.changed", "task.changed", "attention.changed"], async (signal) => {
     await Promise.all([
       fetchCostGuard(signal).then(
         (next) => {
@@ -111,7 +111,7 @@ export function CostGuardSummary() {
         (error: unknown) => { if (!stopped(signal, error)) { setHoldsSettled(true); setHoldsFailed(true); } },
       ),
     ]);
-  }, 5000), []);
+  }, { fallbackPollMs: 5000 }), []);
 
   const showHeadroom = Boolean(view && !view.problem && view.mode !== "off");
   const lines = showHeadroom && view ? guardLines(view, stale, locale) : [];

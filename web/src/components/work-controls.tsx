@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { deleteTask, startReadyTask, startTask, stopTask, type TaskDetail } from "@/lib/api";
 import { useWorkLocale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { callV1, V1Error } from "@/lib/v1";
 import { isMissingOperation } from "@/lib/work";
@@ -96,7 +96,10 @@ function Controls({ task, onRefresh, onResult, onDeleted, disabled }: Props) {
     const pending = request.current;
     if (result.phase !== "accepted" || !pending) return;
     // The page owns detail/cache updates; this bounded observer only requests that shared refresh.
-    return startPolling(() => read(pending), 2000);
+    return startRealtimeTopic(["task.changed", "task.activity"], () => read(pending), {
+      fallbackPollMs: 2000,
+      filter: (_topic, data) => !data.task_id || data.task_id === task.task_id,
+    });
   }, [result.phase]);
 
   const run = async (action: Action) => {

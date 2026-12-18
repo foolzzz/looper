@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { startRealtimeTopic } from "@/lib/polling";
 import {
   EDIT_BOX,
   EditDelete,
@@ -870,8 +871,10 @@ export function ManagersSection() {
   const anyPending = !!managers?.some((m) => m.state.sync === "pending");
   useEffect(() => {
     if (!anyPending) return;
-    const timer = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(timer);
+    return startRealtimeTopic(["system.changed"], () => load(), {
+      immediate: false,
+      fallbackPollMs: POLL_MS,
+    });
   }, [anyPending, load]);
 
   if (!managers) {

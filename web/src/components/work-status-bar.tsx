@@ -27,7 +27,7 @@ import {
   type ProviderPoolWindow,
 } from "@/lib/api";
 import { applyLocale, useWorkLocale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
 
@@ -227,7 +227,7 @@ export function WorkStatusBar() {
 
   useEffect(() => {
     aliveRef.current = true;
-    const stop = startPolling(async (signal) => {
+    const stop = startRealtimeTopic(["system.changed"], async (signal) => {
       try {
         const list = await fetchProviderPoolAccounts(undefined, signal);
         if (aliveRef.current && !signal.aborted && Array.isArray(list)) {
@@ -236,7 +236,7 @@ export function WorkStatusBar() {
       } catch {
         // Silently degrade when pool is empty, unauthenticated, or endpoint is unavailable.
       }
-    }, POOL_POLL_INTERVAL_MS);
+    }, { fallbackPollMs: POOL_POLL_INTERVAL_MS });
 
     return () => {
       aliveRef.current = false;

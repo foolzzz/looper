@@ -1,16 +1,16 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { PauseCircle } from "lucide-react";
 import { fetchStatus, type SystemStatus } from "@/lib/api";
-import { startPolling } from "@/lib/polling";
+import { useRealtimeTopic } from "@/lib/polling";
 
 /** Keep the last observed state visible while the server is restarting. */
 export function DrainBanner() {
   const [drain, setDrain] = useState<SystemStatus["drain"]>();
 
-  useEffect(() => startPolling(async (signal) => {
+  useRealtimeTopic(["system.changed"], async (signal) => {
     const status = await fetchStatus(signal);
     if (!signal.aborted) setDrain(status.drain);
-  }, 3000), []);
+  }, { fallbackPollMs: 3000 });
 
   if (drain?.phase !== "draining" && drain?.phase !== "drained") return null;
   const activeRuns = drain.waiting?.runs?.length ?? 0;

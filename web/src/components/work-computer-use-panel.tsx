@@ -27,6 +27,7 @@ import type {
 } from "@/components/desktop-approval-banner";
 import { useWorkLocale } from "@/lib/i18n";
 import { startPolling } from "@/lib/polling";
+import { realtimeHub } from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 import { callV1, V1Error } from "@/lib/v1";
@@ -246,8 +247,18 @@ export function WorkComputerUsePanel({
   useEffect(() => {
     setLoading(true);
     setCapabilityDisabled(false);
-    return startPolling((signal) => fetchSnapshot(signal), pollIntervalMs);
-  }, [fetchSnapshot, pollIntervalMs]);
+    // Legitimate B site: live screenshot frame stream polls continuously,
+    // augmented with immediate frame refresh on matching `task.activity` SSE events.
+    const stopPoll = startPolling((signal) => fetchSnapshot(signal), pollIntervalMs);
+    const unsubActivity = realtimeHub.subscribe(["task.activity"], (_topic, data) => {
+      if (data.task_id && data.task_id !== taskId) return;
+      void fetchSnapshot();
+    });
+    return () => {
+      stopPoll();
+      unsubActivity();
+    };
+  }, [fetchSnapshot, pollIntervalMs, taskId]);
 
   useEffect(() => {
     if (capabilityDisabled || selectedSessionId === null) {

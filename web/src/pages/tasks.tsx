@@ -1,4 +1,4 @@
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
@@ -616,7 +616,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
 
   useEffect(() => {
     if (selectedTaskId) return;
-    return startPolling(async (signal) => { await load(signal); }, 3000);
+    return startRealtimeTopic(["task.changed", "gate.changed"], async (signal) => { await load(signal); }, { fallbackPollMs: 3000 });
   }, [listKey, selectedTaskId]);
 
   const loadMore = () => {

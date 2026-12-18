@@ -30,7 +30,7 @@ import {
 } from "@/lib/api";
 import { gateAnchor, gateLook, gatePostsText, gateWaitsOn, isGateShown, isGateWaiting, sinceText } from "@/lib/gates";
 import { errorText, useAction } from "@/lib/use-action";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 
 /** How often a gate that waits reads its discussion again while its task runs. */
@@ -124,9 +124,12 @@ function useGateThread(taskId: string, step: string, { enabled, follow, signatur
       load();
       return;
     }
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["gate.changed", "task.changed"], async (signal) => {
       await load(signal);
-    }, THREAD_POLL_MS);
+    }, {
+      fallbackPollMs: THREAD_POLL_MS,
+      filter: (_topic, data) => !data.task_id || data.task_id === taskId,
+    });
   }, [load, enabled, follow, signature]);
   const add = (message: GateMessage) =>
     setMessages((current) => (current && !current.some((m) => m.id === message.id) ? [...current, message] : current));

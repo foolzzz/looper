@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, Shrink } from "lucide-react";
 import { fetchAgentUsage, type AgentTurn, type AgentUsage } from "@/lib/api";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { compactionChange as change, formatTokens, formatUsd } from "@/lib/usage";
 
 const POLL_MS = 10_000;
@@ -108,9 +108,9 @@ export function ContextUsagePanel({ agentId }: { agentId: string }) {
           }
         })
         .catch((e) => !stopped && setError(e instanceof Error ? e.message : String(e)));
-    const stop = startPolling(async (signal) => {
+    const stop = startRealtimeTopic(["task.changed", "task.activity", "system.changed"], async (signal) => {
       await load(signal);
-    }, POLL_MS);
+    }, { fallbackPollMs: POLL_MS });
     return () => {
       stopped = true;
       stop();

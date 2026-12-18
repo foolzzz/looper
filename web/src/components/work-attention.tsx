@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -7,7 +7,7 @@ import {
 } from "@/lib/api-attention";
 import { displayText as text, plainName } from "@/lib/attention-display";
 import { sinceText } from "@/lib/gates";
-import { startPolling } from "@/lib/polling";
+import { useRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { isMissingOperation } from "@/lib/work";
 
@@ -217,7 +217,11 @@ export function WorkAttention({ hidden = false }: { hidden?: boolean }) {
     }
   }, []);
 
-  useEffect(() => startPolling((signal) => read(signal), REFRESH_MS), [attempt, read]);
+  useRealtimeTopic(
+    ["attention.changed", "gate.changed", "task.changed", "schedule.changed", "intent.changed", "ledger.changed"],
+    (signal) => read(signal),
+    { fallbackPollMs: REFRESH_MS, deps: [attempt, read] },
+  );
 
   const sections = summary?.sections ?? [];
   const nothing = phase === "ready" && sections.length > 0 && summary?.total === 0
