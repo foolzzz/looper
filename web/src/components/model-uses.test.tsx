@@ -310,8 +310,8 @@ describe("Settings → 模型使用", () => {
 
     const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
     const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
-    expect(MODEL_USE_REGISTRY).toHaveLength(22);
-    expect(switchable).toHaveLength(17);
+    expect(MODEL_USE_REGISTRY).toHaveLength(23);
+    expect(switchable).toHaveLength(18);
     expect(derived).toHaveLength(5);
 
     // Every registry row is rendered exactly once.

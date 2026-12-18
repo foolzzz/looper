@@ -48,6 +48,7 @@ _BUILTIN = {
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
     "advisor": _FABLE, "leads_check": _HAIKU, "chat_router": _HAIKU, "memory_retro": _SONNET,
+    "specialist_memory_distill": _SONNET,
 }
 _NO_TOOLS = frozenset({Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED})
 _REQUIRES = {
@@ -65,6 +66,7 @@ _REQUIRES = {
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
     "leads_check": _NO_TOOLS, "advisor": _NO_TOOLS, "advice_check": _NO_TOOLS,
     "outbound_check": _NO_TOOLS, "memory_draft": _NO_TOOLS, "memory_retro": _NO_TOOLS,
+    "specialist_memory_distill": _NO_TOOLS,
     "chat_router": _NO_TOOLS,
     "gate": frozenset({Requirement.RESIDENT_SESSION}),
 }
@@ -79,7 +81,7 @@ _GROUPS = {
     "processor.intent_recognition": Group.MESSAGE_PROCESSING, "processor.leads_backfill": Group.MESSAGE_PROCESSING,
     "leads_check": Group.MESSAGE_PROCESSING,
     "advisor": Group.PLATFORM_FEATURE, "advice_check": Group.PLATFORM_FEATURE, "outbound_check": Group.REVIEW_ADVICE,
-    "memory_draft": Group.MEMORY, "memory_retro": Group.MEMORY,
+    "memory_draft": Group.MEMORY, "memory_retro": Group.MEMORY, "specialist_memory_distill": Group.MEMORY,
 }
 _FOLLOWS = {
     "manager.background": Follows.MANAGER,
@@ -133,13 +135,13 @@ def _legacy(runtime_type: str, protocols: frozenset | None = None,
 def test_every_agent_type_is_registered_or_listed_as_not_calling_a_model() -> None:
     assert set(DOES_NOT_CALL_MODEL) == set(AgentType) - {use.role for use in REGISTRY}
     assert all(reason.strip() for reason in DOES_NOT_CALL_MODEL.values())
-    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 22
+    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 23
     assert {use.id for use in REGISTRY} == set(_BUILTIN)
     assert [use.id for use in REGISTRY] == [
         "manager", "manager.background", "manager.handoff", "background_model", "chat_router", "planner", "worker",
         "reviewer", "consult", "explorer", "task_manager", "processor.subscription", "processor.extraction",
         "processor.intent_recognition", "processor.leads_backfill", "leads_check", "advisor",
-        "advice_check", "outbound_check", "memory_draft", "memory_retro", "gate"]
+        "advice_check", "outbound_check", "memory_draft", "memory_retro", "specialist_memory_distill", "gate"]
 
 
 def test_layers_are_the_chain_for_the_role() -> None:
@@ -805,7 +807,7 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
 
     async def check() -> None:
         switchable = [use for use in REGISTRY if use.follows is None]
-        assert len(switchable) == 17
+        assert len(switchable) == 18
         for use in switchable:
             saved.clear()
             pinned.clear()
@@ -894,10 +896,10 @@ def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None
     role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
     independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
     derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
-    assert (len(role), len(independent), len(derived)) == (13, 7, 2)
+    assert (len(role), len(independent), len(derived)) == (13, 8, 2)
     assert [use.id for use in independent] == [
         "manager.background", "consult", "processor.subscription", "processor.extraction",
-        "processor.intent_recognition", "processor.leads_backfill", "gate",
+        "processor.intent_recognition", "processor.leads_backfill", "specialist_memory_distill", "gate",
     ]
     assert [use.id for use in derived] == ["manager.handoff", "background_model"]
     for use in (*role, *independent):

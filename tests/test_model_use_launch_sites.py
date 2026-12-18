@@ -63,6 +63,7 @@ SPAWN_AND_EXPLORER_IDS = (
     "memory_draft",
     "memory_retro",
     "outbound_check",
+    "specialist_memory_distill",
 )
 MANAGER_IDS = ("manager", "manager.background", "manager.handoff")
 WORKER_REVIEWER_IDS = ("reviewer", "worker")
