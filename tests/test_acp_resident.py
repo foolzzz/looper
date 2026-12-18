@@ -1826,6 +1826,109 @@ def test_adopt_blank_initialized_warm_process_skips_spawn_and_initialize(tmp_pat
     assert any(r.get("method") == "session/set_model" for r in reqs)
 
 
+def test_cold_miss_auto_primes_blank_pool_and_second_session_hits_same_gemini_dir(tmp_path: Path) -> None:
+    from looper.agents.runtimes.agy import warm_process_key
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    executable, _ = _native_sp_executable(tmp_path, supports_append=True, name="fake-autoprime")
+    g1 = tmp_path / "owner-1"
+    g2 = tmp_path / "owner-2"
+    g1.mkdir()
+    g2.mkdir()
+    p1 = tmp_path / "p1.md"
+    p2 = tmp_path / "p2.md"
+    p1.write_text("CONTRACT 1\n", encoding="utf-8")
+    p2.write_text("CONTRACT 2\n", encoding="utf-8")
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    def make_parser(gdir: Path, prompt: Path, model: str):
+        argv = [executable, "acp", "--gemini-dir", str(gdir), "--log-file", str(gdir / "cli.log"), "--disable-telemetry"]
+        key = warm_process_key(argv)
+
+        def parse(cmd: list[str]) -> AcpResidentSpec:
+            sid = cmd[cmd.index("--resume") + 1] if "--resume" in cmd else None
+            return AcpResidentSpec(
+                argv=argv,
+                runtime_name="agy",
+                executable=executable,
+                cwd=str(tmp_path),
+                session_id=sid,
+                model=model,
+                set_model=True,
+                prompt_file=prompt,
+                warm_key=key,
+                auto_prime_blank=True,
+            )
+
+        return parse, key
+
+    parse_g1_t1, key_g1 = make_parser(g1, p1, "model-a")
+    parse_g1_t2, _ = make_parser(g1, p2, "model-b")
+    parse_g2, _ = make_parser(g2, p1, "model-a")
+
+    async def run() -> dict[str, Any]:
+        # 1. Cold miss on owner-1 spawns normally AND auto-primes a blank replacement in background.
+        s1 = AcpResidentSession(label="owner-1-a", runtime_label="Agy", parse_resident=parse_g1_t1, warm_pool=pool)
+        await s1.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await s1.run_turn("first cold", Events())
+        pid1 = s1.pid
+        saved_sid = s1.session_id
+        assert saved_sid is not None
+        await s1.stop()
+
+        # Wait for the auto-scheduled background prime for owner-1 to finish.
+        bg_task = pool._init_priming.get(key_g1)
+        if bg_task is not None:
+            await bg_task
+        assert pool.initialized_size == 1
+        primed_g1_pid = pool._initialized[0].process.pid
+        assert primed_g1_pid != pid1
+
+        # 2. A session with a DIFFERENT --gemini-dir (owner-2) must NOT adopt owner-1's blank process.
+        s_other = AcpResidentSession(label="owner-2", runtime_label="Agy", parse_resident=parse_g2, warm_pool=pool)
+        await s_other.start([executable, "acp"], cwd=str(tmp_path), signature="sig-other")
+        await s_other.run_turn("other owner", Events())
+        other_pid = s_other.pid
+        await s_other.stop()
+        assert other_pid != primed_g1_pid
+
+        # 3. A second session for owner-1 (different model/prompt, even resuming via --resume) HITS the blank pool!
+        s2 = AcpResidentSession(label="owner-1-b", runtime_label="Agy", parse_resident=parse_g1_t2, warm_pool=pool)
+        await s2.start([executable, "acp", "--resume", saved_sid], cwd=str(tmp_path), signature="sig-2")
+        t2 = await s2.run_turn("resumed warm", Events())
+        pid2 = s2.pid
+        await s2.stop()
+
+        # Wait for any replenishment tasks, capture processes, then verify shutdown() terminates all children.
+        for pending in list(pool._init_priming.values()):
+            await pending
+        remaining_procs = [h.process for h in pool._initialized]
+        metrics = pool.metrics()
+        shutdown_count = await pool.shutdown()
+        return {
+            "t1": t1,
+            "t2": t2,
+            "primed_g1_pid": primed_g1_pid,
+            "pid2": pid2,
+            "other_pid": other_pid,
+            "metrics": metrics,
+            "shutdown_count": shutdown_count,
+            "remaining_codes": [p.returncode for p in remaining_procs],
+            "final_size": pool.initialized_size,
+        }
+
+    out = _go(run())
+    assert out["t1"].result_event["result"] == "t1|parts=1|first cold"
+    assert out["t2"].result_event["result"] == "t1|parts=1|resumed warm"
+    assert out["pid2"] == out["primed_g1_pid"]
+    assert out["other_pid"] != out["primed_g1_pid"]
+    assert out["metrics"]["hits"] >= 1
+    assert out["shutdown_count"] == len(out["remaining_codes"])
+    assert all(code is not None for code in out["remaining_codes"])
+    assert out["final_size"] == 0
+
+
+
 
 
 

@@ -240,6 +240,7 @@ class AcpResidentSpec:
     on_new_session: Callable[[str], None] | None = None
     prompt_steers: bool = False
     warm_key: WarmProcessKey | None = None
+    auto_prime_blank: bool = False
 
     @property
     def resolved_executable(self) -> str:
@@ -961,12 +962,19 @@ class AcpResidentSession:
             "--pool-relpath",
             "--pool-slot",
         }
+        parsed_gemini_dir = ""
         argv = list(spec.argv)
         i = 1
         while i < len(argv):
             tok = str(argv[i])
             if tok in skip_flags:
+                if tok == "--gemini-dir" and i + 1 < len(argv):
+                    parsed_gemini_dir = str(argv[i + 1])
                 i += 2
+                continue
+            if tok.startswith("--gemini-dir="):
+                parsed_gemini_dir = tok[len("--gemini-dir="):]
+                i += 1
                 continue
             if any(tok.startswith(f"{flag}=") for flag in skip_flags):
                 i += 1
@@ -979,6 +987,7 @@ class AcpResidentSession:
             base_argv=tuple(stripped),
             account_key="default",
             permission_mode=spec.resolved_permission_mode,
+            gemini_dir=os.path.normpath(parsed_gemini_dir) if parsed_gemini_dir else "",
         )
 
     async def _adopt_initialized_handle(self, handle: WarmInitializedHandle) -> None:
@@ -1293,9 +1302,11 @@ class AcpResidentSession:
         spec = self._spec
         if self._process is None or self._process.returncode is not None or not self._active:
             already_initialized = False
+            pool = self._effective_warm_pool()
+            blank_warm_key: WarmProcessKey | None = None
+            cold_missed_blank_pool = False
             if self._process is None or self._process.returncode is not None:
                 await self._end_process()
-                pool = self._effective_warm_pool()
                 if self._can_use_warm_pool() and pool is not None:
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
@@ -1310,13 +1321,15 @@ class AcpResidentSession:
                 if pool is not None:
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
-                    warm_key = self._warm_process_key(spec)
-                    init_handle = await pool.adopt_initialized(warm_key)
+                    blank_warm_key = self._warm_process_key(spec)
+                    init_handle = await pool.adopt_initialized(blank_warm_key)
                     if init_handle is not None:
                         await self._adopt_initialized_handle(init_handle)
                         already_initialized = True
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
+                    else:
+                        cold_missed_blank_pool = True
                 if not already_initialized:
                     await self._spawn()
                     if self._turn_cancel is not None and self._turn_cancel.requested:
@@ -1358,6 +1371,23 @@ class AcpResidentSession:
                 )
                 self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
                 self._can_append_system_prompt = supports_antigravity_system_prompt_append(capabilities)
+
+                # After a cold spawn + successful initialize, seed a blank replacement for the next session.
+                if (
+                    cold_missed_blank_pool
+                    and pool is not None
+                    and blank_warm_key is not None
+                    and (spec.auto_prime_blank or spec.runtime_name == "agy")
+                ):
+                    pool.prime_initialized_in_background(
+                        blank_warm_key,
+                        command=tuple(spec.argv),
+                        env=dict(self._env) if self._env is not None else None,
+                        cwd=spec.cwd or self._cwd,
+                        prepare=spec.prepare,
+                        label=f"{self._label} (warm-init)",
+                        target_count=1,
+                    )
 
             if spec.directories and spec.require_additional_dirs and not self._can_add_directories:
                 raise AcpUnavailable(

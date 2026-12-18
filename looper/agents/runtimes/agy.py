@@ -500,18 +500,22 @@ def warm_process_key(
     env: Mapping[str, str] | None = None,
     account_key: str | None = None,
     permission_mode: str | None = None,
+    gemini_dir: str | Path | None = None,
 ) -> WarmProcessKey:
     """Derive a generic Option-A ``WarmProcessKey`` from Agy launch args and env.
 
-    Strips session-specific flags (``--gemini-dir``, ``--log-file``, ``--prompt-file``,
-    ``--model``, ``--mcp-config``, ``--add-dir``, ``--max-turns``, ``--resume``,
-    ``--pool-relpath``, ``--pool-slot``) while preserving executable, subcommand,
-    customization/permission flags, account identity, and permission mode.
+    Strips session-specific flags (``--log-file``, ``--prompt-file``, ``--model``,
+    ``--mcp-config``, ``--add-dir``, ``--max-turns``, ``--resume``, ``--pool-relpath``,
+    ``--pool-slot``) while preserving executable, subcommand, customization/permission
+    flags, account identity, permission mode, and normalized ``gemini_dir`` (from
+    ``--gemini-dir`` or explicit argument) so blank processes never cross-adopt across
+    mismatched ``--gemini-dir`` session directories.
     """
     items = [str(a) for a in argv]
     executable = items[0] if items else DEFAULT_EXECUTABLE
     pool_relpath: str | None = None
     pool_slot: str | None = None
+    parsed_gemini_dir: str | None = None
     read_only = False
     platform_tools_only = False
     kept: list[str] = []
@@ -525,6 +529,8 @@ def warm_process_key(
                 pool_relpath = value
             elif token == "--pool-slot":
                 pool_slot = value
+            elif token == "--gemini-dir":
+                parsed_gemini_dir = value
             i += 2
             continue
         matched_eq = False
@@ -536,6 +542,8 @@ def warm_process_key(
                     pool_relpath = value
                 elif flag == "--pool-slot":
                     pool_slot = value
+                elif flag == "--gemini-dir":
+                    parsed_gemini_dir = value
                 matched_eq = True
                 break
         if matched_eq:
@@ -584,12 +592,16 @@ def warm_process_key(
     else:
         resolved_perm = permission_mode
 
+    raw_gdir = os.fspath(gemini_dir) if gemini_dir is not None else (parsed_gemini_dir or "")
+    resolved_gemini_dir = os.path.normpath(raw_gdir) if raw_gdir else ""
+
     return WarmProcessKey(
         runtime_name="agy",
         executable=executable,
         base_argv=base_argv,
         account_key=resolved_account,
         permission_mode=resolved_perm,
+        gemini_dir=resolved_gemini_dir,
     )
 
 
@@ -737,6 +749,7 @@ def parse_resident_command(
         on_success_hook=_on_success,
         prompt_steers=True,
         warm_key=key,
+        auto_prime_blank=True,
     )
 
 

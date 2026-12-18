@@ -867,14 +867,15 @@ def test_warm_process_key_excludes_session_specific_fields_and_agy_helper_strips
     assert DEFAULT_MAX_TOTAL == 4
     assert WarmAcpPool().max_total == 4
 
-    # Different cwd, prompt_file, mcp_config, model, gemini_dir, resume -> SAME WarmProcessKey!
+    # Same --gemini-dir (even with redundant slashes) + different cwd/prompt/mcp/model/resume -> SAME WarmProcessKey!
+    shared_gdir = tmp_path / "g-shared"
     cmd_a = [
         "/usr/local/bin/agy",
         "acp",
         "--gemini-dir",
-        str(tmp_path / "g1"),
+        str(shared_gdir),
         "--log-file",
-        str(tmp_path / "g1/cli.log"),
+        str(tmp_path / "a/cli.log"),
         "--prompt-file",
         str(tmp_path / "p1.md"),
         "--model",
@@ -888,10 +889,9 @@ def test_warm_process_key_excludes_session_specific_fields_and_agy_helper_strips
     cmd_b = [
         "/usr/local/bin/agy",
         "acp",
-        "--gemini-dir",
-        str(tmp_path / "g2"),
+        f"--gemini-dir={shared_gdir}/.",
         "--log-file",
-        str(tmp_path / "g2/cli.log"),
+        str(tmp_path / "b/cli.log"),
         "--prompt-file",
         str(tmp_path / "p2.md"),
         "--model",
@@ -912,6 +912,19 @@ def test_warm_process_key_excludes_session_specific_fields_and_agy_helper_strips
     assert key_a.base_argv == ("acp", "--disable-telemetry")
     assert key_a.account_key == "default"
     assert key_a.permission_mode == "bypassPermissions"
+    assert key_a.gemini_dir == os.path.normpath(str(shared_gdir))
+
+    # Distinct --gemini-dir MUST produce distinct WarmProcessKey (never cross-adopt mismatched --gemini-dir).
+    cmd_other_gdir = [
+        "/usr/local/bin/agy",
+        "acp",
+        "--gemini-dir",
+        str(tmp_path / "g-other"),
+        "--disable-telemetry",
+    ]
+    key_other_gdir = warm_process_key(cmd_other_gdir)
+    assert key_other_gdir != key_a
+    assert key_other_gdir.gemini_dir == os.path.normpath(str(tmp_path / "g-other"))
 
     # Different permission mode or account produces distinct WarmProcessKey.
     key_ro = warm_process_key([*cmd_a, "--read-only"])
@@ -1079,4 +1092,45 @@ def test_option_a_blank_pool_evicts_dead_expired_and_lru_cap(
         assert pool.misses == 1
 
     _go(run())
+
+
+def test_prime_agy_blank_in_background_gemini_dir_isolation_and_shutdown(tmp_path: Path) -> None:
+    from looper.agents.runtimes.agy import warm_process_key
+    from looper.agents.runtimes.warm_pool import prime_agy_blank_in_background
+
+    executable, _ = _executable(tmp_path, "multi_turn", name="fake-agy-bg")
+    g1 = tmp_path / "gdir-1"
+    g2 = tmp_path / "gdir-2"
+    g1.mkdir()
+    g2.mkdir()
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    async def run() -> tuple[int, list[int | None]]:
+        t1 = prime_agy_blank_in_background(executable=executable, gemini_dir=g1, cwd=str(tmp_path), pool=pool)
+        assert t1 is not None
+        await t1
+        assert pool.initialized_size == 1
+
+        # Mismatched --gemini-dir MUST miss and leave g1's blank handle untouched.
+        key_g2 = warm_process_key([executable, "acp", "--gemini-dir", str(g2), "--disable-telemetry"])
+        assert await pool.adopt_initialized(key_g2) is None
+        assert pool.initialized_size == 1
+
+        # Prime a second blank process for g2, then verify shutdown() terminates all children cleanly.
+        t2 = prime_agy_blank_in_background(executable=executable, gemini_dir=g2, cwd=str(tmp_path), pool=pool)
+        assert t2 is not None
+        await t2
+        assert pool.initialized_size == 2
+        procs = [h.process for h in pool._initialized]
+        assert all(p.returncode is None for p in procs)
+
+        terminated = await pool.shutdown()
+        assert pool.initialized_size == 0
+        assert pool.in_flight == 0
+        return terminated, [p.returncode for p in procs]
+
+    terminated, codes = _go(run())
+    assert terminated == 2
+    assert all(code is not None for code in codes)
+
 

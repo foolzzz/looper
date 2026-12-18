@@ -100,9 +100,9 @@ class WarmProcessKey:
     """Hashable key for an Option-A blank-initialized ACP process.
 
     Explicitly excludes session-specific fields (``cwd``, ``prompt_file``,
-    ``mcp_servers``, and ``model``) so one pre-initialized process can serve
-    any session matching the same runtime, executable, base argv, account, and
-    permission mode.
+    ``mcp_servers``, and ``model``) while preserving process-level identity
+    including normalized ``gemini_dir`` so a blank process is never adopted
+    with a mismatched ``--gemini-dir``.
     """
 
     runtime_name: str
@@ -110,6 +110,7 @@ class WarmProcessKey:
     base_argv: tuple[str, ...]
     account_key: str
     permission_mode: str
+    gemini_dir: str = ""
 
 
 @dataclass
@@ -1195,6 +1196,10 @@ class WarmAcpPool:
         """Cancel all pending warm tasks and terminate every idle warm subprocess tree."""
         return await self.invalidate(None)
 
+    async def shutdown(self) -> int:
+        """Gracefully shut down the pool, cancelling in-flight primes and terminating all idle processes."""
+        return await self.close_all()
+
 
 _default_pool: WarmAcpPool | None = None
 
@@ -1205,3 +1210,56 @@ def default_warm_pool() -> WarmAcpPool:
     if _default_pool is None:
         _default_pool = WarmAcpPool()
     return _default_pool
+
+
+def prime_agy_blank_in_background(
+    *,
+    executable: str,
+    gemini_dir: str | Path,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+    account_key: str | None = None,
+    permission_mode: str | None = None,
+    platform_tools_only: bool = False,
+    prepare: Callable[[], None] | None = None,
+    pool: WarmAcpPool | None = None,
+    target_count: int = 1,
+) -> asyncio.Task[None] | None:
+    """Schedule non-blocking Option-A blank prewarming of an ``agy acp`` process.
+
+    Intended for server startup or eager background warming; honors
+    ``warm_pool_enabled()`` when no explicit ``pool`` is provided and binds the
+    key to ``gemini_dir`` so adopted processes always match session storage.
+    """
+    from .agy import ARGV_TAIL, NO_TOOLS_FLAGS, warm_process_key
+
+    target_pool = pool if pool is not None else (default_warm_pool() if warm_pool_enabled() else None)
+    if target_pool is None:
+        return None
+    gdir_str = os.fspath(gemini_dir)
+    argv = [
+        executable,
+        "acp",
+        "--gemini-dir",
+        gdir_str,
+        "--log-file",
+        os.path.join(gdir_str, "cli.log"),
+        *(NO_TOOLS_FLAGS if platform_tools_only else ()),
+        *ARGV_TAIL,
+    ]
+    key = warm_process_key(
+        argv,
+        env=env,
+        account_key=account_key,
+        permission_mode=permission_mode,
+        gemini_dir=gdir_str,
+    )
+    return target_pool.prime_initialized_in_background(
+        key,
+        command=argv,
+        env=env,
+        cwd=cwd,
+        prepare=prepare,
+        label="agy (warm-init)",
+        target_count=target_count,
+    )
