@@ -9,6 +9,8 @@ import UIKit
 struct WorkbenchView: View {
     @Bindable var store: LooperStore
     @State private var selectedTask: TaskSummary?
+    @State private var selectedSpecialist: WorkerSpecialist?
+    @State private var isSpecialistsExpanded = false
 
     private struct ProjectTaskGroup: Identifiable {
         let name: String
@@ -107,6 +109,7 @@ struct WorkbenchView: View {
                                 Task {
                                     await store.refreshBootstrap()
                                     await store.refreshWorkbenchData()
+                                    await store.refreshSpecialists()
                                     if store.connectionState == .connected {
                                         store.startEventStream()
                                     }
@@ -166,6 +169,7 @@ struct WorkbenchView: View {
                             Task {
                                 await store.refreshBootstrap()
                                 await store.refreshWorkbenchData()
+                                await store.refreshSpecialists()
                             }
                         } label: {
                             Image(systemName: "arrow.clockwise")
@@ -182,9 +186,14 @@ struct WorkbenchView: View {
             }) { task in
                 TaskWorkspaceDetailView(task: task, store: store)
             }
+            .sheet(item: $selectedSpecialist) { specialist in
+                SpecialistDirectChatSheet(initialSpecialist: specialist, store: store)
+            }
             .task(id: store.activeServerId) {
                 if store.activeServer != nil {
-                    await store.refreshWorkbenchData()
+                    async let wbLoad: Void = store.refreshWorkbenchData()
+                    async let specLoad: Void = store.refreshSpecialists()
+                    _ = await (wbLoad, specLoad)
                 }
             }
             .onChange(of: store.highlightedTaskId) { _, targetId in
@@ -324,6 +333,11 @@ struct WorkbenchView: View {
                             .padding(.horizontal, 16)
                             .padding(.top, 8)
                     }
+                    if store.specialistsSupported && !store.specialists.isEmpty {
+                        collapsedSpecialistsCard
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                    }
                     if let empName = selectedEmployeeName {
                         ContentUnavailableView {
                             Label(
@@ -362,12 +376,25 @@ struct WorkbenchView: View {
             .refreshable {
                 await store.refreshBootstrap()
                 await store.refreshWorkbenchData()
+                await store.refreshSpecialists()
             }
         } else {
             List {
                 if let error = activeErrorMessage {
                     Section {
                         inlineErrorRow(error)
+                    }
+                }
+
+                if store.specialistsSupported && !store.specialists.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $isSpecialistsExpanded) {
+                            ForEach(store.specialists) { specialist in
+                                specialistRow(specialist)
+                            }
+                        } label: {
+                            specialistsDisclosureLabel
+                        }
                     }
                 }
 
@@ -438,8 +465,99 @@ struct WorkbenchView: View {
             .refreshable {
                 await store.refreshBootstrap()
                 await store.refreshWorkbenchData()
+                await store.refreshSpecialists()
             }
         }
+    }
+
+    private var specialistsDisclosureLabel: some View {
+        let activeChats = store.specialists.filter { $0.activeDirectChatDispatchId != nil || $0.activeDispatchCount > 0 }.count
+        return HStack(spacing: 8) {
+            Image(systemName: "person.2.badge.gearshape.fill")
+                .font(.subheadline)
+                .foregroundStyle(LooperTheme.accent)
+            Text(
+                store.tx(
+                    "常驻专岗 · \(store.specialists.count)",
+                    "Resident Specialists · \(store.specialists.count)"
+                )
+            )
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            Spacer()
+            if activeChats > 0 {
+                StatusPill(
+                    store.tx("\(activeChats) 活跃", "\(activeChats) live"),
+                    color: LooperTheme.success
+                )
+            }
+        }
+    }
+
+    private var collapsedSpecialistsCard: some View {
+        DisclosureGroup(isExpanded: $isSpecialistsExpanded) {
+            VStack(spacing: 8) {
+                ForEach(store.specialists) { specialist in
+                    specialistRow(specialist)
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            specialistsDisclosureLabel
+        }
+        .padding(14)
+        .background(LooperTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func specialistRow(_ specialist: WorkerSpecialist) -> some View {
+        Button {
+            LooperHaptics.impactLight()
+            selectedSpecialist = specialist
+        } label: {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: specialist.isReviewer ? "magnifyingglass.circle.fill" : "cpu.fill")
+                    .font(.body)
+                    .foregroundStyle(specialist.isReviewer ? Color.indigo : LooperTheme.accent)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(specialist.displayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        StatusPill(
+                            specialist.scope == "project"
+                                ? store.tx("项目", "Project")
+                                : store.tx("全局", "Global"),
+                            color: LooperTheme.accent
+                        )
+                        if let memVer = specialist.memoryVersion {
+                            Text("v\(memVer)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !specialist.charter.isEmpty {
+                        Text(specialist.charter)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if specialist.activeDirectChatDispatchId != nil {
+                    StatusPill(store.tx("直聊中", "Live"), color: LooperTheme.success)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
