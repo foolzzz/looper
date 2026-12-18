@@ -4,6 +4,7 @@ import {
   Bot,
   CalendarClock,
   ClipboardList,
+  Cpu,
   FolderInput,
   KeyRound,
   Languages,
@@ -41,18 +42,23 @@ import {
   listPlaybooks,
   type DigitalEmployeePlaybook,
 } from "@/lib/api-digital-employees";
+import {
+  listSpecialists,
+  type WorkerSpecialist,
+} from "@/lib/specialists-api";
 import { dispatchOpenImportSession } from "@/lib/api-session-import";
 import { applyLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
-import { taskTitle, tasksSelect, workManagerSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
+import { taskTitle, tasksSelect, workManagerSub, workSpecialistSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 type PaletteGroupId =
   | "gates"
   | "actions"
   | "agents"
+  | "specialists"
   | "sessions"
   | "pool"
   | "playbooks"
@@ -88,6 +94,7 @@ export interface CommandPaletteSessionEntry {
 
 interface CommandPaletteIndexCache {
   managers: ManagerRosterItem[];
+  specialists: WorkerSpecialist[];
   sessions: CommandPaletteSessionEntry[];
   poolAccounts: ProviderPoolAccount[];
   playbooks: DigitalEmployeePlaybook[];
@@ -97,6 +104,7 @@ interface CommandPaletteIndexCache {
 
 const paletteIndexCache: CommandPaletteIndexCache = {
   managers: [],
+  specialists: [],
   sessions: [],
   poolAccounts: [],
   playbooks: [],
@@ -106,6 +114,7 @@ const paletteIndexCache: CommandPaletteIndexCache = {
 
 export function clearCommandPaletteCache(): void {
   paletteIndexCache.managers = [];
+  paletteIndexCache.specialists = [];
   paletteIndexCache.sessions = [];
   paletteIndexCache.poolAccounts = [];
   paletteIndexCache.playbooks = [];
@@ -117,6 +126,7 @@ export function warmCommandPaletteCache(
   partial: Partial<Omit<CommandPaletteIndexCache, "hasData">>,
 ): void {
   if (partial.managers !== undefined) paletteIndexCache.managers = partial.managers;
+  if (partial.specialists !== undefined) paletteIndexCache.specialists = partial.specialists;
   if (partial.sessions !== undefined) paletteIndexCache.sessions = partial.sessions;
   if (partial.poolAccounts !== undefined) paletteIndexCache.poolAccounts = partial.poolAccounts;
   if (partial.playbooks !== undefined) paletteIndexCache.playbooks = partial.playbooks;
@@ -261,6 +271,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const [managers, setManagers] = useState<ManagerRosterItem[]>(() => paletteIndexCache.managers);
+  const [specialists, setSpecialists] = useState<WorkerSpecialist[]>(() => paletteIndexCache.specialists);
   const [sessions, setSessions] = useState<CommandPaletteSessionEntry[]>(() => paletteIndexCache.sessions);
   const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>(() => paletteIndexCache.poolAccounts);
   const [playbooks, setPlaybooks] = useState<DigitalEmployeePlaybook[]>(() => paletteIndexCache.playbooks);
@@ -282,6 +293,7 @@ export function CommandPalette({
 
     if (paletteIndexCache.hasData) {
       setManagers(paletteIndexCache.managers);
+      setSpecialists(paletteIndexCache.specialists);
       setSessions(paletteIndexCache.sessions);
       setPoolAccounts(paletteIndexCache.poolAccounts);
       setPlaybooks(paletteIndexCache.playbooks);
@@ -360,7 +372,18 @@ export function CommandPalette({
           }
         });
 
-      void Promise.all([rosterTask, poolTask, playbooksTask]).then(() => {
+      const specialistsTask = listSpecialists({ include_global: true }, ctrl.signal)
+        .then((res) => {
+          if (!live || ctrl.signal.aborted) return;
+          const next = Array.isArray(res?.specialists) ? res.specialists : [];
+          paletteIndexCache.specialists = next;
+          setSpecialists(next);
+        })
+        .catch(() => {
+          // Graceful degradation when specialists endpoint is unavailable.
+        });
+
+      void Promise.all([rosterTask, poolTask, playbooksTask, specialistsTask]).then(() => {
         if (!live || ctrl.signal.aborted) return;
         paletteIndexCache.hasData = true;
         paletteIndexCache.fetchedAt = Date.now();
@@ -409,6 +432,7 @@ export function CommandPalette({
     const groupGates = tx("待审批关卡", "Waiting Gates");
     const groupActions = tx("快捷动作", "Quick Actions");
     const groupAgents = tx("智能体", "Agents");
+    const groupSpecialists = tx("常驻专岗", "Specialists");
     const groupSessions = tx("最近会话", "Recent sessions");
     const groupPool = tx("多账号配额池", "Account Pool");
     const groupPlaybooks = tx("数字员工 Playbook", "Playbooks");
@@ -543,6 +567,22 @@ export function CommandPalette({
           const sid = await createNewAgentSession(agent.id);
           onNavigateWork(workManagerSub(agent.id, sid));
         },
+      });
+    }
+
+    for (const spec of specialists) {
+      const scopeBadge = spec.scope === "global" ? tx("全局", "Global") : tx("项目", "Project");
+      out.push({
+        id: `specialist:${spec.id}`,
+        groupId: "specialists",
+        group: groupSpecialists,
+        title: spec.display_name || spec.slug,
+        subtitle: `@${spec.slug}${spec.owned_paths.length > 0 ? ` · ${spec.owned_paths.slice(0, 2).join(", ")}` : ""}`,
+        badge: scopeBadge,
+        badgeTone: "default",
+        keywords: `${spec.display_name} ${spec.slug} ${spec.role_key} ${spec.scope} ${spec.owned_paths.join(" ")} specialist 常驻专岗 专岗 直聊`,
+        icon: Cpu,
+        run: () => onNavigateWork(workSpecialistSub(spec.id, spec.project_id ?? undefined)),
       });
     }
 
@@ -716,14 +756,20 @@ export function CommandPalette({
 
     const q = query.trim().toLowerCase();
     if (!q) {
-      const dynamicCounts: Record<"sessions" | "pool" | "playbooks", number> = {
+      const dynamicCounts: Record<"sessions" | "pool" | "playbooks" | "specialists", number> = {
         sessions: 0,
         pool: 0,
         playbooks: 0,
+        specialists: 0,
       };
       const preview: PaletteItem[] = [];
       for (const item of out) {
-        if (item.groupId === "sessions" || item.groupId === "pool" || item.groupId === "playbooks") {
+        if (
+          item.groupId === "sessions"
+          || item.groupId === "pool"
+          || item.groupId === "playbooks"
+          || item.groupId === "specialists"
+        ) {
           if (dynamicCounts[item.groupId] >= EMPTY_QUERY_DYNAMIC_GROUP_CAP) continue;
           dynamicCounts[item.groupId] += 1;
         }
@@ -742,6 +788,7 @@ export function CommandPalette({
   }, [
     waitingGatesCount,
     managers,
+    specialists,
     sessions,
     poolAccounts,
     playbooks,

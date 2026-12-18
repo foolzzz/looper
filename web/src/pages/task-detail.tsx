@@ -55,6 +55,7 @@ import { RoleProfile, TaskAgentsSummary, TaskAgentsTab } from "@/components/task
 import { NodeCards } from "@/components/pipeline-node-card";
 import { stepsNeedEvidence, useStepEvidence } from "@/lib/evidence";
 import { PipelineToolbar } from "@/components/pipeline-toolbar";
+import { TaskCollaborationScorecard } from "@/components/task-collaboration-scorecard";
 import { GateBadge, TaskGates } from "@/components/task-gates";
 import { TaskWaits, WaitBadge } from "@/components/task-waits";
 import { WAIT_STATES, waitAnchor } from "@/lib/waits";
@@ -2219,9 +2220,15 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
     }
   };
 
+  const isEmployeeTask = task?.coordinator_mode === "employee";
+  const hasHistoricalSteps = (task?.steps?.length ?? 0) > 0;
+  // Hide legacy Pipeline tab for employee tasks unless historical steps exist or mode is planner.
+  const showPipelineTab = !task || !isEmployeeTask || hasHistoricalSteps || task.coordinator_mode === "planner";
+  const effectiveTab: Tab = !showPipelineTab && tab === "pipeline" ? "overview" : tab;
+
   const tabs: { id: Tab; label: string; icon: React.ElementType }[] = [
     { id: "overview", label: "Overview", icon: Activity },
-    { id: "pipeline", label: "Pipeline", icon: GitBranch },
+    ...(showPipelineTab ? [{ id: "pipeline" as const, label: "Pipeline", icon: GitBranch }] : []),
     { id: "room", label: "Room", icon: MessagesSquare },
     { id: "agents", label: "Agents", icon: Bot },
     { id: "run-tree", label: "Run tree", icon: Network },
@@ -2256,7 +2263,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
               {task && taskStatusBadge(task.status)}
               {task && archived && <Badge variant="outline" className="text-sm">已归档</Badge>}
               {task && <span className={cn("contents", folded)}><ScheduledBadge task={task} /></span>}
-              {task?.continues_schedule_session && (
+              {task?.continues_schedule_session && !isEmployeeTask && (
                 <span className={cn("text-xs text-muted-foreground", folded)}>continues the schedule&apos;s Planner session</span>
               )}
               {task && isActiveTask(task) && task.phase && task.phase !== task.status && phaseBadge(task, true)}
@@ -2298,12 +2305,18 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
           )}
           {task && confirmStartOver && (
             <div className="flex shrink-0 items-center gap-1.5">
-              <span className="text-xs text-muted-foreground">Delete its steps?</span>
+              <span className="text-xs text-muted-foreground">
+                {isEmployeeTask && !hasHistoricalSteps ? "Restart from scratch?" : "Delete its steps?"}
+              </span>
               <button
                 type="button"
                 onClick={() => start(true)}
                 disabled={restartPending}
-                title="Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
+                title={
+                  isEmployeeTask && !hasHistoricalSteps
+                    ? "Release active workers and restart this task from its requirement"
+                    : "Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
+                }
                 className="rounded-md px-3 py-1.5 text-xs font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50 pointer-coarse:-my-2 pointer-coarse:min-h-11"
               >
                 Start over
@@ -2382,19 +2395,21 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             : "网络暂停已达到时限，请检查网络后停止并重新启动任务。"}</p>
         </div>}
 
+        {task && <TaskCollaborationScorecard taskId={taskId} />}
+
         {/* Tabs */}
-        <TabStrip label="Task" selected={tab} className="mt-2 gap-1 lg:mt-3 [--gutter:--spacing(5)]">
+        <TabStrip label="Task" selected={effectiveTab} className="mt-2 gap-1 lg:mt-3 [--gutter:--spacing(5)]">
           {tabs.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
               role="tab"
-              aria-selected={tab === id}
+              aria-selected={effectiveTab === id}
               onClick={() => setTab(id)}
               className={cn(
                 "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors pointer-coarse:min-h-11",
                 id === "run-tree" && "shrink-0 whitespace-nowrap",
-                tab === id
+                effectiveTab === id
                   ? "bg-primary/10 text-primary"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground",
               )}
@@ -2420,7 +2435,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
           </div>
         )}
 
-        {task && tab === "overview" && (
+        {task && effectiveTab === "overview" && (
           <OverviewTab
             task={task}
             onContinued={() => setRuns((n) => n + 1)}
@@ -2435,20 +2450,28 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             onGateShown={gateShown}
           />
         )}
-        {task && tab === "run-tree" && <RunTree taskId={taskId} refreshKey={`${task.status}:${task.cost?.runs}:${task.cost?.running}`} />}
-        {task && tab === "pipeline" && (
+        {task && effectiveTab === "run-tree" && <RunTree taskId={taskId} refreshKey={`${task.status}:${task.cost?.runs}:${task.cost?.running}`} />}
+        {task && effectiveTab === "pipeline" && showPipelineTab && (
           <>
+            {isEmployeeTask && hasHistoricalSteps && (
+              <div
+                data-pipeline-readonly-notice=""
+                className="mx-4 mt-4 rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+              >
+                Read-only historical Pipeline view preserved for steps recorded before autonomous room execution.
+              </div>
+            )}
             {(task.holds !== undefined || task.journal?.some(entry => entry.kind === "failure_hold")) && <div className="p-4"><TaskFailureHolds taskId={taskId} holds={task.holds ?? []}
               onChanged={() => { void fetchTaskDetail(taskId).then(value => { setTask(value); setActionError(""); }, error => setActionError(String(error))); }} /></div>}
             <PipelineTab task={task} runs={taskRuns.runs} onOpenGate={openGate} pinned={focusStep} />
           </>
         )}
-        {task && tab === "room" && <TaskRoomTab key={`${task.task_id}:${runs}`} task={task} filter={roomFilter} role={roomRole} onFilter={onRoomFilter} />}
-        {task && tab === "agents" && (
+        {task && effectiveTab === "room" && <TaskRoomTab key={`${task.task_id}:${runs}`} task={task} filter={roomFilter} role={roomRole} onFilter={onRoomFilter} />}
+        {task && effectiveTab === "agents" && (
           <TaskAgentsTab task={task} runs={taskRuns.runs} runsError={taskRuns.error} onAgents={(agents) => setTask((t) => (t ? { ...t, agents } : t))} />
         )}
-        {task && tab === "sessions" && <SessionsTab taskId={taskId} status={task.status} generation={activityGeneration} />}
-        {task && tab === "conversation" && <ConversationTab taskId={taskId} />}
+        {task && effectiveTab === "sessions" && <SessionsTab taskId={taskId} status={task.status} generation={activityGeneration} />}
+        {task && effectiveTab === "conversation" && <ConversationTab taskId={taskId} />}
       </div>
     </div>
   );

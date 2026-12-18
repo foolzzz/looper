@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus, RotateCcw } from "lucide-react";
+import { Archive, ChevronDown, ChevronRight, Cpu, Folder, FolderOpen, Globe, Loader2, PanelLeftClose, Plus, RotateCcw, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { warmCommandPaletteCache } from "@/components/command-palette";
 import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { deleteTask, fetchTasks, isActiveTask, isTaskGroup, stopTask, type Project, type TaskInfo } from "@/lib/api";
 import type { LiveWorkerSummary } from "@/lib/api-live-workers";
+import { listSpecialists, type WorkerSpecialist } from "@/lib/specialists-api";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
@@ -31,6 +33,7 @@ import {
   waitingTotal,
   workAttention,
   workProjectSub,
+  workSpecialistSub,
   workStatusLabel,
   workStorage,
   type WorkSelection,
@@ -86,6 +89,7 @@ export function WorkList({
   onOpenManager,
   onSelectSession,
   onSelectLiveWorker,
+  onOpenSpecialist,
   onOpenProject,
   onOpenGates,
   onCollapseLeft,
@@ -103,6 +107,7 @@ export function WorkList({
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
   onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
+  onOpenSpecialist?: (specialist: WorkerSpecialist) => void;
   onOpenProject?: (projectId: string) => void;
   onOpenGates?: () => void;
   onCollapseLeft?: () => void;
@@ -128,6 +133,7 @@ export function WorkList({
   const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => workStorage.expandedProjects());
   const [bgRecentOnly, setBgRecentOnly] = useState<boolean>(() => readBgRecent3Days());
   const [projectTreeCounts, setProjectTreeCounts] = useState<Record<string, number>>({});
+  const [specialistsCount, setSpecialistsCount] = useState<number | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const newSessionBtnRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
@@ -442,6 +448,32 @@ export function WorkList({
           onOpenTask={openTaskById}
           onOpenGates={onOpenGates}
         />
+
+        <WorkCollapsibleSection
+          id="specialists"
+          title={
+            specialistsCount !== null
+              ? tx(`常驻专岗 · ${specialistsCount}`, `Specialists · ${specialistsCount}`)
+              : tx("常驻专岗", "Specialists")
+          }
+          ariaLabel={tx("常驻专岗", "Resident Specialists")}
+          defaultOpen={false}
+          forceOpen={selection.kind === "specialist"}
+          bodyClassName="px-2 pb-2"
+        >
+          <WorkSpecialistsList
+            selectedSpecialistId={selection.kind === "specialist" ? selection.specialistId : null}
+            onCountChange={setSpecialistsCount}
+            onOpenSpecialist={(spec) => {
+              saveScroll();
+              if (onOpenSpecialist) {
+                onOpenSpecialist(spec);
+              } else {
+                window.location.hash = `work/${workSpecialistSub(spec.id, spec.project_id ?? undefined)}`;
+              }
+            }}
+          />
+        </WorkCollapsibleSection>
 
         <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/60 px-3 pt-2 pb-0.5">
           <span className="text-[10px] font-semibold tracking-wider text-muted-foreground/65">
@@ -1176,6 +1208,125 @@ function ProjectTaskTree({
           )}
         </>
       )}
+    </div>
+  );
+}
+
+/** Lazy-loaded resident specialists list; mounts only when the sidebar section is expanded. */
+function WorkSpecialistsList({
+  selectedSpecialistId,
+  onCountChange,
+  onOpenSpecialist,
+}: {
+  selectedSpecialistId: string | null;
+  onCountChange: (count: number) => void;
+  onOpenSpecialist: (specialist: WorkerSpecialist) => void;
+}) {
+  const { tx } = useWorkLocale();
+  const [specialists, setSpecialists] = useState<WorkerSpecialist[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [unsupported, setUnsupported] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let live = true;
+    setLoading(true);
+    setError(null);
+    listSpecialists({ include_global: true }, ctrl.signal)
+      .then((res) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (res.unsupported) {
+          setUnsupported(true);
+          setSpecialists([]);
+          onCountChange(0);
+        } else {
+          setUnsupported(false);
+          setSpecialists(res.specialists);
+          onCountChange(res.specialists.length);
+          warmCommandPaletteCache({ specialists: res.specialists });
+        }
+      })
+      .catch((err) => {
+        if (!live || ctrl.signal.aborted) return;
+        setError(errorText(err));
+      })
+      .finally(() => {
+        if (live && !ctrl.signal.aborted) setLoading(false);
+      });
+    return () => {
+      live = false;
+      ctrl.abort();
+    };
+  }, [onCountChange]);
+
+  if (loading) {
+    return (
+      <p className="flex items-center gap-1.5 px-2 py-1 text-xs text-muted-foreground">
+        <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+        <span>{tx("加载常驻专岗…", "Loading specialists…")}</span>
+      </p>
+    );
+  }
+
+  if (error) {
+    return <p role="alert" className="px-2 py-1 text-xs text-destructive">{error}</p>;
+  }
+
+  if (unsupported || specialists.length === 0) {
+    return (
+      <p data-work-specialists-empty="" className="px-2 py-1 text-xs text-muted-foreground">
+        {tx("暂无常驻专岗", "No resident specialists")}
+      </p>
+    );
+  }
+
+  return (
+    <div data-work-specialists-list="" className="space-y-0.5">
+      {specialists.map((spec) => {
+        const current = selectedSpecialistId === spec.id;
+        const href = `#work/${workSpecialistSub(spec.id, spec.project_id ?? undefined)}`;
+        return (
+          <a
+            key={spec.id}
+            href={href}
+            data-work-specialist-item={spec.slug}
+            aria-current={current ? "page" : undefined}
+            onClick={(event) => {
+              if (!isPlainClick(event)) return;
+              event.preventDefault();
+              onOpenSpecialist(spec);
+            }}
+            className={cn(
+              "flex min-w-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] transition-colors pointer-coarse:min-h-11",
+              current
+                ? "bg-muted/85 font-medium text-foreground"
+                : "text-foreground/85 hover:bg-accent/75 hover:text-foreground",
+              FOCUS,
+            )}
+          >
+            {spec.role_kind === "review" ? (
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+            ) : (
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+            )}
+            <span className="min-w-0 flex-1 truncate">{spec.display_name || spec.slug}</span>
+            <span
+              data-specialist-scope-badge={spec.scope}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border/70 bg-muted/60 px-1 py-0 text-[10px] text-muted-foreground"
+            >
+              {spec.scope === "global" ? (
+                <>
+                  <Globe className="h-2.5 w-2.5" aria-hidden="true" />
+                  <span>{tx("全局", "Global")}</span>
+                </>
+              ) : (
+                <span>{tx("项目", "Project")}</span>
+              )}
+            </span>
+          </a>
+        );
+      })}
     </div>
   );
 }

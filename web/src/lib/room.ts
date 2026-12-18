@@ -31,6 +31,7 @@ export const PRESENCE_LABELS: Record<RoomPresence, string> = {
 
 const REASONS: Record<string, string> = {
   ping_pong: "Two seats went back and forth too long without an answer.",
+  ping_pong_circuit_break: "3-round circuit-break triggered: peer exchanges paused until coordinator or operator resolves the thread.",
   consult_fallback: "The seat asked has no run to answer, and its last session could not answer it, so the question went to the Planner.",
   interface_changed: "An interface changed after a step that read the earlier one had ended.",
   room_full: "The task's room reached its message limit.",
@@ -92,6 +93,10 @@ export function extractPushedRoomMessage(data: Record<string, unknown>): RoomMes
     ...(typeof raw.reply_to === "number" ? { reply_to: raw.reply_to } : {}),
     ...(typeof raw.via === "string" ? { via: raw.via as RoomMessage["via"] } : {}),
     ...(typeof raw.reason === "string" ? { reason: raw.reason as RoomMessage["reason"] } : {}),
+    ...(typeof raw.thread_id === "number" ? { thread_id: raw.thread_id } : {}),
+    ...(typeof raw.round_no === "number" ? { round_no: raw.round_no } : {}),
+    ...(typeof raw.delivery_state === "string" ? { delivery_state: raw.delivery_state as RoomMessage["delivery_state"] } : {}),
+    ...(raw.resolved_by === null || typeof raw.resolved_by === "string" ? { resolved_by: raw.resolved_by as RoomMessage["resolved_by"] } : {}),
     ...(Array.isArray(raw.files) ? { files: raw.files.filter((f): f is string => typeof f === "string") } : {}),
     ...(Array.isArray(raw.commits) ? { commits: raw.commits.filter((c): c is string => typeof c === "string") } : {}),
   };

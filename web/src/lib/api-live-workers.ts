@@ -62,6 +62,11 @@ export interface LiveWorkerSummary {
   created_at: string;
   updated_at: string;
   ended_at: string | null;
+  specialist_id?: string | null;
+  project_id?: string | null;
+  dispatch_kind?: "task" | "direct_chat";
+  chat_session_id?: string | null;
+  memory_version_used?: number | null;
 }
 
 export interface LiveWorkerDetail extends LiveWorkerSummary {
@@ -84,11 +89,27 @@ export interface LiveWorkerRoomMessage {
   created_at: string;
 }
 
+export interface LiveWorkerConsensusConcern {
+  thread_id: number;
+  message_id: number;
+  from: string;
+  to: string[];
+  body_preview: string;
+}
+
+export interface LiveWorkerConsensus {
+  ready: boolean;
+  agreed_seats: string[];
+  working_seats: string[];
+  open_concerns: LiveWorkerConsensusConcern[];
+}
+
 export interface LiveWorkerListResult {
   task_id: string;
   coordinator_mode: LiveWorkerCoordinatorMode;
   coordinator_session_key: string | null;
   workers: LiveWorkerSummary[];
+  consensus?: LiveWorkerConsensus;
   review_enabled?: boolean;
   global_review_enabled?: boolean;
   task_review_override?: boolean | null;
@@ -214,6 +235,16 @@ export async function listLiveWorkers(
       coordinator_mode: res.coordinator_mode === "employee" ? "employee" : "planner",
       coordinator_session_key: res.coordinator_session_key ?? null,
       workers: Array.isArray(res.workers) ? res.workers : [],
+      ...(res.consensus && typeof res.consensus === "object"
+        ? {
+            consensus: {
+              ready: Boolean(res.consensus.ready),
+              agreed_seats: Array.isArray(res.consensus.agreed_seats) ? res.consensus.agreed_seats : [],
+              working_seats: Array.isArray(res.consensus.working_seats) ? res.consensus.working_seats : [],
+              open_concerns: Array.isArray(res.consensus.open_concerns) ? res.consensus.open_concerns : [],
+            },
+          }
+        : {}),
       review_enabled: typeof res.review_enabled === "boolean" ? res.review_enabled : false,
       global_review_enabled: typeof res.global_review_enabled === "boolean" ? res.global_review_enabled : false,
       task_review_override:

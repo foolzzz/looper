@@ -335,6 +335,32 @@ export function RoomMessageItem({ message, known, onShow }: {
           ))}
         {message.via === "planner_reply" && <Badge variant="outline">Planner&apos;s reply</Badge>}
         {message.via === "consult" && <Badge variant="outline">Via consult</Badge>}
+        {message.via === "operator_direct" && <Badge variant="secondary">Direct chat</Badge>}
+        {message.thread_id != null && (
+          <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-0 font-mono text-[10px] text-muted-foreground">
+            #T{message.thread_id}
+          </span>
+        )}
+        {typeof message.round_no === "number" && message.round_no > 1 && (
+          <Badge variant={message.round_no >= 3 ? "warning" : "outline"} className="font-mono text-[10px]">
+            R{message.round_no}
+          </Badge>
+        )}
+        {(message.delivery_state === "circuit_broken" || message.reason === "ping_pong_circuit_break") && (
+          <Badge variant="destructive" className="text-[10px]">
+            3-round circuit-break
+          </Badge>
+        )}
+        {message.delivery_state && message.delivery_state !== "pending" && message.delivery_state !== "circuit_broken" && (
+          <Badge variant="outline" className="text-[10px]">
+            {message.delivery_state}
+          </Badge>
+        )}
+        {message.resolved_by && (
+          <Badge variant={message.resolved_by === "timed_out" ? "warning" : "success"} className="text-[10px]">
+            resolved:{message.resolved_by}
+          </Badge>
+        )}
         {message.cc_planner && (
           <Badge variant="outline" className="gap-1">
             <Eye className="h-3 w-3" aria-hidden="true" />

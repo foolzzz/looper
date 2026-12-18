@@ -10,6 +10,7 @@ import { ProjectRoleTemplates } from "@/components/role-editor";
 import { ProjectRoleSummary } from "@/components/role-stats";
 import { ProjectSchedulesSection } from "@/components/project-schedules";
 import { ProjectSkillsSection } from "@/components/project-skills";
+import { ProjectSpecialistsPanel } from "@/components/project-specialists-panel";
 import { ProjectSettingsForm } from "@/components/project-settings";
 import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
 import { ProjectWorkspaceGroupCard } from "@/components/project-workspace-group-card";
@@ -80,6 +81,7 @@ const TABS = [
   { id: "usage", label: "Usage & Spend", zhLabel: "Token 与花费" },
   { id: "knowledge", label: "Knowledge", zhLabel: "知识库" },
   { id: "skills", label: "Skills", zhLabel: "技能" },
+  { id: "specialists", label: "Specialists", zhLabel: "常驻专岗" },
   { id: AGENT_PROFILE.slug, label: AGENT_PROFILE.plural, zhLabel: "智能体配置" },
   { id: "roles", label: "Roles", zhLabel: "角色模板" },
   { id: "schedules", label: "Schedules", zhLabel: "定时调度" },
@@ -893,6 +895,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
         )}
         {tab === "knowledge" && <ProjectKnowledgeSection projectId={project.project_id} openDraftId={focus} />}
         {tab === "skills" && <ProjectSkillsSection projectId={project.project_id} />}
+        {tab === "specialists" && <ProjectSpecialistsPanel key={project.project_id} projectId={project.project_id} />}
         {tab === AGENT_PROFILE.slug && (
           <ProjectAgentSettingsSection key={project.project_id} projectId={project.project_id} linked={focus ?? ""} />
         )}
