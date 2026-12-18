@@ -566,6 +566,16 @@ def _stripped_document():
     )
     for key in ("title", "state"):
         assert session_item["properties"].pop(key, None) is not None
+    # Additive wire-diet history trimming & single-message detail endpoint; existing /operator_chat/* contracts unchanged.
+    assert document["paths"].pop("/operator_chat/message_detail", None) is not None
+    messages_post = document["paths"]["/operator_chat/messages"]["post"]
+    assert messages_post["requestBody"]["content"]["application/json"]["schema"]["properties"].pop("wire_diet", None) is not None
+    message_item = (
+        messages_post["responses"]["200"]["content"]["application/json"]["schema"]
+        ["allOf"][1]["properties"]["result"]["properties"]["messages"]["items"]
+    )
+    for key in ("content_truncated", "full_content_length"):
+        assert message_item["properties"].pop(key, None) is not None
     return document
 
 

@@ -40,7 +40,7 @@ async def _raw_get(port: int, target: str) -> bytes:
     # Write the request target verbatim, like the path-traversal tests do.
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        writer.write(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
         await writer.drain()
         return await asyncio.wait_for(reader.read(), timeout=5)
     finally:

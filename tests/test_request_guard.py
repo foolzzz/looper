@@ -56,11 +56,22 @@ def test_refused(bind: str, host: str, origin: str | None) -> None:
 
 async def _exchange(port: int, request: str) -> tuple[str, str]:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(request.encode())
-    await writer.drain()
-    raw = (await asyncio.wait_for(reader.read(), timeout=10)).decode(errors="replace")
-    writer.close()
-    head, _, body = raw.partition("\r\n\r\n")
+    try:
+        writer.write(request.encode())
+        await writer.drain()
+        head_raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+        head = head_raw[:-4].decode(errors="replace")
+        length = None
+        for line in head.split("\r\n")[1:]:
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+                break
+        if length is not None:
+            body = (await asyncio.wait_for(reader.readexactly(length), timeout=10)).decode(errors="replace") if length else ""
+        else:
+            body = (await asyncio.wait_for(reader.read(), timeout=10)).decode(errors="replace")
+    finally:
+        writer.close()
     return head, body
 
 

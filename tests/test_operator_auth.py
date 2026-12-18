@@ -73,17 +73,23 @@ async def _exchange(port: int, request: str) -> tuple[int, dict[str, str], str]:
     try:
         writer.write(request.encode())
         await writer.drain()
-        raw = (await asyncio.wait_for(reader.read(), timeout=2 * time_scale())).decode()
+        deadline = 2 * time_scale()
+        head_raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=deadline)
+        head = head_raw[:-4].decode()
+        lines = head.split("\r\n")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            key, value = line.split(": ", 1)
+            key = key.lower()
+            headers[key] = headers[key] + "\n" + value if key in headers else value
+        if "content-length" in headers:
+            length = int(headers["content-length"])
+            body = (await asyncio.wait_for(reader.readexactly(length), timeout=deadline)).decode() if length else ""
+        else:
+            body = (await asyncio.wait_for(reader.read(), timeout=deadline)).decode()
     finally:
         writer.close()
         await writer.wait_closed()
-    head, _, body = raw.partition("\r\n\r\n")
-    lines = head.split("\r\n")
-    headers: dict[str, str] = {}
-    for line in lines[1:]:
-        key, value = line.split(": ", 1)
-        key = key.lower()
-        headers[key] = headers[key] + "\n" + value if key in headers else value
     return int(lines[0].split()[1]), headers, body
 
 

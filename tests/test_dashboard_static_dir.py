@@ -75,7 +75,7 @@ def test_static_files_stay_inside_directory(tmp_path: Path, path: str, expected:
             # Write the request target verbatim: HTTP clients may normalize dot segments.
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             try:
-                writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
                 await writer.drain()
                 raw = await asyncio.wait_for(reader.read(), timeout=5)
             finally:
@@ -103,7 +103,7 @@ async def _raw_get(port: int, target: bytes) -> bytes:
     # Write the request target verbatim: HTTP clients may normalize dot segments.
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        writer.write(b"GET " + target + f" HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        writer.write(b"GET " + target + f" HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
         await writer.drain()
         return await asyncio.wait_for(reader.read(), timeout=5)
     finally:
