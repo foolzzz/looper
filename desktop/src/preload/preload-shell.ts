@@ -4,8 +4,22 @@ import type {
   ContextSnapPayload,
   ContextSnapSelection,
 } from "../core/context-snap";
+import type {
+  LiveWorkerSeatItem,
+  LiveWorkerSendResult,
+  LiveWorkersListResult,
+  LiveWorkersSetReviewResult,
+} from "../core/live-workers";
 
-export type { ContextSnapLocale, ContextSnapPayload, ContextSnapSelection };
+export type {
+  ContextSnapLocale,
+  ContextSnapPayload,
+  ContextSnapSelection,
+  LiveWorkerSeatItem,
+  LiveWorkerSendResult,
+  LiveWorkersListResult,
+  LiveWorkersSetReviewResult,
+};
 
 export interface ShellGatePreview {
   taskId: string;
@@ -25,12 +39,29 @@ export interface QuickAskTarget {
   id: string;
   taskId?: string;
   sessionId?: string;
+  sessionKind?: "operator" | "task";
   managerId?: string;
   channel?: string;
   name: string;
   status?: string;
+  coordinatorMode?: string | null;
+  activeWorkerCount?: number;
+  totalWorkerCount?: number;
   requirement?: string;
   canSend: boolean;
+}
+
+export interface QuickAskLiveWorkerSendInput {
+  taskId: string;
+  to: string;
+  body: string;
+  interrupt?: boolean;
+}
+
+export interface QuickAskSetReviewInput {
+  taskId?: string;
+  enabled: boolean;
+  applyGlobally?: boolean;
 }
 
 export interface QuickAskTargetRef {
@@ -165,6 +196,19 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:add-manual-server", input),
   getQuickAskTargets: (): Promise<{ ok: boolean; targets: QuickAskTarget[]; error?: string }> =>
     ipcRenderer.invoke("looper-shell:quick-ask-targets"),
+  getQuickAskLiveWorkers: (
+    taskId: string,
+  ): Promise<
+    { ok: boolean; error?: string } & LiveWorkersListResult
+  > => ipcRenderer.invoke("looper-shell:quick-ask-live-workers", taskId),
+  sendQuickAskLiveWorker: (
+    input: QuickAskLiveWorkerSendInput,
+  ): Promise<{ ok: boolean; result?: LiveWorkerSendResult; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-live-worker-send", input),
+  quickAskSetReview: (
+    input: QuickAskSetReviewInput,
+  ): Promise<{ ok: boolean; result?: LiveWorkersSetReviewResult; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-set-review", input),
   getQuickAskMessages: (
     target: QuickAskTargetRef,
   ): Promise<{ ok: boolean; sessionId: string | null; messages: QuickAskMessagePreview[]; error?: string }> =>

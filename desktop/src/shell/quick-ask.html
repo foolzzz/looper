@@ -298,6 +298,94 @@
         word-break: break-word;
       }
 
+      /* Live Workers Pill Strip (lazily populated for task / task-session targets) */
+      .live-workers-bar {
+        display: none;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        padding: 5px 8px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+      }
+      .live-workers-bar.visible {
+        display: flex;
+      }
+      .lw-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 22px;
+        max-width: 215px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--fg);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .lw-pill:hover:not(:disabled) {
+        background: var(--btn-hover);
+      }
+      .lw-pill.active {
+        background: var(--chip-bg);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .lw-pill-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .lw-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        background: var(--muted);
+      }
+      .lw-dot.working {
+        background: var(--ok);
+      }
+      .lw-dot.starting,
+      .lw-dot.stopping {
+        background: var(--warn);
+      }
+      .lw-dot.failed {
+        background: var(--err);
+      }
+      .lw-dot.review {
+        background: var(--accent);
+      }
+      .lw-review-pill {
+        margin-left: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--muted);
+        font-size: 10.5px;
+        font-weight: 500;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .lw-review-pill:hover:not(:disabled) {
+        background: var(--btn-hover);
+        color: var(--fg);
+      }
+      .lw-review-pill.on {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
+
       /* Attached Chips */
       .chips {
         display: none;
@@ -603,6 +691,8 @@
 
       <div id="recent-box" class="recent-box" aria-label="Recent messages"></div>
 
+      <div id="live-workers-bar" class="live-workers-bar" role="region" aria-label="Live workers"></div>
+
       <div id="chips" class="chips" aria-label="Attached files"></div>
 
       <textarea
@@ -621,6 +711,7 @@
         <div class="actions">
           <button id="btn-watch" type="button" aria-pressed="false" title="Keep open and watch reply (Option+Enter)">⌥↵ Watch</button>
           <button id="btn-task" type="button" title="Create direct task (Cmd+Shift+Enter)">New Task</button>
+          <button id="btn-interrupt" class="warn" type="button" style="display:none" title="Interrupt current turn and redirect this live worker">⚡ Interrupt</button>
           <button id="btn-send" class="primary" type="button" title="Send message (Enter)">Send</button>
         </div>
       </div>
@@ -648,12 +739,14 @@
       const gateReplyInput = document.getElementById("gate-reply-input");
       const btnGateReplySend = document.getElementById("btn-gate-reply-send");
       const recentBox = document.getElementById("recent-box");
+      const liveWorkersBarEl = document.getElementById("live-workers-bar");
       const chipsEl = document.getElementById("chips");
       const inputEl = document.getElementById("prompt");
       const contextBarEl = document.getElementById("context-bar");
       const statusEl = document.getElementById("status");
       const hintsEl = document.getElementById("hints");
       const btnWatch = document.getElementById("btn-watch");
+      const btnInterrupt = document.getElementById("btn-interrupt");
       const btnSend = document.getElementById("btn-send");
       const btnTask = document.getElementById("btn-task");
 
@@ -689,6 +782,13 @@
       let watchIntervalId = 0;
       let watchTimeoutId = 0;
       let watchRunToken = 0;
+      let liveWorkersTaskId = null;
+      let liveWorkersSupported = false;
+      let liveWorkersList = [];
+      let liveWorkersReviewEnabled = false;
+      let selectedLiveWorkerSeat = null;
+      let liveWorkersFetchSeq = 0;
+      let liveWorkersReviewBusy = false;
       let busy = false;
       let resizeRaf = 0;
 
@@ -704,7 +804,10 @@
       function localizeTargetName(t) {
         if (!t) return tx("数字员工", "Digital Employee");
         if (t.kind === "new-session") {
-          return tx("+ 新建数字员工会话", "+ New Session");
+          if (!t.managerId || t.managerId === "manager") {
+            return tx("+ 新建数字员工会话", "+ New Session");
+          }
+          return t.name || tx(`+ 新建 ${t.managerId} 会话`, `+ New ${t.managerId} Session`);
         }
         if (t.kind === "manager" && (t.name === "Manager" || t.name === "管家" || t.id === "manager")) {
           return tx("数字员工", "Digital Employee");
@@ -788,11 +891,11 @@
         applyWatchToggleUI();
         btnTask.textContent = tx("新建任务", "New Task");
         btnTask.title = tx("直接创建任务 (Cmd+Shift+Enter)", "Create direct task (Cmd+Shift+Enter)");
-        btnSend.textContent = tx("发送", "Send");
-        btnSend.title = tx("发送消息 (Enter)", "Send message (Enter)");
         renderTargets();
         renderGateBanner();
         renderRecentMessages(latestMessages);
+        renderLiveWorkersBar();
+        applyLiveWorkerInputMode();
         renderChips();
         renderContextBar();
       }
@@ -821,8 +924,13 @@
 
       function targetKey(t) {
         if (!t) return "manager:manager";
-        if (t.kind === "new-session") return "new-session:manager";
-        if (t.kind === "session") return `session:${t.sessionId || t.id}`;
+        if (t.kind === "new-session") {
+          const mid = t.managerId || (t.id && t.id !== "new-session" ? t.id : "manager");
+          return `new-session:${mid}`;
+        }
+        if (t.kind === "session") {
+          return `session:${t.managerId || t.id || "manager"}:${t.sessionId || t.id}`;
+        }
         if (t.kind === "planner") return `planner:${t.taskId || t.id}`;
         return `manager:${t.id}`;
       }
@@ -839,12 +947,29 @@
         );
       }
 
+      function getActiveTaskIdForTarget(t) {
+        if (!t) return null;
+        if (
+          (t.kind === "planner" || t.kind === "session") &&
+          typeof t.taskId === "string" &&
+          t.taskId.trim()
+        ) {
+          return t.taskId.trim();
+        }
+        return null;
+      }
+
       function toTargetRef(t) {
         if (t.kind === "new-session") {
           return { kind: "new-session", id: t.managerId || "manager" };
         }
         if (t.kind === "session") {
-          return { kind: "session", id: t.managerId || t.id || "manager", sessionId: t.sessionId };
+          return {
+            kind: "session",
+            id: t.managerId || t.id || "manager",
+            sessionId: t.sessionId,
+            ...(t.taskId ? { taskId: t.taskId } : {}),
+          };
         }
         if (t.kind === "planner") {
           return { kind: "planner", taskId: t.taskId };
@@ -859,7 +984,14 @@
         const managers = targets.filter((t) => t.kind === "manager");
         const newSessions = targets.filter((t) => t.kind === "new-session");
         const sessions = targets.filter((t) => t.kind === "session");
+        const taskSessions = sessions.filter((s) => s.sessionKind === "task" || Boolean(s.taskId));
+        const namedSessions = sessions.filter((s) => s.sessionKind !== "task" && !s.taskId);
         const planners = targets.filter((t) => t.kind === "planner");
+
+        const managerNameById = new Map();
+        for (const m of managers) {
+          managerNameById.set(m.id, localizeTargetName(m));
+        }
 
         orderedTargets = [];
 
@@ -885,14 +1017,40 @@
           targetSelect.appendChild(group);
         }
 
-        if (sessions.length > 0) {
+        if (taskSessions.length > 0) {
           const group = document.createElement("optgroup");
-          group.label = tx("活跃会话", "Active Sessions");
-          for (const s of sessions) {
+          group.label = tx("任务会话", "Task Sessions");
+          for (const s of taskSessions) {
             orderedTargets.push(s);
             const opt = document.createElement("option");
             opt.value = targetKey(s);
-            opt.textContent = `${s.name}${localizeChannelTag(s.channel)}`;
+            const ownerPrefix =
+              s.managerId && s.managerId !== "manager"
+                ? `[${managerNameById.get(s.managerId) || s.managerId}] `
+                : "";
+            const workerBadge =
+              typeof s.activeWorkerCount === "number" && s.activeWorkerCount > 0
+                ? tx(` · ${s.activeWorkerCount} 活跃`, ` · ${s.activeWorkerCount} live`)
+                : "";
+            const statusSuffix = s.status ? ` · ${s.status}` : "";
+            opt.textContent = `${ownerPrefix}${s.name}${workerBadge}${statusSuffix}`;
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (namedSessions.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = tx("活跃会话", "Active Sessions");
+          for (const s of namedSessions) {
+            orderedTargets.push(s);
+            const opt = document.createElement("option");
+            opt.value = targetKey(s);
+            const ownerPrefix =
+              s.managerId && s.managerId !== "manager"
+                ? `[${managerNameById.get(s.managerId) || s.managerId}] `
+                : "";
+            opt.textContent = `${ownerPrefix}${s.name}${localizeChannelTag(s.channel)}`;
             group.appendChild(opt);
           }
           targetSelect.appendChild(group);
@@ -1481,10 +1639,248 @@
         return lines.join("\n\n");
       }
 
+      function localizeWorkerState(worker) {
+        const state = worker && worker.state ? worker.state : "idle";
+        if (worker && worker.roleKind === "review") {
+          if (state === "working" || state === "idle") return tx("异步跟审", "Async Review");
+        }
+        switch (state) {
+          case "working":
+            return tx("工作中", "Working");
+          case "idle":
+            return tx("待命", "Idle");
+          case "starting":
+            return tx("启动中", "Starting");
+          case "stopping":
+            return tx("停止中", "Stopping");
+          case "failed":
+            return tx("失败", "Failed");
+          case "released":
+            return tx("已释放", "Released");
+          default:
+            return state;
+        }
+      }
+
+      function applyLiveWorkerInputMode() {
+        const seat = selectedLiveWorkerSeat;
+        if (seat && liveWorkersTaskId && liveWorkersSupported) {
+          btnInterrupt.style.display = "inline-flex";
+          btnInterrupt.textContent = tx("⚡ 打断转向", "⚡ Interrupt");
+          btnInterrupt.title = tx(
+            `立即打断 ${seat} 当前轮次并转向（delivery: interrupt）`,
+            `Interrupt ${seat}'s current turn and redirect (delivery: interrupt)`,
+          );
+          btnSend.textContent = tx("转向", "Steer");
+          btnSend.title = tx(
+            `向 ${seat} 发送柔顺转向指令 (Enter)`,
+            `Steer ${seat} directly (Enter)`,
+          );
+          inputEl.placeholder = tx(
+            `直连 ${seat}：输入指令按 ↵ 柔顺转向，或点击「⚡ 打断转向」（再次点击工位取消直连）`,
+            `Direct to ${seat}: press ↵ to steer or click ⚡ Interrupt (click seat again to exit)`,
+          );
+        } else {
+          btnInterrupt.style.display = "none";
+          btnSend.textContent = tx("发送", "Send");
+          btnSend.title = tx("发送消息 (Enter)", "Send message (Enter)");
+          inputEl.placeholder = tx(
+            "向 Looper 提问、粘贴图片或拖入文件…（Tab 切换目标 · ⌥↵ 守候回复 · ⌘⇧↵ 新建任务）",
+            "Ask Looper, paste an image, or drop files… (Tab target · ⌥↵ watch reply · ⌘⇧↵ task)",
+          );
+        }
+      }
+
+      function resetLiveWorkersState() {
+        liveWorkersFetchSeq += 1;
+        liveWorkersTaskId = null;
+        liveWorkersSupported = false;
+        liveWorkersList = [];
+        liveWorkersReviewEnabled = false;
+        selectedLiveWorkerSeat = null;
+        liveWorkersReviewBusy = false;
+        renderLiveWorkersBar();
+        applyLiveWorkerInputMode();
+      }
+
+      function renderLiveWorkersBar() {
+        liveWorkersBarEl.textContent = "";
+        liveWorkersBarEl.setAttribute("aria-label", tx("活跃工位与自动跟审", "Live workers and review"));
+
+        if (!liveWorkersTaskId || !liveWorkersSupported) {
+          liveWorkersBarEl.classList.remove("visible");
+          selectedLiveWorkerSeat = null;
+          applyLiveWorkerInputMode();
+          scheduleResize();
+          return;
+        }
+
+        const visibleWorkers = liveWorkersList.filter((w) => w && w.state !== "released");
+        if (
+          selectedLiveWorkerSeat &&
+          !visibleWorkers.some((w) => w.seatKey === selectedLiveWorkerSeat)
+        ) {
+          selectedLiveWorkerSeat = null;
+        }
+
+        for (const worker of visibleWorkers) {
+          const isSelected = selectedLiveWorkerSeat === worker.seatKey;
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "lw-pill" + (isSelected ? " active" : "");
+          pill.setAttribute("aria-pressed", isSelected ? "true" : "false");
+
+          const summaryBits = [worker.title || worker.seatKey];
+          if (worker.roleCharter) {
+            summaryBits.push(worker.roleCharter.slice(0, 120));
+          }
+          if (worker.lastSummary) {
+            summaryBits.push(worker.lastSummary.slice(0, 140));
+          }
+          summaryBits.push(
+            tx(
+              "点击直连该工位转向，再次点击取消直连",
+              "Click to steer this live worker directly; click again to deselect",
+            ),
+          );
+          pill.title = summaryBits.join("\n");
+
+          const dot = document.createElement("span");
+          const dotKind =
+            worker.roleKind === "review" && (worker.state === "working" || worker.state === "idle")
+              ? "review"
+              : worker.state || "idle";
+          dot.className = `lw-dot ${dotKind}`;
+          pill.appendChild(dot);
+
+          const label = document.createElement("span");
+          label.className = "lw-pill-label";
+          label.textContent = `${worker.seatKey} · ${localizeWorkerState(worker)}`;
+          pill.appendChild(label);
+
+          pill.addEventListener("click", () => {
+            selectedLiveWorkerSeat = isSelected ? null : worker.seatKey;
+            renderLiveWorkersBar();
+            applyLiveWorkerInputMode();
+            if (selectedLiveWorkerSeat) {
+              setStatus(
+                tx(
+                  `已直连工位 ${selectedLiveWorkerSeat}（↵ 转向 · ⚡ 打断转向）`,
+                  `Direct target: ${selectedLiveWorkerSeat} (↵ Steer · ⚡ Interrupt)`,
+                ),
+              );
+            } else {
+              setStatus("");
+            }
+            inputEl.focus();
+          });
+
+          liveWorkersBarEl.appendChild(pill);
+        }
+
+        const reviewBtn = document.createElement("button");
+        reviewBtn.id = "btn-review-toggle";
+        reviewBtn.type = "button";
+        reviewBtn.className = "lw-review-pill" + (liveWorkersReviewEnabled ? " on" : "");
+        reviewBtn.disabled = liveWorkersReviewBusy || busy;
+        reviewBtn.setAttribute("aria-pressed", liveWorkersReviewEnabled ? "true" : "false");
+        reviewBtn.textContent = liveWorkersReviewEnabled
+          ? tx("自动跟审: 异步开", "Review: Async On")
+          : tx("自动跟审: 关", "Review: Off");
+        reviewBtn.title = liveWorkersReviewEnabled
+          ? tx("点击关闭此任务的异步自动跟审", "Click to turn off async review for this task")
+          : tx("点击为此任务开启异步自动跟审（默认关闭）", "Click to enable async review for this task (off by default)");
+        reviewBtn.addEventListener("click", () => void toggleLiveWorkersReview());
+        liveWorkersBarEl.appendChild(reviewBtn);
+
+        liveWorkersBarEl.classList.add("visible");
+        applyLiveWorkerInputMode();
+        scheduleResize();
+      }
+
+      async function loadLiveWorkersForTask(taskId) {
+        const cleanTaskId = typeof taskId === "string" ? taskId.trim() : "";
+        if (!cleanTaskId || typeof api.getQuickAskLiveWorkers !== "function") {
+          resetLiveWorkersState();
+          return;
+        }
+        const seq = ++liveWorkersFetchSeq;
+        if (liveWorkersTaskId !== cleanTaskId) {
+          liveWorkersTaskId = cleanTaskId;
+          liveWorkersSupported = false;
+          liveWorkersList = [];
+          selectedLiveWorkerSeat = null;
+          renderLiveWorkersBar();
+        }
+        try {
+          const res = await api.getQuickAskLiveWorkers(cleanTaskId);
+          if (seq !== liveWorkersFetchSeq) return;
+          if (res && res.ok && res.supported) {
+            liveWorkersSupported = true;
+            liveWorkersList = Array.isArray(res.workers) ? res.workers : [];
+            liveWorkersReviewEnabled = Boolean(res.reviewEnabled);
+          } else {
+            liveWorkersSupported = false;
+            liveWorkersList = [];
+            selectedLiveWorkerSeat = null;
+          }
+        } catch {
+          if (seq !== liveWorkersFetchSeq) return;
+          liveWorkersSupported = false;
+          liveWorkersList = [];
+          selectedLiveWorkerSeat = null;
+        }
+        renderLiveWorkersBar();
+      }
+
+      async function toggleLiveWorkersReview() {
+        if (!liveWorkersTaskId || liveWorkersReviewBusy || typeof api.quickAskSetReview !== "function") {
+          return;
+        }
+        const targetTaskId = liveWorkersTaskId;
+        const nextEnabled = !liveWorkersReviewEnabled;
+        liveWorkersReviewBusy = true;
+        renderLiveWorkersBar();
+        try {
+          const res = await api.quickAskSetReview({
+            taskId: targetTaskId,
+            enabled: nextEnabled,
+          });
+          if (liveWorkersTaskId !== targetTaskId) return;
+          if (res && res.ok && res.result) {
+            liveWorkersReviewEnabled = Boolean(res.result.reviewEnabled);
+            setStatus(
+              liveWorkersReviewEnabled
+                ? tx("自动跟审已开启（异步）", "Review enabled (async)")
+                : tx("自动跟审已关闭", "Review turned off"),
+              "ok",
+            );
+            void loadLiveWorkersForTask(targetTaskId);
+          } else {
+            setStatus((res && res.error) || tx("切换自动跟审失败", "Failed to toggle review"), "error");
+          }
+        } catch (err) {
+          setStatus(
+            err instanceof Error ? err.message : tx("切换自动跟审失败", "Failed to toggle review"),
+            "error",
+          );
+        } finally {
+          liveWorkersReviewBusy = false;
+          renderLiveWorkersBar();
+          inputEl.focus();
+        }
+      }
+
       async function loadRecentForCurrentTarget() {
         const target = getSelectedTarget();
         currentSessionId = target.kind === "session" ? target.sessionId || null : null;
         recentBox.classList.remove("reply-ready");
+        const activeTaskId = getActiveTaskIdForTarget(target);
+        if (activeTaskId) {
+          void loadLiveWorkersForTask(activeTaskId);
+        } else {
+          resetLiveWorkersState();
+        }
         if (target.kind === "new-session") {
           renderRecentMessages([]);
           return;
@@ -1543,8 +1939,100 @@
         }
       }
 
+      async function sendToSelectedLiveWorker(options) {
+        if (busy || !selectedLiveWorkerSeat || !liveWorkersTaskId) return;
+        const interrupt = Boolean(options && options.interrupt);
+        const openAfter = Boolean(options && options.openAfter);
+        const watchReply = Boolean(options && options.watchReply);
+        const seat = selectedLiveWorkerSeat;
+        const taskId = liveWorkersTaskId;
+        const contextBlock = await resolveSelectedContextBlock();
+        const body = composeFinalText(inputEl.value, "task", contextBlock);
+        if (!body) {
+          if (interrupt) {
+            setStatus(
+              tx("请先输入要打断转向的指令", "Enter an interrupt instruction first"),
+            );
+            inputEl.focus();
+          }
+          return;
+        }
+
+        stopWatchReply(false);
+        busy = true;
+        btnSend.disabled = true;
+        btnTask.disabled = true;
+        btnInterrupt.disabled = true;
+        setStatus(
+          interrupt
+            ? tx(`正在打断并转向 ${seat}…`, `Interrupting & redirecting ${seat}…`)
+            : tx(`正在转向 ${seat}…`, `Steering ${seat}…`),
+        );
+
+        try {
+          const res = await api.sendQuickAskLiveWorker({
+            taskId,
+            to: seat,
+            body,
+            interrupt,
+          });
+          if (res && res.ok) {
+            inputEl.value = "";
+            attachments = [];
+            renderChips();
+            resetContextSnapState();
+            autoGrowPrompt();
+            const istat = res.result && res.result.interruptStatus;
+            let okMsg;
+            if (istat === "interrupted") {
+              okMsg = tx(`⚡ 已打断并转向 ${seat}`, `⚡ Interrupted & redirected ${seat}`);
+            } else if (istat === "steered") {
+              okMsg = tx(`已柔顺转向 ${seat}`, `Steered ${seat}`);
+            } else if (istat === "dispatched_idle") {
+              okMsg = tx(`已唤醒并派发给 ${seat}`, `Dispatched to idle ${seat}`);
+            } else if (istat === "resumed") {
+              okMsg = tx(`已恢复并发送给 ${seat}`, `Resumed & sent to ${seat}`);
+            } else if (istat === "queued_after_turn") {
+              okMsg = tx(`已排队至 ${seat} 当前轮次后`, `Queued after ${seat}'s current turn`);
+            } else {
+              okMsg = interrupt
+                ? tx(`⚡ 已打断并转向 ${seat}`, `⚡ Interrupted & redirected ${seat}`)
+                : tx(`已转向 ${seat}`, `Steered ${seat}`);
+            }
+            setStatus(okMsg, "ok");
+            if (openAfter) {
+              void api.openMainRoute(
+                `#work/task/${encodeURIComponent(taskId)}?liveWorker=${encodeURIComponent(seat)}`,
+              );
+              setTimeout(() => api.closeQuickAsk(), 220);
+            } else if (watchReply) {
+              void loadLiveWorkersForTask(taskId);
+            } else {
+              setTimeout(() => api.closeQuickAsk(), 260);
+            }
+          } else {
+            setStatus((res && res.error) || tx("发送给工位失败", "Failed to send to live worker"), "error");
+          }
+        } catch (err) {
+          setStatus(
+            err instanceof Error ? err.message : tx("发送给工位失败", "Failed to send to live worker"),
+            "error",
+          );
+        } finally {
+          busy = false;
+          btnSend.disabled = false;
+          btnTask.disabled = false;
+          btnInterrupt.disabled = false;
+          renderLiveWorkersBar();
+        }
+      }
+
       async function send(options) {
         if (busy) return;
+        if (selectedLiveWorkerSeat && liveWorkersTaskId && liveWorkersSupported) {
+          await sendToSelectedLiveWorker(options);
+          return;
+        }
         const openAfter = Boolean(options && options.openAfter);
         const watchReply = Boolean(options && options.watchReply);
         const target = getSelectedTarget();
@@ -1568,6 +2056,7 @@
         busy = true;
         btnSend.disabled = true;
         btnTask.disabled = true;
+        btnInterrupt.disabled = true;
         const targetLabel = localizeTargetName(target);
         setStatus(
           target.kind === "new-session"
@@ -1616,12 +2105,18 @@
               let watchTargetRef = toTargetRef(target);
               if (target.kind === "new-session" && resolvedSessionId) {
                 currentSessionId = resolvedSessionId;
+                const ownerId = target.managerId || "manager";
                 watchTargetRef = {
                   kind: "session",
-                  id: target.managerId || "manager",
+                  id: ownerId,
                   sessionId: resolvedSessionId,
                 };
-                selectedTargetKey = `session:${resolvedSessionId}`;
+                selectedTargetKey = targetKey({
+                  kind: "session",
+                  id: ownerId,
+                  managerId: ownerId,
+                  sessionId: resolvedSessionId,
+                });
                 // Refresh targets quietly so the newly created session appears in the dropdown
                 api
                   .getQuickAskTargets()
@@ -1647,6 +2142,7 @@
           busy = false;
           btnSend.disabled = false;
           btnTask.disabled = false;
+          btnInterrupt.disabled = false;
         }
       }
 
@@ -1808,6 +2304,13 @@
         inputEl.focus();
       });
 
+      btnInterrupt.addEventListener("click", () =>
+        void sendToSelectedLiveWorker({
+          interrupt: true,
+          openAfter: false,
+          watchReply: watchModeEnabled,
+        }),
+      );
       btnSend.addEventListener("click", () => void send({ openAfter: false, watchReply: watchModeEnabled }));
       btnTask.addEventListener("click", () => void launchDirectTask());
 
@@ -1994,6 +2497,7 @@
         api.onQuickAskHidden(() => {
           stopWatchReply(false);
           resetContextSnapState();
+          resetLiveWorkersState();
         });
       }
       if (typeof api.onQuickAskShortcut === "function") {
