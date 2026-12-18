@@ -827,7 +827,7 @@ async def _upsert_active_memory(
         )
         VALUES (
             $1, $2, $3::jsonb, $4, $5,
-            $6, CASE WHEN $6 IS NOT NULL THEN now() ELSE NULL END, $7, now()
+            $6::text, CASE WHEN $6::text IS NOT NULL THEN now() ELSE NULL END, $7, now()
         )
         ON CONFLICT (specialist_id) DO UPDATE SET
             version = EXCLUDED.version,
@@ -1339,7 +1339,7 @@ class SpecialistMemoryDistillService:
             candidate,
             base_version=job.base_version,
             mode=job.mode,
-            source_dispatch_id=job.dedupe_id,
+            source_dispatch_id=job.input_payload.source_dispatch_id or job.dedupe_id,
             source_task_id=job.input_payload.source_task_id,
             diff_summary=diff_summary,
             record_id=result.record_id,

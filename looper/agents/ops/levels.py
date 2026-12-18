@@ -113,6 +113,7 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     # Duplex live worker coordination and completion stay inside Looper.
     "looper_worker_start": INSIDE, "looper_worker_send": INSIDE, "looper_worker_list": INSIDE,
     "looper_worker_read": INSIDE, "looper_worker_stop": INSIDE, "looper_task_finish": INSIDE,
+    "looper_specialist_list": INSIDE,
     "looper_worker_done": INSIDE,
     "looper_session_search": INSIDE,  # reads earlier conversations stored by Looper
     "looper_reminder_list": INSIDE,

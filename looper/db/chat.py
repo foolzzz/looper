@@ -210,12 +210,18 @@ async def get_message(
 PLANNER_THREAD_PREFIX = "planner-"
 # One task conversation, ``task-chat:<task_id>``. It is not a Manager conversation.
 TASK_THREAD_PREFIX = "task-chat:"
+# One direct workbench worker/specialist chat thread, ``worker-chat:<dispatch_id>``. It is not a Manager conversation.
+WORKER_CHAT_PREFIX = "worker-chat:"
 # What a session's listing keeps of its last message.
 LAST_MESSAGE_MAX_CHARS = 200
 
 
 def task_thread(task_id: str) -> str:
     return f"{TASK_THREAD_PREFIX}{task_id}"
+
+
+def worker_chat_thread(dispatch_id: str) -> str:
+    return f"{WORKER_CHAT_PREFIX}{dispatch_id}"
 
 
 async def list_sessions(
@@ -245,6 +251,7 @@ async def list_sessions(
             LEFT JOIN chat_threads t USING (session_id)
             LEFT JOIN api_clients c ON c.id = t.client_id
             WHERE NOT starts_with(session_id, $2) AND NOT starts_with(session_id, $6)
+              AND NOT starts_with(session_id, $7)
               AND ($4::text IS NULL OR session_id = $4)
               AND coalesce(t.manager_id, 'manager') = $5
             GROUP BY session_id, t.client_id, c.name
@@ -255,6 +262,7 @@ async def list_sessions(
         ORDER BY s.last_message_at DESC, s.last_id DESC
         """,
         limit, PLANNER_THREAD_PREFIX, LAST_MESSAGE_MAX_CHARS, session_id, manager_id, TASK_THREAD_PREFIX,
+        WORKER_CHAT_PREFIX,
     )
     return [dict(r) for r in rows]
 
@@ -330,6 +338,7 @@ async def recent_conversations(
             SELECT c.session_id, max(c.id) AS last_id FROM chat_messages c
             LEFT JOIN chat_threads t ON t.session_id = c.session_id
             WHERE NOT starts_with(c.session_id, $3) AND NOT starts_with(c.session_id, $5)
+              AND NOT starts_with(c.session_id, $7)
               AND coalesce(t.manager_id, 'manager') = $4
               AND t.client_id IS NOT DISTINCT FROM $6::text
               AND NOT EXISTS (
@@ -343,7 +352,7 @@ async def recent_conversations(
         ) m
         ORDER BY r.last_id DESC, m.id ASC
         """,
-        sessions, messages, PLANNER_THREAD_PREFIX, manager_id, TASK_THREAD_PREFIX, client_id,
+        sessions, messages, PLANNER_THREAD_PREFIX, manager_id, TASK_THREAD_PREFIX, client_id, WORKER_CHAT_PREFIX,
     )
     conversations: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -358,10 +367,11 @@ async def latest_main_web_thread(pool: asyncpg.Pool | asyncpg.Connection) -> str
     return await pool.fetchval(
         "SELECT m.session_id FROM chat_messages m LEFT JOIN chat_threads t USING (session_id) "
         "WHERE m.channel = 'web' AND NOT starts_with(m.session_id, $1) "
-        "AND NOT starts_with(m.session_id, $2) AND NOT starts_with(m.session_id, 'op-') "
+        "AND NOT starts_with(m.session_id, $2) AND NOT starts_with(m.session_id, $3) "
+        "AND NOT starts_with(m.session_id, 'op-') "
         "AND t.client_id IS NULL AND coalesce(t.manager_id, 'manager') = 'manager' "
         "GROUP BY m.session_id ORDER BY max(m.created_at) DESC, max(m.id) DESC LIMIT 1",
-        PLANNER_THREAD_PREFIX, TASK_THREAD_PREFIX)
+        PLANNER_THREAD_PREFIX, TASK_THREAD_PREFIX, WORKER_CHAT_PREFIX)
 
 
 async def thread_owner(session_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:

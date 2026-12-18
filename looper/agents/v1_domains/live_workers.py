@@ -10,11 +10,12 @@ from ..managers_api import DEFAULT_MANAGER_ID
 from ..ops import ErrorCode, OpError
 
 _NULL_BOOL: dict[str, Any] = {"type": ["boolean", "null"]}
+_NULL_INT: dict[str, Any] = {"type": ["integer", "null"]}
 _NUM: dict[str, Any] = {"type": "number"}
 
 _WORKER_FIELDS: dict[str, Any] = {
     "dispatch_id": _STR,
-    "task_id": _STR,
+    "task_id": _NULL_STR,
     "manager_id": _STR,
     "seat_key": _STR,
     "role_kind": {"type": "string", "enum": ["work", "review"]},
@@ -43,6 +44,19 @@ _WORKER_FIELDS: dict[str, Any] = {
     "created_at": _NULL_STR,
     "updated_at": _NULL_STR,
     "ended_at": _NULL_STR,
+    "dispatch_kind": {"type": "string", "enum": ["task", "direct_chat"]},
+    "specialist_id": _NULL_STR,
+    "project_id": _NULL_STR,
+    "chat_session_id": _NULL_STR,
+    "memory_version_used": _NULL_INT,
+    "active_ms": _INT,
+    "cold_start_ms": _INT,
+    "output_tokens": _INT,
+    "cache_creation_tokens": _INT,
+    "cost_usd": _NUM,
+    "total_fast_fix_rounds": _INT,
+    "review_rejections": _INT,
+    "first_pass_approved": _NULL_BOOL,
 }
 _WORKER = _object(_WORKER_FIELDS, list(_WORKER_FIELDS))
 _STARTED_WORKER = _object({**_WORKER_FIELDS, "reused": _BOOL}, [*_WORKER_FIELDS, "reused"])
@@ -65,6 +79,7 @@ _ROOM_MESSAGE = _object({
 
 _WORKER_SPEC = _object(
     {
+        "specialist_id": {"type": "string", "minLength": 1, "maxLength": 96},
         "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "seat_key": {"type": "string", "minLength": 1, "maxLength": 80},
         "role_kind": {"type": "string", "enum": ["work", "review"]},

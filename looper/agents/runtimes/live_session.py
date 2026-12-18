@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -199,11 +200,32 @@ class LiveTurnResult:
     outcome: str = "succeeded"  # "succeeded" | "failed"
     summary: str = ""
     session_id: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
     total_input_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0
+    cold_start_ms: int = 0
+    model: str | None = None
     interrupted: bool = False
     error: str | None = None
     files_modified: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.cache_read_tokens and not self.cached_input_tokens:
+            self.cached_input_tokens = int(self.cache_read_tokens)
+        elif self.cached_input_tokens and not self.cache_read_tokens:
+            self.cache_read_tokens = int(self.cached_input_tokens)
+        if self.total_input_tokens == 0 and (
+            self.input_tokens or self.cached_input_tokens or self.cache_creation_tokens
+        ):
+            self.total_input_tokens = max(
+                0,
+                int(self.input_tokens) + int(self.cached_input_tokens) + int(self.cache_creation_tokens),
+            )
 
 
 class LiveChatSession(Protocol):
@@ -235,28 +257,99 @@ class LiveChatSession(Protocol):
 
 def _extract_tokens(event: Mapping[str, Any]) -> tuple[int, int]:
     """Return ``(cached_input_tokens, total_input_tokens)`` from a result or usage event."""
+    metrics = _extract_usage_metrics(event)
+    return metrics["cached_input_tokens"], metrics["total_input_tokens"]
+
+
+def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized token counts, cost, duration, and model from a runtime event."""
+    out: dict[str, Any] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "cache_creation_tokens": 0,
+        "total_input_tokens": 0,
+        "cost_usd": 0.0,
+        "duration_ms": 0,
+        "model": None,
+    }
+    raw_model = event.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        msg = event.get("message")
+        if isinstance(msg, Mapping):
+            raw_model = msg.get("model")
+    if isinstance(raw_model, str) and raw_model.strip():
+        out["model"] = raw_model.strip()
+
+    for dur_key in ("duration_ms", "durationMs", "duration_api_ms"):
+        raw_dur = event.get(dur_key)
+        if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+            out["duration_ms"] = int(raw_dur)
+            break
+
+    for cost_key in ("total_cost_usd", "cost_usd", "costUsd"):
+        raw_cost = event.get(cost_key)
+        if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+            out["cost_usd"] = float(raw_cost)
+            break
+
     usage = event.get("usage")
     if not isinstance(usage, Mapping):
-        return 0, 0
+        msg = event.get("message")
+        if isinstance(msg, Mapping) and isinstance(msg.get("usage"), Mapping):
+            usage = msg["usage"]
+    if not isinstance(usage, Mapping):
+        return out
+
     cached = int(
         usage.get("cache_read_input_tokens")
+        or usage.get("cache_read_tokens")
         or usage.get("cached_input_tokens")
         or usage.get("cachedInputTokens")
         or usage.get("cachedReadTokens")
         or 0
     )
     raw_in = int(usage.get("input_tokens") or usage.get("inputTokens") or 0)
+    raw_out = int(usage.get("output_tokens") or usage.get("outputTokens") or 0)
     cache_create = int(
         usage.get("cache_creation_input_tokens")
+        or usage.get("cache_creation_tokens")
         or usage.get("cache_write_input_tokens")
         or usage.get("cacheWriteInputTokens")
         or usage.get("cachedWriteTokens")
         or 0
     )
+    if out["cost_usd"] == 0.0:
+        for cost_key in ("cost_usd", "total_cost_usd", "costUsd"):
+            raw_cost = usage.get(cost_key)
+            if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+                out["cost_usd"] = float(raw_cost)
+                break
     total = raw_in + cached + cache_create if raw_in and cached and raw_in < cached else max(raw_in, raw_in + cache_create)
     if cached > total:
         total = cached + raw_in
-    return max(0, cached), max(0, total)
+    out["input_tokens"] = max(0, raw_in)
+    out["output_tokens"] = max(0, raw_out)
+    out["cached_input_tokens"] = max(0, cached)
+    out["cache_creation_tokens"] = max(0, cache_create)
+    out["total_input_tokens"] = max(0, total)
+    return out
+
+
+def _merge_usage(acc: dict[str, Any], metrics: Mapping[str, Any]) -> None:
+    if metrics["total_input_tokens"] > 0:
+        acc["cached_input_tokens"] = max(acc["cached_input_tokens"], int(metrics["cached_input_tokens"]))
+        acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], int(metrics["cache_creation_tokens"]))
+        acc["total_input_tokens"] = max(acc["total_input_tokens"], int(metrics["total_input_tokens"]))
+        acc["input_tokens"] = max(acc["input_tokens"], int(metrics["input_tokens"]))
+    if metrics["output_tokens"] > 0:
+        acc["output_tokens"] = max(acc["output_tokens"], int(metrics["output_tokens"]))
+    if metrics["cost_usd"] > 0:
+        acc["cost_usd"] = max(acc["cost_usd"], float(metrics["cost_usd"]))
+    if metrics["duration_ms"] > 0:
+        acc["duration_ms"] = max(acc["duration_ms"], int(metrics["duration_ms"]))
+    if metrics["model"]:
+        acc["model"] = metrics["model"]
 
 
 def _extract_result_text(event: Mapping[str, Any]) -> str:
@@ -292,6 +385,7 @@ class ClaudeLiveSession:
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
         self._active_emitter: _LiveEventEmitter | None = None
+        self._pending_cold_start_ms: int = 0
 
     @property
     def session_id(self) -> str | None:
@@ -304,8 +398,10 @@ class ClaudeLiveSession:
     async def start(self) -> None:
         if self._resident.started:
             return
+        t0 = time.monotonic()
         cmd = [*self._command, *self._resume_args] if (self._resume_session_id and self._resume_args) else list(self._command)
         await self._resident.start(cmd, cwd=self._cwd, signature=self._signature, env=self._env)
+        self._pending_cold_start_ms = max(0, int((time.monotonic() - t0) * 1000))
 
     async def run_turn(
         self,
@@ -313,21 +409,29 @@ class ClaudeLiveSession:
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
-        cached_tokens = 0
-        total_tokens = 0
+        cold_start_ms = self._pending_cold_start_ms
+        self._pending_cold_start_ms = 0
+        turn_t0 = time.monotonic()
+        acc: dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "total_input_tokens": 0,
+            "cost_usd": 0.0,
+            "duration_ms": 0,
+            "model": None,
+        }
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
-            nonlocal cached_tokens, total_tokens, last_text
+            nonlocal last_text
             sid = event.get("session_id")
             if isinstance(sid, str) and sid:
                 self._session_id = sid
-            c, t = _extract_tokens(event)
-            if t > 0:
-                cached_tokens = max(cached_tokens, c)
-                total_tokens = max(total_tokens, t)
+            _merge_usage(acc, _extract_usage_metrics(event))
             if event.get("type") == "assistant":
                 msg = event.get("message")
                 if isinstance(msg, Mapping):
@@ -341,17 +445,23 @@ class ClaudeLiveSession:
         finally:
             if self._active_emitter is emitter:
                 self._active_emitter = None
+        wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
-        c, t = _extract_tokens(result_event)
-        if t > 0:
-            cached_tokens = max(cached_tokens, c)
-            total_tokens = max(total_tokens, t)
-        elif turn.usage is not None:
-            cached_tokens = max(cached_tokens, int(getattr(turn.usage, "cache_read_input_tokens", 0) or 0))
+        _merge_usage(acc, _extract_usage_metrics(result_event))
+        if turn.usage is not None:
+            cached = int(getattr(turn.usage, "cache_read_input_tokens", 0) or getattr(turn.usage, "cache_read_tokens", 0) or 0)
             in_tok = int(getattr(turn.usage, "input_tokens", 0) or 0)
-            total_tokens = max(total_tokens, in_tok + cached_tokens)
+            out_tok = int(getattr(turn.usage, "output_tokens", 0) or 0)
+            cc_tok = int(getattr(turn.usage, "cache_creation_input_tokens", 0) or getattr(turn.usage, "cache_creation_tokens", 0) or 0)
+            cost_val = float(getattr(turn.usage, "cost_usd", 0.0) or 0.0)
+            acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
+            acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
+            acc["input_tokens"] = max(acc["input_tokens"], in_tok)
+            acc["output_tokens"] = max(acc["output_tokens"], out_tok)
+            acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
+            acc["cost_usd"] = max(acc["cost_usd"], cost_val)
         is_error = bool(result_event.get("is_error"))
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
@@ -360,8 +470,16 @@ class ClaudeLiveSession:
             outcome="failed" if is_error else "succeeded",
             summary=summary,
             session_id=self._session_id,
-            cached_input_tokens=cached_tokens,
-            total_input_tokens=total_tokens,
+            input_tokens=acc["input_tokens"],
+            output_tokens=acc["output_tokens"],
+            cached_input_tokens=acc["cached_input_tokens"],
+            cache_read_tokens=acc["cached_input_tokens"],
+            cache_creation_tokens=acc["cache_creation_tokens"],
+            total_input_tokens=acc["total_input_tokens"],
+            cost_usd=acc["cost_usd"],
+            duration_ms=acc["duration_ms"] or wall_ms,
+            cold_start_ms=cold_start_ms,
+            model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
         )
@@ -400,6 +518,8 @@ class CodexLiveSession:
         self._app = app_session
         self.runtime_type = runtime_type
         self._active_emitter: _LiveEventEmitter | None = None
+        self._started_once: bool = False
+        self._pending_cold_start_ms: int = 0
 
     @property
     def session_id(self) -> str | None:
@@ -410,15 +530,31 @@ class CodexLiveSession:
         return True
 
     async def start(self) -> None:
+        if self._started_once:
+            return
+        t0 = time.monotonic()
         await self._app.start()
+        self._started_once = True
+        self._pending_cold_start_ms = max(0, int((time.monotonic() - t0) * 1000))
 
     async def run_turn(
         self,
         prompt: str,
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
-        cached_tokens = 0
-        total_tokens = 0
+        cold_start_ms = self._pending_cold_start_ms
+        self._pending_cold_start_ms = 0
+        turn_t0 = time.monotonic()
+        acc: dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "total_input_tokens": 0,
+            "cost_usd": 0.0,
+            "duration_ms": 0,
+            "model": None,
+        }
         last_text = ""
         is_error = False
         err_msg: str | None = None
@@ -428,10 +564,7 @@ class CodexLiveSession:
 
         try:
             async for event in self._app.run_turn(prompt):
-                c, t = _extract_tokens(event)
-                if t > 0:
-                    cached_tokens = max(cached_tokens, c)
-                    total_tokens = max(total_tokens, t)
+                _merge_usage(acc, _extract_usage_metrics(event))
                 if event.get("type") == "assistant":
                     msg = event.get("message")
                     if isinstance(msg, Mapping):
@@ -451,13 +584,21 @@ class CodexLiveSession:
         finally:
             if self._active_emitter is emitter:
                 self._active_emitter = None
-
+        wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
             summary=last_text,
             session_id=self._app.session_id,
-            cached_input_tokens=cached_tokens,
-            total_input_tokens=total_tokens,
+            input_tokens=acc["input_tokens"],
+            output_tokens=acc["output_tokens"],
+            cached_input_tokens=acc["cached_input_tokens"],
+            cache_read_tokens=acc["cached_input_tokens"],
+            cache_creation_tokens=acc["cache_creation_tokens"],
+            total_input_tokens=acc["total_input_tokens"],
+            cost_usd=acc["cost_usd"],
+            duration_ms=acc["duration_ms"] or wall_ms,
+            cold_start_ms=cold_start_ms,
+            model=acc["model"],
             interrupted=interrupted,
             error=err_msg,
         )
@@ -503,6 +644,7 @@ class AcpLiveSession:
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
         self._active_emitter: _LiveEventEmitter | None = None
+        self._pending_cold_start_ms: int = 0
 
     @property
     def _acp(self) -> AcpResidentSession | None:
@@ -526,8 +668,10 @@ class AcpLiveSession:
     async def start(self) -> None:
         if self._resident.started:
             return
+        t0 = time.monotonic()
         cmd = [*self._command, *self._resume_args] if (self._resume_session_id and self._resume_args) else list(self._command)
         await self._resident.start(cmd, cwd=self._cwd, signature=self._signature, env=self._env)
+        self._pending_cold_start_ms = max(0, int((time.monotonic() - t0) * 1000))
 
     async def run_turn(
         self,
@@ -535,21 +679,29 @@ class AcpLiveSession:
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
-        cached_tokens = 0
-        total_tokens = 0
+        cold_start_ms = self._pending_cold_start_ms
+        self._pending_cold_start_ms = 0
+        turn_t0 = time.monotonic()
+        acc: dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "total_input_tokens": 0,
+            "cost_usd": 0.0,
+            "duration_ms": 0,
+            "model": None,
+        }
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
-            nonlocal cached_tokens, total_tokens, last_text
+            nonlocal last_text
             sid = event.get("session_id")
             if isinstance(sid, str) and sid:
                 self._session_id = sid
-            c, t = _extract_tokens(event)
-            if t > 0:
-                cached_tokens = max(cached_tokens, c)
-                total_tokens = max(total_tokens, t)
+            _merge_usage(acc, _extract_usage_metrics(event))
             if event.get("type") == "assistant":
                 msg = event.get("message")
                 if isinstance(msg, Mapping):
@@ -563,13 +715,11 @@ class AcpLiveSession:
         finally:
             if self._active_emitter is emitter:
                 self._active_emitter = None
+        wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
-        c, t = _extract_tokens(result_event)
-        if t > 0:
-            cached_tokens = max(cached_tokens, c)
-            total_tokens = max(total_tokens, t)
+        _merge_usage(acc, _extract_usage_metrics(result_event))
         is_error = bool(result_event.get("is_error"))
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
@@ -578,8 +728,16 @@ class AcpLiveSession:
             outcome="failed" if is_error else "succeeded",
             summary=summary,
             session_id=self.session_id,
-            cached_input_tokens=cached_tokens,
-            total_input_tokens=total_tokens,
+            input_tokens=acc["input_tokens"],
+            output_tokens=acc["output_tokens"],
+            cached_input_tokens=acc["cached_input_tokens"],
+            cache_read_tokens=acc["cached_input_tokens"],
+            cache_creation_tokens=acc["cache_creation_tokens"],
+            total_input_tokens=acc["total_input_tokens"],
+            cost_usd=acc["cost_usd"],
+            duration_ms=acc["duration_ms"] or wall_ms,
+            cold_start_ms=cold_start_ms,
+            model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
         )
@@ -632,6 +790,7 @@ class ResidentFallbackLiveSession:
         self._resume_args = list(resume_args or ())
         self._session_id: str | None = resume_session_id
         self._active_emitter: _LiveEventEmitter | None = None
+        self._pending_cold_start_ms: int = 0
 
     @property
     def session_id(self) -> str | None:
@@ -644,8 +803,10 @@ class ResidentFallbackLiveSession:
     async def start(self) -> None:
         if getattr(self._resident, "started", False):
             return
+        t0 = time.monotonic()
         cmd = [*self._command, *self._resume_args] if (self._resume_session_id and self._resume_args) else list(self._command)
         await self._resident.start(cmd, cwd=self._cwd, signature=self._signature, env=self._env)
+        self._pending_cold_start_ms = max(0, int((time.monotonic() - t0) * 1000))
 
     async def run_turn(
         self,
@@ -653,21 +814,29 @@ class ResidentFallbackLiveSession:
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
         await self.start()
-        cached_tokens = 0
-        total_tokens = 0
+        cold_start_ms = self._pending_cold_start_ms
+        self._pending_cold_start_ms = 0
+        turn_t0 = time.monotonic()
+        acc: dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "total_input_tokens": 0,
+            "cost_usd": 0.0,
+            "duration_ms": 0,
+            "model": None,
+        }
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
 
         async def _collect(event: dict[str, Any]) -> None:
-            nonlocal cached_tokens, total_tokens, last_text
+            nonlocal last_text
             sid = event.get("session_id")
             if isinstance(sid, str) and sid:
                 self._session_id = sid
-            c, t = _extract_tokens(event)
-            if t > 0:
-                cached_tokens = max(cached_tokens, c)
-                total_tokens = max(total_tokens, t)
+            _merge_usage(acc, _extract_usage_metrics(event))
             if event.get("type") == "assistant":
                 msg = event.get("message")
                 if isinstance(msg, Mapping):
@@ -681,13 +850,11 @@ class ResidentFallbackLiveSession:
         finally:
             if self._active_emitter is emitter:
                 self._active_emitter = None
+        wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
         result_event = turn.result_event or {}
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
-        c, t = _extract_tokens(result_event)
-        if t > 0:
-            cached_tokens = max(cached_tokens, c)
-            total_tokens = max(total_tokens, t)
+        _merge_usage(acc, _extract_usage_metrics(result_event))
         is_error = bool(result_event.get("is_error"))
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
@@ -696,8 +863,16 @@ class ResidentFallbackLiveSession:
             outcome="failed" if is_error else "succeeded",
             summary=summary,
             session_id=self._session_id,
-            cached_input_tokens=cached_tokens,
-            total_input_tokens=total_tokens,
+            input_tokens=acc["input_tokens"],
+            output_tokens=acc["output_tokens"],
+            cached_input_tokens=acc["cached_input_tokens"],
+            cache_read_tokens=acc["cached_input_tokens"],
+            cache_creation_tokens=acc["cache_creation_tokens"],
+            total_input_tokens=acc["total_input_tokens"],
+            cost_usd=acc["cost_usd"],
+            duration_ms=acc["duration_ms"] or wall_ms,
+            cold_start_ms=cold_start_ms,
+            model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
         )

@@ -3110,9 +3110,14 @@ class ManagerAgent:
                 prepared.state, launch, prepared.switch, persona_scope=run.persona_scope),
                                                self._state_generation)
         asked = f"{note}\n\n{prepared.message}" if (note := self.ops.live_note(prepared.turn, prepared.note) if self.ops is not None else prepared.note) else prepared.message
+        coordinator_task_id = envelope.metadata.get("task_id")
+        if not coordinator_task_id:
+            skey = getattr(session, "key", None) or envelope.metadata.get("target_session_key") or ""
+            if isinstance(skey, str) and skey.startswith("task:web:"):
+                coordinator_task_id = skey.removeprefix("task:web:") or None
         run.recorder = recorder = ClaudeRunRecorder(
             agent_id=self.agent_id,
-            task_id=envelope.metadata.get("task_id"),
+            task_id=coordinator_task_id,
             command=command,
             cwd=str(self._session_work_dir()),
             input_text=native_text if native_text is not None else (f"{brief}\n\n{asked}" if brief else asked),

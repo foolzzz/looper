@@ -246,7 +246,10 @@ def test_error_details_are_optional_and_typed():
         "current_version": {"type": "integer"}, "current_run_no": {"type": "integer"},
         "requested_runtime": {"type": "string"}, "supported": {"type": "string"},
         "reason": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}},
-        "affected_uses": {"type": "array", "items": {"type": "string"}}}
+        "affected_uses": {"type": "array", "items": {"type": "string"}},
+        "branch": {"type": "string"}, "dirty_files": {"type": "array", "items": {"type": "string"}},
+        "unmerged_commits": {"type": "array", "items": {"type": "string"}},
+        "worktree_path": {"type": "string"}}
     assert api_v1.STATUS[ErrorCode.TASK_ACTIVE] == "400 Bad Request"
     assert api_v1.STATUS[ErrorCode.TASK_RUN_CHANGED] == "409 Conflict"
 

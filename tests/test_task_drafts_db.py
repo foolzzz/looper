@@ -490,7 +490,13 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
         "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees",
         # Read-only token & budget spend analytics by time range, project, and task; no Manager tool.
-        "cost_analytics"}
+        "cost_analytics",
+        # 4-dimension collaboration efficiency metrics & global/project resident specialists + direct workbench chat.
+        "metrics.collaboration_overview", "metrics.task_collaboration",
+        "specialists.archive", "specialists.create", "specialists.direct_chat.close",
+        "specialists.get", "specialists.list",
+        "specialists.memory.approve_draft", "specialists.memory.rollback", "specialists.memory.update",
+        "specialists.promote_from_dispatch", "specialists.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

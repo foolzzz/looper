@@ -503,8 +503,11 @@ def _stripped_document():
     document = copy.deepcopy(api_v1.document())
     send = document["paths"]["/operator_chat/send"]["post"]
     branches = send["requestBody"]["content"]["application/json"]["schema"]["properties"]["target"]["oneOf"]
-    kept = [branch for branch in branches if branch["properties"]["kind"].get("const") != "task"]
-    assert len(kept) == len(branches) - 1
+    kept = [
+        branch for branch in branches
+        if branch["properties"]["kind"].get("const") not in ("task", "live_worker", "specialist")
+    ]
+    assert len(kept) == len(branches) - 3
     send["requestBody"]["content"]["application/json"]["schema"]["properties"]["target"]["oneOf"] = kept
     events = document["paths"]["/operator_chat/reply_events"]["post"]["responses"]["200"]["content"][
         "text/event-stream"]["schema"]["x-looper-events"]
@@ -553,6 +556,9 @@ def _stripped_document():
     for code in ("invalid_cursor", "cursor_session_mismatch"):
         assert code in codes
         codes.remove(code)
+    err_details = document["components"]["schemas"]["OpError"]["properties"]["error"]["properties"]["details"]["properties"]
+    for detail_key in ("branch", "dirty_files", "unmerged_commits", "worktree_path"):
+        assert err_details.pop(detail_key, None) is not None
     # Additive session-fork endpoint; existing /operator_chat/* contracts are unchanged.
     assert document["paths"].pop("/operator_chat/fork_session", None) is not None
     # Additive non-active task archive endpoints; existing /operator_chat/* contracts are unchanged.

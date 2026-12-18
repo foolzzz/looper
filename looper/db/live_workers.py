@@ -68,7 +68,8 @@ async def upsert_dispatch(
             owned_paths, state, keep_open, transport_mode, prompt_signature, provider_session_id,
             runtime_type, turn_count, cached_input_tokens, total_input_tokens, last_outcome,
             last_summary, files_modified, review_mode, review_verdict, last_reviewed_sha,
-            fast_fix_rounds, idle_expires_at, ended_at
+            fast_fix_rounds, idle_expires_at, ended_at,
+            specialist_id, project_id, chat_session_id, memory_version_used, knowledge_sha256, lease_owner
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
@@ -76,7 +77,8 @@ async def upsert_dispatch(
             $15::jsonb, $16, $17, $18, $19, $20,
             $21, $22, $23, $24, $25,
             $26, $27::jsonb, $28, $29, $30,
-            $31, $32, $33
+            $31, $32, $33,
+            $34, $35, $36, $37, $38, $39
         )
         ON CONFLICT (task_id, seat_key) DO UPDATE SET
             manager_id = EXCLUDED.manager_id,
@@ -109,6 +111,12 @@ async def upsert_dispatch(
             fast_fix_rounds = EXCLUDED.fast_fix_rounds,
             idle_expires_at = EXCLUDED.idle_expires_at,
             ended_at = EXCLUDED.ended_at,
+            specialist_id = COALESCE(EXCLUDED.specialist_id, live_worker_dispatches.specialist_id),
+            project_id = COALESCE(EXCLUDED.project_id, live_worker_dispatches.project_id),
+            chat_session_id = COALESCE(EXCLUDED.chat_session_id, live_worker_dispatches.chat_session_id),
+            memory_version_used = COALESCE(EXCLUDED.memory_version_used, live_worker_dispatches.memory_version_used),
+            knowledge_sha256 = COALESCE(EXCLUDED.knowledge_sha256, live_worker_dispatches.knowledge_sha256),
+            lease_owner = COALESCE(EXCLUDED.lease_owner, live_worker_dispatches.lease_owner),
             updated_at = now()
         RETURNING {_COLUMNS}
         """,
@@ -145,6 +153,12 @@ async def upsert_dispatch(
         int(row.get("fast_fix_rounds") or 0),
         row.get("idle_expires_at"),
         row.get("ended_at"),
+        row.get("specialist_id"),
+        row.get("project_id"),
+        row.get("chat_session_id"),
+        row.get("memory_version_used"),
+        row.get("knowledge_sha256"),
+        row.get("lease_owner"),
     )
     assert record is not None
     return _row(record)
@@ -295,6 +309,8 @@ async def list_dispatches(
     states: Sequence[str] | None = None,
     role_kind: str | None = None,
     dispatch_kind: str | None = None,
+    specialist_id: str | None = None,
+    project_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> list[dict[str, Any]]:
     conn = pool or get_pool()
@@ -315,12 +331,123 @@ async def list_dispatches(
     if dispatch_kind is not None:
         args.append(dispatch_kind)
         clauses.append(f"dispatch_kind = ${len(args)}")
+    if specialist_id is not None:
+        args.append(specialist_id)
+        clauses.append(f"specialist_id = ${len(args)}")
+    if project_id is not None:
+        args.append(project_id)
+        clauses.append(f"project_id = ${len(args)}")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     records = await conn.fetch(
         f"SELECT {_COLUMNS} FROM live_worker_dispatches {where} ORDER BY created_at ASC, id ASC",
         *args,
     )
     return [_row(record) for record in records]
+
+
+async def list_active_shared_work_dispatches(
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Return all active writable dispatches in ``shared`` mode across all tasks and direct chats."""
+    conn = pool or get_pool()
+    records = await conn.fetch(
+        f"""
+        SELECT {_COLUMNS} FROM live_worker_dispatches
+        WHERE role_kind = 'work'
+          AND worktree_mode = 'shared'
+          AND state IN ('starting', 'working', 'idle')
+        ORDER BY created_at ASC, id ASC
+        """
+    )
+    return [_row(record) for record in records]
+
+
+async def max_event_seq(
+    dispatch_id: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Return the highest persisted coarse event sequence for ``dispatch_id`` (0 when none)."""
+    conn = pool or get_pool()
+    val = await conn.fetchval(
+        "SELECT COALESCE(MAX(seq), 0) FROM live_worker_events WHERE dispatch_id = $1",
+        dispatch_id,
+    )
+    return int(val or 0)
+
+
+async def append_event(
+    dispatch_id: str,
+    seq: int,
+    kind: str,
+    text: str,
+    *,
+    actor: str = "worker",
+    metadata: Mapping[str, Any] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> None:
+    """Persist one coarse live worker event (idempotent on ``(dispatch_id, seq)``)."""
+    conn = pool or get_pool()
+    eff_actor = actor if actor in ("operator", "coordinator", "worker", "room", "system") else "worker"
+    await conn.execute(
+        """
+        INSERT INTO live_worker_events (dispatch_id, seq, kind, actor, text, metadata)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+        ON CONFLICT (dispatch_id, seq) DO NOTHING
+        """,
+        dispatch_id,
+        int(seq),
+        str(kind),
+        eff_actor,
+        str(text or ""),
+        json.dumps(dict(metadata or {}), ensure_ascii=False),
+    )
+
+
+async def list_events(
+    dispatch_id: str,
+    *,
+    limit: int = 200,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Return the latest ``limit`` persisted coarse events for ``dispatch_id``, oldest first."""
+    conn = pool or get_pool()
+    capped = max(1, min(int(limit or 50), 500))
+    rows = await conn.fetch(
+        """
+        SELECT seq, kind, actor, text, metadata, created_at
+        FROM (
+            SELECT seq, kind, actor, text, metadata, created_at
+            FROM live_worker_events
+            WHERE dispatch_id = $1
+            ORDER BY seq DESC
+            LIMIT $2
+        ) sub
+        ORDER BY seq ASC
+        """,
+        dispatch_id,
+        capped,
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        meta = r["metadata"]
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = {}
+        elif not isinstance(meta, dict):
+            meta = {}
+        out.append({
+            "seq": int(r["seq"]),
+            "kind": str(r["kind"]),
+            "actor": str(r["actor"]),
+            "text": str(r["text"] or ""),
+            "metadata": meta,
+            "created_at": r["created_at"].isoformat() if isinstance(r["created_at"], datetime) else str(r["created_at"] or ""),
+        })
+    return out
 
 
 async def count_by_tasks(
