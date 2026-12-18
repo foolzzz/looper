@@ -51,6 +51,7 @@ import {
   type DesktopNotificationEventKind,
   NotificationCoalescer,
   extractHashFromUrl,
+  getPresenceSnapshot,
   shouldSuppressForFocusedWindows,
 } from "../core/notification-policy";
 import {
@@ -88,6 +89,15 @@ import {
   isSameOriginPopoutUrl,
   normalizePopoutKey,
 } from "../core/popout-window-manager";
+import {
+  type PersistedOpenPopoutWindow,
+  type PopoutBounds,
+  PopoutOpenWindowsStore,
+} from "../core/popout-bounds";
+import {
+  BackgroundThrottlingLeaseManager,
+  StartupDeferralQueue,
+} from "../core/startup-deferral";
 import {
   buildCreateManagerSessionBody,
   fetchLiveWorkers,
@@ -211,6 +221,12 @@ const popOutWindowById = new Map<number, BrowserWindow>();
 const popoutRegistry = new PopoutRegistry();
 const popoutBoundsSaveTimers = new Map<number, NodeJS.Timeout>();
 let popoutBoundsStore: PopoutBoundsStore | null = null;
+let popoutOpenWindowsStore: PopoutOpenWindowsStore | null = null;
+let hasRestoredPopoutsOnLaunch = false;
+let systemLockedOrSuspended = false;
+const throttlingManager = new BackgroundThrottlingLeaseManager();
+let startupDeferralQueue: StartupDeferralQueue | null = null;
+let mainWindowReadyFallbackTimer: NodeJS.Timeout | null = null;
 const configuredPartitions = new Set<string>();
 const activeServerTokens = new Map<string, string>();
 const activeServerResolvedUrls = new Map<string, string>();
@@ -1121,6 +1137,11 @@ function recreateWorkspaceViewForServer(server: LooperServerEntry, targetUrl: st
   workspaceView = view;
   activeWorkspacePartitionId = partitionName;
   mainWindow.contentView.addChildView(view);
+  throttlingManager.register(
+    "main-workspace",
+    view.webContents,
+    Boolean(!mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()),
+  );
   layoutViews();
   return view;
 }
@@ -1351,6 +1372,24 @@ function getSystemIdleSecondsSafely(): number | undefined {
     return typeof idle === "number" && Number.isFinite(idle) ? idle : undefined;
   } catch {
     return undefined;
+  }
+}
+
+function currentPresenceSnapshot() {
+  return getPresenceSnapshot(getSystemIdleSecondsSafely(), {
+    lockedOrSuspended: systemLockedOrSuspended,
+  });
+}
+
+function broadcastPresenceSnapshot(): void {
+  const snapshot = currentPresenceSnapshot();
+  if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+    workspaceView.webContents.send("looper-desktop:presence-changed", snapshot);
+  }
+  for (const win of popOutWindows) {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send("looper-desktop:presence-changed", snapshot);
+    }
   }
 }
 
@@ -1619,6 +1658,63 @@ function handleWorkspaceWindowOpen(url: string): { action: "deny" } {
   return { action: "deny" };
 }
 
+function getPopoutOpenWindowsStore(): PopoutOpenWindowsStore {
+  if (!popoutOpenWindowsStore) {
+    popoutOpenWindowsStore = new PopoutOpenWindowsStore(
+      path.join(app.getPath("userData"), "popout-windows.json"),
+    );
+  }
+  return popoutOpenWindowsStore;
+}
+
+function persistOpenPopoutWindowsSnapshot(): void {
+  if (IS_HEADLESS_MODE) return;
+  try {
+    const snapshot: PersistedOpenPopoutWindow[] = [];
+    for (const entry of popoutRegistry.list()) {
+      const win = popOutWindowById.get(entry.windowId);
+      if (!win || win.isDestroyed()) continue;
+      const bounds = win.getBounds();
+      snapshot.push({
+        key: entry.key,
+        routeHash: entry.routeHash,
+        title: win.getTitle() || undefined,
+        bounds: {
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+        },
+      });
+    }
+    const activeServerId = serverStore ? serverStore.getActive().id : undefined;
+    getPopoutOpenWindowsStore().save(snapshot, activeServerId);
+  } catch {
+    // Non-fatal if userData is unwritable
+  }
+}
+
+async function restorePersistedPopoutWindows(): Promise<void> {
+  if (IS_HEADLESS_MODE || isQuitting || hasRestoredPopoutsOnLaunch || !serverStore) return;
+  hasRestoredPopoutsOnLaunch = true;
+  try {
+    const activeServerId = serverStore.getActive().id;
+    const displays = screen.getAllDisplays().map((d) => d.workArea);
+    const saved = getPopoutOpenWindowsStore().load(displays, activeServerId);
+    for (const item of saved) {
+      if (isQuitting) break;
+      await openRegisteredPopoutWindow({
+        key: item.key,
+        routeHash: item.routeHash,
+        title: item.title,
+        initialBounds: item.bounds,
+      });
+    }
+  } catch {
+    // Non-fatal if persisted popout list cannot be restored
+  }
+}
+
 function flushPopoutBoundsForWindow(windowId: number, key: string, win: BrowserWindow): void {
   const timer = popoutBoundsSaveTimers.get(windowId);
   if (timer) {
@@ -1636,6 +1732,9 @@ function flushPopoutBoundsForWindow(windowId: number, key: string, win: BrowserW
       width: bounds.width,
       height: bounds.height,
     });
+    if (!isQuitting) {
+      persistOpenPopoutWindowsSnapshot();
+    }
   } catch {
     // Non-fatal if userData is unwritable
   }
@@ -1660,6 +1759,7 @@ async function openRegisteredPopoutWindow(options: {
   key: string;
   routeHash: string;
   title?: string;
+  initialBounds?: PopoutBounds;
 }): Promise<{ ok: boolean; reused?: boolean; windowId?: number; error?: string }> {
   try {
     const key = options.key.trim()
@@ -1711,7 +1811,7 @@ async function openRegisteredPopoutWindow(options: {
     }
 
     const displays = screen.getAllDisplays().map((d) => d.workArea);
-    const restored = getPopoutBoundsStore().get(key, displays);
+    const restored = options.initialBounds ?? getPopoutBoundsStore().get(key, displays);
     let width = restored.width;
     let height = restored.height;
     let x = restored.x;
@@ -1762,6 +1862,8 @@ async function openRegisteredPopoutWindow(options: {
 
     popOutWindows.add(win);
     popOutWindowById.set(windowId, win);
+    const throttlingId = `popout-${windowId}`;
+    throttlingManager.register(throttlingId, win.webContents, win.isVisible() && !win.isMinimized());
     popoutRegistry.register({
       windowId,
       key,
@@ -1769,6 +1871,9 @@ async function openRegisteredPopoutWindow(options: {
       focused: win.isFocused(),
       visible: win.isVisible(),
     });
+    if (!isQuitting) {
+      persistOpenPopoutWindowsSnapshot();
+    }
 
     win.on("focus", () => {
       popoutRegistry.updateFocus(windowId, true);
@@ -1778,9 +1883,19 @@ async function openRegisteredPopoutWindow(options: {
     });
     win.on("show", () => {
       popoutRegistry.updateVisibility(windowId, true);
+      throttlingManager.setVisible(throttlingId, true);
+    });
+    win.on("restore", () => {
+      popoutRegistry.updateVisibility(windowId, true);
+      throttlingManager.setVisible(throttlingId, true);
     });
     win.on("hide", () => {
       popoutRegistry.updateVisibility(windowId, false);
+      throttlingManager.setVisible(throttlingId, false);
+    });
+    win.on("minimize", () => {
+      popoutRegistry.updateVisibility(windowId, false);
+      throttlingManager.setVisible(throttlingId, false);
     });
     win.on("move", () => {
       schedulePopoutBoundsSave(windowId, key, win);
@@ -1792,6 +1907,9 @@ async function openRegisteredPopoutWindow(options: {
       const nextHash = extractHashFromUrl(navUrl);
       if (nextHash) {
         popoutRegistry.updateRouteHash(windowId, nextHash);
+        if (!isQuitting) {
+          persistOpenPopoutWindowsSnapshot();
+        }
       }
     });
     win.webContents.on("did-finish-load", () => {
@@ -1809,9 +1927,13 @@ async function openRegisteredPopoutWindow(options: {
         clearTimeout(pending);
         popoutBoundsSaveTimers.delete(windowId);
       }
+      throttlingManager.unregister(throttlingId);
       popOutWindows.delete(win);
       popOutWindowById.delete(windowId);
       popoutRegistry.unregisterByWindowId(windowId);
+      if (!isQuitting) {
+        persistOpenPopoutWindowsSnapshot();
+      }
     });
 
     if (server.kind === "local") {
@@ -2638,8 +2760,46 @@ function createMainWindow(): void {
     },
   });
   mainWindow.contentView.addChildView(chromeView);
+  throttlingManager.register(
+    "main-chrome",
+    chromeView.webContents,
+    Boolean(!IS_SMOKE_TEST && mainWindow.isVisible() && !mainWindow.isMinimized()),
+  );
+
+  const signalMainWindowReady = () => {
+    if (mainWindowReadyFallbackTimer) {
+      clearTimeout(mainWindowReadyFallbackTimer);
+      mainWindowReadyFallbackTimer = null;
+    }
+    startupDeferralQueue?.markReady();
+  };
+  (mainWindow as unknown as { once?: (event: string, listener: () => void) => void }).once?.(
+    "ready-to-show",
+    signalMainWindowReady,
+  );
+  chromeView.webContents.once("did-finish-load", signalMainWindowReady);
+  if (!mainWindowReadyFallbackTimer) {
+    mainWindowReadyFallbackTimer = setTimeout(signalMainWindowReady, 1500);
+  }
+
   void chromeView.webContents.loadFile(path.join(SHELL_DIR, "shell.html"));
 
+  mainWindow.on("show", () => {
+    throttlingManager.setVisible("main-workspace", true);
+    throttlingManager.setVisible("main-chrome", true);
+  });
+  mainWindow.on("restore", () => {
+    throttlingManager.setVisible("main-workspace", true);
+    throttlingManager.setVisible("main-chrome", true);
+  });
+  mainWindow.on("hide", () => {
+    throttlingManager.setVisible("main-workspace", false);
+    throttlingManager.setVisible("main-chrome", false);
+  });
+  mainWindow.on("minimize", () => {
+    throttlingManager.setVisible("main-workspace", false);
+    throttlingManager.setVisible("main-chrome", false);
+  });
   mainWindow.on("resize", () => {
     layoutViews();
     scheduleMainWindowStateSave();
@@ -2663,6 +2823,8 @@ function createMainWindow(): void {
     }
   });
   mainWindow.on("closed", () => {
+    throttlingManager.unregister("main-workspace");
+    throttlingManager.unregister("main-chrome");
     mainWindow = null;
     chromeView = null;
     workspaceView = null;
@@ -3382,22 +3544,61 @@ function registerIpcHandlers(): void {
     terminalManager.closeAll();
   });
 
-  ipcMain.handle("looper-desktop:terminal-open", (_event, cwd: string) => {
-    const active = getActiveServer();
-    if (active.kind !== "local") {
-      return { ok: false, error: "Built-in terminal is only available on the Local Looper server" };
+  ipcMain.handle("looper-desktop:get-presence", () => {
+    return currentPresenceSnapshot();
+  });
+
+  ipcMain.handle("looper-desktop:set-streaming-active", (event, active: boolean) => {
+    if (!isAuthorizedWorkspaceSender(event.sender)) return;
+    let targetId = "main-workspace";
+    for (const [winId, win] of popOutWindowById.entries()) {
+      if (!win.isDestroyed() && win.webContents.id === event.sender.id) {
+        targetId = `popout-${winId}`;
+        break;
+      }
     }
-    try {
-      const info = terminalManager.open(cwd);
-      return { ok: true, sessionId: info.sessionId, cwd: info.cwd };
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    if (active) {
+      throttlingManager.acquireLease(targetId, "renderer-stream");
+    } else {
+      throttlingManager.releaseLease(targetId, "renderer-stream");
     }
   });
+
+  ipcMain.handle(
+    "looper-desktop:terminal-open",
+    (_event, cwd: string, options?: { key?: string; reuse?: boolean }) => {
+      const active = getActiveServer();
+      if (active.kind !== "local") {
+        return { ok: false, error: "Built-in terminal is only available on the Local Looper server" };
+      }
+      try {
+        const info = terminalManager.open(cwd, {
+          key: typeof options?.key === "string" ? options.key : undefined,
+          reuse: typeof options?.reuse === "boolean" ? options.reuse : undefined,
+        });
+        return {
+          ok: true,
+          sessionId: info.sessionId,
+          cwd: info.cwd,
+          reused: info.reused === true,
+          buffer: info.buffer ?? "",
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
 
   ipcMain.handle("looper-desktop:terminal-write", (_event, sessionId: string, data: string) => {
     return terminalManager.write(sessionId, data);
   });
+
+  ipcMain.handle(
+    "looper-desktop:terminal-resize",
+    (_event, sessionId: string, cols: number, rows: number) => {
+      return terminalManager.resize(sessionId, cols, rows);
+    },
+  );
 
   ipcMain.handle("looper-desktop:terminal-close", (_event, sessionId: string) => {
     return terminalManager.close(sessionId);
@@ -3470,7 +3671,14 @@ app.on("open-url", (event, url) => {
 });
 
 app.on("before-quit", () => {
+  persistOpenPopoutWindowsSnapshot();
   isQuitting = true;
+  if (mainWindowReadyFallbackTimer) {
+    clearTimeout(mainWindowReadyFallbackTimer);
+    mainWindowReadyFallbackTimer = null;
+  }
+  startupDeferralQueue?.dispose();
+  startupDeferralQueue = null;
   flushMainWindowState();
   for (const entry of popoutRegistry.list()) {
     const win = popOutWindowById.get(entry.windowId);
@@ -3617,6 +3825,12 @@ app.whenReady().then(async () => {
     },
   });
 
+  startupDeferralQueue = new StartupDeferralQueue({
+    onError: (label, err) => {
+      console.error(`[startup-defer] task "${label}" failed:`, err);
+    },
+  });
+
   setupApplicationMenu();
   registerIpcHandlers();
   createMainWindow();
@@ -3631,12 +3845,40 @@ app.whenReady().then(async () => {
     return;
   }
 
-  currentTrayIconVariant = "normal";
-  tray = new Tray(createTrayIcon("normal"));
-  updateTrayMenu();
+  // Defer non-critical startup work until after the first main window becomes ready-to-show,
+  // chained via setImmediate so first paint stays unblocked.
+  startupDeferralQueue.enqueue("tray-init", () => {
+    if (isQuitting || tray) return;
+    currentTrayIconVariant = "normal";
+    tray = new Tray(createTrayIcon("normal"));
+    updateTrayMenu();
+  });
 
-  const initialShortcutState = shortcutManager.initialize();
-  broadcastShortcutState(initialShortcutState);
+  startupDeferralQueue.enqueue("global-shortcuts", () => {
+    if (isQuitting || !shortcutManager) return;
+    const initialShortcutState = shortcutManager.initialize();
+    broadcastShortcutState(initialShortcutState);
+  });
+
+  startupDeferralQueue.enqueue("presence-power-monitor", () => {
+    if (isQuitting) return;
+    powerMonitor.on("suspend", () => {
+      systemLockedOrSuspended = true;
+      broadcastPresenceSnapshot();
+    });
+    powerMonitor.on("lock-screen", () => {
+      systemLockedOrSuspended = true;
+      broadcastPresenceSnapshot();
+    });
+    powerMonitor.on("resume", () => {
+      systemLockedOrSuspended = false;
+      broadcastPresenceSnapshot();
+    });
+    powerMonitor.on("unlock-screen", () => {
+      systemLockedOrSuspended = false;
+      broadcastPresenceSnapshot();
+    });
+  });
 
   const initialUri = pendingDeepLinkUri || extractPairingUriFromArgv(process.argv);
   if (initialUri) {
@@ -3646,6 +3888,13 @@ app.whenReady().then(async () => {
     await attachActiveServer();
   }
 
-  ensureMainSseClientStarted(false);
-  ensureFallbackPolling();
+  startupDeferralQueue.enqueue("sse-and-fallback-polling", () => {
+    if (isQuitting) return;
+    ensureMainSseClientStarted(false);
+    ensureFallbackPolling();
+  });
+
+  startupDeferralQueue.enqueue("restore-popout-windows", async () => {
+    await restorePersistedPopoutWindows();
+  });
 });

@@ -12,9 +12,18 @@ export interface DesktopWorktreeApp {
   label: string;
 }
 
+export interface DesktopPresenceSnapshot {
+  idleSeconds: number;
+  away: boolean;
+  active?: boolean;
+}
+
 export interface LooperDesktopBridge {
   isDesktop: true;
   getContext(): Promise<DesktopBridgeContext>;
+  getPresence?(): Promise<DesktopPresenceSnapshot>;
+  onPresenceChange?(cb: (snapshot: DesktopPresenceSnapshot) => void): () => void;
+  setStreamingActive?(active: boolean): Promise<void>;
   listApps(): Promise<DesktopWorktreeApp[]>;
   openPath(dirPath: string, appId?: string): Promise<{ ok: boolean; error?: string }>;
   setTheme?(preference: "dark" | "light" | "system"): Promise<void>;

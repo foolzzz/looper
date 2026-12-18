@@ -87,6 +87,52 @@ function normalizeIdleSeconds(raw: number | undefined): number {
   return Math.max(0, raw);
 }
 
+export interface PresenceSnapshot {
+  idleSeconds: number;
+  away: boolean;
+  active: boolean;
+}
+
+/**
+ * Determine whether the operator is idle/away from the workstation.
+ */
+export function isOperatorAway(
+  systemIdleSeconds: number | undefined,
+  thresholdSeconds = AWAY_IDLE_THRESHOLD_SECONDS,
+): boolean {
+  const safeThreshold =
+    typeof thresholdSeconds === "number" && Number.isFinite(thresholdSeconds) && thresholdSeconds > 0
+      ? thresholdSeconds
+      : AWAY_IDLE_THRESHOLD_SECONDS;
+  return normalizeIdleSeconds(systemIdleSeconds) >= safeThreshold;
+}
+
+/**
+ * Build a lightweight presence snapshot exposed to workspace renderers so unread
+ * badges are not falsely cleared while the operator is away from desk.
+ */
+export function getPresenceSnapshot(
+  systemIdleSeconds: number | undefined,
+  options?: { lockedOrSuspended?: boolean },
+): PresenceSnapshot {
+  const idleSeconds = normalizeIdleSeconds(systemIdleSeconds);
+  const away = Boolean(options?.lockedOrSuspended) || idleSeconds >= AWAY_IDLE_THRESHOLD_SECONDS;
+  const active = !away && idleSeconds < ACTIVE_IDLE_THRESHOLD_SECONDS;
+  return { idleSeconds, away, active };
+}
+
+/**
+ * Presence-aware auto-ack guard: unread markers should only be cleared when
+ * the document is visible, the window has focus, and the operator is not idle/away.
+ */
+export function shouldAutoAckUnread(input: {
+  documentVisible: boolean;
+  windowFocused: boolean;
+  away: boolean;
+}): boolean {
+  return Boolean(input.documentVisible) && Boolean(input.windowFocused) && !input.away;
+}
+
 /**
  * Decide whether an OS desktop notification popup should be suppressed based on
  * Looper window focus, active route, and presence-aware system idle duration:

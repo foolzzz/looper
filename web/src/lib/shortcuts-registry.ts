@@ -9,14 +9,22 @@ export type ShortcutId =
   | "split_pane"
   | "save_file"
   | "pop_out_window"
-  | "quick_ask";
+  | "quick_ask"
+  | "prev_work_item"
+  | "next_work_item"
+  | "history_back"
+  | "history_forward"
+  | "find_in_chat"
+  | "shortcuts_help";
 
 export type ShortcutCategory = "Navigation" | "Workbench" | "Editor";
 
 export interface ShortcutDefinition {
   id: ShortcutId;
   label: string;
+  labelZh: string;
   description: string;
+  descriptionZh: string;
   category: ShortcutCategory;
   defaultBinding: string;
 }
@@ -39,44 +47,122 @@ export const DEFAULT_SHORTCUTS: readonly ShortcutDefinition[] = [
   {
     id: "command_palette",
     label: "Command Palette",
+    labelZh: "命令面板",
     description: "Open quick switcher for tasks, sessions, navigation, and themes.",
+    descriptionZh: "打开任务、会话、页面导航与主题的快速切换面板。",
     category: "Navigation",
     defaultBinding: "Mod+K",
   },
   {
     id: "terminal_drawer",
     label: "Terminal Drawer",
+    labelZh: "终端抽屉",
     description: "Toggle the Workbench bottom terminal drawer.",
+    descriptionZh: "切换工作台底部的终端抽屉。",
     category: "Workbench",
     defaultBinding: "Mod+J",
   },
   {
     id: "split_pane",
     label: "Split Pane",
+    labelZh: "分屏预览",
     description: "Toggle split-pane workspace preview alongside the active view.",
+    descriptionZh: "在当前视图旁切换分屏工作区预览。",
     category: "Workbench",
     defaultBinding: "Mod+\\",
   },
   {
     id: "save_file",
     label: "Save File",
+    labelZh: "保存文件",
     description: "Save the active file or form changes in the current pane.",
+    descriptionZh: "保存当前面板中的活动文件或表单改动。",
     category: "Editor",
     defaultBinding: "Mod+S",
   },
   {
     id: "pop_out_window",
     label: "Pop Out Window",
+    labelZh: "弹出独立窗口",
     description: "Open the current task or conversation in a detached window.",
+    descriptionZh: "在独立窗口中打开当前任务或对话。",
     category: "Workbench",
     defaultBinding: "Mod+Shift+N",
   },
   {
     id: "quick_ask",
     label: "Quick Ask",
+    labelZh: "快速提问",
     description: "Focus or summon the quick ask prompt for the active Manager.",
+    descriptionZh: "聚焦或唤起当前管家的快速提问输入框。",
     category: "Navigation",
     defaultBinding: "Option+Space",
+  },
+  {
+    id: "prev_work_item",
+    label: "Previous Task / Session",
+    labelZh: "上一个任务/会话",
+    description: "Switch to the previous visible task or session in the Work list.",
+    descriptionZh: "切换到工作台列表中的上一个可见任务或会话。",
+    category: "Navigation",
+    defaultBinding: "Mod+Shift+ArrowUp",
+  },
+  {
+    id: "next_work_item",
+    label: "Next Task / Session",
+    labelZh: "下一个任务/会话",
+    description: "Switch to the next visible task or session in the Work list.",
+    descriptionZh: "切换到工作台列表中的下一个可见任务或会话。",
+    category: "Navigation",
+    defaultBinding: "Mod+Shift+ArrowDown",
+  },
+  {
+    id: "history_back",
+    label: "History Back",
+    labelZh: "返回上一访问项",
+    description: "Navigate backward through recently visited tasks and sessions.",
+    descriptionZh: "后退到最近访问过的上一个任务或会话（也支持鼠标后退侧键）。",
+    category: "Navigation",
+    defaultBinding: "Mod+[",
+  },
+  {
+    id: "history_forward",
+    label: "History Forward",
+    labelZh: "前进下一访问项",
+    description: "Navigate forward through recently visited tasks and sessions.",
+    descriptionZh: "前进到最近访问过的下一个任务或会话（也支持鼠标前进侧键）。",
+    category: "Navigation",
+    defaultBinding: "Mod+]",
+  },
+  {
+    id: "find_in_chat",
+    label: "Find in Conversation",
+    labelZh: "会话内查找",
+    description: "Open incremental search inside the active conversation.",
+    descriptionZh: "在当前对话视图中打开增量查找高亮栏（Enter / Shift+Enter 跳转）。",
+    category: "Navigation",
+    defaultBinding: "Mod+F",
+  },
+  {
+    id: "shortcuts_help",
+    label: "Keyboard Shortcuts Help",
+    labelZh: "快捷键帮助",
+    description: "Show the Workbench keyboard shortcuts reference overlay.",
+    descriptionZh: "打开工作台快捷键速查弹层。",
+    category: "Workbench",
+    defaultBinding: "Mod+/",
+  },
+] as const;
+
+export const EXTRA_SHORTCUT_HINTS = [
+  {
+    id: "quick_jump_top_9",
+    bindingMac: "⌘1–9",
+    bindingOther: "Ctrl+1–9",
+    label: "Jump to Item 1–9",
+    labelZh: "直达前 9 个列表项",
+    description: "Jump directly to the top 9 visible tasks or sessions in the Work list.",
+    descriptionZh: "直接跳转到工作台列表中前 9 个可见任务或会话。",
   },
 ] as const;
 
@@ -130,6 +216,10 @@ const KEY_ALIASES: Record<string, string> = {
   "\\": "\\",
   slash: "/",
   "/": "/",
+  bracketleft: "[",
+  "[": "[",
+  bracketright: "]",
+  "]": "]",
   comma: ",",
   ",": ",",
   period: ".",
@@ -353,6 +443,12 @@ export function bindingFromKeyboardEvent(
     keyToken = "Space";
   } else if (event.code === "Backslash") {
     keyToken = "\\";
+  } else if (event.code === "Slash") {
+    keyToken = "/";
+  } else if (event.code === "BracketLeft") {
+    keyToken = "[";
+  } else if (event.code === "BracketRight") {
+    keyToken = "]";
   } else if (event.code && /^Key([A-Z])$/.test(event.code)) {
     // Use physical key letter so Option+letter on macOS still captures the Latin key.
     keyToken = event.code.slice(3);
@@ -392,6 +488,10 @@ export function formatBindingForDisplay(binding: string, isMac = detectMacPlatfo
         if (part === "Ctrl") return "⌃";
         if (part === "Option") return "⌥";
         if (part === "Shift") return "⇧";
+        if (part === "ArrowUp") return "↑";
+        if (part === "ArrowDown") return "↓";
+        if (part === "ArrowLeft") return "←";
+        if (part === "ArrowRight") return "→";
         return part;
       })
       .join("");
@@ -400,6 +500,10 @@ export function formatBindingForDisplay(binding: string, isMac = detectMacPlatfo
     .map((part) => {
       if (part === "Mod") return "Ctrl";
       if (part === "Option") return "Alt";
+      if (part === "ArrowUp") return "Up";
+      if (part === "ArrowDown") return "Down";
+      if (part === "ArrowLeft") return "Left";
+      if (part === "ArrowRight") return "Right";
       return part;
     })
     .join("+");

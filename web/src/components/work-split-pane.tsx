@@ -279,6 +279,26 @@ export function WorkSplitPane({
   const [secondaryRatio, setSecondaryRatio] = useState(() => (
     readInitial().secondaryRatio ?? DEFAULT_SECONDARY_RATIO
   ));
+  const focusedPaneRef = useRef<"left" | "right" | "third" | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const [flashingPane, setFlashingPane] = useState<"left" | "right" | "third" | null>(null);
+
+  const notifyPaneFocus = useCallback((pane: "left" | "right" | "third") => {
+    const prev = focusedPaneRef.current;
+    focusedPaneRef.current = pane;
+    if (prev !== null && prev !== pane) {
+      setFlashingPane(pane);
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => {
+        setFlashingPane(null);
+        flashTimerRef.current = null;
+      }, 340);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const restored = persistenceKey
@@ -365,7 +385,13 @@ export function WorkSplitPane({
     >
       <div
         data-work-split-left=""
-        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex-none"
+        data-pane-focus-flash={flashingPane === "left" ? "true" : undefined}
+        onFocusCapture={() => notifyPaneFocus("left")}
+        onPointerDownCapture={() => notifyPaneFocus("left")}
+        className={cn(
+          "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex-none",
+          flashingPane === "left" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+        )}
         style={{ flexBasis: `${effectiveLeftRatio}%` }}
       >
         {left}
@@ -419,8 +445,14 @@ export function WorkSplitPane({
 
       <section
         data-work-split-right=""
+        data-pane-focus-flash={flashingPane === "right" ? "true" : undefined}
+        onFocusCapture={() => notifyPaneFocus("right")}
+        onPointerDownCapture={() => notifyPaneFocus("right")}
         aria-label={tx("分屏检查器", "Split inspector")}
-        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border bg-background md:border-l md:border-t-0"
+        className={cn(
+          "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border bg-background md:border-l md:border-t-0",
+          flashingPane === "right" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+        )}
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
@@ -597,8 +629,14 @@ export function WorkSplitPane({
 
           <section
             data-work-split-third=""
+            data-pane-focus-flash={flashingPane === "third" ? "true" : undefined}
+            onFocusCapture={() => notifyPaneFocus("third")}
+            onPointerDownCapture={() => notifyPaneFocus("third")}
             aria-label={tx("第三栏分屏检查器", "Secondary split inspector")}
-            className="hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden border-l border-border bg-background xl:flex"
+            className={cn(
+              "hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden border-l border-border bg-background xl:flex",
+              flashingPane === "third" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+            )}
             style={{ flexBasis: `${secondaryRatio}%` }}
           >
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-2.5 py-1.5">

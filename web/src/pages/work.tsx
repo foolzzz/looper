@@ -39,6 +39,7 @@ import {
   type WorkSplitInspectorTab,
 } from "@/components/work-split-pane";
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import { WorkChatFindBar, WorkShortcutsHelpDialog } from "@/components/work-chat-find-bar";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
 import { isPlainClick } from "@/components/work-row";
@@ -84,6 +85,8 @@ import { useProjects } from "@/lib/use-projects";
 import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
+import { getEffectiveBindings, matchesShortcutEvent, SHORTCUTS_CHANGED_EVENT } from "@/lib/shortcuts-registry";
+import { isPresenceReadyForAutoAck, WorkNavigationHistory } from "@/lib/work-presence";
 
 const LINK = "text-xs text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const ICON_BTN = "flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45";
@@ -138,6 +141,40 @@ function takeDetailEpoch(epochs: Map<string, number>, id: string): number {
 
 function detailEpochOf(epochs: Map<string, number>, id: string): number {
   return epochs.get(id) ?? 0;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(
+    target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'),
+  );
+}
+
+/** Collect visible Work list navigation targets (`sub` strings) in exact top-to-bottom visual order. */
+function collectVisibleWorkNavSubs(listRoot: HTMLElement | null): string[] {
+  if (!listRoot) return [];
+  const nodes = listRoot.querySelectorAll<HTMLElement>(
+    'button[data-session-id], [data-task-session-id], a[href^="#work/task/"], a[href^="#work/manager"]',
+  );
+  const subs: string[] = [];
+  const seenSubs = new Set<string>();
+  for (const el of nodes) {
+    if (el.closest("[hidden]") && el.closest("[hidden]") !== listRoot) continue;
+    let candidate: string | null = null;
+    if (el.tagName === "BUTTON" && el.dataset.sessionId) {
+      candidate = workManagerSub(el.dataset.originManagerId || "manager", el.dataset.sessionId);
+    } else if (el.dataset.taskSessionId) {
+      candidate = workTaskSub(el.dataset.taskSessionId);
+    } else if (el.tagName === "A") {
+      const href = el.getAttribute("href");
+      if (href) candidate = workSubFromHash(href);
+    }
+    if (!candidate || seenSubs.has(candidate)) continue;
+    seenSubs.add(candidate);
+    subs.push(candidate);
+  }
+  return subs;
 }
 
 const THREE_COLUMNS = "(min-width: 1100px)";
@@ -380,12 +417,38 @@ function WorkPageContent({
   const pendingRestore = useRef<Drawer | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const seen = useRef("");
+  const lastActivityAtRef = useRef(Date.now());
+  const desktopAwayRef = useRef(false);
+  const pendingSeenRef = useRef<{ id: string; seq: number } | null>(null);
+  const canAutoAckNow = useCallback((): boolean => {
+    return isPresenceReadyForAutoAck({
+      visibilityState: document.visibilityState,
+      hasFocus: typeof document.hasFocus === "function" ? document.hasFocus() : true,
+      desktopAway: desktopAwayRef.current,
+      lastActivityAtMs: lastActivityAtRef.current,
+      nowMs: Date.now(),
+    });
+  }, []);
   const rememberSeen = useCallback((id: string, seq: number) => {
     const previous = seen.current.startsWith(`${id}:`) ? Number(seen.current.slice(id.length + 1)) : -1;
     if (!(seq > previous)) return;
+    if (!canAutoAckNow()) {
+      const existing = pendingSeenRef.current;
+      pendingSeenRef.current = existing && existing.id === id
+        ? { id, seq: Math.max(existing.seq, seq) }
+        : { id, seq };
+      return;
+    }
+    if (pendingSeenRef.current?.id === id && pendingSeenRef.current.seq <= seq) {
+      pendingSeenRef.current = null;
+    }
     seen.current = `${id}:${seq}`;
     markSeen(id, seq).catch((err: unknown) => console.error(err));
-  }, []);
+  }, [canAutoAckNow]);
+  const [chatFindOpen, setChatFindOpen] = useState(false);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const navHistoryRef = useRef(new WorkNavigationHistory());
+  const navigatingFromHistoryRef = useRef(false);
   const restored = useRef(false);
   const onFinder = useCallback((available: boolean) => setFinder(available), []);
   const threeColumns = useMedia(THREE_COLUMNS);
@@ -452,7 +515,10 @@ function WorkPageContent({
     setDiffFocusPath(null);
     setTaskArtifacts([]);
     setFocusedTaskArtifact(null);
-    setTerminalOpen(false);
+    setChatFindOpen(false);
+    if (pendingSeenRef.current && pendingSeenRef.current.id !== taskId) {
+      pendingSeenRef.current = null;
+    }
     const pending = pendingLiveWorkerRef.current;
     if (pending && pending.taskId === taskId) {
       pendingLiveWorkerRef.current = null;
@@ -997,6 +1063,205 @@ function WorkPageContent({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isFull, toggleLeftPane]);
+
+  // Track presence (Electron bridge idle/away + browser activity fallback) and flush deferred
+  // unread acknowledgments only once the user is visibly present, focused, and active.
+  useEffect(() => {
+    let alive = true;
+    const flushPendingSeen = () => {
+      const pending = pendingSeenRef.current;
+      if (!pending || pending.id !== selectionRef.current) return;
+      if (!canAutoAckNow()) return;
+      pendingSeenRef.current = null;
+      rememberSeen(pending.id, pending.seq);
+    };
+    const refreshDesktopPresence = () => {
+      const desktop = window.looperDesktop;
+      if (!desktop?.getPresence) return;
+      void desktop.getPresence().then((snap) => {
+        if (!alive || !snap) return;
+        desktopAwayRef.current = Boolean(snap.away);
+        if (!snap.away) flushPendingSeen();
+      }).catch(() => {});
+    };
+    const onUserInteraction = () => {
+      lastActivityAtRef.current = Date.now();
+      desktopAwayRef.current = false;
+      flushPendingSeen();
+    };
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === "visible" && (typeof document.hasFocus !== "function" || document.hasFocus())) {
+        lastActivityAtRef.current = Date.now();
+        refreshDesktopPresence();
+        flushPendingSeen();
+      }
+    };
+
+    refreshDesktopPresence();
+    const unsubPresence = window.looperDesktop?.onPresenceChange?.((snap) => {
+      if (!alive || !snap) return;
+      desktopAwayRef.current = Boolean(snap.away);
+      if (!snap.away) flushPendingSeen();
+    });
+
+    window.addEventListener("pointerdown", onUserInteraction, true);
+    window.addEventListener("keydown", onUserInteraction, true);
+    window.addEventListener("wheel", onUserInteraction, { passive: true, capture: true });
+    window.addEventListener("touchstart", onUserInteraction, { passive: true, capture: true });
+    window.addEventListener("focus", onFocusOrVisibility);
+    document.addEventListener("visibilitychange", onFocusOrVisibility);
+
+    return () => {
+      alive = false;
+      unsubPresence?.();
+      window.removeEventListener("pointerdown", onUserInteraction, true);
+      window.removeEventListener("keydown", onUserInteraction, true);
+      window.removeEventListener("wheel", onUserInteraction, true);
+      window.removeEventListener("touchstart", onUserInteraction, true);
+      window.removeEventListener("focus", onFocusOrVisibility);
+      document.removeEventListener("visibilitychange", onFocusOrVisibility);
+    };
+  }, [canAutoAckNow, rememberSeen]);
+
+  // Record visited tasks/sessions in bounded back/forward navigation history.
+  const currentNavSub = selection.kind === "manager"
+    ? workManagerSub(selection.managerId, selection.sessionId)
+    : selection.kind === "task"
+      ? workTaskSub(taskId, selectedTaskAgentId)
+      : selection.kind === "project"
+        ? `project/${selection.projectSub}`
+        : sub;
+
+  useEffect(() => {
+    if (!currentNavSub) return;
+    if (navigatingFromHistoryRef.current) {
+      navigatingFromHistoryRef.current = false;
+      return;
+    }
+    navHistoryRef.current.push(currentNavSub);
+  }, [currentNavSub]);
+
+  const inConversationView = selection.kind === "manager"
+    || (selection.kind === "task" && Boolean(selected) && (splitOpen || taskCenterTab === "conversation"));
+
+  useEffect(() => {
+    if (!inConversationView) setChatFindOpen(false);
+  }, [inConversationView]);
+
+  const [shortcutBindings, setShortcutBindings] = useState(() => getEffectiveBindings());
+  useEffect(() => {
+    const sync = () => setShortcutBindings(getEffectiveBindings());
+    window.addEventListener(SHORTCUTS_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(SHORTCUTS_CHANGED_EVENT, sync);
+  }, []);
+
+  const navigateFromHistory = useCallback((direction: "back" | "forward") => {
+    const target = direction === "back" ? navHistoryRef.current.back() : navHistoryRef.current.forward();
+    if (!target) return;
+    navigatingFromHistoryRef.current = true;
+    onNavigate(target);
+  }, [onNavigate]);
+
+  // Full keyboard navigation flow: prev/next task/session, history back/forward,
+  // Mod+1..9 quick jump, Mod+F in-conversation find, Mod+/ shortcuts help.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.defaultPrevented) return;
+      if (switcher || quickSquadOpen || brainstormOpen) return;
+
+      if (matchesShortcutEvent(event, shortcutBindings.shortcuts_help)) {
+        event.preventDefault();
+        setShortcutsHelpOpen((prev) => !prev);
+        return;
+      }
+
+      if (shortcutsHelpOpen) return;
+
+      if (matchesShortcutEvent(event, shortcutBindings.find_in_chat)) {
+        // Never hijack native browser find outside conversation views.
+        if (!inConversationView) return;
+        event.preventDefault();
+        setChatFindOpen(true);
+        return;
+      }
+
+      if (matchesShortcutEvent(event, shortcutBindings.prev_work_item)) {
+        const items = collectVisibleWorkNavSubs(listRef.current);
+        if (items.length === 0) return;
+        event.preventDefault();
+        const idx = items.indexOf(currentNavSub);
+        const nextIdx = idx === -1 ? items.length - 1 : Math.max(0, idx - 1);
+        const target = items[nextIdx];
+        if (target && target !== currentNavSub) onNavigate(target);
+        return;
+      }
+
+      if (matchesShortcutEvent(event, shortcutBindings.next_work_item)) {
+        const items = collectVisibleWorkNavSubs(listRef.current);
+        if (items.length === 0) return;
+        event.preventDefault();
+        const idx = items.indexOf(currentNavSub);
+        const nextIdx = idx === -1 ? 0 : Math.min(items.length - 1, idx + 1);
+        const target = items[nextIdx];
+        if (target && target !== currentNavSub) onNavigate(target);
+        return;
+      }
+
+      if (matchesShortcutEvent(event, shortcutBindings.history_back)) {
+        if (!navHistoryRef.current.canBack()) return;
+        event.preventDefault();
+        navigateFromHistory("back");
+        return;
+      }
+
+      if (matchesShortcutEvent(event, shortcutBindings.history_forward)) {
+        if (!navHistoryRef.current.canForward()) return;
+        event.preventDefault();
+        navigateFromHistory("forward");
+        return;
+      }
+
+      // Mod+1..9 direct jump to top 9 visible items in the Work list.
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+        const items = collectVisibleWorkNavSubs(listRef.current);
+        const target = items[Number(event.key) - 1];
+        if (target) {
+          event.preventDefault();
+          if (target !== currentNavSub) onNavigate(target);
+        }
+      }
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      if (switcher || quickSquadOpen || brainstormOpen || shortcutsHelpOpen) return;
+      if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
+      if (event.button === 3 && navHistoryRef.current.canBack()) {
+        event.preventDefault();
+        navigateFromHistory("back");
+      } else if (event.button === 4 && navHistoryRef.current.canForward()) {
+        event.preventDefault();
+        navigateFromHistory("forward");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [
+    switcher,
+    quickSquadOpen,
+    brainstormOpen,
+    shortcutsHelpOpen,
+    shortcutBindings,
+    inConversationView,
+    currentNavSub,
+    onNavigate,
+    navigateFromHistory,
+  ]);
 
   const toggleAttention = () => {
     setAttentionCollapsed((prev) => {
@@ -1605,6 +1870,12 @@ function WorkPageContent({
               {sessionActionError && (
                 <p role="alert" className="border-b border-border/70 px-3 py-1 text-xs text-destructive [overflow-wrap:anywhere]">{sessionActionError}</p>
               )}
+              <WorkChatFindBar
+                open={chatFindOpen && selection.kind === "manager"}
+                containerRef={conversationColumn}
+                scopeKey={`manager:${activeManagerId}:${selection.sessionId ?? ""}`}
+                onClose={() => setChatFindOpen(false)}
+              />
               <ManagerWorkConversation
                 managerId={activeManagerId}
                 sessionId={selection.sessionId}
@@ -2134,6 +2405,12 @@ function WorkPageContent({
               </header>
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
                 disabled={draftSaving} compact onResult={onControlResult} onDeleted={() => { bumpTasks(); openManager("manager"); }} />}
+              <WorkChatFindBar
+                open={chatFindOpen && inConversationView && selection.kind === "task"}
+                containerRef={conversation}
+                scopeKey={`task:${taskId}:${selectedLiveWorker?.dispatch_id ?? selectedStepAgent?.id ?? ""}`}
+                onClose={() => setChatFindOpen(false)}
+              />
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 max-h-[36dvh] overflow-y-auto empty:hidden border-b border-border px-4" />
                 {(() => {
@@ -2253,15 +2530,23 @@ function WorkPageContent({
                   return conversationPane;
                 })()}
               </div>
-              {hasDesktopTerminal && taskTerminalCwd && (
-                <WorkTerminalDrawer
-                  cwd={taskTerminalCwd}
-                  open={terminalOpen}
-                  onClose={() => setTerminalOpen(false)}
-                  resumeCommand={taskResumeCommand || buildCliResumeCommand(profileSnapshot?.effective?.runtime, null)}
-                />
-              )}
             </>
+          )}
+          {hasDesktopTerminal && (
+            <WorkTerminalDrawer
+              cwd={taskTerminalCwd}
+              taskId={taskId}
+              open={Boolean(
+                terminalOpen
+                && selection.kind === "task"
+                && selected
+                && !isUnstartedTask(selected.status)
+                && !awaitingTaskWorkspace(selected.status)
+                && taskTerminalCwd,
+              )}
+              onClose={() => setTerminalOpen(false)}
+              resumeCommand={taskResumeCommand || buildCliResumeCommand(profileSnapshot?.effective?.runtime, null)}
+            />
           )}
         </div>
         {selection.kind === "manager" && managerArtifactsOpen && !isFull && (
@@ -2355,6 +2640,10 @@ function WorkPageContent({
           setBrainstormOpen(false);
           openTask(newTaskId);
         }}
+      />
+      <WorkShortcutsHelpDialog
+        open={shortcutsHelpOpen}
+        onClose={() => setShortcutsHelpOpen(false)}
       />
     </div>
   );
