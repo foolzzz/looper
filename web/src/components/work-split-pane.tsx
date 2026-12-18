@@ -390,7 +390,7 @@ export function WorkSplitPane({
         onPointerDownCapture={() => notifyPaneFocus("left")}
         className={cn(
           "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex-none",
-          flashingPane === "left" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+          flashingPane === "left" && "pane-focus-flash",
         )}
         style={{ flexBasis: `${effectiveLeftRatio}%` }}
       >
@@ -451,7 +451,7 @@ export function WorkSplitPane({
         aria-label={tx("分屏检查器", "Split inspector")}
         className={cn(
           "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border bg-background md:border-l md:border-t-0",
-          flashingPane === "right" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+          flashingPane === "right" && "pane-focus-flash",
         )}
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-3 py-1.5">
@@ -635,7 +635,7 @@ export function WorkSplitPane({
             aria-label={tx("第三栏分屏检查器", "Secondary split inspector")}
             className={cn(
               "hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden border-l border-border bg-background xl:flex",
-              flashingPane === "third" && "pane-focus-flash ring-1 ring-inset ring-primary/40",
+              flashingPane === "third" && "pane-focus-flash",
             )}
             style={{ flexBasis: `${secondaryRatio}%` }}
           >

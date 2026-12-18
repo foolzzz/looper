@@ -159,10 +159,10 @@ export const EXTRA_SHORTCUT_HINTS = [
     id: "quick_jump_top_9",
     bindingMac: "⌘1–9",
     bindingOther: "Ctrl+1–9",
-    label: "Jump to Item 1–9",
-    labelZh: "直达前 9 个列表项",
-    description: "Jump directly to the top 9 visible tasks or sessions in the Work list.",
-    descriptionZh: "直接跳转到工作台列表中前 9 个可见任务或会话。",
+    label: "Jump to Item 1–9 (Desktop)",
+    labelZh: "直达前 9 个列表项（桌面端）",
+    description: "Jump directly to the top 9 visible tasks or sessions in the Work list (Looper Desktop only).",
+    descriptionZh: "直接跳转到工作台列表中前 9 个可见任务或会话（仅 Looper 桌面端生效，避免冲突浏览器标签快捷键）。",
   },
 ] as const;
 

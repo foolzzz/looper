@@ -85,7 +85,7 @@ import { useProjects } from "@/lib/use-projects";
 import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
-import { getEffectiveBindings, matchesShortcutEvent, SHORTCUTS_CHANGED_EVENT } from "@/lib/shortcuts-registry";
+import { detectMacPlatform, getEffectiveBindings, matchesShortcutEvent, SHORTCUTS_CHANGED_EVENT } from "@/lib/shortcuts-registry";
 import { isPresenceReadyForAutoAck, WorkNavigationHistory } from "@/lib/work-presence";
 
 const LINK = "text-xs text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -148,6 +148,23 @@ function isEditableElement(target: EventTarget | null): boolean {
   if (target.isContentEditable) return true;
   return Boolean(
     target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'),
+  );
+}
+
+function isTerminalElement(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(".xterm, [data-terminal-tab-pane]"));
+}
+
+function isEditableOrTerminal(target: EventTarget | null): boolean {
+  return isEditableElement(target) || isTerminalElement(target);
+}
+
+function isNonConversationFocused(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      ".xterm, [data-terminal-tab-pane], [data-diff-viewer], [data-code-editor-shell], [data-work-split-right], [data-work-split-third]",
+    ),
   );
 }
 
@@ -446,7 +463,9 @@ function WorkPageContent({
     markSeen(id, seq).catch((err: unknown) => console.error(err));
   }, [canAutoAckNow]);
   const [chatFindOpen, setChatFindOpen] = useState(false);
+  const [chatFindFocusNonce, setChatFindFocusNonce] = useState(0);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const taskConversationPaneRef = useRef<HTMLDivElement>(null);
   const navHistoryRef = useRef(new WorkNavigationHistory());
   const navigatingFromHistoryRef = useRef(false);
   const restored = useRef(false);
@@ -1163,13 +1182,15 @@ function WorkPageContent({
   }, [onNavigate]);
 
   // Full keyboard navigation flow: prev/next task/session, history back/forward,
-  // Mod+1..9 quick jump, Mod+F in-conversation find, Mod+/ shortcuts help.
+  // Mod+1..9 quick jump (Desktop only), Mod+F in-conversation find, Mod+/ shortcuts help.
   useEffect(() => {
+    const isMac = detectMacPlatform();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || event.defaultPrevented) return;
+      if (event.repeat || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (switcher || quickSquadOpen || brainstormOpen) return;
 
-      if (matchesShortcutEvent(event, shortcutBindings.shortcuts_help)) {
+      if (matchesShortcutEvent(event, shortcutBindings.shortcuts_help, isMac)) {
+        if (isTerminalElement(event.target) || isTerminalElement(document.activeElement)) return;
         event.preventDefault();
         setShortcutsHelpOpen((prev) => !prev);
         return;
@@ -1177,15 +1198,22 @@ function WorkPageContent({
 
       if (shortcutsHelpOpen) return;
 
-      if (matchesShortcutEvent(event, shortcutBindings.find_in_chat)) {
-        // Never hijack native browser find outside conversation views.
+      if (matchesShortcutEvent(event, shortcutBindings.find_in_chat, isMac)) {
+        // Never hijack native browser/editor/terminal find outside active conversation focus.
         if (!inConversationView) return;
+        if (isNonConversationFocused(event.target) || isNonConversationFocused(document.activeElement)) return;
         event.preventDefault();
         setChatFindOpen(true);
+        setChatFindFocusNonce((n) => n + 1);
         return;
       }
 
-      if (matchesShortcutEvent(event, shortcutBindings.prev_work_item)) {
+      // Guard list & history navigation chords from hijacking editable inputs or xterm terminals.
+      if (isEditableOrTerminal(event.target) || isEditableOrTerminal(document.activeElement)) {
+        return;
+      }
+
+      if (matchesShortcutEvent(event, shortcutBindings.prev_work_item, isMac)) {
         const items = collectVisibleWorkNavSubs(listRef.current);
         if (items.length === 0) return;
         event.preventDefault();
@@ -1196,7 +1224,7 @@ function WorkPageContent({
         return;
       }
 
-      if (matchesShortcutEvent(event, shortcutBindings.next_work_item)) {
+      if (matchesShortcutEvent(event, shortcutBindings.next_work_item, isMac)) {
         const items = collectVisibleWorkNavSubs(listRef.current);
         if (items.length === 0) return;
         event.preventDefault();
@@ -1207,22 +1235,24 @@ function WorkPageContent({
         return;
       }
 
-      if (matchesShortcutEvent(event, shortcutBindings.history_back)) {
+      if (matchesShortcutEvent(event, shortcutBindings.history_back, isMac)) {
         if (!navHistoryRef.current.canBack()) return;
         event.preventDefault();
         navigateFromHistory("back");
         return;
       }
 
-      if (matchesShortcutEvent(event, shortcutBindings.history_forward)) {
+      if (matchesShortcutEvent(event, shortcutBindings.history_forward, isMac)) {
         if (!navHistoryRef.current.canForward()) return;
         event.preventDefault();
         navigateFromHistory("forward");
         return;
       }
 
-      // Mod+1..9 direct jump to top 9 visible items in the Work list.
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
+      // Mod+1..9 direct jump to top 9 visible items — restricted to Looper Desktop (Electron)
+      // so regular web browsers keep their native tab-switching shortcuts untouched.
+      const modOnly = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (window.looperDesktop && modOnly && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) {
         const items = collectVisibleWorkNavSubs(listRef.current);
         const target = items[Number(event.key) - 1];
         if (target) {
@@ -1235,7 +1265,7 @@ function WorkPageContent({
     const onMouseUp = (event: MouseEvent) => {
       if (event.button !== 3 && event.button !== 4) return;
       if (switcher || quickSquadOpen || brainstormOpen || shortcutsHelpOpen) return;
-      if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return;
+      if (isEditableOrTerminal(event.target) || isEditableOrTerminal(document.activeElement)) return;
       if (event.button === 3 && navHistoryRef.current.canBack()) {
         event.preventDefault();
         navigateFromHistory("back");
@@ -1874,6 +1904,7 @@ function WorkPageContent({
                 open={chatFindOpen && selection.kind === "manager"}
                 containerRef={conversationColumn}
                 scopeKey={`manager:${activeManagerId}:${selection.sessionId ?? ""}`}
+                focusNonce={chatFindFocusNonce}
                 onClose={() => setChatFindOpen(false)}
               />
               <ManagerWorkConversation
@@ -2407,14 +2438,15 @@ function WorkPageContent({
                 disabled={draftSaving} compact onResult={onControlResult} onDeleted={() => { bumpTasks(); openManager("manager"); }} />}
               <WorkChatFindBar
                 open={chatFindOpen && inConversationView && selection.kind === "task"}
-                containerRef={conversation}
+                containerRef={taskConversationPaneRef}
                 scopeKey={`task:${taskId}:${selectedLiveWorker?.dispatch_id ?? selectedStepAgent?.id ?? ""}`}
+                focusNonce={chatFindFocusNonce}
                 onClose={() => setChatFindOpen(false)}
               />
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 max-h-[36dvh] overflow-y-auto empty:hidden border-b border-border px-4" />
                 {(() => {
-                  const conversationPane = selectedLiveWorker ? (
+                  const conversationContent = selectedLiveWorker ? (
                     <LiveWorkerPanel
                       key={selectedLiveWorker.dispatch_id}
                       taskId={taskId}
@@ -2460,6 +2492,11 @@ function WorkPageContent({
                       onOpenArtifact={handleOpenTaskArtifact}
                       onArtifactsChange={handleTaskArtifactsChange}
                     />
+                  );
+                  const conversationPane = (
+                    <div ref={taskConversationPaneRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
+                      {conversationContent}
+                    </div>
                   );
 
                   const renderInspector = (tab: WorkSplitInspectorTab) => {

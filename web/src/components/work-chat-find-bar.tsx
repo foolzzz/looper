@@ -39,7 +39,11 @@ export function clearChatFindHighlights(root: HTMLElement | null): void {
 function shouldSkipFindNode(node: Node): boolean {
   const parent = node.parentElement;
   if (!parent) return true;
-  if (parent.closest(`[data-work-chat-find-bar], header, textarea, input, select, script, style, noscript, [${MARK_ATTR}]`)) {
+  if (
+    parent.closest(
+      `[data-work-chat-find-bar], [data-work-split-right], [data-work-split-third], [data-diff-viewer], .xterm, header, textarea, input, select, script, style, noscript, [${MARK_ATTR}]`,
+    )
+  ) {
     return true;
   }
   return false;
@@ -98,11 +102,13 @@ export function WorkChatFindBar({
   open,
   containerRef,
   scopeKey,
+  focusNonce = 0,
   onClose,
 }: {
   open: boolean;
   containerRef: RefObject<HTMLElement | null>;
   scopeKey: string;
+  focusNonce?: number;
   onClose: () => void;
 }) {
   const { tx } = useWorkLocale();
@@ -142,15 +148,27 @@ export function WorkChatFindBar({
     [activeIndex, applyActiveMark],
   );
 
-  // Focus & select when opened.
+  // Focus & select immediately when opened or re-triggered via Mod+F while already open.
   useEffect(() => {
     if (!open) return;
-    const id = window.setTimeout(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    }, 0);
-    return () => window.clearTimeout(id);
-  }, [open]);
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [open, focusNonce]);
+
+  // Allow Esc to close the find bar even after clicking inside the transcript,
+  // while ignoring IME composition Escapes.
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
 
   // Clear highlights when closed or when conversation scope changes.
   useEffect(() => {
@@ -198,6 +216,7 @@ export function WorkChatFindBar({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -229,7 +248,7 @@ export function WorkChatFindBar({
         aria-label={tx("上一匹配项", "Previous match")}
         title={tx("上一匹配项 (Shift+Enter)", "Previous match (Shift+Enter)")}
         onClick={() => stepMatch(-1)}
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+        className="flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
       >
         <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -239,7 +258,7 @@ export function WorkChatFindBar({
         aria-label={tx("下一匹配项", "Next match")}
         title={tx("下一匹配项 (Enter)", "Next match (Enter)")}
         onClick={() => stepMatch(1)}
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+        className="flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
       >
         <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -248,7 +267,7 @@ export function WorkChatFindBar({
         aria-label={tx("关闭查找栏", "Close find bar")}
         title={tx("关闭 (Esc)", "Close (Esc)")}
         onClick={onClose}
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        className="flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <X className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
@@ -272,22 +291,34 @@ export function WorkShortcutsHelpDialog({
   const { locale, tx } = useWorkLocale();
   const isMac = useMemo(() => detectMacPlatform(), []);
   const [bindings, setBindings] = useState<Record<ShortcutId, string>>(() => getEffectiveBindings());
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setBindings(getEffectiveBindings());
+    const focusTimer = window.setTimeout(() => {
+      closeBtnRef.current?.focus();
+    }, 0);
     const onChanged = () => setBindings(getEffectiveBindings());
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
       }
     };
     window.addEventListener(SHORTCUTS_CHANGED_EVENT, onChanged);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
+      window.clearTimeout(focusTimer);
       window.removeEventListener(SHORTCUTS_CHANGED_EVENT, onChanged);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
+      const prev = openerRef.current;
+      openerRef.current = null;
+      if (prev && prev.isConnected) prev.focus();
     };
   }, [open, onClose]);
 
@@ -311,10 +342,11 @@ export function WorkShortcutsHelpDialog({
             <h2 className="text-sm font-semibold">{tx("工作台键盘快捷键", "Workbench Keyboard Shortcuts")}</h2>
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             aria-label={tx("关闭快捷键帮助", "Close shortcuts help")}
             onClick={onClose}
-            className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="flex h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>

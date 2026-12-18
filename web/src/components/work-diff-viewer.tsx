@@ -95,8 +95,13 @@ export function diffViewedStorageKey(taskId: string): string {
   return `looper.diff.viewed:${taskId}`;
 }
 
-export function diffDraftStorageKey(taskId: string, filePath: string, line: number): string {
-  return `looper.diff.draft:${taskId}:${filePath}:${line}`;
+export function diffDraftStorageKey(
+  taskId: string,
+  filePath: string,
+  side: "new" | "old",
+  line: number,
+): string {
+  return `looper.diff.draft:${taskId}:${filePath}:${side}:${line}`;
 }
 
 export function diffCommentsStorageKey(taskId: string): string {
@@ -107,19 +112,25 @@ function diffActiveAnchorStorageKey(taskId: string): string {
   return `looper.diff.anchor:${taskId}`;
 }
 
-function readLineDraft(taskId: string, filePath: string, line: number): string {
+function readLineDraft(taskId: string, filePath: string, side: "new" | "old", line: number): string {
   if (typeof window === "undefined") return "";
   try {
-    return window.sessionStorage.getItem(diffDraftStorageKey(taskId, filePath, line)) ?? "";
+    return window.sessionStorage.getItem(diffDraftStorageKey(taskId, filePath, side, line)) ?? "";
   } catch {
     return "";
   }
 }
 
-function writeLineDraft(taskId: string, filePath: string, line: number, body: string): void {
+function writeLineDraft(
+  taskId: string,
+  filePath: string,
+  side: "new" | "old",
+  line: number,
+  body: string,
+): void {
   if (typeof window === "undefined") return;
   try {
-    const key = diffDraftStorageKey(taskId, filePath, line);
+    const key = diffDraftStorageKey(taskId, filePath, side, line);
     if (!body) {
       window.sessionStorage.removeItem(key);
     } else {
@@ -340,21 +351,27 @@ export function buildSplitRows(lines: DiffLine[]): SplitDiffRow[] {
   return rows;
 }
 
-export function formatReviewFeedback(comments: ReviewDraftComment[]): string {
+export function formatReviewFeedback(
+  comments: ReviewDraftComment[],
+  locale: "zh" | "en" = "zh",
+): string {
+  const isZh = locale === "zh";
   const items = comments.map((c, idx) => {
-    const loc = c.side === "old" ? `旧行 L${c.line}` : `L${c.line}`;
+    const loc = c.side === "old" ? (isZh ? `旧行 L${c.line}` : `old L${c.line}`) : `L${c.line}`;
     const snippet = c.codeLine.trim();
     return `${idx + 1}. \`${c.path}\` (${loc}):\n${snippet ? `   > \`${snippet}\`\n` : ""}   ${c.body.trim()}`;
   });
-  return `请根据以下行级代码评审意见修改并重新验证：\n\n${items.join("\n\n")}`;
+  return isZh
+    ? `请根据以下行级代码评审意见修改并重新验证：\n\n${items.join("\n\n")}`
+    : `Please address the following line-level code review comments and re-verify:\n\n${items.join("\n\n")}`;
 }
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  added: { label: "A", cls: "text-emerald-500" },
-  untracked: { label: "U", cls: "text-emerald-500" },
-  modified: { label: "M", cls: "text-amber-500" },
-  deleted: { label: "D", cls: "text-rose-500" },
-  renamed: { label: "R", cls: "text-sky-500" },
+  added: { label: "A", cls: "text-success" },
+  untracked: { label: "U", cls: "text-success" },
+  modified: { label: "M", cls: "text-warning" },
+  deleted: { label: "D", cls: "text-destructive" },
+  renamed: { label: "R", cls: "text-primary" },
 };
 
 export function WorkDiffViewer({
@@ -368,7 +385,7 @@ export function WorkDiffViewer({
   dispatchMode?: "task" | "planner";
   onSentToAgent?: () => void;
 }) {
-  const { tx } = useWorkLocale();
+  const { isZh, tx } = useWorkLocale();
   const [data, setData] = useState<TaskDiffResponse | null>(() => readDiffSwrCache(taskId));
   const [loading, setLoading] = useState<boolean>(() => !readDiffSwrCache(taskId));
   const [error, setError] = useState("");
@@ -380,11 +397,11 @@ export function WorkDiffViewer({
   const [activeAnchor, setActiveAnchor] = useState<ReviewDraftAnchor | null>(() => {
     const restored = readPersistedAnchor(taskId);
     if (!restored) return null;
-    return readLineDraft(taskId, restored.path, restored.line) ? restored : null;
+    return readLineDraft(taskId, restored.path, restored.side, restored.line) ? restored : null;
   });
   const [draftBody, setDraftBody] = useState<string>(() => {
     const restored = readPersistedAnchor(taskId);
-    return restored ? readLineDraft(taskId, restored.path, restored.line) : "";
+    return restored ? readLineDraft(taskId, restored.path, restored.side, restored.line) : "";
   });
   const [comments, setComments] = useState<ReviewDraftComment[]>(() => readPersistedComments(taskId));
   const [sendingMode, setSendingMode] = useState<"chat" | "steer" | null>(null);
@@ -392,6 +409,7 @@ export function WorkDiffViewer({
   const [sendStatus, setSendStatus] = useState("");
   const [viewedMap, setViewedMap] = useState<Record<string, string>>(() => readViewedMap(taskId));
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const jumpBarRef = useRef<HTMLDivElement>(null);
 
   const sending = sendingMode !== null;
 
@@ -410,21 +428,28 @@ export function WorkDiffViewer({
     (nextBody: string) => {
       setDraftBody(nextBody);
       if (activeAnchor) {
-        writeLineDraft(taskId, activeAnchor.path, activeAnchor.line, nextBody);
+        writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, nextBody);
         writePersistedAnchor(taskId, nextBody.trim() ? activeAnchor : null);
       }
     },
     [activeAnchor, taskId],
   );
 
+  // Explicit Cancel discards the unsent line draft from sessionStorage.
   const cancelActiveAnchor = useCallback(() => {
     if (activeAnchor) {
-      writeLineDraft(taskId, activeAnchor.path, activeAnchor.line, "");
+      writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, "");
     }
     writePersistedAnchor(taskId, null);
     setDraftBody("");
     setActiveAnchor(null);
   }, [activeAnchor, taskId]);
+
+  // Escape closes the inline editor safely without erasing the persisted line draft.
+  const closeAnchorPreserveDraft = useCallback(() => {
+    writePersistedAnchor(taskId, null);
+    setActiveAnchor(null);
+  }, [taskId]);
 
   // Restore per-task SWR cache, viewed map, staged comments, and in-progress line draft on taskId change.
   useEffect(() => {
@@ -436,13 +461,18 @@ export function WorkDiffViewer({
     setViewedMap(readViewedMap(taskId));
     setComments(readPersistedComments(taskId));
     const restoredAnchor = readPersistedAnchor(taskId);
-    const restoredDraft = restoredAnchor ? readLineDraft(taskId, restoredAnchor.path, restoredAnchor.line) : "";
+    const restoredDraft = restoredAnchor
+      ? readLineDraft(taskId, restoredAnchor.path, restoredAnchor.side, restoredAnchor.line)
+      : "";
     if (restoredAnchor && restoredDraft) {
       setActiveAnchor(restoredAnchor);
       setDraftBody(restoredDraft);
     } else {
       setActiveAnchor(null);
       setDraftBody("");
+    }
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0;
     }
     setSendError("");
     setSendStatus("");
@@ -585,9 +615,33 @@ export function WorkDiffViewer({
     const nextPath = findNextUnviewedPath(files, activeFile?.path ?? "", viewedMap);
     if (nextPath) {
       setSelectedPath(nextPath);
-      setFileScope("single");
+      if (fileScope === "all") {
+        scrollToFileSection(nextPath);
+      }
     }
-  }, [activeFile?.path, files, viewedMap]);
+  }, [activeFile?.path, fileScope, files, scrollToFileSection, viewedMap]);
+
+  const showJumpBar = fileScope === "all" && files.length > 1;
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    const bar = jumpBarRef.current;
+    if (!scroller) return;
+    if (!showJumpBar || !bar) {
+      scroller.style.removeProperty("--diff-jump-bar-h");
+      return;
+    }
+    const syncHeight = () => {
+      const h = Math.ceil(bar.getBoundingClientRect().height);
+      if (h > 0) {
+        scroller.style.setProperty("--diff-jump-bar-h", `${h}px`);
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [showJumpBar, files.length]);
 
   const saveComment = useCallback(() => {
     if (!activeAnchor || !draftBody.trim()) return;
@@ -602,7 +656,7 @@ export function WorkDiffViewer({
         body: draftBody.trim(),
       },
     ]);
-    writeLineDraft(taskId, activeAnchor.path, activeAnchor.line, "");
+    writeLineDraft(taskId, activeAnchor.path, activeAnchor.side, activeAnchor.line, "");
     writePersistedAnchor(taskId, null);
     setDraftBody("");
     setActiveAnchor(null);
@@ -616,7 +670,7 @@ export function WorkDiffViewer({
     setSendError("");
     setSendStatus("");
     try {
-      const text = formatReviewFeedback(comments);
+      const text = formatReviewFeedback(comments, isZh ? "zh" : "en");
       const target = dispatchMode === "task"
         ? { kind: "task" as const, task_id: taskId }
         : { kind: "planner" as const, task_id: taskId };
@@ -661,10 +715,22 @@ export function WorkDiffViewer({
     const side: "new" | "old" = line.newLine !== null ? "new" : "old";
     const lineNo = side === "new" ? (line.newLine ?? 1) : (line.oldLine ?? 1);
     const nextAnchor: ReviewDraftAnchor = { path: file.path, line: lineNo, side, codeLine: line.text };
-    const restoredDraft = readLineDraft(taskId, file.path, lineNo);
+    const restoredDraft = readLineDraft(taskId, file.path, side, lineNo);
     setActiveAnchor(nextAnchor);
     setDraftBody(restoredDraft);
     writePersistedAnchor(taskId, restoredDraft.trim() ? nextAnchor : null);
+  };
+
+  const handleDraftTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      saveComment();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAnchorPreserveDraft();
+    }
   };
 
   const commentsForLine = (path: string, lineNo: number | null, side: "new" | "old") =>
@@ -673,6 +739,7 @@ export function WorkDiffViewer({
   return (
     <section
       aria-label={tx("代码改动查看器", "Code diff viewer")}
+      data-diff-viewer=""
       data-diff-scope={fileScope}
       className="flex h-full min-h-0 flex-1 flex-col"
     >
@@ -685,8 +752,8 @@ export function WorkDiffViewer({
           </span>
           {files.length > 0 && (
             <span className="font-mono text-muted-foreground">
-              {tx(`${files.length} 个文件`, `${files.length} files`)} · <span className="text-emerald-500">+{totalAdds}</span>{" "}
-              <span className="text-rose-500">-{totalDels}</span>
+              {tx(`${files.length} 个文件`, `${files.length} files`)} · <span className="text-success">+{totalAdds}</span>{" "}
+              <span className="text-destructive">-{totalDels}</span>
             </span>
           )}
           {files.length > 0 && (
@@ -695,7 +762,7 @@ export function WorkDiffViewer({
               className={cn(
                 "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]",
                 unviewedCount === 0
-                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                  ? "border-success/35 bg-success/10 text-success"
                   : "border-border bg-background/70 text-muted-foreground",
               )}
             >
@@ -715,7 +782,7 @@ export function WorkDiffViewer({
             </Button>
           )}
           {data?.truncated && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-500">
+            <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning">
               {tx("内容已截断", "Truncated")}
             </span>
           )}
@@ -752,6 +819,7 @@ export function WorkDiffViewer({
           <div role="group" aria-label={tx("Diff 视图模式", "Diff view mode")} className="inline-flex rounded-md border border-border bg-background/70 p-0.5">
             <button
               type="button"
+              data-diff-view-mode="unified"
               aria-pressed={viewMode === "unified"}
               onClick={() => setViewMode("unified")}
               className={cn(
@@ -760,10 +828,11 @@ export function WorkDiffViewer({
               )}
             >
               <Rows2 className="h-3 w-3" aria-hidden="true" />
-              Unified
+              {tx("合并", "Unified")}
             </button>
             <button
               type="button"
+              data-diff-view-mode="split"
               aria-pressed={viewMode === "split"}
               onClick={() => setViewMode("split")}
               className={cn(
@@ -772,7 +841,7 @@ export function WorkDiffViewer({
               )}
             >
               <Columns2 className="h-3 w-3" aria-hidden="true" />
-              Split
+              {tx("分栏", "Split")}
             </button>
           </div>
           <Button type="button" variant="ghost" size="sm" disabled={loading} onClick={() => setRevision((n) => n + 1)} className="h-7 px-2 text-xs">
@@ -847,7 +916,7 @@ export function WorkDiffViewer({
                       <span className={cn("w-3 shrink-0 font-mono font-semibold", badge.cls)}>{badge.label}</span>
                       <span className="min-w-0 flex-1 truncate font-mono" title={file.path}>{file.path}</span>
                       {viewed && (
-                        <span className="inline-flex shrink-0 items-center text-emerald-500" title={tx("已阅", "Viewed")}>
+                        <span className="inline-flex shrink-0 items-center text-success" title={tx("已阅", "Viewed")}>
                           <Check className="h-3 w-3" aria-hidden="true" />
                           <span className="sr-only">{tx("已阅", "Viewed")}</span>
                         </span>
@@ -857,9 +926,9 @@ export function WorkDiffViewer({
                           {fileCommentCount}
                         </span>
                       )}
-                      <span className="shrink-0 font-mono text-[10px] opacity-80">
-                        {file.additions > 0 && <span className="text-emerald-500">+{file.additions}</span>}
-                        {file.deletions > 0 && <span className="ml-0.5 text-rose-500">-{file.deletions}</span>}
+                      <span className="shrink-0 font-mono text-[10px]">
+                        {file.additions > 0 && <span className="text-success">+{file.additions}</span>}
+                        {file.deletions > 0 && <span className="ml-0.5 text-destructive">-{file.deletions}</span>}
                       </span>
                     </button>
                   </li>
@@ -878,8 +947,9 @@ export function WorkDiffViewer({
               </div>
             )}
 
-            {fileScope === "all" && files.length > 1 && (
+            {showJumpBar && (
               <div
+                ref={jumpBarRef}
                 data-diff-jump-bar=""
                 className="sticky top-0 z-20 flex flex-wrap items-center gap-2 border-b border-border/80 bg-background/95 px-3 py-1.5 text-xs backdrop-blur"
               >
@@ -891,7 +961,7 @@ export function WorkDiffViewer({
                     onChange={(e) => setFileFilter(e.target.value)}
                     placeholder={tx("筛选或跳转文件…", "Filter or jump to file…")}
                     aria-label={tx("筛选改动文件", "Filter changed files")}
-                    className="h-6 w-full rounded-md border border-input bg-card/70 pl-6 pr-6 text-[11px] text-foreground placeholder:text-muted-foreground outline-none focus:ring-1 focus:ring-ring"
+                    className="min-h-7 w-full rounded-md border border-input bg-card/70 py-1 pl-6 pr-6 text-[11px] text-foreground placeholder:text-muted-foreground outline-none focus:ring-1 focus:ring-ring pointer-coarse:min-h-10"
                   />
                   {fileFilter && (
                     <button
@@ -941,20 +1011,22 @@ export function WorkDiffViewer({
                   <div
                     key={file.path}
                     data-diff-file-section={file.path}
+                    style={showJumpBar ? { scrollMarginTop: "var(--diff-jump-bar-h, 36px)" } : undefined}
                     className="min-w-0 border-b border-border/70 last:border-b-0"
                   >
                     <div
+                      style={showJumpBar ? { top: "var(--diff-jump-bar-h, 36px)" } : undefined}
                       className={cn(
                         "sticky z-10 flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-3 py-1.5 font-mono text-xs backdrop-blur",
-                        fileScope === "all" && files.length > 1 ? "top-9" : "top-0",
+                        !showJumpBar && "top-0",
                       )}
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
                         <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                         <span className="truncate">{file.old_path ? `${file.old_path} → ${file.path}` : file.path}</span>
-                        <span className="shrink-0 text-[10px] opacity-80">
-                          {file.additions > 0 && <span className="text-emerald-500">+{file.additions}</span>}
-                          {file.deletions > 0 && <span className="ml-1 text-rose-500">-{file.deletions}</span>}
+                        <span className="shrink-0 text-[10px]">
+                          {file.additions > 0 && <span className="text-success">+{file.additions}</span>}
+                          {file.deletions > 0 && <span className="ml-1 text-destructive">-{file.deletions}</span>}
                         </span>
                       </div>
                       <div className="flex shrink-0 items-center gap-2.5">
@@ -1051,15 +1123,7 @@ export function WorkDiffViewer({
                                     rows={2}
                                     value={draftBody}
                                     onChange={(e) => updateDraftBody(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                                        e.preventDefault();
-                                        saveComment();
-                                      } else if (e.key === "Escape") {
-                                        e.preventDefault();
-                                        cancelActiveAnchor();
-                                      }
-                                    }}
+                                    onKeyDown={handleDraftTextareaKeyDown}
                                     placeholder={tx("输入修改建议（⌘Enter 保存）…", "Enter review suggestion (⌘Enter to save)…")}
                                     aria-label={tx("输入行级评审意见", "Enter line review comment")}
                                     className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
@@ -1127,7 +1191,8 @@ export function WorkDiffViewer({
                               rows={2}
                               value={draftBody}
                               onChange={(e) => updateDraftBody(e.target.value)}
-                              placeholder={tx("输入修改建议…", "Enter review suggestion…")}
+                              onKeyDown={handleDraftTextareaKeyDown}
+                              placeholder={tx("输入修改建议（⌘Enter 保存）…", "Enter review suggestion (⌘Enter to save)…")}
                               aria-label={tx("输入行级评审意见", "Enter line review comment")}
                               className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-ring"
                               autoFocus

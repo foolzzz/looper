@@ -157,7 +157,7 @@ body {
 }
 
 .pane-focus-flash {
-  animation: looper-pane-focus-flash 320ms ease-out;
+  animation: looper-pane-focus-flash 320ms ease-out forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {

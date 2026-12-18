@@ -404,6 +404,7 @@ function TerminalTabPane({
   onStateChange: (tabId: string, state: TerminalTabState) => void;
   registerHandle: (tabId: string, handle: TerminalPaneHandle | null) => void;
 }) {
+  const { tx } = useWorkLocale();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [output, setOutput] = useState("");
   const [error, setError] = useState("");
@@ -677,7 +678,7 @@ function TerminalTabPane({
         return;
       }
       if (!res.ok || !res.sessionId) {
-        setError(res.error || "无法启动本地终端");
+        setError(res.error || tx("无法启动本地终端", "Unable to start local terminal"));
         return;
       }
       openedId = res.sessionId;
@@ -708,7 +709,7 @@ function TerminalTabPane({
       sessionIdRef.current = null;
       setSessionId(null);
     };
-  }, [bridge, cwd, restartToken, sendResize, tab.poolKey]);
+  }, [bridge, cwd, restartToken, sendResize, tab.poolKey, tx]);
 
   // Register imperative handle for toolbar controls.
   useEffect(() => {
@@ -784,7 +785,7 @@ function TerminalTabPane({
               ref={outputRef}
               className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all bg-background/80 px-3 py-2 font-mono text-xs leading-5 text-foreground/90"
             >
-              {output || "正在连接终端…"}
+              {output || tx("正在连接终端…", "Connecting to terminal…")}
             </pre>
           </div>
           <form onSubmit={sendLine} className="flex items-center gap-1.5 border-t border-border/80 bg-card px-2.5 py-1.5">
@@ -794,8 +795,12 @@ function TerminalTabPane({
               value={command}
               disabled={!sessionId || exited}
               onChange={(e) => setCommand(e.target.value)}
-              placeholder={exited ? "终端已退出，点击上方「重启」重新打开" : "输入命令后按 Enter 执行…"}
-              aria-label="终端命令输入"
+              placeholder={
+                exited
+                  ? tx("终端已退出，点击上方「重启」重新打开", "Terminal exited. Click Restart above to reopen.")
+                  : tx("输入命令后按 Enter 执行…", "Type a command and press Enter…")
+              }
+              aria-label={tx("终端命令输入", "Terminal command input")}
               className="min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
             <Button type="submit" variant="ghost" size="sm" disabled={!sessionId || exited} className="h-6 px-2 text-xs">
