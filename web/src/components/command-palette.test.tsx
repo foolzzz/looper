@@ -18,7 +18,11 @@ vi.mock("@/lib/use-waiting-gates", () => ({
   },
 }));
 
-import { CommandPalette } from "@/components/command-palette";
+import {
+  clearCommandPaletteCache,
+  COMMAND_PALETTE_CACHE_TTL_MS,
+  CommandPalette,
+} from "@/components/command-palette";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -71,6 +75,7 @@ function defaultOkFetch(
 
 beforeEach(() => {
   vi.useFakeTimers();
+  clearCommandPaletteCache();
   window.localStorage.clear();
   waitingGatesState.value = null;
   waitingGatesState.shouldThrow = false;
@@ -160,7 +165,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -203,7 +208,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -234,7 +239,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -259,7 +264,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -314,7 +319,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -443,7 +448,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -544,7 +549,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -598,7 +603,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -623,7 +628,7 @@ describe("CommandPalette", () => {
       );
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(20);
     });
     await settle();
 
@@ -632,5 +637,135 @@ describe("CommandPalette", () => {
     expect(host.querySelector('[data-palette-group="pool"]')).toBeNull();
     expect(host.querySelector('[data-palette-group="playbooks"]')).toBeNull();
     expect(host.querySelector('[data-palette-group="gates"]')).toBeNull();
+  });
+
+  it("opens and focuses immediately on frame 1 with 0 blocking HTTP requests, serves warm SWR cache with 0 requests, and refreshes stale cache after first paint", async () => {
+    let rosterCalls = 0;
+    let poolCalls = 0;
+    let playbookCalls = 0;
+    let agentName = "初始测试管家";
+
+    const fetchMock = defaultOkFetch((url) => {
+      if (url.includes("/managers/list")) {
+        rosterCalls += 1;
+        return Response.json({
+          status: "ok",
+          result: {
+            max_enabled: 4,
+            managers: [
+              { id: "manager", name: "管家", enabled: true },
+              { id: "manager-fast", name: agentName, enabled: true },
+            ],
+          },
+        });
+      }
+      if (url.includes("/provider_pool/list")) {
+        poolCalls += 1;
+        return Response.json({ status: "ok", result: { accounts: [] } });
+      }
+      if (url.includes("/digital_employees/playbooks_list")) {
+        playbookCalls += 1;
+        return Response.json({ status: "ok", result: { playbooks: [] } });
+      }
+      return null;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Cold open: Frame 1 focuses input immediately with ZERO blocking HTTP requests.
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open
+          onClose={vi.fn()}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="搜索命令、智能体、会话或任务"]')!;
+    expect(document.activeElement).toBe(input);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // After first paint (rAF -> setTimeout(0)), lazy refresh populates cache.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    await settle();
+    expect(rosterCalls).toBeGreaterThanOrEqual(1);
+    expect(poolCalls).toBe(1);
+    expect(playbookCalls).toBe(1);
+    expect(host.textContent).toContain("初始测试管家");
+
+    // 2. Close and reopen while cache is fresh -> Frame 1 renders cached agent immediately with 0 HTTP requests.
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open={false}
+          onClose={vi.fn()}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    fetchMock.mockClear();
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open
+          onClose={vi.fn()}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    expect(host.textContent).toContain("初始测试管家");
+    expect(document.activeElement).toBe(host.querySelector('input[aria-label="搜索命令、智能体、会话或任务"]'));
+    expect(fetchMock).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 3. After TTL expires -> Frame 1 STILL renders stale cached data with 0 blocking requests, then refreshes post-paint.
+    agentName = "刷新后的管家";
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open={false}
+          onClose={vi.fn()}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    vi.advanceTimersByTime(COMMAND_PALETTE_CACHE_TTL_MS + 1000);
+    fetchMock.mockClear();
+
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open
+          onClose={vi.fn()}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    // Immediate stale render with 0 blocking requests on frame 1!
+    expect(host.textContent).toContain("初始测试管家");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Post-paint refresh updates silently to fresh data.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    await settle();
+    expect(host.textContent).toContain("刷新后的管家");
   });
 });

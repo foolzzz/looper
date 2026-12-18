@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyLiveWorkerDelta,
+  clearLiveWorkerPanelCache,
   LiveWorkerPanel,
   MAX_LIVE_WORKER_EVENT_CHARS,
   MAX_LIVE_WORKER_EVENTS,
@@ -99,6 +100,7 @@ describe("LiveWorkerPanel realtime SSE push", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    clearLiveWorkerPanelCache();
     MockEventSource.instances = [];
     host = document.createElement("div");
     document.body.appendChild(host);
@@ -409,6 +411,123 @@ describe("LiveWorkerPanel realtime SSE push", () => {
     expect(host.querySelectorAll("[data-live-worker-room-messages] li")).toHaveLength(MAX_LIVE_WORKER_ROOM_MESSAGES);
     expect(host.textContent).toContain(`room-msg-${MAX_LIVE_WORKER_ROOM_MESSAGES + 15}`);
     expect(host.textContent).not.toContain("room-msg-1\n");
+
+    hub.destroy();
+  });
+
+  it("preserves cached events and room messages across worker switches with zero loading flash (SWR)", async () => {
+    const workerA = makeWorker({ dispatch_id: "dw-a", seat_key: "worker-a", title: "Worker A" });
+    const workerB = makeWorker({ dispatch_id: "dw-b", seat_key: "worker-b", title: "Worker B" });
+    let resolveRevalidateA: ((res: Response) => void) | null = null;
+    let readsA = 0;
+
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/live_workers/read")) {
+        const body = init?.body ? (JSON.parse(String(init.body)) as { dispatch_id?: string }) : {};
+        if (body.dispatch_id === "dw-a") {
+          readsA += 1;
+          if (readsA === 1) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  status: "ok",
+                  result: {
+                    worker: workerA,
+                    events: [
+                      { seq: 1, kind: "assistant", text: "Worker A cached output", created_at: "2026-12-18T09:00:01Z" },
+                    ],
+                    room_messages: [
+                      { id: 10, sender_seat: "worker-a", kind: "info", body: "Room note from A", created_at: "2026-12-18T09:00:02Z" },
+                    ],
+                  },
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveRevalidateA = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                worker: workerB,
+                events: [
+                  { seq: 1, kind: "assistant", text: "Worker B output", created_at: "2026-12-18T09:00:03Z" },
+                ],
+                room_messages: [],
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 }));
+    }));
+
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+
+    // 1. Mount Worker A -> loads and caches snapshot.
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={workerA} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Worker A cached output");
+    expect(host.textContent).toContain("Room note from A");
+
+    // 2. Switch to Worker B -> renders Worker B data.
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={workerB} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Worker B output");
+
+    // 3. Switch back to Worker A while background revalidation is still pending ->
+    //    MUST render Worker A cached events & room messages immediately at 0ms without loading blank screen!
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={workerA} hub={hub} />);
+    });
+    expect(host.textContent).toContain("Worker A cached output");
+    expect(host.textContent).toContain("Room note from A");
+    expect(host.querySelector('[data-live-worker-loading]')).toBeNull();
+    expect(readsA).toBe(2);
+
+    // 4. Background revalidation resolves -> silently updates to latest output.
+    await act(async () => {
+      resolveRevalidateA?.(
+        new Response(
+          JSON.stringify({
+            status: "ok",
+            result: {
+              worker: workerA,
+              events: [
+                { seq: 1, kind: "assistant", text: "Worker A cached output", created_at: "2026-12-18T09:00:01Z" },
+                { seq: 2, kind: "assistant", text: "Worker A revalidated update", created_at: "2026-12-18T09:00:05Z" },
+              ],
+              room_messages: [
+                { id: 10, sender_seat: "worker-a", kind: "info", body: "Room note from A", created_at: "2026-12-18T09:00:02Z" },
+              ],
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Worker A revalidated update");
 
     hub.destroy();
   });
