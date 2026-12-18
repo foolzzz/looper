@@ -560,6 +560,26 @@ def get_trash_reaper() -> WorktreeTrashReaper:
     return _TRASH_REAPER
 
 
+def _is_safe_worktree_removal_target_sync(repo_dir: str, path: Path) -> bool:
+    """Refuse to rename or delete filesystem roots, ``repo_dir`` itself, or any ancestor of ``repo_dir``."""
+    if path.name in ("", ".", ".."):
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if resolved == resolved.parent:
+        return False
+    if repo_dir:
+        try:
+            repo_resolved = Path(repo_dir).resolve()
+        except OSError:
+            return False
+        if resolved == repo_resolved or resolved in repo_resolved.parents:
+            return False
+    return True
+
+
 async def _fast_remove_worktree(repo_dir: str, path: Path, *, repo_exists: bool) -> None:
     """Remove ``path`` off the hot path via O(1) same-volume trash rename + fast worktree forget.
 
@@ -567,6 +587,9 @@ async def _fast_remove_worktree(repo_dir: str, path: Path, *, repo_exists: bool)
     nor ``shutil.rmtree`` blocks the caller or any enclosing DB transaction. Falls back to threaded ``rmtree``
     only if atomic rename fails (e.g. cross-device).
     """
+    if not await asyncio.to_thread(_is_safe_worktree_removal_target_sync, repo_dir, path):
+        logger.warning("refusing to remove unsafe worktree path %s for repo %s", path, repo_dir)
+        return
     trash_path, renamed = await asyncio.to_thread(_trash_rename_sync, path)
     if repo_exists:
         await ws.forget_worktree(repo_dir, path)
@@ -1307,6 +1330,8 @@ async def sweep(runtime_root: Path) -> int:
                 logger.warning("cannot finish the worktree of task %s", row["task_id"], exc_info=True)
     root = runtime_root / TASK_WORKTREES_DIR
     await _TRASH_REAPER.sweep_dir(root)
+    await _TRASH_REAPER.sweep_dir(root / COW_TEMPLATE_DIR_NAME)
+    await _TRASH_REAPER.sweep_dir(root / PREPARED_DIR_NAME)
     for path in await asyncio.to_thread(_find_orphan_task_worktrees, root, known):
         try:
             if not await asyncio.to_thread((path / ".git").is_file):
