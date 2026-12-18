@@ -270,10 +270,10 @@ sequenceDiagram
 
 为彻底消除传统流水线「每步必审 + 复审失忆冷启 + Planner 传声筒」带来的重阻塞开销，新架构将 Reviewer 重构为**非必须、全程异步影子跟审、仅结项前收敛**的可选活席位：
 
-1. **Reviewer 节点非必须（小任务默认免审，0 评审开销）**：
-   - `looper_worker_start` 默认不强制创建 Reviewer；
-   - 只读排查/问答、文档与配置变更、改动范围明确的小任务（如涉及 `≤ 3` 个文件且测试通过）由数字员工核对测试输出与 `git diff --stat` 后直接调用 `looper_task_finish` 交付，**全程 0 Reviewer 等待**；
-   - 仅在中大型跨模块功能、核心重构、安全敏感改动或操作者显式要求时，才按需声明 `role_kind = "review"` 的只读常驻 `reviewer` 席位（多模型 `ReviewPanel` 退居高危 opt-in，并解除单 runtime 环境的强制异构报错）。
+1. **Reviewer 默认关闭、支持全局与单任务随时开关（0 评审默认开销）**：
+   - 新增系统开关 `live_workers.review_enabled`（**默认 `false`**）与任务级覆写列 `tasks.review_enabled BOOLEAN`（`NULL` 继承全局默认 `false`，`TRUE`/`FALSE` 单任务即时覆写）；
+   - 默认关闭态下，`looper_worker_start` 绝不自动创建 Reviewer，常规开发、只读排查、文档与配置修改由数字员工核对测试输出与 `git diff --stat` 后 0ms 直接调用 `looper_task_finish` 交付，**全程 0 Reviewer 等待**；
+   - 操作者或数字员工可在工作台 Live Workers 状态栏、CLI（`loopercli live-workers set-review`）或 `POST /api/v1/live_workers/set_review` 随时一键切换**当前任务**或**全局默认**的 Review 开关：途中开启即后台挂载只读异步 `reviewer@review` 席位跟审，途中关闭即优雅释放 Reviewer 席位并解除结项等待（多模型 `ReviewPanel` 退居高危 opt-in，并解除单 runtime 环境的强制异构报错）。
 2. **任务结束前全程异步影子模式（Async Non-Blocking Shadow Mode）**：
    - 启用后，`reviewer` 席位同样以双工常驻只读 `LiveChatSession` 运行在 `LiveWorkerPool` 中（`review_mode = "async"`，遵循第 4.2 节前缀冻结契约与热 Prompt Cache）；
    - **开发途中零阻塞**：每当开发 Worker 提交新 commit 或调用 `looper_worker_done` 时，系统后台异步将增量补丁（`git diff <last_reviewed_sha>..HEAD`）投送给 `reviewer` 席位跟审，**绝不阻塞开发 Worker 继续推进后续开发/联调/测试，也不阻塞数字员工协调**；
@@ -296,7 +296,8 @@ sequenceDiagram
 ```sql
 ALTER TABLE tasks
   ADD COLUMN IF NOT EXISTS coordinator_mode TEXT NOT NULL DEFAULT 'planner',
-  ADD COLUMN IF NOT EXISTS coordinator_session_key TEXT;
+  ADD COLUMN IF NOT EXISTS coordinator_session_key TEXT,
+  ADD COLUMN IF NOT EXISTS review_enabled BOOLEAN;
 
 DO $$
 BEGIN
@@ -402,6 +403,7 @@ CREATE INDEX IF NOT EXISTS idx_live_worker_dispatches_idle_expiry
 | `live_workers.start` | `POST /api/v1/live_workers/start` | `write` / `INSIDE` | `operator_only=True` | 操作者直接从 UI/CLI 拉起活 Worker |
 | `live_workers.send` | `POST /api/v1/live_workers/send` | `write` / `INSIDE` | `operator_only=True` | 操作者直接向任意活 Worker 发消息、追改或 `interrupt=True` 打断 |
 | `live_workers.stop` | `POST /api/v1/live_workers/stop` | `write` / `INSIDE` | `operator_only=True` | 停止、打断或释放活 Worker |
+| `live_workers.set_review` | `POST /api/v1/live_workers/set_review` | `write` / `INSIDE` | `operator_only=True` | 实时切换单任务或全局默认异步 Review 开关（默认关闭） |
 
 同步扩展既有 `manager_sessions.create / rename / archive / restore` 支持可选 `manager_id` 字段（默认 `'manager'`），并由 `loopercli` 自动暴露 `loopercli live-workers list|start|send|read|stop`。
 
