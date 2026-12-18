@@ -9,6 +9,7 @@ import json
 import logging
 import posixpath
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -25,7 +26,7 @@ from ..db import projects as db_projects
 from ..db import room as db_room
 from ..db import system_settings as db_system_settings
 from ..db import tasks as db_tasks
-from . import agent_settings
+from . import agent_settings, git_jail, git_safe
 from .agent_settings import Access, AgentType, Launch
 from .knowledge import EMPTY_KNOWLEDGE
 from .library import EMPTY_LIBRARY
@@ -390,13 +391,15 @@ class _LiveHandle:
 
 def _git_head_sha(work_dir: str) -> str | None:
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=work_dir,
+        proc = git_safe.run(
+            work_dir,
+            "rev-parse",
+            "HEAD",
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
         if proc.returncode == 0:
             sha = proc.stdout.strip()
@@ -408,28 +411,35 @@ def _git_head_sha(work_dir: str) -> str | None:
 
 def _git_incremental_diff(work_dir: str, since_sha: str | None) -> tuple[str, str | None]:
     head_sha = _git_head_sha(work_dir)
-    cmd = ["git", "diff", f"{since_sha}..HEAD"] if (since_sha and head_sha and since_sha != head_sha) else ["git", "diff"]
+    diff_args = (
+        ("diff", f"{since_sha}..HEAD")
+        if (since_sha and head_sha and since_sha != head_sha)
+        else ("diff",)
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=work_dir,
+        proc = git_safe.run(
+            work_dir,
+            *diff_args,
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
+            stdin=subprocess.DEVNULL,
         )
         diff_text = proc.stdout if proc.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         diff_text = ""
     if not diff_text.strip() and head_sha:
         try:
-            proc = subprocess.run(
-                ["git", "status", "--short"],
-                cwd=work_dir,
+            proc = git_safe.run(
+                work_dir,
+                "status",
+                "--porcelain",
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                stdin=subprocess.DEVNULL,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 diff_text = f"(working tree changes)\n{proc.stdout.strip()}"
@@ -439,13 +449,27 @@ def _git_incremental_diff(work_dir: str, since_sha: str | None) -> tuple[str, st
 
 
 def _git_add_worktree(base_work_dir: str, wt_dir: Path, branch: str) -> None:
-    check = subprocess.run(
-        ["git", "-C", base_work_dir, "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
+    try:
+        check = git_safe.run(
+            base_work_dir,
+            "rev-parse",
+            "--is-inside-work-tree",
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except git_safe.RepositoryRefused as exc:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"worktree_mode='worktree' refused repository ({exc.reason})",
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise OpError(
+            ErrorCode.INVALID,
+            f"worktree_mode='worktree' requires a git repository work_dir (got {base_work_dir!r})",
+        ) from None
     if check.returncode != 0 or check.stdout.strip() != "true":
         raise OpError(
             ErrorCode.INVALID,
@@ -454,35 +478,72 @@ def _git_add_worktree(base_work_dir: str, wt_dir: Path, branch: str) -> None:
     if (wt_dir / ".git").exists():
         return
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
-    added = subprocess.run(
-        ["git", "-C", base_work_dir, "worktree", "add", "-B", branch, str(wt_dir), "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    try:
+        added = git_safe.run(
+            base_work_dir,
+            "worktree",
+            "add",
+            "-q",
+            "-B",
+            branch,
+            str(wt_dir),
+            "HEAD",
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except git_safe.RepositoryRefused as exc:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"could not create isolated git worktree: repository_refused:{exc.reason}",
+        ) from None
+    except (OSError, subprocess.SubprocessError):
+        raise OpError(
+            ErrorCode.INVALID,
+            "could not create isolated git worktree: git_failed:worktree",
+        ) from None
     if added.returncode != 0:
-        detail = (added.stderr or added.stdout or "git worktree add failed").strip()[:300]
-        raise OpError(ErrorCode.INVALID, f"could not create isolated git worktree: {detail}")
+        failure = git_safe.GitFailure.of(("worktree", "add"), added.returncode)
+        raise OpError(ErrorCode.INVALID, f"could not create isolated git worktree: {failure}")
 
 
 def _git_remove_worktree(base_work_dir: str, wt_dir: Path) -> None:
     if not wt_dir.exists():
         return
-    subprocess.run(
-        ["git", "-C", base_work_dir, "worktree", "remove", "--force", str(wt_dir)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    subprocess.run(
-        ["git", "-C", base_work_dir, "worktree", "prune"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        git_safe.run(
+            base_work_dir,
+            "worktree",
+            "remove",
+            "--force",
+            str(wt_dir),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if wt_dir.exists():
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        try:
+            git_safe.run(
+                base_work_dir,
+                "worktree",
+                "remove",
+                "--force",
+                str(wt_dir),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def _is_existing_dir(path: str | Path) -> bool:
@@ -517,6 +578,7 @@ class LiveWorkerPool:
         max_idle_override: int | None = None,
     ) -> None:
         self._runtime_root = runtime_root or Path.cwd()
+        git_jail.add_workspace_root(self._runtime_root)
         self._bus = bus
         self._room = room
         self._room_ops = room_ops
@@ -530,6 +592,7 @@ class LiveWorkerPool:
         self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
         self._review_events: dict[str, asyncio.Event] = {}  # task_id -> review state change event
         self._review_tasks: dict[str, set[asyncio.Task[None]]] = {}  # task_id -> background async review tasks
+        self._review_generation: dict[str, int] = {}  # task_id -> monotonic epoch invalidating stale async reviews
         self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
         self._message_seq: int = 0
         self._reaper_task: asyncio.Task[None] | None = None
@@ -551,6 +614,7 @@ class LiveWorkerPool:
         self._room_ops = value
 
     def _live_root(self) -> Path:
+        git_jail.add_workspace_root(self._runtime_root)
         root = (self._runtime_root / ".local" / "live-workers").resolve()
         root.mkdir(parents=True, exist_ok=True)
         return root
@@ -1085,11 +1149,17 @@ class LiveWorkerPool:
         return row
 
     def _maybe_schedule_async_review_for_task(self, task_id: str) -> None:
+        expected_gen = self._review_generation.get(task_id, 0)
+
         async def _trigger() -> None:
             work_rows = await db_live_workers.list_dispatches(task_id=task_id, role_kind="work")
             latest = next((w for w in reversed(work_rows) if w.get("files_modified") or w.get("turn_count")), None)
             if latest is not None:
-                await self._dispatch_async_review_if_configured(task_id, str(latest["id"]))
+                await self._dispatch_async_review_if_configured(
+                    task_id,
+                    str(latest["id"]),
+                    expected_gen=expected_gen,
+                )
 
         task = asyncio.create_task(_trigger(), name=f"live-async-review-toggle:{task_id}")
         bucket = self._review_tasks.setdefault(task_id, set())
@@ -1119,7 +1189,9 @@ class LiveWorkerPool:
             await db_live_workers.set_task_review_enabled(task_id, want)
             task_override = want
             if not want:
-                # Cancel any in-flight async review scheduling tasks first so they cannot resurrect a reviewer.
+                # Bump review generation and cancel any in-flight async review scheduling tasks first
+                # so they cannot resurrect a reviewer.
+                self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
                 in_flight = self._review_tasks.pop(task_id, set())
                 for bg in list(in_flight):
                     if not bg.done():
@@ -1780,15 +1852,24 @@ class LiveWorkerPool:
             self._scheduled_reviews.add(dedup_key)
             if len(self._scheduled_reviews) > 1024:
                 self._scheduled_reviews.clear()
+        expected_gen = self._review_generation.get(task_id, 0)
         task = asyncio.create_task(
-            self._dispatch_async_review_if_configured(task_id, work_dispatch_id),
+            self._dispatch_async_review_if_configured(task_id, work_dispatch_id, expected_gen=expected_gen),
             name=f"live-async-review:{task_id}:{work_dispatch_id}",
         )
         bucket = self._review_tasks.setdefault(task_id, set())
         bucket.add(task)
         task.add_done_callback(lambda t: bucket.discard(t))
 
-    async def _dispatch_async_review_if_configured(self, task_id: str, work_dispatch_id: str) -> None:
+    async def _dispatch_async_review_if_configured(
+        self,
+        task_id: str,
+        work_dispatch_id: str,
+        *,
+        expected_gen: int | None = None,
+    ) -> None:
+        if expected_gen is not None and self._review_generation.get(task_id, 0) != expected_gen:
+            return
         task = await db_live_workers.get_task_coordinator(task_id)
         if task is not None and task.get("review_enabled") is False:
             return
@@ -1806,7 +1887,10 @@ class LiveWorkerPool:
                 str(work_row["work_dir"]),
                 rev.get("last_reviewed_sha"),
             )
-            # Re-check review_enabled + reviewer state AFTER blocking diff I/O so toggle-off never resurrects a reviewer!
+            # Re-check generation, review_enabled, and reviewer state AFTER blocking diff I/O so stale
+            # schedules never overwrite a newer approval or resurrect a toggled-off reviewer.
+            if expected_gen is not None and self._review_generation.get(task_id, 0) != expected_gen:
+                return
             refreshed_task = await db_live_workers.get_task_coordinator(task_id)
             if refreshed_task is not None and refreshed_task.get("review_enabled") is False:
                 return
@@ -1874,6 +1958,8 @@ class LiveWorkerPool:
             )
             updates["review_verdict"] = eff_verdict
             if eff_verdict == "approved":
+                # Supersede any stale async review tasks queued before this explicit approval.
+                self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
                 sha = reviewed_sha or await asyncio.to_thread(_git_head_sha, str(row["work_dir"]))
                 if sha:
                     updates["last_reviewed_sha"] = sha

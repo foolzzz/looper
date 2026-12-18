@@ -42,7 +42,14 @@ KILLED = -9
 _SELF_CHECK_TIMEOUT_SEC = 10
 
 # Where Looper creates checkouts, under a runtime root.
-_WORKSPACE_AREAS = ("worktrees", "task-worktrees", ".local/consults", ".local/explorers", ".local/verification")
+_WORKSPACE_AREAS = (
+    "worktrees",
+    "task-worktrees",
+    ".local/consults",
+    ".local/explorers",
+    ".local/live-workers",
+    ".local/verification",
+)
 # The prefix of the temporary directories Looper keeps a private index in.
 _PRIVATE_INDEX_PREFIX = "looper-"
 
