@@ -1729,7 +1729,8 @@ async def _run_agent_system_watched(
             scheduler = Scheduler(bus=bus, sender=registry.notify_outcome, dashboard_url=dashboard_url,
                                   runtime_root=runtime_root, drain=drain, poster=registry.post,
                                   claude_bin=claude_bin, own_apps=own_bot_app_ids,
-                                  message_backup=db_backup.message_backup_for(ops, runtime_root))
+                                  message_backup=db_backup.message_backup_for(ops, runtime_root),
+                                  broadcaster=broadcaster)
             from . import cost_guard
 
             await cost_guard.initialize(day_start=scheduler.day_start, pool=pool)

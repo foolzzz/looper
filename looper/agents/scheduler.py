@@ -462,10 +462,12 @@ class Scheduler:
                  sender: Sender | None = None, day_zone: str | None = None, dashboard_url: str = "",
                  runtime_root: Path | None = None, drain: DrainState | None = None, poster: Poster | None = None,
                  claude_bin: str = "claude", own_apps: OwnApps | None = None,
-                 message_backup: db_backup.MessageBackup | None = None) -> None:
+                 message_backup: db_backup.MessageBackup | None = None,
+                 broadcaster: Any | None = None) -> None:
         self._bus = bus
         self._clock = clock
         self._tick_seconds = tick_seconds
+        self._broadcaster = broadcaster
         self._loop_task: asyncio.Task[None] | None = None
         self._last_tick_at: datetime | None = None
         self._last_ok_tick_at: datetime | None = None
@@ -994,6 +996,33 @@ class Scheduler:
             await self._follow(schedule, launched)
             return launched.run_id
 
+    def _emit_schedule_changed(
+        self,
+        operation: str,
+        *,
+        schedule_id: str | None = None,
+        run_id: str | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Broadcast schedule run lifecycle changes so SSE clients refresh without polling."""
+        if self._broadcaster is None or not hasattr(self._broadcaster, "publish_topic"):
+            return
+        payload: dict[str, Any] = {
+            "type": "schedule.changed",
+            "operation": operation,
+            "ts": self._clock().isoformat(),
+        }
+        if schedule_id:
+            payload["schedule_id"] = schedule_id
+        if run_id:
+            payload["run_id"] = run_id
+        if status:
+            payload["status"] = status
+        try:
+            self._broadcaster.publish_topic("schedule.changed", payload)
+        except Exception:
+            logger.debug("failed to publish schedule.changed for %s", operation, exc_info=True)
+
     async def _follow(self, schedule: Mapping[str, Any], launched: _Launched, *, admitted_gate: bool = False) -> bool:
         """After the firing's transaction: start its task, run its gate, report its end."""
         started = False
@@ -1017,6 +1046,11 @@ class Scheduler:
         if launched.overlap_recovered:
             self._spawn(self._notifier.overlap_recovered(schedule["id"], launched.run_id,
                                                          episode=launched.overlap_recovered))
+        self._emit_schedule_changed(
+            "schedule_run.ended" if launched.ended else "schedule_run.updated",
+            schedule_id=str(schedule.get("id") or "") or None,
+            run_id=launched.run_id,
+        )
         if launched.resume_queued:
             await self._start_queued(schedule["id"])
         return started
@@ -1230,6 +1264,7 @@ class Scheduler:
         extraction whose window was full fires again at once, at most ``extraction.CATCH_UP_MAX`` times in a row (the
         daily budget still admits each); a run that read everything ends the series."""
         more = await self._subscriptions.execute(run_id)
+        self._emit_schedule_changed("schedule_run.finished", run_id=run_id)
         await self._notifier.run_ended(run_id)
         run = await db_schedules.get_run(run_id) if more or self._catch_ups else None
         if run is None:
@@ -1290,10 +1325,22 @@ class Scheduler:
                     error=f"the runner could not start: {exc}",
                 )
             if finished:
+                self._emit_schedule_changed(
+                    "schedule_run.finished",
+                    schedule_id=str(schedule["id"]),
+                    run_id=spec.run_id,
+                    status="failed",
+                )
                 self._spawn(self._notifier.run_ended(spec.run_id))
             logger.exception("command runner could not start schedule=%s run=%s", schedule["id"], spec.run_id)
             return
         await db_schedules.update_run(db_connection.get_pool(), spec.run_id, runner_pid=pid, runner_started=started)
+        self._emit_schedule_changed(
+            "schedule_run.started",
+            schedule_id=str(schedule["id"]),
+            run_id=spec.run_id,
+            status="running",
+        )
         logger.info("command run started schedule=%s run=%s pid=%s", schedule["id"], spec.run_id, pid)
 
     async def _create_run(self, conn: asyncpg.Connection, schedule: dict[str, Any], firing: Firing, now: datetime, *,
@@ -1616,6 +1663,12 @@ class Scheduler:
                                                      failure_kind=task.get("fail_kind") if outcome == "failed" else None)
         if finished:
             logger.info("schedule %s: run %s %s (task %s)", run["schedule_id"], run["id"], outcome, run["task_id"])
+            self._emit_schedule_changed(
+                "schedule_run.finished",
+                schedule_id=str(run["schedule_id"]),
+                run_id=str(run["id"]),
+                status=outcome,
+            )
             self._spawn(self._notifier.run_ended(run["id"]))
 
     async def _settle_running(self, now: datetime) -> None:
@@ -1635,6 +1688,11 @@ class Scheduler:
                     await self._settle_command(run, observations[run["id"]], now)
                 elif run["kind"] == "subscription":
                     if await self._subscriptions.settle(run, now):
+                        self._emit_schedule_changed(
+                            "schedule_run.finished",
+                            schedule_id=str(run["schedule_id"]),
+                            run_id=str(run["id"]),
+                        )
                         self._spawn(self._notifier.run_ended(run["id"]))
                 else:
                     await self._settle(run, now)
@@ -1692,6 +1750,12 @@ class Scheduler:
         if self._commands is not None:
             await asyncio.to_thread(self._commands.release, run_id)
         self._adopted.discard(run_id)
+        self._emit_schedule_changed(
+            "schedule_run.finished",
+            schedule_id=str(run["schedule_id"]),
+            run_id=run_id,
+            status=status,
+        )
         self._spawn(self._notifier.run_ended(run_id))
         await self._start_queued(run["schedule_id"])
 
@@ -1720,6 +1784,12 @@ class Scheduler:
             async with db_connection.transaction() as conn:
                 await db_schedules.finish_run(conn, run["id"], status="stopped", at=now,
                                               error="its task was deleted")
+            self._emit_schedule_changed(
+                "schedule_run.finished",
+                schedule_id=str(run["schedule_id"]),
+                run_id=str(run["id"]),
+                status="stopped",
+            )
             return
         if run["deferred_by_drain"] and run["started_at"] is None and task_status != db_tasks.READY:
             # The task API or TaskRouter may have started it without our TASK_START write.
@@ -1748,6 +1818,12 @@ class Scheduler:
                     source=SCHEDULER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
                     payload={"task_id": run["task_id"]},
                 ))
+                self._emit_schedule_changed(
+                    "schedule_run.finished",
+                    schedule_id=str(run["schedule_id"]),
+                    run_id=str(run["id"]),
+                    status="timed_out",
+                )
                 self._spawn(self._notifier.run_ended(run["id"]))
             return
         if (task_status == db_tasks.READY and run["fired_at"] and now - run["fired_at"] >= START_RETRY_AFTER
