@@ -39,6 +39,24 @@ import { cn } from "@/lib/utils";
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const FILTER = `h-8 w-full pointer-coarse:h-11 rounded-md border border-input bg-transparent px-2 text-xs text-foreground ${FOCUS}`;
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
+const BG_RECENT_3_DAYS_KEY = "looper.work.bgRecent3Days";
+const BG_RECENT_DAYS = 3;
+
+function readBgRecent3Days(): boolean {
+  try {
+    return window.localStorage.getItem(BG_RECENT_3_DAYS_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function writeBgRecent3Days(checked: boolean): void {
+  try {
+    window.localStorage.setItem(BG_RECENT_3_DAYS_KEY, checked ? "true" : "false");
+  } catch {
+    // Private mode / disabled storage keeps in-memory state working.
+  }
+}
 
 const STATUS_OPTIONS: { value: string; zh: string; en: string }[] = [
   { value: "", zh: "全部状态", en: "All statuses" },
@@ -105,6 +123,8 @@ export function WorkList({
   const [finder, setFinder] = useState<boolean | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => workStorage.expandedProjects());
+  const [bgRecentOnly, setBgRecentOnly] = useState<boolean>(() => readBgRecent3Days());
+  const [projectTreeCounts, setProjectTreeCounts] = useState<Record<string, number>>({});
   const scroller = useRef<HTMLDivElement>(null);
   const newSessionBtnRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
@@ -227,6 +247,19 @@ export function WorkList({
 
   const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
   const archivedTaskIds = useMemo(() => new Set(archivedTasks.map((t) => t.task_id)), [archivedTasks]);
+  const archivedCountByProject = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of archivedTasks) {
+      if (item.project_id) {
+        map.set(item.project_id, (map.get(item.project_id) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [archivedTasks]);
+  const handleProjectTreeCount = useCallback((projectId: string, recentOnly: boolean, total: number) => {
+    const key = `${projectId}:${recentOnly ? "3d" : "all"}`;
+    setProjectTreeCounts((prev) => (prev[key] === total ? prev : { ...prev, [key]: total }));
+  }, []);
 
   const handleArchiveTaskById = useCallback(async (taskId: string) => {
     await archiveTask(taskId);
@@ -334,7 +367,25 @@ export function WorkList({
           onOpenGates={onOpenGates}
         />
 
-        <div className="mt-1 border-t border-border/60 px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("后台执行", "Background")}</div>
+        <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/60 px-3 pt-2 pb-0.5">
+          <span className="text-[10px] font-semibold tracking-wider text-muted-foreground/65">
+            {tx("后台执行", "Background")}
+          </span>
+          <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2">
+            <input
+              type="checkbox"
+              data-bg-recent-3d=""
+              checked={bgRecentOnly}
+              onChange={(event) => {
+                const next = event.target.checked;
+                setBgRecentOnly(next);
+                writeBgRecent3Days(next);
+              }}
+              className={cn("h-3 w-3 cursor-pointer rounded border-border accent-primary", FOCUS)}
+            />
+            <span>{tx("仅近 3 天", "Last 3 days")}</span>
+          </label>
+        </div>
         <WorkCollapsibleSection
           id="projects"
           title={tx("项目", "Projects")}
@@ -364,6 +415,12 @@ export function WorkList({
                 const expanded = expandedProjects.has(p.project_id);
                 const isCurrentProject = selectedProjectId === p.project_id;
                 const href = `#work/${workProjectSub(p.project_id)}`;
+                const archivedForProject = archivedCountByProject.get(p.project_id) ?? 0;
+                const unarchivedTaskCount = Math.max(0, p.task_count - archivedForProject);
+                const treeCountKey = `${p.project_id}:${bgRecentOnly ? "3d" : "all"}`;
+                const displayTaskCount = expanded && treeCountKey in projectTreeCounts
+                  ? projectTreeCounts[treeCountKey]
+                  : unarchivedTaskCount;
                 return (
                   <div key={p.project_id} data-project-tree-item={p.project_id}>
                     <div className="flex items-center gap-0.5">
@@ -396,8 +453,8 @@ export function WorkList({
                           navigateProject(p.project_id);
                         }}
                         title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${tx(
-                          `${p.task_count} 个任务，${p.active_count} 个进行中`,
-                          `${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`,
+                          `${displayTaskCount} 个任务，${p.active_count} 个进行中`,
+                          `${displayTaskCount} ${displayTaskCount === 1 ? "task" : "tasks"}, ${p.active_count} active`,
                         )}`}
                         className={cn(
                           "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-[12.5px] leading-[1.35] transition-colors",
@@ -420,8 +477,8 @@ export function WorkList({
                           </span>
                         ) : (
                           <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                            {p.task_count}
-                            <span className="sr-only">{tx(" 个任务", p.task_count === 1 ? " task" : " tasks")}</span>
+                            {displayTaskCount}
+                            <span className="sr-only">{tx(" 个任务", displayTaskCount === 1 ? " task" : " tasks")}</span>
                           </span>
                         )}
                       </a>
@@ -431,7 +488,9 @@ export function WorkList({
                         project={p}
                         selectedTaskId={selectedTaskId}
                         archivedTaskIds={archivedTaskIds}
+                        recentOnly={bgRecentOnly}
                         refreshToken={projectTreeRefreshToken}
+                        onCountChange={handleProjectTreeCount}
                         onOpenTask={(taskId) => {
                           saveScroll();
                           workStorage.setLastProject(p.project_id);
@@ -735,34 +794,55 @@ function More({ loading, onClick, label }: { loading: boolean; onClick: () => vo
   );
 }
 
-const TREE_RUNNING_STATUSES = new Set(["running", "executing", "assigned", "planning", "verifying"]);
+const TREE_ANOMALOUS_STATUSES = new Set([
+  "failed", "stopped", "error", "blocked", "stuck", "timed_out", "interrupted", "gate_failed",
+]);
+const TREE_RUNNING_STATUSES = new Set([
+  "running", "executing", "planning", "verifying", "assigned", "stopping", "handing_back", "gating",
+]);
+const TREE_WAITING_STATUSES = new Set([
+  "waiting_user", "awaiting_budget", "waiting", "pending", "init", "draft", "queued", "paused",
+]);
 const TREE_NEEDS_YOU_STATUSES = new Set(["waiting_user", "awaiting_budget"]);
+const TREE_DESTRUCTIVE_STATUSES = new Set(["failed", "error", "blocked", "stuck", "timed_out", "gate_failed"]);
 
-function projectTaskSortBucket(task: TaskInfo): number {
-  if (TREE_NEEDS_YOU_STATUSES.has(task.status) || task.group === "needs_you") return 0;
-  if (TREE_RUNNING_STATUSES.has(task.status) || isActiveTask(task) || task.status === "waiting" || task.status === "pending") return 1;
-  if (task.status === "init" || task.status === "draft") return 2;
+export function projectTaskSortBucket(task: Pick<TaskInfo, "status" | "group">): number {
+  const group = String(task.group || "");
+  if (TREE_ANOMALOUS_STATUSES.has(task.status) || group === "attention") return 0;
+  if (TREE_RUNNING_STATUSES.has(task.status)) return 1;
+  if (TREE_WAITING_STATUSES.has(task.status) || group === "needs_you" || group === "ready" || group === "draft") return 2;
+  if (isActiveTask(task as TaskInfo)) return 1;
   return 3;
 }
 
-function sortProjectTreeTasks(tasks: TaskInfo[]): TaskInfo[] {
+function projectTaskTimestampMs(task: Pick<TaskInfo, "updated_at" | "created_at">): number {
+  const raw = task.updated_at || task.created_at || "";
+  const parsed = raw ? Date.parse(raw) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function sortProjectTreeTasks(tasks: TaskInfo[]): TaskInfo[] {
   return [...tasks].sort((a, b) => {
     const bucketDiff = projectTaskSortBucket(a) - projectTaskSortBucket(b);
     if (bucketDiff !== 0) return bucketDiff;
-    return (b.created_at || "").localeCompare(a.created_at || "");
+    const timeDiff = projectTaskTimestampMs(b) - projectTaskTimestampMs(a);
+    if (timeDiff !== 0) return timeDiff;
+    const rawDiff = (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || "");
+    if (rawDiff !== 0) return rawDiff;
+    return b.task_id.localeCompare(a.task_id);
   });
 }
 
 function ProjectTaskStatusIndicator({ status }: { status: string }) {
-  if (TREE_RUNNING_STATUSES.has(status)) {
+  if (TREE_RUNNING_STATUSES.has(status) && status !== "stopping" && status !== "handing_back") {
     return <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary" aria-hidden="true" />;
   }
-  const color = TREE_NEEDS_YOU_STATUSES.has(status) || status === "pending" || status === "stopped" || status === "stopping" || status === "handing_back"
-    ? "bg-warning"
-    : status === "completed"
-      ? "bg-success"
-      : status === "failed"
-        ? "bg-destructive"
+  const color = TREE_DESTRUCTIVE_STATUSES.has(status)
+    ? "bg-destructive"
+    : TREE_NEEDS_YOU_STATUSES.has(status) || status === "pending" || status === "stopped" || status === "interrupted" || status === "stopping" || status === "handing_back"
+      ? "bg-warning"
+      : status === "completed" || status === "done" || status === "succeeded"
+        ? "bg-success"
         : "bg-muted-foreground/70";
   return <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", color)} />;
 }
@@ -771,14 +851,18 @@ function ProjectTaskTree({
   project,
   selectedTaskId,
   archivedTaskIds,
+  recentOnly,
   refreshToken,
+  onCountChange,
   onOpenTask,
   onArchiveTask,
 }: {
   project: Project;
   selectedTaskId: string;
   archivedTaskIds: Set<string>;
+  recentOnly: boolean;
   refreshToken: number;
+  onCountChange?: (projectId: string, recentOnly: boolean, total: number) => void;
   onOpenTask: (taskId: string) => void;
   onArchiveTask: (taskId: string) => Promise<void>;
 }) {
@@ -797,11 +881,27 @@ function ProjectTaskTree({
     let alive = true;
     setLoading(true);
     setError(null);
-    fetchTasks({ projectId: project.project_id, limit: 50, excludeScheduled: false })
+    setNextBefore(null);
+    fetchTasks({
+      projectId: project.project_id,
+      limit: 50,
+      excludeScheduled: false,
+      sort: "priority",
+      ...(recentOnly ? { sinceDays: BG_RECENT_DAYS } : {}),
+    })
       .then((page) => {
         if (!alive || seqRef.current !== token) return;
-        setItems(page.tasks ?? []);
+        const rows = page.tasks ?? [];
+        setItems(rows);
         setNextBefore(page.next_before ?? null);
+        const countValues = page.counts
+          ? Object.values(page.counts).filter((n) => typeof n === "number" && Number.isFinite(n))
+          : [];
+        if (countValues.length > 0) {
+          onCountChange?.(project.project_id, recentOnly, countValues.reduce((sum, n) => sum + n, 0));
+        } else if (rows.length === 0 && !page.next_before) {
+          onCountChange?.(project.project_id, recentOnly, 0);
+        }
         setLoading(false);
       })
       .catch((err: unknown) => {
@@ -810,14 +910,21 @@ function ProjectTaskTree({
         setLoading(false);
       });
     return () => { alive = false; };
-  }, [project.project_id, project.task_count, project.active_count, reloadToken, refreshToken]);
+  }, [project.project_id, project.task_count, project.active_count, recentOnly, reloadToken, refreshToken, onCountChange]);
 
   const loadMore = () => {
     if (!nextBefore || loadingMore) return;
     const token = ++seqRef.current;
     setLoadingMore(true);
     setError(null);
-    fetchTasks({ projectId: project.project_id, limit: 50, before: nextBefore, excludeScheduled: false })
+    fetchTasks({
+      projectId: project.project_id,
+      limit: 50,
+      before: nextBefore,
+      excludeScheduled: false,
+      sort: "priority",
+      ...(recentOnly ? { sinceDays: BG_RECENT_DAYS } : {}),
+    })
       .then((page) => {
         if (seqRef.current !== token) return;
         setItems((prev) => {
@@ -882,7 +989,9 @@ function ProjectTaskTree({
           </button>
         </div>
       ) : sorted.length === 0 ? (
-        <p className="px-2 py-1 text-[11px] text-muted-foreground">{tx("暂无任务", "No tasks")}</p>
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">
+          {recentOnly ? tx("近 3 天暂无任务", "No tasks in the last 3 days") : tx("暂无任务", "No tasks")}
+        </p>
       ) : (
         <>
           {sorted.map((task) => {

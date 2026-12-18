@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -123,6 +125,88 @@ async def others_active_in(work_dir: str, task_id: str, *, pool: asyncpg.Pool | 
 # saved plan or planned anew.
 RESTARTABLE_STATUSES = tuple(status for status, group in STATUS_GROUPS.items()
                              if group in (TaskGroup.ATTENTION, TaskGroup.CANCELLED))
+
+# Status priority tiers for project/background task lists:
+# 0: anomalous / failed / stopped / error / blocked / stuck
+# 1: in progress / actively executing / planning / verifying / assigned / stopping
+# 2: waiting / pending / needs user / ready / draft / queued / paused
+# 3: completed / cancelled / other terminal statuses
+PRIORITY_ANOMALOUS_STATUSES: tuple[str, ...] = (
+    "failed", "stopped", "error", "blocked", "stuck", "timed_out", "interrupted", "gate_failed",
+)
+PRIORITY_IN_PROGRESS_STATUSES: tuple[str, ...] = (
+    "running", "executing", "planning", "verifying", "assigned", "stopping", "handing_back", "gating",
+)
+PRIORITY_WAITING_STATUSES: tuple[str, ...] = (
+    "waiting_user", "awaiting_budget", "waiting", "pending", READY, DRAFT, "queued", "paused",
+)
+PRIORITY_COMPLETED_STATUSES: tuple[str, ...] = (
+    "completed", "done", "succeeded", "cancelled",
+)
+PRIORITY_TIERS: tuple[tuple[str, ...], ...] = (
+    PRIORITY_ANOMALOUS_STATUSES,
+    PRIORITY_IN_PROGRESS_STATUSES,
+    PRIORITY_WAITING_STATUSES,
+    PRIORITY_COMPLETED_STATUSES,
+)
+PRIORITY_CURSOR_PREFIX = "prio:"
+
+
+def priority_rank(status: str | None) -> int:
+    """Priority tier for ``status``: 0=anomalous, 1=in progress, 2=waiting/pending, 3=completed/other."""
+    value = status or ""
+    if value in PRIORITY_ANOMALOUS_STATUSES:
+        return 0
+    if value in PRIORITY_IN_PROGRESS_STATUSES:
+        return 1
+    if value in PRIORITY_WAITING_STATUSES:
+        return 2
+    return 3
+
+
+def _sql_in_literals(values: Sequence[str]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
+
+
+def _priority_rank_sql(alias: str = "t") -> str:
+    return (
+        f"CASE "
+        f"WHEN {alias}.status IN ({_sql_in_literals(PRIORITY_ANOMALOUS_STATUSES)}) THEN 0 "
+        f"WHEN {alias}.status IN ({_sql_in_literals(PRIORITY_IN_PROGRESS_STATUSES)}) THEN 1 "
+        f"WHEN {alias}.status IN ({_sql_in_literals(PRIORITY_WAITING_STATUSES)}) THEN 2 "
+        f"ELSE 3 END"
+    )
+
+
+def encode_priority_cursor(rank: int, sort_at: datetime, task_id: str) -> str:
+    """Encode a composite keyset cursor for ``sort='priority'`` pagination."""
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank <= 3:
+        raise ValueError(f"invalid priority rank: {rank!r}")
+    if not task_id or "\x00" in task_id:
+        raise ValueError("invalid task_id for priority cursor")
+    ts = sort_at if sort_at.tzinfo is not None else sort_at.replace(tzinfo=timezone.utc)
+    payload = json.dumps(["priority", rank, ts.isoformat(), task_id], separators=(",", ":")).encode("utf-8")
+    return PRIORITY_CURSOR_PREFIX + base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def decode_priority_cursor(cursor: str) -> tuple[int, datetime, str]:
+    """Decode a cursor created by ``encode_priority_cursor`` into ``(rank, sort_at, task_id)``."""
+    if not cursor.startswith(PRIORITY_CURSOR_PREFIX):
+        raise ValueError("not a priority cursor")
+    raw = cursor[len(PRIORITY_CURSOR_PREFIX):]
+    try:
+        parsed = json.loads(base64.b64decode(raw, altchars=b"-_", validate=True))
+        if (not isinstance(parsed, list) or len(parsed) != 4 or parsed[0] != "priority"
+                or isinstance(parsed[1], bool) or not isinstance(parsed[1], int) or not 0 <= parsed[1] <= 3
+                or not isinstance(parsed[2], str) or not isinstance(parsed[3], str) or not parsed[3]):
+            raise ValueError
+        sort_at = datetime.fromisoformat(parsed[2])
+        if sort_at.tzinfo is None or "\x00" in parsed[3]:
+            raise ValueError
+        parsed[3].encode("utf-8")
+        return parsed[1], sort_at, parsed[3]
+    except (ValueError, TypeError, binascii.Error, UnicodeError, RecursionError) as exc:
+        raise ValueError("invalid priority sort cursor") from exc
 
 
 def task_group(status: str | None) -> TaskGroup:
@@ -990,32 +1074,75 @@ async def list_tasks(
     project_ids: Sequence[str] | None = None,
     query: str = "",
     exclude_scheduled: bool = False,
+    exclude_ids: Sequence[str] | None = None,
+    since_days: int | None = None,
+    sort: str = "recent",
+    priority_cursor: tuple[int, datetime, str] | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> list[dict[str, Any]]:
-    """The newest tasks (by creation, then id), each with its ``project_name`` and ``schedule_name``; only one
-    project's when ``project_id`` is given, one schedule's when ``schedule_id`` is, only those covered by the
-    ``status`` filter or the union of ``statuses`` (unknown names match exactly), or in
-    ``group``, when it is, only those older than the task ``before`` when it is, and only ``manager_id``'s when given.
-    ``query`` searches the id, title, requirement, project name and goal before paging. ``exclude_scheduled`` leaves
-    out the tasks an agent schedule created."""
+    """The newest tasks (by creation, then id — or by status priority when ``sort='priority'``), each with its
+    ``project_name`` and ``schedule_name``; only one project's when ``project_id`` is given, one schedule's when
+    ``schedule_id`` is, only those covered by the ``status`` filter or the union of ``statuses`` (unknown names match
+    exactly), or in ``group``, when it is, only those after the cursor ``before`` / ``priority_cursor`` when given,
+    and only ``manager_id``'s when given. ``query`` searches the id, title, requirement, project name and goal before
+    paging. ``exclude_scheduled`` leaves out the tasks an agent schedule created. ``exclude_ids`` leaves out matching
+    task IDs (e.g. archived tasks) before ``LIMIT``. ``since_days`` keeps only tasks whose
+    ``COALESCE(updated_at, created_at)`` falls within the last ``since_days`` days."""
+    if sort not in ("recent", "priority"):
+        raise ValueError(f"unknown sort {sort!r}; expected 'recent' or 'priority'")
+    if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < 1):
+        raise ValueError(f"since_days must be a positive integer, got {since_days!r}")
     pool = pool or get_pool()
     group_statuses, inside = _group_filter(group)
     covered = (_covered_statuses(statuses) if statuses is not None
                else STATUS_FILTERS.get(status, (status,)) if status is not None else None)
+    excluded = list(exclude_ids) if exclude_ids else None
+    if sort == "priority":
+        t_rank = _priority_rank_sql("t")
+        t_ts = "COALESCE(t.updated_at, t.created_at)"
+        if priority_cursor is not None:
+            cursor_rank, cursor_ts, cursor_id = priority_cursor
+            cursor_clause = (
+                f"AND (({t_rank}) > $6::integer "
+                f"OR (({t_rank}) = $6::integer AND ({t_ts}, t.id) < ($15::timestamptz, $16::text)))"
+            )
+            args: list[Any] = [
+                project_id, covered, group_statuses, inside, schedule_id, cursor_rank, limit, offset,
+                manager_id, query, project_ids, exclude_scheduled, excluded, since_days, cursor_ts, cursor_id,
+            ]
+        else:
+            b_rank = _priority_rank_sql("b")
+            cursor_clause = (
+                f"AND ($6::text IS NULL OR ({t_rank}) > (SELECT {b_rank} FROM tasks b WHERE b.id = $6) "
+                f"OR (({t_rank}) = (SELECT {b_rank} FROM tasks b WHERE b.id = $6) "
+                f"AND ({t_ts}, t.id) < (SELECT COALESCE(b.updated_at, b.created_at), b.id FROM tasks b WHERE b.id = $6)))"
+            )
+            args = [
+                project_id, covered, group_statuses, inside, schedule_id, before, limit, offset,
+                manager_id, query, project_ids, exclude_scheduled, excluded, since_days,
+            ]
+        order_clause = f"ORDER BY ({t_rank}) ASC, {t_ts} DESC, t.id DESC LIMIT $7 OFFSET $8"
+    else:
+        cursor_clause = "AND ($6::text IS NULL OR (t.created_at, t.id) < (SELECT b.created_at, b.id FROM tasks b WHERE b.id = $6))"
+        order_clause = "ORDER BY t.created_at DESC, t.id DESC LIMIT $7 OFFSET $8"
+        args = [
+            project_id, covered, group_statuses, inside, schedule_id, before, limit, offset,
+            manager_id, query, project_ids, exclude_scheduled, excluded, since_days,
+        ]
     rows = await pool.fetch(
         f"""
         {_WITH_PROJECT}
         WHERE {_FILTERS}
-          AND ($6::text IS NULL OR (t.created_at, t.id) < (SELECT b.created_at, b.id FROM tasks b WHERE b.id = $6))
+          {cursor_clause}
           AND ($9::text IS NULL OR t.manager_id = $9)
           AND ($10 = '' OR {_SEARCH.format(parameter='$10')})
           AND ($11::text[] IS NULL OR t.project_id = ANY($11))
           AND (NOT $12 OR t.schedule_id IS NULL)
-        ORDER BY t.created_at DESC, t.id DESC LIMIT $7 OFFSET $8
+          AND ($13::text[] IS NULL OR NOT (t.id = ANY($13::text[])))
+          AND ($14::integer IS NULL OR COALESCE(t.updated_at, t.created_at) >= now() - make_interval(days => $14))
+        {order_clause}
         """,
-        project_id, covered,
-        group_statuses, inside, schedule_id, before, limit, offset, manager_id, query, project_ids,
-        exclude_scheduled,
+        *args,
     )
     return [_task(r) for r in rows]
 
@@ -1029,19 +1156,28 @@ async def count_by_status(
     project_ids: Sequence[str] | None = None,
     query: str = "",
     exclude_scheduled: bool = False,
+    exclude_ids: Sequence[str] | None = None,
+    since_days: int | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, int]:
-    """How many tasks ``list_tasks`` with these filters (``exclude_scheduled`` included) holds, by status filter;
-    unknown statuses keep their keys. Each task counts once, so summing the values gives the total."""
+    """How many tasks ``list_tasks`` with these filters (``exclude_scheduled``, ``exclude_ids``, ``since_days``
+    included) holds, by status filter; unknown statuses keep their keys. Each task counts once, so summing the values
+    gives the total."""
+    if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or since_days < 1):
+        raise ValueError(f"since_days must be a positive integer, got {since_days!r}")
     pool = pool or get_pool()
     statuses, inside = _group_filter(group)
+    excluded = list(exclude_ids) if exclude_ids else None
     rows = await pool.fetch(
         f"SELECT t.status, count(*) AS n FROM tasks t JOIN projects p ON p.id=t.project_id "
         f"WHERE {_FILTERS} AND ($6 = '' OR {_SEARCH.format(parameter='$6')}) "
         "AND ($7::text IS NULL OR t.manager_id = $7) "
         "AND ($8::text[] IS NULL OR t.project_id = ANY($8)) AND (NOT $9 OR t.schedule_id IS NULL) "
+        "AND ($10::text[] IS NULL OR NOT (t.id = ANY($10::text[]))) "
+        "AND ($11::integer IS NULL OR COALESCE(t.updated_at, t.created_at) >= now() - make_interval(days => $11)) "
         "GROUP BY t.status",
         project_id, None, statuses, inside, schedule_id, query, manager_id, project_ids, exclude_scheduled,
+        excluded, since_days,
     )
     counts: dict[str, int] = {}
     for row in rows:

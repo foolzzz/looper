@@ -29,6 +29,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from collections.abc import Collection
 from typing import Any
@@ -872,16 +873,38 @@ async def list_tasks_page(
     group: db_tasks.TaskGroup | None = None, schedule_id: str | None = None, before: str | None = None,
     manager_id: str | None = None, project_ids: Sequence[str] | None = None,
     query: str = "", compact: bool = False, search_limit: int = 200, exclude_scheduled: bool = False,
+    since_days: int | None = None, sort: str = "recent", include_archived: bool = False,
 ) -> dict[str, Any]:
     """A console page or the Manager's compact list; keyword searches retain its bounded recent-task search.
     ``exclude_scheduled`` leaves out tasks an agent schedule created and reports how many the other filters hid.
-    ``statuses`` is the union of those status filters and is not combined with ``status``. Counts stay per filter."""
+    ``statuses`` is the union of those status filters and is not combined with ``status``. Counts stay per filter.
+    Archived tasks are excluded in SQL before ``LIMIT`` unless ``include_archived`` is True.
+    ``since_days`` restricts rows and counts to tasks updated/created within the last ``since_days`` days.
+    ``sort='priority'`` orders by status priority (anomalous -> in progress -> waiting/pending -> completed), then
+    most recent activity descending, using a composite keyset cursor for ``next_before``."""
     from ..db import managers as db_managers
+    from ..db import task_archive as db_task_archive
+    from ..db.connection import PoolNotInitializedError
     from ..db.llm_records import task_costs
 
     query = " ".join(query.split()).casefold()
-    if before is not None and not await db_tasks.task_exists(before):
-        raise RequestError(HTTP_400, f"before must be a task id; {before!r} is not one")
+    if sort not in ("recent", "priority"):
+        raise RequestError(HTTP_400, f"unknown sort {sort!r}; sort accepts recent, priority")
+    if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or not 1 <= since_days <= 3650):
+        raise RequestError(HTTP_400, "since_days must be an integer between 1 and 3650")
+    priority_cursor: tuple[int, datetime, str] | None = None
+    before_id: str | None = before
+    if before is not None:
+        if before.startswith(db_tasks.PRIORITY_CURSOR_PREFIX):
+            if sort != "priority":
+                raise RequestError(HTTP_400, "priority cursor requires sort='priority'")
+            try:
+                priority_cursor = db_tasks.decode_priority_cursor(before)
+            except ValueError:
+                raise RequestError(HTTP_400, f"invalid priority cursor {before!r}") from None
+            before_id = None
+        elif not await db_tasks.task_exists(before):
+            raise RequestError(HTTP_400, f"before must be a task id; {before!r} is not one")
     if exclude_scheduled and schedule_id is not None:
         raise RequestError(HTTP_400, "exclude_scheduled cannot be combined with schedule_id")
     if statuses is not None and status is not None:
@@ -896,13 +919,30 @@ async def list_tasks_page(
     if manager_id is not None and await db_managers.get_manager(manager_id) is None:
         return {"tasks": [], "more": False} if compact else {
             "tasks": [], "counts": {}, "next_before": None, "hidden_scheduled": 0}
+    excluded: list[str] | None = None
+    if not include_archived:
+        try:
+            archived = await db_task_archive.archived_ids()
+        except PoolNotInitializedError:
+            archived = set()
+        excluded = sorted(archived) if archived else None
     filters = {"project_id": project_id, "group": group, "schedule_id": schedule_id, "manager_id": manager_id,
                "project_ids": project_ids}
     fetch_limit = (search_limit if query else limit) if compact else limit + 1
     search = {"query": query} if query and not compact else {}
     hiding = {"exclude_scheduled": True} if exclude_scheduled else {}
-    page = await db_tasks.list_tasks(limit=fetch_limit, status=status, statuses=statuses, before=before,
-                                     **filters, **search, **hiding)
+    extra_filters: dict[str, Any] = {}
+    if excluded:
+        extra_filters["exclude_ids"] = excluded
+    if since_days is not None:
+        extra_filters["since_days"] = since_days
+    sort_kwargs: dict[str, Any] = {}
+    if sort != "recent":
+        sort_kwargs["sort"] = sort
+    if priority_cursor is not None:
+        sort_kwargs["priority_cursor"] = priority_cursor
+    page = await db_tasks.list_tasks(limit=fetch_limit, status=status, statuses=statuses, before=before_id,
+                                     **filters, **search, **hiding, **extra_filters, **sort_kwargs)
     if compact:
         if query:
             page = [t for t in page if query in " ".join(
@@ -910,8 +950,8 @@ async def list_tasks_page(
         return {"tasks": [task_listed(task) for task in page[:limit]], "more": len(page) > limit}
 
     tasks = page[:limit]
-    counts = await db_tasks.count_by_status(**filters, **search, **hiding)
-    hidden = (sum((await db_tasks.count_by_status(**filters, **search)).values()) - sum(counts.values())
+    counts = await db_tasks.count_by_status(**filters, **search, **hiding, **extra_filters)
+    hidden = (sum((await db_tasks.count_by_status(**filters, **search, **extra_filters)).values()) - sum(counts.values())
               if exclude_scheduled else 0)
     costs = await task_costs([t["id"] for t in tasks])
     manager_names = {m["id"]: m["name"] for m in await db_managers.list_managers(include_deleted=True)}
@@ -937,6 +977,7 @@ async def list_tasks_page(
             "planner_id": t.get("planner_id"),
             "correlation_id": t.get("correlation_id", ""),
             "created_at": t.get("created_at"),
+            "updated_at": t.get("updated_at"),
             "completed_at": t.get("completed_at"),
             # The schedule that created it (null for any other task, or once the schedule is deleted).
             "schedule_id": t.get("schedule_id"),
@@ -946,7 +987,25 @@ async def list_tasks_page(
             "cost": costs.get(t.get("id", "")),
         })
     await _attach_failed_checks(result)
-    return {"tasks": result, "next_before": tasks[-1]["id"] if len(page) > limit else None, "counts": counts,
+    next_before: str | None = None
+    if len(page) > limit and tasks:
+        last = tasks[-1]
+        if sort == "priority":
+            last_ts = last.get("updated_at") or last.get("created_at")
+            if isinstance(last_ts, str):
+                try:
+                    last_ts = datetime.fromisoformat(last_ts)
+                except ValueError:
+                    last_ts = None
+            if isinstance(last_ts, datetime):
+                next_before = db_tasks.encode_priority_cursor(
+                    db_tasks.priority_rank(last.get("status")), last_ts, str(last["id"]),
+                )
+            else:
+                next_before = last["id"]
+        else:
+            next_before = last["id"]
+    return {"tasks": result, "next_before": next_before, "counts": counts,
             "hidden_scheduled": hidden}
 
 
