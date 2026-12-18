@@ -463,11 +463,13 @@ class Scheduler:
                  runtime_root: Path | None = None, drain: DrainState | None = None, poster: Poster | None = None,
                  claude_bin: str = "claude", own_apps: OwnApps | None = None,
                  message_backup: db_backup.MessageBackup | None = None,
-                 broadcaster: Any | None = None) -> None:
+                 broadcaster: Any | None = None,
+                 live_workers: Any | None = None) -> None:
         self._bus = bus
         self._clock = clock
         self._tick_seconds = tick_seconds
         self._broadcaster = broadcaster
+        self._live_workers = live_workers
         self._loop_task: asyncio.Task[None] | None = None
         self._last_tick_at: datetime | None = None
         self._last_ok_tick_at: datetime | None = None
@@ -1423,6 +1425,31 @@ class Scheduler:
             initiator="schedule",
             **advisor_fields,
         )
+        # Decision 1-A: route all kind="agent" schedules (new & existing) to employee coordinator mode
+        # when default_coordinator_mode == "employee" and live_workers is wired.
+        from . import live_workers as live_workers_mod, projects as projects_mod
+        lw = self._live_workers if self._live_workers is not None else projects_mod.current_live_workers()
+        if (
+            schedule.get("kind", "agent") == "agent"
+            and lw is not None
+            and await live_workers_mod.default_coordinator_mode(pool=conn) == "employee"
+        ):
+            from ..db import live_workers as db_live_workers
+            from .session_routing import task_key
+
+            continues = schedule.get("overlap") != "parallel"
+            coord_key = f"schedule:{schedule['id']}" if continues else task_key(task_id).text
+            await db_live_workers.set_task_coordinator(
+                task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=coord_key,
+                pool=conn,
+            )
+            await conn.execute(
+                "UPDATE tasks SET continues_schedule_session = $2 WHERE id = $1",
+                task_id,
+                continues,
+            )
         if effective.profiles:
             agent_choices = await conn.fetch(
                 "SELECT role FROM schedule_profile_overrides WHERE schedule_id=$1 AND profile_chosen_by='role'",
@@ -1552,7 +1579,8 @@ class Scheduler:
         try:
             with _project_firing(project_id) as allowed:
                 # A retry can carry a snapshot read before deletion finished and released the barrier.
-                if not allowed or await db_tasks.get_task(task_id) is None:
+                task = await db_tasks.get_task(task_id) if allowed else None
+                if not allowed or task is None:
                     return False
                 # Recheck after the read, immediately before publication. A gate admitted before
                 # the drain still runs to completion, including starting its task.
@@ -1564,10 +1592,39 @@ class Scheduler:
                     logger.info("task %s: start deferred by the drain", task_id)
                     return False
                 started_at = self._clock()
-                await self._bus.publish(MessageEnvelope.create(
-                    source=SCHEDULER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_START,
-                    payload={"task_id": task_id},
-                ))
+                from . import live_workers as live_workers_mod, projects as projects_mod
+                lw = self._live_workers if self._live_workers is not None else projects_mod.current_live_workers()
+                use_employee = task.get("coordinator_mode") == "employee"
+                if not use_employee and lw is not None and await live_workers_mod.default_coordinator_mode() == "employee":
+                    use_employee = True
+                if use_employee:
+                    from ..db import live_workers as db_live_workers
+                    from .session_routing import task_key
+
+                    sched_id = task.get("schedule_id")
+                    continues = bool(task.get("continues_schedule_session"))
+                    coord_key = str(
+                        task.get("coordinator_session_key")
+                        or (f"schedule:{sched_id}" if (continues and sched_id) else task_key(task_id).text)
+                    )
+                    if task.get("coordinator_mode") != "employee" or task.get("coordinator_session_key") != coord_key:
+                        await db_live_workers.set_task_coordinator(
+                            task_id,
+                            coordinator_mode="employee",
+                            coordinator_session_key=coord_key,
+                        )
+                    await db_tasks.update_task_status(task_id, "executing", notify=False)
+                    await projects_mod._wake_employee_coordinator(
+                        self._bus,
+                        task,
+                        coord_key=coord_key,
+                        reason="schedule_run",
+                    )
+                else:
+                    await self._bus.publish(MessageEnvelope.create(
+                        source=SCHEDULER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_START,
+                        payload={"task_id": task_id},
+                    ))
                 await db_connection.get_pool().execute(
                     "UPDATE schedule_runs SET started_at = $2 "
                     "WHERE task_id = $1 AND status = 'running' AND deferred_by_drain AND started_at IS NULL",
@@ -1814,10 +1871,32 @@ class Scheduler:
             if finished:
                 logger.warning("schedule %s: run %s timed out after %d s; stopping task %s", run["schedule_id"],
                                run["id"], timeout, run["task_id"])
-                await self._bus.publish(MessageEnvelope.create(
-                    source=SCHEDULER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
-                    payload={"task_id": run["task_id"]},
-                ))
+                timed_task = await db_tasks.get_task(run["task_id"])
+                if timed_task is not None and timed_task.get("coordinator_mode") == "employee":
+                    from . import projects as projects_mod
+                    lw = self._live_workers if self._live_workers is not None else projects_mod.current_live_workers()
+                    if lw is not None:
+                        try:
+                            await lw.stop_workers(task_id=run["task_id"], action="release")
+                        except Exception:
+                            logger.warning("task %s: failed to release live workers on timeout", run["task_id"], exc_info=True)
+                    await db_tasks.update_task_status(
+                        run["task_id"],
+                        "stopped",
+                        error=f"stopped after the run timeout of {timeout} s",
+                        notify=False,
+                    )
+                    try:
+                        from ..db import task_outcomes as db_task_outcomes
+                        await db_task_outcomes.record_outcomes([run["task_id"]], "stopped", "employee_end")
+                    except Exception:
+                        pass
+                    await db_tasks._task_ended(run["task_id"])
+                else:
+                    await self._bus.publish(MessageEnvelope.create(
+                        source=SCHEDULER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.TASK_STOP,
+                        payload={"task_id": run["task_id"]},
+                    ))
                 self._emit_schedule_changed(
                     "schedule_run.finished",
                     schedule_id=str(run["schedule_id"]),

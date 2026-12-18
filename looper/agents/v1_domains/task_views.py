@@ -29,6 +29,8 @@ TASK_INFO = _object({
     **dict.fromkeys(("planner_id", "updated_at", "completed_at", "schedule_id", "schedule_name", "manager_name"), _NULL_STR),
     "group": _GROUP, "continues_schedule_session": _BOOL, "cost": _nullable(TASK_COST),
     "workflow": _nullable(_OBJ), "template": _nullable(_TEMPLATE)}, closed=True)
+# Optional coordinator_mode (kept out of required for backward compatibility; never added to /ops/tasks/list).
+TASK_INFO["properties"]["coordinator_mode"] = {"type": "string", "enum": ["planner", "employee"]}
 # Optional, and only on a tasks.page row: adding them to TASK_INFO would make them required there and on
 # the task detail, which does not carry them. Absent unless an attention row has a failed required check.
 _TASK_LIST = _object({
@@ -124,6 +126,7 @@ TASK_DETAIL = _object({
         "summary": _STR, "learnings": _array(_STR), "created_at": _STR})),
     "progress": _array(_object(dict.fromkeys(("done", "now", "next", "risks", "estimate", "at"), _STR)))},
     closed=True)
+TASK_DETAIL["required"] = [key for key in TASK_DETAIL["required"] if key != "coordinator_mode"]
 from .task_failures import HOLD
 TASK_DETAIL["properties"]["fail_kind"] = {"type": ["string", "null"], "enum": [*[kind.value for kind in tasks.FailKind], None]}
 TASK_DETAIL["properties"]["holds"] = _array(HOLD)

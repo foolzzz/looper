@@ -454,15 +454,40 @@ class SessionRouter:
         candidate: str | None = None
         if isinstance(envelope.metadata, dict):
             target = envelope.metadata.get("target_session_key")
-            if isinstance(target, str) and target.startswith("task:web:"):
+            if isinstance(target, str) and (target.startswith("task:web:") or target.startswith("schedule:")):
                 candidate = target
         if candidate is None:
             origin = _message_origin(envelope)
             chat = origin.get("chat")
-            if origin.get("channel") == session_routing.OPERATOR_CHANNEL and isinstance(chat, str) and chat.startswith("task:web:"):
+            if origin.get("channel") == session_routing.OPERATOR_CHANNEL and isinstance(chat, str) and (
+                chat.startswith("task:web:") or chat.startswith("schedule:")
+            ):
                 candidate = chat
         if candidate is None:
             return None
+        if candidate.startswith("schedule:"):
+            sched_id = candidate.removeprefix("schedule:")
+            if not sched_id or session_routing.TASK_THREAD.fullmatch(sched_id) is None:
+                return None
+            ctx = envelope.payload.get("channel_context") if isinstance(envelope.payload, dict) else None
+            tid = str(ctx.get("task_id") or "") if isinstance(ctx, dict) else ""
+            if tid and session_routing.TASK_THREAD.fullmatch(tid) is not None:
+                task = await db_live_workers.get_task_coordinator(tid)
+                if (
+                    task is None
+                    or (task.get("manager_id") or DEFAULT_MANAGER_ID) != self._agent.agent_id
+                    or task.get("coordinator_mode") != "employee"
+                ):
+                    return None
+            else:
+                from ...db import schedules as db_schedules
+                sched = await db_schedules.get_schedule(sched_id)
+                if sched is None or (sched.get("manager_id") or DEFAULT_MANAGER_ID) != self._agent.agent_id:
+                    return None
+            key = session_routing.task_key(f"schedule-{sched_id}")
+            if (ops := getattr(self._agent, "ops", None)) is not None:
+                ops.bind_route(key)
+            return self.session(key)
         tid = candidate.removeprefix("task:web:")
         if not tid or session_routing.TASK_THREAD.fullmatch(tid) is None:
             return None

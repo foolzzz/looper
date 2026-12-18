@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import posixpath
 import re
 import shutil
@@ -25,6 +26,7 @@ from ..db import profile_registry as db_profile_registry
 from ..db import projects as db_projects
 from ..db import room as db_room
 from ..db import system_settings as db_system_settings
+from ..db import task_outcomes as db_task_outcomes
 from ..db import tasks as db_tasks
 from . import agent_settings, git_jail, git_safe
 from .agent_settings import Access, AgentType, Launch, filter_supported_kwargs
@@ -43,7 +45,8 @@ from .session_routing import TASK_THREAD, task_key
 logger = logging.getLogger(__name__)
 
 COORDINATOR_MODE_KEY = "execution.default_coordinator_mode"
-DEFAULT_COORDINATOR_MODE = "planner"
+DEFAULT_COORDINATOR_MODE = "employee"
+DEFAULT_COORDINATOR_MODE_ENV = "LOOPER_DEFAULT_COORDINATOR_MODE"
 ENABLED_KEY = "live_workers.enabled"
 REVIEW_ENABLED_KEY = "live_workers.review_enabled"
 MAX_IDLE_TOTAL_KEY = "live_workers.max_idle_total"
@@ -52,6 +55,8 @@ DEFAULT_IDLE_TTL_KEY = "live_workers.default_idle_ttl_seconds"
 DEFAULT_IDLE_TTL_SECONDS = 900
 DEFAULT_CONVERGENCE_TIMEOUT_SEC = 30.0
 MAX_FAST_FIX_ROUNDS = 2
+COLD_WAKE_WINDOW_SECONDS = 300.0
+COLD_WAKE_MAX_PER_WINDOW = 3
 EVENT_RING_SIZE = 200
 DELTA_COALESCE_SECONDS = 0.030
 DELTA_COALESCE_MAX_CHARS = 256
@@ -79,23 +84,34 @@ def _setting_truthy(raw: Any) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _runtime_default_coordinator_mode() -> str:
+    env_val = str(os.environ.get(DEFAULT_COORDINATOR_MODE_ENV) or "").strip().lower()
+    if env_val in ("planner", "employee"):
+        return env_val
+    return DEFAULT_COORDINATOR_MODE
+
+
 async def default_coordinator_mode(*, pool: Any = None) -> str:
+    fallback = _runtime_default_coordinator_mode()
     try:
         stored = await db_system_settings.get_settings((COORDINATOR_MODE_KEY,), pool=pool)
     except Exception:
-        return DEFAULT_COORDINATOR_MODE
-    raw = str(stored.get(COORDINATOR_MODE_KEY) or DEFAULT_COORDINATOR_MODE).strip().lower()
-    return raw if raw in ("planner", "employee") else DEFAULT_COORDINATOR_MODE
+        return fallback
+    raw = str(stored.get(COORDINATOR_MODE_KEY) or "").strip().lower()
+    return raw if raw in ("planner", "employee") else fallback
 
 
 async def enabled(*, pool: Any = None) -> bool:
     """True when ``execution.default_coordinator_mode == 'employee'`` or ``live_workers.enabled`` is truthy."""
+    fallback = _runtime_default_coordinator_mode()
     try:
         stored = await db_system_settings.get_settings((COORDINATOR_MODE_KEY, ENABLED_KEY), pool=pool)
     except Exception:
         logger.debug("could not read live worker settings; staying off", exc_info=True)
-        return False
-    if str(stored.get(COORDINATOR_MODE_KEY) or "").strip().lower() == "employee":
+        return fallback == "employee"
+    raw_mode = str(stored.get(COORDINATOR_MODE_KEY) or "").strip().lower()
+    effective_mode = raw_mode if raw_mode in ("planner", "employee") else fallback
+    if effective_mode == "employee":
         return True
     return _setting_truthy(stored.get(ENABLED_KEY))
 
@@ -314,6 +330,58 @@ def _assignment_update_prefix(
     return "\n".join(lines)
 
 
+def _render_team_roster(
+    task_id: str,
+    seats: Sequence[Mapping[str, Any]],
+    *,
+    current_seat: str,
+) -> str:
+    """Build a concise First-User-Prompt team roster for the single Task Room (never written into frozen prompt.md)."""
+    lines = [
+        f'<team_roster task_id="{task_id}" room="single_task_room" you="@{current_seat}">',
+        "- @lead (coordinator): owns task goal, red-zone decisions, and final delivery.",
+    ]
+    for item in seats:
+        seat = str(item.get("seat_key") or "")
+        if not seat:
+            continue
+        rkind = str(item.get("role_kind") or "work")
+        paths = [str(p) for p in (item.get("owned_paths") or ()) if str(p).strip()]
+        path_note = f" owned_paths=[{', '.join(paths)}]" if paths else ""
+        brief = " ".join(str(item.get("title") or item.get("role_charter") or "").split())[:100]
+        me = " (you)" if seat == current_seat else ""
+        lines.append(f"- @{seat}{me} ({rkind}){path_note}" + (f": {brief}" if brief else ""))
+    lines.append(
+        "Use `looper_room_post` with natural `@seat` mentions in body to align directly with peers; "
+        "pass `resolved=true` once an open concern is settled."
+    )
+    lines.append("</team_roster>")
+    return "\n".join(lines)
+
+
+def format_room_message_payload(message: Mapping[str, Any]) -> str:
+    """Format a room message as an inline Wake-on-Mention payload for a live worker seat."""
+    msg_id = message.get("id")
+    thread_id = message.get("thread_id") or msg_id
+    round_no = int(message.get("round_no") or 1)
+    sender = str(message.get("sender_seat") or "unknown")
+    kind = str(message.get("kind") or "info")
+    header = f"[ROOM #{msg_id} thread={thread_id} round={round_no} from=@{sender} kind={kind}]"
+    parts = [header, str(message.get("body") or "").strip()]
+    refs = message.get("refs") or ()
+    files = [str(ref["file"]) for ref in refs if isinstance(ref, Mapping) and ref.get("file")]
+    commits = [str(ref["commit"]) for ref in refs if isinstance(ref, Mapping) and ref.get("commit")]
+    if files:
+        parts.append("Files: " + ", ".join(files))
+    if commits:
+        parts.append("Commits: " + ", ".join(commits))
+    parts.append(
+        f"Reply directly in the room via `looper_room_post` (e.g. `@{sender}`, `reply_to={msg_id}`, "
+        "and `resolved=true` when the issue is settled)."
+    )
+    return "\n".join(parts)
+
+
 def _render_system_prompt(
     *,
     seat_key: str,
@@ -333,18 +401,27 @@ def _render_system_prompt(
     if role_kind == "review":
         lines.extend([
             "",
-            "## Review Protocol",
-            "- Review incremental diffs asynchronously without blocking work seats.",
-            "- Report completion via `looper_worker_done` with `verdict` (`approved` or `changes_requested`), "
-            "`reviewed_sha`, `target_seat`, and concise findings.",
+            "## Peer Critic Protocol (Single Task Room)",
+            "- You are a read-only **Peer Critic** inside the single Task Room — NOT an exit gatekeeper.",
+            "- Continuously inspect diffs, tests, error handling, and cross-seat interface contracts.",
+            "- Challenge or question any worker directly in the room via `looper_room_post(kind='question', body='@seat ...')` "
+            "(all review exchanges automatically copy `@lead`).",
+            "- Once a worker's fix or verified evidence resolves your concern, confirm it in the room with `resolved=true`.",
+            "- When you have no remaining concerns, call `looper_worker_done(outcome='succeeded', verdict='approved', "
+            "reviewed_sha=..., summary=...)` so the team reaches consensus.",
         ])
     else:
         lines.extend([
             "",
-            "## Execution Protocol",
-            "- Execute the user turn spec cleanly, run targeted verification, and report completion via "
+            "## Autonomous Peer Collaboration Protocol (Single Task Room)",
+            "- Execute your assignment cleanly within `owned_paths`, run targeted verification, and report completion via "
             "`looper_worker_done(outcome, summary, files_modified)`.",
-            "- Use room tools (`looper_room_post`, `looper_room_inbox`) for direct peer coordination when needed.",
+            "- **Green Zone (Peer Autonomy — do NOT interrupt `@lead`)**: directly `@mention` teammates in `looper_room_post` "
+            "to align API fields, types, error codes, test fixtures/mocks, or boundary bug fixes, and land the matching edit "
+            "inside your `owned_paths`. Respond promptly to Peer Critic (`@reviewer`) questions with concrete fixes/evidence "
+            "and pass `resolved=true` when converged.",
+            "- **Red Zone (Escalate to `@lead`)**: product/scope changes, destructive schema/auth/security changes, "
+            "cross-`owned_paths` ownership disputes, or any thread paused by the 3-round ping-pong circuit breaker.",
         ])
     return "\n".join(lines) + "\n"
 
@@ -387,7 +464,7 @@ class WorkerSessionSpec:
 @dataclass
 class _LiveHandle:
     dispatch_id: str
-    task_id: str
+    task_id: str | None
     manager_id: str
     seat_key: str
     role_kind: str
@@ -396,6 +473,7 @@ class _LiveHandle:
     prompt_signature: str
     run_id: str
     work_dir: str
+    dispatch_kind: str = "task"
     base_repo_dir: str | None = None
     worktree_mode: str = "shared"
     role_charter: str = ""
@@ -601,6 +679,45 @@ def _remove_worktree_under(live_root: Path, base_repo: str, wt_path: str | Path)
         _git_remove_worktree(base_repo, wt)
 
 
+def inspect_worktree_dirty(work_dir: str, base_repo: str | None = None) -> dict[str, Any]:
+    """Inspect a git worktree for uncommitted files or unmerged commits (Decision 2-A)."""
+    dirty_files: list[str] = []
+    unmerged_commits: list[str] = []
+    branch = ""
+    if not Path(work_dir).is_dir():
+        return {"dirty": False, "branch": "", "dirty_files": [], "unmerged_commits": []}
+    try:
+        br = git_safe.run(
+            work_dir, "rev-parse", "--abbrev-ref", "HEAD",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        if br.returncode == 0:
+            branch = br.stdout.strip()
+        st = git_safe.run(
+            work_dir, "status", "--porcelain",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        if st.returncode == 0 and st.stdout.strip():
+            dirty_files = [line.strip() for line in st.stdout.splitlines() if line.strip()]
+        if base_repo and Path(base_repo).is_dir():
+            base_head = _git_head_sha(base_repo)
+            if base_head:
+                log = git_safe.run(
+                    work_dir, "log", "--oneline", f"{base_head}..HEAD",
+                    capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+                )
+                if log.returncode == 0 and log.stdout.strip():
+                    unmerged_commits = [line.strip() for line in log.stdout.splitlines() if line.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {
+        "dirty": bool(dirty_files or unmerged_commits),
+        "branch": branch,
+        "dirty_files": dirty_files,
+        "unmerged_commits": unmerged_commits,
+    }
+
+
 class LiveWorkerPool:
     """Manages resident duplex live worker & async live reviewer sessions per task."""
 
@@ -632,6 +749,9 @@ class LiveWorkerPool:
         self._handles: dict[str, _LiveHandle] = {}  # dispatch_id -> handle
         self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
+        self._seat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes cold-wake & start per seat
+        self._cold_wake_history: dict[tuple[str, str], deque[float]] = {}  # sliding-window cold-wake cap
+        self._scheduler: Any = None
         self._review_events: dict[str, asyncio.Event] = {}  # task_id -> review state change event
         self._review_tasks: dict[str, set[asyncio.Task[None]]] = {}  # task_id -> background async review tasks
         self._review_generation: dict[str, int] = {}  # task_id -> monotonic epoch invalidating stale async reviews
@@ -861,14 +981,67 @@ class LiveWorkerPool:
         except asyncio.CancelledError:
             raise
 
+    @property
+    def scheduler(self) -> Any:
+        return self._scheduler
+
+    @scheduler.setter
+    def scheduler(self, value: Any) -> None:
+        self._scheduler = value
+
+    def _seat_lock(self, task_id: str, seat_key: str) -> asyncio.Lock:
+        key = (task_id, seat_key)
+        lock = self._seat_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._seat_locks[key] = lock
+        return lock
+
     async def reap_expired_idle(self, *, now: datetime | None = None) -> list[str]:
+        """Reap idle handles past TTL. Always preserves worktrees (Decision 2-A)."""
         expired = await db_live_workers.list_expired_idle(now=now)
         released: list[str] = []
         for row in expired:
             did = str(row["id"])
-            await self._release_handle(did, persist=True)
+            await self._release_handle(did, persist=True, cleanup_worktree=False)
             released.append(did)
         return released
+
+    async def close_direct_chat_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly close a direct-chat dispatch, refusing dirty/unmerged worktrees unless ``force=True`` (Decision 2-A)."""
+        row = await db_live_workers.get_dispatch(dispatch_id)
+        if row is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found")
+        if row.get("worktree_mode") == "worktree" and not force:
+            info = await asyncio.to_thread(
+                inspect_worktree_dirty,
+                str(row["work_dir"]),
+                row.get("workspace_id"),
+            )
+            if info["dirty"]:
+                details = []
+                if info["branch"]:
+                    details.append(f"branch={info['branch']}")
+                if info["dirty_files"]:
+                    details.append(f"dirty_files={info['dirty_files'][:10]}")
+                if info["unmerged_commits"]:
+                    details.append(f"unmerged_commits={info['unmerged_commits'][:10]}")
+                raise OpError(
+                    ErrorCode.CONFLICT,
+                    "direct-chat worktree has uncommitted changes or unmerged commits; "
+                    f"pass force=true to discard ({', '.join(details)})",
+                )
+        updated = await self._release_handle(dispatch_id, persist=True, cleanup_worktree=True)
+        return {
+            "dispatch_id": dispatch_id,
+            "state": str((updated or {}).get("state") or "released"),
+            "worktree_removed": bool(row.get("worktree_mode") == "worktree"),
+        }
 
     async def recover_orphaned_on_startup(self) -> int:
         return await db_live_workers.recover_orphaned_on_startup()
@@ -1197,20 +1370,57 @@ class LiveWorkerPool:
                 concurrent_shared[item["seat_key"]] = eff_paths
         _check_shared_owned_paths(list(concurrent_shared.items()))
 
+        # Build concise First-User-Prompt team roster across existing + batch seats (KV-Cache safe).
+        roster_entries: list[dict[str, Any]] = []
+        roster_seen: set[str] = set()
+        for item in normalized_specs:
+            roster_entries.append({
+                "seat_key": item["seat_key"],
+                "role_kind": item["role_kind"],
+                "owned_paths": item["owned_paths"],
+                "title": item["title"],
+                "role_charter": item["role_charter"],
+            })
+            roster_seen.add(item["seat_key"])
+        for row in existing_rows:
+            skey = str(row["seat_key"])
+            if skey not in roster_seen and row.get("state") in ("starting", "working", "idle"):
+                roster_entries.append({
+                    "seat_key": skey,
+                    "role_kind": row["role_kind"],
+                    "owned_paths": list(row.get("owned_paths") or ()),
+                    "title": row.get("title") or skey,
+                    "role_charter": row.get("role_charter") or "",
+                })
+                roster_seen.add(skey)
+        has_review_seat = any(item["role_kind"] == "review" for item in normalized_specs) or any(
+            r["role_kind"] == "review" and r["state"] in ("starting", "working", "idle") for r in existing_rows
+        )
+        if eff_review and not has_review_seat and "reviewer@review" not in roster_seen:
+            roster_entries.append({
+                "seat_key": "reviewer@review",
+                "role_kind": "review",
+                "owned_paths": [],
+                "title": "Peer Critic Reviewer",
+                "role_charter": "Read-only Peer Critic inside the single Task Room.",
+            })
+
+        with contextlib.suppress(Exception):
+            await db_live_workers.mark_first_worker_started(tid)
+
         results: list[dict[str, Any]] = []
         for item in normalized_specs:
+            roster_prefix = _render_team_roster(tid, roster_entries, current_seat=item["seat_key"])
             row, reused = await self._start_or_reuse_seat(
                 task=task,
                 manager_id=manager_id,
                 coordinator_session_key=coord_key,
                 item=item,
                 existing=existing_by_seat.get(item["seat_key"]),
+                roster_prefix=roster_prefix,
             )
             results.append(serialize_worker(row, reused=reused))
 
-        has_review_seat = any(item["role_kind"] == "review" for item in normalized_specs) or any(
-            r["role_kind"] == "review" and r["state"] in ("starting", "working", "idle") for r in existing_rows
-        )
         if eff_review and not has_review_seat:
             rev_row = await self._ensure_shadow_reviewer(
                 task=task,
@@ -1459,6 +1669,29 @@ class LiveWorkerPool:
         coordinator_session_key: str,
         item: Mapping[str, Any],
         existing: Mapping[str, Any] | None,
+        roster_prefix: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        tid = str(task["id"])
+        seat_key = str(item["seat_key"])
+        async with self._seat_lock(tid, seat_key):
+            return await self._start_or_reuse_seat_locked(
+                task=task,
+                manager_id=manager_id,
+                coordinator_session_key=coordinator_session_key,
+                item=item,
+                existing=existing,
+                roster_prefix=roster_prefix,
+            )
+
+    async def _start_or_reuse_seat_locked(
+        self,
+        *,
+        task: Mapping[str, Any],
+        manager_id: str,
+        coordinator_session_key: str,
+        item: Mapping[str, Any],
+        existing: Mapping[str, Any] | None,
+        roster_prefix: str = "",
     ) -> tuple[dict[str, Any], bool]:
         tid = str(task["id"])
         seat_key = str(item["seat_key"])
@@ -1700,7 +1933,8 @@ class LiveWorkerPool:
         self._handles[dispatch_id] = new_handle
         self._by_seat[(tid, seat_key)] = dispatch_id
         self._publish_state(row, reused=reused)
-        turn_prompt = f"{delta_prefix}\n\n{item['spec']}" if delta_prefix else str(item["spec"])
+        prefixes = [p for p in (roster_prefix if not reused else "", delta_prefix) if p]
+        turn_prompt = "\n\n".join([*prefixes, str(item["spec"])]) if prefixes else str(item["spec"])
         async with new_handle.lock:
             self._launch_turn_locked(new_handle, turn_prompt)
         return row, reused
@@ -2053,14 +2287,39 @@ class LiveWorkerPool:
         idle_handles = [h for h in self._handles.values() if h.state == "idle"]
         if len(idle_handles) <= cap:
             return
+        # Prioritize evicting direct_chat first, then task seats without open room threads, then oldest idle.
+        open_thread_seats: set[tuple[str, str]] = set()
+        task_ids = {h.task_id for h in idle_handles if h.task_id and h.dispatch_kind == "task"}
+        for tid in task_ids:
+            try:
+                rows = await db_room.messages(tid)
+                for row in rows:
+                    if row.get("resolved_by") is not None:
+                        continue
+                    if row.get("kind") == "question":
+                        open_thread_seats.add((tid, str(row.get("sender_seat") or "")))
+                        for aud in row.get("audience") or ():
+                            open_thread_seats.add((tid, str(aud)))
+            except Exception:
+                pass
+
+        def _eviction_key(h: _LiveHandle) -> tuple[int, float]:
+            if h.dispatch_kind == "direct_chat" or h.task_id is None:
+                tier = 0
+            elif (h.task_id, h.seat_key) not in open_thread_seats and (h.task_id, h.role_key) not in open_thread_seats:
+                tier = 1
+            else:
+                tier = 2
+            return (tier, h.last_idle_at)
+
         candidates = sorted(
             (h for h in idle_handles if not h.keep_open and h.dispatch_id != exclude_dispatch_id),
-            key=lambda h: h.last_idle_at,
+            key=_eviction_key,
         )
         over = len(idle_handles) - cap
         for victim in candidates[:over]:
             logger.info("evicting LRU idle live worker %s (%s)", victim.dispatch_id, victim.seat_key)
-            await self._release_handle(victim.dispatch_id, persist=True)
+            await self._release_handle(victim.dispatch_id, persist=True, cleanup_worktree=False)
 
     async def _release_handle(
         self,
@@ -2107,6 +2366,62 @@ class LiveWorkerPool:
 
     # --- List / Read / Send / Stop ---
 
+    async def consensus_status(self, task_id: str) -> dict[str, Any]:
+        """Compute All-Seats Consensus for ``task_id`` across active seats and unresolved room concern threads."""
+        rows = await db_live_workers.list_dispatches(task_id=task_id)
+        working_seats = [str(r["seat_key"]) for r in rows if r["state"] in ("starting", "working")]
+        agreed_seats = [
+            str(r["seat_key"])
+            for r in rows
+            if r["state"] in ("idle", "released") and r.get("last_outcome") != "failed"
+        ]
+        open_concerns: list[dict[str, Any]] = []
+        try:
+            msgs = await db_room.messages(task_id)
+        except Exception:
+            msgs = []
+        answered_ids = {
+            qid
+            for m in msgs
+            if m.get("kind") == "answer"
+            for qid in (m.get("reply_to"), *(m.get("answers_ids") or ()))
+            if qid is not None
+        }
+        by_thread: dict[int, list[dict[str, Any]]] = {}
+        for msg in msgs:
+            tid = int(msg.get("thread_id") or msg["id"])
+            by_thread.setdefault(tid, []).append(msg)
+        for tid, group in by_thread.items():
+            if any(m.get("resolved_by") is not None for m in group):
+                continue
+            questions = [
+                m
+                for m in group
+                if m.get("kind") == "question" and m.get("sender_kind") in ("work", "review")
+            ]
+            if not questions:
+                continue
+            has_circuit_break = any(
+                m.get("delivery_state") == "circuit_broken" or m.get("reason") == "ping_pong_circuit_break"
+                for m in group
+            )
+            unanswered_q = [q for q in questions if q["id"] not in answered_ids]
+            if unanswered_q or has_circuit_break:
+                latest_q = (unanswered_q or questions)[-1]
+                open_concerns.append({
+                    "thread_id": tid,
+                    "message_id": int(latest_q["id"]),
+                    "from": str(latest_q["sender_seat"]),
+                    "to": list(latest_q.get("audience") or ()),
+                    "body_preview": str(latest_q.get("body") or "").strip()[:200],
+                })
+        return {
+            "ready": len(working_seats) == 0 and len(open_concerns) == 0,
+            "agreed_seats": agreed_seats,
+            "working_seats": working_seats,
+            "open_concerns": open_concerns,
+        }
+
     async def list_workers(self, task_id: str) -> dict[str, Any]:
         task = await db_live_workers.get_task_coordinator(task_id)
         if task is None:
@@ -2115,6 +2430,7 @@ class LiveWorkerPool:
         glob_rev = await global_review_enabled()
         task_override = task.get("review_enabled")
         eff_rev = resolve_effective_review_enabled(task_override, glob_rev)
+        consensus = await self.consensus_status(task_id)
         return {
             "task_id": task_id,
             "coordinator_mode": str(task.get("coordinator_mode") or DEFAULT_COORDINATOR_MODE),
@@ -2122,6 +2438,7 @@ class LiveWorkerPool:
             "review_enabled": eff_rev,
             "global_review_enabled": glob_rev,
             "task_review_override": task_override,
+            "consensus": consensus,
             "workers": [serialize_worker(row) for row in rows],
         }
 
@@ -2567,6 +2884,7 @@ class LiveWorkerPool:
         summary: str,
         release_workers: bool = True,
         skip_pending_review: bool = False,
+        override_consensus: bool = False,
         convergence_timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         if status not in ("completed", "failed"):
@@ -2575,7 +2893,18 @@ class LiveWorkerPool:
         if task is None:
             raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
 
-        if status == "completed" and not skip_pending_review:
+        consensus = await self.consensus_status(task_id)
+        if status == "completed" and not override_consensus and consensus["open_concerns"]:
+            return {
+                "task_id": task_id,
+                "status": "consensus_pending",
+                "finish_blocked_by_review": False,
+                "finish_blocked_by_consensus": True,
+                "consensus": consensus,
+                "summary": f"{len(consensus['open_concerns'])} open room concern(s) need consensus before completing.",
+            }
+
+        if status == "completed" and not skip_pending_review and not override_consensus:
             if task.get("review_enabled") is not False:
                 active_reviewers = [
                     r for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
@@ -2641,12 +2970,25 @@ class LiveWorkerPool:
                             "task_id": task_id,
                             "status": "review_pending",
                             "finish_blocked_by_review": True,
+                            "finish_blocked_by_consensus": False,
+                            "consensus": consensus,
                             "review_verdict": "pending" if tail_unreviewed else verdict,
                             "reviewer_seat": rev["seat_key"],
                             "summary": rev.get("last_summary") or "Async review has not approved HEAD yet.",
                         }
 
+        if status == "completed":
+            with contextlib.suppress(Exception):
+                await db_room.settle_open_threads_on_complete(task_id)
+
         await db_tasks.update_task_status(task_id, status, result_summary=summary, notify=False)
+        with contextlib.suppress(Exception):
+            await db_task_outcomes.record_outcomes(
+                [task_id],
+                status,
+                "employee_end",
+                failure_kind="employee_failed" if status == "failed" else None,
+            )
         released_ids: list[str] = []
         if release_workers:
             all_rows = await db_live_workers.list_dispatches(task_id=task_id)
@@ -2660,11 +3002,19 @@ class LiveWorkerPool:
                     await self._cleanup_dispatch_worktree(row)
         self._review_events.pop(task_id, None)
         await db_tasks._task_ended(task_id)
+        if self._scheduler is not None and hasattr(self._scheduler, "task_ended"):
+            try:
+                await self._scheduler.task_ended(task_id, status)
+            except Exception:
+                logger.warning("task %s: scheduler.task_ended failed", task_id, exc_info=True)
+        final_consensus = await self.consensus_status(task_id)
         return {
             "task_id": task_id,
             "status": status,
             "summary": summary,
             "finish_blocked_by_review": False,
+            "finish_blocked_by_consensus": False,
+            "consensus": final_consensus,
             "released_workers": released_ids,
         }
 
@@ -2692,6 +3042,122 @@ class LiveWorkerPool:
             )
         return members
 
+    async def deliver_room_message(
+        self,
+        task_id: str,
+        seat_key: str,
+        message: Mapping[str, Any],
+    ) -> str | None:
+        """Deliver a full inline room payload to a Live Worker seat with concurrency safety and cold-wake throttling.
+
+        Returns one of ``'steered'``, ``'queued'``, ``'woken'``, ``'resumed'``, ``'ignored'``,
+        or ``None`` if ``(task_id, seat_key)`` is not a live worker dispatch.
+        """
+        did = self._by_seat.get((task_id, seat_key))
+        row = None
+        if did is None:
+            row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
+            if row is None:
+                return None
+            did = str(row["id"])
+
+        inline_msg = format_room_message_payload(message)
+        msg_id = int(message["id"]) if message.get("id") is not None else 0
+
+        async with self._seat_lock(task_id, seat_key):
+            # Re-check handle under per-seat lock to prevent double cold-resume races.
+            did = self._by_seat.get((task_id, seat_key)) or did
+            handle = self._handles.get(did)
+            if handle is not None:
+                async with handle.lock:
+                    if handle.state == "working":
+                        if handle.session.can_steer:
+                            res = await handle.session.steer(inline_msg)
+                            if res is DeliveryResult.ACCEPTED:
+                                handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "steered"})
+                                self._publish_delta(
+                                    task_id=task_id,
+                                    dispatch_id=did,
+                                    seat_key=seat_key,
+                                    kind="steer",
+                                    text=inline_msg[:500],
+                                    meta={"kind": "room", "message_id": msg_id},
+                                )
+                                if msg_id:
+                                    with contextlib.suppress(Exception):
+                                        await db_room.mark_read(task_id, seat_key, msg_id)
+                                return "steered"
+                        # NEVER interrupt an active turn for a room message; queue cleanly after current turn!
+                        handle.pending_prompts.append(inline_msg)
+                        handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "queued"})
+                        if msg_id:
+                            with contextlib.suppress(Exception):
+                                await db_room.mark_read(task_id, seat_key, msg_id)
+                        return "queued"
+
+                    if handle.state == "idle":
+                        updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
+                        handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "woken"})
+                        self._launch_turn_locked(handle, inline_msg)
+                        if updated_row is not None:
+                            self._publish_state(updated_row)
+                        if msg_id:
+                            with contextlib.suppress(Exception):
+                                await db_room.mark_read(task_id, seat_key, msg_id)
+                        return "woken"
+
+            # Cold / released / failed dispatch: check resumability and sliding-window cold-wake cap.
+            row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
+            if row is None or row["state"] == "failed" or not row.get("provider_session_id"):
+                return "ignored"
+
+            now = self._clock()
+            hist = self._cold_wake_history.setdefault((task_id, seat_key), deque())
+            while hist and now - hist[0] > COLD_WAKE_WINDOW_SECONDS:
+                hist.popleft()
+            if len(hist) >= COLD_WAKE_MAX_PER_WINDOW:
+                logger.warning(
+                    "task %s seat %s exceeded cold-wake cap (%d/%gs); ignoring room message %s",
+                    task_id, seat_key, COLD_WAKE_MAX_PER_WINDOW, COLD_WAKE_WINDOW_SECONDS, msg_id,
+                )
+                return "ignored"
+            hist.append(now)
+
+            task = await db_tasks.get_task(task_id)
+            if task is None:
+                return "ignored"
+            item = {
+                "seat_key": row["seat_key"],
+                "role_kind": row["role_kind"],
+                "role_key": row["role_key"],
+                "role_charter": row.get("role_charter") or "",
+                "title": row.get("title") or row["seat_key"],
+                "spec": inline_msg,
+                "profile_id": row.get("profile_id"),
+                "worktree_mode": row.get("worktree_mode") or "shared",
+                "work_dir": row.get("workspace_id") or row["work_dir"],
+                "owned_paths": list(row.get("owned_paths") or ()),
+                "keep_open": bool(row.get("keep_open", False)),
+                "review_mode": row.get("review_mode") or "async",
+                "reuse_existing": True,
+                "fresh_session": False,
+            }
+            try:
+                await self._start_or_reuse_seat_locked(
+                    task=task,
+                    manager_id=str(row["manager_id"]),
+                    coordinator_session_key=str(row.get("coordinator_session_key") or task_key(task_id).text),
+                    item=item,
+                    existing=row,
+                )
+            except Exception:
+                logger.warning("cold-resume failed for %s/%s on room message %s", task_id, seat_key, msg_id, exc_info=True)
+                return "ignored"
+            if msg_id:
+                with contextlib.suppress(Exception):
+                    await db_room.mark_read(task_id, seat_key, msg_id)
+            return "resumed"
+
     async def remind_seat(
         self,
         task_id: str,
@@ -2699,9 +3165,13 @@ class LiveWorkerPool:
         *,
         run_id: str | None = None,
         body: str | None = None,
+        message: Mapping[str, Any] | None = None,
     ) -> bool:
-        """0ms direct steer/wake when a peer posts a room message to this live seat."""
+        """Direct inline steer/queue/wake when a room message targets this live seat (never interrupts)."""
         del run_id
+        if message is not None:
+            state = await self.deliver_room_message(task_id, seat_key, message)
+            return state in ("steered", "queued", "woken", "resumed")
         did = self._by_seat.get((task_id, seat_key))
         if did is None:
             row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
@@ -2709,8 +3179,10 @@ class LiveWorkerPool:
                 return False
             did = str(row["id"])
         msg = body or "New room message waiting in your inbox; read with looper_room_inbox."
+        handle = self._handles.get(did)
+        delivery_mode = "steer" if (handle is not None and handle.session.can_steer) else "queue"
         try:
-            await self.send_to_worker(task_id=task_id, to=did, body=msg, kind="room", delivery="steer")
+            await self.send_to_worker(task_id=task_id, to=did, body=msg, kind="room", delivery=delivery_mode)
             return True
         except Exception:
             logger.debug("remind_seat failed for %s/%s", task_id, seat_key, exc_info=True)

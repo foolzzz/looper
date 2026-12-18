@@ -153,9 +153,11 @@ async def run_tool(room: RoomService, task_id: str, seat: Seat, name: str, argum
     if name == ROSTER:
         return await room.roster(task_id, seat)
     if name == POST:
+        extra = {"resolved": bool(arguments["resolved"])} if "resolved" in arguments else {}
         return await room.post(task_id, seat, kind=arguments["kind"], body=arguments["body"],
                                to=arguments.get("to"), reply_to=arguments.get("reply_to"),
-                               files=arguments.get("files") or (), commits=arguments.get("commits") or (), mode=mode)
+                               files=arguments.get("files") or (), commits=arguments.get("commits") or (), mode=mode,
+                               **extra)
     if name == INBOX:
         return await room.inbox(task_id, seat, wait_seconds=int(arguments.get("wait_seconds") or 0),
                                 peek=bool(arguments.get("peek")))
@@ -361,6 +363,22 @@ class RoomOps:
 
             live_tools = (WORKER_DONE_TOOL,)
         listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools, *browser_tools, *live_tools)]
+        if grant.live_worker:
+            for tool in listed:
+                if tool["name"] == POST:
+                    tool["description"] = (
+                        "Post a message to this task's single room. Address teammates naturally with @mention in body "
+                        "(@seat, @role, @lead, @all) or via `to` (optional when body @mentions someone). "
+                        "kind: question, answer (reply_to auto-binds if omitted), interface, announce, info. "
+                        "Set resolved=true when your reply settles the peer thread."
+                    )
+                    tool["inputSchema"]["properties"] = {
+                        **tool["inputSchema"]["properties"],
+                        "resolved": {
+                            "type": "boolean",
+                            "description": "Set true when this message resolves the peer question or review concern.",
+                        },
+                    }
         if grant.mode is not RoomInput.PULL:
             for tool in listed:
                 if tool["name"] == INBOX:
@@ -457,7 +475,16 @@ class RoomOps:
         if name in VAULT_TOOL_NAMES:
             return await self._vault_call(grant, tool, raw)
         try:
-            arguments = check_arguments(tool.schema, normalize_room_arguments(raw))
+            schema = tool.schema
+            if name == POST and (grant.live_worker or (isinstance(raw, Mapping) and "resolved" in raw)):
+                schema = {
+                    **tool.schema,
+                    "properties": {
+                        **tool.schema["properties"],
+                        "resolved": {"type": "boolean"},
+                    },
+                }
+            arguments = check_arguments(schema, normalize_room_arguments(raw))
             if name == INBOX and grant.mode is RoomInput.PUSHED_WAITS and "wait_seconds" in arguments:
                 raise OpError(ErrorCode.INVALID, "wait_seconds is unavailable: room messages are delivered to "
                                                "your run. If nothing else is left, use a waiting report.")

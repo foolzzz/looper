@@ -244,6 +244,21 @@ def default_definition() -> ManagerDefinition:
                              idle_timeout_seconds=0)
 
 
+LIVE_WORKERS_CONTRACT = """\
+## Live Workers & Single Task Room Collaboration (employee mode)
+When coordinating an execution task, prefer direct duplex Live Workers (`looper_worker_start`,
+`looper_worker_send`, `looper_worker_list`, `looper_worker_read`, `looper_worker_stop`,
+`looper_task_finish`) over heavy Planner pipelines:
+- Spawn parallel worker seats with clear `seat_key`, `role_charter`, and disjoint `owned_paths`
+  (or `worktree_mode='worktree'` for concurrent edits in the same repo).
+- All seats share one Task Room and coordinate green-zone contract/type/bug alignment autonomously
+  via `@mention` (`looper_room_post`). You (`@lead`) step in only for red-zone decisions,
+  3-round ping-pong circuit breaks, or final consensus.
+- Optional `@reviewer` seats act as read-only Peer Critics inside the room (not exit gatekeepers).
+  Call `looper_task_finish` once `consensus.ready` is true (all working seats idle and no unresolved
+  room concerns), or pass `override_consensus=true` after explicitly settling a disagreement.
+"""
+
 # Appended to the (editable) system prompt on every call: Looper's tools are code's, so is how to use them.
 TOOLS_CONTRACT = """\
 ## Looper's tools (required)
@@ -505,6 +520,7 @@ class _PreparedConfigSnapshot:
     tools: list[dict[str, Any]]
     recognize_on: bool
     delegate_on: bool
+    live_workers_on: bool
     memory_contract: str | None
     attention_contract: str | None
     research: ResearchSources | None
@@ -2641,6 +2657,7 @@ class ManagerAgent:
             self._has_templates = cached.has_templates
             self._recognize_on = cached.recognize_on
             self._delegate_on = cached.delegate_on
+            self._live_workers_on = cached.live_workers_on
             self._memory_contract = cached.memory_contract
             self._attention_contract = cached.attention_contract
             self._research = cached.research
@@ -2720,6 +2737,7 @@ class ManagerAgent:
             tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
             self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
             self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
+            self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
             self._research = self._research_sources(tools, launch)
@@ -2752,6 +2770,7 @@ class ManagerAgent:
             has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
             if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
                     or self._recognize_on or getattr(self, "_delegate_on", False)
+                    or getattr(self, "_live_workers_on", False)
                     or any(t["name"] == "looper_skill_propose" for t in tools)
                     or self._memory_contract is not None or self._attention_contract is not None
                     or self.agent_id != DEFAULT_MANAGER_ID):
@@ -2804,6 +2823,7 @@ class ManagerAgent:
                     tools=tools,
                     recognize_on=self._recognize_on,
                     delegate_on=self._delegate_on,
+                    live_workers_on=self._live_workers_on,
                     memory_contract=self._memory_contract,
                     attention_contract=self._attention_contract,
                     research=self._research,
@@ -3787,6 +3807,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
             if getattr(self, "_delegate_on", False):
                 contract_name, contract = contract_name + "+DELEGATION_CONTRACT", contract + "\n" + ops_delegate.DELEGATION_CONTRACT
+        if getattr(self, "_live_workers_on", False):
+            contract_name, contract = contract_name + "+LIVE_WORKERS_CONTRACT", contract + "\n" + LIVE_WORKERS_CONTRACT
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
             contract_name += f"+{research_order.CONTRACT_NAME}"
             contract += "\n" + research_order.section(research)
@@ -4539,6 +4561,7 @@ class ManagerAgent:
             tools = await self.ops.current_listing(None) if self.ops is not None else []
             self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
             self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
+            self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
             self._research = self._research_sources(tools, launch)

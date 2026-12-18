@@ -435,6 +435,7 @@ async def launch_squad(
     workspace_mode: Any = None,
     client_id: str | None = None,
     initiator: str = "operator",
+    live_workers: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(project_id, str) or not project_id.strip():
         raise OpError(ErrorCode.INVALID, "project_id is required", field="project_id")
@@ -497,6 +498,39 @@ async def launch_squad(
         }.get(exc.status, ErrorCode.INVALID)
         raise OpError(code, str(exc)) from None
 
+    lw = live_workers if live_workers is not None else projects.current_live_workers()
+    effective_status = created["status"]
+    if lw is not None:
+        from . import live_workers as live_workers_mod
+        if await live_workers_mod.default_coordinator_mode() == "employee":
+            work_members = [m for m in normalized if m.kind is RoleKind.WORK]
+            default_wt_mode = "worktree" if len(work_members) > 1 else "shared"
+            worker_specs: list[dict[str, Any]] = []
+            for member in normalized:
+                is_rev = member.kind is RoleKind.REVIEW
+                worker_specs.append({
+                    "seat_key": member.role_key,
+                    "role_kind": "review" if is_rev else "work",
+                    "role_key": member.role_key,
+                    "role_charter": f"Display name: {member.name}\n\n{member.instructions}",
+                    "title": member.name,
+                    "spec": f"Goal: {clean_goal}\n\nYour role ({member.name}):\n{member.instructions}",
+                    "profile_id": member.profile_id,
+                    "worktree_mode": "shared" if is_rev else default_wt_mode,
+                    "work_dir": created["work_dir"],
+                    "review_mode": "async" if is_rev else "async",
+                })
+            await lw.start_workers(
+                task_id=created["task_id"],
+                manager_id="manager",
+                title=clean_title,
+                project=project_id,
+                work_dir=created["work_dir"],
+                workers=worker_specs,
+                review_enabled=any(m.kind is RoleKind.REVIEW for m in normalized),
+            )
+            effective_status = "executing"
+
     saved_preset: dict[str, Any] | None = None
     if preset_name is not None:
         saved = await save_preset(
@@ -509,7 +543,7 @@ async def launch_squad(
 
     return {
         "task_id": created["task_id"],
-        "status": created["status"],
+        "status": effective_status,
         "created_at": created["created_at"],
         "project_id": created["project_id"],
         "title": clean_title,

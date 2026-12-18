@@ -85,6 +85,27 @@ _WORKER_SPEC = _object(
     closed=True,
 )
 
+_CONSENSUS = _object(
+    {
+        "ready": _BOOL,
+        "agreed_seats": _array(_STR),
+        "working_seats": _array(_STR),
+        "open_concerns": _array(
+            _object(
+                {
+                    "thread_id": _INT,
+                    "message_id": _INT,
+                    "from": _STR,
+                    "to": _array(_STR),
+                    "body_preview": _STR,
+                },
+                ["thread_id", "message_id", "from", "to", "body_preview"],
+            )
+        ),
+    },
+    ["ready", "agreed_seats", "working_seats", "open_concerns"],
+)
+
 _LIST_RES = _object(
     {
         "task_id": _STR,
@@ -93,6 +114,7 @@ _LIST_RES = _object(
         "review_enabled": _BOOL,
         "global_review_enabled": _BOOL,
         "task_review_override": _NULL_BOOL,
+        "consensus": _CONSENSUS,
         "workers": _array(_WORKER),
     },
     [
