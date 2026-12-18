@@ -122,6 +122,8 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
 public enum ManagerReplyEvent: Sendable, Equatable {
     case turnStarted(canStop: Bool, canSteer: Bool)
     case phase(label: String, activity: String?, tool: String?)
+    case thinking(delta: String)
+    case toolStart(toolUseId: String, name: String, label: String)
     case tool(name: String, isError: Bool)
     case delta(String)
     case final(text: String, outcome: String?)
@@ -1888,6 +1890,15 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
 
     static func mapManagerReplyEvent(_ sseEvent: SSEEvent) -> ManagerReplyEvent? {
         struct DeltaDTO: Decodable { let text: String }
+        struct ThinkingDTO: Decodable {
+            let delta: String?
+            let text: String?
+        }
+        struct ToolStartDTO: Decodable {
+            let tool_use_id: String?
+            let name: String
+            let label: String?
+        }
         struct FinalResponseDTO: Decodable { let message: String? }
         struct FinalDTO: Decodable {
             let text: String?
@@ -1934,6 +1945,10 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case "answer.delta", "delta":
             guard let dto = try? sseEvent.decodeJSON(DeltaDTO.self) else { return nil }
             return .delta(dto.text)
+        case "answer.thinking":
+            guard let dto = try? sseEvent.decodeJSON(ThinkingDTO.self),
+                  let delta = dto.delta ?? dto.text else { return nil }
+            return .thinking(delta: delta)
         case "answer.final", "final":
             guard let dto = try? sseEvent.decodeJSON(FinalDTO.self) else { return nil }
             let text = dto.text ?? dto.response?.message ?? ""
@@ -1944,6 +1959,15 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case "agent.phase", "status":
             guard let dto = try? sseEvent.decodeJSON(PhaseDTO.self) else { return nil }
             return .phase(label: dto.label, activity: dto.activity, tool: dto.tool)
+        case "agent.tool.start":
+            guard let dto = try? sseEvent.decodeJSON(ToolStartDTO.self) else { return nil }
+            let toolUseId = dto.tool_use_id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = dto.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .toolStart(
+                toolUseId: toolUseId.isEmpty ? dto.name : toolUseId,
+                name: dto.name,
+                label: label.isEmpty ? dto.name : label
+            )
         case "agent.tool":
             guard let dto = try? sseEvent.decodeJSON(ToolDTO.self) else { return nil }
             return .tool(name: dto.name, isError: dto.is_error ?? false)
