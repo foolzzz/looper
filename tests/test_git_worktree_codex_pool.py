@@ -634,3 +634,46 @@ def test_model_listing_caches_repeated_hits_and_invalidates_on_credential_or_for
         asyncio.run(scenario())
     finally:
         model_listing.clear_model_listing_cache()
+
+
+def test_fast_remove_worktree_refuses_repo_root_and_ancestor(tmp_path: Path) -> None:
+    from looper.agents import task_workspaces
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "keep.txt").write_text("important\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        # Must refuse removing the repo root itself or any ancestor of repo_dir
+        await task_workspaces._fast_remove_worktree(str(repo), repo, repo_exists=False)
+        await task_workspaces._fast_remove_worktree(str(repo), tmp_path, repo_exists=False)
+        await task_workspaces.get_trash_reaper().drain()
+
+    asyncio.run(scenario())
+    assert (repo / "keep.txt").read_text(encoding="utf-8") == "important\n"
+
+
+def test_sweep_reaps_trash_in_templates_and_prepared_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import task_workspaces
+    from looper.db import task_worktrees as db_task_worktrees
+
+    async def _no_active() -> list[dict[str, Any]]:
+        return []
+
+    monkeypatch.setattr(db_task_worktrees, "list_active", _no_active)
+
+    wt_root = tmp_path / task_workspaces.TASK_WORKTREES_DIR
+    tpl_trash = wt_root / task_workspaces.COW_TEMPLATE_DIR_NAME / f"{task_workspaces.TRASH_PREFIX}tpl1"
+    prep_trash = wt_root / task_workspaces.PREPARED_DIR_NAME / f"{task_workspaces.TRASH_PREFIX}prep1"
+    tpl_trash.mkdir(parents=True)
+    prep_trash.mkdir(parents=True)
+    (tpl_trash / "a").write_text("x", encoding="utf-8")
+    (prep_trash / "b").write_text("y", encoding="utf-8")
+
+    async def scenario() -> None:
+        await task_workspaces.sweep(tmp_path)
+        await task_workspaces.get_trash_reaper().drain()
+
+    asyncio.run(scenario())
+    assert not tpl_trash.exists()
+    assert not prep_trash.exists()
