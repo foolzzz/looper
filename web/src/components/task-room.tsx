@@ -48,6 +48,7 @@ import {
   roomAnchor,
   roomRoles,
 } from "@/lib/room";
+import { useLocale } from "@/lib/i18n";
 import { realtimeHub, type RealtimeHub } from "@/lib/realtime-hub";
 import { cn } from "@/lib/utils";
 
@@ -304,7 +305,30 @@ export function RoomMessageItem({ message, known, onShow }: {
   known: boolean;
   onShow: (id: number) => void;
 }) {
+  const { tx } = useLocale();
   const looper = fromLooper(message);
+  const deliveryLabel =
+    message.delivery_state === "steered"
+      ? tx("已追改", "Steered")
+      : message.delivery_state === "woken"
+        ? tx("已唤醒", "Woken")
+        : message.delivery_state === "resumed"
+          ? tx("已恢复", "Resumed")
+          : message.delivery_state === "queued"
+            ? tx("已排队", "Queued")
+            : message.delivery_state === "ignored"
+              ? tx("未送达", "Ignored")
+              : null;
+  const resolvedLabel =
+    message.resolved_by === "peer"
+      ? tx("同伴闭环", "Resolved by peer")
+      : message.resolved_by === "coordinator"
+        ? tx("协调者裁决", "Resolved by coordinator")
+        : message.resolved_by === "operator"
+          ? tx("人工裁决", "Resolved by operator")
+          : message.resolved_by === "timed_out"
+            ? tx("超时未闭环", "Timed out")
+            : null;
   return (
     <li
       id={roomAnchor(message.id)}
@@ -335,7 +359,7 @@ export function RoomMessageItem({ message, known, onShow }: {
           ))}
         {message.via === "planner_reply" && <Badge variant="outline">Planner&apos;s reply</Badge>}
         {message.via === "consult" && <Badge variant="outline">Via consult</Badge>}
-        {message.via === "operator_direct" && <Badge variant="secondary">Direct chat</Badge>}
+        {message.via === "operator_direct" && <Badge variant="secondary">{tx("直聊镜像", "Direct chat")}</Badge>}
         {message.thread_id != null && (
           <span className="rounded border border-border/70 bg-muted/40 px-1.5 py-0 font-mono text-[10px] text-muted-foreground">
             #T{message.thread_id}
@@ -343,22 +367,22 @@ export function RoomMessageItem({ message, known, onShow }: {
         )}
         {typeof message.round_no === "number" && message.round_no > 1 && (
           <Badge variant={message.round_no >= 3 ? "warning" : "outline"} className="font-mono text-[10px]">
-            R{message.round_no}
+            {tx(`第 ${message.round_no} 轮`, `R${message.round_no}`)}
           </Badge>
         )}
         {(message.delivery_state === "circuit_broken" || message.reason === "ping_pong_circuit_break") && (
           <Badge variant="destructive" className="text-[10px]">
-            3-round circuit-break
+            {tx("3 轮硬熔断", "3-round circuit-break")}
           </Badge>
         )}
-        {message.delivery_state && message.delivery_state !== "pending" && message.delivery_state !== "circuit_broken" && (
+        {deliveryLabel && (
           <Badge variant="outline" className="text-[10px]">
-            {message.delivery_state}
+            {deliveryLabel}
           </Badge>
         )}
-        {message.resolved_by && (
+        {resolvedLabel && (
           <Badge variant={message.resolved_by === "timed_out" ? "warning" : "success"} className="text-[10px]">
-            resolved:{message.resolved_by}
+            {resolvedLabel}
           </Badge>
         )}
         {message.cc_planner && (

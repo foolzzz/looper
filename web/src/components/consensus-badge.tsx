@@ -60,7 +60,7 @@ export function ConsensusStatusBadge({ consensus, className }: ConsensusStatusBa
           if (hasDetails) setExpanded((prev) => !prev);
         }}
         className={cn(
-          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors pointer-coarse:min-h-9",
+          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors pointer-coarse:min-h-11",
           FOCUS,
           isReady
             ? "border-success/40 bg-success/12 text-success hover:bg-success/18"

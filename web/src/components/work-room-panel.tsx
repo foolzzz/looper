@@ -77,6 +77,36 @@ function formatClock(iso?: string): string {
   return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleTimeString([], { hour12: false });
 }
 
+function localizedPresence(presence: RoomPresence, locale: Locale): string {
+  if (locale === "en") return PRESENCE_LABELS[presence] ?? presence;
+  switch (presence) {
+    case "online":
+      return "在线";
+    case "waiting":
+      return "等待中";
+    case "offline":
+      return "离线";
+    case "planned":
+      return "未启动";
+    case "dropped":
+      return "已跳过";
+    case "consulting":
+      return "咨询中";
+    default:
+      return PRESENCE_LABELS[presence] ?? presence;
+  }
+}
+
+const EXPLICIT_NON_ALL_MENTION_RE = /(?:^|[\s(（【\[,，;；])@([A-Za-z0-9][A-Za-z0-9._@-]{0,79})/g;
+
+function hasSpecificMentionInBody(body: string): boolean {
+  EXPLICIT_NON_ALL_MENTION_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EXPLICIT_NON_ALL_MENTION_RE.exec(body)) !== null) {
+    if (match[1].toLowerCase() !== "all") return true;
+  }
+  return false;
+}
 interface TopologyPill {
   id: string;
   target: string;
@@ -408,8 +438,14 @@ export function WorkRoomPanel({
           label: `@${seat.seat}`,
           description:
             seat.kind === "review"
-              ? tx(`同行质询评审 · ${PRESENCE_LABELS[seat.presence] ?? seat.presence}`, `Peer critic reviewer · ${PRESENCE_LABELS[seat.presence] ?? seat.presence}`)
-              : tx(`执行席位 (${seat.role}) · ${PRESENCE_LABELS[seat.presence] ?? seat.presence}`, `Worker seat (${seat.role}) · ${PRESENCE_LABELS[seat.presence] ?? seat.presence}`),
+              ? tx(
+                  `同行质询评审 · ${localizedPresence(seat.presence, locale)}`,
+                  `Peer critic reviewer · ${localizedPresence(seat.presence, locale)}`,
+                )
+              : tx(
+                  `执行席位 (${seat.role}) · ${localizedPresence(seat.presence, locale)}`,
+                  `Worker seat (${seat.role}) · ${localizedPresence(seat.presence, locale)}`,
+                ),
           kind: seat.kind === "review" ? "review" : "work",
           presence: seat.presence,
         });
@@ -443,7 +479,7 @@ export function WorkRoomPanel({
       }
     }
     return list;
-  }, [active, isEmployeeMode, task.roles, tx, view?.seats]);
+  }, [active, isEmployeeMode, locale, task.roles, tx, view?.seats]);
 
   const activeTrigger = useMemo(() => {
     const trigger = findRoomMentionTrigger(draft, caret);
@@ -511,9 +547,12 @@ export function WorkRoomPanel({
     if (!body || !canSend) return;
     setSending(true);
     setSendError("");
+    // If target is still default "all" and the body already contains a specific @mention,
+    // omit `to` so the backend routes only to the mentioned seat(s) instead of broadcasting to everyone.
+    const explicitTo = target === "all" && hasSpecificMentionInBody(body) ? undefined : [target];
     try {
       await postTaskRoomMessage(taskId, {
-        to: [target],
+        ...(explicitTo ? { to: explicitTo } : {}),
         kind,
         body,
       });
@@ -559,7 +598,7 @@ export function WorkRoomPanel({
                   aria-selected={filter === item.id}
                   onClick={() => setFilter(item.id)}
                   className={cn(
-                    "rounded px-2 py-0.5 text-xs font-medium transition-colors pointer-coarse:min-h-9",
+                    "rounded px-2 py-0.5 text-xs font-medium transition-colors pointer-coarse:min-h-11",
                     filter === item.id
                       ? "bg-primary/15 text-primary"
                       : "text-muted-foreground hover:text-foreground",
@@ -593,9 +632,9 @@ export function WorkRoomPanel({
                 type="button"
                 disabled={!selectable}
                 onClick={() => { if (selectable) setTarget(pill.target); }}
-                title={`${pill.label} · ${PRESENCE_LABELS[pill.presence] ?? pill.presence}`}
+                title={`${pill.label} · ${localizedPresence(pill.presence, locale)}`}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs transition-colors pointer-coarse:min-h-9",
+                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs transition-colors pointer-coarse:min-h-11",
                   selected
                     ? "border-primary/60 bg-primary/12 text-primary"
                     : "border-border/80 bg-background text-foreground hover:bg-accent/60",
@@ -836,9 +875,9 @@ export function WorkRoomPanel({
             onChange={(event) => setKind(event.target.value as "announce" | "info" | "question")}
             className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 pointer-coarse:h-11"
           >
-            <option value="announce">{tx("公告指令 (announce)", "Announce")}</option>
-            <option value="info">{tx("信息同步 (info)", "Info")}</option>
-            <option value="question">{tx("提问 (question)", "Question")}</option>
+            <option value="announce">{tx("公告指令", "Announcement")}</option>
+            <option value="info">{tx("信息同步", "Info")}</option>
+            <option value="question">{tx("提问", "Question")}</option>
           </select>
           {!active && (
             <span className="text-xs text-muted-foreground">
@@ -884,6 +923,9 @@ export function WorkRoomPanel({
             }}
             onSelect={(event) => {
               setCaret(event.currentTarget.selectionStart ?? draft.length);
+            }}
+            onBlur={() => {
+              if (activeTrigger) setMentionDismissedAt(activeTrigger.start);
             }}
             onKeyDown={(event) => {
               // Strictly respect Chinese / CJK IME composition so Enter/Arrow keys never hijack candidate selection.

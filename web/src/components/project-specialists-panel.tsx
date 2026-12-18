@@ -169,14 +169,30 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
   const [editingSpec, setEditingSpec] = useState<WorkerSpecialist | null>(null);
   const [form, setForm] = useState<SpecialistFormState>(() => emptyForm("project"));
   const [savingSpec, setSavingSpec] = useState(false);
+  const [modalError, setModalError] = useState("");
   const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!modalMode) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && !savingSpec) {
+        event.preventDefault();
+        event.stopPropagation();
+        setModalMode(null);
+        setModalError("");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalMode, savingSpec]);
 
   const loadList = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
     try {
       const res = await listSpecialists(
-        { project_id: projectId, include_global: true },
+        { scope: "all", project_id: projectId, status: "active" },
         signal,
       );
       if (signal?.aborted) return;
@@ -234,21 +250,21 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
     setEditingSpec(null);
     setForm(emptyForm("project"));
     setModalMode("create");
-    setError("");
+    setModalError("");
   };
 
   const openEditModal = (spec: WorkerSpecialist) => {
     setEditingSpec(spec);
     setForm(formFromSpecialist(spec));
     setModalMode("edit");
-    setError("");
+    setModalError("");
   };
 
   const handleSaveSpecialist = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSpec) return;
     setSavingSpec(true);
-    setError("");
+    setModalError("");
     setNotice("");
     const ownedPaths = form.owned_paths
       .split(/[\n,]/)
@@ -271,6 +287,7 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
           memory_distill_mode: form.memory_distill_mode,
         });
         setModalMode(null);
+        setModalError("");
         setNotice(tx(`已创建常驻专岗 ${created.display_name}。`, `Created specialist ${created.display_name}.`));
         await loadList();
         setSelectedId(created.id);
@@ -288,12 +305,13 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
           memory_distill_mode: form.memory_distill_mode,
         });
         setModalMode(null);
+        setModalError("");
         setNotice(tx(`已更新常驻专岗 ${updated.display_name}。`, `Updated specialist ${updated.display_name}.`));
         await loadList();
         if (selectedId === updated.id) await loadDetail(updated.id);
       }
     } catch (err) {
-      setError(errorText(err));
+      setModalError(errorText(err));
     } finally {
       setSavingSpec(false);
     }
@@ -328,7 +346,6 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
       const updated = await updateSpecialistMemory({
         specialist_id: detail.specialist.id,
         sections: memoryDraft,
-        base_version: detail.memory?.version,
       });
       setNotice(
         tx(
@@ -352,9 +369,7 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
     try {
       const updated = await approveSpecialistMemoryDraft({
         specialist_id: detail.specialist.id,
-        revision_id: rev.id,
         version: rev.version,
-        base_version: rev.base_version,
       });
       setNotice(
         tx(
@@ -436,7 +451,12 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
       {error && (
         <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           <span>{error}</span>
-          <button type="button" onClick={() => setError("")} aria-label={tx("关闭错误", "Dismiss error")}>
+          <button
+            type="button"
+            onClick={() => setError("")}
+            aria-label={tx("关闭错误", "Dismiss error")}
+            className={cn("flex h-6 w-6 items-center justify-center rounded hover:bg-destructive/15 pointer-coarse:h-11 pointer-coarse:w-11", FOCUS)}
+          >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -445,7 +465,12 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
       {notice && (
         <div role="status" className="flex items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-xs text-foreground">
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice("")} aria-label={tx("关闭提示", "Dismiss notice")}>
+          <button
+            type="button"
+            onClick={() => setNotice("")}
+            aria-label={tx("关闭提示", "Dismiss notice")}
+            className={cn("flex h-6 w-6 items-center justify-center rounded hover:bg-accent pointer-coarse:h-11 pointer-coarse:w-11", FOCUS)}
+          >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -610,13 +635,37 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                           {detail.specialist.display_name} · {tx("模块记忆", "Module Memory")}
                         </h3>
                         <Badge variant="outline" data-memory-version-badge="" className="font-mono text-[11px]">
-                          memory_version_used: v{detail.memory?.version ?? 1}
+                          {tx(`当前记忆版本 v${detail.memory?.version ?? 1}`, `Active memory v${detail.memory?.version ?? 1}`)}
                         </Badge>
                       </div>
                       <p className="mt-0.5 text-[11px] text-muted-foreground">
                         {tx(
-                          `蒸馏策略：${detail.specialist.memory_distill_mode} · 更新来源：${detail.memory?.updated_by ?? "system"}`,
-                          `Distill mode: ${detail.specialist.memory_distill_mode} · Updated by: ${detail.memory?.updated_by ?? "system"}`,
+                          `蒸馏策略：${
+                            detail.specialist.memory_distill_mode === "auto"
+                              ? "自动应用"
+                              : detail.specialist.memory_distill_mode === "draft"
+                                ? "草稿审批"
+                                : "关闭"
+                          } · 更新来源：${
+                            detail.memory?.updated_by === "operator"
+                              ? "人工编辑"
+                              : detail.memory?.updated_by === "distiller"
+                                ? "自动蒸馏"
+                                : "系统初始化"
+                          }`,
+                          `Distill mode: ${
+                            detail.specialist.memory_distill_mode === "auto"
+                              ? "Auto apply"
+                              : detail.specialist.memory_distill_mode === "draft"
+                                ? "Draft approval"
+                                : "Off"
+                          } · Updated by: ${
+                            detail.memory?.updated_by === "operator"
+                              ? "Operator"
+                              : detail.memory?.updated_by === "distiller"
+                                ? "Distiller"
+                                : "System"
+                          }`,
                         )}
                       </p>
                     </div>
@@ -703,10 +752,10 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                         >
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                              <Badge variant="warning">draft v{rev.version}</Badge>
-                              <span className="text-muted-foreground">base v{rev.base_version}</span>
+                              <Badge variant="warning">{tx(`草稿 v${rev.version}`, `Draft v${rev.version}`)}</Badge>
+                              <span className="text-muted-foreground">{tx(`基于 v${rev.base_version}`, `Base v${rev.base_version}`)}</span>
                               {rev.source_task_id && (
-                                <span className="text-muted-foreground">task:{rev.source_task_id}</span>
+                                <span className="text-muted-foreground">{tx(`来源任务 ${rev.source_task_id}`, `Task ${rev.source_task_id}`)}</span>
                               )}
                             </div>
                             {rev.diff_summary && (
@@ -757,7 +806,15 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                               <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                                 <span className="font-semibold text-foreground">v{rev.version}</span>
                                 <Badge variant={isCurrent ? "success" : "outline"} className="h-4 px-1.5 text-[10px]">
-                                  {isCurrent ? tx("当前生效", "Active") : rev.state}
+                                  {isCurrent
+                                    ? tx("当前生效", "Active")
+                                    : rev.state === "applied"
+                                      ? tx("已应用", "Applied")
+                                      : rev.state === "superseded"
+                                        ? tx("已替代", "Superseded")
+                                        : rev.state === "rejected"
+                                          ? tx("已拒绝", "Rejected")
+                                          : tx("草稿", "Draft")}
                                 </Badge>
                                 {rev.diff_summary && (
                                   <span className="truncate font-sans text-muted-foreground">{rev.diff_summary}</span>
@@ -807,7 +864,7 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
             aria-modal="true"
             aria-labelledby="specialist-crud-title"
             data-specialist-crud-modal=""
-            className="w-full max-w-lg rounded-xl border border-border bg-card text-foreground shadow-xl"
+            className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card text-foreground shadow-xl"
           >
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
               <h3 id="specialist-crud-title" className="text-sm font-semibold">
@@ -818,22 +875,46 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
               <button
                 type="button"
                 disabled={savingSpec}
-                onClick={() => setModalMode(null)}
+                onClick={() => {
+                  setModalMode(null);
+                  setModalError("");
+                }}
                 aria-label={tx("关闭弹窗", "Close dialog")}
-                className={cn("rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground", FOCUS)}
+                className={cn(
+                  "flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11",
+                  FOCUS,
+                )}
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
             <form onSubmit={(e) => void handleSaveSpecialist(e)} className="space-y-3 p-4 text-xs">
+              {modalError && (
+                <div
+                  role="alert"
+                  data-specialist-modal-error=""
+                  className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  <span className="[overflow-wrap:anywhere]">{modalError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setModalError("")}
+                    aria-label={tx("关闭表单错误", "Dismiss form error")}
+                    className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-destructive/15", FOCUS)}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               {modalMode === "create" && (
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <label className="space-y-1">
                     <span className="block font-medium">{tx("作用域", "Scope")}</span>
                     <select
                       value={form.scope}
                       onChange={(e) => setForm((f) => ({ ...f, scope: e.target.value as SpecialistScope }))}
-                      className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs", FOCUS)}
+                      className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs pointer-coarse:h-11 pointer-coarse:text-base", FOCUS)}
                     >
                       <option value="project">{tx("本项目专岗", "Project specialist")}</option>
                       <option value="global">{tx("全局通用专岗", "Global specialist")}</option>
@@ -846,7 +927,7 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                       value={form.slug}
                       onChange={(e) => setForm((f) => ({ ...f, slug: e.target.value }))}
                       placeholder="backend-api"
-                      className="font-mono text-xs"
+                      className="font-mono text-xs pointer-coarse:text-base"
                     />
                   </label>
                 </div>
@@ -860,7 +941,7 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                     value={form.display_name}
                     onChange={(e) => setForm((f) => ({ ...f, display_name: e.target.value }))}
                     placeholder={tx("后端架构专岗", "Backend Specialist")}
-                    className="text-xs"
+                    className="text-xs pointer-coarse:text-base"
                   />
                 </label>
                 <label className="space-y-1">
@@ -868,24 +949,24 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                   <select
                     value={form.role_kind}
                     onChange={(e) => setForm((f) => ({ ...f, role_kind: e.target.value as SpecialistRoleKind }))}
-                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs", FOCUS)}
+                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs pointer-coarse:h-11 pointer-coarse:text-base", FOCUS)}
                   >
-                    <option value="work">{tx("执行专岗 (work)", "Worker (work)")}</option>
-                    <option value="review">{tx("同行质询评审 (review)", "Peer Critic Reviewer (review)")}</option>
+                    <option value="work">{tx("执行专岗", "Worker")}</option>
+                    <option value="review">{tx("同行质询评审", "Peer Critic Reviewer")}</option>
                   </select>
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <label className="space-y-1">
                   <span className="block font-medium">{tx("工作区隔离", "Worktree mode")}</span>
                   <select
                     value={form.worktree_mode}
                     onChange={(e) => setForm((f) => ({ ...f, worktree_mode: e.target.value as SpecialistWorktreeMode }))}
-                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs", FOCUS)}
+                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs pointer-coarse:h-11 pointer-coarse:text-base", FOCUS)}
                   >
-                    <option value="worktree">{tx("独立 worktree", "Isolated worktree")}</option>
-                    <option value="shared">{tx("共享目录 (shared)", "Shared directory")}</option>
+                    <option value="worktree">{tx("独立工作区", "Isolated worktree")}</option>
+                    <option value="shared">{tx("共享目录", "Shared directory")}</option>
                   </select>
                 </label>
                 <label className="space-y-1">
@@ -895,40 +976,49 @@ export function ProjectSpecialistsPanel({ projectId, onOpenDirectChat }: Project
                     onChange={(e) =>
                       setForm((f) => ({ ...f, memory_distill_mode: e.target.value as SpecialistMemoryDistillMode }))
                     }
-                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs", FOCUS)}
+                    className={cn("h-9 w-full rounded-md border border-input bg-background px-2 text-xs pointer-coarse:h-11 pointer-coarse:text-base", FOCUS)}
                   >
-                    <option value="auto">{tx("自动应用 (auto)", "Auto")}</option>
-                    <option value="draft">{tx("草稿审批 (draft)", "Draft")}</option>
-                    <option value="off">{tx("关闭 (off)", "Off")}</option>
+                    <option value="auto">{tx("自动应用", "Auto")}</option>
+                    <option value="draft">{tx("草稿审批", "Draft")}</option>
+                    <option value="off">{tx("关闭", "Off")}</option>
                   </select>
                 </label>
               </div>
 
               <label className="block space-y-1">
-                <span className="block font-medium">{tx("负责路径 (owned_paths)", "Owned paths (one per line)")}</span>
+                <span className="block font-medium">{tx("负责路径（每行一个）", "Owned paths (one per line)")}</span>
                 <textarea
                   rows={2}
                   value={form.owned_paths}
                   onChange={(e) => setForm((f) => ({ ...f, owned_paths: e.target.value }))}
                   placeholder={"web/src/\nlooper/agents/"}
                   spellCheck={false}
-                  className={cn("w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs", FOCUS)}
+                  className={cn("w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs pointer-coarse:text-base", FOCUS)}
                 />
               </label>
 
               <label className="block space-y-1">
-                <span className="block font-medium">{tx("职责契约 (Charter)", "Charter")}</span>
+                <span className="block font-medium">{tx("职责契约", "Charter")}</span>
                 <textarea
                   rows={3}
                   value={form.charter}
                   onChange={(e) => setForm((f) => ({ ...f, charter: e.target.value }))}
                   placeholder={tx("描述该常驻专岗的长期职责与红线…", "Describe long-lived responsibilities and guardrails…")}
-                  className={cn("w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs", FOCUS)}
+                  className={cn("w-full rounded-md border border-input bg-background px-2.5 py-1.5 text-xs pointer-coarse:text-base", FOCUS)}
                 />
               </label>
 
               <div className="flex justify-end gap-2 border-t border-border pt-3">
-                <Button type="button" variant="outline" size="sm" disabled={savingSpec} onClick={() => setModalMode(null)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={savingSpec}
+                  onClick={() => {
+                    setModalMode(null);
+                    setModalError("");
+                  }}
+                >
                   {tx("取消", "Cancel")}
                 </Button>
                 <Button type="submit" size="sm" disabled={savingSpec}>

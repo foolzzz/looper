@@ -2,6 +2,7 @@ import { WorkflowField, useWorkflows } from "@/components/workflows";
 import type { Project, ProjectExecution, ProjectUpdate } from "@/lib/api";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
+import { useLocale } from "@/lib/i18n";
 import { ADVISOR_LIMITS, ROOM_LIMITS } from "@/lib/room";
 
 const SUBAGENT_LIMITS = [
@@ -102,6 +103,7 @@ export function ProjectExecutionFields({
   draft: ExecutionDraft;
   onChange: (draft: ExecutionDraft) => void;
 }) {
+  const { tx } = useLocale();
   const workflows = useWorkflows();
   const set = (field: keyof ProjectExecution) => (e: { target: { value: string } }) =>
     onChange({ ...draft, [field]: e.target.value });
@@ -283,7 +285,7 @@ export function ProjectExecutionFields({
           className="rounded-md border border-border/75 bg-muted/20 px-3 py-2 sm:col-span-2"
         >
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
-            Legacy Planner &amp; Workflow settings (deprecated — read-only compatibility)
+            {tx("历史 Planner 与工作流设置（已下线，兼容只读）", "Legacy Planner & Workflow settings (deprecated — read-only compatibility)")}
           </summary>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">

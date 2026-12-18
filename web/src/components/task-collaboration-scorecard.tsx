@@ -163,7 +163,7 @@ export function TaskCollaborationScorecard({
             </div>
             <div className="mt-0.5 text-[10px] text-muted-foreground tabular-nums">
               {tx(
-                `活跃 ${fmtMs(metrics.active_wall_clock_ms)} · 首席 ${fmtMs(metrics.first_worker_queue_ms)}`,
+                `活跃 ${fmtMs(metrics.active_wall_clock_ms)} · 首派排队 ${fmtMs(metrics.first_worker_queue_ms)}`,
                 `Active ${fmtMs(metrics.active_wall_clock_ms)} · Queue ${fmtMs(metrics.first_worker_queue_ms)}`,
               )}
             </div>

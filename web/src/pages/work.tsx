@@ -1630,6 +1630,7 @@ function WorkPageContent({
               key={`${selection.specialistId}:${selection.projectId ?? ""}`}
               specialistId={selection.specialistId}
               projectId={selection.projectId}
+              leadingControl={listButton}
               onBack={() => openManager("manager")}
             />
           ) : selection.kind === "project" ? (() => {

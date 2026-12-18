@@ -1233,7 +1233,7 @@ function WorkSpecialistsList({
     let live = true;
     setLoading(true);
     setError(null);
-    listSpecialists({ include_global: true }, ctrl.signal)
+    listSpecialists({ scope: "all", status: "active" }, ctrl.signal)
       .then((res) => {
         if (!live || ctrl.signal.aborted) return;
         if (res.unsupported) {

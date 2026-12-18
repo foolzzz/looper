@@ -56,6 +56,7 @@ import { NodeCards } from "@/components/pipeline-node-card";
 import { stepsNeedEvidence, useStepEvidence } from "@/lib/evidence";
 import { PipelineToolbar } from "@/components/pipeline-toolbar";
 import { TaskCollaborationScorecard } from "@/components/task-collaboration-scorecard";
+import { useLocale } from "@/lib/i18n";
 import { GateBadge, TaskGates } from "@/components/task-gates";
 import { TaskWaits, WaitBadge } from "@/components/task-waits";
 import { WAIT_STATES, waitAnchor } from "@/lib/waits";
@@ -2017,6 +2018,7 @@ export function TaskDetailRoute(props: TaskDetailPageProps) {
 }
 
 function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roomFilter, roomRole, onRoomFilter, onBack }: TaskDetailPageProps) {
+  const { tx } = useLocale();
   const chatAvailability = useTaskChatTargets(true, "once");
   const [task, setTask] = useState<TaskDetail | null>(null);
   const taskRuns = useTaskRuns(task);
@@ -2306,7 +2308,9 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
           {task && confirmStartOver && (
             <div className="flex shrink-0 items-center gap-1.5">
               <span className="text-xs text-muted-foreground">
-                {isEmployeeTask && !hasHistoricalSteps ? "Restart from scratch?" : "Delete its steps?"}
+                {isEmployeeTask && !hasHistoricalSteps
+                  ? tx("从头重新开始任务？", "Restart from scratch?")
+                  : "Delete its steps?"}
               </span>
               <button
                 type="button"
@@ -2314,7 +2318,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
                 disabled={restartPending}
                 title={
                   isEmployeeTask && !hasHistoricalSteps
-                    ? "Release active workers and restart this task from its requirement"
+                    ? tx("释放当前席位并按需求重新启动任务", "Release active workers and restart this task from its requirement")
                     : "Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
                 }
                 className="rounded-md px-3 py-1.5 text-xs font-medium bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50 pointer-coarse:-my-2 pointer-coarse:min-h-11"
@@ -2458,7 +2462,10 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
                 data-pipeline-readonly-notice=""
                 className="mx-4 mt-4 rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
               >
-                Read-only historical Pipeline view preserved for steps recorded before autonomous room execution.
+                {tx(
+                  "已保留历史只读 Pipeline 视图，展示自治协作室启用前记录的步骤。",
+                  "Read-only historical Pipeline view preserved for steps recorded before autonomous room execution.",
+                )}
               </div>
             )}
             {(task.holds !== undefined || task.journal?.some(entry => entry.kind === "failure_hold")) && <div className="p-4"><TaskFailureHolds taskId={taskId} holds={task.holds ?? []}

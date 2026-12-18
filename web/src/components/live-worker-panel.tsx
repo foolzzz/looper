@@ -1014,7 +1014,7 @@ export function LiveWorkerPanel({
             </Badge>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <Badge variant="outline" className="text-[11px]">
               {transportLabel}
             </Badge>
@@ -1225,19 +1225,6 @@ export function LiveWorkerPanel({
             <span className="[overflow-wrap:anywhere]">{errorAlert}</span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              data-live-worker-promote=""
-              onClick={() => setPromoteOpen(true)}
-              title={tx("将此席位沉淀为常驻专岗", "Promote this seat to a Resident Specialist")}
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/18 pointer-coarse:h-11",
-                FOCUS,
-              )}
-            >
-              <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{tx("沉淀为常驻专岗", "Promote to Specialist")}</span>
-            </button>
             <button
               type="button"
               onClick={() => void fetchSnapshot(undefined, true)}
@@ -1486,7 +1473,7 @@ export function LiveWorkerPanel({
                     "Sending delivers directly to this seat and resumes its context.",
                   )}
             </span>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 variant="outline"

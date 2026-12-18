@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
+  Brain,
   Cpu,
   GitBranch,
   Globe,
@@ -19,6 +20,7 @@ import { streamChatReply, type ChatDelivery } from "@/lib/api";
 import {
   closeDirectWorkerChat,
   getSpecialist,
+  resolveActiveDirectChatDispatchId,
   sendDirectWorkerChat,
   type DirectChatDirtyConflict,
   type DirectWorkerChatTarget,
@@ -34,6 +36,7 @@ export interface DirectChatMessage {
   id: string;
   role: "operator" | "worker" | "system";
   text: string;
+  thinking?: string;
   delivery?: ChatDelivery;
   streaming?: boolean;
   createdAt: string;
@@ -50,6 +53,8 @@ export interface DirectWorkerChatViewProps {
   initialSpecialist?: WorkerSpecialist | null;
   /** Optional display label when targeting a raw live_worker dispatch without specialist metadata. */
   workerLabel?: string;
+  /** Optional mobile drawer toggle button injected by parent Work shell. */
+  leadingControl?: React.ReactNode;
   onBack?: () => void;
   onSessionClosed?: (dispatchId: string) => void;
   className?: string;
@@ -66,6 +71,7 @@ export function DirectWorkerChatView({
   dispatchId: initialDispatchId,
   initialSpecialist,
   workerLabel,
+  leadingControl,
   onBack,
   onSessionClosed,
   className,
@@ -76,7 +82,10 @@ export function DirectWorkerChatView({
     initialSpecialist?.memory_version ?? null,
   );
   const [activeDispatchId, setActiveDispatchId] = useState<string | null>(
-    initialDispatchId ?? initialSpecialist?.active_dispatch_id ?? null,
+    initialDispatchId
+      ?? initialSpecialist?.active_direct_chat_dispatch_id
+      ?? initialSpecialist?.active_dispatch_id
+      ?? null,
   );
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
   const [loadingSpec, setLoadingSpec] = useState(Boolean(specialistId && !initialSpecialist));
@@ -97,12 +106,63 @@ export function DirectWorkerChatView({
   useEffect(() => {
     setSpecialist(initialSpecialist ?? null);
     setMemoryVersionUsed(initialSpecialist?.memory_version ?? null);
-    setActiveDispatchId(initialDispatchId ?? initialSpecialist?.active_dispatch_id ?? null);
+    setActiveDispatchId(
+      initialDispatchId
+        ?? initialSpecialist?.active_direct_chat_dispatch_id
+        ?? initialSpecialist?.active_dispatch_id
+        ?? null,
+    );
     setDirtyConflict(null);
     setError(null);
     setNotice(null);
     setMessages([]);
   }, [specialistId, initialDispatchId, initialSpecialist]);
+
+  const refreshSpecialistDispatch = useCallback(
+    async (signal?: AbortSignal, showSpinner = false) => {
+      if (!specialistId) {
+        if (showSpinner) setLoadingSpec(false);
+        return;
+      }
+      if (showSpinner) setLoadingSpec(true);
+      try {
+        const res = await getSpecialist(specialistId, signal);
+        if (signal?.aborted) return;
+        if (res === null) {
+          setUnsupported(true);
+        } else {
+          setUnsupported(false);
+          setSpecialist(res.specialist);
+          const resolvedDispatchId = resolveActiveDirectChatDispatchId(
+            res.specialist,
+            res.active_dispatches,
+          );
+          const activeDirectDispatch = res.active_dispatches.find(
+            (d) => d.dispatch_id === resolvedDispatchId,
+          );
+          setMemoryVersionUsed(
+            activeDirectDispatch?.memory_version_used
+              ?? res.memory?.version
+              ?? res.specialist.memory_version
+              ?? null,
+          );
+          if (resolvedDispatchId) {
+            setActiveDispatchId(resolvedDispatchId);
+          }
+          if (activeDirectDispatch?.chat_session_id) {
+            setSessionId((prev) => prev ?? activeDirectDispatch.chat_session_id ?? undefined);
+          } else if (res.specialist.active_direct_chat_session_id) {
+            setSessionId((prev) => prev ?? res.specialist.active_direct_chat_session_id ?? undefined);
+          }
+        }
+      } catch (err) {
+        if (!signal?.aborted && showSpinner) setError(errorText(err));
+      } finally {
+        if (!signal?.aborted && showSpinner) setLoadingSpec(false);
+      }
+    },
+    [specialistId],
+  );
 
   useEffect(() => {
     if (!specialistId) {
@@ -110,33 +170,9 @@ export function DirectWorkerChatView({
       return;
     }
     const ctrl = new AbortController();
-    let alive = true;
-    setLoadingSpec(true);
-    getSpecialist(specialistId, ctrl.signal)
-      .then((res) => {
-        if (!alive || ctrl.signal.aborted) return;
-        if (res === null) {
-          setUnsupported(true);
-        } else {
-          setUnsupported(false);
-          setSpecialist(res.specialist);
-          setMemoryVersionUsed(res.memory?.version ?? res.specialist.memory_version ?? null);
-          if (res.specialist.active_dispatch_id) {
-            setActiveDispatchId((prev) => prev ?? res.specialist.active_dispatch_id ?? null);
-          }
-        }
-      })
-      .catch((err) => {
-        if (alive && !ctrl.signal.aborted) setError(errorText(err));
-      })
-      .finally(() => {
-        if (alive && !ctrl.signal.aborted) setLoadingSpec(false);
-      });
-    return () => {
-      alive = false;
-      ctrl.abort();
-    };
-  }, [specialistId]);
+    void refreshSpecialistDispatch(ctrl.signal, true);
+    return () => ctrl.abort();
+  }, [specialistId, refreshSpecialistDispatch]);
 
   useEffect(() => () => {
     stopStreamRef.current?.();
@@ -183,7 +219,12 @@ export function DirectWorkerChatView({
           delivery,
         });
         if (res.session_id) setSessionId(res.session_id);
-        if (res.dispatch_id) setActiveDispatchId(res.dispatch_id);
+        if (res.dispatch_id) {
+          setActiveDispatchId(res.dispatch_id);
+        } else if (specialistId) {
+          // Wave 2 operator_chat/send returns `{ correlation_id }`; refresh specialist detail to resolve active direct_chat dispatch_id.
+          void refreshSpecialistDispatch(undefined, false);
+        }
         if (typeof res.memory_version_used === "number") {
           setMemoryVersionUsed(res.memory_version_used);
         }
@@ -192,28 +233,72 @@ export function DirectWorkerChatView({
         stopStreamRef.current = streamChatReply(
           res.correlation_id,
           (ev) => {
-            const payload = ev.payload ?? {};
-            const delta =
-              typeof payload.delta === "string"
-                ? payload.delta
-                : typeof payload.text === "string"
-                  ? payload.text
-                  : typeof payload.content === "string"
-                    ? payload.content
+            const payload = (ev.payload ?? {}) as Record<string, unknown>;
+            if (ev.kind === "answer.thinking") {
+              const thinkingDelta =
+                typeof payload.delta === "string"
+                  ? payload.delta
+                  : typeof payload.text === "string"
+                    ? payload.text
                     : "";
+              if (thinkingDelta) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === workerMsgId
+                      ? { ...m, thinking: (m.thinking ?? "") + thinkingDelta, streaming: true }
+                      : m,
+                  ),
+                );
+              }
+              return;
+            }
+            if (ev.kind === "answer.delta") {
+              const textDelta =
+                typeof payload.text === "string"
+                  ? payload.text
+                  : typeof payload.delta === "string"
+                    ? payload.delta
+                    : "";
+              if (textDelta) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === workerMsgId
+                      ? { ...m, text: m.text + textDelta, streaming: true }
+                      : m,
+                  ),
+                );
+              }
+              return;
+            }
             if (ev.kind === "answer.final" || ev.kind === "done" || ev.kind === "final") {
+              const nestedResp =
+                payload.response && typeof payload.response === "object"
+                  ? (payload.response as Record<string, unknown>)
+                  : null;
+              const finalText =
+                typeof payload.text === "string"
+                  ? payload.text
+                  : typeof nestedResp?.message === "string"
+                    ? nestedResp.message
+                    : typeof payload.content === "string"
+                      ? payload.content
+                      : "";
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === workerMsgId
-                    ? { ...m, text: delta || m.text, streaming: false }
+                    ? { ...m, text: finalText || m.text, streaming: false }
                     : m,
                 ),
               );
               setStreaming(false);
+              if (specialistId) void refreshSpecialistDispatch(undefined, false);
               return;
             }
             if (ev.kind === "error") {
-              const errMsg = typeof payload.message === "string" ? payload.message : delta || "Stream error";
+              const errMsg =
+                typeof payload.message === "string" && payload.message
+                  ? payload.message
+                  : tx("流式响应异常", "Stream error");
               setError(errMsg);
               setMessages((prev) =>
                 prev.map((m) => (m.id === workerMsgId ? { ...m, streaming: false } : m)),
@@ -221,21 +306,13 @@ export function DirectWorkerChatView({
               setStreaming(false);
               return;
             }
-            if (delta) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === workerMsgId
-                    ? { ...m, text: m.text + delta, streaming: true }
-                    : m,
-                ),
-              );
-            }
           },
           () => {
             setStreaming(false);
             setMessages((prev) =>
               prev.map((m) => (m.id === workerMsgId ? { ...m, streaming: false } : m)),
             );
+            if (specialistId) void refreshSpecialistDispatch(undefined, false);
           },
         );
       } catch (err) {
@@ -246,7 +323,7 @@ export function DirectWorkerChatView({
         setSending(false);
       }
     },
-    [draft, target, sending, sessionId],
+    [draft, target, sending, sessionId, specialistId, refreshSpecialistDispatch, tx],
   );
 
   const handleCloseSession = async (force: boolean) => {
@@ -296,6 +373,7 @@ export function DirectWorkerChatView({
       <header className="shrink-0 space-y-2 border-b border-border/70 bg-card/60 px-4 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {leadingControl}
             {onBack && (
               <Button
                 type="button"
@@ -444,7 +522,12 @@ export function DirectWorkerChatView({
       {error && (
         <div role="alert" className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive">
           <span>{error}</span>
-          <button type="button" onClick={() => setError(null)} aria-label={tx("关闭错误", "Dismiss error")}>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            aria-label={tx("关闭错误", "Dismiss error")}
+            className={cn("flex h-6 w-6 items-center justify-center rounded hover:bg-destructive/15 pointer-coarse:h-11 pointer-coarse:w-11", FOCUS)}
+          >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -453,7 +536,12 @@ export function DirectWorkerChatView({
       {notice && (
         <div role="status" className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/10 px-4 py-1.5 text-xs text-foreground">
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice(null)} aria-label={tx("关闭提示", "Dismiss notice")}>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            aria-label={tx("关闭提示", "Dismiss notice")}
+            className={cn("flex h-6 w-6 items-center justify-center rounded hover:bg-accent pointer-coarse:h-11 pointer-coarse:w-11", FOCUS)}
+          >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
@@ -507,7 +595,21 @@ export function DirectWorkerChatView({
                   )}
                 </div>
               </div>
-              <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
+              {msg.thinking && (
+                <details
+                  data-direct-chat-thinking=""
+                  className="mb-1.5 rounded border border-border/60 bg-muted/30 px-2 py-1 text-[11px] text-muted-foreground"
+                >
+                  <summary className="inline-flex cursor-pointer items-center gap-1 font-medium hover:text-foreground">
+                    <Brain className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{tx("思考过程", "Thinking")}</span>
+                  </summary>
+                  <p className="mt-1 whitespace-pre-wrap font-mono text-[11px] [overflow-wrap:anywhere]">
+                    {msg.thinking}
+                  </p>
+                </details>
+              )}
+              <p data-direct-chat-body="" className="whitespace-pre-wrap text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
                 {msg.text || (msg.streaming ? tx("正在响应…", "Thinking…") : "")}
               </p>
             </div>

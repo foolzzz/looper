@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2, Sparkles, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,6 +53,19 @@ export function PromoteSpecialistModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && !submitting) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [submitting, onClose]);
+
   const normalizedSlug = slug.trim().toLowerCase();
   const slugValid = /^[a-z0-9][a-z0-9._-]{0,63}$/.test(normalizedSlug);
   const canSubmit =
@@ -103,7 +116,7 @@ export function PromoteSpecialistModal({
         aria-modal="true"
         aria-labelledby="promote-specialist-title"
         data-promote-specialist-modal=""
-        className="w-full max-w-lg rounded-xl border border-border bg-card text-foreground shadow-xl"
+        className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card text-foreground shadow-xl"
       >
         <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
           <div className="flex items-center gap-2">
@@ -136,7 +149,7 @@ export function PromoteSpecialistModal({
 
           <div className="space-y-1.5">
             <span className="block font-medium text-foreground">{tx("作用域", "Scope")}</span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 data-promote-scope="project"
@@ -208,7 +221,7 @@ export function PromoteSpecialistModal({
 
           <label className="block space-y-1">
             <span className="block font-medium text-foreground">
-              {tx("负责路径 (owned_paths，每行一个)", "Owned paths (one per line)")}
+              {tx("负责路径（每行一个）", "Owned paths (one per line)")}
             </span>
             <textarea
               rows={2}
@@ -225,7 +238,7 @@ export function PromoteSpecialistModal({
 
           <label className="block space-y-1">
             <span className="block font-medium text-foreground">
-              {tx("模块记忆蒸馏策略 (memory_mode)", "Module memory distillation mode")}
+              {tx("模块记忆蒸馏策略", "Module memory distillation mode")}
             </span>
             <select
               aria-label={tx("模块记忆蒸馏策略", "Module memory distillation mode")}
@@ -236,14 +249,14 @@ export function PromoteSpecialistModal({
                 FOCUS,
               )}
             >
-              <option value="auto">{tx("自动蒸馏应用 (auto)", "Auto distill & apply (auto)")}</option>
-              <option value="draft">{tx("生成草稿人工审批 (draft)", "Save draft for approval (draft)")}</option>
-              <option value="off">{tx("关闭自动蒸馏 (off)", "Off (manual only)")}</option>
+              <option value="auto">{tx("自动蒸馏并应用", "Auto distill & apply")}</option>
+              <option value="draft">{tx("生成草稿待人工审批", "Save draft for approval")}</option>
+              <option value="off">{tx("关闭自动蒸馏", "Off (manual only)")}</option>
             </select>
           </label>
 
           <label className="block space-y-1">
-            <span className="block font-medium text-foreground">{tx("职责契约 (Charter)", "Role charter")}</span>
+            <span className="block font-medium text-foreground">{tx("职责契约", "Role charter")}</span>
             <textarea
               rows={2}
               value={charter}

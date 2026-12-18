@@ -372,7 +372,7 @@ export function CommandPalette({
           }
         });
 
-      const specialistsTask = listSpecialists({ include_global: true }, ctrl.signal)
+      const specialistsTask = listSpecialists({ scope: "all", status: "active" }, ctrl.signal)
         .then((res) => {
           if (!live || ctrl.signal.aborted) return;
           const next = Array.isArray(res?.specialists) ? res.specialists : [];

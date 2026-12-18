@@ -6,7 +6,7 @@ import {
   type CollaborationModeGroup,
   type CollaborationOverviewMetrics,
 } from "@/lib/specialists-api";
-import { useLocale } from "@/lib/i18n";
+import { useLocale, type Locale } from "@/lib/i18n";
 import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
@@ -24,14 +24,16 @@ function formatRatio(value: number | null | undefined): string {
   return `${value.toFixed(2)}×`;
 }
 
-function formatDurationMs(ms: number | null | undefined): string {
+function formatDurationMs(ms: number | null | undefined, locale: Locale): string {
   if (ms == null || !Number.isFinite(ms)) return "–";
   if (ms < 1000) return `${Math.round(ms)} ms`;
   const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec} s`;
+  if (sec < 60) return locale === "zh" ? `${sec} 秒` : `${sec} s`;
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} min`;
-  return `${Math.floor(min / 60)} h ${min % 60} min`;
+  if (min < 60) return locale === "zh" ? `${min} 分钟` : `${min} min`;
+  const h = Math.floor(min / 60);
+  const rem = min % 60;
+  return locale === "zh" ? `${h} 小时 ${rem} 分钟` : `${h} h ${rem} min`;
 }
 
 function toPercentWidth(value: number | null | undefined, max = 100): number {
@@ -193,7 +195,7 @@ export function CollaborationMetricsSection({
   defaultDays = 7,
   className,
 }: CollaborationMetricsSectionProps) {
-  const { tx } = useLocale();
+  const { locale, tx } = useLocale();
   const [days, setDays] = useState<number>(defaultDays);
   const [data, setData] = useState<CollaborationOverviewMetrics | null>(null);
   const [loading, setLoading] = useState(true);
@@ -257,7 +259,7 @@ export function CollaborationMetricsSection({
               aria-pressed={days === d}
               onClick={() => setDays(d)}
               className={cn(
-                "rounded px-2 py-0.5 text-xs font-medium transition-colors pointer-coarse:min-h-9 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                "rounded px-2 py-0.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 days === d
                   ? "bg-primary/15 text-primary"
                   : "text-muted-foreground hover:text-foreground",
@@ -324,14 +326,14 @@ export function CollaborationMetricsSection({
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
-                    `有效并发度 · @响应 P50 ${formatDurationMs(summary?.mention_to_action_p50_ms)}`,
-                    `ECR · Mention-to-action P50 ${formatDurationMs(summary?.mention_to_action_p50_ms)}`,
+                    `有效并发度 · @响应 P50 ${formatDurationMs(summary?.mention_to_action_p50_ms, locale)}`,
+                    `ECR · Mention-to-action P50 ${formatDurationMs(summary?.mention_to_action_p50_ms, locale)}`,
                   )}
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
-                    `活跃墙钟均耗时 ${formatDurationMs(summary?.avg_active_wall_clock_ms)}`,
-                    `Avg active wall clock ${formatDurationMs(summary?.avg_active_wall_clock_ms)}`,
+                    `活跃墙钟均耗时 ${formatDurationMs(summary?.avg_active_wall_clock_ms, locale)}`,
+                    `Avg active wall clock ${formatDurationMs(summary?.avg_active_wall_clock_ms, locale)}`,
                   )}
                 </p>
               </div>
