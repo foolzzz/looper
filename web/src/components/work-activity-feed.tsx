@@ -1,7 +1,8 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { GitFork } from "lucide-react";
 import { Markdown, type MarkdownArtifactRef } from "@/components/markdown";
+import { VirtualizedFeedList } from "@/components/virtualized-feed";
 import {
   WorkDelegationCapsules,
   extractDelegationCapsules,
@@ -257,78 +258,92 @@ const WORK_STEER_LABELS: Record<SteerState, string> = {
   disconnected: "连接中断，未确认是否回答；没看到回答请重发",
 };
 
-export function WorkMessageRow({
-  message,
-  onFork,
-  onOpenArtifact,
-  messageArtifacts,
-}: {
+export interface WorkMessageRowProps {
   message: WorkPaneMessage;
   onFork?: (message: WorkPaneMessage) => void;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   messageArtifacts?: ArtifactVersion[];
-}) {
-  const known = message.role === "user" || message.role === "assistant";
-  const showFork = Boolean(onFork && known && !message.streaming);
-  const extracted =
-    message.role === "assistant" && !message.streaming
-      ? extractDelegationCapsules(message.content)
-      : null;
-  const assistantBody = extracted ? extracted.prose : message.content;
-  const assistantCapsules = extracted ? extracted.capsules : [];
-  return (
-    <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
-      className={cn("group flex flex-col", message.role === "user" ? "items-end" : "items-start")}>
-      <div className={cn(
-        "min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere]",
-        message.role === "user"
-          ? "max-w-[82%] rounded-2xl bg-muted/70 px-4 py-2.5 text-foreground"
-          : known
-            ? "w-full py-1 text-foreground"
-            : "text-xs text-muted-foreground",
-      )}>
-        {message.role === "assistant" ? (
-          <>
-            {assistantBody && (
-              <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
-                {assistantBody}
-              </Markdown>
-            )}
-            <WorkDelegationCapsules capsules={assistantCapsules} />
-          </>
-        ) : <p className="whitespace-pre-wrap">{message.content}</p>}
-        {message.steerState && (
-          <p role="status" className={cn("mt-1.5 text-xs",
-            message.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground")}>
-            {WORK_STEER_LABELS[message.steerState]}
-          </p>
-        )}
-        {message.outcome === "stopped" && <p className="mt-1.5 text-xs text-muted-foreground">已停止</p>}
-      </div>
-      {showFork && (
-        <div className="mt-1 flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          <button
-            type="button"
-            onClick={() => onFork?.(message)}
-            aria-label="分叉会话"
-            title="从此消息分叉新会话"
-            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <GitFork className="h-3 w-3" aria-hidden="true" />
-            <span>分叉会话</span>
-          </button>
-        </div>
-      )}
-    </div>
-  );
 }
+
+export const WorkMessageRow = memo(
+  function WorkMessageRow({
+    message,
+    onFork,
+    onOpenArtifact,
+    messageArtifacts,
+  }: WorkMessageRowProps) {
+    const known = message.role === "user" || message.role === "assistant";
+    const showFork = Boolean(onFork && known && !message.streaming);
+    const extracted =
+      message.role === "assistant" && !message.streaming
+        ? extractDelegationCapsules(message.content)
+        : null;
+    const assistantBody = extracted ? extracted.prose : message.content;
+    const assistantCapsules = extracted ? extracted.capsules : [];
+    return (
+      <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
+        className={cn("group flex flex-col", message.role === "user" ? "items-end" : "items-start")}>
+        <div className={cn(
+          "min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere]",
+          message.role === "user"
+            ? "max-w-[82%] rounded-2xl bg-muted/70 px-4 py-2.5 text-foreground"
+            : known
+              ? "w-full py-1 text-foreground"
+              : "text-xs text-muted-foreground",
+        )}>
+          {message.role === "assistant" ? (
+            <>
+              {assistantBody && (
+                <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
+                  {assistantBody}
+                </Markdown>
+              )}
+              <WorkDelegationCapsules capsules={assistantCapsules} />
+            </>
+          ) : <p className="whitespace-pre-wrap">{message.content}</p>}
+          {message.steerState && (
+            <p role="status" className={cn("mt-1.5 text-xs",
+              message.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground")}>
+              {WORK_STEER_LABELS[message.steerState]}
+            </p>
+          )}
+          {message.outcome === "stopped" && <p className="mt-1.5 text-xs text-muted-foreground">已停止</p>}
+        </div>
+        {showFork && (
+          <div className="mt-1 flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+            <button
+              type="button"
+              onClick={() => onFork?.(message)}
+              aria-label="分叉会话"
+              title="从此消息分叉新会话"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <GitFork className="h-3 w-3" aria-hidden="true" />
+              <span>分叉会话</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  },
+  (prev, next) =>
+    prev.message.id === next.message.id
+    && prev.message.role === next.message.role
+    && prev.message.content === next.message.content
+    && prev.message.streaming === next.message.streaming
+    && prev.message.outcome === next.message.outcome
+    && prev.message.steerState === next.message.steerState
+    && prev.onFork === next.onFork
+    && prev.onOpenArtifact === next.onOpenArtifact
+    && prev.messageArtifacts === next.messageArtifacts,
+);
 
 /** Work's single time-ordered stream. It shares the page's detail and owns only activity reads. */
 export function WorkSinceAway() {
   return <p role="separator" className="my-3 border-t border-border pt-2 text-center text-xs text-muted-foreground">你离开之后</p>;
 }
 
-export function WorkActivityFeed({ identity, messages, task, onGateChanged, records = [], dividerBefore, onOpenArtifact, artifactsByMessage }: {
+export function WorkActivityFeed({ identity, messages, task, onGateChanged, records = [], dividerBefore, onOpenArtifact, artifactsByMessage, scrollElement = null }: {
   identity: WorkIdentity;
   messages: WorkPaneMessage[];
   task?: TaskDetail;
@@ -337,6 +352,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
   dividerBefore?: string | null;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   artifactsByMessage?: Map<string, ArtifactVersion[]>;
+  scrollElement?: HTMLDivElement | null;
 }) {
   const store = useWorkConversationStore();
   const cacheKey = workConversationKey(identity);
@@ -409,23 +425,26 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
   }, [owner, taskId, active, retry]);
 
   const view = state.owner === owner ? state : { events: [], loading: true, earlier: false, hasMore: false, error: "" };
-  const rows: WorkFeedRow[] = [...new Map(messages.map(message => [message.id, message])).values()]
-    .map(message => ({ source: "message", id: message.id, key: `message:${message.id}`, time: timestamp(message.created_at), message }));
-  for (const activity of view.events) rows.push({ source: "activity", id: activity.seq, key: `activity:${activity.seq}`,
-    time: timestamp(activity.created_at), activity });
-  const merged = new Map<string, WorkFeedRecord>();
-  for (const record of records) {
-    const key = `${record.source}:${record.id}`;
-    const previous = merged.get(key);
-    merged.set(key, { ...previous, ...record, created_at: previous?.created_at ?? record.created_at } as WorkFeedRecord);
-  }
-  for (const [key, record] of merged) rows.push({ ...record, key, time: timestamp(record.created_at) });
-  const gates = shared?.gates?.filter(isGateShown) ?? [];
-  if (gates.length && onGateChanged) rows.push({ source: "gates", id: taskId, key: `gates:${taskId}`,
-    time: Math.max(...gates.map(gate => timestamp(gate.opened_at))) });
-  rows.sort((a, b) => (a.time === b.time ? 0 : a.time < b.time ? -1 : 1)
-    || SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source]
-    || (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const rows = useMemo<WorkFeedRow[]>(() => {
+    const next: WorkFeedRow[] = [...new Map(messages.map(message => [message.id, message])).values()]
+      .map(message => ({ source: "message", id: message.id, key: `message:${message.id}`, time: timestamp(message.created_at), message }));
+    for (const activity of view.events) next.push({ source: "activity", id: activity.seq, key: `activity:${activity.seq}`,
+      time: timestamp(activity.created_at), activity });
+    const merged = new Map<string, WorkFeedRecord>();
+    for (const record of records) {
+      const key = `${record.source}:${record.id}`;
+      const previous = merged.get(key);
+      merged.set(key, { ...previous, ...record, created_at: previous?.created_at ?? record.created_at } as WorkFeedRecord);
+    }
+    for (const [key, record] of merged) next.push({ ...record, key, time: timestamp(record.created_at) });
+    const gates = shared?.gates?.filter(isGateShown) ?? [];
+    if (gates.length && onGateChanged) next.push({ source: "gates", id: taskId, key: `gates:${taskId}`,
+      time: Math.max(...gates.map(gate => timestamp(gate.opened_at))) });
+    next.sort((a, b) => (a.time === b.time ? 0 : a.time < b.time ? -1 : 1)
+      || SOURCE_ORDER[a.source] - SOURCE_ORDER[b.source]
+      || (typeof a.id === "number" && typeof b.id === "number" ? a.id - b.id : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return next;
+  }, [messages, view.events, records, shared?.gates, onGateChanged, taskId]);
 
   const [showAll, setShowAll] = useState(false);
   const phaseKeys = useRef(new Map<number, number>());
@@ -434,7 +453,11 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
     phaseOwner.current = owner;
     phaseKeys.current.clear();
   }
-  const shown = displayFeed(rows, showAll);
+  const shown = useMemo(() => displayFeed(rows, showAll), [rows, showAll]);
+  const getEntryKey = useCallback(
+    (entry: FeedDisplay) => (entry.kind === "phases" ? `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}` : entry.row.key),
+    [],
+  );
   const activityBody = (activity: ActivityEvent, phase: boolean) => (
     <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">
       {activity.kind} · {activity.worker || "系统"} · {formatWhen(activity.created_at)}
@@ -442,6 +465,99 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
       {activity.detail && `\n${activity.detail}`}
     </p>
   );
+
+  const renderEntry = (entry: FeedDisplay) => {
+    if (entry.kind === "phases") {
+      const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
+      return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
+        {dividerBefore === key && <WorkSinceAway />}
+        <details className="rounded-lg border border-border/50 bg-transparent text-xs text-muted-foreground transition-colors hover:bg-accent/45">
+          <summary className="min-h-8 pointer-coarse:min-h-11 cursor-pointer px-3 py-1.5 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
+            {entry.latest.summary || "活动事件"} · {formatWhen(entry.latest.created_at)} · 共 {entry.shown.length} 条
+          </summary>
+          <ul className="space-y-2 border-t border-border py-2">
+            {entry.shown.map(event => <li key={event.seq}>{activityBody(event, true)}</li>)}
+          </ul>
+        </details>
+      </div>;
+    }
+    const row = entry.row;
+    if (row.source === "tool") {
+      const badge = toolSemanticBadge(row.name, row.args, row.result);
+      return <Fragment key={row.key}>
+      {dividerBefore === row.key && <WorkSinceAway />}
+      <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
+        className={cn("shrink-0 rounded-lg border text-xs transition-colors",
+          row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/50 bg-transparent hover:bg-accent/45")}>
+      <summary className={cn("flex min-h-8 pointer-coarse:min-h-11 cursor-pointer flex-wrap items-center gap-2 break-words px-3 py-1.5 focus-visible:ring-2 focus-visible:ring-ring",
+        row.isError && "font-medium text-destructive")}>
+        <span>工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}</span>
+        {badge.tag && (
+          <code className="max-w-[26rem] truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground/85">
+            {badge.tag}
+          </code>
+        )}
+        {badge.stats && (
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{badge.stats}</span>
+        )}
+      </summary>
+      {badge.preview && (
+        <pre className="mx-3 mb-2 max-h-20 overflow-hidden whitespace-pre-wrap rounded bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
+          {badge.preview}
+        </pre>
+      )}
+      <div className="space-y-2 border-t border-border p-3">
+        {row.args !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.args)}</pre>}
+        {row.result !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.result)}</pre>}
+      </div>
+    </details></Fragment>;
+    }
+    const criticalTaskEvent = row.source === "task-event" && isCriticalTaskEvent(row.kind);
+    const destructiveTaskEvent = row.source === "task-event" && DESTRUCTIVE_TASK_EVENT_KINDS.has(row.kind);
+    return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">
+      {dividerBefore === row.key && <WorkSinceAway />}
+      {row.source === "message" ? (
+        <WorkMessageRow
+          message={row.message}
+          onOpenArtifact={onOpenArtifact}
+          messageArtifacts={artifactsByMessage?.get(row.message.id)}
+        />
+      ) : row.source === "task-event" ? criticalTaskEvent ? (
+          <div
+            role={destructiveTaskEvent ? "alert" : "status"}
+            data-critical-event={row.kind}
+            className={cn(
+              "rounded border px-3 py-2 text-xs",
+              destructiveTaskEvent
+                ? "border-destructive/50 bg-destructive/5 text-foreground"
+                : "border-warning/50 bg-warning/5 text-foreground",
+            )}
+          >
+            <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
+            {row.code?.map((command) => (
+              <code key={command} className="mt-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
+            ))}
+          </div>
+        ) : <details className="rounded-lg border border-border/60 bg-card/40 text-xs text-muted-foreground transition-colors hover:bg-accent/50">
+            <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
+            <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
+            {row.code?.map((command) => (
+              <code key={command} className="mx-3 mb-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
+            ))}
+          </details>
+          : row.source === "activity" ? <details open={row.activity.kind === "error" || undefined}
+              className={cn("rounded-lg border text-xs transition-colors",
+                row.activity.kind === "error"
+                  ? "border-destructive/40 bg-destructive/5 text-destructive"
+                  : "border-border/60 bg-card/40 text-muted-foreground hover:bg-accent/50")}>
+              <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
+                {row.activity.summary || "活动事件"} · {formatWhen(row.activity.created_at)}
+              </summary>
+              {activityBody(row.activity, row.activity.kind === "phase")}
+            </details>
+            : null}
+    </div>;
+  };
 
   return (
     <>
@@ -457,98 +573,13 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
       {view.hasMore && <Button variant="outline" disabled={view.loading || view.earlier} onClick={() => earlierRequest.current?.()}>
         {view.earlier ? "正在加载活动…" : "加载更早活动"}
       </Button>}
-      {shown.map(entry => {
-        if (entry.kind === "phases") {
-          const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
-          return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
-            {dividerBefore === key && <WorkSinceAway />}
-            <details className="rounded-lg border border-border/50 bg-transparent text-xs text-muted-foreground transition-colors hover:bg-accent/45">
-              <summary className="min-h-8 pointer-coarse:min-h-11 cursor-pointer px-3 py-1.5 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
-                {entry.latest.summary || "活动事件"} · {formatWhen(entry.latest.created_at)} · 共 {entry.shown.length} 条
-              </summary>
-              <ul className="space-y-2 border-t border-border py-2">
-                {entry.shown.map(event => <li key={event.seq}>{activityBody(event, true)}</li>)}
-              </ul>
-            </details>
-          </div>;
-        }
-        const row = entry.row;
-        if (row.source === "tool") {
-          const badge = toolSemanticBadge(row.name, row.args, row.result);
-          return <Fragment key={row.key}>
-          {dividerBefore === row.key && <WorkSinceAway />}
-          <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
-            className={cn("shrink-0 rounded-lg border text-xs transition-colors",
-              row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/50 bg-transparent hover:bg-accent/45")}>
-          <summary className={cn("flex min-h-8 pointer-coarse:min-h-11 cursor-pointer flex-wrap items-center gap-2 break-words px-3 py-1.5 focus-visible:ring-2 focus-visible:ring-ring",
-            row.isError && "font-medium text-destructive")}>
-            <span>工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}</span>
-            {badge.tag && (
-              <code className="max-w-[26rem] truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground/85">
-                {badge.tag}
-              </code>
-            )}
-            {badge.stats && (
-              <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{badge.stats}</span>
-            )}
-          </summary>
-          {badge.preview && (
-            <pre className="mx-3 mb-2 max-h-20 overflow-hidden whitespace-pre-wrap rounded bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
-              {badge.preview}
-            </pre>
-          )}
-          <div className="space-y-2 border-t border-border p-3">
-            {row.args !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.args)}</pre>}
-            {row.result !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.result)}</pre>}
-          </div>
-        </details></Fragment>;
-        }
-        const criticalTaskEvent = row.source === "task-event" && isCriticalTaskEvent(row.kind);
-        const destructiveTaskEvent = row.source === "task-event" && DESTRUCTIVE_TASK_EVENT_KINDS.has(row.kind);
-        return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">
-          {dividerBefore === row.key && <WorkSinceAway />}
-          {row.source === "message" ? (
-            <WorkMessageRow
-              message={row.message}
-              onOpenArtifact={onOpenArtifact}
-              messageArtifacts={artifactsByMessage?.get(row.message.id)}
-            />
-          ) : row.source === "task-event" ? criticalTaskEvent ? (
-              <div
-                role={destructiveTaskEvent ? "alert" : "status"}
-                data-critical-event={row.kind}
-                className={cn(
-                  "rounded border px-3 py-2 text-xs",
-                  destructiveTaskEvent
-                    ? "border-destructive/50 bg-destructive/5 text-foreground"
-                    : "border-warning/50 bg-warning/5 text-foreground",
-                )}
-              >
-                <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
-                {row.code?.map((command) => (
-                  <code key={command} className="mt-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
-                ))}
-              </div>
-            ) : <details className="rounded-lg border border-border/60 bg-card/40 text-xs text-muted-foreground transition-colors hover:bg-accent/50">
-                <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
-                <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
-                {row.code?.map((command) => (
-                  <code key={command} className="mx-3 mb-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
-                ))}
-              </details>
-              : row.source === "activity" ? <details open={row.activity.kind === "error" || undefined}
-                  className={cn("rounded-lg border text-xs transition-colors",
-                    row.activity.kind === "error"
-                      ? "border-destructive/40 bg-destructive/5 text-destructive"
-                      : "border-border/60 bg-card/40 text-muted-foreground hover:bg-accent/50")}>
-                  <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
-                    {row.activity.summary || "活动事件"} · {formatWhen(row.activity.created_at)}
-                  </summary>
-                  {activityBody(row.activity, row.activity.kind === "phase")}
-                </details>
-                : null}
-        </div>;
-      })}
+      <VirtualizedFeedList
+        items={shown}
+        getKey={getEntryKey}
+        scrollElement={scrollElement}
+        threadKey={cacheKey}
+        renderItem={renderEntry}
+      />
     </>
   );
 }

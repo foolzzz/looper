@@ -1,4 +1,4 @@
-import { createContext, createElement, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, createElement, useCallback, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { ActivityEvent, TaskDetail } from "@/lib/api";
 import type { WorkIdentity, WorkPaneMessage } from "@/components/work-conversation";
 
@@ -20,6 +20,10 @@ interface CachedConversation {
   hasMore: boolean;
   task?: TaskDetail;
 }
+const MAX_CACHED_CONVERSATIONS = 20;
+const MAX_ROW_SIZES_PER_THREAD = 1000;
+const STICK_BOTTOM_THRESHOLD_PX = 4;
+
 const initial = (): ConversationState => ({ version: 1, draft: "", staged: [], history: [],
   view: { anchor: null, top: 0, bottom: true }, left: null });
 export function workConversationKey(identity: WorkIdentity): string {
@@ -41,9 +45,35 @@ function valid(value: ConversationState): boolean {
 export function createWorkConversationStore() {
   const states = new Map<string, ConversationState>();
   const caches = new Map<string, CachedConversation>();
-  const listeners = new Set<() => void>();
+  const rowSizesByKey = new Map<string, Map<string, number>>();
+  const keyListeners = new Map<string, Set<() => void>>();
+  const globalListeners = new Set<() => void>();
   const storageTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let selected = "";
+
+  const notifyKey = (key: string) => {
+    const bucket = keyListeners.get(key);
+    if (bucket) {
+      for (const listener of [...bucket]) listener();
+    }
+    if (globalListeners.size > 0) {
+      for (const listener of [...globalListeners]) listener();
+    }
+  };
+
+  const subscribeKey = (key: string, callback: () => void) => {
+    let bucket = keyListeners.get(key);
+    if (!bucket) {
+      bucket = new Set();
+      keyListeners.set(key, bucket);
+    }
+    bucket.add(callback);
+    return () => {
+      bucket.delete(callback);
+      if (bucket.size === 0) keyListeners.delete(key);
+    };
+  };
+
   const writeStorage = (key: string, value: ConversationState) => {
     // Input history comes from server messages again on reload, like the conversation itself.
     try { sessionStorage.setItem(key, JSON.stringify({ ...value, history: [] })); } catch { /* Memory stays writable. */ }
@@ -74,7 +104,7 @@ export function createWorkConversationStore() {
     states.set(key, value);
     cancelStorageTimer(key);
     writeStorage(key, value);
-    listeners.forEach(listener => listener());
+    notifyKey(key);
   };
   const patchView = (key: string, view: View, options?: { deferStorage?: boolean }) => {
     // Update view in place without notifying listeners so scroll never triggers full React re-renders.
@@ -97,9 +127,41 @@ export function createWorkConversationStore() {
     if (value) { caches.delete(key); caches.set(key, value); }
     return value;
   };
+  const evict = (key: string) => {
+    caches.delete(key);
+    rowSizesByKey.delete(key);
+  };
+  const rowSizes = (key: string): Map<string, number> => {
+    let map = rowSizesByKey.get(key);
+    if (map) {
+      rowSizesByKey.delete(key);
+      rowSizesByKey.set(key, map);
+      return map;
+    }
+    map = new Map<string, number>();
+    rowSizesByKey.set(key, map);
+    while (rowSizesByKey.size > MAX_CACHED_CONVERSATIONS) {
+      const oldest = [...rowSizesByKey.keys()].find(candidate => candidate !== selected && candidate !== key);
+      if (!oldest) break;
+      rowSizesByKey.delete(oldest);
+    }
+    return map;
+  };
+  const rememberRowSize = (key: string, rowKey: string, height: number) => {
+    if (!Number.isFinite(height) || height <= 0) return;
+    const map = rowSizes(key);
+    map.set(rowKey, height);
+    if (map.size > MAX_ROW_SIZES_PER_THREAD) {
+      const first = map.keys().next();
+      if (!first.done) map.delete(first.value);
+    }
+  };
   return {
-    read, patch, patchView, flush, cached,
-    subscribe: (callback: () => void) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
+    read, patch, patchView, flush, cached, evict, rowSizes, rememberRowSize, subscribeKey,
+    subscribe: (callback: () => void) => {
+      globalListeners.add(callback);
+      return () => { globalListeners.delete(callback); };
+    },
     select: (key: string) => { selected = key; },
     cache: (key: string, update: Partial<CachedConversation>) => {
       const value = { messages: [], messagesLoaded: false, activity: [], hasMore: false, ...caches.get(key), ...update };
@@ -116,7 +178,7 @@ export function createWorkConversationStore() {
       value.messages = window.flatMap(item => item.source === "message" ? [{ ...item.row, streaming: false }] : []);
       value.activity = window.flatMap(item => item.source === "activity" ? [item.row] : []);
       caches.delete(key); caches.set(key, value);
-      while (caches.size > 20) {
+      while (caches.size > MAX_CACHED_CONVERSATIONS) {
         const oldest = [...caches.keys()].find(candidate => candidate !== selected);
         if (!oldest) break;
         caches.delete(oldest);
@@ -125,7 +187,7 @@ export function createWorkConversationStore() {
     clear: () => {
       for (const timer of storageTimers.values()) clearTimeout(timer);
       storageTimers.clear();
-      states.clear(); caches.clear(); selected = "";
+      states.clear(); caches.clear(); rowSizesByKey.clear(); selected = "";
     },
   };
 }
@@ -143,7 +205,12 @@ export const useWorkConversationStore = () => useContext(Context);
 export function useWorkConversationState(identity: WorkIdentity) {
   const store = useWorkConversationStore();
   const key = workConversationKey(identity);
-  const value = useSyncExternalStore(store.subscribe, () => store.read(key));
+  const subscribeForKey = useCallback(
+    (onStoreChange: () => void) => store.subscribeKey(key, onStoreChange),
+    [store, key],
+  );
+  const getSnapshot = useCallback(() => store.read(key), [store, key]);
+  const value = useSyncExternalStore(subscribeForKey, getSnapshot);
   return { key, store, value,
     setDraft: (draft: string) => store.patch(key, { draft }),
     setStaged: (staged: string[]) => store.patch(key, { staged: [...staged] }),
@@ -154,8 +221,11 @@ export function useWorkConversationState(identity: WorkIdentity) {
   };
 }
 
-/** Observe row geometry as well as React renders: tools, prepends and hidden panes change layout later. */
-export function useWorkConversationViewport(identity: WorkIdentity, ready: boolean) {
+/**
+ * Source-tracked scroll anchoring without MutationObserver or per-row ResizeObserver layout thrash.
+ * Scrolling up 1 line immediately detaches stick-to-bottom so streaming never hijacks user scroll.
+ */
+export function useWorkConversationViewport(identity: WorkIdentity, ready: boolean, contentSignature?: string) {
   const store = useWorkConversationStore();
   const key = workConversationKey(identity);
   const viewport = useRef<HTMLDivElement>(null);
@@ -164,6 +234,7 @@ export function useWorkConversationViewport(identity: WorkIdentity, ready: boole
   const send = useRef<{ key: string; run: () => void } | null>(null);
   const isReady = useRef(ready);
   isReady.current = ready;
+
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element) return;
@@ -177,77 +248,144 @@ export function useWorkConversationViewport(identity: WorkIdentity, ready: boole
     // Returning readers keep their departure position through cache revalidation,
     // even if that position used to be the bottom. User scrolling or sending resumes following.
     let followBottom = saved.view.anchor === null;
+    let programmaticScroll = false;
     let positionedTop: number | null = null;
     let alive = true;
-    const observed = new Set<HTMLElement>();
+
     const rows = () => [...element.querySelectorAll<HTMLElement>("[data-feed-key]")];
     const visible = () => element.clientHeight > 0;
-    const position = (top: number) => { element.scrollTop = top; positionedTop = element.scrollTop; };
-    const capture = () => {
+    const position = (top: number) => {
+      programmaticScroll = true;
+      element.scrollTop = top;
+      positionedTop = element.scrollTop;
+      queueMicrotask(() => {
+        programmaticScroll = false;
+      });
+    };
+
+    const readDisplayed = (all: HTMLElement[]) => {
+      const last = all.at(-1);
+      if (!last) return;
+      let seq = 0;
+      for (const row of all) {
+        const value = Number(row.dataset.activitySeq) || 0;
+        if (value > seq) seq = value;
+      }
+      const time = Number(last.dataset.rowTime);
+      displayed = { key: last.dataset.feedKey!, seq, time: Number.isFinite(time) && last.dataset.rowTime ? time : null };
+    };
+
+    const capture = (allRows?: HTMLElement[]) => {
       if (!alive || !visible() || !isReady.current || !restored) return;
       const top = element.getBoundingClientRect().top;
-      const anchor = rows().find(row => row.getBoundingClientRect().bottom > top);
-      view = { top: element.scrollTop, bottom: element.scrollHeight - element.scrollTop - element.clientHeight < 24,
-        anchor: anchor ? { key: anchor.dataset.feedKey!, offset: anchor.getBoundingClientRect().top - top } : null };
+      const list = allRows ?? rows();
+      const anchor = list.find(row => row.getBoundingClientRect().bottom > top);
+      const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+      view = {
+        top: element.scrollTop,
+        bottom: gap <= STICK_BOTTOM_THRESHOLD_PX,
+        anchor: anchor ? { key: anchor.dataset.feedKey!, offset: anchor.getBoundingClientRect().top - top } : null,
+      };
     };
-    const update = () => {
-      if (!alive || !visible() || !isReady.current) return;
-      const all = rows();
-      // A task header can arrive before its history, and activity has its own read.
-      // Do not replace a saved anchor with the geometry of that placeholder.
-      if (!restored && view.anchor && !all.some(row => row.dataset.feedKey === view.anchor!.key)
-        && element.querySelector("[data-work-rows-loading]")) return;
-      if (forceBottom || (restored && view.bottom && followBottom)) position(element.scrollHeight);
-      else {
-        const anchor = all.find(row => row.dataset.feedKey === view.anchor?.key);
-        if (anchor && view.anchor) position(element.scrollTop + anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - view.anchor.offset);
-        else if (!restored) position(view.anchor || !view.bottom ? view.top : element.scrollHeight);
-      }
-      restored = true; forceBottom = false;
-      const last = all.at(-1);
-      if (last) {
-        const seq = Math.max(0, ...all.map(row => Number(row.dataset.activitySeq) || 0));
-        const time = Number(last.dataset.rowTime);
-        displayed = { key: last.dataset.feedKey!, seq, time: Number.isFinite(time) && last.dataset.rowTime ? time : null };
-      }
+
+    const updateDivider = (all: HTMLElement[]) => {
       if (left) {
         const index = all.findIndex(row => row.dataset.feedKey === left.key);
         const next = index >= 0 ? all[index + 1] : all.find(row =>
           Number(row.dataset.activitySeq) > left.seq || (left.time !== null && Number(row.dataset.rowTime) > left.time));
         setDivider(previous => previous === (next?.dataset.feedKey ?? null) ? previous : next?.dataset.feedKey ?? null);
-      } else setDivider(previous => previous === null ? previous : null);
-      capture();
-      for (const row of observed) if (!element.contains(row)) { resize?.unobserve(row); observed.delete(row); }
-      for (const row of all) if (!observed.has(row)) { resize?.observe(row); observed.add(row); }
+      } else {
+        setDivider(previous => previous === null ? previous : null);
+      }
     };
+
+    const update = () => {
+      if (!alive || !visible() || !isReady.current) return;
+      // Fast O(1) stick-to-bottom path for active streaming when already restored: avoids getBoundingClientRect loops.
+      if (forceBottom || (restored && view.bottom && followBottom)) {
+        position(element.scrollHeight);
+        view = { top: element.scrollTop, bottom: true, anchor: null };
+        forceBottom = false;
+        const all = rows();
+        readDisplayed(all);
+        if (left) updateDivider(all);
+        return;
+      }
+
+      const all = rows();
+      // A task header can arrive before its history, and activity has its own read.
+      // Do not replace a saved anchor with the geometry of that placeholder.
+      if (!restored && view.anchor && !all.some(row => row.dataset.feedKey === view.anchor!.key)
+        && element.querySelector("[data-work-rows-loading]")) return;
+
+      const anchor = view.anchor ? all.find(row => row.dataset.feedKey === view.anchor!.key) : undefined;
+      if (anchor && view.anchor) {
+        const delta = anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - view.anchor.offset;
+        if (!restored || Math.abs(delta) > 0.5) {
+          position(element.scrollTop + delta);
+        }
+      } else if (!restored) {
+        position(view.anchor || !view.bottom ? view.top : element.scrollHeight);
+      }
+
+      restored = true;
+      forceBottom = false;
+      readDisplayed(all);
+      updateDivider(all);
+      if (followBottom && view.bottom) {
+        view = { top: element.scrollTop, bottom: true, anchor: null };
+      } else {
+        capture(all);
+      }
+    };
+
+    // Observe ONLY the single viewport container (never individual rows or subtree mutations).
     const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
     resize?.observe(element);
-    const mutation = new MutationObserver(update);
-    mutation.observe(element, { childList: true, subtree: true });
+
     const snapshot = () => {
       if (!visible() || !isReady.current || !restored) { store.flush(key); return; }
-      capture(); store.patch(key, { view, ...(displayed ? { left: displayed } : {}) });
+      capture();
+      store.patch(key, { view, ...(displayed ? { left: displayed } : {}) });
     };
     const pagehide = () => snapshot();
+
     const scrolled = () => {
       if (!visible() || !isReady.current || !restored) return;
-      if (element.scrollTop !== positionedTop) followBottom = true;
-      capture(); store.patchView(key, view, { deferStorage: true });
+      if (programmaticScroll && positionedTop !== null && Math.abs(element.scrollTop - positionedTop) <= 1) {
+        programmaticScroll = false;
+        return;
+      }
+      programmaticScroll = false;
+      positionedTop = null;
+      const gap = element.scrollHeight - element.scrollTop - element.clientHeight;
+      followBottom = gap <= STICK_BOTTOM_THRESHOLD_PX;
+      capture();
+      store.patchView(key, view, { deferStorage: true });
     };
+
     element.addEventListener("scroll", scrolled, { passive: true });
     window.addEventListener("pagehide", pagehide);
     adjust.current = update;
     send.current = { key, run: () => { forceBottom = true; followBottom = true; update(); } };
     update();
+
     return () => {
       alive = false;
       // Use the last displayed snapshot; the next selection may already own the DOM.
       if (restored) store.patch(key, { view, ...(displayed ? { left: displayed } : {}) });
       else store.flush(key);
-      resize?.disconnect(); mutation.disconnect(); element.removeEventListener("scroll", scrolled);
-      window.removeEventListener("pagehide", pagehide); adjust.current = null; send.current = null;
+      resize?.disconnect();
+      element.removeEventListener("scroll", scrolled);
+      window.removeEventListener("pagehide", pagehide);
+      adjust.current = null;
+      send.current = null;
     };
   }, [key, store]);
-  useLayoutEffect(() => { if (ready) adjust.current?.(); }, [key, store, ready]);
+
+  useLayoutEffect(() => {
+    if (ready) adjust.current?.();
+  }, [key, store, ready, contentSignature]);
+
   return { viewport, divider, afterSend: () => { if (send.current?.key === key) send.current.run(); } };
 }

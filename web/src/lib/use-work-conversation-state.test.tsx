@@ -57,7 +57,7 @@ it("shows task cache before deferred revalidation, retains failures and drops la
   expect(api.stopChatReply).not.toHaveBeenCalled();
 });
 
-it("gates real Manager cache until scoped ownership, rejects foreign cache and preserves confirmed refresh failures", async () => {
+it("renders cached Manager thread immediately on return, gates send/watch until ownership, evicts foreign cache and preserves refresh failures", async () => {
   let adapter!: ReturnType<typeof useWorkManagerConversation>;
   function Manager() { adapter = useWorkManagerConversation(); return <WorkConversation {...adapter} />; }
   localStorage.setItem("looper-chat-session-id", "thread");
@@ -67,7 +67,11 @@ it("gates real Manager cache until scoped ownership, rejects foreign cache and p
   await mountTask("a"); const pending = deferred<DbChatMessage[]>(); api.fetchChatMessages.mockReturnValue(pending.promise);
   api.watchChat.mockClear(); api.fetchChatTurn.mockClear();
   await act(async () => root.render(<Manager />)); await flush();
-  expect(host.textContent).not.toContain("private Manager"); expect(host.querySelector("textarea")?.disabled).toBe(true);
+  // Stale-while-revalidate: cached messages render immediately with zero loading blank screen.
+  expect(host.textContent).toContain("private Manager");
+  expect(host.textContent).not.toContain("正在确认会话归属");
+  // Send/watch/turn remain gated until silent ownership check finishes.
+  expect(host.querySelector("textarea")?.disabled).toBe(true);
   act(() => adapter.onSend("blocked before ownership"));
   expect(api.watchChat).not.toHaveBeenCalled(); expect(api.fetchChatTurn).not.toHaveBeenCalled();
   await act(async () => pending.resolve([])); expect(host.textContent).toContain("private Manager");
@@ -286,4 +290,174 @@ it("updates view without notifying React listeners and debounces scroll storage 
 
   void layout;
   vi.useRealTimers();
+});
+
+it("isolates per-key store notifications so updates to thread A never re-render subscribers to thread B", async () => {
+  const store = createWorkConversationStore();
+  const rendersA = vi.fn();
+  const rendersB = vi.fn();
+
+  function ThreadObserver({ identity, onRender }: { identity: WorkIdentity; onRender: () => void }) {
+    const conv = useWorkConversationState(identity);
+    onRender();
+    return <div data-draft={conv.value.draft}>{conv.value.draft}</div>;
+  }
+
+  await act(async () => {
+    root.render(
+      <WorkConversationStateProvider store={store}>
+        <ThreadObserver identity={a} onRender={rendersA} />
+        <ThreadObserver identity={b} onRender={rendersB} />
+      </WorkConversationStateProvider>,
+    );
+  });
+
+  rendersA.mockClear();
+  rendersB.mockClear();
+
+  act(() => {
+    store.patch(workConversationKey(a), { draft: "typing in A" });
+  });
+  act(() => {
+    store.patch(workConversationKey(a), { draft: "typing more in A" });
+  });
+
+  expect(rendersA).toHaveBeenCalledTimes(2);
+  expect(rendersB).not.toHaveBeenCalled();
+
+  rendersA.mockClear();
+  rendersB.mockClear();
+
+  act(() => {
+    store.patch(workConversationKey(b), { draft: "typing in B" });
+  });
+
+  expect(rendersB).toHaveBeenCalledTimes(1);
+  expect(rendersA).not.toHaveBeenCalled();
+});
+
+it("detaches stick-to-bottom immediately when user scrolls up 1 line so streaming never hijacks scroll", async () => {
+  geometry();
+  const msgs = ["1", "2", "3", "4", "5"].map((id) => ({
+    id,
+    role: "assistant",
+    content: id,
+    created_at: "2026-01-01T00:00:00Z",
+    streaming: id === "5",
+  }));
+  await act(async () => {
+    root.render(
+      <WorkConversation
+        identity={a}
+        canSend
+        messages={msgs}
+        history="ready"
+        draft=""
+        onDraft={() => {}}
+        staged={[]}
+        onStaged={() => {}}
+        onSend={() => {}}
+      />,
+    );
+  });
+  await flush();
+  const viewport = host.querySelector('[aria-label="对话历史"]') as HTMLElement;
+  expect(viewport.scrollTop).toBe(viewport.scrollHeight);
+
+  // User scrolls up by just 1 line (~20px above bottom: 300 - 120 - 20 = 160).
+  viewport.scrollTop = 160;
+  act(() => { viewport.dispatchEvent(new Event("scroll")); });
+
+  // Streaming appends new content to message 5 and adds message 6 -> scrollTop must NOT jump to bottom.
+  const nextMsgs = [
+    ...msgs.slice(0, 4),
+    { ...msgs[4], content: "5 streaming token delta", streaming: true },
+    { id: "6", role: "assistant", content: "6", created_at: "2026-01-01T00:00:01Z", streaming: true },
+  ];
+  await act(async () => {
+    root.render(
+      <WorkConversation
+        identity={a}
+        canSend
+        messages={nextMsgs}
+        history="ready"
+        draft=""
+        onDraft={() => {}}
+        staged={[]}
+        onStaged={() => {}}
+        onSend={() => {}}
+      />,
+    );
+  });
+  await flush();
+  expect(viewport.scrollTop).toBe(160);
+});
+
+it("virtualizes long conversation feeds (> 40 items) and preserves per-thread measured row sizes across switches", async () => {
+  const store = createWorkConversationStore();
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(640);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    top: 0, bottom: 128, height: 128, left: 0, right: 640, width: 640, x: 0, y: 0, toJSON() {},
+  } as DOMRect);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+
+  const manyMessages = Array.from({ length: 120 }, (_, i) => ({
+    id: `m-${i}`,
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: `Message #${i}`,
+    created_at: `2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+  }));
+
+  await act(async () => {
+    root.render(
+      <WorkConversationStateProvider store={store}>
+        <WorkConversation
+          identity={a}
+          canSend
+          messages={manyMessages}
+          history="ready"
+          draft=""
+          onDraft={() => {}}
+          staged={[]}
+          onStaged={() => {}}
+          onSend={() => {}}
+        />
+      </WorkConversationStateProvider>,
+    );
+  });
+  await flush();
+
+  const virtualContainer = host.querySelector('[data-virtualized="true"]');
+  expect(virtualContainer).not.toBeNull();
+  const renderedRows = host.querySelectorAll("[data-feed-key]");
+  expect(renderedRows.length).toBeGreaterThan(0);
+  expect(renderedRows.length).toBeLessThan(40);
+
+  // Per-thread measured row sizes were recorded in the store for thread A.
+  const sizesA = store.rowSizes(workConversationKey(a));
+  expect(sizesA.size).toBeGreaterThan(0);
+  expect([...sizesA.values()].every((h) => h === 128)).toBe(true);
+
+  // Switch to thread B and back to thread A -> thread A's measured row sizes remain preserved.
+  await act(async () => {
+    root.render(
+      <WorkConversationStateProvider store={store}>
+        <WorkConversation
+          identity={b}
+          canSend
+          messages={[{ id: "b-1", role: "assistant", content: "hi B" }]}
+          history="ready"
+          draft=""
+          onDraft={() => {}}
+          staged={[]}
+          onStaged={() => {}}
+          onSend={() => {}}
+        />
+      </WorkConversationStateProvider>,
+    );
+  });
+  await flush();
+  expect(host.querySelector('[data-virtualized="true"]')).toBeNull();
+  expect(store.rowSizes(workConversationKey(a)).size).toBeGreaterThan(0);
 });

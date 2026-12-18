@@ -11,6 +11,8 @@ import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
+import { useWorkConversationStore } from "@/lib/use-work-conversation-state";
+import { HOVER_PREFETCH_DELAY_MS, NEIGHBOR_PREFETCH_DELAY_MS, prefetchWorkTask } from "@/lib/work-prefetch";
 import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
 import { WorkUserGates } from "@/components/work-user-gates";
@@ -108,6 +110,7 @@ export function WorkList({
   onFind: () => void;
 }) {
   const { locale, tx } = useWorkLocale();
+  const store = useWorkConversationStore();
   const { projects, projectsRoot, error: projectsError } = useProjects();
   const open = useWorkSection<WorkTask>("open", true);
   const [projectFilter, setProjectFilter] = useState(() => workStorage.filters().project);
@@ -130,6 +133,23 @@ export function WorkList({
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
   const lastTaskRefreshRef = useRef(taskRefreshToken);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverCtrlRef = useRef<AbortController | null>(null);
+
+  const cancelHoverPrefetch = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (hoverCtrlRef.current) {
+      hoverCtrlRef.current.abort();
+      hoverCtrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    cancelHoverPrefetch();
+  }, [cancelHoverPrefetch]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -216,6 +236,7 @@ export function WorkList({
   }, [open.ready, ended.ready]);
 
   const saveScroll = () => {
+    cancelHoverPrefetch();
     if (scroller.current && scroller.current.clientHeight > 0 && restored.current) workStorage.setScroll(scroller.current.scrollTop);
   };
 
@@ -246,6 +267,61 @@ export function WorkList({
   };
 
   const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
+
+  const scheduleHoverPrefetch = useCallback((taskId: string) => {
+    if (!taskId || taskId === selectedTaskId) return;
+    cancelHoverPrefetch();
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null;
+      const ctrl = new AbortController();
+      hoverCtrlRef.current = ctrl;
+      void prefetchWorkTask(store, taskId, ctrl.signal);
+    }, HOVER_PREFETCH_DELAY_MS);
+  }, [selectedTaskId, cancelHoverPrefetch, store]);
+
+  const prefetchTaskNow = useCallback((taskId: string) => {
+    if (!taskId || taskId === selectedTaskId) return;
+    cancelHoverPrefetch();
+    void prefetchWorkTask(store, taskId);
+  }, [selectedTaskId, cancelHoverPrefetch, store]);
+
+  // Background low-priority prefetch of adjacent neighbors 500ms after a task is selected.
+  // Never fires during initial mount when no task is selected (e.g. manager view or #gates).
+  const orderedTaskIds = useMemo(() => {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const append = (list: WorkTask[]) => {
+      for (const item of list) {
+        if (!seen.has(item.task_id)) {
+          seen.add(item.task_id);
+          ids.push(item.task_id);
+        }
+      }
+    };
+    append(open.items);
+    append(ended.items);
+    return ids;
+  }, [open.items, ended.items]);
+
+  useEffect(() => {
+    if (selection.kind !== "task" || !selectedTaskId) return;
+    const index = orderedTaskIds.indexOf(selectedTaskId);
+    if (index < 0) return;
+    const neighbors = [orderedTaskIds[index - 1], orderedTaskIds[index + 1]].filter(
+      (id): id is string => Boolean(id && id !== selectedTaskId),
+    );
+    if (neighbors.length === 0) return;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      for (const neighborId of neighbors) {
+        void prefetchWorkTask(store, neighborId, ctrl.signal);
+      }
+    }, NEIGHBOR_PREFETCH_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [selection.kind, selectedTaskId, orderedTaskIds, store]);
   const archivedTaskIds = useMemo(() => new Set(archivedTasks.map((t) => t.task_id)), [archivedTasks]);
   const archivedCountByProject = useMemo(() => {
     const map = new Map<string, number>();
@@ -497,6 +573,9 @@ export function WorkList({
                           onOpenTask(taskId);
                         }}
                         onArchiveTask={handleArchiveTaskById}
+                        onHoverPrefetchStart={scheduleHoverPrefetch}
+                        onHoverPrefetchEnd={cancelHoverPrefetch}
+                        onPrefetchNow={prefetchTaskNow}
                       />
                     )}
                   </div>
@@ -532,6 +611,9 @@ export function WorkList({
             onOpenTask={openTask}
             onArchiveTask={handleArchiveTask}
             onDeleteTask={handleDeleteTask}
+            onHoverPrefetchStart={scheduleHoverPrefetch}
+            onHoverPrefetchEnd={cancelHoverPrefetch}
+            onPrefetchNow={prefetchTaskNow}
           />
           {open.next && <More loading={open.loading} onClick={open.loadMore} label={tx("加载更多", "Load more")} />}
         </WorkCollapsibleSection>
@@ -561,14 +643,21 @@ export function WorkList({
           </div>
           <SectionState section="ended" state={ended} empty={tx("暂无最近完成的任务", "No recently completed tasks")} locale={locale} tx={tx} />
           {ended.items.map((task) => (
-            <WorkTaskLink
+            <div
               key={task.task_id}
-              task={task}
-              current={selection.kind === "task" && selection.taskId === task.task_id}
-              onActivate={() => openTask(task)}
-              onArchive={handleArchiveTask}
-              onDelete={handleDeleteTask}
-            />
+              className="contents"
+              onMouseEnter={() => scheduleHoverPrefetch(task.task_id)}
+              onMouseLeave={cancelHoverPrefetch}
+              onPointerDown={() => prefetchTaskNow(task.task_id)}
+            >
+              <WorkTaskLink
+                task={task}
+                current={selection.kind === "task" && selection.taskId === task.task_id}
+                onActivate={() => openTask(task)}
+                onArchive={handleArchiveTask}
+                onDelete={handleDeleteTask}
+              />
+            </div>
           ))}
           {ended.next && <More loading={ended.loading} onClick={ended.loadMore} label={tx("加载更多", "Load more")} />}
         </WorkCollapsibleSection>
@@ -596,6 +685,9 @@ export function WorkList({
                       href={`#work/task/${encodeURIComponent(task.task_id)}`}
                       aria-current={current ? "page" : undefined}
                       title={title}
+                      onMouseEnter={() => scheduleHoverPrefetch(task.task_id)}
+                      onMouseLeave={cancelHoverPrefetch}
+                      onPointerDown={() => prefetchTaskNow(task.task_id)}
                       onClick={(event) => {
                         if (!isPlainClick(event)) return;
                         event.preventDefault();
@@ -670,6 +762,9 @@ function AttentionGroups({
   onOpenTask,
   onArchiveTask,
   onDeleteTask,
+  onHoverPrefetchStart,
+  onHoverPrefetchEnd,
+  onPrefetchNow,
 }: {
   tasks: WorkTask[];
   paging: boolean;
@@ -685,6 +780,9 @@ function AttentionGroups({
   onOpenTask: (task: WorkTask) => void;
   onArchiveTask: (task: WorkTask) => Promise<void>;
   onDeleteTask: (task: WorkTask) => Promise<void>;
+  onHoverPrefetchStart: (taskId: string) => void;
+  onHoverPrefetchEnd: () => void;
+  onPrefetchNow: (taskId: string) => void;
 }) {
   const needsYou = tasks.filter((task) => workAttention(task) === "needs_you");
   const active = tasks.filter((task) => workAttention(task) === "active");
@@ -699,14 +797,29 @@ function AttentionGroups({
   const showWaiting = waiting.length > 0 || (total !== null && total > 0);
   const showNeedsYou = needsYou.length > 0 || (typeof needsYouTotal === "number" && needsYouTotal > 0);
   const current = (task: WorkTask) => task.task_id === selectedId;
+  const renderTaskRow = (task: WorkTask) => (
+    <div
+      key={task.task_id}
+      className="contents"
+      onMouseEnter={() => onHoverPrefetchStart(task.task_id)}
+      onMouseLeave={onHoverPrefetchEnd}
+      onPointerDown={() => onPrefetchNow(task.task_id)}
+    >
+      <WorkTaskLink
+        task={task}
+        current={current(task)}
+        onActivate={() => onOpenTask(task)}
+        onArchive={onArchiveTask}
+        onDelete={onDeleteTask}
+      />
+    </div>
+  );
   return (
     <>
       {showNeedsYou && (
         <div data-work-group="needs_you">
           <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging, locale)}</h2>
-          {needsYou.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
-          ))}
+          {needsYou.map(renderTaskRow)}
         </div>
       )}
       {active.length > 0 && (
@@ -714,9 +827,7 @@ function AttentionGroups({
           {showNeedsYou && (
             <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{tx("进行中", "In progress")}</h2>
           )}
-          {active.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
-          ))}
+          {active.map(renderTaskRow)}
         </div>
       )}
       {unstarted.length > 0 && (
@@ -732,9 +843,7 @@ function AttentionGroups({
               : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
             <span>{tx(`未启动草稿 · ${unstarted.length}`, `Unstarted drafts · ${unstarted.length}`)}</span>
           </button>
-          {unstartedExpanded && unstarted.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
-          ))}
+          {unstartedExpanded && unstarted.map(renderTaskRow)}
         </div>
       )}
       {showWaiting && (
@@ -750,9 +859,7 @@ function AttentionGroups({
               : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
             <span>{waitingHeading(total, waiting.length, paging, locale)}</span>
           </button>
-          {waitingExpanded && waiting.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
-          ))}
+          {waitingExpanded && waiting.map(renderTaskRow)}
         </div>
       )}
     </>
@@ -856,6 +963,9 @@ function ProjectTaskTree({
   onCountChange,
   onOpenTask,
   onArchiveTask,
+  onHoverPrefetchStart,
+  onHoverPrefetchEnd,
+  onPrefetchNow,
 }: {
   project: Project;
   selectedTaskId: string;
@@ -865,6 +975,9 @@ function ProjectTaskTree({
   onCountChange?: (projectId: string, recentOnly: boolean, total: number) => void;
   onOpenTask: (taskId: string) => void;
   onArchiveTask: (taskId: string) => Promise<void>;
+  onHoverPrefetchStart: (taskId: string) => void;
+  onHoverPrefetchEnd: () => void;
+  onPrefetchNow: (taskId: string) => void;
 }) {
   const { tx } = useWorkLocale();
   const [items, setItems] = useState<TaskInfo[]>([]);
@@ -1005,6 +1118,9 @@ function ProjectTaskTree({
                   href={`#work/task/${encodeURIComponent(task.task_id)}`}
                   aria-current={current ? "page" : undefined}
                   title={title}
+                  onMouseEnter={() => onHoverPrefetchStart(task.task_id)}
+                  onMouseLeave={onHoverPrefetchEnd}
+                  onPointerDown={() => onPrefetchNow(task.task_id)}
                   onClick={(event) => {
                     if (!isPlainClick(event)) return;
                     event.preventDefault();

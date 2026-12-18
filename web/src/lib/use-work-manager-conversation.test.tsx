@@ -78,9 +78,13 @@ describe("Work default Manager", () => {
     expect(host.querySelectorAll('[data-message-id="report"]')).toHaveLength(1);
     expect(host.querySelectorAll('[data-message-id="new"]')).toHaveLength(1);
     await send("hello"); const id = `${api.sendChat.mock.calls[0][2]}:reply`;
-    await event("answer.delta", { text: "partial" }); expect(host.textContent).toContain("partial");
+    await event("answer.delta", { text: "partial" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(host.textContent).toContain("partial");
     act(() => watched()(row(id, "saved final")));
-    await event("answer.delta", { text: "late partial" }); await event("answer.final", { text: "older final", outcome: "answered" });
+    await event("answer.delta", { text: "late partial" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    await event("answer.final", { text: "older final", outcome: "answered" });
     expect(host.querySelectorAll(`[data-message-id="${id}"]`)).toHaveLength(1);
     expect(host.querySelector(`[data-message-id="${id}"]`)?.textContent).toBe("saved final");
   });
@@ -112,14 +116,57 @@ describe("Work default Manager", () => {
     await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent === "重试")!.click()); await flush();
     expect(input().disabled).toBe(false); expect(host.textContent).toContain("还没有对话");
   });
-  it("revalidates ownership when returning to an earlier Manager thread", async () => {
+  it("renders cached Manager thread immediately at 0ms with zero loading blank screen while silently revalidating ownership", async () => {
     api.fetchChatMessages.mockResolvedValueOnce([row("private", "earlier thread")]); await mount();
     await changeThread("session-b");
     const pending = deferred<DbChatMessage[]>(); api.fetchChatMessages.mockReturnValue(pending.promise);
     api.watchChat.mockClear(); await changeThread(SID); await send("blocked");
-    expect(host.textContent).not.toContain("earlier thread"); expect(input().disabled).toBe(true);
+    // Stale-while-revalidate: cached messages stay visible immediately with zero loading spinner.
+    expect(host.textContent).toContain("earlier thread");
+    expect(host.textContent).not.toContain("正在确认会话归属");
+    // Ownership is still verified silently in the background before enabling send/watch.
+    expect(input().disabled).toBe(true);
     expect(api.watchChat).not.toHaveBeenCalled(); expect(api.sendChat).not.toHaveBeenCalled();
-    await act(async () => pending.resolve([])); expect(host.textContent).toContain("earlier thread");
+    await act(async () => pending.resolve([row("fresh", "newer message")]));
+    expect(host.textContent).toContain("earlier thread");
+    expect(host.textContent).toContain("newer message");
+    expect(input().disabled).toBe(false);
+    expect(api.watchChat).toHaveBeenCalledOnce();
+  });
+
+  it("evicts cached Manager thread immediately if background ownership verification rejects as foreign", async () => {
+    api.fetchChatMessages.mockResolvedValueOnce([row("private", "cached secret")]); await mount();
+    await changeThread("session-b");
+    const pending = deferred<DbChatMessage[]>(); api.fetchChatMessages.mockReturnValueOnce(pending.promise).mockReturnValue(new Promise(() => {}));
+    await changeThread(SID);
+    expect(host.textContent).toContain("cached secret");
+    await act(async () => pending.reject(new ForeignConversationError("foreign", "other-manager")));
+    expect(host.textContent).not.toContain("cached secret");
+    expect(host.textContent).toContain("保存的对话属于另一位管家，已新建对话。");
+  });
+
+  it("batches streaming answer.delta tokens per rAF without per-token store.cache sorting", async () => {
+    await mount();
+    await send("stream test");
+    const replyId = `${api.sendChat.mock.calls[0][2]}:reply`;
+
+    // Push 10 deltas in the same frame — none render before rAF fires.
+    for (let i = 0; i < 10; i += 1) {
+      act(() => api.streamChatReply.mock.calls.at(-1)![1]({ kind: "answer.delta", payload: { text: `t${i}-` } }));
+    }
+    expect(host.querySelector(`[data-message-id="${replyId}"]`)?.textContent).toBe("");
+
+    // Single rAF reveals all 10 tokens together.
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(host.querySelector(`[data-message-id="${replyId}"]`)?.textContent).toBe("t0-t1-t2-t3-t4-t5-t6-t7-t8-t9-");
+
+    // Barrier event (answer.final) flushes any unrevealed deltas immediately without waiting for rAF.
+    act(() => {
+      api.streamChatReply.mock.calls.at(-1)![1]({ kind: "answer.delta", payload: { text: "tail" } });
+      api.streamChatReply.mock.calls.at(-1)![1]({ kind: "answer.final", payload: { text: "", outcome: "answered" } });
+    });
+    await flush();
+    expect(host.querySelector(`[data-message-id="${replyId}"]`)?.textContent).toBe("t0-t1-t2-t3-t4-t5-t6-t7-t8-t9-tail");
   });
   it("fails closed for malformed history and unread Stop settings", async () => {
     api.fetchChatMessages.mockResolvedValue({}); api.fetchChatSettings.mockRejectedValue(new Error("offline"));

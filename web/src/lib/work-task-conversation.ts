@@ -37,6 +37,14 @@ import {
   steerFallbackNotice,
   type SteerRollback,
 } from "@/lib/steer";
+import {
+  createStreamRevealScheduler,
+  createTextDelta,
+  createThinkingDelta,
+  mergeChatStreamDeltaBatch,
+  type ChatStreamDeltaBatch,
+  type StreamRevealScheduler,
+} from "@/lib/stream-reveal-scheduler";
 import { errorText } from "@/lib/use-action";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
@@ -642,6 +650,8 @@ export function useWorkTaskConversation({
   const sendRef = useRef<(text: string) => void>(() => {});
   const restoreDraftRef = useRef<(extra?: string[]) => void>(() => {});
   const steersRef = useRef<Set<() => void>>(new Set());
+  const steerUserByReplyRef = useRef<Map<string, string>>(new Map());
+  const revealRef = useRef<StreamRevealScheduler<ChatStreamDeltaBatch> | null>(null);
   const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
     genTask.current = taskId;
@@ -651,6 +661,8 @@ export function useWorkTaskConversation({
     sending.current = false;
     finalSeen.current = false;
     turnStopped.current = false;
+    revealRef.current?.cancel();
+    steerUserByReplyRef.current.clear();
   }
   const reply = useReplyStream(() => ({ id: taskRef.current, threadId: `task-chat:${taskRef.current}` }));
   const replyRef = useRef(reply);
@@ -686,7 +698,75 @@ export function useWorkTaskConversation({
     recoveryRef.current = null;
   };
 
+  const ensureReveal = () => {
+    if (revealRef.current) return revealRef.current;
+    revealRef.current = createStreamRevealScheduler<ChatStreamDeltaBatch>(
+      mergeChatStreamDeltaBatch,
+      (batch) => {
+        const activeTaskId = taskRef.current;
+        setLive((current) => {
+          if (current.taskId !== activeTaskId) return current;
+          let nextThinking = current.thinking;
+          let changed = false;
+          if (batch.thinking) {
+            const updatedThinking = appendThinkingDelta(current.thinking, batch.thinking);
+            if (updatedThinking !== current.thinking) {
+              nextThinking = updatedThinking;
+              changed = true;
+            }
+          }
+          let nextMessages = current.messages;
+          if (batch.textByMessageId.size > 0) {
+            let cloned = false;
+            for (const [replyId, chunk] of batch.textByMessageId) {
+              if (!chunk) continue;
+              const steerUserId = steerUserByReplyRef.current.get(replyId);
+              if (steerUserId) {
+                const userIdx = nextMessages.findIndex(
+                  (m) => m.id === steerUserId && (m.steerState === "queued" || m.steerState === "merging"),
+                );
+                if (userIdx >= 0) {
+                  if (!cloned) { nextMessages = nextMessages.slice(); cloned = true; }
+                  nextMessages[userIdx] = { ...nextMessages[userIdx], steerState: undefined };
+                  changed = true;
+                }
+              }
+              const idx = nextMessages.findIndex((m) => m.id === replyId);
+              if (idx >= 0) {
+                if (!cloned) { nextMessages = nextMessages.slice(); cloned = true; }
+                nextMessages[idx] = {
+                  ...nextMessages[idx],
+                  content: nextMessages[idx].content + chunk,
+                  ...(steerUserId ? { streaming: true } : {}),
+                };
+                changed = true;
+              } else if (steerUserId) {
+                if (!cloned) { nextMessages = nextMessages.slice(); cloned = true; }
+                nextMessages.push({
+                  id: replyId,
+                  role: "assistant",
+                  content: chunk,
+                  created_at: new Date().toISOString(),
+                  streaming: true,
+                });
+                changed = true;
+              }
+            }
+          }
+          if (!changed) return current;
+          return { ...current, thinking: nextThinking, messages: nextMessages };
+        });
+      },
+    );
+    return revealRef.current;
+  };
+
   useEffect(() => () => {
+    revealRef.current?.cancel();
+    steerUserByReplyRef.current.clear();
+    if (liveRef.current.taskId === taskId && liveRef.current.history !== "loading" && liveRef.current.messages.length > 0) {
+      store.cache(cacheKey, { messages: liveRef.current.messages });
+    }
     replyRef.current.cancel();
     for (const cancel of [...steersRef.current]) cancel();
     steersRef.current.clear();
@@ -694,7 +774,7 @@ export function useWorkTaskConversation({
     sending.current = false;
     finalSeen.current = false;
     turnStopped.current = false;
-  }, [taskId]);
+  }, [taskId, store, cacheKey]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -852,10 +932,11 @@ export function useWorkTaskConversation({
 
   useEffect(() => {
     if (live.taskId !== taskId || live.history === "loading") return;
+    if (live.messages.some((message) => message.streaming)) return;
     store.cache(cacheKey, { messages: live.messages });
     const history = historyFrom(live.messages);
     if (history.length) conversation.rememberHistory(history);
-  }, [live, taskId, store, cacheKey]);
+  }, [live.taskId, live.history, live.messages, taskId, store, cacheKey]);
 
   const restoreDraft = (extra: string[] = []) => {
     const list = [...extra, ...stagedRef.current];
@@ -922,6 +1003,7 @@ export function useWorkTaskConversation({
     finalSeen.current = false;
     turnStopped.current = false;
     sending.current = true;
+    revealRef.current?.cancel();
     clearRecovery();
     reply.cancel();
     const id = randomId();
@@ -953,6 +1035,19 @@ export function useWorkTaskConversation({
       isCurrent: still,
       onEvent: (event) => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
+        if (event.kind === "answer.delta") {
+          const chunk = String(event.payload.text ?? "");
+          if (chunk) ensureReveal().push(createTextDelta(assistantId, chunk));
+          return;
+        }
+        if (event.kind === "answer.thinking") {
+          const delta = event.payload.delta ?? event.payload.text;
+          if (typeof delta === "string" && delta.length > 0) {
+            ensureReveal().push(createThinkingDelta(delta));
+          }
+          return;
+        }
+        revealRef.current?.flush();
         if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") {
           turnStopped.current = true;
           sending.current = false;
@@ -992,6 +1087,7 @@ export function useWorkTaskConversation({
       },
       onDone: () => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
+        revealRef.current?.flush();
         if (finalSeen.current || turnStopped.current) {
           clearRecovery();
           sending.current = false;
@@ -1143,6 +1239,7 @@ export function useWorkTaskConversation({
       },
       onError: (error) => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
+        revealRef.current?.cancel();
         sending.current = false;
         setLive((current) => ({
           ...current,
@@ -1172,6 +1269,7 @@ export function useWorkTaskConversation({
     const turn = gen.current;
     const steerId = randomId();
     const replyId = `${steerId}:reply`;
+    steerUserByReplyRef.current.set(replyId, steerId);
     const createdAt = new Date().toISOString();
     const isCurrent = () => turn === gen.current && taskRef.current === taskId;
     setLive((current) => (current.taskId !== taskId ? current : {
@@ -1190,29 +1288,17 @@ export function useWorkTaskConversation({
       text,
       isCurrent,
       onState: (state) => {
+        revealRef.current?.flush();
         setLive((current) => (current.taskId !== taskId ? current : {
           ...current,
           messages: current.messages.map((m) => (m.id === steerId ? { ...m, steerState: state } : m)),
         }));
       },
       onDelta: (chunk) => {
-        setLive((current) => {
-          if (current.taskId !== taskId) return current;
-          const updated = current.messages.map((m) => (
-            m.id === steerId && (m.steerState === "queued" || m.steerState === "merging")
-              ? { ...m, steerState: undefined }
-              : m
-          ));
-          const hasReply = updated.some((m) => m.id === replyId);
-          return {
-            ...current,
-            messages: hasReply
-              ? updated.map((m) => (m.id === replyId ? { ...m, content: m.content + chunk, streaming: true } : m))
-              : [...updated, { id: replyId, role: "assistant", content: chunk, created_at: new Date().toISOString(), streaming: true }],
-          };
-        });
+        if (chunk) ensureReveal().push(createTextDelta(replyId, chunk));
       },
       onFinal: (finalText, outcome, state) => {
+        revealRef.current?.flush();
         setLive((current) => {
           if (current.taskId !== taskId) return current;
           const updated = current.messages.map((m) => (
@@ -1236,6 +1322,8 @@ export function useWorkTaskConversation({
         });
       },
       onStreamEnd: (seenFinal) => {
+        revealRef.current?.flush();
+        steerUserByReplyRef.current.delete(replyId);
         steersRef.current.delete(cancel);
         setLive((current) => {
           if (current.taskId !== taskId) return current;
@@ -1252,6 +1340,8 @@ export function useWorkTaskConversation({
         });
       },
       onError: (error) => {
+        revealRef.current?.flush();
+        steerUserByReplyRef.current.delete(replyId);
         steersRef.current.delete(cancel);
         const stillReplying = liveRef.current.replying;
         const refused = isSteerRefused(error);

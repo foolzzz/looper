@@ -51,7 +51,43 @@ const DISCONNECTED_FALLBACK_POLL_MS = 10_000;
 export const MAX_LIVE_WORKER_EVENTS = 200;
 export const MAX_LIVE_WORKER_EVENT_CHARS = 32_768;
 export const MAX_LIVE_WORKER_ROOM_MESSAGES = 200;
+const MAX_LIVE_WORKER_CACHE_ENTRIES = 32;
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+interface LiveWorkerSwrEntry {
+  detail: LiveWorkerDetail;
+  events: LiveWorkerEvent[];
+  roomMessages: LiveWorkerRoomMessage[];
+}
+
+const liveWorkerSwrCache = new Map<string, LiveWorkerSwrEntry>();
+
+function liveWorkerCacheKey(taskId: string, dispatchId: string): string {
+  return `${taskId}\0${dispatchId}`;
+}
+
+function readLiveWorkerCache(key: string): LiveWorkerSwrEntry | undefined {
+  const entry = liveWorkerSwrCache.get(key);
+  if (entry) {
+    liveWorkerSwrCache.delete(key);
+    liveWorkerSwrCache.set(key, entry);
+  }
+  return entry;
+}
+
+function writeLiveWorkerCache(key: string, entry: LiveWorkerSwrEntry): void {
+  liveWorkerSwrCache.delete(key);
+  liveWorkerSwrCache.set(key, entry);
+  while (liveWorkerSwrCache.size > MAX_LIVE_WORKER_CACHE_ENTRIES) {
+    const oldest = liveWorkerSwrCache.keys().next();
+    if (oldest.done) break;
+    liveWorkerSwrCache.delete(oldest.value);
+  }
+}
+
+export function clearLiveWorkerPanelCache(): void {
+  liveWorkerSwrCache.clear();
+}
 
 function capStreamingText(text: string): string {
   if (text.length <= MAX_LIVE_WORKER_EVENT_CHARS) return text;
@@ -570,10 +606,15 @@ export function LiveWorkerPanel({
   className,
 }: LiveWorkerPanelProps) {
   const { locale, tx } = useWorkLocale();
-  const [detail, setDetail] = useState<LiveWorkerDetail>(worker);
-  const [events, setEvents] = useState<LiveWorkerEvent[]>([]);
-  const [roomMessages, setRoomMessages] = useState<LiveWorkerRoomMessage[]>([]);
-  const [loading, setLoading] = useState(true);
+  const cacheKey = liveWorkerCacheKey(taskId, worker.dispatch_id);
+  const initialCached = readLiveWorkerCache(cacheKey);
+  const [renderedKey, setRenderedKey] = useState(cacheKey);
+  const [detail, setDetail] = useState<LiveWorkerDetail>(() =>
+    initialCached ? { ...initialCached.detail, ...worker, spec: initialCached.detail.spec } : worker,
+  );
+  const [events, setEvents] = useState<LiveWorkerEvent[]>(() => initialCached?.events ?? []);
+  const [roomMessages, setRoomMessages] = useState<LiveWorkerRoomMessage[]>(() => initialCached?.roomMessages ?? []);
+  const [loading, setLoading] = useState(() => !initialCached);
   const [refreshing, setRefreshing] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -582,6 +623,20 @@ export function LiveWorkerPanel({
   const [releasing, setReleasing] = useState(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  if (renderedKey !== cacheKey) {
+    const cached = readLiveWorkerCache(cacheKey);
+    setRenderedKey(cacheKey);
+    setDetailsOpen(false);
+    setDetail(cached ? { ...cached.detail, ...worker, spec: cached.detail.spec } : worker);
+    setEvents(cached?.events ?? []);
+    setRoomMessages(cached?.roomMessages ?? []);
+    setLoading(!cached);
+    setErrorAlert(null);
+    setStatusNotice(null);
+    setUnsupported(false);
+  }
+
   const mountedRef = useRef(true);
   const onWorkerUpdatedRef = useRef(onWorkerUpdated);
   onWorkerUpdatedRef.current = onWorkerUpdated;
@@ -594,17 +649,8 @@ export function LiveWorkerPanel({
   }, []);
 
   useEffect(() => {
-    setDetail(worker);
+    setDetail((prev) => (prev.dispatch_id === worker.dispatch_id ? { ...prev, ...worker, spec: prev.spec } : worker));
   }, [worker]);
-
-  useEffect(() => {
-    setDetailsOpen(false);
-    setEvents([]);
-    setRoomMessages([]);
-    setErrorAlert(null);
-    setStatusNotice(null);
-    setUnsupported(false);
-  }, [worker.dispatch_id]);
 
   const fetchSnapshot = useCallback(
     async (signal?: AbortSignal, isManual = false): Promise<LiveWorkerDetail | null> => {
@@ -621,6 +667,11 @@ export function LiveWorkerPanel({
         setDetail(res.worker);
         setEvents(res.events);
         setRoomMessages(res.room_messages);
+        writeLiveWorkerCache(cacheKey, {
+          detail: res.worker,
+          events: res.events,
+          roomMessages: res.room_messages,
+        });
         setErrorAlert(null);
         setLoading(false);
         onWorkerUpdatedRef.current?.(res.worker);
@@ -634,15 +685,16 @@ export function LiveWorkerPanel({
         if (mountedRef.current && isManual) setRefreshing(false);
       }
     },
-    [worker.dispatch_id],
+    [worker.dispatch_id, cacheKey],
   );
 
   useEffect(() => {
     const ctrl = new AbortController();
-    setLoading(true);
+    const hasCached = Boolean(readLiveWorkerCache(cacheKey));
+    if (!hasCached) setLoading(true);
     void fetchSnapshot(ctrl.signal, false);
     return () => ctrl.abort();
-  }, [worker.dispatch_id, fetchSnapshot]);
+  }, [cacheKey, fetchSnapshot]);
 
   const shouldPoll = detail.state === "starting" || detail.state === "working";
   const shouldPollRef = useRef(shouldPoll);
@@ -695,13 +747,20 @@ export function LiveWorkerPanel({
         if (cancelled) return;
         if (topic === "live_worker.delta") {
           if (data.dispatch_id !== worker.dispatch_id) return;
-          setEvents((prev) => applyLiveWorkerDelta(prev, data as unknown as LiveWorkerDeltaEvent));
+          setEvents((prev) => {
+            const next = applyLiveWorkerDelta(prev, data as unknown as LiveWorkerDeltaEvent);
+            const cached = readLiveWorkerCache(cacheKey);
+            if (cached) writeLiveWorkerCache(cacheKey, { ...cached, events: next });
+            return next;
+          });
           return;
         }
         if (topic === "live_worker.state") {
           if (data.dispatch_id !== worker.dispatch_id) return;
           setDetail((prev) => {
             const next = applyLiveWorkerState(prev, data as unknown as LiveWorkerStateEvent);
+            const cached = readLiveWorkerCache(cacheKey);
+            if (cached) writeLiveWorkerCache(cacheKey, { ...cached, detail: next });
             onWorkerUpdatedRef.current?.(next);
             return next;
           });
@@ -737,9 +796,12 @@ export function LiveWorkerPanel({
                   created_at: typeof ev.ts === "string" ? ev.ts : ev.message?.at ?? new Date().toISOString(),
                 },
               ];
-              return next.length > MAX_LIVE_WORKER_ROOM_MESSAGES
+              const bounded = next.length > MAX_LIVE_WORKER_ROOM_MESSAGES
                 ? next.slice(-MAX_LIVE_WORKER_ROOM_MESSAGES)
                 : next;
+              const cached = readLiveWorkerCache(cacheKey);
+              if (cached) writeLiveWorkerCache(cacheKey, { ...cached, roomMessages: bounded });
+              return bounded;
             });
           }
         }
