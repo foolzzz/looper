@@ -1368,6 +1368,7 @@ async def _run_agent_system_watched(
         await stop_component(container_steward)
         await stop_component(scheduler)
         await stop_component(http_server)
+        projects.set_live_workers(None)
         await stop_component(live_workers, "stop_all")
         await stop_component(fleet)
         await stop_component(supervisor, "stop_all")
@@ -1827,6 +1828,9 @@ async def _run_agent_system_watched(
             from . import managers_api
             from .managers import ManagerFleet
             live_workers = LiveWorkerPool(runtime_root=runtime_root, bus=bus, broadcaster=broadcaster)
+            live_workers.scheduler = scheduler
+            scheduler._live_workers = live_workers
+            projects.set_live_workers(live_workers)
             if ownership is not None:
                 ownership.push_async_callback(live_workers.stop_all)
             platform = Platform(bus=bus, task_router=task_router, worker_pool=worker_pool, manager=None,

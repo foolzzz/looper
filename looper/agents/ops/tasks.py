@@ -554,7 +554,12 @@ async def _start_created(call: Call, task_id: str, created_project: bool, origin
     try:
         if call.mark_task is not None:  # before the start: a mark that cannot be written leaves the task ready
             await call.mark_task(task_id)
-        await start_ready_task(task_id, call.platform.bus, call.manager_address)
+        await start_ready_task(
+            task_id,
+            call.platform.bus,
+            call.manager_address,
+            live_workers=getattr(call.platform, "live_workers", None),
+        )
     except RequestError as exc:
         return f"it could not start now ({exc})"
     except Exception as exc:  # created already: the call answers ok, with the task ready
@@ -626,7 +631,12 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
                                               f"was created and never started{hint}")
         from ..projects import start_ready_task
         try:
-            await start_ready_task(task_id, call.platform.bus, call.manager_address)
+            await start_ready_task(
+                task_id,
+                call.platform.bus,
+                call.manager_address,
+                live_workers=getattr(call.platform, "live_workers", None),
+            )
         except RequestError as exc:
             raise _request_error(exc) from None
         # TaskRouter may not have consumed the start yet; the successful request is enough to stop asking.
@@ -645,6 +655,8 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
             task_id, action, call.platform.bus, call.manager_address, by=by,
             expected_run_no=expected_run_no,
             task_router=getattr(call.platform, "task_router", None),
+            live_workers=getattr(call.platform, "live_workers", None),
+            scheduler=getattr(call.platform, "scheduler", None),
             **({"operator_actor": str(call.confirmation["failure_reset_actor"])} if trusted_reset else {}),
         )
     except RequestError as exc:

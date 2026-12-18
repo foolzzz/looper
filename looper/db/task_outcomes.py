@@ -15,15 +15,26 @@ async def record_outcomes(
     await (pool or get_pool()).execute(
         f"""
         WITH bounds AS (
-            SELECT t.id AS task_id,t.run_no,now() AS ended_at,
+            SELECT t.id AS task_id,t.run_no,t.coordinator_mode,t.first_worker_started_at,now() AS ended_at,
                    (SELECT max(o.ended_at) FROM task_outcomes o
                     WHERE o.task_id=t.id AND o.run_no<t.run_no) AS previous_end,t.created_at
             FROM tasks t WHERE t.id=ANY($1::text[])
         ), runs AS (
-            SELECT b.*,(SELECT min(created_at) FROM llm_records
-                        WHERE task_id=b.task_id AND {RUN_KIND}='planner'
-                        AND created_at>=COALESCE(b.previous_end,b.created_at)
-                        AND created_at<b.ended_at) AS started_at FROM bounds b
+            SELECT b.*,COALESCE(
+                        (SELECT min(created_at) FROM llm_records
+                         WHERE task_id=b.task_id AND {RUN_KIND}='planner'
+                         AND created_at>=COALESCE(b.previous_end,b.created_at)
+                         AND created_at<b.ended_at),
+                        CASE WHEN b.coordinator_mode='employee' THEN
+                            COALESCE(
+                                b.first_worker_started_at,
+                                (SELECT min(created_at) FROM live_worker_dispatches
+                                 WHERE task_id=b.task_id
+                                 AND created_at>=COALESCE(b.previous_end,b.created_at)
+                                 AND created_at<b.ended_at)
+                            )
+                        END
+                    ) AS started_at FROM bounds b
         ), spans AS (
             SELECT *,COALESCE(started_at,previous_end,created_at) AS lower_at FROM runs
         ), step_counts AS (
@@ -38,6 +49,15 @@ async def record_outcomes(
                    count(*) FILTER (WHERE decision='fail') AS failed,
                    count(*) FILTER (WHERE attempts=1 AND first_pass) AS first_pass
             FROM step_counts GROUP BY task_id
+        ), live_steps AS (
+            SELECT d.task_id,
+                   COALESCE(sum(GREATEST(d.turn_count, 0)), 0)::integer AS attempts,
+                   count(*) FILTER (WHERE d.role_kind='work' AND d.last_outcome='succeeded') AS accepted,
+                   count(*) FILTER (WHERE d.role_kind='work' AND (d.last_outcome='failed' OR d.state='failed')) AS failed,
+                   count(*) FILTER (WHERE d.role_kind='work' AND COALESCE(d.first_pass_approved, d.last_outcome='succeeded' AND d.total_fast_fix_rounds=0 AND d.review_rejections=0)) AS first_pass
+            FROM live_worker_dispatches d JOIN spans s ON s.task_id=d.task_id
+            WHERE s.coordinator_mode='employee'
+            GROUP BY d.task_id
         ), costs AS (
             SELECT task_id,
                    COALESCE(sum(cost_usd) FILTER (WHERE NOT {EQUIVALENT}),0) AS provider_priced_usd,
@@ -70,9 +90,10 @@ async def record_outcomes(
             human_wait_ms,steps_accepted,steps_failed,attempts,first_pass_steps,
             provider_priced_usd,equivalent_usd,unpriced_runs)
         SELECT s.task_id,s.run_no,$2,$3,$4,s.started_at,s.ended_at,COALESCE(h.ms,0),
-               COALESCE(p.accepted,0),COALESCE(p.failed,0),COALESCE(p.attempts,0),COALESCE(p.first_pass,0),
+               COALESCE(p.accepted,ls.accepted,0),COALESCE(p.failed,ls.failed,0),
+               COALESCE(p.attempts,ls.attempts,0),COALESCE(p.first_pass,ls.first_pass,0),
                COALESCE(c.provider_priced_usd,0),COALESCE(c.equivalent_usd,0),COALESCE(c.unpriced_runs,0)
-        FROM spans s LEFT JOIN steps p USING(task_id) LEFT JOIN costs c USING(task_id)
-                     LEFT JOIN human h USING(task_id)
+        FROM spans s LEFT JOIN steps p USING(task_id) LEFT JOIN live_steps ls USING(task_id)
+                     LEFT JOIN costs c USING(task_id) LEFT JOIN human h USING(task_id)
         ON CONFLICT (task_id,run_no) DO NOTHING
         """, list(task_ids), outcome, stop_cause, failure_kind)

@@ -43,7 +43,10 @@ _MESSAGE = _object({
     "id": _INT, "from": _STR, "to": {"oneOf": [{"const": room.EVERYONE}, _array(_STR)]},
     "kind": _enum(room.MessageKind), "body": _STR, "reply_to": _INT, "answers_ids": _array(_INT),
     "files": _array(_STR), "commits": _array(_STR), "reason": _enum(room.Reason),
-    "via": {"type": "string", "enum": ["planner_reply", "looper", "consult"]},
+    "via": {"type": "string", "enum": ["planner_reply", "looper", "consult", "operator_direct"]},
+    "thread_id": _INT, "round_no": _INT,
+    "delivery_state": {"type": "string", "enum": ["pending", "steered", "woken", "resumed", "queued", "circuit_broken", "ignored"]},
+    "resolved_by": {"type": ["string", "null"], "enum": ["peer", "coordinator", "operator", "timed_out", None]},
     "at": _STR, "cc_planner": _BOOL, "answered": _BOOL},
     ["id", "from", "to", "kind", "body", "cc_planner", "answered"])
 _CONSULTS = _object({
@@ -122,16 +125,18 @@ async def run(server, operation, arguments, principal, headers):
     try:
         if operation.operation_id == "tasks.room_view":
             pool = server._worker_pool
+            live_workers = getattr(server, "_live_workers", None) or getattr(server, "live_workers", None)
             result = await room.task_view(
                 task_id, runs=pool.room_runs(task_id) if pool is not None else None,
                 kind=arguments.get("kind"), sender=arguments.get("from"),
                 unanswered=arguments.get("unanswered", False), after=arguments.get("after", 0),
-                limit=arguments.get("limit", room.TASK_VIEW_LIMIT))
+                limit=arguments.get("limit", room.TASK_VIEW_LIMIT),
+                live_workers_provider=live_workers.room_members if live_workers is not None else None)
             if result is None:
                 raise OpError(ErrorCode.NOT_FOUND, "task not found")
         elif operation.operation_id == "tasks.room_post":
             room_ops = getattr(server, "_room_ops", None)
-            service = getattr(room_ops, "_room", None) if room_ops is not None else None
+            service = getattr(room_ops, "room", None) if room_ops is not None else None
             if service is None:
                 supervisor = getattr(server, "_supervisor", None)
                 service = room.RoomService(
@@ -141,7 +146,7 @@ async def run(server, operation, arguments, principal, headers):
             result = await service.operator_post(
                 task_id,
                 body=arguments["body"],
-                to=arguments.get("to") or [room.EVERYONE],
+                to=arguments.get("to"),
                 kind=arguments.get("kind") or room.MessageKind.ANNOUNCE.value,
             )
         elif operation.operation_id == "tasks.role_update":

@@ -141,4 +141,5 @@ async def run(server, operation, arguments, principal, headers):
         workspace_mode=arguments.get("workspace_mode"),
         client_id=principal.client_id,
         initiator="operator" if principal.kind == "operator" else "client",
+        live_workers=getattr(server, "_live_workers", None) or getattr(server, "live_workers", None),
     ))

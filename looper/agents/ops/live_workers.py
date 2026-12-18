@@ -91,6 +91,7 @@ async def _task_finish(call: Call) -> dict[str, Any]:
         summary=str(args["summary"]),
         release_workers=bool(args.get("release_workers", True)),
         skip_pending_review=bool(args.get("skip_pending_review", False)),
+        override_consensus=bool(args.get("override_consensus", False)),
     )
 
 
@@ -243,6 +244,10 @@ TOOLS: tuple[Tool, ...] = (
                 "summary": {"type": "string", "minLength": 1, "maxLength": 16000},
                 "release_workers": {"type": "boolean"},
                 "skip_pending_review": {"type": "boolean"},
+                "override_consensus": {
+                    "type": "boolean",
+                    "description": "Explicitly override open room consensus concerns (e.g. after @lead settles a disagreement).",
+                },
             },
         },
         risk=Risk.WRITE,

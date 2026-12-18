@@ -514,5 +514,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         assert row.pop("coordinator_mode") == "planner"
         assert row.pop("coordinator_session_key") is None
         assert row.pop("review_enabled") is None
+        assert row.pop("human_interventions") == 0
+        assert row.pop("first_worker_started_at") is None
         assert _canonical(normalize(row)) == _canonical(frozen["create_row"])
     run_db(check, monkeypatch)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
@@ -19,7 +20,8 @@ import asyncpg
 from .connection import _connection, get_pool
 
 _COLUMNS = ("id, task_id, sender_seat, sender_kind, sender_step, sender_run, via, audience_all, audience, cc_planner, "
-            "kind, reason, reply_to, answers_ids, refs, body, planner_pending, created_at")
+            "kind, reason, reply_to, answers_ids, refs, body, planner_pending, created_at, "
+            "thread_id, round_no, delivery_state, first_action_at, resolved_by, resolved_at")
 
 
 def _message(row: asyncpg.Record) -> dict[str, Any]:
@@ -48,24 +50,134 @@ async def add(task_id: str, *, sender_seat: str, sender_kind: str, kind: str, bo
               audience: Sequence[str] = (), audience_all: bool = False, sender_step: str | None = None,
               sender_run: str | None = None, via: str = "agent", cc_planner: bool = False, reason: str | None = None,
               reply_to: int | None = None, answers_ids: Sequence[int] = (), refs: Sequence[dict[str, Any]] = (),
-              planner_pending: bool = False,
+              planner_pending: bool = False, thread_id: int | None = None, round_no: int = 1,
+              delivery_state: str = "pending", first_action_at: datetime | None = None,
+              resolved_by: str | None = None, resolved_at: datetime | None = None,
+              assign_self_thread: bool = False,
               pool: asyncpg.Pool | asyncpg.Connection | None = None) -> dict[str, Any]:
     """Add one message to ``task_id``'s room; the stored row."""
     pool = pool or get_pool()
     async with task_transaction(task_id, pool=pool) as conn:
         row = await conn.fetchrow(
             f"INSERT INTO room_messages (task_id, sender_seat, sender_kind, sender_step, sender_run, via, audience_all, "
-            f"audience, cc_planner, kind, reason, reply_to, answers_ids, refs, body, planner_pending) "
-            f"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::bigint[], $14::jsonb, $15, $16) "
+            f"audience, cc_planner, kind, reason, reply_to, answers_ids, refs, body, planner_pending, "
+            f"thread_id, round_no, delivery_state, first_action_at, resolved_by, resolved_at) "
+            f"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::bigint[], $14::jsonb, $15, $16, "
+            f"$17, $18, $19, $20, $21, $22) "
             f"RETURNING {_COLUMNS}",
             task_id, sender_seat, sender_kind, sender_step, sender_run, via, audience_all, list(audience), cc_planner,
             kind, reason, reply_to, list(answers_ids), json.dumps(list(refs), ensure_ascii=False), body, planner_pending,
+            thread_id, max(1, int(round_no)), delivery_state, first_action_at, resolved_by, resolved_at,
         )
+        if assign_self_thread and thread_id is None and row is not None:
+            row = await conn.fetchrow(
+                f"UPDATE room_messages SET thread_id = id WHERE task_id = $1 AND id = $2 RETURNING {_COLUMNS}",
+                task_id, row["id"],
+            )
     return _message(row)
 
 
+async def update_delivery(
+    task_id: str,
+    message_id: int,
+    *,
+    delivery_state: str,
+    mark_first_action: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Record delivery outcome and optionally stamp ``first_action_at`` on a room message."""
+    pool = pool or get_pool()
+    if mark_first_action:
+        row = await pool.fetchrow(
+            f"UPDATE room_messages SET delivery_state = $3, first_action_at = COALESCE(first_action_at, now()) "
+            f"WHERE task_id = $1 AND id = $2 RETURNING {_COLUMNS}",
+            task_id, message_id, delivery_state,
+        )
+    else:
+        row = await pool.fetchrow(
+            f"UPDATE room_messages SET delivery_state = $3 WHERE task_id = $1 AND id = $2 RETURNING {_COLUMNS}",
+            task_id, message_id, delivery_state,
+        )
+    return _message(row) if row is not None else None
+
+
+async def resolve_thread(
+    task_id: str,
+    thread_id: int,
+    *,
+    resolved_by: str,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Mark all unresolved messages in ``(task_id, thread_id)`` as resolved by ``resolved_by``."""
+    pool = pool or get_pool()
+    rows = await pool.fetch(
+        "UPDATE room_messages SET resolved_by = $3, resolved_at = COALESCE(resolved_at, now()) "
+        "WHERE task_id = $1 AND (thread_id = $2 OR id = $2) AND resolved_by IS NULL RETURNING id",
+        task_id, thread_id, resolved_by,
+    )
+    return len(rows)
+
+
+async def thread_messages(
+    task_id: str,
+    thread_id: int,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """All messages belonging to ``thread_id`` in ``task_id``, oldest first."""
+    pool = pool or get_pool()
+    rows = await pool.fetch(
+        f"SELECT {_COLUMNS} FROM room_messages WHERE task_id = $1 AND (thread_id = $2 OR id = $2) ORDER BY id ASC",
+        task_id, thread_id,
+    )
+    return [_message(row) for row in rows]
+
+
+async def settle_open_threads_on_complete(
+    task_id: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, int]:
+    """Deterministically settle remaining open peer threads when an employee task completes."""
+    pool = pool or get_pool()
+    counts = {"peer": 0, "timed_out": 0}
+    async with task_transaction(task_id, pool=pool) as conn:
+        rows = await messages(task_id, pool=conn)
+        by_thread: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            tid = int(row.get("thread_id") or row["id"])
+            by_thread.setdefault(tid, []).append(row)
+        for tid, group in by_thread.items():
+            if not any(r.get("resolved_by") is None for r in group):
+                continue
+            if any(
+                r.get("kind") == "escalation"
+                or r.get("delivery_state") == "circuit_broken"
+                or r.get("reason") == "ping_pong_circuit_break"
+                for r in group
+            ):
+                continue
+            peer_msgs = [r for r in group if r.get("sender_kind") in ("work", "review")]
+            if not peer_msgs:
+                continue
+            first_sender = peer_msgs[0]["sender_seat"]
+            has_peer_reply = any(
+                r["sender_seat"] != first_sender and r.get("kind") in ("answer", "interface")
+                for r in peer_msgs[1:]
+            )
+            has_question = any(r.get("kind") == "question" for r in peer_msgs)
+            if has_peer_reply:
+                if await resolve_thread(task_id, tid, resolved_by="peer", pool=conn):
+                    counts["peer"] += 1
+            elif has_question:
+                if await resolve_thread(task_id, tid, resolved_by="timed_out", pool=conn):
+                    counts["timed_out"] += 1
+    return counts
+
+
 async def messages(task_id: str, *, after: int = 0, before: int | None = None, limit: int | None = None,
-                   newest_first: bool = False, pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
+                   newest_first: bool = False,
+                   pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[dict[str, Any]]:
     """``task_id``'s messages with an id above ``after`` (and below ``before``), oldest first unless
     ``newest_first``, at most ``limit``."""
     pool = pool or get_pool()

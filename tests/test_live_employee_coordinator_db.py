@@ -162,7 +162,10 @@ def test_migration_2760_apply_idempotent_and_rollback():
                 "INSERT INTO manager_sessions (manager_id, session_key, kind, channel_id, chat) "
                 "VALUES ('manager', 'task:web:t-check-1', 'task', 'web', 't-check-1')"
             )
-            # Rollback cleanly removes added objects
+            # Rollback cleanly removes added objects (unwind dependent 2770 first when present)
+            from looper.db.migrations import autonomous_room_and_specialists as migration_2770
+
+            await conn.execute(migration_2770.rollback_ddl)
             await conn.execute(migration_2760.rollback_ddl)
             assert not await conn.fetchval("SELECT to_regclass('live_worker_dispatches') IS NOT NULL")
             assert await migration_2760.pending(conn)

@@ -40,6 +40,7 @@ its step's state.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import os
@@ -85,10 +86,40 @@ GIT_TIMEOUT_SEC = 10
 PLANNER = "planner"
 LOOPER = "looper"
 EVERYONE = "all"
+OPERATOR = "operator"
+COORDINATOR_ALIASES = frozenset({"lead", "coordinator"})
 ROOM_ADDRESS = AgentAddress(agent_type="room", agent_id="room")
 # When the repository's object format is unknown. A known repository uses its own length: 4 to 40 hex in
 # SHA-1 (a 64-hex string is not an id there), 4 to 64 hex in SHA-256.
 _COMMIT_UNKNOWN = re.compile(r"[0-9a-fA-F]{4,40}|[0-9a-fA-F]{64}")
+_FENCED_CODE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_INLINE_CODE = re.compile(r"`[^`\n]+`")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._+-])@([A-Za-z0-9][A-Za-z0-9._@-]{0,79})")
+
+
+def _normalize_target_name(raw: str) -> str:
+    """Normalize a room target name: strip leading ``@``, trailing punctuation, and map coordinator aliases."""
+    name = str(raw).strip().lstrip("@").rstrip(".,:;!?)]}")
+    if name.lower() in COORDINATOR_ALIASES:
+        return PLANNER
+    return name
+
+
+def extract_mentions(body: str) -> list[str]:
+    """Extract deduplicated ``@mention`` tokens from ``body``, ignoring code blocks, inline code, and emails."""
+    if not body:
+        return []
+    cleaned = _FENCED_CODE.sub(" ", body)
+    cleaned = _INLINE_CODE.sub(" ", cleaned)
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _MENTION_RE.finditer(cleaned):
+        token = _normalize_target_name(match.group(1))
+        if not token or token in seen:
+            continue
+        seen.add(token)
+        found.append(token)
+    return found
 
 
 class MemberKind(str, Enum):
@@ -96,6 +127,7 @@ class MemberKind(str, Enum):
     WORK = "work"
     REVIEW = "review"
     LOOPER = "looper"
+    OPERATOR = "operator"
 
 
 class MessageKind(str, Enum):
@@ -126,6 +158,7 @@ class Reason(str, Enum):
     """Why Looper wrote a notice or an escalation."""
 
     PING_PONG = "ping_pong"
+    PING_PONG_CIRCUIT_BREAK = "ping_pong_circuit_break"
     CONSULT_FALLBACK = "consult_fallback"  # a question for a seat no run is in went to the Planner
     INTERFACE_CHANGED = "interface_changed"
     ROOM_FULL = "room_full"
@@ -389,31 +422,40 @@ class Target:
 
 
 def check_scope(sender: Seat, kind: MessageKind, *, everyone: bool, targets: Sequence[Target],
-                reply: Mapping[str, Any] | None) -> None:
+                reply: Mapping[str, Any] | None, employee_mode: bool = False) -> None:
     """Refuse (``OpError``) a message ``sender`` may not send: the scope matrix (agent room RFC, section 5.2)."""
     if kind not in POSTABLE:
         raise OpError(ErrorCode.INVALID, f"kind must be one of: {', '.join(k.value for k in POSTABLE)}")
     if kind is MessageKind.ANSWER and (reply is None or reply.get("kind") != MessageKind.QUESTION.value):
         raise OpError(ErrorCode.INVALID, "an answer replies to a question: give reply_to, the question's id")
-    if sender.kind is MemberKind.PLANNER:
+    if sender.kind in (MemberKind.PLANNER, MemberKind.OPERATOR):
         return
     to_review = [t for t in targets if MemberKind.REVIEW in t.kinds]
     if sender.kind is MemberKind.REVIEW:
         if kind not in (MessageKind.QUESTION, MessageKind.ANSWER):
             raise OpError(ErrorCode.FORBIDDEN, "a Reviewer reads the room and asks: kind question (or answer to a "
-                                               "question the Planner put to you)")
+                                               "question put to you)")
         if everyone:
             raise OpError(ErrorCode.FORBIDDEN, "a Reviewer does not post to everyone: ask the seats or roles whose "
                                                "work you need to understand, or the planner")
         if to_review:
             raise OpError(ErrorCode.FORBIDDEN, f"a Reviewer asks Workers or the planner, not Reviewers "
                                                f"({', '.join(t.name for t in to_review)})")
-        if kind is MessageKind.ANSWER and [t.name for t in targets] != [PLANNER]:
+        if kind is MessageKind.ANSWER and not employee_mode and [t.name for t in targets] != [PLANNER]:
             raise OpError(ErrorCode.FORBIDDEN, "a Reviewer may answer only the planner")
         if kind is MessageKind.ANSWER and reply is not None and not addressed(reply, sender):
             raise OpError(ErrorCode.FORBIDDEN, "you may answer only a question put to you")
         return
     for target in to_review:
+        if employee_mode:
+            # Decision 3-A: in employee mode, Reviewer is a Peer Critic — allow bidirectional question/answer with cc_planner.
+            if kind in (MessageKind.QUESTION, MessageKind.ANSWER):
+                continue
+            raise OpError(
+                ErrorCode.FORBIDDEN,
+                f"Workers may only ask questions or answer Reviewer ({target.name}) in employee mode; "
+                "use kind='question' or kind='answer'",
+            )
         # A work seat may only answer the Reviewer's own question to it: Workers do not lobby Reviewers.
         if not (kind is MessageKind.ANSWER and reply is not None and reply["sender_seat"] in target.seats
                 and len(target.seats) == 1 and addressed(reply, sender)):
@@ -465,6 +507,14 @@ def message_view(message: Mapping[str, Any], seat: Seat | None = None) -> dict[s
         view["reason"] = message["reason"]
     if message.get("via") and message["via"] != "agent":
         view["via"] = message["via"]
+    if message.get("thread_id") is not None:
+        view["thread_id"] = int(message["thread_id"])
+    if message.get("round_no") is not None and (message.get("thread_id") is not None or int(message["round_no"]) > 1):
+        view["round_no"] = int(message["round_no"])
+    if message.get("delivery_state") and message["delivery_state"] != "pending":
+        view["delivery_state"] = str(message["delivery_state"])
+    if message.get("resolved_by"):
+        view["resolved_by"] = str(message["resolved_by"])
     if message.get("created_at") is not None:
         view["at"] = message["created_at"].isoformat()
     if seat is not None and addressed(message, seat):
@@ -507,6 +557,32 @@ def ping_pong_rounds(messages: Sequence[Mapping[str, Any]], a: str, b: str) -> i
     return rounds
 
 
+def _pair_alternations(rows: Sequence[Mapping[str, Any]], a: str, b: str) -> int:
+    """Count alternating peer exchanges between ``a`` and ``b`` across ``rows`` (oldest first)."""
+    count = 0
+    last_sender: str | None = None
+    pair = {a, b}
+    for row in rows:
+        sender = str(row.get("sender_seat") or "")
+        if sender not in pair:
+            continue
+        other = b if sender == a else a
+        audience = list(row.get("audience") or ())
+        if not row.get("audience_all") and other not in audience and other.split("@", 1)[0] not in audience:
+            continue
+        if sender != last_sender:
+            count += 1
+            last_sender = sender
+    return count
+
+
+def _since_last_authority(thread_rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Return thread messages after the most recent coordinator/operator intervention."""
+    cut = 0
+    for idx, row in enumerate(thread_rows):
+        if row.get("sender_kind") in (MemberKind.PLANNER.value, MemberKind.OPERATOR.value) or row.get("sender_seat") in (PLANNER, OPERATOR):
+            cut = idx + 1
+    return list(thread_rows[cut:])
 # What the Planner is told of why a question came to it.
 _FALLBACK_WHY = {
     FallbackReason.NOT_STARTED: "its step has not started",
@@ -668,14 +744,87 @@ class RoomService:
             raise OpError(ErrorCode.INVALID, "name each seat or role once")
         return targets
 
+    def _is_known_target(self, context: _Context, sender: Seat, name: str) -> bool:
+        if name == EVERYONE:
+            return True
+        if name == PLANNER:
+            return sender.kind is not MemberKind.PLANNER
+        member = context.member(name)
+        if member is not None:
+            return member.seat != sender.key and member.presence is not Presence.DROPPED
+        roles = context.roles()
+        if name in roles:
+            return any(m.seat != sender.key and m.presence is not Presence.DROPPED for m in roles[name])
+        return False
+
+    def _merge_mentions(
+        self,
+        context: _Context,
+        sender: Seat,
+        explicit_to: Sequence[str] | None,
+        body: str,
+    ) -> list[str]:
+        """Normalize explicit ``to`` (stripping leading ``@`` and mapping coordinator aliases) and merge
+        recognized ``@mentions`` from ``body`` without breaking explicit ``"all"`` validation."""
+        explicit: list[str] = []
+        seen: set[str] = set()
+        for raw in explicit_to or ():
+            raw_str = str(raw).strip()
+            if not raw_str:
+                continue
+            normalized = _normalize_target_name(raw_str)
+            if normalized in seen:
+                # Preserve duplicate explicit names so _targets raises its standard error.
+                explicit.append(normalized)
+                continue
+            seen.add(normalized)
+            explicit.append(normalized)
+        mentions = extract_mentions(body)
+        known_mentions = [m for m in mentions if self._is_known_target(context, sender, m)]
+        if explicit:
+            if EVERYONE in explicit:
+                return explicit
+            merged = list(explicit)
+            for token in known_mentions:
+                if token != EVERYONE and token not in seen:
+                    seen.add(token)
+                    merged.append(token)
+            return merged
+        if known_mentions:
+            if EVERYONE in known_mentions:
+                return [EVERYONE]
+            return known_mentions
+        return []
+
+    async def _find_open_question_for(self, task_id: str, sender: Seat) -> dict[str, Any] | None:
+        """Find the most recent unanswered question addressed to ``sender`` in ``task_id``'s room."""
+        rows = await db_room.messages(task_id)
+        answered = _answered_ids(rows)
+        for row in reversed(rows):
+            if row["kind"] != MessageKind.QUESTION.value or row["id"] in answered:
+                continue
+            if row.get("resolved_by") is not None:
+                continue
+            if addressed(row, sender):
+                return row
+        for row in reversed(rows):
+            if row["kind"] != MessageKind.QUESTION.value or row["id"] in answered:
+                continue
+            if row.get("resolved_by") is not None:
+                continue
+            if row["sender_seat"] != sender.key and row.get("audience_all"):
+                return row
+        return None
+
     async def post(self, task_id: str, sender: Seat, *, kind: str, body: str, to: Sequence[str] | None = None,
                    reply_to: int | None = None, files: Sequence[str] = (), commits: Sequence[str] = (),
-                   mode: RoomInput = RoomInput.PULL
+                   mode: RoomInput = RoomInput.PULL, resolved: bool = False,
                    ) -> dict[str, Any]:
         """Post ``sender``'s message to ``task_id``'s room: checked, stored, then delivered (reminders, the
         Planner's wake, escalations, watches). Raises ``OpError`` for a message it refuses."""
         context = await self._context(task_id)
         limits = context.limits
+        employee_mode = context.task.get("coordinator_mode") == "employee"
         try:
             message_kind = MessageKind(kind)
         except ValueError:
@@ -688,7 +837,12 @@ class RoomService:
             reply = await db_room.get(task_id, int(reply_to))
             if reply is None or not visible(reply, sender):
                 raise OpError(ErrorCode.INVALID, f"no message {reply_to} you can see in this room")
-        names = [str(name) for name in (to or [])]
+        elif message_kind is MessageKind.ANSWER and employee_mode:
+            # Guard against room_messages_answer_replies CHECK when models omit reply_to.
+            reply = await self._find_open_question_for(task_id, sender)
+            if reply is None:
+                message_kind = MessageKind.INFO
+        names = self._merge_mentions(context, sender, to, text)
         if not names and message_kind is MessageKind.ANSWER and reply is not None:
             names = [reply["sender_seat"]]
         if not names:
@@ -699,7 +853,7 @@ class RoomService:
         if LOOPER in names:
             raise OpError(ErrorCode.INVALID, "looper is not a member: it writes notices only")
         targets = [] if everyone else self._targets(context, sender, names)
-        check_scope(sender, message_kind, everyone=everyone, targets=targets, reply=reply)
+        check_scope(sender, message_kind, everyone=everyone, targets=targets, reply=reply, employee_mode=employee_mode)
         refs = await self._refs(sender, files, commits)
         size = _message_chars({"body": text, "refs": refs})
         if size > limits.message_max_chars:
@@ -709,16 +863,121 @@ class RoomService:
         to_planner = not everyone and any(t.name == PLANNER for t in targets)
         cc_planner = sender.kind is MemberKind.REVIEW or any(MemberKind.REVIEW in t.kinds for t in targets)
         stored = None
+        breaker_notice: dict[str, Any] | None = None
+        circuit_broken = False
         async with db_room.task_transaction(task_id) as conn:
             if sender.kind is not MemberKind.PLANNER:
                 await self._check_rates(task_id, sender, everyone, limits, pool=conn)
             if await db_room.count(task_id, pool=conn) < limits.messages_per_task:
+                thread_id: int | None = None
+                round_no = 1
+                delivery_state = "pending"
+                has_prior_escalation = False
+                already_notified_break = False
+                involved_peers: set[str] = {sender.key} if sender.kind in (MemberKind.WORK, MemberKind.REVIEW) else set()
+                target_seats = [seat for t in targets for seat in t.seats if seat != PLANNER]
+                if employee_mode or reply is not None:
+                    existing_rows = await db_room.messages(task_id, pool=conn)
+                else:
+                    existing_rows = []
+                if reply is not None:
+                    thread_id = int(reply.get("thread_id") or reply["id"])
+                elif employee_mode and message_kind is not MessageKind.QUESTION and not everyone and target_seats:
+                    # Inherit the most recent open thread between sender and any target seat for follow-ups.
+                    for row in reversed(existing_rows):
+                        if row.get("resolved_by") is not None:
+                            continue
+                        row_sender = str(row.get("sender_seat") or "")
+                        row_aud = set(row.get("audience") or ())
+                        if (row_sender == sender.key and any(s in row_aud or s.split("@", 1)[0] in row_aud for s in target_seats)) or (
+                            row_sender in target_seats and (sender.key in row_aud or sender.role in row_aud)
+                        ):
+                            thread_id = int(row.get("thread_id") or row["id"])
+                            break
+                if thread_id is not None:
+                    thread_rows = [r for r in existing_rows if int(r.get("thread_id") or r["id"]) == thread_id]
+                    since_reset = _since_last_authority(thread_rows)
+                    peer_since_reset = [r for r in since_reset if r.get("sender_kind") in (MemberKind.WORK.value, MemberKind.REVIEW.value)]
+                    round_no = min(32767, len(peer_since_reset) + 1)
+                    has_prior_escalation = any(
+                        r.get("kind") == MessageKind.ESCALATION.value
+                        or r.get("delivery_state") == "circuit_broken"
+                        or r.get("reason") == Reason.PING_PONG_CIRCUIT_BREAK.value
+                        for r in since_reset
+                    )
+                    already_notified_break = any(
+                        r.get("reason") == Reason.PING_PONG_CIRCUIT_BREAK.value
+                        for r in since_reset
+                    )
+                    involved_peers.update(str(r["sender_seat"]) for r in peer_since_reset)
+                    involved_peers.update(target_seats)
+                    if employee_mode and sender.kind in (MemberKind.WORK, MemberKind.REVIEW) and target_seats and not to_planner:
+                        max_pair_msgs = max(2, int(limits.ping_pong_rounds))
+                        max_rounds = max(1, max_pair_msgs // 2)
+                        synthetic = {
+                            "sender_seat": sender.key,
+                            "sender_kind": sender.kind.value,
+                            "audience": [t.name for t in targets],
+                            "audience_all": everyone,
+                        }
+                        candidate_peers = [*peer_since_reset, synthetic]
+                        pair_tripped = any(
+                            _pair_alternations(candidate_peers, sender.key, other) > max_pair_msgs
+                            for other in target_seats
+                        )
+                        distinct_peers = len({str(r["sender_seat"]) for r in candidate_peers})
+                        total_cap = min(12, max_rounds * max(2, distinct_peers))
+                        ring_tripped = distinct_peers >= 2 and len(candidate_peers) > total_cap
+                        sticky_tripped = any(
+                            r.get("delivery_state") == "circuit_broken"
+                            or r.get("reason") == Reason.PING_PONG_CIRCUIT_BREAK.value
+                            for r in since_reset
+                        )
+                        if pair_tripped or ring_tripped or sticky_tripped:
+                            circuit_broken = True
+                            delivery_state = "circuit_broken"
+                            to_planner = True
                 stored = await db_room.add(
                     task_id, sender_seat=sender.key, sender_kind=sender.kind.value, kind=message_kind.value, body=text,
                     audience=[t.name for t in targets], audience_all=everyone, sender_step=sender.step_id,
                     sender_run=sender.run, cc_planner=cc_planner, reply_to=reply["id"] if reply else None, refs=refs,
-                    planner_pending=to_planner, pool=conn,
+                    planner_pending=to_planner, thread_id=thread_id, round_no=round_no,
+                    delivery_state=delivery_state, assign_self_thread=(thread_id is None), pool=conn,
                 )
+                eff_thread_id = int(stored.get("thread_id") or stored["id"])
+                if circuit_broken and not already_notified_break:
+                    notice_audience = [PLANNER, *sorted(p for p in involved_peers if p not in (PLANNER, LOOPER, OPERATOR))]
+                    breaker_notice = await db_room.add(
+                        task_id,
+                        sender_seat=LOOPER,
+                        sender_kind=MemberKind.LOOPER.value,
+                        kind=MessageKind.NOTICE.value,
+                        body=(
+                            f"Circuit breaker tripped on thread #{eff_thread_id}: peers ({', '.join(sorted(involved_peers))}) "
+                            f"exceeded the autonomous exchange limit ({limits.ping_pong_rounds} messages). "
+                            "Peer wake/steer on this thread is paused until @lead or the operator posts a decision."
+                        ),
+                        audience=notice_audience,
+                        via="looper",
+                        reason=Reason.PING_PONG_CIRCUIT_BREAK.value,
+                        reply_to=stored["id"],
+                        thread_id=eff_thread_id,
+                        round_no=round_no,
+                        delivery_state="circuit_broken",
+                        planner_pending=True,
+                        pool=conn,
+                    )
+                elif sender.kind is MemberKind.PLANNER and thread_id is not None:
+                    await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="coordinator", pool=conn)
+                    stored["resolved_by"] = "coordinator"
+                elif (
+                    not circuit_broken
+                    and not has_prior_escalation
+                    and sender.kind in (MemberKind.WORK, MemberKind.REVIEW)
+                    and (resolved or (message_kind is MessageKind.ANSWER and reply is not None))
+                ):
+                    await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="peer", pool=conn)
+                    stored["resolved_by"] = "peer"
         if stored is None:
             await self._escalate_once(task_id, Reason.ROOM_FULL, f"The task's room holds {limits.messages_per_task} "
                                       "messages (room_messages_per_task): it takes no more. Settle what is open "
@@ -727,7 +986,9 @@ class RoomService:
                                                   "room_messages_per_task); tell what you need in your report, and "
                                                   "the Planner was told")
         self._publish_room_message(task_id, stored)
-        if to_planner:
+        if breaker_notice is not None:
+            self._publish_room_message(task_id, breaker_notice)
+        if to_planner or circuit_broken:
             self._wake_planner(task_id)
         try:
             delivery = await self._deliver(task_id, context, sender, stored, targets, everyone, mode=mode)
@@ -737,7 +998,14 @@ class RoomService:
             logger.warning("task %s: could not deliver room message %s", task_id, stored["id"], exc_info=True)
             delivery = []
         self._wake_inboxes(task_id)
-        return {"id": stored["id"], "delivery": delivery, "unread": await self._unread(task_id, sender)}
+        result: dict[str, Any] = {"id": stored["id"], "delivery": delivery, "unread": await self._unread(task_id, sender)}
+        if stored.get("thread_id") is not None:
+            result["thread_id"] = int(stored["thread_id"])
+        if circuit_broken:
+            result["circuit_broken"] = True
+        if stored.get("resolved_by"):
+            result["resolved_by"] = stored["resolved_by"]
+        return result
 
     async def operator_post(
         self,
@@ -746,9 +1014,10 @@ class RoomService:
         body: str,
         to: Sequence[str] | None = None,
         kind: str = MessageKind.ANNOUNCE.value,
+        reply_to: int | None = None,
     ) -> dict[str, Any]:
         """Post an operator directive directly into ``task_id``'s agent room, reminding online seats and waking the
-        Planner when in scope."""
+        Planner/Coordinator when in scope."""
         context = await self._context(task_id)
         limits = context.limits
         allowed_kinds = (MessageKind.ANNOUNCE, MessageKind.INFO, MessageKind.QUESTION)
@@ -773,7 +1042,8 @@ class RoomService:
                 f"body has {len(text)} characters; this project allows at most "
                 f"{limits.message_max_chars} (room_message_max_chars)",
             )
-        names = [str(name).strip() for name in (to or [EVERYONE]) if str(name).strip()]
+        operator_seat = Seat(OPERATOR, OPERATOR, MemberKind.OPERATOR)
+        names = self._merge_mentions(context, operator_seat, to, text)
         if not names:
             names = [EVERYONE]
         everyone = names == [EVERYONE]
@@ -781,38 +1051,58 @@ class RoomService:
             raise OpError(ErrorCode.INVALID, '"all" goes alone: it already means everyone')
         if LOOPER in names:
             raise OpError(ErrorCode.INVALID, "looper is not a member: it writes notices only")
-        operator_seat = Seat("operator", "operator", MemberKind.LOOPER)
+        reply = await db_room.get(task_id, int(reply_to)) if reply_to is not None else None
         targets = [] if everyone else self._targets(context, operator_seat, names)
         to_planner = everyone or any(t.name == PLANNER for t in targets)
+        thread_id = int(reply.get("thread_id") or reply["id"]) if reply is not None else None
         stored = None
         async with db_room.task_transaction(task_id) as conn:
             if await db_room.count(task_id, pool=conn) < limits.messages_per_task:
                 stored = await db_room.add(
                     task_id,
-                    sender_seat="operator",
-                    sender_kind=MemberKind.LOOPER.value,
+                    sender_seat=OPERATOR,
+                    sender_kind=MemberKind.OPERATOR.value,
                     kind=message_kind.value,
                     body=text,
                     audience=[t.name for t in targets],
                     audience_all=everyone,
-                    via="looper",
+                    via="operator_direct",
                     cc_planner=True,
+                    reply_to=reply["id"] if reply is not None else None,
+                    thread_id=thread_id,
+                    assign_self_thread=(thread_id is None),
                     planner_pending=to_planner,
                     pool=conn,
                 )
+                if thread_id is not None:
+                    await db_room.resolve_thread(task_id, thread_id, resolved_by="operator", pool=conn)
+                    stored["resolved_by"] = "operator"
         if stored is None:
             raise OpError(
                 ErrorCode.RATE_LIMITED,
                 f"this task's room is full ({limits.messages_per_task} messages, room_messages_per_task)",
             )
+        try:
+            from ..db import live_workers as db_live_workers
+            await db_live_workers.increment_human_interventions(task_id)
+        except Exception:
+            logger.debug("could not increment human_interventions for %s", task_id, exc_info=True)
         self._publish_room_message(task_id, stored)
         if to_planner:
             self._wake_planner(task_id)
         try:
             if everyone:
-                online = [m for m in context.members if m.presence is Presence.ONLINE]
-                for member in online:
-                    await self._remind(task_id, member)
+                reached = [m for m in context.members if m.seat != OPERATOR]
+                if self.live_worker_pool is not None and hasattr(self.live_worker_pool, "deliver_room_message"):
+                    for member in reached:
+                        state = await self._deliver_live_seat(task_id, member, stored)
+                        if state is None and member.presence is Presence.ONLINE:
+                            await self._remind(task_id, member)
+                else:
+                    for member in reached:
+                        if member.presence is Presence.ONLINE:
+                            await self._remind(task_id, member)
+                online = [m for m in reached if m.presence is Presence.ONLINE]
                 delivery = [{"to": EVERYONE, "online": [m.seat for m in online]}]
             else:
                 delivery = await self._deliver(
@@ -853,32 +1143,96 @@ class RoomService:
             raise OpError(ErrorCode.RATE_LIMITED, f"this run posted to everyone {limits.broadcasts_per_run} times "
                                                   "(room_broadcasts_per_run): name the seats or roles who need it")
 
+    async def _deliver_live_seat(self, task_id: str, member: Member, message: Mapping[str, Any]) -> str | None:
+        """Deliver an inline room message to a Live Worker seat if ``live_worker_pool`` owns it.
+
+        Returns the resulting ``delivery_state`` (``steered``/``woken``/``resumed``/``queued``/``ignored``)
+        or ``None`` when ``member`` is not managed by ``live_worker_pool``.
+        """
+        pool = self.live_worker_pool
+        if pool is None or not hasattr(pool, "deliver_room_message"):
+            return None
+        res = pool.deliver_room_message(task_id, member.seat, message)
+        if inspect.isawaitable(res):
+            res = await res
+        if not isinstance(res, str) or not res:
+            return None
+        return res
+
     async def _deliver(self, task_id: str, context: _Context, sender: Seat, message: Mapping[str, Any],
                        targets: Sequence[Target], everyone: bool, *, mode: RoomInput = RoomInput.PULL
                        ) -> list[dict[str, Any]]:
-        """Remind the online seats a message is for (an interface post: everyone online), and give a question for
-        seats no run is in to the Planner; what happened, per name."""
+        """Remind/deliver to seats a message is for, and give a question for non-live offline seats to the Planner."""
+        if message.get("delivery_state") == "circuit_broken":
+            return [{"to": t.name, "state": "circuit_broken"} for t in targets]
         interface = message["kind"] == MessageKind.INTERFACE.value
+        employee_mode = (getattr(context, "task", None) or {}).get("coordinator_mode") == "employee"
+        has_inline_live = (
+            self.live_worker_pool is not None and hasattr(self.live_worker_pool, "deliver_room_message")
+        )
         if everyone:
             reached = [m for m in context.members if m.seat != sender.key]
             delivery = [{"to": EVERYONE, "online": [m.seat for m in reached if m.presence is Presence.ONLINE]}]
-            if interface:
+            if interface or (employee_mode and has_inline_live):
+                live_states: list[str] = []
                 for member in reached:
-                    await self._remind(task_id, member)
+                    live_state = await self._deliver_live_seat(task_id, member, message) if has_inline_live else None
+                    if live_state is not None:
+                        live_states.append(live_state)
+                    elif interface:
+                        await self._remind(task_id, member)
+                if live_states:
+                    best = next(
+                        (s for s in ("steered", "woken", "resumed", "queued", "ignored") if s in live_states),
+                        live_states[0],
+                    )
+                    with contextlib.suppress(Exception):
+                        await db_room.update_delivery(
+                            task_id,
+                            int(message["id"]),
+                            delivery_state=best,
+                            mark_first_action=best in ("steered", "woken", "resumed"),
+                        )
+                    delivery[0]["delivery_state"] = best
             return delivery
         delivery: list[dict[str, Any]] = []
+        recorded_states: list[str] = []
+        any_ignored = False
         for target in targets:
             if target.name == PLANNER:
                 delivery.append({"to": PLANNER, "state": "the Planner reads it in its next room turn"})
                 continue
             seats = [m for m in context.members if m.seat in target.seats]
-            live = [m for m in seats if m.presence in (Presence.ONLINE, Presence.WAITING)]
+            live_handled: dict[str, str] = {}
+            non_live_seats: list[Member] = []
+            for member in seats:
+                live_state = await self._deliver_live_seat(task_id, member, message) if has_inline_live else None
+                if live_state is not None:
+                    live_handled[member.seat] = live_state
+                    recorded_states.append(live_state)
+                    if live_state == "ignored":
+                        any_ignored = True
+                else:
+                    non_live_seats.append(member)
+            live = [m for m in non_live_seats if m.presence in (Presence.ONLINE, Presence.WAITING)]
             for member in live:
                 await self._remind(task_id, member)
-            entry: dict[str, Any] = {"to": target.name,
-                                     "seats": [{"seat": m.seat, "presence": m.presence.value} for m in seats]}
-            if message["kind"] == MessageKind.QUESTION.value and not live:
-                reason = await self._consult(task_id, seats, message)
+            entry: dict[str, Any] = {
+                "to": target.name,
+                "seats": [
+                    {
+                        "seat": m.seat,
+                        "presence": m.presence.value,
+                        **({"delivery_state": live_handled[m.seat]} if m.seat in live_handled else {}),
+                    }
+                    for m in seats
+                ],
+            }
+            if live_handled and not non_live_seats:
+                states = list(live_handled.values())
+                entry["state"] = states[0] if len(set(states)) == 1 else "mixed"
+            elif message["kind"] == MessageKind.QUESTION.value and not live and non_live_seats:
+                reason = await self._consult(task_id, non_live_seats, message)
                 if reason is None:
                     answer = ("comes to your inbox" if mode is RoomInput.PULL else "will be delivered to your run")
                     entry["state"] = ("no run is in it now: Looper asks its last session, read only; the answer "
@@ -890,11 +1244,25 @@ class RoomService:
                 else:
                     await self.give_to_planner(task_id, message, target.name, reason, _FALLBACK_WHY[reason])
                     entry["state"] = f"no run is in it now ({reason.value}): the Planner was given your question"
-            elif not live:
+            elif not live and not live_handled:
                 entry["state"] = "no run is in it now: its next run reads it"
             else:
                 entry["state"] = "in its inbox"
             delivery.append(entry)
+        if recorded_states:
+            best = next(
+                (s for s in ("steered", "woken", "resumed", "queued", "ignored") if s in recorded_states),
+                recorded_states[0],
+            )
+            with contextlib.suppress(Exception):
+                await db_room.update_delivery(
+                    task_id,
+                    int(message["id"]),
+                    delivery_state=best,
+                    mark_first_action=best in ("steered", "woken", "resumed"),
+                )
+        if any_ignored:
+            self._wake_planner(task_id)
         return delivery
 
     async def _consult(self, task_id: str, seats: Sequence[Member], message: Mapping[str, Any]
@@ -1010,8 +1378,13 @@ class RoomService:
                     continue
                 await self._fire(task_id, context, watch, f"{sender.key} posted {kind} message {message['id']}: "
                                                           f"{_line(message['body'], 200)}")
-        if len(targets) == 1 and len(targets[0].seats) == 1 and targets[0].name != PLANNER \
-                and sender.kind is not MemberKind.PLANNER:
+        if (
+            (getattr(context, "task", None) or {}).get("coordinator_mode") != "employee"
+            and len(targets) == 1
+            and len(targets[0].seats) == 1
+            and targets[0].name != PLANNER
+            and sender.kind is not MemberKind.PLANNER
+        ):
             other = targets[0].seats[0]
             rounds = ping_pong_rounds(await db_room.messages(task_id, after=max(0, message["id"] - 500)),
                                       sender.key, other)
@@ -1735,7 +2108,8 @@ TASK_VIEW_LIMIT = 500
 
 async def task_view(task_id: str, *, runs: Mapping[str, tuple[str, datetime]] | None = None,
                     kind: str | None = None, sender: str | None = None, unanswered: bool = False,
-                    after: int = 0, limit: int = TASK_VIEW_LIMIT) -> dict[str, Any] | None:
+                    after: int = 0, limit: int = TASK_VIEW_LIMIT,
+                    live_workers_provider: Any = None) -> dict[str, Any] | None:
     """A task's room as the task page and the Manager see it (everything, as the Planner does): whether its project
     has it on, its seats, its messages oldest first (after ``after``, the newest ``limit``; filtered), its numbers
     and each step's (sent, received, unanswered questions). None for no such task."""
@@ -1746,6 +2120,40 @@ async def task_view(task_id: str, *, runs: Mapping[str, tuple[str, datetime]] | 
     steps = await db_steps.list_steps(task_id)
     consults = await db_room.consults(task_id)
     seats = members(steps, runs or {}, {c["seat"] for c in consults if c["state"] == "running"})
+    extra_members: list[Member] = []
+    if live_workers_provider is not None:
+        extra = live_workers_provider(task_id)
+        if inspect.isawaitable(extra):
+            extra = await extra
+        if extra:
+            extra_members = list(extra)
+    else:
+        try:
+            from ..db import live_workers as db_live_workers
+            for lw in await db_live_workers.list_dispatches(task_id=task_id):
+                lw_state = str(lw.get("state") or "")
+                lw_presence = Presence.ONLINE if lw_state in ("starting", "working", "idle") else Presence.OFFLINE
+                lw_kind = MemberKind.REVIEW if lw.get("role_kind") == "review" else MemberKind.WORK
+                extra_members.append(
+                    Member(
+                        seat=str(lw["seat_key"]),
+                        role=str(lw.get("role_key") or "worker"),
+                        kind=lw_kind,
+                        step_key=str(lw["seat_key"]),
+                        step_status=lw_state,
+                        presence=lw_presence,
+                        run=f"live-{lw['id']}" if lw_presence is Presence.ONLINE else None,
+                        since=lw.get("updated_at"),
+                    )
+                )
+        except Exception:
+            logger.debug("could not merge live worker seats into task_view(%s)", task_id, exc_info=True)
+    if extra_members:
+        seen_seats = {m.seat for m in seats}
+        for member in extra_members:
+            if member.seat not in seen_seats:
+                seats.append(member)
+                seen_seats.add(member.seat)
     rows = await db_room.messages(task_id)
     answered = _answered_ids(rows)
     by_step: dict[str, dict[str, int]] = {}
