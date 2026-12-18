@@ -96,7 +96,7 @@ def test_turn_streams_text_deltas_immediately_per_chunk() -> None:
     assert tail[1]["result"] == "Hello world!"
 
 
-def test_turn_announces_thinking_delta_once_per_thought_segment() -> None:
+def test_turn_streams_every_thinking_delta_chunk() -> None:
     turn = AcpResidentTurn(
         runtime_name="agy",
         model="gemini-4-neon-low",
@@ -104,6 +104,7 @@ def test_turn_announces_thinking_delta_once_per_thought_segment() -> None:
         stream_deltas=True,
     )
     first = turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": "step 1"}))
+    empty = turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": ""}))
     second = turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": " step 2"}))
     assert first == [
         {
@@ -115,14 +116,71 @@ def test_turn_announces_thinking_delta_once_per_thought_segment() -> None:
             },
         }
     ]
-    assert second == []
+    assert empty == []
+    assert second == [
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": " step 2"},
+            },
+        }
+    ]
 
-    # Switching to text and back to thinking (or flushing on tool_call) re-arms thinking announcement.
+    # Switching to text and back to thinking continues streaming every thinking chunk.
     text_ev = turn.feed(_update("agent_message_chunk", content={"type": "text", "text": "ok"}))
     assert text_ev[0]["event"]["delta"] == {"type": "text_delta", "text": "ok"}
     re_think = turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": "more"}))
     assert re_think[0]["event"]["delta"] == {"type": "thinking_delta", "thinking": "more"}
-    assert turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": " thoughts"})) == []
+    more_think = turn.feed(_update("agent_thought_chunk", content={"type": "text", "text": " thoughts"}))
+    assert more_think[0]["event"]["delta"] == {"type": "thinking_delta", "thinking": " thoughts"}
+
+
+def test_turn_emits_tool_call_start_immediately_before_raw_input_completes() -> None:
+    turn = AcpResidentTurn(
+        runtime_name="agy",
+        model="gemini-4-neon-low",
+        session_id="s1",
+        stream_deltas=True,
+    )
+    # Initial tool_call arrives without rawInput -> tool_call_start emitted immediately, no assistant flush yet.
+    start_events = turn.feed(
+        _update("tool_call", toolCallId="tc-1", name="read_file", title="Read README.md", kind="read")
+    )
+    assert start_events == [
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "tool_call_start",
+                "tool_use_id": "tc-1",
+                "name": "read_file",
+                "label": "Read README.md",
+            },
+        }
+    ]
+
+    # Follow-up tool_call_update delivers rawInput -> emits full assistant tool_use without duplicating tool_call_start.
+    input_events = turn.feed(
+        _update("tool_call_update", toolCallId="tc-1", rawInput={"path": "README.md"})
+    )
+    assert [e["type"] for e in input_events] == ["assistant"]
+    assert input_events[0]["message"]["content"] == [
+        {"type": "tool_use", "id": "tc-1", "name": "read_file", "input": {"path": "README.md"}}
+    ]
+
+    # Terminal update emits tool_result without re-emitting tool_call_start.
+    end_events = turn.feed(
+        _update(
+            "tool_call_update",
+            toolCallId="tc-1",
+            status="completed",
+            content=[{"type": "content", "content": {"type": "text", "text": "readme body"}}],
+        )
+    )
+    assert [e["type"] for e in end_events] == ["user"]
+    assert end_events[0]["message"]["content"][0]["tool_use_id"] == "tc-1"
+    assert end_events[0]["message"]["content"][0]["is_error"] is False
 
 
 def test_multi_tool_turn_streams_without_duplication_or_loss() -> None:
@@ -290,18 +348,24 @@ def test_acp_resident_session_streams_deltas_live_before_assistant_flush(tmp_pat
     assert not turn.result_event["is_error"]
     assert turn.result_event["result"] == " Final answer!"
 
+    stream_events = [e["event"] for e in seen if e.get("type") == "stream_event"]
     stream_deltas = [
-        (e["event"]["delta"]["type"], e["event"]["delta"].get("text") or e["event"]["delta"].get("thinking"))
-        for e in seen
-        if e.get("type") == "stream_event"
+        (ev["delta"]["type"], ev["delta"].get("text") or ev["delta"].get("thinking"))
+        for ev in stream_events
+        if ev.get("type") == "content_block_delta"
     ]
     assert stream_deltas == [
         ("thinking_delta", "thinking part 1"),
+        ("thinking_delta", " thinking part 2"),
         ("text_delta", "Hello "),
         ("text_delta", "live"),
         ("thinking_delta", "wrapping up"),
         ("text_delta", " Final"),
         ("text_delta", " answer!"),
+    ]
+    tool_starts = [ev for ev in stream_events if ev.get("type") == "tool_call_start"]
+    assert tool_starts == [
+        {"type": "tool_call_start", "tool_use_id": "tc1", "name": "search", "label": "search"}
     ]
     # Streaming events arrive before the flushed assistant messages and result.
     first_delta_idx = next(i for i, e in enumerate(seen) if e.get("type") == "stream_event")

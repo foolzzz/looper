@@ -854,3 +854,283 @@ def test_login_required_failure_invalidates_warm_pool(tmp_path: Path, monkeypatc
     assert result["is_error"] is True and result["login_required"] is True
     assert remaining == 0
     assert 501 in ended
+
+
+# --- Option-A blank-initialized generic warm pool & Agy WarmProcessKey ---
+
+
+def test_warm_process_key_excludes_session_specific_fields_and_agy_helper_strips_flags(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from looper.agents.runtimes.agy import acp_mcp_servers, warm_process_key
+    from looper.agents.runtimes.warm_pool import DEFAULT_MAX_TOTAL, WarmProcessKey
+
+    assert DEFAULT_MAX_TOTAL == 4
+    assert WarmAcpPool().max_total == 4
+
+    # Same --gemini-dir (even with redundant slashes) + different cwd/prompt/mcp/model/resume -> SAME WarmProcessKey!
+    shared_gdir = tmp_path / "g-shared"
+    cmd_a = [
+        "/usr/local/bin/agy",
+        "acp",
+        "--gemini-dir",
+        str(shared_gdir),
+        "--log-file",
+        str(tmp_path / "a/cli.log"),
+        "--prompt-file",
+        str(tmp_path / "p1.md"),
+        "--model",
+        "model-a",
+        "--mcp-config",
+        str(tmp_path / "m1.json"),
+        "--add-dir",
+        str(tmp_path / "d1"),
+        "--disable-telemetry",
+    ]
+    cmd_b = [
+        "/usr/local/bin/agy",
+        "acp",
+        f"--gemini-dir={shared_gdir}/.",
+        "--log-file",
+        str(tmp_path / "b/cli.log"),
+        "--prompt-file",
+        str(tmp_path / "p2.md"),
+        "--model",
+        "model-b",
+        "--mcp-config",
+        str(tmp_path / "m2.json"),
+        "--resume",
+        "sess-123",
+        "--disable-telemetry",
+    ]
+    key_a = warm_process_key(cmd_a)
+    key_b = warm_process_key(cmd_b)
+    assert isinstance(key_a, WarmProcessKey)
+    assert key_a == key_b
+    assert hash(key_a) == hash(key_b)
+    assert key_a.runtime_name == "agy"
+    assert key_a.executable == "/usr/local/bin/agy"
+    assert key_a.base_argv == ("acp", "--disable-telemetry")
+    assert key_a.account_key == "default"
+    assert key_a.permission_mode == "bypassPermissions"
+    assert key_a.gemini_dir == os.path.normpath(str(shared_gdir))
+
+    # Distinct --gemini-dir MUST produce distinct WarmProcessKey (never cross-adopt mismatched --gemini-dir).
+    cmd_other_gdir = [
+        "/usr/local/bin/agy",
+        "acp",
+        "--gemini-dir",
+        str(tmp_path / "g-other"),
+        "--disable-telemetry",
+    ]
+    key_other_gdir = warm_process_key(cmd_other_gdir)
+    assert key_other_gdir != key_a
+    assert key_other_gdir.gemini_dir == os.path.normpath(str(tmp_path / "g-other"))
+
+    # Different permission mode or account produces distinct WarmProcessKey.
+    key_ro = warm_process_key([*cmd_a, "--read-only"])
+    key_pt = warm_process_key([*cmd_a, "--platform-tools-only"])
+    key_acct = warm_process_key([*cmd_a, "--pool-relpath", "accounts/acct-2", "--pool-slot", "slot-b"])
+    assert key_ro.permission_mode == "default" and key_ro != key_a
+    assert key_pt != key_a and key_pt != key_ro
+    assert "--include-default-customizations=false" in key_pt.base_argv
+    assert key_acct.account_key == "pool:accounts/acct-2:slot-b" and key_acct != key_a
+
+    # acp_mcp_servers supports type="http" with both dict and ACP-list headers.
+    mcp_cfg = tmp_path / "mcp.json"
+    mcp_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "looper-http": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:8767/mcp",
+                        "headers": {"Authorization": "Bearer secret-1"},
+                    },
+                    "looper-list": {
+                        "type": "streamable-http",
+                        "url": "http://127.0.0.1:8767/mcp2",
+                        "headers": [{"name": "Authorization", "value": "Bearer secret-2"}],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    passed, skipped = acp_mcp_servers(SimpleNamespace(mcp_config=str(mcp_cfg)))
+    assert skipped == []
+    assert passed == [
+        {
+            "type": "http",
+            "name": "looper-http",
+            "url": "http://127.0.0.1:8767/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer secret-1"}],
+        },
+        {
+            "type": "http",
+            "name": "looper-list",
+            "url": "http://127.0.0.1:8767/mcp2",
+            "headers": [{"name": "Authorization", "value": "Bearer secret-2"}],
+        },
+    ]
+
+
+def test_option_a_blank_pool_prime_adopt_isolation_replenish_and_metrics(tmp_path: Path) -> None:
+    from looper.agents.runtimes.warm_pool import WarmProcessKey
+
+    executable, trace = _executable(tmp_path, "multi_turn", name="fake-opt-a")
+    key = WarmProcessKey(
+        runtime_name="agy",
+        executable=executable,
+        base_argv=("acp", "--disable-telemetry"),
+        account_key="default",
+        permission_mode="bypassPermissions",
+    )
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    async def run() -> dict[str, Any]:
+        # Miss on empty pool increments misses.
+        assert await pool.adopt_initialized(key) is None
+        assert pool.misses == 1 and pool.hits == 0
+
+        # Prime two dedicated blank-initialized processes under the same key.
+        h1 = await pool.prime_initialized(key, command=[executable, "acp", "--disable-telemetry"], cwd=str(tmp_path))
+        h2 = await pool.prime_initialized(key, command=[executable, "acp", "--disable-telemetry"], cwd=str(tmp_path))
+        assert h1 is not None and h2 is not None
+        assert h1.process.pid != h2.process.pid
+        assert h1.reader is not None and h1.writer is not None
+        assert isinstance(h1.capabilities, dict) and h1.capabilities.get("loadSession") is True
+        assert pool.primed == 2 and pool.initialized_size == 2
+
+        # Concurrent atomic adoption returns two DISTINCT processes (1 process per session, zero sharing).
+        adopted_a, adopted_b = await asyncio.gather(
+            pool.adopt_initialized(key, replenish=True),
+            pool.adopt_initialized(key, replenish=True),
+        )
+        assert adopted_a is not None and adopted_b is not None
+        assert adopted_a.process.pid != adopted_b.process.pid
+        assert pool.hits == 2
+
+        # Background replenishment was scheduled and finishes cleanly.
+        replenish_task = pool._init_priming.get(key)
+        if replenish_task is not None:
+            await replenish_task
+        replenished_size = pool.initialized_size
+        metrics_before_close = pool.metrics()
+
+        await proc_tree.end(adopted_a.process, label="test-a")
+        await proc_tree.end(adopted_b.process, label="test-b")
+        evicted_on_close = await pool.close_all()
+        return {
+            "replenished_size": replenished_size,
+            "metrics_before_close": metrics_before_close,
+            "evicted_on_close": evicted_on_close,
+            "final_metrics": pool.metrics(),
+        }
+
+    out = _go(run())
+    assert out["replenished_size"] >= 1
+    assert out["metrics_before_close"]["hits"] == 2
+    assert out["metrics_before_close"]["misses"] == 1
+    assert out["metrics_before_close"]["primed"] >= 3
+    assert out["evicted_on_close"] == out["replenished_size"]
+    assert out["final_metrics"]["initialized_idle"] == 0
+    assert out["final_metrics"]["in_flight"] == 0
+    # Verify NO session/new was ever sent during prime_initialized!
+    methods = [r["method"] for r in _requests(trace)]
+    assert methods and all(m == "initialize" for m in methods)
+
+
+def test_option_a_blank_pool_evicts_dead_expired_and_lru_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from looper.agents.runtimes.warm_pool import WarmInitializedHandle, WarmProcessKey
+
+    clock = _FakeClock(2000.0)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0, clock=clock)
+    ended: list[int] = []
+
+    async def fake_end(process: Any, *, label: str, known: Any = None) -> None:
+        del label, known
+        ended.append(process.pid)
+        process.returncode = -15
+
+    monkeypatch.setattr(proc_tree, "end", fake_end)
+
+    key = WarmProcessKey("agy", "/bin/agy", ("acp",), "default", "bypassPermissions")
+
+    async def make_init(pid: int, *, returncode: int | None = None) -> WarmInitializedHandle:
+        proc = _StubProcess(pid, returncode=returncode)
+        return WarmInitializedHandle(
+            key=key,
+            process=proc,  # type: ignore[arg-type]
+            reader=proc.stdout,  # type: ignore[arg-type]
+            writer=proc.stdin,  # type: ignore[arg-type]
+            capabilities={},
+            created_at=clock(),
+            label=f"init-{pid}",
+        )
+
+    async def run() -> None:
+        await pool.prime_initialized(key, command=["/bin/agy"], spawner=lambda: make_init(10))
+        clock.advance(1.0)
+        await pool.prime_initialized(key, command=["/bin/agy"], spawner=lambda: make_init(20))
+        clock.advance(1.0)
+        # 3rd prime exceeds max_total=2 -> evicts oldest (pid 10).
+        await pool.prime_initialized(key, command=["/bin/agy"], spawner=lambda: make_init(30))
+        assert pool.initialized_size == 2
+        assert ended == [10]
+        assert pool.evicted == 1
+
+        # Kill pid 20 and expire pid 30 -> adopt_initialized evicts both and returns None.
+        pool._initialized[0].process.returncode = 1
+        clock.advance(61.0)
+        adopted = await pool.adopt_initialized(key, replenish=False)
+        assert adopted is None
+        assert pool.initialized_size == 0
+        assert set(ended) == {10, 20, 30}
+        assert pool.evicted == 3
+        assert pool.misses == 1
+
+    _go(run())
+
+
+def test_prime_agy_blank_in_background_gemini_dir_isolation_and_shutdown(tmp_path: Path) -> None:
+    from looper.agents.runtimes.agy import warm_process_key
+    from looper.agents.runtimes.warm_pool import prime_agy_blank_in_background
+
+    executable, _ = _executable(tmp_path, "multi_turn", name="fake-agy-bg")
+    g1 = tmp_path / "gdir-1"
+    g2 = tmp_path / "gdir-2"
+    g1.mkdir()
+    g2.mkdir()
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    async def run() -> tuple[int, list[int | None]]:
+        t1 = prime_agy_blank_in_background(executable=executable, gemini_dir=g1, cwd=str(tmp_path), pool=pool)
+        assert t1 is not None
+        await t1
+        assert pool.initialized_size == 1
+
+        # Mismatched --gemini-dir MUST miss and leave g1's blank handle untouched.
+        key_g2 = warm_process_key([executable, "acp", "--gemini-dir", str(g2), "--disable-telemetry"])
+        assert await pool.adopt_initialized(key_g2) is None
+        assert pool.initialized_size == 1
+
+        # Prime a second blank process for g2, then verify shutdown() terminates all children cleanly.
+        t2 = prime_agy_blank_in_background(executable=executable, gemini_dir=g2, cwd=str(tmp_path), pool=pool)
+        assert t2 is not None
+        await t2
+        assert pool.initialized_size == 2
+        procs = [h.process for h in pool._initialized]
+        assert all(p.returncode is None for p in procs)
+
+        terminated = await pool.shutdown()
+        assert pool.initialized_size == 0
+        assert pool.in_flight == 0
+        return terminated, [p.returncode for p in procs]
+
+    terminated, codes = _go(run())
+    assert terminated == 2
+    assert all(code is not None for code in codes)
+
+

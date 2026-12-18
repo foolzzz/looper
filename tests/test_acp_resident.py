@@ -1573,6 +1573,363 @@ def test_agy_parse_resident_command_populates_allowed_mcp_for_read_only(tmp_path
     assert rw_spec.allowed_mcp_servers == frozenset()
 
 
+# --- Native _meta.antigravity.systemPrompt.append & blank-initialized warm adoption ---
+
+
+def _native_sp_executable(tmp_path: Path, *, supports_append: bool = True, name: str = "fake-native-sp") -> tuple[str, Path]:
+    """Stand-in ACP server that optionally advertises ``_meta.antigravity.systemPrompt.append``."""
+    trace = tmp_path / f"{name}.trace.jsonl"
+    server = tmp_path / f"{name}.py"
+    server.write_text(
+        f"""\
+import json, os, sys
+from pathlib import Path
+
+trace_path = Path({str(trace)!r})
+supports_append = {supports_append!r}
+
+def log(entry):
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+
+def send(**msg):
+    print(json.dumps({{"jsonrpc": "2.0", **msg}}), flush=True)
+
+log({{"pid": os.getpid(), "argv": sys.argv[1:]}})
+current_session = "native-sess-1"
+turn_no = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    log(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        caps = {{
+            "loadSession": True,
+            "sessionCapabilities": {{"load": {{}}, "additionalDirectories": {{}}}},
+            "mcpCapabilities": {{"http": True}},
+        }}
+        if supports_append:
+            caps["_meta"] = {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}
+        send(id=msg["id"], result={{"protocolVersion": 1, "agentCapabilities": caps}})
+    elif method == "session/new":
+        current_session = "native-sess-1"
+        turn_no = 0
+        send(id=msg["id"], result={{"sessionId": current_session}})
+    elif method == "session/load":
+        current_session = (msg.get("params") or {{}}).get("sessionId") or "native-sess-1"
+        send(id=msg["id"], result={{"sessionId": current_session}})
+    elif method == "session/set_model":
+        send(id=msg["id"], result={{}})
+    elif method == "session/prompt":
+        turn_no += 1
+        parts = [p.get("text", "") for p in (msg.get("params") or {{}}).get("prompt") or []]
+        send(
+            method="session/update",
+            params={{
+                "sessionId": current_session,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"t{{turn_no}}|parts={{len(parts)}}|{{parts[-1]}}"}},
+                }},
+            }},
+        )
+        send(id=msg["id"], result={{"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / name
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -u "{server}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    return str(wrapper), trace
+
+
+def test_native_system_prompt_sent_via_meta_on_session_new_and_omitted_from_turn1_and_load(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True)
+    gemini_dir = tmp_path / "gdir"
+    contract = tmp_path / "static_prompt.md"
+    contract.write_text("STATIC SYSTEM CONTRACT\nLine 2\n", encoding="utf-8")
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=contract),
+    )
+
+    async def run() -> tuple[Any, Any, Any]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await session.run_turn("hello native", events)
+        t2 = await session.run_turn("second native", events)
+        sid = session.session_id
+        assert sid == "native-sess-1"
+        await session.stop()
+
+        # Resuming via session/load MUST NOT re-send antigravity.systemPrompt in _meta.
+        await session.start([executable, "acp", "--resume", sid], cwd=str(tmp_path), signature="sig-2")
+        t3 = await session.run_turn("resumed turn", events)
+        await session.stop()
+        return t1, t2, t3
+
+    t1, t2, t3 = _go(run())
+    # Turn 1 must have parts=1 (NO duplicated contract in User Prompt!).
+    assert t1.result_event["result"] == "t1|parts=1|hello native"
+    assert t2.result_event["result"] == "t2|parts=1|second native"
+    assert t3.result_event["result"] == "t1|parts=1|resumed turn"
+
+    reqs = _requests(trace)
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert new_req["params"]["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "STATIC SYSTEM CONTRACT\nLine 2\n"}}
+    }
+    load_req = next(r for r in reqs if r.get("method") == "session/load")
+    assert "_meta" not in load_req["params"]
+    prompts = [r["params"]["prompt"] for r in reqs if r.get("method") == "session/prompt"]
+    assert prompts[0] == [{"type": "text", "text": "hello native"}]
+    assert prompts[1] == [{"type": "text", "text": "second native"}]
+    assert prompts[2] == [{"type": "text", "text": "resumed turn"}]
+
+
+def test_native_system_prompt_falls_back_to_turn1_when_capability_absent(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=False)
+    gemini_dir = tmp_path / "gdir"
+    contract = tmp_path / "static_prompt.md"
+    contract.write_text("FALLBACK CONTRACT\n", encoding="utf-8")
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=contract),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-fb")
+        t1 = await session.run_turn("hello fallback", events)
+        await session.stop()
+        return t1
+
+    t1 = _go(run())
+    assert t1.result_event["result"] == "t1|parts=2|hello fallback"
+    reqs = _requests(trace)
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert "_meta" not in new_req["params"]
+    prompt_req = next(r for r in reqs if r.get("method") == "session/prompt")
+    assert prompt_req["params"]["prompt"] == [
+        {"type": "text", "text": "FALLBACK CONTRACT\n"},
+        {"type": "text", "text": "hello fallback"},
+    ]
+
+
+def test_unreadable_prompt_file_fails_cleanly_when_native_append_supported(tmp_path: Path) -> None:
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True)
+    gemini_dir = tmp_path / "gdir"
+    missing_contract = tmp_path / "does-not-exist.md"
+
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=missing_contract),
+    )
+
+    async def run() -> tuple[Any, str | None, int | None]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-missing")
+        turn = await session.run_turn("hello", events)
+        sid, pid = session.session_id, session.pid
+        await session.stop()
+        return turn, sid, pid
+
+    turn, sid, pid = _go(run())
+    assert turn.session_started is False
+    assert turn.result_event is not None and turn.result_event["is_error"] is True
+    assert "prompt_file is unreadable" in turn.result_event["errors"][0]
+    assert sid is None and pid is None
+    assert "session/new" not in [r.get("method") for r in _requests(trace)]
+
+
+def test_adopt_blank_initialized_warm_process_skips_spawn_and_initialize(tmp_path: Path) -> None:
+    from looper.agents.runtimes.warm_pool import WarmAcpPool, WarmProcessKey
+
+    executable, trace = _native_sp_executable(tmp_path, supports_append=True, name="fake-warm-init")
+    gdir = tmp_path / "gdir"
+    contract = tmp_path / "worker_contract.md"
+    contract.write_text("WORKER STATIC CONTRACT\n", encoding="utf-8")
+    http_mcp = ({
+        "type": "http",
+        "name": "looper",
+        "url": "http://127.0.0.1:8767/mcp",
+        "headers": [{"name": "Authorization", "value": "Bearer tok-1"}],
+    },)
+    warm_key = WarmProcessKey(
+        runtime_name="stub",
+        executable=executable,
+        base_argv=("acp", "--disable-telemetry"),
+        account_key="default",
+        permission_mode="bypassPermissions",
+    )
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    def parse(_cmd: list[str]) -> AcpResidentSpec:
+        return AcpResidentSpec(
+            argv=[executable, "acp", "--gemini-dir", str(gdir), "--disable-telemetry"],
+            runtime_name="stub",
+            executable=executable,
+            cwd=str(tmp_path),
+            model="model-x",
+            set_model=True,
+            prompt_file=contract,
+            mcp_servers=http_mcp,
+            warm_key=warm_key,
+        )
+
+    session = AcpResidentSession(label="worker-1", runtime_label="Stub", parse_resident=parse, warm_pool=pool)
+
+    async def run() -> tuple[int, int | None, Any, dict[str, int]]:
+        handle = await pool.prime_initialized(
+            warm_key,
+            command=[executable, "acp", "--disable-telemetry"],
+            env=None,
+            cwd=str(tmp_path),
+        )
+        assert handle is not None
+        assert handle.can_append_system_prompt is True
+        warm_pid = handle.process.pid
+        # Prime ran ONLY initialize (NO session/new yet!).
+        assert [r.get("method") for r in _requests(trace)] == ["initialize"]
+
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await session.run_turn("implement feature", events)
+        adopted_pid = session.pid
+        await session.stop()
+        # Verify adopted process is reaped cleanly (no zombie leak).
+        assert session.pid is None
+        metrics = pool.metrics()
+        await pool.close_all()
+        return warm_pid, adopted_pid, t1, metrics
+
+    warm_pid, adopted_pid, t1, metrics = _go(run())
+    assert adopted_pid == warm_pid
+    assert t1.result_event["result"] == "t1|parts=1|implement feature"
+    assert metrics["hits"] == 1
+    assert metrics["misses"] == 0
+
+    reqs = _requests(trace)
+    # Exactly one initialize for the adopted process (replenishment may start a 2nd process in background,
+    # so filter by the adopted pid or check session/new directly).
+    new_req = next(r for r in reqs if r.get("method") == "session/new")
+    assert new_req["params"]["cwd"] == str(tmp_path)
+    assert new_req["params"]["mcpServers"] == list(http_mcp)
+    assert new_req["params"]["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "WORKER STATIC CONTRACT\n"}}
+    }
+    assert any(r.get("method") == "session/set_model" for r in reqs)
+
+
+def test_cold_miss_auto_primes_blank_pool_and_second_session_hits_same_gemini_dir(tmp_path: Path) -> None:
+    from looper.agents.runtimes.agy import warm_process_key
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    executable, _ = _native_sp_executable(tmp_path, supports_append=True, name="fake-autoprime")
+    g1 = tmp_path / "owner-1"
+    g2 = tmp_path / "owner-2"
+    g1.mkdir()
+    g2.mkdir()
+    p1 = tmp_path / "p1.md"
+    p2 = tmp_path / "p2.md"
+    p1.write_text("CONTRACT 1\n", encoding="utf-8")
+    p2.write_text("CONTRACT 2\n", encoding="utf-8")
+    pool = WarmAcpPool(max_total=4, idle_ttl_seconds=600.0)
+
+    def make_parser(gdir: Path, prompt: Path, model: str):
+        argv = [executable, "acp", "--gemini-dir", str(gdir), "--log-file", str(gdir / "cli.log"), "--disable-telemetry"]
+        key = warm_process_key(argv)
+
+        def parse(cmd: list[str]) -> AcpResidentSpec:
+            sid = cmd[cmd.index("--resume") + 1] if "--resume" in cmd else None
+            return AcpResidentSpec(
+                argv=argv,
+                runtime_name="agy",
+                executable=executable,
+                cwd=str(tmp_path),
+                session_id=sid,
+                model=model,
+                set_model=True,
+                prompt_file=prompt,
+                warm_key=key,
+                auto_prime_blank=True,
+            )
+
+        return parse, key
+
+    parse_g1_t1, key_g1 = make_parser(g1, p1, "model-a")
+    parse_g1_t2, _ = make_parser(g1, p2, "model-b")
+    parse_g2, _ = make_parser(g2, p1, "model-a")
+
+    async def run() -> dict[str, Any]:
+        # 1. Cold miss on owner-1 spawns normally AND auto-primes a blank replacement in background.
+        s1 = AcpResidentSession(label="owner-1-a", runtime_label="Agy", parse_resident=parse_g1_t1, warm_pool=pool)
+        await s1.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1")
+        t1 = await s1.run_turn("first cold", Events())
+        pid1 = s1.pid
+        saved_sid = s1.session_id
+        assert saved_sid is not None
+        await s1.stop()
+
+        # Wait for the auto-scheduled background prime for owner-1 to finish.
+        bg_task = pool._init_priming.get(key_g1)
+        if bg_task is not None:
+            await bg_task
+        assert pool.initialized_size == 1
+        primed_g1_pid = pool._initialized[0].process.pid
+        assert primed_g1_pid != pid1
+
+        # 2. A session with a DIFFERENT --gemini-dir (owner-2) must NOT adopt owner-1's blank process.
+        s_other = AcpResidentSession(label="owner-2", runtime_label="Agy", parse_resident=parse_g2, warm_pool=pool)
+        await s_other.start([executable, "acp"], cwd=str(tmp_path), signature="sig-other")
+        await s_other.run_turn("other owner", Events())
+        other_pid = s_other.pid
+        await s_other.stop()
+        assert other_pid != primed_g1_pid
+
+        # 3. A second session for owner-1 (different model/prompt, even resuming via --resume) HITS the blank pool!
+        s2 = AcpResidentSession(label="owner-1-b", runtime_label="Agy", parse_resident=parse_g1_t2, warm_pool=pool)
+        await s2.start([executable, "acp", "--resume", saved_sid], cwd=str(tmp_path), signature="sig-2")
+        t2 = await s2.run_turn("resumed warm", Events())
+        pid2 = s2.pid
+        await s2.stop()
+
+        # Wait for any replenishment tasks, capture processes, then verify shutdown() terminates all children.
+        for pending in list(pool._init_priming.values()):
+            await pending
+        remaining_procs = [h.process for h in pool._initialized]
+        metrics = pool.metrics()
+        shutdown_count = await pool.shutdown()
+        return {
+            "t1": t1,
+            "t2": t2,
+            "primed_g1_pid": primed_g1_pid,
+            "pid2": pid2,
+            "other_pid": other_pid,
+            "metrics": metrics,
+            "shutdown_count": shutdown_count,
+            "remaining_codes": [p.returncode for p in remaining_procs],
+            "final_size": pool.initialized_size,
+        }
+
+    out = _go(run())
+    assert out["t1"].result_event["result"] == "t1|parts=1|first cold"
+    assert out["t2"].result_event["result"] == "t1|parts=1|resumed warm"
+    assert out["pid2"] == out["primed_g1_pid"]
+    assert out["other_pid"] != out["primed_g1_pid"]
+    assert out["metrics"]["hits"] >= 1
+    assert out["shutdown_count"] == len(out["remaining_codes"])
+    assert all(code is not None for code in out["remaining_codes"])
+    assert out["final_size"] == 0
+
+
+
+
 
 
 
