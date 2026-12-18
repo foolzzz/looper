@@ -54,7 +54,7 @@ class Client:
         if token is not None:
             headers += f"Authorization: Bearer {token}\r\n"
         content_length = len(payload) if length is None else length
-        headers += f"Content-Type: application/json\r\nContent-Length: {content_length}\r\n"
+        headers += f"Content-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n"
         try:
             writer.write(f"{method} {path} HTTP/1.1\r\n{headers}\r\n".encode() + payload)
             await writer.drain()

@@ -148,7 +148,7 @@ class WebChannelAdapter(ChannelAdapter):
 
     async def stop(self) -> None:
         self._running = False
-        for corr_id in list(self._delta_buffers):
+        for corr_id in list(getattr(self, "_delta_buffers", {})):
             self._cancel_delta(corr_id)
         if self._outbound_task:
             await cancel_tasks([self._outbound_task], raise_errors=True)
@@ -219,6 +219,8 @@ class WebChannelAdapter(ChannelAdapter):
                     success=False,
                     error=f"no active SSE stream for correlation {corr_id}",
                 )
+            if sse_q.full():
+                return DeliveryReceipt(channel="web", success=False, error="SSE queue full")
             kind, field_name, chunk = delta_info
             buf = self._delta_buffers.get(corr_id)
             if buf is not None and buf.kind != kind:

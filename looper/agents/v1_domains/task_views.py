@@ -201,7 +201,7 @@ OPERATIONS = (
 
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "tasks.detail":
-        detail = _plain(await answered(projects.task_detail(arguments["task_id"], use_cache=True)))
+        detail = _plain(await answered(projects.task_detail(arguments["task_id"])))
         if principal.kind != "operator":  # channel sender ids (chat user ids) are the operator's to see
             for row in detail.get("manager_actions") or ():
                 row.update(sender_id=None, initiator_sender_id=None)

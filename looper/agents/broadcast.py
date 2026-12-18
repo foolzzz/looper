@@ -40,8 +40,10 @@ class Broadcaster:
         self._max_task_rings = max(1, int(max_task_rings))
         self._epoch = epoch or secrets.token_hex(6)
         self._seq = 0
-        # Legacy per-task queues carrying raw event dicts (or None on task close).
+        # Per-task queues carrying event dicts (or None on task close).
         self._subs: dict[str, set[asyncio.Queue[dict[str, Any] | None]]] = {}
+        # Subset of queues in ``_subs`` opted into full structured activity rows (zero-PG Activity SSE).
+        self._structured_subs: set[asyncio.Queue[Any]] = set()
         # Event-ID-aware subscribers: task_id (or "*" for all tasks) -> queues of (event_id, task_id, event) | None.
         self._id_subs: dict[str, set[asyncio.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
         # Device-owned queues so revoking a mobile device closes all of its live SSE streams immediately.
@@ -117,6 +119,7 @@ class Broadcaster:
             if not subs:
                 del self._subs[task_id]
         self._overflowed.discard(q)
+        self._structured_subs.discard(q)
         self._unregister_device_queue(device_id, q)
 
     def subscribe_events(
@@ -145,12 +148,28 @@ class Broadcaster:
                 del self._id_subs[task_id]
         self._unregister_device_queue(device_id, q)
 
-    def publish(self, task_id: str, event: dict[str, Any]) -> str:
+    def subscribe_activity(self, task_id: str, *, device_id: str | None = None) -> asyncio.Queue[dict[str, Any] | None]:
+        """Subscribe to structured activity payloads for ``task_id`` (falls back to raw event if no structured row)."""
+        q = self.subscribe(task_id, device_id=device_id)
+        self._structured_subs.add(q)
+        return q
+
+    def unsubscribe_activity(
+        self,
+        task_id: str,
+        q: asyncio.Queue[dict[str, Any] | None],
+        *,
+        device_id: str | None = None,
+    ) -> None:
+        self._structured_subs.discard(q)
+        self.unsubscribe(task_id, q, device_id=device_id)
+
+    def publish(self, task_id: str, event: dict[str, Any], *, activity_row: dict[str, Any] | None = None) -> str:
         """Record the event in the ring buffer with a monotonic ``<epoch>:<seq>`` ID and fan out."""
         self._seq += 1
         seq = self._seq
         event_id = f"{self._epoch}:{seq}"
-        snapshot = dict(event)
+        snapshot = dict(activity_row if activity_row is not None else event)
 
         if len(self._ring) == self._ring_size:
             self._evicted_seq = max(self._evicted_seq, self._ring[0][1])
@@ -173,8 +192,9 @@ class Broadcaster:
         subs = self._subs.get(task_id)
         if subs:
             for q in list(subs):
+                payload = activity_row if (activity_row is not None and q in self._structured_subs) else event
                 try:
-                    q.put_nowait(event)
+                    q.put_nowait(payload)
                 except asyncio.QueueFull:
                     self._overflowed.add(q)
                     logger.debug("dropping event for slow subscriber on task %s", task_id)
@@ -249,6 +269,7 @@ class Broadcaster:
         subs = self._subs.pop(task_id, None)
         if subs:
             for q in subs:
+                self._structured_subs.discard(q)
                 try:
                     q.put_nowait(None)
                 except asyncio.QueueFull:

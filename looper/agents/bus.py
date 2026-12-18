@@ -150,11 +150,12 @@ class MessageJournal:
         self.close_delivered()
         self.close_journal(flush=False)
 
-    def _append_journal(self, data: bytes) -> None:
+    def _append_journal(self, data: bytes, *, sync: bool = False) -> None:
         """Append ``data`` to ``journal.jsonl`` via a kept ``O_APPEND`` descriptor.
 
-        Bytes land in the OS page cache immediately (visible to a fresh process after ``SIGKILL``)
-        without per-message ``os.fsync()`` stalls; durability is group-committed via ``flush_journal()``.
+        When ``sync=True`` (used by ``append`` and WAL group-commit ``append_batch``), durability is
+        committed with ``os.fsync()`` before returning. Metadata deltas use ``sync=False`` so bytes
+        land in the OS page cache immediately and are group-flushed periodically or on shutdown.
         """
         with self._journal_io_lock:
             fd = self._journal_fd
@@ -169,10 +170,14 @@ class MessageJournal:
                     if n <= 0:
                         raise OSError("short write to journal.jsonl")
                     written += n
-                self._dirty_writes += 1
-                if self._dirty_writes >= JOURNAL_FLUSH_BATCH_THRESHOLD:
+                if sync:
                     os.fsync(fd)
                     self._dirty_writes = 0
+                else:
+                    self._dirty_writes += 1
+                    if self._dirty_writes >= JOURNAL_FLUSH_BATCH_THRESHOLD:
+                        os.fsync(fd)
+                        self._dirty_writes = 0
             except OSError:
                 self._journal_fd = None
                 self._dirty_writes = 0
@@ -208,10 +213,23 @@ class MessageJournal:
 
     def append(self, envelope: MessageEnvelope) -> None:
         line = json.dumps(envelope.to_dict(), ensure_ascii=False)
-        self._append_journal((line + "\n").encode("utf-8"))
+        self._append_journal((line + "\n").encode("utf-8"), sync=True)
         self._live_meta[envelope.message_id] = copy.deepcopy(envelope.metadata)
         self._total_lines += 1
         WRITES.record("append")
+
+    def append_batch(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """WAL group-commit several envelopes in one ``os.write`` + one ``os.fsync``."""
+        if not envelopes:
+            return
+        payload = "".join(
+            json.dumps(envelope.to_dict(), ensure_ascii=False) + "\n" for envelope in envelopes
+        ).encode("utf-8")
+        self._append_journal(payload, sync=True)
+        for envelope in envelopes:
+            self._live_meta[envelope.message_id] = copy.deepcopy(envelope.metadata)
+            WRITES.record("append")
+        self._total_lines += len(envelopes)
 
     def mark_delivered(self, message_id: str) -> None:
         """Blocking: durable first, visible second. Code on the event loop uses ``mark_delivered_async``."""
@@ -546,6 +564,8 @@ class MessageBus:
         self._reply_part_stages: dict[str, dict[str, str]] = {}
         self._save_reply_parts = False
         self._flush_task: asyncio.Task[None] | None = None
+        self._pending_publishes: list[tuple[MessageEnvelope, asyncio.Future[None]]] = []
+        self._publish_drainer: asyncio.Task[None] | None = None
 
     @property
     def journal(self) -> MessageJournal:
@@ -739,19 +759,72 @@ class MessageBus:
         async with self._journal_lock:
             await self._journal_io(self._journal.mark_consumed, envelope.message_id, turn_id)
 
-    async def publish(self, envelope: MessageEnvelope) -> None:
-        """Publish a message. Journaled before delivery for crash recovery (a status is not: ``_TRANSIENT``)."""
-        journaled = _journaled(envelope)
-        if journaled:
-            # The lock also keeps replay/compaction from racing a write, including
-            # a write whose publisher was cancelled while fsync was in flight.
-            async with self._journal_lock:
-                await self._journal_io(self._journal.append, envelope)
-                await self._deliver(envelope, journaled=True)
-        else:
-            await self._deliver(envelope)
+    async def _drain_pending_publishes(self) -> None:
+        """WAL group-commit drainer: batches concurrent journaled publishes into one write + fsync."""
+        try:
+            while self._pending_publishes:
+                async with self._journal_lock:
+                    if not self._pending_publishes:
+                        continue
+                    queued = self._pending_publishes
+                    self._pending_publishes = []
+                    batch = [(env, fut) for env, fut in queued if not fut.cancelled()]
+                    if not batch:
+                        continue
+                    try:
+                        if len(batch) == 1:
+                            await self._journal_io(self._journal.append, batch[0][0])
+                        elif "append" in self._journal.__dict__:
+                            for env, _ in batch:
+                                await self._journal_io(self._journal.append, env)
+                        else:
+                            await self._journal_io(self._journal.append_batch, [env for env, _ in batch])
+                    except Exception as exc:
+                        for _, fut in batch:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        continue
+                    for env, fut in batch:
+                        if fut.cancelled():
+                            continue
+                        try:
+                            await self._deliver(
+                                env,
+                                journaled=True,
+                                on_delivered=lambda f=fut: (None if f.done() else f.set_result(None)),
+                            )
+                        except Exception as exc:
+                            if not fut.done():
+                                fut.set_exception(exc)
+                        else:
+                            if not fut.done():
+                                fut.set_result(None)
+        finally:
+            if self._publish_drainer is asyncio.current_task():
+                self._publish_drainer = None
+            if self._pending_publishes and self._publish_drainer is None:
+                self._publish_drainer = asyncio.create_task(
+                    self._drain_pending_publishes(), name="bus-publish-commit")
 
-    async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
+    async def publish(self, envelope: MessageEnvelope) -> None:
+        """Publish a message. Journaled with WAL group-commit before delivery (a status is not: ``_TRANSIENT``)."""
+        if not _journaled(envelope):
+            await self._deliver(envelope)
+            return
+        committed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._pending_publishes.append((envelope, committed))
+        if self._publish_drainer is None or self._publish_drainer.done():
+            self._publish_drainer = asyncio.create_task(
+                self._drain_pending_publishes(), name="bus-publish-commit")
+        await committed
+
+    async def _deliver(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        journaled: bool = False,
+        on_delivered: Callable[[], None] | None = None,
+    ) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
         consumed = self._hand_to_consumer(envelope, msg_type)
         if not consumed:
@@ -761,11 +834,13 @@ class MessageBus:
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
 
-        # Resolve any pending request-reply futures
-        if envelope.reply_to and envelope.reply_to in self._reply_futures:
-            future = self._reply_futures.pop(envelope.reply_to)
-            if not future.done():
-                future.set_result(envelope)
+        # Pop any pending request-reply future now; resolve it after ``on_delivered`` so the publisher's
+        # wakeup runs on the event loop before the waiter (matching inline publish->_deliver tick order).
+        reply_future = (
+            self._reply_futures.pop(envelope.reply_to, None)
+            if envelope.reply_to and envelope.reply_to in self._reply_futures
+            else None
+        )
 
         # Notify topic subscribers
         for callback in self._topic_subscribers.get(msg_type, []):
@@ -777,6 +852,11 @@ class MessageBus:
         # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
         if consumed and journaled:
             await self._journal.mark_delivered_async(envelope.message_id)
+
+        if on_delivered is not None:
+            on_delivered()
+        if reply_future is not None and not reply_future.done():
+            reply_future.set_result(envelope)
 
     def has_pending_task_start(self, task_id: str) -> bool:
         """Whether the router still has a queued or in-flight start for the task."""
@@ -907,6 +987,10 @@ class MessageBus:
             task, self._flush_task = self._flush_task, None
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        # Wait for any queued WAL group-commit publishes to finish before compacting/closing.
+        while self._publish_drainer is not None:
+            drainer = self._publish_drainer
+            await asyncio.gather(asyncio.shield(drainer), return_exceptions=True)
         # Receipt tasks need the journal lock, even when their sender has already been cancelled.
         if self._answer_checkpoints:
             await asyncio.gather(*(asyncio.shield(task) for task in self._answer_checkpoints), return_exceptions=True)

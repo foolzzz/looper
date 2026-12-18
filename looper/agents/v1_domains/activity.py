@@ -141,7 +141,9 @@ async def stream(server, operation, arguments, principal, headers, writer):
             replayed_events, resync_required = server._broadcaster.replay_since(last_event_id, task_id=task_id)
         elif last_event_id.isdigit() and cursor == 0:
             cursor = int(last_event_id)
-    sub = server._broadcaster.subscribe(task_id, device_id=device_id)
+    subscribe_fn = getattr(server._broadcaster, "subscribe_activity", server._broadcaster.subscribe)
+    unsubscribe_fn = getattr(server._broadcaster, "unsubscribe_activity", server._broadcaster.unsubscribe)
+    sub = subscribe_fn(task_id, device_id=device_id)
     started = False
     try:
         # Subscribe before reading: notifications during replay remain queued.
@@ -215,4 +217,4 @@ async def stream(server, operation, arguments, principal, headers, writer):
             raise OpError(ErrorCode.UNAVAILABLE, "activity is unavailable") from None
         # After headers, close the stream; reconnect replays from its last seq.
     finally:
-        server._broadcaster.unsubscribe(task_id, sub, device_id=device_id)
+        unsubscribe_fn(task_id, sub, device_id=device_id)

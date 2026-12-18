@@ -796,9 +796,9 @@ class AgentHTTPServer:
         if self._server:
             self._server.close()
         # Close idle keep-alive sockets immediately so shutdown never stalls waiting on their idle timer.
-        idle = list(self._idle_handlers)
+        idle = list(getattr(self, "_idle_handlers", ()))
         for task in idle:
-            writer = self._handlers.get(task)
+            writer = getattr(self, "_handlers", {}).get(task)
             if writer is not None:
                 try:
                     writer.close()

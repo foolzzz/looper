@@ -1079,6 +1079,81 @@ _TASK_DETAIL_CACHE_MAX = 128
 # Bounded short-TTL LRU projection cache: task_id -> (expires_at, fingerprint, projected_dict)
 _task_detail_cache: OrderedDict[str, tuple[float, tuple[Any, ...], dict[str, Any]]] = OrderedDict()
 
+# Single-roundtrip child-table watermark executed in parallel with get_task_with_steps() so the 2s
+# projection cache never returns stale data even when a child table (cost, gates, concurrency, room,
+# overrides, layers, workspaces, advisor) is mutated directly without bumping tasks.updated_at.
+_TASK_DETAIL_WATERMARK_SQL = """
+SELECT
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(sum(cost_usd), 0)
+            || ':' || count(finished_at) || ':' || count(*) FILTER (WHERE status = 'running')
+       FROM llm_records WHERE task_id = $1) AS llm_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM task_user_gates WHERE task_id = $1) AS gate_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || COALESCE(sum(post_attempts), 0)
+            || ':' || count(*) FILTER (WHERE post_state = 'sent')
+            || ':' || count(*) FILTER (WHERE post_state = 'failed')
+            || ':' || COALESCE(max(post_error), '')
+       FROM task_user_gate_messages WHERE task_id = $1) AS gate_msg_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM task_waits WHERE task_id = $1) AS wait_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+            || ':' || COALESCE(sum(max_concurrency), 0)
+       FROM agent_setting_layers) AS layer_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM agent_profiles) AS profile_sig,
+    (SELECT COALESCE(string_agg(role || '=' || profile_id, ',' ORDER BY role), '')
+       FROM task_profile_overrides WHERE task_id = $1) AS override_sig,
+    (SELECT COALESCE(string_agg(role || '=' || max_concurrency::text, ',' ORDER BY role), '')
+       FROM task_concurrency_limits WHERE task_id = $1) AS concurrency_sig,
+    (SELECT COALESCE(string_agg(role || '=' || system_prompt_mode, ',' ORDER BY role), '')
+       FROM task_system_prompt_modes WHERE task_id = $1) AS prompt_mode_sig,
+    (SELECT COALESCE(string_agg(COALESCE(step_id, '') || ':' || role || '=' || profile_id, ',' ORDER BY step_id NULLS FIRST, role), '')
+       FROM task_planner_profiles WHERE task_id = $1) AS planner_profile_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || count(*) FILTER (WHERE planner_pending)
+       FROM room_messages WHERE task_id = $1) AS room_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0) || ':' || count(*) FILTER (WHERE state = 'running')
+            || ':' || count(finished_at)
+       FROM room_consults WHERE task_id = $1) AS room_consult_sig,
+    (SELECT count(*) || ':' || COALESCE(max(id), 0)
+       FROM manager_actions WHERE task_id = $1) AS action_sig,
+    (SELECT count(*) || ':' || COALESCE(max(version), 0) || ':' || count(delivered_at)
+       FROM task_requirement_versions WHERE task_id = $1) AS req_sig,
+    (SELECT count(*) || ':' || COALESCE(max(spawn_id), 0) || ':' || count(advice)
+            || ':' || count(adopted_at) || ':' || count(unlocked_at)
+       FROM advisor_advice WHERE task_id = $1) AS advisor_sig,
+    (SELECT count(*) || ':' || COALESCE(max(version), 0)
+       FROM task_roles WHERE task_id = $1) AS role_sig,
+    (SELECT COALESCE(state, '') || ':' || COALESCE(result_commit, '') || ':' || COALESCE(removed_at::text, '')
+       FROM task_worktrees WHERE task_id = $1) AS worktree_sig,
+    (SELECT count(*) || ':' || COALESCE(max(updated_at)::text, '')
+       FROM step_workspaces WHERE task_id = $1) AS step_ws_sig,
+    (SELECT COALESCE(p.updated_at::text, '') || ':' || COALESCE(m.updated_at::text, '')
+            || ':' || COALESCE(t.delivery::text, '')
+       FROM tasks t
+       LEFT JOIN projects p ON p.id = t.project_id
+       LEFT JOIN managers m ON m.id = COALESCE(t.manager_id, 'manager')
+       WHERE t.id = $1) AS parent_sig,
+    (SELECT COALESCE(value, '') FROM system_settings WHERE key = 'engine.network_pause.enabled') AS net_pause_sig
+"""
+
+
+async def _task_detail_watermark(task_id: str) -> tuple[Any, ...] | None:
+    """Fetch a single-roundtrip freshness watermark across all child tables read by ``task_detail``.
+
+    Returns ``("no_pool",)`` when no PG pool is initialized (mocked unit tests) so fingerprint-based
+    caching remains testable without a database, or ``None`` if a partial/migrating schema cannot
+    answer the query (which safely bypasses the cache).
+    """
+    try:
+        pool = db_connection.get_pool()
+    except db_connection.PoolNotInitializedError:
+        return ("no_pool",)
+    try:
+        row = await pool.fetchrow(_TASK_DETAIL_WATERMARK_SQL, task_id)
+    except Exception:
+        return None
+    return tuple(row.values()) if row is not None else None
+
 
 def invalidate_task_detail_cache(task_id: str | None = None) -> None:
     """Drop cached ``task_detail`` projections for ``task_id`` (or all tasks when ``None`` / ``'*'``)."""
@@ -1127,12 +1202,12 @@ async def _const(value: Any) -> Any:
     return value
 
 
-async def task_detail(task_id: str, *, compact: bool = False, use_cache: bool = False) -> dict[str, Any]:
+async def task_detail(task_id: str, *, compact: bool = False, use_cache: bool = True) -> dict[str, Any]:
     """A task's detail for the console, or its compact Manager view with the same tool contract."""
-    raw = await db_tasks.get_task_with_steps(task_id)
-    if raw is None:
-        raise RequestError(HTTP_404, "task not found")
     if compact:
+        raw = await db_tasks.get_task_with_steps(task_id)
+        if raw is None:
+            raise RequestError(HTTP_404, "task not found")
         costs, agents, waits = await asyncio.gather(
             db_llm_records.task_costs([task_id]),
             agents_view(raw),
@@ -1140,9 +1215,20 @@ async def task_detail(task_id: str, *, compact: bool = False, use_cache: bool = 
         )
         return await _compact_task_detail(raw, cost=costs.get(task_id), agents=agents, waits=waits)
 
+    if use_cache:
+        raw, watermark = await asyncio.gather(
+            db_tasks.get_task_with_steps(task_id),
+            _task_detail_watermark(task_id),
+        )
+    else:
+        raw = await db_tasks.get_task_with_steps(task_id)
+        watermark = None
+    if raw is None:
+        raise RequestError(HTTP_404, "task not found")
+
     from . import admission
 
-    fingerprint = _task_detail_fingerprint(raw) if use_cache else None
+    fingerprint = (_task_detail_fingerprint(raw), watermark) if (use_cache and watermark is not None) else None
     if use_cache and fingerprint is not None:
         entry = _task_detail_cache.get(task_id)
         now_mono = time.monotonic()

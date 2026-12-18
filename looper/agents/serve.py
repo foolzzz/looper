@@ -2132,7 +2132,7 @@ async def _run_agent_system_watched(
         # Once every Manager started (and recovered its own turns): the chats' completion events, as they come due.
         await completion_service.start()
         check_starting()
-        if await _sources_configured():
+        if not hasattr(http_server, "add_mutation_listener") or await _sources_configured():
             await source_service.start()
         else:
             _start_on_wake(
@@ -2162,7 +2162,7 @@ async def _run_agent_system_watched(
         check_starting()
         await metrics_alert_service.start()
         check_starting()
-        if await _ledger_configured():
+        if not hasattr(http_server, "add_mutation_listener") or await _ledger_configured():
             await ledger_reconciler.start()
         else:
             _start_on_wake("ledger-reconciler", ledger_reconciler, ("/api/v1/ledger/", "/api/v1/system/", "/api/v1/config/"))

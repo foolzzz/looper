@@ -533,7 +533,7 @@ def test_activity_sse_streams_structured_events_with_zero_pg_rereads(
 # ---------------------------------------------------------------------------
 
 
-def test_bus_journal_append_only_deltas_skip_per_message_fsync_and_full_rewrites(
+def test_bus_journal_wal_group_commit_and_append_only_deltas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fsync_calls = 0
@@ -545,7 +545,44 @@ def test_bus_journal_append_only_deltas_skip_per_message_fsync_and_full_rewrites
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", counting_fsync)
-    journal = MessageJournal(tmp_path / "bus")
+
+    # Part A: True WAL group-commit on MessageBus.publish() batches 20 concurrent publishes into <= 2 fsyncs.
+    async def run_group_commit() -> None:
+        nonlocal fsync_calls
+        bus = MessageBus(tmp_path / "group-bus")
+        await bus.start()
+        fsync_calls = 0
+        batch = [
+            MessageEnvelope.create(
+                source=channel_address("web"),
+                target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE,
+                payload={"text": f"concurrent-{i}"},
+            )
+            for i in range(20)
+        ]
+        try:
+            await asyncio.gather(*(bus.publish(env) for env in batch))
+            assert 1 <= fsync_calls <= 2, f"expected WAL group-commit <= 2 fsyncs, got {fsync_calls}"
+            delivered = [bus.get_queue("manager").get_nowait().message_id for _ in batch]
+            assert delivered == [e.message_id for e in batch]
+        finally:
+            await bus.shutdown()
+
+        # Restart replays all 20 messages in exact FIFO order.
+        restarted = MessageBus(tmp_path / "group-bus")
+        try:
+            await restarted.start()
+            replayed = [restarted.get_queue("manager").get_nowait().message_id for _ in batch]
+            assert replayed == [e.message_id for e in batch]
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(run_group_commit())
+
+    # Part B: Append-only deltas skip whole-file rewrites and per-delta fsyncs, fold on replay, and compact cleanly.
+    fsync_calls = 0
+    journal = MessageJournal(tmp_path / "delta-bus")
     replace_calls = 0
     real_replace = journal._replace
 
@@ -565,14 +602,11 @@ def test_bus_journal_append_only_deltas_skip_per_message_fsync_and_full_rewrites
         )
         for i in range(10)
     ]
-    for env in envs:
-        journal.append(env)
+    journal.append_batch(envs)
+    assert fsync_calls == 1
+    assert not journal.has_pending_flush()
 
-    # No per-message fsync under batch threshold, yet immediately readable on replay.
-    assert fsync_calls == 0
-    assert journal.has_pending_flush()
-
-    # Metadata updates append delta lines instead of rewriting the whole file.
+    # Metadata updates append delta lines instead of rewriting the whole file or fsyncing per delta.
     assert journal.claim_notice(envs[0], "started") is True
     assert journal.claim_notice(envs[0], "started") is False
     journal.checkpoint_answer(envs[0], {"card_index": 1, "next_part": 2})
@@ -582,9 +616,11 @@ def test_bus_journal_append_only_deltas_skip_per_message_fsync_and_full_rewrites
     assert journal.mark_consumed("missing-id", "turn-99") is False
     journal.save_reply_parts({envs[2].message_id: {"part-a"}}, {envs[2].message_id: {"part-b": "sending"}})
     assert replace_calls == 0
+    assert fsync_calls == 1
+    assert journal.has_pending_flush()
 
     # Fresh journal folds all append-only deltas accurately.
-    reloaded = MessageJournal(tmp_path / "bus")
+    reloaded = MessageJournal(tmp_path / "delta-bus")
     by_id = {e.message_id: e for e in reloaded.undelivered()}
     assert by_id[envs[0].message_id].metadata["notice_claims"] == ["started"]
     assert by_id[envs[0].message_id].metadata["answer_delivery"] == {"card_index": 1, "next_part": 2}
@@ -592,9 +628,9 @@ def test_bus_journal_append_only_deltas_skip_per_message_fsync_and_full_rewrites
     assert by_id[envs[2].message_id].metadata["delivered_reply_parts"] == ["part-a"]
     assert by_id[envs[2].message_id].metadata["reply_part_stages"] == {"part-b": "sending"}
 
-    # Explicit group-commit flush runs exactly one fsync.
+    # Explicit group-commit flush runs exactly one fsync for all buffered deltas.
     journal.flush_journal()
-    assert fsync_calls == 1
+    assert fsync_calls == 2
     assert not journal.has_pending_flush()
 
     # Compaction threshold + delta folding into clean envelope lines.
