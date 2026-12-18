@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { MetricsAlertsControl } from "@/components/metrics-alerts-control";
 import { fetchProjectsList, fetchRegistry } from "@/lib/api";
 import { resolveLocale, txStatic, useLocale, type Locale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import {
   fetchTaskMetrics,
   type Compared,
@@ -205,7 +205,7 @@ export function TaskQualitySection() {
   }, []);
 
   useEffect(() => {
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["task.changed"], async (signal) => {
       await fetchTaskMetrics(WINDOW_DAYS, { project, profile }, signal)
         .then((m) => {
           if (signal.aborted) return;
@@ -215,7 +215,7 @@ export function TaskQualitySection() {
         .catch((e) => {
           if (!signal.aborted) setError(e instanceof Error ? e.message : String(e));
         });
-    }, REFRESH_MS);
+    }, { fallbackPollMs: REFRESH_MS });
   }, [project, profile]);
 
   const choose = (set: (v: string) => void) => (value: string) => {

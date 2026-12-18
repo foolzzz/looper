@@ -1,4 +1,4 @@
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -194,7 +194,7 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
     cursor.current = null;
     setView({ rows: [], answering: "", cursor: null });
     setData(null);
-    const stop = startPolling(() => read("refresh", false), REFRESH_MS);
+    const stop = startRealtimeTopic(["gate.changed", "task.changed"], () => read("refresh", false), { fallbackPollMs: REFRESH_MS });
     return () => {
       stop();
       latest.current++;

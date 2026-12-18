@@ -23,6 +23,7 @@ import {
   type AlertSender, type Intent, type IntentBinding, type IntentStatsType, type IntentType, type IntentTypeVersion,
 } from "@/lib/api-leads";
 import { label, rate } from "@/lib/leads-labels";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useLocale, type Locale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
@@ -810,9 +811,10 @@ function GroupsTab({ intentsEnabled }: { intentsEnabled: boolean }) {
     const load = () => intentRecognitionsList().then((next) => {
       if (live) { setRecognitions(next); setRecognitionError(""); }
     }, (err: unknown) => { if (live) setRecognitionError(errorText(err)); });
-    void load();
-    const timer = running ? window.setInterval(() => void load(), 5000) : null;
-    return () => { live = false; if (timer !== null) window.clearInterval(timer); };
+    const stop = startRealtimeTopic(["intent.changed"], () => load(), {
+      fallbackPollMs: running ? 5000 : 0,
+    });
+    return () => { live = false; stop(); };
   }, [attempt, running]);
   useEffect(() => {
     let live = true;

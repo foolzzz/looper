@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { getMessageCollection, type MessageCollection } from "@/lib/api-message-collection";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 
 const AUTH: Record<string, string> = { ready: "登录可用", needs_refresh: "下次读取时刷新", expired: "登录已过期", missing: "缺少登录" };
@@ -23,12 +23,12 @@ export function MessageCollectionStatus({ sourceId }: { sourceId: string }) {
   const [error, setError] = useState("");
   useEffect(() => {
     setValue(null); setError("");
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["system.changed", "attention.changed", "intent.changed"], async (signal) => {
       try {
         const found = await getMessageCollection(sourceId, signal);
         if (!signal.aborted) { setValue(found); setError(""); }
       } catch (err) { if (!signal.aborted) setError(errorText(err)); }
-    }, 15_000);
+    }, { fallbackPollMs: 15_000 });
   }, [sourceId]);
   const parity = value?.parity;
   const run = value?.latest_run;

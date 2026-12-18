@@ -8,6 +8,7 @@ import { AgentProfileSelect } from "@/components/agent-profiles";
 import { CollapsibleRow } from "@/components/collapsible-row";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ProviderNotices } from "@/components/provider-notices";
+import { startRealtimeTopic } from "@/lib/polling";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   confirmSubscriptionTarget,
@@ -2445,8 +2446,9 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
   const active = !!page?.runs.some(isActiveRun);
   useEffect(() => {
     if (!open || !active) return;
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startRealtimeTopic(["schedule.changed", "task.changed"], () => {
+      load();
+    }, { immediate: false, fallbackPollMs: REFRESH_MS });
   }, [open, active, load]);
 
   const showOlder = () => {
@@ -2740,9 +2742,9 @@ export function ProjectSchedulesSection({
   }, [projectId]);
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startRealtimeTopic(["schedule.changed", "task.changed"], () => {
+      load();
+    }, { fallbackPollMs: REFRESH_MS });
   }, [load]);
 
   /** Put the server's answer for one schedule into the list. */

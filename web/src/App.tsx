@@ -14,6 +14,7 @@ import { WorkStatusBar } from "@/components/work-status-bar";
 import { intentsSettingsGet } from "@/lib/api-leads";
 import { fetchIncidentSummary, INCIDENTS_CHANGED_EVENT, type IncidentSummary } from "@/lib/api-incidents";
 import { useSessionEnded } from "@/lib/session";
+import { startRealtimeTopic } from "@/lib/polling";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
 import { LedgerProvider, useLedger } from "@/lib/use-ledger";
 import { DashboardPage } from "@/pages/dashboard";
@@ -127,22 +128,24 @@ function WorkTopTabs({
   useEffect(() => {
     let live = true;
     let ctrl: AbortController | null = null;
-    const read = () => {
+    const read = (signal?: AbortSignal) => {
       ctrl?.abort();
-      ctrl = new AbortController();
-      fetchIncidentSummary(ctrl.signal).then(
-        (summary) => { if (live) setIncidentSummary(summary); },
+      const controller = new AbortController();
+      ctrl = controller;
+      const effectiveSignal = signal ?? controller.signal;
+      return fetchIncidentSummary(effectiveSignal).then(
+        (summary) => { if (live && !effectiveSignal.aborted) setIncidentSummary(summary); },
         () => { /* Keep last known count or omit badge when unavailable. */ },
       );
     };
-    read();
-    const timer = window.setInterval(read, 30_000);
-    window.addEventListener(INCIDENTS_CHANGED_EVENT, read);
+    const stop = startRealtimeTopic(["system.changed", "attention.changed"], read, { fallbackPollMs: 30_000 });
+    const onChanged = () => { void read(); };
+    window.addEventListener(INCIDENTS_CHANGED_EVENT, onChanged);
     return () => {
       live = false;
       ctrl?.abort();
-      window.clearInterval(timer);
-      window.removeEventListener(INCIDENTS_CHANGED_EVENT, read);
+      stop();
+      window.removeEventListener(INCIDENTS_CHANGED_EVENT, onChanged);
     };
   }, []);
 

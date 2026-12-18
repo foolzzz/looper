@@ -8,6 +8,7 @@ import { ScheduleDetail } from "@/components/schedule-detail";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import { fetchAllSchedules, fetchSchedule, runSchedule, updateSchedule, type ScheduleInfo } from "@/lib/api";
 import { useLocale } from "@/lib/i18n";
+import { startRealtimeTopic } from "@/lib/polling";
 import { lastFiredAt, omit, runNotice, useNotices, type Notice } from "@/lib/schedules";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
@@ -234,9 +235,9 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
   }, []);
 
   useEffect(() => {
-    load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return startRealtimeTopic(["schedule.changed", "task.changed"], () => {
+      load();
+    }, { fallbackPollMs: REFRESH_MS });
   }, [load]);
 
   /** Put the server's answer for one schedule into the list. */

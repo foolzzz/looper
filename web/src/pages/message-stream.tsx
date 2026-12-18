@@ -19,7 +19,7 @@ import {
 import { sinceText } from "@/lib/gates";
 import { useLocale, type Locale } from "@/lib/i18n";
 import { cn, formatBytes } from "@/lib/utils";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 
 const REFRESH_MS = 10_000;
@@ -271,14 +271,14 @@ function Chats({ sourceId, refresh }: { sourceId: string; refresh: number }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => startPolling(async (signal) => {
+  useEffect(() => startRealtimeTopic(["system.changed", "intent.changed", "attention.changed"], async (signal) => {
     try {
       const result = await fetchMessageStreamChats(sourceId, query, signal);
       if (!signal.aborted) { setChats(result.chats); setError(""); setLoading(false); }
     } catch (err) {
       if (!signal.aborted) { setError(errorText(err)); setLoading(false); }
     }
-  }, REFRESH_MS), [sourceId, query, attempt, refresh]);
+  }, { fallbackPollMs: REFRESH_MS }), [sourceId, query, attempt, refresh]);
   const include = async (chat: MessageStreamChat, included: boolean) => {
     setBusy(true);
     try {
@@ -626,7 +626,7 @@ export function MessageStreamPage({ query = "" }: { query?: string }) {
   }, []);
 
   useEffect(() => {
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["system.changed", "intent.changed", "attention.changed"], async (signal) => {
       try {
         const { sources: found } = await fetchMessageStream(signal);
         const first = found[0];
@@ -637,7 +637,7 @@ export function MessageStreamPage({ query = "" }: { query?: string }) {
       } catch (err) {
         if (!signal.aborted) setError(errorText(err));
       }
-    }, REFRESH_MS);
+    }, { fallbackPollMs: REFRESH_MS });
   }, [attempt]);
 
   const apply = useCallback(async (fields: Parameters<typeof configureMessageStream>[0]) => {

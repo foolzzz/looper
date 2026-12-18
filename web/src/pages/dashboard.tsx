@@ -1,4 +1,4 @@
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
@@ -788,11 +788,11 @@ function ManagerMetricsSection() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    return startPolling(async (signal) => {
+    return startRealtimeTopic(["task.changed", "system.changed"], async (signal) => {
       await fetchManagerMetrics(days, signal)
         .then((m) => { if (!signal.aborted) { setMetrics(m); setError(""); } })
         .catch((e) => { if (!signal.aborted) setError(e instanceof Error ? e.message : String(e)); });
-    }, METRICS_REFRESH_MS);
+    }, { fallbackPollMs: METRICS_REFRESH_MS });
   }, [days]);
 
   const choose = (next: number) => {
@@ -864,15 +864,19 @@ export function DashboardPage({ onNavigate }: { onNavigate?: (target: string) =>
   const [error, setError] = useState("");
 
   useEffect(() => {
-    return startPolling(async (signal) => {
-      await fetchOverview()
-        .then((o) => {
-          if (signal.aborted) return;
-          setOverview(o);
-          setError("");
-        })
-        .catch((e) => { if (!signal.aborted) setError(e.message); });
-    }, 5000);
+    return startRealtimeTopic(
+      ["system.changed", "task.changed", "gate.changed", "schedule.changed", "attention.changed"],
+      async (signal) => {
+        await fetchOverview()
+          .then((o) => {
+            if (signal.aborted) return;
+            setOverview(o);
+            setError("");
+          })
+          .catch((e) => { if (!signal.aborted) setError(e.message); });
+      },
+      { fallbackPollMs: 5000 },
+    );
   }, []);
 
   return (

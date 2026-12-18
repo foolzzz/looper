@@ -36,7 +36,9 @@ import {
   PRESENCE_LABELS,
   ROOM_KIND_LABELS,
   type RoomFilter,
+  appendPushedRoomMessage,
   audienceText,
+  extractPushedRoomMessage,
   filterMessages,
   fromLooper,
   isUnanswered,
@@ -46,11 +48,11 @@ import {
   roomAnchor,
   roomRoles,
 } from "@/lib/room";
-import { startPolling } from "@/lib/polling";
+import { realtimeHub, type RealtimeHub } from "@/lib/realtime-hub";
 import { cn } from "@/lib/utils";
 
-/** How often a running task's room is read again. */
-export const ROOM_REFRESH_MS = 3000;
+/** Fallback poll interval used only when SSE is disconnected. */
+export const ROOM_FALLBACK_POLL_MS = 10_000;
 
 type BadgeVariant = "default" | "warning" | "outline";
 
@@ -89,9 +91,8 @@ function when(iso: string) {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
 
-/** The task's room, read once and, while the task is active, every `ROOM_REFRESH_MS` for the newer messages. A failed
- * read keeps what was read before. */
-function useRoom(taskId: string, active: boolean) {
+/** The task's room, read once and kept up to date via `room.message` SSE push while active (with disconnected-only fallback). */
+function useRoom(taskId: string, active: boolean, hub: RealtimeHub = realtimeHub) {
   const [view, setView] = useState<RoomView | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -101,9 +102,30 @@ function useRoom(taskId: string, active: boolean) {
     // Per run of the effect: a read of an earlier run (before the task ended) never holds back this one's.
     let stopped = false;
     let busy = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+
+    const clearFallback = () => {
+      if (fallbackTimer !== undefined) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
+
+    const scheduleFallback = () => {
+      clearFallback();
+      if (stopped || !active || busy || hub.getState() === "open" || document.visibilityState === "hidden") return;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = undefined;
+        void load(controller.signal);
+      }, ROOM_FALLBACK_POLL_MS);
+    };
+
     const load = async (signal?: AbortSignal) => {
-      if (busy) return;
+      if (busy || stopped) return;
       busy = true;
+      clearFallback();
       try {
         const after = last.current;
         let next = await fetchTaskRoom(taskId, { after, signal });
@@ -116,24 +138,83 @@ function useRoom(taskId: string, active: boolean) {
         setView((prev) => mergeRoom(prev, next, !whole));
         setError("");
       } catch (err) {
-        if (!stopped) setError(err instanceof Error ? err.message : String(err));
+        if (!stopped && !signal?.aborted) setError(err instanceof Error ? err.message : String(err));
       } finally {
         busy = false;
+        if (!stopped && active && hub.getState() !== "open" && document.visibilityState !== "hidden") {
+          scheduleFallback();
+        }
       }
     };
+
+    const scheduleDebounced = () => {
+      if (stopped) return;
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = undefined;
+        void load(controller.signal);
+      }, 80);
+    };
+
     // Also once when the task ends, for its last messages.
     if (!active) {
-      load();
-      return () => { stopped = true; };
+      void load(controller.signal);
+      return () => {
+        stopped = true;
+        controller.abort();
+      };
     }
-    const stop = startPolling(async (signal) => {
-      await load(signal);
-    }, ROOM_REFRESH_MS);
+
+    const unsubRoom = hub.subscribe(["room.message"], (_topic, data) => {
+      if (stopped || data.task_id !== taskId) return;
+      const pushed = extractPushedRoomMessage(data);
+      if (pushed) {
+        last.current = Math.max(last.current, pushed.id);
+        setView((prev) => appendPushedRoomMessage(prev, pushed));
+        return;
+      }
+      scheduleDebounced();
+    });
+
+    let sawDisconnect = hub.getState() === "disconnected";
+
+    const unsubResync = hub.onResync(() => {
+      if (!stopped) scheduleDebounced();
+    });
+
+    const unsubConn = hub.onConnectionChange((nextState, prevState) => {
+      if (stopped) return;
+      if (nextState === "open") {
+        clearFallback();
+        if (sawDisconnect || prevState === "disconnected") {
+          sawDisconnect = false;
+          scheduleDebounced();
+        }
+        return;
+      }
+      if (nextState === "disconnected") sawDisconnect = true;
+      scheduleFallback();
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") clearFallback();
+      else if (hub.getState() !== "open") void load(controller.signal);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    void load(controller.signal);
+
     return () => {
       stopped = true;
-      stop();
+      if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+      clearFallback();
+      unsubRoom();
+      unsubResync();
+      unsubConn();
+      document.removeEventListener("visibilitychange", onVisibility);
+      controller.abort();
     };
-  }, [taskId, active, attempt]);
+  }, [taskId, active, attempt, hub]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return { view, error, retry };
@@ -414,7 +495,7 @@ export function TaskRoomTab({ task, filter: filterParam, role: roleParam, onFilt
               </option>
             ))}
           </select>
-          {active && <span className="text-xs text-muted-foreground sm:ml-auto">Updates every {ROOM_REFRESH_MS / 1000} s</span>}
+          {active && <span className="text-xs text-muted-foreground sm:ml-auto">Live updates</span>}
         </div>
 
         {view.more && (

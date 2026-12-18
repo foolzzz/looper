@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchChatSettings } from "@/lib/api";
 import { ledgerPage } from "@/lib/api-ledger";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
 
@@ -54,13 +55,14 @@ export function LedgerProvider({ children }: { children: ReactNode; }) {
   }, [refresh]);
   useEffect(() => {
     mounted.current = true;
-    refresh();
-    const timer = window.setInterval(refresh, 30_000);
+    const stop = startRealtimeTopic(["ledger.changed", "attention.changed"], () => {
+      refresh();
+    }, { fallbackPollMs: 30_000 });
     return () => {
       mounted.current = false;
       ++current.current;
       pending.current?.abort();
-      window.clearInterval(timer);
+      stop();
     };
   }, [refresh]);
   return <LedgerContext.Provider value={{ ...state, refresh, changed }}>

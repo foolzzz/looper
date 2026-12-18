@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import type { WorkConversationProps, WorkPaneMessage } from "@/components/work-conversation";
+import {
+  appendThinkingDelta,
+  mergeLiveToolResult,
+  settleLiveTools,
+  upsertLiveToolStart,
+  type LiveToolCall,
+  type WorkConversationProps,
+  type WorkPaneMessage,
+} from "@/components/work-conversation";
 import {
   fetchChatHistory, fetchChatMessages, fetchChatSettings, fetchChatTurn, ForeignConversationError,
   stopChatReply, watchChat, type ChatAttachmentInput, type ChatTurn, type DbChatMessage,
@@ -96,6 +104,8 @@ interface Thread {
   serverTurn: string[] | null;
   turnCap: { ids: string[]; canInterrupt: boolean; canSteer: boolean } | null;
   phase: string;
+  thinking: string;
+  liveTools: LiveToolCall[];
   notice: string;
   earlier: WorkConversationProps["earlier"];
   earlierError: string;
@@ -106,7 +116,7 @@ function empty(managerId: string, sid: string): Thread {
   return {
     managerId, sid, owned: false, history: "loading", error: "", messages: [], saved: new Set(),
     draft: "", staged: [], sending: false, ownId: null,
-    serverTurn: null, turnCap: null, phase: "", notice: "",
+    serverTurn: null, turnCap: null, phase: "", thinking: "", liveTools: [], notice: "",
     earlier: undefined, earlierError: "", earlierCursor: null,
   };
 }
@@ -434,6 +444,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
       if (!fresh() || !thread.owned || (!text.trim() && !attachments?.length)) return;
       replyRef.current.cancel(); stopPoll(); clearTimeout(capabilityTimer);
       thread.serverTurn = null; thread.notice = ""; thread.sending = true; thread.phase = "";
+      thread.thinking = ""; thread.liveTools = [];
       const id = randomId(); thread.ownId = id;
       const assistantId = `${id}:reply`;
       const displayText = attachments?.length
@@ -462,6 +473,13 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
         onEvent: event => {
           if (!current()) return;
           if (event.kind === "answer.delta") updateReply(message => ({ ...message, content: message.content + String(event.payload.text || "") }));
+          else if (event.kind === "answer.thinking") {
+            thread.thinking = appendThinkingDelta(thread.thinking, event.payload.delta ?? event.payload.text);
+          } else if (event.kind === "agent.tool.start") {
+            thread.liveTools = upsertLiveToolStart(thread.liveTools, event.payload);
+          } else if (event.kind === "agent.tool") {
+            thread.liveTools = mergeLiveToolResult(thread.liveTools, event.payload);
+          }
           else if (event.kind === "turn.started") {
             thread.turnCap = {
               ids: [id],
@@ -475,7 +493,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
             const outcome = String(event.payload.outcome || "answered");
             updateReply(message => ({ ...message, content: String(event.payload.text || message.content || "已完成。"),
               streaming: false, outcome: outcome === "stopped" ? "stopped" : undefined }));
-            thread.sending = false; thread.phase = ""; clearTimeout(capabilityTimer);
+            thread.sending = false; thread.phase = ""; thread.liveTools = settleLiveTools(thread.liveTools); clearTimeout(capabilityTimer);
             onMessageActivityRef.current?.();
             const staged = thread.staged;
             if (staged.length) {
@@ -484,12 +502,13 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
             }
           } else if (event.kind === "turn.completed" || event.kind === "turn.failed") {
             updateReply(message => ({ ...message, streaming: false })); thread.sending = false; thread.phase = "";
+            thread.liveTools = settleLiveTools(thread.liveTools);
           }
           publish();
         },
         onDone: () => {
           if (!current()) return;
-          thread.sending = false; thread.phase = ""; clearTimeout(capabilityTimer);
+          thread.sending = false; thread.phase = ""; thread.liveTools = settleLiveTools(thread.liveTools); clearTimeout(capabilityTimer);
           updateReply(message => ({ ...message, streaming: false }));
           if (!finalSeen) followTurn([id]);
           publish();
@@ -563,7 +582,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
     refusal: replaced === sid ? FOREIGN : undefined,
     draft: shown.owned ? shown.draft : "", staged: shown.owned ? shown.staged : [],
     inputHistory: shown.owned ? conversation.value.history : [],
-    phase: shown.phase, replying: shown.sending || shown.serverTurn !== null,
+    phase: shown.phase, thinking: shown.thinking, liveTools: shown.liveTools, replying: shown.sending || shown.serverTurn !== null,
     canStop: stopEnabled && runningId !== null && interruptible,
     stopRefusal: stopEnabled && runningId !== null && !interruptible ? CANNOT_INTERRUPT : undefined,
     canSteer,

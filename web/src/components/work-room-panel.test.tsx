@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkRoomPanel } from "@/components/work-room-panel";
 import type { RoomView, TaskDetail } from "@/lib/api";
+import { createRealtimeHub } from "@/lib/realtime-hub";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -180,5 +181,87 @@ describe("WorkRoomPanel", () => {
     const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="协作室指令内容"]')!;
     expect(textarea.disabled).toBe(true);
     expect(host.textContent).toContain("任务已结束，协作室只读");
+  });
+
+  it("appends room.message SSE events directly with zero periodic polling while SSE is open", async () => {
+    vi.useFakeTimers();
+    let roomViewFetches = 0;
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockEs = {
+      addEventListener(type: string, cb: EventListener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: EventListener) {
+        listeners.get(type)?.delete(cb);
+      },
+      close() {},
+    };
+    const emit = (type: string, data?: unknown) => {
+      const ev = data === undefined ? new Event(type) : new MessageEvent(type, { data: JSON.stringify(data) });
+      for (const cb of [...(listeners.get(type) ?? [])]) cb(ev);
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/tasks/room_view")) {
+        roomViewFetches += 1;
+        return new Response(JSON.stringify({ status: "ok", result: makeRoomView([]) }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 });
+    }));
+
+    const hub = createRealtimeHub({
+      eventSourceFactory: () => mockEs as unknown as EventSource,
+    });
+
+    await act(async () => {
+      root.render(<WorkRoomPanel taskId="task-sse-room" task={{ status: "running" }} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => emit("open"));
+    expect(roomViewFetches).toBe(1);
+
+    // 30s passes while SSE is open -> zero polling fetches
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(roomViewFetches).toBe(1);
+
+    // Full room.message payload appends immediately without extra HTTP round-trip
+    act(() => {
+      emit("room.message", {
+        type: "room.message",
+        task_id: "task-sse-room",
+        message_id: 42,
+        sender: "backend_dev@s1",
+        kind: "info",
+        body: "SSE endpoint ready",
+        message: {
+          id: 42,
+          from: "backend_dev@s1",
+          to: "all",
+          kind: "info",
+          body: "SSE endpoint ready",
+          at: "2026-12-18T09:10:00Z",
+          cc_planner: false,
+          answered: false,
+        },
+        ts: "2026-12-18T09:10:00Z",
+      });
+    });
+
+    expect(roomViewFetches).toBe(1);
+    expect(host.textContent).toContain("SSE endpoint ready");
+
+    hub.destroy();
+    vi.useRealTimers();
   });
 });

@@ -55,7 +55,8 @@ import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
 import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { listLiveWorkers, stopLiveWorker, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
+import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TasksPage, TaskStatusMark } from "@/pages/tasks";
@@ -552,7 +553,7 @@ function WorkPageContent({
   useEffect(() => {
     if (!taskId || !active) return;
     // One shared reader observes gates opened/closed by the Planner, not one poller per feed row.
-    return startPolling(async signal => {
+    return startRealtimeTopic(["task.changed", "gate.changed", "task.activity"], async signal => {
       const revision = takeDetailEpoch(detailEpoch.current, taskId);
       try {
         const task = await fetchTaskDetail(taskId, signal);
@@ -567,7 +568,10 @@ function WorkPageContent({
         if (!signal.aborted && detailEpochOf(detailEpoch.current, taskId) === revision)
           setDetail(current => current.id === taskId ? { ...current, error: errorText(err) } : current);
       }
-    }, 2000);
+    }, {
+      fallbackPollMs: 2000,
+      filter: (_topic, data) => !data.task_id || data.task_id === taskId,
+    });
   }, [taskId, active]);
   useEffect(() => {
     if (!taskId) return;
@@ -718,6 +722,40 @@ function WorkPageContent({
     });
     return () => { live = false; ctrl.abort(); };
   }, [taskId, shouldLoadLiveWorkers, liveWorkersRefreshToken]);
+
+  useEffect(() => {
+    if (!taskId) return;
+    return realtimeHub.subscribe(["live_worker.state"], (_topic, data) => {
+      const ev = data as unknown as LiveWorkerStateEvent;
+      if (ev.task_id !== taskId) return;
+      if (typeof ev.review_enabled === "boolean") {
+        setLiveWorkersReviewEnabled(ev.review_enabled);
+      }
+      if (ev.worker && typeof ev.worker === "object") {
+        const incoming = ev.worker;
+        setLiveWorkers((prev) => {
+          const exists = prev.some((w) => w.dispatch_id === incoming.dispatch_id);
+          return exists
+            ? prev.map((w) => (w.dispatch_id === incoming.dispatch_id ? { ...w, ...incoming } : w))
+            : [...prev, incoming];
+        });
+        return;
+      }
+      if (typeof ev.dispatch_id === "string" && ev.dispatch_id) {
+        let matched = false;
+        setLiveWorkers((prev) => prev.map((w) => {
+          if (w.dispatch_id !== ev.dispatch_id) return w;
+          matched = true;
+          return {
+            ...w,
+            ...(typeof ev.state === "string" && ev.state ? { state: ev.state as LiveWorkerSummary["state"] } : {}),
+            ...(ev.review_verdict !== undefined ? { review_verdict: ev.review_verdict as LiveWorkerSummary["review_verdict"] } : {}),
+          };
+        }));
+        if (!matched) setLiveWorkersRefreshToken((n) => n + 1);
+      }
+    });
+  }, [taskId]);
 
   const openTask = useCallback((id: string) => {
     onNavigate(`task/${encodeURIComponent(id)}`);

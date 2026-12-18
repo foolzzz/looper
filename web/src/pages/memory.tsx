@@ -11,6 +11,7 @@ import {
   type MemoryBatchItem, type MemoryCandidate, type MemoryChange, type MemoryDetail, type MemorySettingsView,
 } from "@/lib/memory";
 import { useLocale, type Locale } from "@/lib/i18n";
+import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
 import { cn } from "@/lib/utils";
@@ -235,11 +236,13 @@ export function MemoryPage({ sub = "", onNavigate }: { sub?: string; onNavigate?
   }, [filter, attempt]);
 
   // The writer commits after the confirmation, on its own clock: follow the rows it has not finished.
+  const hasPendingWrite = Boolean(items?.some((item) => item.state === "confirmed" || item.state === "writing"));
   useEffect(() => {
-    if (!items?.some((item) => item.state === "confirmed" || item.state === "writing")) return;
-    const timer = setInterval(reload, 3000);
-    return () => clearInterval(timer);
-  }, [items, reload]);
+    if (!hasPendingWrite) return;
+    return startRealtimeTopic(["memory.changed"], () => {
+      reload();
+    }, { immediate: false, fallbackPollMs: 3000 });
+  }, [hasPendingWrite, reload]);
 
   const canAct = view?.enabled === true;
   const grouped = useMemo(() => GROUPS.map((group) => ({

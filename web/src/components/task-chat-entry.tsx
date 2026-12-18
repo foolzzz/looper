@@ -3,7 +3,7 @@ import { MessageSquare } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
 import { fetchChatTargets, type ChatTargetInfo } from "@/lib/api";
 import { useLocale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 
 type Availability = { targets: ChatTargetInfo[]; reasonKey?: "checking" | "unavailable" };
 const CHECKING: Availability = { targets: [], reasonKey: "checking" };
@@ -14,7 +14,7 @@ export function useTaskChatTargets(enabled = true, mode: "once" | "poll" = "poll
   useEffect(() => {
     setAvailability(CHECKING);
     if (!enabled) return;
-    return startPolling(async signal => {
+    return startRealtimeTopic(["task.changed", "system.changed"], async signal => {
       try {
         const targets = await fetchChatTargets(signal);
         if (!signal.aborted) setAvailability({ targets });
@@ -22,7 +22,7 @@ export function useTaskChatTargets(enabled = true, mode: "once" | "poll" = "poll
         if (!signal.aborted) setAvailability({ targets: [], reasonKey: "unavailable" });
       }
       return mode === "once";
-    }, 10_000);
+    }, { fallbackPollMs: 10_000 });
   }, [enabled, mode]);
   return availability;
 }

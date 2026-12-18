@@ -1,4 +1,4 @@
-import { startPolling } from "@/lib/polling";
+import { startRealtimeTopic } from "@/lib/polling";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchProjectsList, PROJECTS_CHANGED_EVENT, type Project } from "@/lib/api";
 
@@ -32,7 +32,7 @@ export function useProjects() {
   }, []);
 
   useEffect(() => {
-    const stop = startPolling(reload, REFRESH_MS);
+    const stop = startRealtimeTopic(["project.changed", "task.changed"], reload, { fallbackPollMs: REFRESH_MS });
     window.addEventListener(PROJECTS_CHANGED_EVENT, reload);
     return () => {
       stop();

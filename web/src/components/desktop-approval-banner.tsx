@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { Monitor, ShieldAlert, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useWorkLocale } from "@/lib/i18n";
-import { startPolling } from "@/lib/polling";
+import { useRealtimeTopic } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 
@@ -83,7 +83,10 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
     }
   }, []);
 
-  useEffect(() => startPolling((signal) => fetchPending(signal), pollIntervalMs), [fetchPending, pollIntervalMs]);
+  useRealtimeTopic(["desktop_approval.changed"], (signal) => fetchPending(signal), {
+    fallbackPollMs: pollIntervalMs,
+    deps: [fetchPending],
+  });
 
   const decideGrant = async (item: PendingDesktopGrant, decision: "approve" | "reject") => {
     setBusyId(item.grant_request_id);

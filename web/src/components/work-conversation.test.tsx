@@ -4,8 +4,11 @@ import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  appendThinkingDelta,
   clearWorkComposerMemory,
+  MAX_THINKING_CHARS,
   PlannerWorkConversation,
+  settleLiveTools,
   taskConversationAddress,
   taskConversationHint,
   WorkConversation,
@@ -1123,6 +1126,108 @@ describe("work conversation", () => {
       />,
     );
     expect(container.querySelector("[data-cli-session-relay-bar]")).toBeNull();
+  });
+
+  it("renders streaming answer.thinking as a collapsed single-line strip, expands on click, and auto-collapses on finish", async () => {
+    await show(<TaskPane taskId="t1" />);
+    await say("explain");
+
+    await fire("answer.thinking", { delta: "First line of reasoning\n" });
+    await fire("answer.thinking", { delta: "Second line inspecting SSE hub" });
+
+    // Collapsed by default with single-line tail preview
+    const strip = container.querySelector("[data-thinking-strip]");
+    expect(strip).not.toBeNull();
+    const toggle = container.querySelector<HTMLButtonElement>("[data-thinking-toggle]");
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector("[data-thinking-preview]")?.textContent).toBe("Second line inspecting SSE hub");
+    expect(container.querySelector("[data-thinking-content]")).toBeNull();
+
+    // Click expands full reasoning stream
+    await act(async () => {
+      toggle?.click();
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector("[data-thinking-content]")?.textContent).toContain("First line of reasoning");
+    expect(container.querySelector("[data-thinking-content]")?.textContent).toContain("Second line inspecting SSE hub");
+
+    // When answer finishes, thinking strip auto-collapses cleanly
+    await fire("answer.final", { text: "Done!", outcome: "answered" });
+    expect(container.querySelector("[data-thinking-toggle]")?.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector("[data-thinking-content]")).toBeNull();
+  });
+
+  it("renders agent.tool.start as a live running pill and merges in-place when agent.tool arrives with matching tool_use_id", async () => {
+    await show(<TaskPane taskId="t1" />);
+    await say("run tests");
+
+    await fire("agent.tool.start", { tool_use_id: "tu-1", name: "Bash", label: "Running unit tests" });
+    expect(container.querySelectorAll('[data-live-tool="tu-1"]')).toHaveLength(1);
+    const runningPill = container.querySelector<HTMLButtonElement>('[data-live-tool="tu-1"]');
+    expect(runningPill?.getAttribute("data-live-tool-status")).toBe("running");
+    expect(runningPill?.textContent).toContain("Running unit tests");
+
+    // Matching agent.tool upgrades in-place without duplicating
+    await fire("agent.tool", {
+      tool_use_id: "tu-1",
+      name: "Bash",
+      args: '{"command":"npm test"}',
+      result: "All tests passed",
+      is_error: false,
+    });
+    expect(container.querySelectorAll('[data-live-tool="tu-1"]')).toHaveLength(1);
+    const donePill = container.querySelector<HTMLButtonElement>('[data-live-tool="tu-1"]');
+    expect(donePill?.getAttribute("data-live-tool-status")).toBe("completed");
+    expect(donePill?.textContent).toContain("Running unit tests");
+
+    // Clicking completed pill reveals bounded details drawer
+    await act(async () => {
+      donePill?.click();
+    });
+    expect(container.querySelector('[data-live-tool-detail="tu-1"]')?.textContent).toContain("All tests passed");
+
+    // Error tool upgrades in-place to error status
+    await fire("agent.tool.start", { tool_use_id: "tu-2", name: "Read", label: "Reading config" });
+    await fire("agent.tool", {
+      tool_use_id: "tu-2",
+      name: "Read",
+      args: '{"path":"missing.json"}',
+      result: "ENOENT",
+      is_error: true,
+    });
+    expect(container.querySelectorAll('[data-live-tool="tu-2"]')).toHaveLength(1);
+    expect(container.querySelector('[data-live-tool="tu-2"]')?.getAttribute("data-live-tool-status")).toBe("error");
+    expect(container.querySelector('[data-live-tool="tu-2"]')?.className).toContain("pointer-coarse:min-h-11");
+  });
+
+  it("settles zero-output running tools on turn end and bounds thinking stream length while ignoring empty deltas", async () => {
+    await show(<TaskPane taskId="t1" />);
+    await say("run silent cmd");
+
+    // Empty thinking delta does not render a blank strip
+    await fire("answer.thinking", { delta: "" });
+    expect(container.querySelector("[data-thinking-strip]")).toBeNull();
+
+    // Zero-output tool stays running until turn finishes, then settles to completed on answer.final
+    await fire("agent.tool.start", { tool_use_id: "tu-silent", name: "Bash", label: "touch file" });
+    await fire("agent.tool", { tool_use_id: "tu-silent", name: "Bash", args: "{}", result: "", is_error: false });
+    expect(container.querySelector('[data-live-tool="tu-silent"]')?.getAttribute("data-live-tool-status")).toBe("running");
+
+    await fire("answer.final", { text: "All set.", outcome: "answered" });
+    expect(container.querySelector('[data-live-tool="tu-silent"]')?.getAttribute("data-live-tool-status")).toBe("completed");
+
+    // Helper unit invariants: settleLiveTools keeps error untouched and appendThinkingDelta caps to MAX_THINKING_CHARS
+    const settled = settleLiveTools([
+      { tool_use_id: "a", name: "Bash", label: "a", status: "running" },
+      { tool_use_id: "b", name: "Read", label: "b", status: "error" },
+    ]);
+    expect(settled.map((t) => t.status)).toEqual(["completed", "error"]);
+
+    const huge = appendThinkingDelta("x".repeat(MAX_THINKING_CHARS), "TAIL_MARKER");
+    expect(huge.length).toBe(MAX_THINKING_CHARS);
+    expect(huge.startsWith("…\n")).toBe(true);
+    expect(huge.endsWith("TAIL_MARKER")).toBe(true);
+    expect(appendThinkingDelta("abc", "")).toBe("abc");
   });
 });
 
