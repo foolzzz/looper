@@ -96,12 +96,21 @@ describe("WorkDiffViewer", () => {
     expect(split[3].right?.text).toBe("const c = 4;");
   });
 
-  it("formats line-level comments cleanly for agent rework", () => {
-    const text = formatReviewFeedback([
-      { id: "1", path: "src/app.ts", line: 2, side: "new", codeLine: "const b = 3;", body: "改为只读常量" },
-    ]);
-    expect(text).toContain("`src/app.ts` (L2)");
-    expect(text).toContain("改为只读常量");
+  it("formats line-level comments cleanly for agent rework in zh and en", () => {
+    const sample = [
+      { id: "1", path: "src/app.ts", line: 2, side: "new" as const, codeLine: "const b = 3;", body: "改为只读常量" },
+      { id: "2", path: "src/app.ts", line: 2, side: "old" as const, codeLine: "const b = 2;", body: "Keep old value" },
+    ];
+    const zhText = formatReviewFeedback(sample, "zh");
+    expect(zhText).toContain("`src/app.ts` (L2)");
+    expect(zhText).toContain("旧行 L2");
+    expect(zhText).toContain("改为只读常量");
+
+    const enText = formatReviewFeedback(sample, "en");
+    expect(enText).toContain("Please address the following line-level code review comments");
+    expect(enText).toContain("`src/app.ts` (L2)");
+    expect(enText).toContain("`src/app.ts` (old L2)");
+    expect(enText).not.toContain("请根据以下");
   });
 
   it("loads tasks/diff, switches Unified/Split, adds a line review comment and sends it to the agent", async () => {
@@ -150,8 +159,9 @@ describe("WorkDiffViewer", () => {
     await act(async () => { saveBtn.click(); });
     expect(host.textContent).toContain("已暂存 1 条行级评审意见");
 
-    // Switch to Split view and verify no crash.
-    const splitBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Split"))!;
+    // Switch to Split view and verify localized label + no crash.
+    const splitBtn = host.querySelector<HTMLButtonElement>('button[data-diff-view-mode="split"]')!;
+    expect(splitBtn.textContent).toContain("分栏");
     await act(async () => { splitBtn.click(); });
     expect(host.textContent).toContain("const c = 4;");
 
@@ -190,15 +200,16 @@ describe("WorkDiffViewer", () => {
 
     expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 0 / 2");
 
-    // Click "下一未阅" to jump from src/app.ts to src/utils.ts.
+    // Click "下一未阅" to jump from src/app.ts to src/utils.ts while staying in combined "all" view.
     const nextBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("下一未阅"))!;
     await act(async () => { nextBtn.click(); });
+    expect(host.querySelector("[data-diff-scope]")?.getAttribute("data-diff-scope")).toBe("all");
     expect(host.textContent).toContain("export function ok()");
 
-    // Mark src/utils.ts as viewed -> persists signature and automatically jumps to src/app.ts (next unviewed).
-    const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    expect(checkbox.checked).toBe(false);
-    await act(async () => { checkbox.click(); });
+    // Mark src/utils.ts as viewed -> persists signature.
+    const utilsCheckbox = host.querySelector<HTMLInputElement>('input[data-diff-file-viewed="src/utils.ts"]')!;
+    expect(utilsCheckbox.checked).toBe(false);
+    await act(async () => { utilsCheckbox.click(); });
 
     expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 1 / 2");
     expect(host.textContent).toContain("const c = 4;");
@@ -206,8 +217,8 @@ describe("WorkDiffViewer", () => {
     expect(persisted["src/utils.ts"]).toBe(diffFileSignature(fileB));
 
     // Mark src/app.ts as viewed -> progress becomes 2 / 2 and "下一未阅" disappears.
-    const secondCheckbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    await act(async () => { secondCheckbox.click(); });
+    const appCheckbox = host.querySelector<HTMLInputElement>('input[data-diff-file-viewed="src/app.ts"]')!;
+    await act(async () => { appCheckbox.click(); });
     expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 2 / 2");
     expect([...host.querySelectorAll("button")].find((b) => b.textContent?.includes("下一未阅"))).toBeUndefined();
   });
@@ -329,6 +340,8 @@ describe("WorkDiffViewer", () => {
 
     expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("Viewed 0 / 1");
     expect(host.textContent).toContain("Next unviewed");
+    expect(host.querySelector('button[data-diff-view-mode="unified"]')?.textContent).toContain("Unified");
+    expect(host.querySelector('button[data-diff-view-mode="split"]')?.textContent).toContain("Split");
 
     const addBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Add review comment on src/app.ts line 2"]')!;
     await act(async () => { addBtn.click(); });
@@ -350,6 +363,7 @@ describe("WorkDiffViewer", () => {
     expect(sendCalls[1].body.delivery).toBeUndefined();
     expect(sendCalls[1].body.session_id).toBe("task-chat:t-fb");
     expect(String(sendCalls[1].body.text)).toContain("Add null check");
+    expect(String(sendCalls[1].body.text)).toContain("Please address the following line-level code review comments");
     expect(onSent).toHaveBeenCalledOnce();
     expect(host.querySelector('[role="status"]')?.textContent).toContain("regular chat");
   });
@@ -542,7 +556,18 @@ describe("WorkDiffViewer", () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "未提交草稿内容");
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(window.sessionStorage.getItem(diffDraftStorageKey("t-draft", "src/app.ts", 3))).toBe("未提交草稿内容");
+    expect(window.sessionStorage.getItem(diffDraftStorageKey("t-draft", "src/app.ts", "new", 3))).toBe("未提交草稿内容");
+
+    // Old and new side drafts on the same line number use distinct storage keys and never collide.
+    expect(diffDraftStorageKey("t-draft", "src/app.ts", "old", 2)).not.toBe(
+      diffDraftStorageKey("t-draft", "src/app.ts", "new", 2),
+    );
+
+    // Pressing Escape while composing (IME) does not close the editor; normal Escape closes while preserving draft.
+    const composingEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    Object.defineProperty(composingEsc, "isComposing", { value: true });
+    await act(async () => { textarea.dispatchEvent(composingEsc); });
+    expect(host.querySelector('textarea[aria-label="输入行级评审意见"]')).not.toBeNull();
 
     // Switch to another task, then switch back to t-draft.
     await act(async () => {
@@ -561,5 +586,12 @@ describe("WorkDiffViewer", () => {
     const restoredTextarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
     expect(restoredTextarea).not.toBeNull();
     expect(restoredTextarea.value).toBe("未提交草稿内容");
+
+    // Normal Escape closes the inline editor safely WITHOUT erasing the persisted line draft.
+    await act(async () => {
+      restoredTextarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(host.querySelector('textarea[aria-label="输入行级评审意见"]')).toBeNull();
+    expect(window.sessionStorage.getItem(diffDraftStorageKey("t-draft", "src/app.ts", "new", 3))).toBe("未提交草稿内容");
   });
 });

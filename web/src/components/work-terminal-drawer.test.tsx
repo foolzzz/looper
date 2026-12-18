@@ -590,4 +590,41 @@ describe("WorkTerminalDrawer", () => {
 
     queue.dispose();
   });
+
+  it("localizes TerminalTabPane placeholder, aria-label, connecting, exited, and error strings in en locale", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const exitListeners = new Set<(ev: { sessionId: string; code: number | null }) => void>();
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn()
+        .mockResolvedValueOnce({ ok: true, sessionId: "term-en-1", cwd: "/tmp/en-repo" })
+        .mockResolvedValueOnce({ ok: false }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn(() => () => {}),
+      onExit: vi.fn((cb) => { exitListeners.add(cb); return () => { exitListeners.delete(cb); }; }),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+
+    await act(async () => {
+      root.render(<WorkTerminalDrawer taskId="t-en" cwd="/tmp/en-repo" open onClose={vi.fn()} />);
+    });
+    await settle();
+
+    expect(host.textContent).toContain("Connecting to terminal…");
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Terminal command input"]')!;
+    expect(input).not.toBeNull();
+    expect(input.placeholder).toBe("Type a command and press Enter…");
+
+    act(() => {
+      for (const cb of exitListeners) cb({ sessionId: "term-en-1", code: 0 });
+    });
+    expect(input.placeholder).toBe("Terminal exited. Click Restart above to reopen.");
+
+    // Failed open shows localized English fallback error message.
+    await act(async () => {
+      root.render(<WorkTerminalDrawer taskId="t-en-err" cwd="/tmp/en-err" open onClose={vi.fn()} />);
+    });
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Unable to start local terminal");
+  });
 });

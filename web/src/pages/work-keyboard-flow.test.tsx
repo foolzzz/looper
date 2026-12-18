@@ -175,20 +175,38 @@ describe("WorkPage keyboard flow, Mod+F in-chat search & split-pane focus flash"
     expect(navigated.at(-1)).toBe("task/t-1");
     await renderPage("task/t-1");
 
-    // Mod+3 jumps to the 3rd visible nav item in the Work list.
+    // Mod+3 is IGNORED in regular web browsers (no window.looperDesktop) to avoid hijacking browser tab switching.
     const visibleLinks = [...host.querySelectorAll<HTMLAnchorElement>('[data-work-list-pane] a[href^="#work/"]')];
     expect(visibleLinks.length).toBeGreaterThanOrEqual(3);
-    await act(async () => {
-      window.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "3",
-          code: "Digit3",
-          ctrlKey: true,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
+    const webDigitEvent = new KeyboardEvent("keydown", {
+      key: "3",
+      code: "Digit3",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
     });
+    const navCountBeforeWebDigit = navigated.length;
+    await act(async () => { window.dispatchEvent(webDigitEvent); });
+    expect(webDigitEvent.defaultPrevented).toBe(false);
+    expect(navigated.length).toBe(navCountBeforeWebDigit);
+
+    // Inside Electron desktop (window.looperDesktop present), Mod+3 jumps to the 3rd visible item.
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { isDesktop: true };
+    try {
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "3",
+            code: "Digit3",
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+    } finally {
+      delete (window as unknown as { looperDesktop?: unknown }).looperDesktop;
+    }
     const jumpedTarget = navigated.at(-1)!;
     expect(jumpedTarget).toBeTruthy();
     await renderPage(jumpedTarget);
@@ -207,6 +225,56 @@ describe("WorkPage keyboard flow, Mod+F in-chat search & split-pane focus flash"
     });
     expect(navigated.at(-1)).toBe("task/t-1");
     await renderPage("task/t-1");
+
+    // Mod+Shift+ArrowDown and Mod+[ / Mod+] are IGNORED inside editable inputs, .xterm terminals, and IME composition.
+    const guardedCount = navigated.length;
+    const composerTa = document.createElement("textarea");
+    host.append(composerTa);
+    composerTa.focus();
+    const taArrow = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      ctrlKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => { composerTa.dispatchEvent(taArrow); });
+    expect(taArrow.defaultPrevented).toBe(false);
+    expect(navigated.length).toBe(guardedCount);
+    composerTa.remove();
+
+    const xtermHost = document.createElement("div");
+    xtermHost.className = "xterm";
+    const xtermInput = document.createElement("div");
+    xtermInput.tabIndex = 0;
+    xtermHost.append(xtermInput);
+    host.append(xtermHost);
+    xtermInput.focus();
+    const xtermBracket = new KeyboardEvent("keydown", {
+      key: "]",
+      code: "BracketRight",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => { xtermInput.dispatchEvent(xtermBracket); });
+    expect(xtermBracket.defaultPrevented).toBe(false);
+    expect(navigated.length).toBe(guardedCount);
+    xtermHost.remove();
+
+    const imeArrow = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      ctrlKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(imeArrow, "isComposing", { value: true });
+    await act(async () => { window.dispatchEvent(imeArrow); });
+    expect(imeArrow.defaultPrevented).toBe(false);
+    expect(navigated.length).toBe(guardedCount);
 
     // Mouse side button 4 (forward) navigates forward to jumpedTarget.
     await act(async () => {
@@ -268,12 +336,45 @@ describe("WorkPage keyboard flow, Mod+F in-chat search & split-pane focus flash"
     });
     expect(host.querySelector("[data-chat-find-count]")?.textContent).toBe("1 / 2");
 
-    // Esc closes find bar and cleans up all <mark> highlights.
+    // IME composing Enter/Escape inside find input are ignored.
+    const imeEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    Object.defineProperty(imeEsc, "isComposing", { value: true });
+    await act(async () => { input.dispatchEvent(imeEsc); });
+    expect(host.querySelector("[data-work-chat-find-bar]")).not.toBeNull();
+
+    // Clicking elsewhere blurs find input; pressing Mod+F again re-focuses and selects it.
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+    const selectSpy = vi.spyOn(input, "select");
     await act(async () => {
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(document.activeElement).toBe(input);
+    expect(selectSpy).toHaveBeenCalled();
+
+    // Window Escape closes the find bar even when focus moved to transcript body.
+    input.blur();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(host.querySelector("[data-work-chat-find-bar]")).toBeNull();
     expect(host.querySelectorAll("mark[data-chat-find-match]")).toHaveLength(0);
+
+    // Mod+F MUST NOT hijack when focus is inside .xterm or [data-diff-viewer].
+    const diffHost = document.createElement("div");
+    diffHost.setAttribute("data-diff-viewer", "");
+    const diffBtn = document.createElement("button");
+    diffHost.append(diffBtn);
+    host.append(diffHost);
+    diffBtn.focus();
+    const diffFindEv = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => { diffBtn.dispatchEvent(diffFindEv); });
+    expect(diffFindEv.defaultPrevented).toBe(false);
+    expect(host.querySelector("[data-work-chat-find-bar]")).toBeNull();
+    diffHost.remove();
 
     // Mod+/ toggles keyboard shortcuts help overlay.
     await act(async () => {
