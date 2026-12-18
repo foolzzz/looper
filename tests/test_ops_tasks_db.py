@@ -49,13 +49,19 @@ class _Chat:
         self.speaker = SpeakerKind.OPERATOR  # who the next turns are classified as
         self.client_id: str | None = None
         self.principal: Any = None  # the chat scope's principal of the next turns (the operator profile's sessions)
+        self.bound: bool = False  # explicit chat binding metadata for group turns
+        self.sender_kind: str = "person"
 
     async def say(self, text: str, *calls: tuple[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        metadata: dict[str, Any] = {"origin_channel_id": self.channel_id}
+        if self.group and self.bound:
+            metadata["explicit_chat_binding"] = True
         envelope = MessageEnvelope.create(
             source=LARK, target=LARK, message_type=MessageType.USER_MESSAGE,
             payload={"text": text, "channel_context": {"chat_id": "oc_1", "sender_id": self.sender,
+                                                       "sender_kind": self.sender_kind,
                                                        "chat_type": "group" if self.group else "p2p"}},
-            correlation_id=f"corr-{len(self.turns)}", metadata={"origin_channel_id": self.channel_id},
+            correlation_id=f"corr-{len(self.turns)}", metadata=metadata,
         )
         turn = Turn(channel="lark", chat="oc_1", message_id=envelope.message_id, envelope=envelope, sender=self.sender,
                     group=self.group, channel_id=self.channel_id, speaker=self.speaker, client_id=self.client_id,
@@ -739,7 +745,13 @@ def test_a_project_made_by_someone_else_before_the_confirmation_is_not_started_i
     run_db(test, monkeypatch)
 
 
-@pytest.mark.parametrize("who", ["lark direct, not the operator", "lark group, the operator's id", "api client"])
+@pytest.mark.parametrize("who", [
+    "lark direct, not the operator",
+    "lark unbound group, the operator's id",
+    "lark bound group, another member",
+    "lark bound group, bot sender",
+    "api client",
+])
 def test_start_is_ignored_for_anyone_but_the_operators_own_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, who: str,
 ) -> None:
@@ -747,7 +759,7 @@ def test_start_is_ignored_for_anyone_but_the_operators_own_turn(
     from looper.agents.ops.tasks import _create
 
     async def test(pool: Any) -> None:
-        if who == "lark group, the operator's id":
+        if who.startswith("lark ") and who != "lark direct, not the operator":
             _operator(monkeypatch)
         await _project(pool)
         if who == "api client":
@@ -759,14 +771,20 @@ def test_start_is_ignored_for_anyone_but_the_operators_own_turn(
             result = await _create(Call({**_CREATE, "start": True}, turn, chat.ops._platform))
             blocks = turn.blocks
         else:
-            chat = _Chat(tmp_path, group=who.startswith("lark group"))
+            is_group = "group" in who
+            chat = _Chat(tmp_path, group=is_group)
+            chat.bound = "bound group" in who and "unbound" not in who
+            if "another member" in who:
+                chat.sender = "ou_other"
+            if "bot sender" in who:
+                chat.sender_kind = "bot"
             (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
             assert answer["status"] == "ok", answer
             result, blocks = answer["result"], chat.turns[0].blocks
         assert (result["status"], result["started"]) == ("ready", False)
         assert "operator's own" in result["not_started"]
         assert _starts(chat) == []
-        assert blocks[0].endswith(GROUP_START_QUESTION if who.startswith("lark group") else START_QUESTION)
+        assert blocks[0].endswith(GROUP_START_QUESTION if "group" in who else START_QUESTION)
 
     run_db(test, monkeypatch)
 
@@ -805,24 +823,56 @@ def test_the_operators_own_api_call_starts_and_a_new_project_never_starts_for_an
     run_db(test, monkeypatch)
 
 
-def test_the_operators_own_group_session_never_starts_a_task_as_it_is_created(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+@pytest.mark.parametrize("via", ["bound_group_envelope", "operator_group_principal"])
+def test_the_operators_own_bound_group_turn_starts_without_group_start_question_or_configuration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, via: str,
 ) -> None:
     from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
-    from looper.db import tasks
 
     async def test(pool: Any) -> None:
         await _project(pool)
         chat = _Chat(tmp_path, group=True)
-        chat.principal = Principal(ScopeAudience.OPERATOR, PrincipalKind.PERSON, "scope-1", 1)
+        if via == "bound_group_envelope":
+            _operator(monkeypatch)
+            chat.bound = True
+        else:
+            chat.principal = Principal(ScopeAudience.OPERATOR, PrincipalKind.PERSON, "scope-1", 1)
         (answer,) = await chat.say("创建并启动", ("looper_task_create", {**_CREATE, "start": True}))
         assert answer["status"] == "ok", answer
         result = answer["result"]
-        assert (result["status"], result["started"]) == ("ready", False)
-        assert "operator's own direct turn" in result["not_started"]
-        assert _starts(chat) == []
-        assert chat.turns[0].blocks == [GROUP_START_QUESTION]
-        assert (await tasks.get_task(result["task_id"], pool=pool))["status"] == "init"
+        assert (result["status"], result["started"], "not_started" in result) == ("started", True, False)
+        assert _starts(chat) == [result["task_id"]]
+        # No private configuration and no redundant start question are appended to the group reply.
+        assert chat.turns[0].blocks == []
+        assert chat.turns[0].created_task_blocks == {}
+
+    run_db(test, monkeypatch)
+
+
+def test_bound_group_new_project_with_start_requires_at_most_one_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        _operator(monkeypatch)
+        await pool.execute(
+            "INSERT INTO channel_configs (channel_id, channel_type, display_name, enabled) "
+            "VALUES ('channel-lark', 'lark', 'Lark', true) ON CONFLICT (channel_id) DO NOTHING"
+        )
+        await pool.execute(
+            "INSERT INTO manager_chat_bindings (channel_id, chat_id, manager_id) "
+            "VALUES ('channel-lark', 'oc_1', 'manager')"
+        )
+        chat = _Chat(tmp_path, group=True)
+        chat.bound = True
+        (asked,) = await chat.say("在新项目 Tetris 创建并启动", ("looper_task_create", {**_NEW_PROJECT, "start": True}))
+        assert asked["status"] == "needs_confirmation", asked
+        assert "并在创建后立即启动它吗" in chat.turns[0].blocks[0]
+        (done,) = await chat.say("确认", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["status"] == "ok", done
+        result = done["result"]
+        assert (result["status"], result["started"], result["project_created"]) == ("started", True, True)
+        assert _starts(chat) == [result["task_id"]]
+        assert all(GROUP_START_QUESTION not in block for block in chat.turns[1].blocks)
 
     run_db(test, monkeypatch)
 

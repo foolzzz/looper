@@ -1,14 +1,13 @@
 """The Manager's T1 tools (Manager tools RFC, section 7): the overview, tasks, and changing them.
 
 Each tool calls the code the dashboard's API calls (``projects``, the
-TaskRouter's messages, ``db.task_changes``), so the two check alike. Without
-``start``, a task the Manager creates is ready, not started; Looper adds its
+TaskRouter's messages, ``db.task_changes``), so the two check alike. Without ``start``, a task the Manager creates is ready, not started; Looper adds its
 configuration and the question whether to start it to the Manager's reply (in a
 group chat only the question: the configuration is the operator's). With
-``start`` (the operator's own direct turn only), an existing project's task is
-created and started in one call, and for a new project the one confirmation
-covers the start too. A new project, and cancelling a task, are ``high``: the
-user confirms them first.
+``start`` (the operator's own turn, including in an explicitly bound group chat),
+an existing project's task is created and started in one call, and for a new
+project the one confirmation covers the start too. A new project, and cancelling
+a task, are ``high``: the user confirms them first.
 """
 
 from __future__ import annotations
@@ -349,11 +348,12 @@ def _bound(arguments: Mapping[str, Any]) -> str:
 
 
 async def _start_allowed(turn: Turn) -> bool:
-    """Whether ``turn`` is the operator's own, as code tells it from the typed turn (``service.operator_call``): only
-    there does ``start`` start a task as it is created; a group chat, a member and an API client's turn never do."""
+    """Whether ``turn`` is the operator's own, as code tells it from the typed turn (``service.operator_call``):
+    the operator's direct turn, or the operator's own turn in an explicitly bound group chat. An unbound group,
+    another member, an autonomous turn and an API client's turn never start a task as it is created."""
     from .service import operator_call
 
-    return not turn.autonomous and not turn.group and await operator_call(turn)
+    return not turn.autonomous and await operator_call(turn)
 
 
 async def _new_project(call: Call) -> str | None:
@@ -514,9 +514,14 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
         held = await _start_created(call, task_id, created, origin_session)
     started = asked and held is None
     if turn.group or origin_session is not None:
-        block = GROUP_START_QUESTION  # a group chat and a task conversation never start a task as it is created
-        told = ("In this group chat Looper adds only the question whether to start it now after your reply, not the "
-                "task's configuration; do not repeat the question or list the configuration.")
+        if started:
+            block = None
+            told = ("In this group chat Looper does not append the task's configuration or a start question because "
+                    "the task is already started; reply briefly without listing private configuration.")
+        else:
+            block = GROUP_START_QUESTION  # a group chat that did not start the task asks without its configuration
+            told = ("In this group chat Looper adds only the question whether to start it now after your reply, not "
+                    "the task's configuration; do not repeat the question or list the configuration.")
     else:
         block = result["configuration"]
         if fallbacks:
@@ -528,9 +533,10 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
         else:
             told = ("Looper adds the task's configuration and the question whether to start it now after your "
                     "reply; do not repeat them.")
-    turn.blocks.append(block)
-    if not started:  # a start later in this turn changes the block (``_control``)
-        turn.created_task_blocks[task_id] = block
+    if block is not None:
+        turn.blocks.append(block)
+        if not started:  # a start later in this turn changes the block (``_control``)
+            turn.created_task_blocks[task_id] = block
     answer = {"task_id": task_id, "name": shown, "status": "started" if started else "ready",
               "project": project["name"], "project_created": created, "work_dir": result["work_dir"],
               "workspace_mode": result["workspace"]["mode"]}
@@ -544,10 +550,11 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
 
 async def _start_created(call: Call, task_id: str, created_project: bool, origin_session: str | None) -> str | None:
     """Start the task ``call`` just created (``start``), as ``looper_task_control`` starts a ready task; None once
-    started, else why it was left ready. Only the operator's own turn starts it; a new project only through the
-    confirmation that named the start; a project made by someone else meanwhile is not the one confirmed."""
+    started, else why it was left ready. Only the operator's own turn starts it (direct or in an explicitly bound
+    group); a new project only through the confirmation that named the start; a project made by someone else
+    meanwhile is not the one confirmed."""
     if origin_session is not None or call.confirmation.get("session_key") or not await _start_allowed(call.turn):
-        return "start is for the operator's own direct turn only"
+        return "start is for the operator's own turn only"
     if (call.confirmation.get(START_WITH_PROJECT) is True) != created_project:
         return "the project was not the one the user confirmed to create"
     from ..projects import start_ready_task
