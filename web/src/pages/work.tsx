@@ -1389,6 +1389,7 @@ function WorkPageContent({
           taskRefreshToken={taskRefreshToken}
           preferredProjectId={preferredProjectId}
           selectedLiveWorkerDispatchId={selectedLiveWorkerId}
+          selectedTaskManagerId={selected?.manager_id ?? liveWorkers[0]?.manager_id ?? null}
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
@@ -2021,14 +2022,27 @@ function WorkPageContent({
                     className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-xs text-destructive"
                   >
                     <span className="[overflow-wrap:anywhere]">{liveWorkersError}</span>
-                    <button
-                      type="button"
-                      aria-label={tx("关闭错误", "Dismiss error")}
-                      onClick={() => setLiveWorkersError(null)}
-                      className="rounded p-0.5 hover:bg-destructive/15"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        data-live-workers-retry=""
+                        onClick={() => {
+                          setLiveWorkersError(null);
+                          bumpLiveWorkers();
+                        }}
+                        className="rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        {tx("重试", "Retry")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={tx("关闭错误", "Dismiss error")}
+                        onClick={() => setLiveWorkersError(null)}
+                        className="rounded p-0.5 hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                 )}
                 {liveWorkersNotice && (
@@ -2042,7 +2056,7 @@ function WorkPageContent({
                       type="button"
                       aria-label={tx("关闭提示", "Dismiss notice")}
                       onClick={() => setLiveWorkersNotice(null)}
-                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       <X className="h-3 w-3" aria-hidden="true" />
                     </button>
@@ -2090,10 +2104,6 @@ function WorkPageContent({
                       key={selectedLiveWorker.dispatch_id}
                       taskId={taskId}
                       worker={selectedLiveWorker}
-                      reviewEnabled={liveWorkersReviewEnabled}
-                      globalReviewEnabled={liveWorkersGlobalReviewEnabled}
-                      onReviewChanged={handleReviewChanged}
-                      onBack={() => setSelectedLiveWorkerId(null)}
                       onWorkerUpdated={(updated) => {
                         setLiveWorkers((prev) =>
                           prev.map((w) => (w.dispatch_id === updated.dispatch_id ? updated : w)),

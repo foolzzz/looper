@@ -260,4 +260,70 @@ describe("WorkDelegationCapsules", () => {
     expect(listLiveWorkers).toHaveBeenCalledWith("task-live99");
     expect(host.querySelector('[data-delegation-worker-seat="backend@w1"]')).not.toBeNull();
   });
+
+  it("provides actionable Retry buttons on collab and live-worker load errors", async () => {
+    vi.mocked(listCollabRequests)
+      .mockRejectedValueOnce(new Error("collab offline"))
+      .mockResolvedValueOnce([
+        {
+          collab_id: "col-retry",
+          from_manager_id: "manager",
+          to_manager_id: "manager-core",
+          collab_kind: "handoff",
+          caller_tier: "manager",
+          hop_depth: 0,
+          subject: "排查重试",
+          payload: { task_ids: ["task-retry-1"] },
+          effective_capabilities: ["tasks"],
+          state: "accepted",
+          response_text: "已恢复接单。",
+          created_at: "2026-12-18T04:00:00Z",
+          updated_at: "2026-12-18T04:01:00Z",
+        },
+      ]);
+    vi.mocked(listLiveWorkers)
+      .mockRejectedValueOnce(new Error("workers offline"))
+      .mockResolvedValueOnce({
+        task_id: "task-retry-1",
+        coordinator_mode: "employee",
+        coordinator_session_key: "task:web:task-retry-1",
+        workers: [],
+      });
+
+    const extracted = extractDelegationCapsules(
+      "已转交。\n\n⚡ 已转交 Core Lead（manager-core）跟进：排查重试（协作单 #col-retry · 任务 #task-retry-1）",
+    );
+    await act(async () => {
+      root.render(<WorkDelegationCapsules capsules={extracted.capsules} />);
+    });
+    await settle();
+
+    const detailsBtn = host.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    await act(async () => {
+      detailsBtn.click();
+    });
+    await settle();
+
+    expect(host.querySelector("[data-delegation-error]")).not.toBeNull();
+    expect(host.querySelector("[data-delegation-workers-error]")).not.toBeNull();
+
+    // Retry collab load
+    const retryCollab = host.querySelector<HTMLButtonElement>("[data-delegation-retry]")!;
+    await act(async () => {
+      retryCollab.click();
+    });
+    await settle();
+    expect(listCollabRequests).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("[data-delegation-error]")).toBeNull();
+    expect(host.textContent).toContain("已恢复接单");
+
+    // Retry live workers load
+    const retryWorkers = host.querySelector<HTMLButtonElement>("[data-delegation-workers-retry]")!;
+    await act(async () => {
+      retryWorkers.click();
+    });
+    await settle();
+    expect(listLiveWorkers).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("[data-delegation-workers-error]")).toBeNull();
+  });
 });

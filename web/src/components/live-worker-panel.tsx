@@ -188,6 +188,28 @@ function eventKindMeta(
   }
 }
 
+function roomMessageKindLabel(kind: string, locale: Locale): string {
+  const en = locale === "en";
+  switch (kind) {
+    case "question":
+      return en ? "Question" : "提问";
+    case "answer":
+      return en ? "Answer" : "回复";
+    case "interface":
+      return en ? "Interface" : "接口契约";
+    case "announce":
+      return en ? "Announce" : "通告";
+    case "info":
+      return en ? "Info" : "信息";
+    case "instruct":
+      return en ? "Instruct" : "指令";
+    case "status":
+      return en ? "Status" : "状态";
+    default:
+      return kind;
+  }
+}
+
 function formatClock(iso: string | null | undefined, locale: Locale): string {
   if (!iso) return "";
   const date = new Date(iso);
@@ -355,7 +377,7 @@ export function LiveWorkerReviewToggle({
             type="button"
             aria-label={tx("关闭跟审错误", "Dismiss review error")}
             onClick={() => setLocalError(null)}
-            className="rounded p-0.5 hover:bg-destructive/15"
+            className={cn("rounded p-0.5 hover:bg-destructive/15", FOCUS)}
           >
             <X className="h-2.5 w-2.5" aria-hidden="true" />
           </button>
@@ -372,7 +394,7 @@ export function LiveWorkerReviewToggle({
             type="button"
             aria-label={tx("关闭跟审提示", "Dismiss review notice")}
             onClick={() => setLocalNotice(null)}
-            className="rounded p-0.5 hover:bg-accent"
+            className={cn("rounded p-0.5 hover:bg-accent", FOCUS)}
           >
             <X className="h-2.5 w-2.5" aria-hidden="true" />
           </button>
@@ -685,7 +707,7 @@ export function LiveWorkerPanel({
                 )}
                 className="font-mono text-[11px] tabular-nums"
               >
-                Cache {cachePct}%
+                {tx(`缓存 ${cachePct}%`, `Cache ${cachePct}%`)}
               </Badge>
             )}
             <button
@@ -1039,7 +1061,7 @@ export function LiveWorkerPanel({
                         {msg.sender_seat}
                       </span>
                       <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
-                        {msg.kind}
+                        {roomMessageKindLabel(msg.kind, locale)}
                       </Badge>
                     </div>
                     <span className="font-mono text-[10px] tabular-nums text-muted-foreground">

@@ -128,10 +128,11 @@ describe("LiveWorkerPanel", () => {
     expect(host.querySelector("[data-live-worker-state]")?.textContent).toContain("工作中");
     expect(host.textContent).toContain("双工 Chat");
     expect(host.textContent).toContain("3 轮");
-    expect(host.querySelector("[data-live-worker-cache-badge]")?.textContent).toContain("Cache 82%");
+    expect(host.querySelector("[data-live-worker-cache-badge]")?.textContent).toContain("缓存 82%");
     expect(host.querySelector("[data-live-worker-files]")?.textContent).toContain("src/api/live_workers.py");
     expect(host.querySelector("[data-live-worker-events]")?.textContent).toContain("Inspecting existing route registrations.");
     expect(host.querySelector("[data-live-worker-room-messages]")?.textContent).toContain("frontend@w2");
+    expect(host.querySelector("[data-live-worker-room-messages]")?.textContent).toContain("接口契约");
 
     // Low-frequency metadata is collapsed by default.
     const toggle = host.querySelector<HTMLButtonElement>("[data-live-worker-details-toggle]")!;
@@ -162,6 +163,8 @@ describe("LiveWorkerPanel", () => {
     });
     await settle();
     expect(host.querySelector("[data-live-worker-state]")?.textContent).toContain("Working");
+    expect(host.querySelector("[data-live-worker-cache-badge]")?.textContent).toContain("Cache 82%");
+    expect(host.querySelector("[data-live-worker-room-messages]")?.textContent).toContain("Interface");
     expect(host.textContent).toContain("Duplex Chat");
     expect(host.textContent).toContain("3 turns");
     expect(host.querySelector("[data-live-worker-steer]")?.textContent).toContain("Send / Steer");

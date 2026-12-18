@@ -879,6 +879,7 @@ describe("Work page shell", () => {
   it("never calls live_workers/list on manager or planner tasks, and renders Live Workers strip, review toggle, and LiveWorkerPanel for employee-mode tasks while hiding empty steps", async () => {
     window.localStorage.setItem("looper.work.right-collapsed", "false");
     let reviewEnabled = false;
+    let failWorkersOnce = false;
     const workers = [
       {
         dispatch_id: "dsp-be-1",
@@ -992,6 +993,13 @@ describe("Work page shell", () => {
         };
       }
       if (url.includes("/api/v1/live_workers/list")) {
+        if (failWorkersOnce) {
+          failWorkersOnce = false;
+          return {
+            status: 503,
+            body: { status: "error", error: { code: "unavailable", message: "Live workers unavailable" } },
+          };
+        }
         return {
           status: 200,
           body: {
@@ -1084,11 +1092,28 @@ describe("Work page shell", () => {
     ).toBe(true);
     expect(strip.querySelector("[data-live-worker-review-toggle]")?.textContent).toContain("自动跟审: 异步开");
 
-    // Clicking backend@w1 opens LiveWorkerPanel.
+    // Clicking backend@w1 opens LiveWorkerPanel with strictly 1 review toggle and 1 back button (no duplicates).
     const seatPill = strip.querySelector<HTMLButtonElement>('[data-live-worker-pill="backend@w1"]')!;
     await act(async () => { seatPill.click(); });
     await settle();
     expect(host.querySelector('[data-live-worker-panel="dsp-be-1"]')).not.toBeNull();
+    expect(host.querySelectorAll("[data-live-worker-review-toggle]")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-live-worker-back-thread]")).toHaveLength(1);
+    expect(host.querySelector('button[aria-label="返回主对话"]')).toBeNull();
+
+    // Error banner on live_workers/list failure exposes an actionable Retry button.
+    failWorkersOnce = true;
+    const prevListCount = calls.filter((c) => c.url.includes("/api/v1/live_workers/list")).length;
+    await act(async () => { reviewBtn.click(); });
+    await settle();
+    const errBanner = host.querySelector("[data-live-workers-error]");
+    expect(errBanner?.textContent).toContain("Live workers unavailable");
+    const retryBtn = host.querySelector<HTMLButtonElement>("[data-live-workers-retry]")!;
+    expect(retryBtn).not.toBeNull();
+    await act(async () => { retryBtn.click(); });
+    await settle();
+    expect(calls.filter((c) => c.url.includes("/api/v1/live_workers/list")).length).toBeGreaterThan(prevListCount + 1);
+    expect(host.querySelector("[data-live-workers-error]")).toBeNull();
   });
 });
 

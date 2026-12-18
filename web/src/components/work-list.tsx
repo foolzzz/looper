@@ -61,6 +61,7 @@ export function WorkList({
   taskRefreshToken = 0,
   preferredProjectId,
   selectedLiveWorkerDispatchId = null,
+  selectedTaskManagerId = null,
   onOpenTask,
   onOpenManager,
   onSelectSession,
@@ -77,6 +78,7 @@ export function WorkList({
   taskRefreshToken?: number;
   preferredProjectId: string | null;
   selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskManagerId?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
@@ -317,6 +319,7 @@ export function WorkList({
           finderAvailable={finder !== false}
           newSessionButtonRef={newSessionBtnRef}
           selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+          selectedTaskManagerId={selectedTaskManagerId}
           onFind={onFind}
           onOpenManager={onOpenManager}
           onOpenTask={openTaskById}

@@ -179,8 +179,8 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
   const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
   const [workersError, setWorkersError] = useState("");
 
-  const loadWorkersLazily = async (tid: string) => {
-    if (!tid || workersLoading || workersLoadedForTask === tid) return;
+  const loadWorkersLazily = async (tid: string, force = false) => {
+    if (!tid || workersLoading || (!force && workersLoadedForTask === tid)) return;
     setWorkersLoading(true);
     setWorkersError("");
     try {
@@ -194,13 +194,9 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
     }
   };
 
-  const handleToggle = async (focusWorkers = false) => {
-    const next = focusWorkers ? true : !expanded;
-    setExpanded(next);
-    if (!next) return;
-
+  const loadCollabRecord = async (force = false): Promise<string | null> => {
     let resolvedTaskId = capsule.taskId ?? null;
-    if (record === null && !loading) {
+    if ((record === null || force) && !loading) {
       setLoading(true);
       setLoadError("");
       try {
@@ -227,9 +223,17 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
       );
       if (first) resolvedTaskId = first;
     }
+    return resolvedTaskId;
+  };
 
+  const handleToggle = async (focusWorkers = false) => {
+    const next = focusWorkers ? true : !expanded;
+    setExpanded(next);
+    if (!next) return;
+
+    const resolvedTaskId = await loadCollabRecord(false);
     if (resolvedTaskId) {
-      await loadWorkersLazily(resolvedTaskId);
+      await loadWorkersLazily(resolvedTaskId, false);
     }
   };
 
@@ -314,7 +318,7 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
         <div className="space-y-2 border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
           {loading ? (
             <div className="flex items-center gap-1.5">
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
               <span>{tx("加载协作单状态…", "Loading handoff status…")}</span>
             </div>
           ) : record ? (
@@ -350,16 +354,26 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
               )}
             </>
           ) : loadError ? (
-            <div role="alert" className="flex items-center justify-between gap-2 text-destructive">
+            <div role="alert" data-delegation-error="" className="flex items-center justify-between gap-2 text-destructive">
               <span>{loadError}</span>
-              <button
-                type="button"
-                aria-label={tx("关闭错误", "Dismiss error")}
-                onClick={() => setLoadError("")}
-                className="rounded p-0.5 hover:bg-destructive/10"
-              >
-                <X className="h-3 w-3" aria-hidden="true" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-delegation-retry=""
+                  onClick={() => void loadCollabRecord(true)}
+                  className="rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {tx("重试", "Retry")}
+                </button>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误", "Dismiss error")}
+                  onClick={() => setLoadError("")}
+                  className="rounded p-0.5 hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
             </div>
           ) : (
             <p>{capsule.raw}</p>
@@ -391,20 +405,30 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
 
               {workersLoading ? (
                 <div className="flex items-center gap-1.5">
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
                   <span>{tx("加载活 Worker 席位…", "Loading live workers…")}</span>
                 </div>
               ) : workersError ? (
-                <div role="alert" className="flex items-center justify-between gap-2 text-destructive">
+                <div role="alert" data-delegation-workers-error="" className="flex items-center justify-between gap-2 text-destructive">
                   <span>{workersError}</span>
-                  <button
-                    type="button"
-                    aria-label={tx("关闭活 Worker 错误", "Dismiss worker error")}
-                    onClick={() => setWorkersError("")}
-                    className="rounded p-0.5 hover:bg-destructive/10"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      data-delegation-workers-retry=""
+                      onClick={() => void loadWorkersLazily(primaryTaskId, true)}
+                      className="rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {tx("重试", "Retry")}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭活 Worker 错误", "Dismiss worker error")}
+                      onClick={() => setWorkersError("")}
+                      className="rounded p-0.5 hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
               ) : liveWorkers.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">

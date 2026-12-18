@@ -527,6 +527,7 @@ export function WorkAgentSessions({
   finderAvailable,
   newSessionButtonRef,
   selectedLiveWorkerDispatchId = null,
+  selectedTaskManagerId = null,
   onFind,
   onOpenManager,
   onOpenTask,
@@ -541,6 +542,7 @@ export function WorkAgentSessions({
   finderAvailable?: boolean;
   newSessionButtonRef?: RefObject<HTMLButtonElement | null>;
   selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskManagerId?: string | null;
   onFind?: () => void;
   onOpenManager: (managerId?: string) => void;
   onOpenTask?: (taskId: string) => void;
@@ -559,6 +561,7 @@ export function WorkAgentSessions({
   const [taskSessions, setTaskSessions] = useState<UnifiedTaskSession[]>([]);
   const [backOfficeSessions, setBackOfficeSessions] = useState<UnifiedManagerSession[]>([]);
   const [backOfficeTaskSessions, setBackOfficeTaskSessions] = useState<UnifiedTaskSession[]>([]);
+  const [stickyBackOfficeId, setStickyBackOfficeId] = useState<string | null>(null);
   const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
   const [taskWorkers, setTaskWorkers] = useState<Record<string, TaskWorkersEntry>>({});
   const [creating, setCreating] = useState<boolean>(false);
@@ -593,12 +596,30 @@ export function WorkAgentSessions({
   }, [refreshToken]);
 
   const backOfficeEmployees = roster.filter((m) => m.id !== "manager" && m.enabled);
+  const isBackOfficeManager = (id: string | null | undefined): id is string =>
+    Boolean(id && backOfficeEmployees.some((m) => m.id === id));
+
+  useEffect(() => {
+    if (selection.kind === "manager") {
+      setStickyBackOfficeId(isBackOfficeManager(selectedManagerId) ? selectedManagerId : null);
+    } else if (selection.kind === "task" && isBackOfficeManager(selectedTaskManagerId)) {
+      setStickyBackOfficeId(selectedTaskManagerId);
+    }
+  }, [selection.kind, selectedManagerId, selectedTaskManagerId, roster]);
+
+  const taskOwnerEmployeeId =
+    selection.kind === "task" && isBackOfficeManager(selectedTaskManagerId)
+      ? selectedTaskManagerId
+      : selection.kind === "task"
+        && isBackOfficeManager(stickyBackOfficeId)
+        && backOfficeTaskSessions.some((ts) => ts.taskId === selectedTaskId)
+        ? stickyBackOfficeId
+        : null;
+
   const activeEmployeeId =
-    selection.kind === "manager"
-    && selectedManagerId
-    && backOfficeEmployees.some((m) => m.id === selectedManagerId)
+    selection.kind === "manager" && isBackOfficeManager(selectedManagerId)
       ? selectedManagerId
-      : "manager";
+      : taskOwnerEmployeeId ?? "manager";
 
   const loadSessions = useCallback((signal?: AbortSignal) => {
     fetchManagerSessionBundle("manager", signal).then((bundle) => {
@@ -869,7 +890,10 @@ export function WorkAgentSessions({
                     type="button"
                     data-task-session-select={ts.taskId}
                     aria-current={isCurrentTask && !selectedLiveWorkerDispatchId ? "page" : undefined}
-                    onClick={() => navigateToTask(ts.taskId)}
+                    onClick={() => {
+                      if (ownerManagerId !== "manager") setStickyBackOfficeId(ownerManagerId);
+                      navigateToTask(ts.taskId);
+                    }}
                     className={cn(
                       "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-xs transition-colors pointer-coarse:min-h-11",
                       FOCUS,
@@ -947,7 +971,22 @@ export function WorkAgentSessions({
                           </button>
                         </div>
                       </div>
-                    ) : !entry?.workers || entry.workers.length === 0 ? (
+                    ) : !entry?.loaded ? (
+                      <div className="flex items-center justify-between gap-1.5 px-1.5 py-1 text-[11px] text-muted-foreground">
+                        <span>{tx("尚未加载席位", "Seats not loaded")}</span>
+                        <button
+                          type="button"
+                          data-task-session-reload={ts.taskId}
+                          onClick={() => void loadWorkersForTask(ts.taskId)}
+                          className={cn(
+                            "rounded px-1 py-0.5 text-[11px] font-medium text-primary underline-offset-2 hover:underline",
+                            FOCUS,
+                          )}
+                        >
+                          {tx("重新加载", "Reload")}
+                        </button>
+                      </div>
+                    ) : entry.workers.length === 0 ? (
                       <p className="px-1.5 py-1 text-[11px] text-muted-foreground">
                         {tx("暂无活 Worker 席位", "No live workers")}
                       </p>
@@ -966,6 +1005,7 @@ export function WorkAgentSessions({
                             data-live-worker-dispatch={worker.dispatch_id}
                             aria-current={isSelectedWorker ? "true" : undefined}
                             onClick={() => {
+                              if (ownerManagerId !== "manager") setStickyBackOfficeId(ownerManagerId);
                               onBeforeNavigate?.();
                               if (onSelectLiveWorker) onSelectLiveWorker(ts.taskId, worker);
                               else navigateToTask(ts.taskId);
@@ -1330,6 +1370,7 @@ export function WorkAgentSessions({
             <div className="space-y-0.5">
               {backOfficeEmployees.map((emp) => {
                 const isSelected = selection.kind === "manager" && selectedManagerId === emp.id;
+                const isExpandedEmployee = activeEmployeeId === emp.id;
                 return (
                   <div key={emp.id}>
                     <div className="group flex items-center gap-0.5">
@@ -1359,7 +1400,7 @@ export function WorkAgentSessions({
                           />
                         )}
                       </button>
-                      {isSelected && (
+                      {isExpandedEmployee && (
                         <button
                           type="button"
                           data-backoffice-new-session={emp.id}
@@ -1373,7 +1414,7 @@ export function WorkAgentSessions({
                         </button>
                       )}
                     </div>
-                    {isSelected && (activeBackOfficeSessions.length > 0 || backOfficeTaskSessions.length > 0) && (
+                    {isExpandedEmployee && (activeBackOfficeSessions.length > 0 || backOfficeTaskSessions.length > 0) && (
                       <div
                         data-agent-sessions={emp.id}
                         className="ml-2.5 mt-1 space-y-1 border-l border-border/55 pl-2"

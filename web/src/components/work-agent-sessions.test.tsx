@@ -915,6 +915,27 @@ describe("WorkAgentSessions", () => {
       expect.objectContaining({ dispatch_id: "dsp-be-1", seat_key: "backend@w1" }),
     );
 
+    // Navigation continuity: transitioning selection to { kind: "task", taskId: "task-live-42" }
+    // keeps manager-core's Task Sessions and expanded Live Workers mounted with aria-current preserved!
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "task", taskId: "task-live-42" }}
+          selectedLiveWorkerDispatchId="dsp-be-1"
+          selectedTaskManagerId="manager-core"
+          onOpenManager={vi.fn()}
+          onOpenTask={onOpenTask}
+          onSelectSession={onSelectSession}
+          onSelectLiveWorker={onSelectLiveWorker}
+        />,
+      );
+    });
+    await settle();
+
+    expect(host.querySelector('[data-task-sessions-group="manager-core"]')).not.toBeNull();
+    expect(host.querySelector('[data-live-worker-seat="backend@w1"]')?.getAttribute("aria-current")).toBe("true");
+    expect(host.querySelector('[data-live-worker-seat="reviewer@r1"]')).not.toBeNull();
+
     // Clicking + for selected non-default manager passes manager_id: "manager-core".
     const createBtn = host.querySelector<HTMLButtonElement>('[data-backoffice-new-session="manager-core"]')!;
     await act(async () => { createBtn.click(); });
@@ -923,6 +944,83 @@ describe("WorkAgentSessions", () => {
     const createCall = calls.find((c) => c.url.includes("/manager_sessions/create"));
     expect(createCall?.body.manager_id).toBe("manager-core");
     expect(onSelectSession).toHaveBeenCalledWith("manager-core", "op-core-new-1");
+  });
+
+  it("shows Reload action instead of empty state when dismissing a live-worker load error", async () => {
+    let failFirst = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/managers/list")) {
+        return Response.json({ status: "ok", result: { managers: [{ id: "manager", name: "前台秘书", enabled: true }] } });
+      }
+      if (String(url).includes("/operator_chat/targets")) {
+        return Response.json({ status: "ok", result: { targets: [] } });
+      }
+      if (String(url).includes("/operator_chat/sessions")) {
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      if (String(url).includes("/manager_sessions/list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            sessions: [
+              {
+                key: "task:web:task-err-1",
+                kind: "task",
+                name: "故障排查",
+                task_id: "task-err-1",
+                task_status: "running",
+                coordinator_mode: "employee",
+                active_worker_count: 1,
+                total_worker_count: 1,
+                resident: true,
+              },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/live_workers/list")) {
+        if (failFirst) {
+          failFirst = false;
+          return Response.json(
+            { status: "error", error: { code: "unavailable", message: "Worker registry timeout" } },
+            { status: 503 },
+          );
+        }
+        return Response.json({
+          status: "ok",
+          result: { task_id: "task-err-1", coordinator_mode: "employee", coordinator_session_key: null, workers: [] },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "manager" }}
+          onOpenManager={vi.fn()}
+        />,
+      );
+    });
+    await settle();
+
+    const expandBtn = host.querySelector<HTMLButtonElement>('[data-task-session-expand="task-err-1"]')!;
+    await act(async () => { expandBtn.click(); });
+    await settle();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Worker registry timeout");
+    const dismissBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭错误"]')!;
+    await act(async () => { dismissBtn.click(); });
+    await settle();
+
+    // After dismissing error on unloaded task, Reload action is shown rather than "暂无活 Worker 席位".
+    const reloadBtn = host.querySelector<HTMLButtonElement>('[data-task-session-reload="task-err-1"]')!;
+    expect(reloadBtn).not.toBeNull();
+    expect(host.textContent).not.toContain("暂无活 Worker 席位");
+
+    await act(async () => { reloadBtn.click(); });
+    await settle();
+    expect(host.textContent).toContain("暂无活 Worker 席位");
   });
 
   it("passes manager_id on rename/archive/restore for named operator sessions owned by non-default employees", async () => {
