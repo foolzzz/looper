@@ -103,6 +103,7 @@ _WORKER_SPEC_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "required": ["spec"],
     "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "seat_key": {"type": "string", "minLength": 1, "maxLength": 80},
         "role_kind": {"type": "string", "enum": ["work", "review"]},
         "role_key": {"type": "string", "minLength": 1, "maxLength": 64},
@@ -169,8 +170,8 @@ TOOLS: tuple[Tool, ...] = (
                 "task_id": {"type": "string", "minLength": 1, "maxLength": 96},
                 "to": {"type": "string", "minLength": 1, "maxLength": 96},
                 "body": {"type": "string", "minLength": 1, "maxLength": 16000},
-                "kind": {"type": "string", "enum": ["instruct", "question", "review", "fast_fix", "room"]},
-                "delivery": {"type": "string", "enum": ["steer", "queue"]},
+                "kind": {"type": "string", "enum": ["instruct", "question", "answer", "status", "review", "fast_fix", "room"]},
+                "delivery": {"type": "string", "enum": ["steer", "interrupt", "queue"]},
                 "interrupt": {"type": "boolean"},
                 "keep_open": {"type": "boolean"},
             },

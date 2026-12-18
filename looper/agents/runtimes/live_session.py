@@ -534,7 +534,7 @@ def build_live_session(
         )
 
     if runtime_type in ("codex", "coco"):
-        if hasattr(adapter, "steer_command"):
+        if getattr(launch, "steers", False) and hasattr(adapter, "steer_command"):
             command = adapter.steer_command(
                 executable,
                 cwd=work_dir,

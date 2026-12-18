@@ -224,15 +224,6 @@ async def _run(call: Call) -> dict[str, Any]:
             )
         routed_task_id = req_task_id
         routed_session_key = str(existing_task_row.get("coordinator_session_key") or task_key(req_task_id).text)
-        from ...db import task_archive as db_task_archive
-
-        await db_task_archive.unarchive_task(req_task_id)
-        if existing_task_row.get("coordinator_mode") != "employee" or not existing_task_row.get("coordinator_session_key"):
-            await db_live_workers.set_task_coordinator(
-                req_task_id,
-                coordinator_mode="employee",
-                coordinator_session_key=routed_session_key,
-            )
 
     if not to_manager_id or to_manager_id == DEFAULT_MANAGER_ID:
         raise OpError(ErrorCode.INVALID, "to_manager_id must name an active peer Digital Employee (not 'manager')")
@@ -256,6 +247,18 @@ async def _run(call: Call) -> dict[str, Any]:
             ErrorCode.UNAVAILABLE,
             f"Digital Employee {target_row.get('name') or to_manager_id!r} ({to_manager_id}) is not running yet",
         )
+
+    # Mutate existing task state only after target Digital Employee validation succeeds.
+    if existing_task_row is not None and routed_task_id is not None:
+        from ...db import task_archive as db_task_archive
+
+        await db_task_archive.unarchive_task(routed_task_id)
+        if existing_task_row.get("coordinator_mode") != "employee" or not existing_task_row.get("coordinator_session_key"):
+            await db_live_workers.set_task_coordinator(
+                routed_task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=routed_session_key,
+            )
 
     # Path 2: pre-create an employee-coordinated task when session_mode == "new_task" (or default while live_workers is on).
     if routed_task_id is None and raw_session_mode != "home":

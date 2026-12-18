@@ -440,7 +440,13 @@ class SessionRouter:
         return self.session(session_routing.operator_key(row["thread_id"]))
 
     async def _task_session(self, envelope: MessageEnvelope) -> ManagerSession | None:
-        """Resolve a per-task coordinator session (``task:web:<task_id>``) from metadata or web origin chat."""
+        """Resolve a per-task coordinator session (``task:web:<task_id>``) from metadata or web origin chat.
+
+        Verifies in the database that the task exists, is owned by this Digital Employee, and runs in
+        ``coordinator_mode == 'employee'`` before binding the full-capability route.
+        """
+        from ...db import live_workers as db_live_workers
+        from ..managers_api import DEFAULT_MANAGER_ID
         from .manager import _message_client, _message_origin
 
         if _message_client(envelope)[0] is not None:
@@ -459,6 +465,13 @@ class SessionRouter:
             return None
         tid = candidate.removeprefix("task:web:")
         if not tid or session_routing.TASK_THREAD.fullmatch(tid) is None:
+            return None
+        task = await db_live_workers.get_task_coordinator(tid)
+        if (
+            task is None
+            or (task.get("manager_id") or DEFAULT_MANAGER_ID) != self._agent.agent_id
+            or task.get("coordinator_mode") != "employee"
+        ):
             return None
         key = session_routing.task_key(tid)
         if (ops := getattr(self._agent, "ops", None)) is not None:

@@ -705,6 +705,7 @@ class AcpResidentSession:
         self._stderr: asyncio.Task[str] | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._inbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._write_lock = asyncio.Lock()
         self._requests = 0
         self._prompt_ids: deque[int] = deque()
         self._prompt_id: int | None = None
@@ -973,14 +974,15 @@ class AcpResidentSession:
                 future.set_exception(error)
 
     async def _send(self, message: dict[str, Any]) -> None:
-        process = self._process
-        if process is None or process.stdin is None or process.returncode is not None:
-            raise ConnectionError(f"the {self.runtime_label} ACP process is not running")
-        try:
-            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n")
-            await process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
-            raise ConnectionError(f"the {self.runtime_label} ACP process closed its input") from exc
+        async with self._write_lock:
+            process = self._process
+            if process is None or process.stdin is None or process.returncode is not None:
+                raise ConnectionError(f"the {self.runtime_label} ACP process is not running")
+            try:
+                process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n")
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                raise ConnectionError(f"the {self.runtime_label} ACP process closed its input") from exc
 
     async def _request(self, method: str, params: dict[str, Any], *, timeout: float) -> Any:
         self._requests += 1
@@ -1570,6 +1572,10 @@ class AcpResidentSession:
                                     self._prompt_ids.remove(ident)
                             self._prompt_id = self._prompt_ids[0] if self._prompt_ids else None
                             if self._prompt_ids and not cancel.requested:
+                                if "error" in message:
+                                    # Surface JSON-RPC error from an overlapping prompt rather than swallowing it.
+                                    response = message
+                                    break
                                 prior_usage = _combine_raw_usage(prior_usage, _extract_raw_usage(message))
                                 for event in turn._flush():
                                     if cancel.requested:
@@ -1771,6 +1777,8 @@ class AcpResidentSession:
 
     async def steer(self, text: str) -> DeliveryResult:
         """Send an overlapping ``session/prompt`` mid-turn without cancelling when ``prompt_steers`` is enabled."""
+        if self._turn_cancel is not None and self._turn_cancel.requested:
+            return DeliveryResult.REJECTED
         if not (
             self.can_steer
             and self._active
@@ -1823,17 +1831,23 @@ class AcpResidentSession:
         return own
 
     async def _cancel(self, session: str) -> dict[str, Any] | None:
+        last_response: dict[str, Any] | None = None
+        remaining = set(self._prompt_ids)
+        if self._prompt_id is not None:
+            remaining.add(self._prompt_id)
         try:
             async with asyncio.timeout(CANCEL_GRACE_SEC):
                 with contextlib.suppress(ConnectionError):
                     await self._send({"method": "session/cancel", "params": {"sessionId": session}})
-                while (message := await self._inbox.get()) is not None:
+                while remaining and (message := await self._inbox.get()) is not None:
                     if message is _USER_STOP:
                         continue
-                    if message.get("method") is None and (
-                        message.get("id") in self._prompt_ids or message.get("id") == self._prompt_id
-                    ):
-                        return message
+                    ident = message.get("id")
+                    if message.get("method") is None and ident in remaining:
+                        remaining.discard(ident)
+                        last_response = message
+                if not remaining:
+                    return last_response
         except TimeoutError:
             logger.warning(
                 "%s: %s did not end a cancelled turn in %ss; ending its process",
@@ -1841,6 +1855,9 @@ class AcpResidentSession:
                 self.runtime_label,
                 CANCEL_GRACE_SEC,
             )
+        finally:
+            self._prompt_ids.clear()
+            self._prompt_id = None
         await self._lost()
         return None
 

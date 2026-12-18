@@ -66,8 +66,7 @@ OPERATIONS = (
               "Reset one Manager session.",
               "Reset one Manager session. Clears its session id and stops its process once idle, the same as /new "
               "in that session. The next message there starts a new session.",
-              _object({"key": {"type": "string", "minLength": 1}, "manager_id": {"type": "string", "minLength": 1}},
-                      ["key"], closed=True), _SESSION,
+              _object({"key": {"type": "string", "minLength": 1}}, ["key"], closed=True), _SESSION,
               risk="write", confirms=True, operator_only=True,
               level=ActionLevel.INSIDE),  # clears one Looper session and stops its process; sends nothing
     Operation("manager_sessions.create", "POST", "/api/v1/manager_sessions/create",
@@ -284,8 +283,11 @@ async def impact(server, operation, arguments, principal, headers):
 
 
 async def run(server, operation, arguments, principal, headers):
-    manager_id = arguments.get("manager_id", DEFAULT_MANAGER_ID)
-    agent = _default(server) if manager_id == DEFAULT_MANAGER_ID else _manager(server, manager_id)
+    if operation.operation_id == "manager_sessions.reset":
+        agent = _default(server)
+    else:
+        manager_id = arguments.get("manager_id", DEFAULT_MANAGER_ID)
+        agent = _default(server) if manager_id == DEFAULT_MANAGER_ID else _manager(server, manager_id)
     if operation.operation_id == "manager_sessions.list":
         reason = session_routing.isolation_reason(agent.agent_id)
         return {"routing_enabled": session_routing.routes(agent.agent_id), "group_turns_isolated": reason is not None,
@@ -310,7 +312,9 @@ async def run(server, operation, arguments, principal, headers):
             raise OpError(ErrorCode.CONFLICT, "session_archived: restore the session before resetting it",
                           details={"state": "archived", "reason": OperatorSessionError.SESSION_ARCHIVED.value})
     elif key.kind is SessionKind.TASK:
-        if await db_manager_sessions.get(agent.agent_id, key.text) is None and await db_live_workers.get_task_coordinator(key.chat or "") is None:
+        task_row = await db_live_workers.get_task_coordinator(key.chat or "")
+        owned_task = task_row is not None and (task_row.get("manager_id") or DEFAULT_MANAGER_ID) == agent.agent_id
+        if not owned_task and await db_manager_sessions.get(agent.agent_id, key.text) is None:
             raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
     elif key.kind is not SessionKind.MAIN and await db_manager_sessions.get(agent.agent_id, key.text) is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")

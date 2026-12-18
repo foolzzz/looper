@@ -21,6 +21,7 @@ _WORKER_FIELDS: dict[str, Any] = {
     "role_key": _STR,
     "role_charter": _STR,
     "title": _STR,
+    "spec": _STR,
     "state": {"type": "string", "enum": ["starting", "working", "idle", "stopping", "released", "failed"]},
     "transport_mode": {"type": "string", "enum": ["duplex_chat", "per_turn_fallback"]},
     "worktree_mode": {"type": "string", "enum": ["shared", "worktree"]},
@@ -48,23 +49,23 @@ _STARTED_WORKER = _object({**_WORKER_FIELDS, "reused": _BOOL}, [*_WORKER_FIELDS,
 
 _EVENT = _object({
     "seq": _INT,
-    "kind": _STR,
+    "kind": {"type": "string", "enum": ["turn_start", "assistant", "tool", "steer", "interrupt", "room", "done", "error"]},
     "text": _STR,
     "created_at": _STR,
     "metadata": _OBJ,
 }, ["seq", "kind", "text", "created_at"])
 
 _ROOM_MESSAGE = _object({
-    "id": {"type": ["integer", "string", "null"]},
-    "sender": _STR,
-    "kind": _NULL_STR,
-    "recipients": _array(_STR),
-    "body": _NULL_STR,
-    "created_at": _NULL_STR,
-}, ["sender", "recipients"])
+    "id": _INT,
+    "sender_seat": _STR,
+    "kind": _STR,
+    "body": _STR,
+    "created_at": _STR,
+}, ["id", "sender_seat", "kind", "body", "created_at"])
 
 _WORKER_SPEC = _object(
     {
+        "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "seat_key": {"type": "string", "minLength": 1, "maxLength": 80},
         "role_kind": {"type": "string", "enum": ["work", "review"]},
         "role_key": {"type": "string", "minLength": 1, "maxLength": 64},
@@ -130,7 +131,7 @@ _SEND_RES = _object(
         "matched_dispatches": _array(_STR),
         "delivery_mode": _STR,
         "interrupt_status": _STR,
-        "message_id": _STR,
+        "message_id": {"type": ["integer", "null"]},
     },
     ["task_id", "to", "matched_dispatches", "delivery_mode", "interrupt_status", "message_id"],
 )
@@ -223,8 +224,8 @@ OPERATIONS = (
                 "task_id": {"type": "string", "minLength": 1},
                 "to": {"type": "string", "minLength": 1},
                 "body": {"type": "string", "minLength": 1, "maxLength": 16000},
-                "kind": {"type": "string", "enum": ["instruct", "question", "review", "fast_fix", "room"]},
-                "delivery": {"type": "string", "enum": ["steer", "queue"]},
+                "kind": {"type": "string", "enum": ["instruct", "question", "answer", "status", "review", "fast_fix", "room"]},
+                "delivery": {"type": "string", "enum": ["steer", "interrupt", "queue"]},
                 "interrupt": _BOOL,
                 "keep_open": _BOOL,
             },

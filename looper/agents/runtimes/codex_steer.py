@@ -407,6 +407,8 @@ class CodexAppServerSession:
         self._turn_id: str | None = None
         self._turn_queue: asyncio.Queue[dict[str, Any] | None] | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail = bytearray()
         self._started = False
         self._closed = False
         self._last_usage: dict[str, Any] = {}
@@ -470,58 +472,76 @@ class CodexAppServerSession:
             )
         if self._reader_task is None or self._reader_task.done():
             self._reader_task = asyncio.create_task(self._read_loop(), name="codex-app-server-reader")
+        if self._process.stderr is not None and (self._stderr_task is None or self._stderr_task.done()):
+            self._stderr_task = asyncio.create_task(self._drain_stderr(), name="codex-app-server-stderr")
 
-        init_resp = await self._rpc(
-            "initialize",
-            {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
-        )
-        if "error" in init_resp:
-            raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
-        async with self._lock:
-            await self._write({"method": "initialized"})
-
-        thread_id: str | None = None
-        if self._resume_session_id:
-            resume_resp = await self._rpc(
-                "thread/resume",
-                {
-                    "threadId": self._resume_session_id,
-                    "cwd": self._cwd,
-                    "model": self._model,
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
-                },
+        try:
+            init_resp = await self._rpc(
+                "initialize",
+                {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
             )
-            if "error" not in resume_resp:
-                thread = (resume_resp.get("result") or {}).get("thread")
-                if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
-                    thread_id = thread["id"]
+            if "error" in init_resp:
+                raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
+            async with self._lock:
+                await self._write({"method": "initialized"})
+
+            thread_id: str | None = None
+            if self._resume_session_id:
+                resume_resp = await self._rpc(
+                    "thread/resume",
+                    {
+                        "threadId": self._resume_session_id,
+                        "cwd": self._cwd,
+                        "model": self._model,
+                        "approvalPolicy": "never",
+                        "sandbox": "danger-full-access",
+                    },
+                )
+                if "error" not in resume_resp:
+                    thread = (resume_resp.get("result") or {}).get("thread")
+                    if isinstance(thread, Mapping) and isinstance(thread.get("id"), str) and thread["id"]:
+                        thread_id = thread["id"]
+                    else:
+                        thread_id = self._resume_session_id
                 else:
-                    thread_id = self._resume_session_id
-            else:
-                logger.info("Codex app-server thread/resume failed (%s); falling back to thread/start", resume_resp.get("error"))
+                    logger.info("Codex app-server thread/resume failed (%s); falling back to thread/start", resume_resp.get("error"))
 
-        if not thread_id:
-            start_resp = await self._rpc(
-                "thread/start",
-                {
-                    "cwd": self._cwd,
-                    "model": self._model,
-                    "approvalPolicy": "never",
-                    "sandbox": "danger-full-access",
-                    "ephemeral": not self._keep_session,
-                },
-            )
-            if "error" in start_resp:
-                raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
-            thread = (start_resp.get("result") or {}).get("thread")
-            thread_id = thread.get("id") if isinstance(thread, Mapping) else None
-            if not isinstance(thread_id, str) or not thread_id:
-                raise RuntimeError("Codex app-server thread/start returned no thread id")
+            if not thread_id:
+                start_resp = await self._rpc(
+                    "thread/start",
+                    {
+                        "cwd": self._cwd,
+                        "model": self._model,
+                        "approvalPolicy": "never",
+                        "sandbox": "danger-full-access",
+                        "ephemeral": not self._keep_session,
+                    },
+                )
+                if "error" in start_resp:
+                    raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
+                thread = (start_resp.get("result") or {}).get("thread")
+                thread_id = thread.get("id") if isinstance(thread, Mapping) else None
+                if not isinstance(thread_id, str) or not thread_id:
+                    raise RuntimeError("Codex app-server thread/start returned no thread id")
 
-        self._thread_id = thread_id
-        self._started = True
-        return thread_id
+            self._thread_id = thread_id
+            self._started = True
+            return thread_id
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _drain_stderr(self) -> None:
+        if self._process is None or self._process.stderr is None:
+            return
+        max_bytes = 16384
+        try:
+            while chunk := await self._process.stderr.read(4096):
+                self._stderr_tail.extend(chunk)
+                if len(self._stderr_tail) > max_bytes:
+                    del self._stderr_tail[:-max_bytes]
+        except (OSError, asyncio.CancelledError):
+            pass
 
     async def _read_loop(self) -> None:
         assert self._process is not None and self._process.stdout is not None
@@ -591,7 +611,7 @@ class CodexAppServerSession:
                             queue.put_nowait(None)
                     continue
 
-                if isinstance(request_id, int):
+                if isinstance(request_id, int) and not isinstance(request_id, bool):
                     future = self._pending.pop(request_id, None)
                     if future is not None and not future.done():
                         future.set_result(message)
@@ -699,6 +719,10 @@ class CodexAppServerSession:
             self._reader_task.cancel()
             await asyncio.gather(self._reader_task, return_exceptions=True)
         self._reader_task = None
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+        self._stderr_task = None
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
