@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, Loader2, Sparkles, Zap } from "lucide-react";
+import { ChevronDown, ChevronRight, Cpu, ExternalLink, Loader2, Sparkles, X, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import {
   listCollabRequests,
   type EmployeeCollabRequestRecord,
 } from "@/lib/api-digital-employees";
+import { listLiveWorkers, type LiveWorkerSummary } from "@/lib/api-live-workers";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -14,6 +16,7 @@ export interface DelegationReceiptCapsule {
   managerId: string;
   subject: string;
   collabId: string;
+  taskId?: string | null;
   raw: string;
 }
 
@@ -36,7 +39,7 @@ export interface ExtractedAssistantReceipts {
 }
 
 const DELEGATION_LINE_RE =
-  /^⚡\s*已转交\s+(.+?)（([a-z0-9-]+)）跟进：(.+?)（协作单\s*#([A-Za-z0-9_-]+)）\s*$/;
+  /^⚡\s*已转交\s+(.+?)（([a-z0-9-]+)）跟进：(.+?)（协作单\s*#([A-Za-z0-9_-]+)(?:\s*[·•]\s*任务\s*#([A-Za-z0-9_-]+))?）\s*$/;
 
 const TASK_HEADER_RE = /^(任务已创建并启动|任务已创建，还没有开始)[：:]\s*$/;
 const TASK_ID_RE = /(?:^|\s|（|\()(task-[a-z0-9-]+|t-[a-z0-9-]+|[0-9a-f]{8,})(?:$|\s|）|\))/i;
@@ -136,6 +139,7 @@ export function extractDelegationCapsules(content: string): ExtractedAssistantRe
             managerId: m[2].trim(),
             subject: m[3].trim(),
             collabId: m[4].trim(),
+            taskId: m[5] ? m[5].trim() : null,
             raw: lines[idx],
           });
         }
@@ -165,40 +169,93 @@ export function extractDelegationCapsules(content: string): ExtractedAssistantRe
 }
 
 function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule }) {
-  const { tx } = useWorkLocale();
+  const { locale, tx } = useWorkLocale();
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [record, setRecord] = useState<EmployeeCollabRequestRecord | null>(null);
   const [loadError, setLoadError] = useState("");
+  const [workersLoading, setWorkersLoading] = useState(false);
+  const [workersLoadedForTask, setWorkersLoadedForTask] = useState<string | null>(null);
+  const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
+  const [workersError, setWorkersError] = useState("");
 
-  const handleToggle = async () => {
-    const next = !expanded;
-    setExpanded(next);
-    if (!next || record !== null || loading) return;
-    setLoading(true);
-    setLoadError("");
+  const loadWorkersLazily = async (tid: string, force = false) => {
+    if (!tid || workersLoading || (!force && workersLoadedForTask === tid)) return;
+    setWorkersLoading(true);
+    setWorkersError("");
     try {
-      const list = await listCollabRequests(capsule.managerId, undefined, {
-        collab_kind: "handoff",
-        limit: 20,
-      });
-      const matched = list.find((item) => item.collab_id === capsule.collabId) ?? null;
-      setRecord(matched);
+      const res = await listLiveWorkers(tid);
+      setLiveWorkers(res.workers);
+      setWorkersLoadedForTask(tid);
     } catch {
-      setLoadError(tx("暂无法获取实时协作单详情。", "Unable to load live handoff status."));
+      setWorkersError(tx("暂无法读取活 Worker 状态。", "Unable to load live worker status."));
     } finally {
-      setLoading(false);
+      setWorkersLoading(false);
     }
   };
 
-  const taskIds = Array.isArray(record?.payload?.task_ids)
+  const loadCollabRecord = async (force = false): Promise<string | null> => {
+    let resolvedTaskId = capsule.taskId ?? null;
+    if ((record === null || force) && !loading) {
+      setLoading(true);
+      setLoadError("");
+      try {
+        const list = await listCollabRequests(capsule.managerId, undefined, {
+          collab_kind: "handoff",
+          limit: 20,
+        });
+        const matched = list.find((item) => item.collab_id === capsule.collabId) ?? null;
+        setRecord(matched);
+        if (!resolvedTaskId && Array.isArray(matched?.payload?.task_ids)) {
+          const first = (matched.payload.task_ids as unknown[]).find(
+            (v): v is string => typeof v === "string" && v.length > 0,
+          );
+          if (first) resolvedTaskId = first;
+        }
+      } catch {
+        setLoadError(tx("暂无法获取实时协作单详情。", "Unable to load live handoff status."));
+      } finally {
+        setLoading(false);
+      }
+    } else if (!resolvedTaskId && Array.isArray(record?.payload?.task_ids)) {
+      const first = (record.payload.task_ids as unknown[]).find(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      );
+      if (first) resolvedTaskId = first;
+    }
+    return resolvedTaskId;
+  };
+
+  const handleToggle = async (focusWorkers = false) => {
+    const next = focusWorkers ? true : !expanded;
+    setExpanded(next);
+    if (!next) return;
+
+    const resolvedTaskId = await loadCollabRecord(false);
+    if (resolvedTaskId) {
+      await loadWorkersLazily(resolvedTaskId, false);
+    }
+  };
+
+  const recordTaskIds = Array.isArray(record?.payload?.task_ids)
     ? (record.payload.task_ids as unknown[]).filter((v): v is string => typeof v === "string" && v.length > 0)
     : [];
+  const primaryTaskId = capsule.taskId || recordTaskIds[0] || null;
+  const allTaskIds = Array.from(
+    new Set([
+      ...(capsule.taskId ? [capsule.taskId] : []),
+      ...recordTaskIds,
+    ]),
+  );
+  const activeWorkerCount = liveWorkers.filter(
+    (w) => w.state === "starting" || w.state === "working" || w.state === "idle",
+  ).length;
 
   return (
     <div
       data-work-delegation-capsule="delegation"
       data-collab-id={capsule.collabId}
+      data-task-id={primaryTaskId ?? undefined}
       className="rounded-lg border border-border/70 bg-muted/35 text-xs text-foreground"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
@@ -216,14 +273,35 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
           <span aria-hidden="true" className="text-muted-foreground">·</span>
           <span className="truncate text-foreground">{capsule.subject}</span>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
             #{capsule.collabId}
           </Badge>
+          {primaryTaskId && (
+            <>
+              <a
+                href={`#work/task/${encodeURIComponent(primaryTaskId)}`}
+                data-delegation-open-task={primaryTaskId}
+                className="inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-accent"
+              >
+                <span>{tx("打开任务会话", "Open Task Session")}</span>
+                <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+              </a>
+              <button
+                type="button"
+                data-delegation-live-workers={primaryTaskId}
+                onClick={() => void handleToggle(true)}
+                className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/80 px-1.5 py-0.5 text-[11px] text-foreground/85 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Cpu className="h-3 w-3 text-primary" aria-hidden="true" />
+                <span>{tx("查看活 Worker", "Live Workers")}</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             aria-expanded={expanded}
-            onClick={() => void handleToggle()}
+            onClick={() => void handleToggle(false)}
             className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <span>{tx("详情", "Details")}</span>
@@ -237,10 +315,10 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
       </div>
 
       {expanded && (
-        <div className="space-y-1.5 border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
+        <div className="space-y-2 border-t border-border/60 px-3 py-2 text-[11px] text-muted-foreground">
           {loading ? (
             <div className="flex items-center gap-1.5">
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
               <span>{tx("加载协作单状态…", "Loading handoff status…")}</span>
             </div>
           ) : record ? (
@@ -256,10 +334,10 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
                 </Badge>
                 <span className="font-mono text-[10px]">{capsule.managerId}</span>
               </div>
-              {taskIds.length > 0 && (
+              {allTaskIds.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span>{tx("关联任务：", "Tasks:")}</span>
-                  {taskIds.map((tid) => (
+                  {allTaskIds.map((tid) => (
                     <a
                       key={tid}
                       href={`#work/task/${encodeURIComponent(tid)}`}
@@ -275,8 +353,111 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
                 <p className="whitespace-pre-wrap text-foreground/85">{record.response_text}</p>
               )}
             </>
+          ) : loadError ? (
+            <div role="alert" data-delegation-error="" className="flex items-center justify-between gap-2 text-destructive">
+              <span>{loadError}</span>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-delegation-retry=""
+                  onClick={() => void loadCollabRecord(true)}
+                  className="rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {tx("重试", "Retry")}
+                </button>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误", "Dismiss error")}
+                  onClick={() => setLoadError("")}
+                  className="rounded p-0.5 hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
           ) : (
-            <p>{loadError || capsule.raw}</p>
+            <p>{capsule.raw}</p>
+          )}
+
+          {primaryTaskId && (
+            <div
+              data-delegation-workers-section={primaryTaskId}
+              className="space-y-1.5 border-t border-border/50 pt-1.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1 font-medium text-foreground/85">
+                  <Cpu className="h-3 w-3 text-primary" aria-hidden="true" />
+                  <span>{tx("活 Worker 进展", "Live Workers")}</span>
+                  {workersLoadedForTask === primaryTaskId && (
+                    <span className="text-[10px] font-normal tabular-nums text-muted-foreground">
+                      ({tx(`${activeWorkerCount} 活 / 共 ${liveWorkers.length}`, `${activeWorkerCount} active / ${liveWorkers.length} total`)})
+                    </span>
+                  )}
+                </span>
+                <a
+                  href={`#work/task/${encodeURIComponent(primaryTaskId)}`}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+                >
+                  <span>{tx("打开任务会话", "Open Task Session")}</span>
+                  <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                </a>
+              </div>
+
+              {workersLoading ? (
+                <div className="flex items-center gap-1.5">
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                  <span>{tx("加载活 Worker 席位…", "Loading live workers…")}</span>
+                </div>
+              ) : workersError ? (
+                <div role="alert" data-delegation-workers-error="" className="flex items-center justify-between gap-2 text-destructive">
+                  <span>{workersError}</span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      data-delegation-workers-retry=""
+                      onClick={() => void loadWorkersLazily(primaryTaskId, true)}
+                      className="rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {tx("重试", "Retry")}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭活 Worker 错误", "Dismiss worker error")}
+                      onClick={() => setWorkersError("")}
+                      className="rounded p-0.5 hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              ) : liveWorkers.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {liveWorkers.map((w) => (
+                    <a
+                      key={w.dispatch_id}
+                      href={`#work/task/${encodeURIComponent(primaryTaskId)}`}
+                      data-delegation-worker-seat={w.seat_key}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-accent"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", liveWorkerStateDotClass(w.state))}
+                      />
+                      <span className="font-mono">{w.seat_key}</span>
+                      <span className="text-[10px] text-muted-foreground">
+                        {w.role_kind === "review" && w.review_mode === "async"
+                          ? tx("异步跟审", "Async Shadow")
+                          : liveWorkerStateLabel(w.state, locale)}
+                      </span>
+                    </a>
+                  ))}
+                </div>
+              ) : workersLoadedForTask === primaryTaskId ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {tx("当前暂无活跃 Worker 席位。", "No active live workers yet.")}
+                </p>
+              ) : null}
+            </div>
           )}
         </div>
       )}

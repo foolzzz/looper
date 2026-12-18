@@ -438,8 +438,11 @@ export async function fetchArchivedTasks(signal?: AbortSignal): Promise<WorkTask
 const NAMED_OPERATOR_SESSION_RE = /^op-[0-9a-f]{32}$/i;
 
 export async function archiveManagerSession(sessionId: string, originManagerId = "manager"): Promise<void> {
-  if (NAMED_OPERATOR_SESSION_RE.test(sessionId) && originManagerId === "manager") {
-    done(await callV1<unknown>("/api/v1/manager_sessions/archive", { session_id: sessionId }));
+  if (NAMED_OPERATOR_SESSION_RE.test(sessionId)) {
+    const body = originManagerId === "manager"
+      ? { session_id: sessionId }
+      : { manager_id: originManagerId, session_id: sessionId };
+    done(await callV1<unknown>("/api/v1/manager_sessions/archive", body));
     return;
   }
   done(await callV1<unknown>("/api/v1/operator_chat/update_session", { session_id: sessionId, state: "archived" }));

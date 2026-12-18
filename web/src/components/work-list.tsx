@@ -6,6 +6,7 @@ import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { deleteTask, fetchTasks, isActiveTask, isTaskGroup, stopTask, type Project, type TaskInfo } from "@/lib/api";
+import type { LiveWorkerSummary } from "@/lib/api-live-workers";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
@@ -59,9 +60,12 @@ export function WorkList({
   sessionRefreshToken = 0,
   taskRefreshToken = 0,
   preferredProjectId,
+  selectedLiveWorkerDispatchId = null,
+  selectedTaskManagerId = null,
   onOpenTask,
   onOpenManager,
   onSelectSession,
+  onSelectLiveWorker,
   onOpenProject,
   onOpenGates,
   onCollapseLeft,
@@ -73,9 +77,12 @@ export function WorkList({
   sessionRefreshToken?: number;
   taskRefreshToken?: number;
   preferredProjectId: string | null;
+  selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskManagerId?: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
+  onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
   onOpenProject?: (projectId: string) => void;
   onOpenGates?: () => void;
   onCollapseLeft?: () => void;
@@ -311,9 +318,13 @@ export function WorkList({
           refreshToken={sessionRefreshToken}
           finderAvailable={finder !== false}
           newSessionButtonRef={newSessionBtnRef}
+          selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+          selectedTaskManagerId={selectedTaskManagerId}
           onFind={onFind}
           onOpenManager={onOpenManager}
+          onOpenTask={openTaskById}
           onSelectSession={onSelectSession}
+          onSelectLiveWorker={onSelectLiveWorker}
           onBeforeNavigate={saveScroll}
         />
 

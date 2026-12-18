@@ -1,0 +1,1160 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  FileCode2,
+  Loader2,
+  MessagesSquare,
+  OctagonX,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Terminal,
+  Wrench,
+  X,
+  Zap,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  readLiveWorker,
+  sendToLiveWorker,
+  setLiveWorkerReview,
+  stopLiveWorker,
+  type LiveWorkerDetail,
+  type LiveWorkerEvent,
+  type LiveWorkerEventKind,
+  type LiveWorkerInterruptStatus,
+  type LiveWorkerReviewVerdict,
+  type LiveWorkerRoomMessage,
+  type LiveWorkerState,
+  type LiveWorkerSummary,
+  type SetLiveWorkerReviewResponse,
+} from "@/lib/api-live-workers";
+import { useWorkLocale, type Locale } from "@/lib/i18n";
+import { errorText } from "@/lib/use-action";
+import { formatWhen } from "@/lib/work";
+import { cn } from "@/lib/utils";
+
+const POLL_INTERVAL_MS = 2500;
+const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+export function liveWorkerStateLabel(state: LiveWorkerState, locale: Locale = "zh"): string {
+  const en = locale === "en";
+  switch (state) {
+    case "starting":
+      return en ? "Starting" : "启动中";
+    case "working":
+      return en ? "Working" : "工作中";
+    case "idle":
+      return en ? "Idle (Keep-alive)" : "待命保活";
+    case "stopping":
+      return en ? "Stopping" : "停止中";
+    case "released":
+      return en ? "Released" : "已释放";
+    case "failed":
+      return en ? "Failed" : "失败";
+    default:
+      return state;
+  }
+}
+
+export function liveWorkerStateDotClass(state: LiveWorkerState): string {
+  switch (state) {
+    case "working":
+      return "bg-success";
+    case "starting":
+      return "bg-primary";
+    case "idle":
+    case "stopping":
+      return "bg-warning";
+    case "failed":
+      return "bg-destructive";
+    case "released":
+    default:
+      return "bg-muted-foreground/60";
+  }
+}
+
+export function liveWorkerStateBadgeVariant(
+  state: LiveWorkerState,
+): "default" | "secondary" | "success" | "warning" | "destructive" | "outline" {
+  switch (state) {
+    case "working":
+      return "success";
+    case "starting":
+      return "default";
+    case "idle":
+    case "stopping":
+      return "warning";
+    case "failed":
+      return "destructive";
+    case "released":
+    default:
+      return "secondary";
+  }
+}
+
+export function liveWorkerVerdictLabel(
+  verdict: LiveWorkerReviewVerdict,
+  locale: Locale = "zh",
+): string {
+  const en = locale === "en";
+  switch (verdict) {
+    case "approved":
+      return en ? "Approved" : "已通过";
+    case "changes_requested":
+      return en ? "Changes requested" : "需修改";
+    case "pending":
+      return en ? "Pending" : "待定";
+    default:
+      return "";
+  }
+}
+
+export function liveWorkerVerdictVariant(
+  verdict: LiveWorkerReviewVerdict,
+): "success" | "warning" | "outline" {
+  if (verdict === "approved") return "success";
+  if (verdict === "changes_requested") return "warning";
+  return "outline";
+}
+
+export function formatCacheHitPercent(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio <= 0) return 0;
+  const pct = ratio <= 1 ? ratio * 100 : ratio;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+function interruptStatusFeedback(
+  status: LiveWorkerInterruptStatus,
+  seatKey: string,
+  locale: Locale,
+): string {
+  const en = locale === "en";
+  switch (status) {
+    case "interrupted":
+      return en
+        ? `Interrupted ${seatKey} and redirected its current turn.`
+        : `已打断 ${seatKey} 当前轮次并转向执行。`;
+    case "steered":
+      return en
+        ? `Steered ${seatKey} mid-turn.`
+        : `已向 ${seatKey} 注入追改指令。`;
+    case "dispatched_idle":
+      return en
+        ? `Dispatched instruction to idle seat ${seatKey}.`
+        : `已派发指令至待命席位 ${seatKey}。`;
+    case "resumed":
+      return en
+        ? `Resumed ${seatKey} with your instruction.`
+        : `已唤醒并恢复席位 ${seatKey} 执行。`;
+    case "queued_after_turn":
+      return en
+        ? `Queued instruction for ${seatKey} after its current turn.`
+        : `已排队等待 ${seatKey} 当前轮次结束后执行。`;
+    default:
+      return en ? `Delivered to ${seatKey}.` : `已发送至 ${seatKey}。`;
+  }
+}
+
+function eventKindMeta(
+  kind: LiveWorkerEventKind,
+  locale: Locale,
+): { label: string; variant: "default" | "secondary" | "success" | "warning" | "destructive" | "outline" } {
+  const en = locale === "en";
+  switch (kind) {
+    case "turn_start":
+      return { label: en ? "Turn" : "新轮次", variant: "secondary" };
+    case "assistant":
+      return { label: en ? "Output" : "输出", variant: "outline" };
+    case "tool":
+      return { label: en ? "Tool" : "工具", variant: "secondary" };
+    case "steer":
+      return { label: en ? "Steer" : "追改", variant: "default" };
+    case "interrupt":
+      return { label: en ? "Interrupt" : "打断", variant: "warning" };
+    case "room":
+      return { label: en ? "Room" : "协作室", variant: "default" };
+    case "done":
+      return { label: en ? "Done" : "完成", variant: "success" };
+    case "error":
+      return { label: en ? "Error" : "错误", variant: "destructive" };
+    default:
+      return { label: kind, variant: "outline" };
+  }
+}
+
+function roomMessageKindLabel(kind: string, locale: Locale): string {
+  const en = locale === "en";
+  switch (kind) {
+    case "question":
+      return en ? "Question" : "提问";
+    case "answer":
+      return en ? "Answer" : "回复";
+    case "interface":
+      return en ? "Interface" : "接口契约";
+    case "announce":
+      return en ? "Announce" : "通告";
+    case "info":
+      return en ? "Info" : "信息";
+    case "instruct":
+      return en ? "Instruct" : "指令";
+    case "status":
+      return en ? "Status" : "状态";
+    default:
+      return kind;
+  }
+}
+
+function formatClock(iso: string | null | undefined, locale: Locale): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString(locale === "en" ? "en-US" : "zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+export interface LiveWorkerReviewToggleProps {
+  taskId: string;
+  reviewEnabled: boolean;
+  globalReviewEnabled?: boolean;
+  onReviewChanged?: (res: SetLiveWorkerReviewResponse) => void;
+  onNotice?: (message: string) => void;
+  onError?: (message: string) => void;
+  className?: string;
+}
+
+export function LiveWorkerReviewToggle({
+  taskId,
+  reviewEnabled,
+  globalReviewEnabled = false,
+  onReviewChanged,
+  onNotice,
+  onError,
+  className,
+}: LiveWorkerReviewToggleProps) {
+  const { tx } = useWorkLocale();
+  const [busyMode, setBusyMode] = useState<"task" | "global" | null>(null);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const reportNotice = (msg: string) => {
+    if (onNotice) onNotice(msg);
+    else setLocalNotice(msg);
+  };
+  const reportError = (msg: string) => {
+    if (onError) onError(msg);
+    else setLocalError(msg);
+  };
+
+  const handleToggleTaskReview = async () => {
+    if (busyMode !== null) return;
+    const nextEnabled = !reviewEnabled;
+    setBusyMode("task");
+    setLocalError(null);
+    setLocalNotice(null);
+    try {
+      const res = await setLiveWorkerReview({
+        task_id: taskId,
+        enabled: nextEnabled,
+      });
+      onReviewChanged?.(res);
+      reportNotice(
+        res.review_enabled
+          ? tx("已开启本任务异步自动跟审。", "Async shadow review enabled for this task.")
+          : tx("已关闭本任务自动跟审。", "Automatic review disabled for this task."),
+      );
+    } catch (err) {
+      reportError(errorText(err));
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleApplyGlobalDefault = async () => {
+    if (busyMode !== null) return;
+    setBusyMode("global");
+    setLocalError(null);
+    setLocalNotice(null);
+    try {
+      const res = await setLiveWorkerReview({
+        task_id: taskId,
+        enabled: reviewEnabled,
+        apply_globally: true,
+      });
+      onReviewChanged?.(res);
+      reportNotice(
+        res.global_review_enabled
+          ? tx("已将自动跟审设为全局默认：异步开。", "Global default updated: Async Review On.")
+          : tx("已将自动跟审设为全局默认：关。", "Global default updated: Review Off."),
+      );
+    } catch (err) {
+      reportError(errorText(err));
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const isGlobalMatch = globalReviewEnabled === reviewEnabled;
+
+  return (
+    <div
+      data-live-worker-review-controls=""
+      className={cn("inline-flex flex-wrap items-center gap-1", className)}
+    >
+      <button
+        type="button"
+        data-live-worker-review-toggle=""
+        aria-pressed={reviewEnabled}
+        disabled={busyMode !== null}
+        onClick={() => void handleToggleTaskReview()}
+        title={
+          reviewEnabled
+            ? tx("点击关闭本任务自动跟审", "Click to turn off automatic review for this task")
+            : tx("点击开启本任务异步自动跟审", "Click to enable async shadow review for this task")
+        }
+        className={cn(
+          "inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 pointer-coarse:min-h-9",
+          FOCUS,
+          reviewEnabled
+            ? "border-primary/35 bg-primary/12 text-primary hover:bg-primary/18"
+            : "border-border/70 bg-muted/45 text-muted-foreground hover:bg-accent hover:text-foreground",
+        )}
+      >
+        {busyMode === "task" ? (
+          <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+        ) : (
+          <ShieldCheck
+            className={cn("h-3 w-3 shrink-0", reviewEnabled ? "text-primary" : "text-muted-foreground")}
+            aria-hidden="true"
+          />
+        )}
+        <span>
+          {reviewEnabled
+            ? tx("自动跟审: 异步开", "Review: Async On")
+            : tx("自动跟审: 关", "Review: Off")}
+        </span>
+      </button>
+      <button
+        type="button"
+        data-live-worker-review-global=""
+        disabled={busyMode !== null}
+        onClick={() => void handleApplyGlobalDefault()}
+        title={
+          globalReviewEnabled
+            ? tx("将当前状态设为全局默认（当前全局默认：开）", "Apply as global default (currently On)")
+            : tx("将当前状态设为全局默认（当前全局默认：关）", "Apply as global default (currently Off)")
+        }
+        className={cn(
+          "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] transition-colors disabled:opacity-50 pointer-coarse:min-h-9",
+          FOCUS,
+          isGlobalMatch
+            ? "text-muted-foreground/80 hover:bg-accent hover:text-foreground"
+            : "text-primary hover:bg-primary/10",
+        )}
+      >
+        {busyMode === "global" && (
+          <Loader2 className="h-2.5 w-2.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
+        )}
+        <span>{tx("设为全局默认", "Set global default")}</span>
+      </button>
+      {localError && (
+        <span
+          role="alert"
+          data-live-worker-review-error=""
+          className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] text-destructive"
+        >
+          <span>{localError}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭跟审错误", "Dismiss review error")}
+            onClick={() => setLocalError(null)}
+            className={cn("rounded p-0.5 hover:bg-destructive/15", FOCUS)}
+          >
+            <X className="h-2.5 w-2.5" aria-hidden="true" />
+          </button>
+        </span>
+      )}
+      {localNotice && (
+        <span
+          role="status"
+          data-live-worker-review-notice=""
+          className="inline-flex items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-foreground"
+        >
+          <span>{localNotice}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭跟审提示", "Dismiss review notice")}
+            onClick={() => setLocalNotice(null)}
+            className={cn("rounded p-0.5 hover:bg-accent", FOCUS)}
+          >
+            <X className="h-2.5 w-2.5" aria-hidden="true" />
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+export interface LiveWorkerPanelProps {
+  taskId: string;
+  worker: LiveWorkerSummary;
+  reviewEnabled?: boolean;
+  globalReviewEnabled?: boolean;
+  onReviewChanged?: (res: SetLiveWorkerReviewResponse) => void;
+  onBack?: () => void;
+  onWorkerUpdated?: (worker: LiveWorkerSummary) => void;
+  onWorkersChanged?: () => void;
+  className?: string;
+}
+
+export function LiveWorkerPanel({
+  taskId,
+  worker,
+  reviewEnabled,
+  globalReviewEnabled,
+  onReviewChanged,
+  onBack,
+  onWorkerUpdated,
+  onWorkersChanged,
+  className,
+}: LiveWorkerPanelProps) {
+  const { locale, tx } = useWorkLocale();
+  const [detail, setDetail] = useState<LiveWorkerDetail>(worker);
+  const [events, setEvents] = useState<LiveWorkerEvent[]>([]);
+  const [roomMessages, setRoomMessages] = useState<LiveWorkerRoomMessage[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [unsupported, setUnsupported] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [sendingMode, setSendingMode] = useState<"steer" | "interrupt" | null>(null);
+  const [releasing, setReleasing] = useState(false);
+  const [errorAlert, setErrorAlert] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const onWorkerUpdatedRef = useRef(onWorkerUpdated);
+  onWorkerUpdatedRef.current = onWorkerUpdated;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setDetail(worker);
+  }, [worker]);
+
+  useEffect(() => {
+    setDetailsOpen(false);
+    setEvents([]);
+    setRoomMessages([]);
+    setErrorAlert(null);
+    setStatusNotice(null);
+    setUnsupported(false);
+  }, [worker.dispatch_id]);
+
+  const fetchSnapshot = useCallback(
+    async (signal?: AbortSignal, isManual = false): Promise<LiveWorkerDetail | null> => {
+      if (isManual) setRefreshing(true);
+      try {
+        const res = await readLiveWorker(worker.dispatch_id, { limit: 120, signal });
+        if (!mountedRef.current || signal?.aborted) return null;
+        if (res === null) {
+          setUnsupported(true);
+          setLoading(false);
+          return null;
+        }
+        setUnsupported(false);
+        setDetail(res.worker);
+        setEvents(res.events);
+        setRoomMessages(res.room_messages);
+        setErrorAlert(null);
+        setLoading(false);
+        onWorkerUpdatedRef.current?.(res.worker);
+        return res.worker;
+      } catch (err) {
+        if (!mountedRef.current || signal?.aborted) return null;
+        setLoading(false);
+        setErrorAlert(errorText(err));
+        return null;
+      } finally {
+        if (mountedRef.current && isManual) setRefreshing(false);
+      }
+    },
+    [worker.dispatch_id],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setLoading(true);
+    void fetchSnapshot(ctrl.signal, false);
+    return () => ctrl.abort();
+  }, [worker.dispatch_id, fetchSnapshot]);
+
+  const shouldPoll = detail.state === "starting" || detail.state === "working";
+
+  useEffect(() => {
+    if (!shouldPoll) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight: AbortController | null = null;
+
+    const schedule = () => {
+      clearTimeout(timer);
+      if (cancelled || document.visibilityState === "hidden") return;
+      timer = setTimeout(async () => {
+        if (cancelled || document.visibilityState === "hidden") return;
+        inFlight = new AbortController();
+        const latest = await fetchSnapshot(inFlight.signal, false);
+        inFlight = null;
+        if (cancelled) return;
+        if (latest && (latest.state === "starting" || latest.state === "working")) {
+          schedule();
+        }
+      }, POLL_INTERVAL_MS);
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        clearTimeout(timer);
+      } else {
+        schedule();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    schedule();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      inFlight?.abort();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [worker.dispatch_id, shouldPoll, fetchSnapshot]);
+
+  const canRelease =
+    detail.state === "starting" || detail.state === "working" || detail.state === "idle";
+  const isWorking = detail.state === "working";
+  const canSend = Boolean(draft.trim()) && sendingMode === null && !releasing && detail.state !== "stopping";
+  const canInterrupt = canSend && isWorking;
+
+  const handleRelease = async () => {
+    if (releasing || !canRelease) return;
+    setReleasing(true);
+    setErrorAlert(null);
+    setStatusNotice(null);
+    try {
+      await stopLiveWorker({
+        task_id: taskId,
+        dispatch_id: detail.dispatch_id,
+        action: "release",
+      });
+      if (!mountedRef.current) return;
+      const updated: LiveWorkerDetail = { ...detail, state: "released" };
+      setDetail(updated);
+      onWorkerUpdatedRef.current?.(updated);
+      setStatusNotice(
+        tx(`已释放席位 ${detail.seat_key}。`, `Released seat ${detail.seat_key}.`),
+      );
+      onWorkersChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setErrorAlert(errorText(err));
+    } finally {
+      if (mountedRef.current) setReleasing(false);
+    }
+  };
+
+  const handleSend = async (mode: "steer" | "interrupt") => {
+    const body = draft.trim();
+    if (!body || sendingMode !== null || releasing) return;
+    if (mode === "interrupt" && !isWorking) return;
+    setSendingMode(mode);
+    setErrorAlert(null);
+    setStatusNotice(null);
+    try {
+      const res = await sendToLiveWorker({
+        task_id: taskId,
+        to: detail.seat_key,
+        body,
+        kind: "instruct",
+        delivery: mode,
+        interrupt: mode === "interrupt",
+      });
+      if (!mountedRef.current) return;
+      setDraft("");
+      setStatusNotice(interruptStatusFeedback(res.interrupt_status, detail.seat_key, locale));
+      onWorkersChanged?.();
+      void fetchSnapshot(undefined, true);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setErrorAlert(errorText(err));
+    } finally {
+      if (mountedRef.current) setSendingMode(null);
+    }
+  };
+
+  const cachePct = detail.total_input_tokens > 0 ? formatCacheHitPercent(detail.cache_hit_ratio) : null;
+  const transportLabel =
+    detail.transport_mode === "duplex_chat"
+      ? tx("双工 Chat", "Duplex Chat")
+      : tx("逐轮回退", "Per-turn");
+
+  return (
+    <section
+      data-live-worker-panel={detail.dispatch_id}
+      aria-label={tx(`活 Worker 面板 ${detail.seat_key}`, `Live Worker panel ${detail.seat_key}`)}
+      className={cn("flex h-full min-h-0 flex-1 flex-col bg-background text-foreground", className)}
+    >
+      {/* Header */}
+      <header className="shrink-0 space-y-2 border-b border-border/70 bg-card/60 px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {onBack && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onBack}
+                aria-label={tx("返回主对话", "Back to conversation")}
+                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground pointer-coarse:h-11"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{tx("对话", "Thread")}</span>
+              </Button>
+            )}
+            <Badge
+              variant="default"
+              data-live-worker-seat-badge=""
+              className="gap-1 font-mono text-xs"
+            >
+              <Cpu className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{detail.seat_key}</span>
+            </Badge>
+
+            {detail.role_kind === "review" ? (
+              <>
+                <Badge
+                  variant="secondary"
+                  data-live-worker-review-badge=""
+                  className="gap-1 text-[11px]"
+                >
+                  <ShieldCheck className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+                  <span>
+                    {detail.review_mode === "async"
+                      ? tx("异步跟审", "Async Shadow")
+                      : tx("按需评审", "On-Demand Review")}
+                  </span>
+                </Badge>
+                {detail.review_verdict && (
+                  <Badge
+                    variant={liveWorkerVerdictVariant(detail.review_verdict)}
+                    data-live-worker-verdict={detail.review_verdict}
+                    className="text-[11px]"
+                  >
+                    {liveWorkerVerdictLabel(detail.review_verdict, locale)}
+                  </Badge>
+                )}
+              </>
+            ) : (
+              <Badge variant="outline" className="text-[11px]">
+                {detail.role_key || tx("执行席位", "Worker")}
+              </Badge>
+            )}
+
+            <Badge
+              variant={liveWorkerStateBadgeVariant(detail.state)}
+              data-live-worker-state={detail.state}
+              className="gap-1.5 text-[11px]"
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "h-1.5 w-1.5 rounded-full",
+                  liveWorkerStateDotClass(detail.state),
+                  detail.state === "working" && "motion-safe:animate-pulse",
+                )}
+              />
+              <span>{liveWorkerStateLabel(detail.state, locale)}</span>
+            </Badge>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Badge variant="outline" className="text-[11px]">
+              {transportLabel}
+            </Badge>
+            <span className="rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+              {tx(`${detail.turn_count} 轮`, `${detail.turn_count} turns`)}
+            </span>
+            {cachePct !== null && (
+              <Badge
+                variant="success"
+                data-live-worker-cache-badge=""
+                title={tx(
+                  `缓存命中 ${detail.cached_input_tokens.toLocaleString()} / ${detail.total_input_tokens.toLocaleString()} tokens`,
+                  `Cached ${detail.cached_input_tokens.toLocaleString()} / ${detail.total_input_tokens.toLocaleString()} input tokens`,
+                )}
+                className="font-mono text-[11px] tabular-nums"
+              >
+                {tx(`缓存 ${cachePct}%`, `Cache ${cachePct}%`)}
+              </Badge>
+            )}
+            <button
+              type="button"
+              onClick={() => void fetchSnapshot(undefined, true)}
+              disabled={refreshing}
+              aria-label={tx("刷新席位状态", "Refresh worker")}
+              title={tx("刷新席位状态", "Refresh worker")}
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-md border border-border/70 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11",
+                FOCUS,
+              )}
+            >
+              <RefreshCw
+                className={cn("h-3.5 w-3.5", refreshing && "motion-safe:animate-spin")}
+                aria-hidden="true"
+              />
+            </button>
+            {canRelease && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-live-worker-release=""
+                disabled={releasing}
+                onClick={() => void handleRelease()}
+                className="h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive pointer-coarse:h-11"
+              >
+                {releasing ? (
+                  <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                ) : (
+                  <OctagonX className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{tx("释放席位", "Release")}</span>
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {detail.title && (
+          <p className="truncate text-xs text-muted-foreground" title={detail.title}>
+            {detail.title}
+          </p>
+        )}
+
+        {/* Collapsible low-frequency metadata — strictly collapsed by default */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            data-live-worker-details-toggle=""
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen((prev) => !prev)}
+            className={cn(
+              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+              FOCUS,
+            )}
+          >
+            {detailsOpen ? (
+              <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            <span>{tx("席位元数据与契约", "Seat metadata & charter")}</span>
+          </button>
+          {typeof reviewEnabled === "boolean" && (
+            <LiveWorkerReviewToggle
+              taskId={taskId}
+              reviewEnabled={reviewEnabled}
+              globalReviewEnabled={globalReviewEnabled}
+              onReviewChanged={(res) => {
+                onReviewChanged?.(res);
+                onWorkersChanged?.();
+              }}
+              onNotice={setStatusNotice}
+              onError={setErrorAlert}
+            />
+          )}
+        </div>
+        {detailsOpen && (
+            <div
+              data-live-worker-details=""
+              className="mt-1.5 space-y-1.5 rounded-lg border border-border/70 bg-muted/35 p-2.5 text-xs text-muted-foreground"
+            >
+              {detail.role_charter && (
+                <div>
+                  <span className="font-medium text-foreground">
+                    {tx("职责说明：", "Charter: ")}
+                  </span>
+                  <span className="[overflow-wrap:anywhere]">{detail.role_charter}</span>
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <div>
+                  <span className="font-medium text-foreground">
+                    {tx("工作区模式：", "Worktree mode: ")}
+                  </span>
+                  <span className="font-mono text-[11px]">{detail.worktree_mode}</span>
+                </div>
+                {detail.work_dir && (
+                  <div className="min-w-0 truncate" title={detail.work_dir}>
+                    <span className="font-medium text-foreground">
+                      {tx("工作目录：", "Work dir: ")}
+                    </span>
+                    <span className="font-mono text-[11px]">{detail.work_dir}</span>
+                  </div>
+                )}
+                {detail.last_reviewed_sha && (
+                  <div>
+                    <span className="font-medium text-foreground">
+                      {tx("最近评审 SHA：", "Last reviewed SHA: ")}
+                    </span>
+                    <span className="font-mono text-[11px]">
+                      {detail.last_reviewed_sha.slice(0, 12)}
+                    </span>
+                  </div>
+                )}
+                {(detail.fast_fix_rounds > 0 || detail.role_kind === "review") && (
+                  <div>
+                    <span className="font-medium text-foreground">
+                      {tx("快修轮次：", "Fast-fix rounds: ")}
+                    </span>
+                    <span className="tabular-nums">{detail.fast_fix_rounds}</span>
+                  </div>
+                )}
+                {detail.idle_expires_at && (
+                  <div>
+                    <span className="font-medium text-foreground">
+                      {tx("保活过期：", "Idle expires: ")}
+                    </span>
+                    <span className="tabular-nums">
+                      {formatWhen(detail.idle_expires_at, locale)}
+                    </span>
+                  </div>
+                )}
+              </div>
+              {detail.owned_paths.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="font-medium text-foreground">
+                    {tx("负责路径：", "Owned paths: ")}
+                  </span>
+                  {detail.owned_paths.map((path) => (
+                    <span
+                      key={path}
+                      className="rounded border border-border/70 bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground/85"
+                    >
+                      {path}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {detail.spec && (
+                <div className="space-y-1 pt-1">
+                  <div className="font-medium text-foreground">
+                    {tx("初始任务指令：", "Initial spec:")}
+                  </div>
+                  <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded border border-border/60 bg-background/80 p-2 font-mono text-[11px] text-foreground/85">
+                    {detail.spec}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+      </header>
+
+      {/* Dismissible alerts */}
+      {errorAlert && (
+        <div
+          role="alert"
+          data-live-worker-error=""
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="[overflow-wrap:anywhere]">{errorAlert}</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void fetchSnapshot(undefined, true)}
+              className={cn(
+                "rounded px-1.5 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline",
+                FOCUS,
+              )}
+            >
+              {tx("重试", "Retry")}
+            </button>
+            <button
+              type="button"
+              aria-label={tx("关闭错误提示", "Dismiss error")}
+              onClick={() => setErrorAlert(null)}
+              className={cn(
+                "flex h-6 w-6 items-center justify-center rounded hover:bg-destructive/15",
+                FOCUS,
+              )}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {statusNotice && (
+        <div
+          role="status"
+          data-live-worker-notice=""
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/10 px-4 py-1.5 text-xs text-foreground"
+        >
+          <span className="[overflow-wrap:anywhere]">{statusNotice}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭状态提示", "Dismiss notice")}
+            onClick={() => setStatusNotice(null)}
+            className={cn(
+              "flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground",
+              FOCUS,
+            )}
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Main scrollable stream */}
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3">
+        {unsupported && (
+          <p className="rounded-lg border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+            {tx(
+              "当前服务端版本暂不支持活 Worker 实时读取，已展示最新摘要。",
+              "This server version does not support Live Worker detail streaming yet; showing cached summary.",
+            )}
+          </p>
+        )}
+
+        {detail.files_modified.length > 0 && (
+          <div data-live-worker-files="" className="space-y-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {tx(
+                  `已改动文件 (${detail.files_modified.length})`,
+                  `Modified files (${detail.files_modified.length})`,
+                )}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {detail.files_modified.map((file) => (
+                <span
+                  key={file}
+                  className="rounded-md border border-border/70 bg-card px-2 py-0.5 font-mono text-[11px] text-foreground/90"
+                >
+                  {file}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {detail.last_summary && (
+          <div className="rounded-lg border border-border/70 bg-card/70 px-3 py-2 text-xs text-foreground">
+            <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+              {tx("最新进展摘要", "Latest summary")}
+            </div>
+            <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{detail.last_summary}</p>
+          </div>
+        )}
+
+        {/* Live events */}
+        <div data-live-worker-events="" className="space-y-2">
+          <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{tx("实时事件流", "Live activity stream")}</span>
+            </span>
+            {events.length > 0 && (
+              <span className="tabular-nums">
+                {tx(`${events.length} 条`, `${events.length} events`)}
+              </span>
+            )}
+          </div>
+
+          {loading && events.length === 0 ? (
+            <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+              <span>{tx("正在加载席位动态…", "Loading live events…")}</span>
+            </div>
+          ) : events.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border/70 px-3 py-4 text-center text-xs text-muted-foreground">
+              {tx("暂无实时事件记录。", "No live events recorded yet.")}
+            </div>
+          ) : (
+            <ol className="space-y-1.5">
+              {events.map((ev) => {
+                const meta = eventKindMeta(ev.kind, locale);
+                return (
+                  <li
+                    key={`${ev.seq}-${ev.kind}`}
+                    data-live-worker-event={ev.kind}
+                    className={cn(
+                      "rounded-lg border border-border/70 px-3 py-2 text-xs",
+                      ev.kind === "error"
+                        ? "border-destructive/35 bg-destructive/5"
+                        : ev.kind === "steer" || ev.kind === "interrupt"
+                          ? "border-primary/30 bg-primary/5"
+                          : "bg-card/55",
+                    )}
+                  >
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        {ev.kind === "tool" && (
+                          <Wrench className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                        )}
+                        <Badge variant={meta.variant} className="h-4 px-1.5 text-[10px]">
+                          {meta.label}
+                        </Badge>
+                      </div>
+                      <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                        {formatClock(ev.created_at, locale)}
+                      </span>
+                    </div>
+                    <p className="whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
+                      {ev.text}
+                    </p>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </div>
+
+        {/* Peer room messages */}
+        {roomMessages.length > 0 && (
+          <div data-live-worker-room-messages="" className="space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <MessagesSquare className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {tx(
+                  `同伴协作室消息 (${roomMessages.length})`,
+                  `Peer room messages (${roomMessages.length})`,
+                )}
+              </span>
+            </div>
+            <ul className="space-y-1.5">
+              {roomMessages.map((msg) => (
+                <li
+                  key={msg.id}
+                  className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs"
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11px] font-medium text-primary">
+                        {msg.sender_seat}
+                      </span>
+                      <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                        {roomMessageKindLabel(msg.kind, locale)}
+                      </Badge>
+                    </div>
+                    <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                      {formatClock(msg.created_at, locale)}
+                    </span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-foreground/90 [overflow-wrap:anywhere]">
+                    {msg.body}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
+      {/* Operator intervention composer */}
+      <footer className="shrink-0 border-t border-border/70 bg-card/55 px-4 py-2.5">
+        <div className="space-y-2">
+          <textarea
+            value={draft}
+            disabled={sendingMode !== null || releasing}
+            rows={2}
+            aria-label={tx("向席位发送指令", "Send instruction to worker")}
+            placeholder={tx(
+              `直接向 ${detail.seat_key} 发送追改建议或指令… (⌘/Ctrl+Enter 发送)`,
+              `Send follow-up or steering instruction directly to ${detail.seat_key}… (⌘/Ctrl+Enter)`,
+            )}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && canSend) {
+                event.preventDefault();
+                void handleSend("steer");
+              }
+            }}
+            className={cn(
+              "w-full resize-none rounded-lg border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground/75 pointer-coarse:text-base",
+              FOCUS,
+            )}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-muted-foreground">
+              {isWorking
+                ? tx(
+                    "席位正在运行：可无打断追改，或立即打断当前轮次并转向。",
+                    "Seat is working: steer mid-turn or interrupt and redirect immediately.",
+                  )
+                : tx(
+                    "发送指令将直接投递至当前席位并续接上下文。",
+                    "Sending delivers directly to this seat and resumes its context.",
+                  )}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-live-worker-interrupt=""
+                disabled={!canInterrupt}
+                title={
+                  isWorking
+                    ? tx("立即打断当前轮次并转向新指令", "Interrupt current turn and redirect")
+                    : tx("仅在席位工作中可打断", "Only available while seat is working")
+                }
+                onClick={() => void handleSend("interrupt")}
+                className="h-8 gap-1.5 px-2.5 text-xs pointer-coarse:h-11"
+              >
+                {sendingMode === "interrupt" ? (
+                  <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
+                )}
+                <span>{tx("打断并转向", "Interrupt & Redirect")}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                data-live-worker-steer=""
+                disabled={!canSend}
+                onClick={() => void handleSend("steer")}
+                className="h-8 gap-1.5 px-3 text-xs pointer-coarse:h-11"
+              >
+                {sendingMode === "steer" ? (
+                  <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{tx("发送 / 追改", "Send / Steer")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </section>
+  );
+}

@@ -743,4 +743,331 @@ describe("WorkAgentSessions", () => {
     expect(onOpenManager).toHaveBeenCalledWith("manager");
     expect(host.querySelector('[data-archived-sessions-toggle]')?.textContent).toContain("已归档 (2)");
   });
+
+  it("renders Task Sessions from manager_sessions/list and lazily loads live workers only when expanded", async () => {
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      calls.push({ url: String(url), body });
+      if (String(url).includes("/managers/list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            managers: [
+              { id: "manager", name: "前台秘书", enabled: true },
+              { id: "manager-core", name: "Core Lead", enabled: true },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/operator_chat/targets")) {
+        return Response.json({ status: "ok", result: { targets: [] } });
+      }
+      if (String(url).includes("/operator_chat/sessions")) {
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      if (String(url).includes("/manager_sessions/list")) {
+        if (body.manager_id === "manager-core") {
+          return Response.json({
+            status: "ok",
+            result: {
+              sessions: [
+                {
+                  key: "task:web:task-live-42",
+                  kind: "task",
+                  name: "重构登录网关",
+                  task_id: "task-live-42",
+                  task_status: "running",
+                  coordinator_mode: "employee",
+                  active_worker_count: 2,
+                  total_worker_count: 2,
+                  resident: true,
+                  last_active_at: "2026-12-18T04:00:00Z",
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      if (String(url).includes("/live_workers/list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: body.task_id,
+            coordinator_mode: "employee",
+            coordinator_session_key: "task:web:task-live-42",
+            workers: [
+              {
+                dispatch_id: "dsp-be-1",
+                task_id: "task-live-42",
+                manager_id: "manager-core",
+                seat_key: "backend@w1",
+                role_kind: "work",
+                role_key: "backend",
+                role_charter: "",
+                title: "API",
+                state: "working",
+                transport_mode: "duplex_chat",
+                worktree_mode: "worktree",
+                work_dir: "/repo",
+                owned_paths: [],
+                turn_count: 1,
+                cached_input_tokens: 0,
+                total_input_tokens: 0,
+                cache_hit_ratio: 0,
+                review_mode: "on_demand",
+                review_verdict: null,
+                last_reviewed_sha: null,
+                fast_fix_rounds: 0,
+                last_outcome: null,
+                last_summary: null,
+                files_modified: [],
+                keep_open: true,
+                idle_expires_at: null,
+                created_at: "2026-12-18T04:00:00Z",
+                updated_at: "2026-12-18T04:01:00Z",
+                ended_at: null,
+              },
+              {
+                dispatch_id: "dsp-rev-1",
+                task_id: "task-live-42",
+                manager_id: "manager-core",
+                seat_key: "reviewer@r1",
+                role_kind: "review",
+                role_key: "reviewer",
+                role_charter: "",
+                title: "Shadow review",
+                state: "idle",
+                transport_mode: "duplex_chat",
+                worktree_mode: "shared",
+                work_dir: "/repo",
+                owned_paths: [],
+                turn_count: 1,
+                cached_input_tokens: 0,
+                total_input_tokens: 0,
+                cache_hit_ratio: 0,
+                review_mode: "async",
+                review_verdict: "pending",
+                last_reviewed_sha: null,
+                fast_fix_rounds: 0,
+                last_outcome: null,
+                last_summary: null,
+                files_modified: [],
+                keep_open: true,
+                idle_expires_at: null,
+                created_at: "2026-12-18T04:00:00Z",
+                updated_at: "2026-12-18T04:01:00Z",
+                ended_at: null,
+              },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/manager_sessions/create")) {
+        return Response.json({
+          status: "ok",
+          result: { session_id: "op-core-new-1", name: body.name, state: "active" },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onOpenTask = vi.fn();
+    const onSelectSession = vi.fn();
+    const onSelectLiveWorker = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "manager", managerId: "manager-core" }}
+          onOpenManager={vi.fn()}
+          onOpenTask={onOpenTask}
+          onSelectSession={onSelectSession}
+          onSelectLiveWorker={onSelectLiveWorker}
+        />,
+      );
+    });
+    await settle();
+
+    // Task session appears under selected back-office Digital Employee, and live_workers/list is NOT called yet.
+    expect(host.querySelector('[data-task-sessions-group="manager-core"]')).not.toBeNull();
+    expect(host.querySelector('[data-task-session-id="task-live-42"]')?.textContent).toContain("重构登录网关");
+    expect(host.querySelector('[data-task-session-worker-count="task-live-42"]')?.textContent).toContain("2 活");
+    expect(calls.some((c) => c.url.includes("/live_workers/list"))).toBe(false);
+
+    // Expanding task session lazily calls /api/v1/live_workers/list and renders indented seats.
+    const expandBtn = host.querySelector<HTMLButtonElement>('[data-task-session-expand="task-live-42"]')!;
+    await act(async () => { expandBtn.click(); });
+    await settle();
+
+    expect(calls.filter((c) => c.url.includes("/live_workers/list"))).toEqual([
+      { url: "/api/v1/live_workers/list", body: { task_id: "task-live-42" } },
+    ]);
+    const seatBtn = host.querySelector<HTMLButtonElement>('[data-live-worker-seat="backend@w1"]')!;
+    expect(seatBtn).not.toBeNull();
+    expect(host.querySelector('[data-live-worker-seat="reviewer@r1"]')).not.toBeNull();
+
+    // Clicking a Live Worker seat invokes onSelectLiveWorker(taskId, worker).
+    await act(async () => { seatBtn.click(); });
+    expect(onSelectLiveWorker).toHaveBeenCalledWith(
+      "task-live-42",
+      expect.objectContaining({ dispatch_id: "dsp-be-1", seat_key: "backend@w1" }),
+    );
+
+    // Navigation continuity: transitioning selection to { kind: "task", taskId: "task-live-42" }
+    // keeps manager-core's Task Sessions and expanded Live Workers mounted with aria-current preserved!
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "task", taskId: "task-live-42" }}
+          selectedLiveWorkerDispatchId="dsp-be-1"
+          selectedTaskManagerId="manager-core"
+          onOpenManager={vi.fn()}
+          onOpenTask={onOpenTask}
+          onSelectSession={onSelectSession}
+          onSelectLiveWorker={onSelectLiveWorker}
+        />,
+      );
+    });
+    await settle();
+
+    expect(host.querySelector('[data-task-sessions-group="manager-core"]')).not.toBeNull();
+    expect(host.querySelector('[data-live-worker-seat="backend@w1"]')?.getAttribute("aria-current")).toBe("true");
+    expect(host.querySelector('[data-live-worker-seat="reviewer@r1"]')).not.toBeNull();
+
+    // Clicking + for selected non-default manager passes manager_id: "manager-core".
+    const createBtn = host.querySelector<HTMLButtonElement>('[data-backoffice-new-session="manager-core"]')!;
+    await act(async () => { createBtn.click(); });
+    await settle();
+
+    const createCall = calls.find((c) => c.url.includes("/manager_sessions/create"));
+    expect(createCall?.body.manager_id).toBe("manager-core");
+    expect(onSelectSession).toHaveBeenCalledWith("manager-core", "op-core-new-1");
+  });
+
+  it("shows Reload action instead of empty state when dismissing a live-worker load error", async () => {
+    let failFirst = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/managers/list")) {
+        return Response.json({ status: "ok", result: { managers: [{ id: "manager", name: "前台秘书", enabled: true }] } });
+      }
+      if (String(url).includes("/operator_chat/targets")) {
+        return Response.json({ status: "ok", result: { targets: [] } });
+      }
+      if (String(url).includes("/operator_chat/sessions")) {
+        return Response.json({ status: "ok", result: { sessions: [] } });
+      }
+      if (String(url).includes("/manager_sessions/list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            sessions: [
+              {
+                key: "task:web:task-err-1",
+                kind: "task",
+                name: "故障排查",
+                task_id: "task-err-1",
+                task_status: "running",
+                coordinator_mode: "employee",
+                active_worker_count: 1,
+                total_worker_count: 1,
+                resident: true,
+              },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/live_workers/list")) {
+        if (failFirst) {
+          failFirst = false;
+          return Response.json(
+            { status: "error", error: { code: "unavailable", message: "Worker registry timeout" } },
+            { status: 503 },
+          );
+        }
+        return Response.json({
+          status: "ok",
+          result: { task_id: "task-err-1", coordinator_mode: "employee", coordinator_session_key: null, workers: [] },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "manager" }}
+          onOpenManager={vi.fn()}
+        />,
+      );
+    });
+    await settle();
+
+    const expandBtn = host.querySelector<HTMLButtonElement>('[data-task-session-expand="task-err-1"]')!;
+    await act(async () => { expandBtn.click(); });
+    await settle();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Worker registry timeout");
+    const dismissBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭错误"]')!;
+    await act(async () => { dismissBtn.click(); });
+    await settle();
+
+    // After dismissing error on unloaded task, Reload action is shown rather than "暂无活 Worker 席位".
+    const reloadBtn = host.querySelector<HTMLButtonElement>('[data-task-session-reload="task-err-1"]')!;
+    expect(reloadBtn).not.toBeNull();
+    expect(host.textContent).not.toContain("暂无活 Worker 席位");
+
+    await act(async () => { reloadBtn.click(); });
+    await settle();
+    expect(host.textContent).toContain("暂无活 Worker 席位");
+  });
+
+  it("passes manager_id on rename/archive/restore for named operator sessions owned by non-default employees", async () => {
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      calls.push({ url: String(url), body });
+      if (String(url).includes("/manager_sessions/rename")) {
+        return Response.json({ status: "ok", result: { session_id: body.session_id, name: body.name } });
+      }
+      if (String(url).includes("/manager_sessions/archive")) {
+        return Response.json({ status: "ok", result: { session_id: body.session_id, state: "archived" } });
+      }
+      if (String(url).includes("/manager_sessions/restore")) {
+        return Response.json({ status: "ok", result: { session_id: body.session_id, state: "active" } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const coreNamed: UnifiedManagerSession = {
+      sessionId: "op-22222222222222222222222222222222",
+      originManagerId: "manager-core",
+      title: "核心需求讨论",
+      channel: "web",
+      messageCount: 3,
+      lastActivityAt: "2026-12-18T04:00:00Z",
+      preview: "plan",
+      state: "active",
+      isNamedOperator: true,
+      resident: true,
+    };
+
+    expect(await renameUnifiedSession(coreNamed, "网关重构")).toEqual({ ok: true, title: "网关重构" });
+    expect(await archiveUnifiedSession(coreNamed)).toBe(true);
+    expect(await restoreUnifiedSession(coreNamed)).toBe(true);
+
+    expect(calls[0]).toEqual({
+      url: "/api/v1/manager_sessions/rename",
+      body: { manager_id: "manager-core", session_id: coreNamed.sessionId, name: "网关重构" },
+    });
+    expect(calls[1]).toEqual({
+      url: "/api/v1/manager_sessions/archive",
+      body: { manager_id: "manager-core", session_id: coreNamed.sessionId },
+    });
+    expect(calls[2]).toEqual({
+      url: "/api/v1/manager_sessions/restore",
+      body: { manager_id: "manager-core", session_id: coreNamed.sessionId },
+    });
+  });
 });
