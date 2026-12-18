@@ -18,6 +18,36 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.90] - 2026-12-18
+
+### Changed
+
+- **Background project task tree 3-day filter, archived exclusion, and priority sorting**: added a persisted `仅近 3 天` / `Last 3 days` checkbox (checked by default) to the Work sidebar's `Background` header, excluded archived tasks in SQL before `LIMIT` on `/api/v1/tasks/page` so projects always show up to 50 non-archived tasks, added optional `since_days`, `sort: "priority"`, and `include_archived` parameters with composite keyset pagination, sorted project tasks strictly by status priority (anomalous -> in progress -> waiting/pending -> completed, then most recently updated descending), and aligned sidebar project count badges with non-archived / filtered counts.
+
+- **Sub-second SSE realtime streaming on macOS Desktop and iOS**: Added a persistent main-process SSE client (`GET /api/v1/events/stream`) in Looper Desktop with `Last-Event-ID` reconnect backoff, downgraded the 15s tray poll timer to disconnected-fallback only, replaced Quick Ask's 1.5s reply polling loop with live `POST /api/v1/operator_chat/reply_events` streaming (including collapsible `answer.thinking` and live `agent.tool.start` badges) plus IPC-forwarded `live_worker.delta` / `live_worker.state` / `room.message` updates; updated Looper iOS (`LooperKit` + `LooperApp`) to decode and render `answer.thinking`, `agent.tool.start`, `live_worker.delta`, `live_worker.state`, and `room.message` directly from SSE with zero polling.
+
+- **Manager `<50ms` hot-turn fast-path**: Add immediate `T+0ms` `turn.started` + `thinking` ack, memory-first 0-DB quick-route guards across intent/ledger/memory/gate routers, in-process `config_revision` prepared-config snapshot caching, concurrent dynamic prompt reads, and `<state_delta>` hash diffing for active resident sessions.
+- **Same-task live worker resume with evolving responsibilities**: Narrow `compute_prompt_signature` to the invariant seat skeleton and deliver changed `role_charter` / `owned_paths` via a User-Prompt `<assignment_update>` block while keeping the frozen system prompt and `provider_session_id` KV-Cache intact.
+
+- **Real-time runtime streaming, native ACP system prompt, and Option-A blank warm pool**:
+  - Unblocked every incremental `thinking_delta` chunk and added immediate `tool_call_start` emission (before `rawInput` completes) in `AcpResidentTurn`.
+  - Added native `_meta.antigravity.systemPrompt.append` delivery on `session/new` (omitted on `session/load` and deduplicated from Turn 1 user prompts when supported by `agentCapabilities`).
+  - Added an Option-A process-isolated blank-initialized warm pool (`WarmProcessKey`, `prime_initialized`, `adopt_initialized`, pool observability metrics, default `max_total=4`) and `agy.warm_process_key` / HTTP `mcpServers` support.
+  - Aligned `ClaudeLiveSession`, `AgyLiveSession` (`AcpLiveSession`), and `CodexLiveSession` (plus `CodexAppServerSession` delta translation) to emit canonical `thinking_delta`, `assistant_delta`, `tool_start`, `tool_end`, and `steer` events while maintaining backward compatibility.
+
+- **Event-driven Web realtime SSE multiplexing and sub-second streaming**:
+  - Added tab-level singleton `RealtimeHub` (`GET /api/v1/events/stream`) with lazy connect, grace disconnect, `last_event_id` tracking, exponential backoff reconnect (`1s → 15s`), `visibilitychange`/`online` immediate reconnect, and `resync_required` handling.
+  - Added `useRealtimeTopic` / `startRealtimeTopic` so zero periodic polling timers run while the SSE stream is open, falling back to polite polling only when SSE is disconnected.
+  - Upgraded `WorkConversation` (Manager, Task, and Planner adapters) to render `answer.thinking` as a compact collapsible single-line live-scrolling strip (collapsed by default, auto-collapsing on finish) and `agent.tool.start` as live running tool pills that merge in-place when `agent.tool` completes.
+  - Upgraded `LiveWorkerPanel`, `WorkRoomPanel`, and `TaskRoomTab` to direct SSE push (`live_worker.delta`, `live_worker.state`, `room.message`) with zero periodic polling while connected.
+  - Migrated all remaining dashboard, tasks, gates, attention, schedules, memory, intents, ledger, projects, desktop approvals, status bar, and agent history polling sites to event-driven `useRealtimeTopic` / `startRealtimeTopic`.
+
+### Added
+
+- **In-process Streamable HTTP MCP (`POST /api/agent/v1/mcp`)**: Serve JSON-RPC 2.0 MCP requests (`initialize`, `ping`, `tools/list`, `tools/call`, and `202 Accepted` notifications) directly inside `AgentHTTPServer` using existing bearer-token scoping (`ManagerOps`, `PlannerOps`, `TaskManagerOps`, `RoomOps`), with `http_server_config` support and `looper mcp-server` stdio fallback.
+- **Unified global SSE event bus (`GET /api/v1/events/stream`)**: Add `Broadcaster.publish_topic`, `?topics=` filtering, `Last-Event-ID` replay with `resync_required`, 15s heartbeats, central `*.changed` mutation notifications, `room.message` broadcasts, and `LiveWorkerPool` 30ms token micro-batch coalescing for `live_worker.delta` / `live_worker.state`.
+- **Operator chat thinking & tool-start streaming**: Register and emit `answer.thinking` and `agent.tool.start` events on `operator_chat.reply_events`.
+
 ## [2.15.89] - 2026-12-18
 
 ### Added

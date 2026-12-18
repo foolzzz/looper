@@ -763,3 +763,64 @@ def test_start_workers_reuses_seat_when_role_key_and_owned_paths_omitted(
         await pool.stop_all()
 
     asyncio.run(_run())
+
+
+def test_scheduler_emits_schedule_changed_on_command_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Background schedule run transitions broadcast schedule.changed so SSE clients refresh without polling."""
+    from contextlib import asynccontextmanager
+    from looper.agents.command_runs import Finished
+    from looper.agents import scheduler as scheduler_mod
+
+    class _DummyBus:
+        async def publish(self, _env: Any) -> None:
+            return None
+
+    bc = Broadcaster(epoch="sc1")
+    sub = bc.subscribe_events("*")
+    now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+    sched = scheduler_mod.Scheduler(bus=_DummyBus(), clock=lambda: now, broadcaster=bc)
+
+    @asynccontextmanager
+    async def _fake_tx():
+        yield object()
+
+    async def _fake_finish_command_run(_conn: Any, _run_id: str, **_kw: Any) -> bool:
+        return True
+
+    async def _fake_noop(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(scheduler_mod.db_connection, "transaction", _fake_tx)
+    monkeypatch.setattr(scheduler_mod.db_schedules, "finish_command_run", _fake_finish_command_run)
+    monkeypatch.setattr(sched._notifier, "run_ended", _fake_noop)
+    monkeypatch.setattr(sched, "_start_queued", _fake_noop)
+
+    async def _run() -> None:
+        obs = Finished(
+            status="succeeded",
+            started_at=now,
+            ended_at=now,
+            exit_code=0,
+            signal=None,
+            error=None,
+            log_bytes=7,
+            log_truncated=False,
+            tail="updated",
+        )
+        await sched._settle_command({"id": "run-1", "schedule_id": "sched-1"}, obs, now)
+        eid, tid, ev = sub.get_nowait()
+        assert eid == "sc1:1" and tid == "*"
+        assert ev == {
+            "type": "schedule.changed",
+            "operation": "schedule_run.finished",
+            "ts": "2026-12-18T12:00:00+00:00",
+            "schedule_id": "sched-1",
+            "run_id": "run-1",
+            "status": "succeeded",
+        }
+        # Drain spawned notifier task cleanly.
+        if sched._background:
+            await asyncio.gather(*list(sched._background))
+        bc.unsubscribe_events(sub)
+
+    asyncio.run(_run())
