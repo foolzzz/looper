@@ -1,3 +1,0 @@
-### Added
-
-- **RFC 0001 `specialist_memory_distill` model use and async module memory distillation service**: registered `specialist_memory_distill` as an independent `Group.MEMORY` model use (reusing `AgentType.MEMORY_RETRO`, mapped in `claude`, `deepseek`, and `gemini` modes) and added `looper/agents/specialist_memory_distill.py` providing bounded 4-section (`<= 8,000` chars) module memory normalization/rendering, zero-LLM repository path verification, conservative `protected_tokens` draft demotion, transactional advisory-lock + `base_version` CAS commit/approval/rollback helpers, and the bounded `SpecialistMemoryDistillService` async queue.

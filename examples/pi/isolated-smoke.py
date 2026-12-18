@@ -490,7 +490,8 @@ asyncio.run(check())
         binary = shutil.which(name)
         if binary:
             (bin_dir / name).symlink_to(Path(binary).resolve())
-    env = {**env, "PATH": str(bin_dir) + ":/usr/bin:/bin"}
+    env = {**env, "PATH": str(bin_dir) + ":/usr/bin:/bin",
+           "LOOPER_DEFAULT_COORDINATOR_MODE": "planner"}
     if provider_state is not None:
         # Poison only the disposable HOME, never the operator's configuration.
         for name in (".pi/agent/AGENTS.md", ".claude/CLAUDE.md", ".codex/AGENTS.md", ".grok/AGENTS.md"):
