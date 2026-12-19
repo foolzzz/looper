@@ -1685,17 +1685,20 @@ async def _record_employee_task_activity(
     lw = live_workers if live_workers is not None else current_live_workers()
     broadcaster = getattr(lw, "broadcaster", None) if lw is not None else None
     if broadcaster is not None and isinstance(seq, int) and seq > 0:
-        published_event: dict[str, Any] = {"kind": kind, "summary": summary, "worker": "coordinator"}
-        activity_row: dict[str, Any] = {
-            **published_event,
-            "seq": seq,
-            "task_id": task_id,
-            "metadata": None,
-            "input_tokens": None,
-            "output_tokens": None,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        broadcaster.publish(task_id, published_event, activity_row=activity_row)
+        try:
+            published_event: dict[str, Any] = {"kind": kind, "summary": summary, "worker": "coordinator"}
+            activity_row: dict[str, Any] = {
+                **published_event,
+                "seq": seq,
+                "task_id": task_id,
+                "metadata": None,
+                "input_tokens": None,
+                "output_tokens": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            broadcaster.publish(task_id, published_event, activity_row=activity_row)
+        except Exception:
+            logger.debug("failed to broadcast employee task activity for %s", task_id, exc_info=True)
 
 
 async def _wake_employee_coordinator(
