@@ -326,3 +326,87 @@ def test_resident_limits_operations(fleet, tmp_path, monkeypatch):
         assert await system_settings.get_settings([
             session_routing.MAX_RESIDENT_TOTAL_KEY, session_routing.IDLE_RECLAIM_KEY]) == {}
     run_db(check, monkeypatch, timeout=30)
+
+
+def test_session_router_evicts_and_reclaims_idle_acp_residents(tmp_path, monkeypatch):
+    """Idle AcpResidentSession task sessions are evicted under max_resident / max_resident_total and idle reclaim."""
+    from looper.agents.runtimes.acp_resident import AcpResidentSession, AcpResidentSpec
+
+    monkeypatch.setattr(manager_routing, "pool", manager_routing.ResidentPool())
+    monkeypatch.setattr(session_routing, "_scenario_routing", {})
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    monkeypatch.setattr(session_routing, "_max_resident", 4)
+    monkeypatch.setattr(session_routing, "_max_resident_total", 4)
+    monkeypatch.setattr(session_routing, "_idle_reclaim_seconds", 1800)
+
+    def _parse(command: list[str]) -> AcpResidentSpec:
+        return AcpResidentSpec(
+            argv=list(command),
+            runtime_name="agy",
+            executable=command[0],
+            session_id=None,
+            model="gemini-4-hydrogen-medium",
+            set_model=False,
+        )
+
+    async def check():
+        import sys
+
+        # 1. Non-scoped Manager (default "manager") with max_resident=4 full of idle task:web:* AcpResidentSessions.
+        now = [1000.0]
+        agent = ManagerAgent(
+            config=ManagerConfig(work_dir=tmp_path),
+            runtime_root=tmp_path,
+            definition=replace(default_definition(), id="manager", name="manager", idle_timeout_seconds=0),
+            clock=lambda: now[0],
+        )
+        agent._sessions["main"].claude = Resident(started=False)
+        agent._send_status = AsyncMock()
+        agent._running = True
+
+        task_sessions = []
+        for idx in range(4):
+            s = agent._router.session(SessionKey(SessionKind.TASK, "web", f"task-{idx}"))
+            acp = AcpResidentSession(label=f"manager.task.{idx}", runtime_label="Agy", parse_resident=_parse, use_warm_pool=False)
+            await acp.start([sys.executable, "-c", "pass"], cwd=str(tmp_path), signature=f"sig-{idx}")
+            acp._active = True  # simulates post-turn initialized ACP session
+            s.claude = acp
+            s.session_id = f"saved-sid-{idx}"
+            s.last_activity = 100.0 + idx * 10.0
+            task_sessions.append(s)
+
+        # Admitting a 5th task session must evict the LRU task-0 AcpResidentSession instead of wedging on resident_busy.
+        fifth = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-4"))
+        fifth.claude = AcpResidentSession(label="manager.task.4", runtime_label="Agy", parse_resident=_parse, use_warm_pool=False)
+        await asyncio.wait_for(agent._router.admit(fifth, None), 1.0)
+        assert not task_sessions[0].claude.started
+        assert task_sessions[0].session_id == "saved-sid-0"
+        assert all(s.claude.started for s in task_sessions[1:])
+        await agent._router.release(fifth)
+
+        # 2. Scoped Manager: reclaim_idle() stops idle AcpResidentSessions older than idle_reclaim_seconds.
+        scoped_agent = ManagerAgent(
+            config=ManagerConfig(work_dir=tmp_path),
+            runtime_root=tmp_path,
+            definition=replace(default_definition(), id="scoped-agy", name="scoped-agy",
+                               idle_timeout_seconds=0, session_routing=ScenarioSessionRouting("scoped")),
+            clock=lambda: now[0],
+        )
+        scoped_agent._sessions["main"].claude = Resident(started=False)
+        scoped_agent._send_status = AsyncMock()
+        scoped_agent._running = True
+
+        stale_task = scoped_agent._router.session(SessionKey(SessionKind.TASK, "web", "task-stale"))
+        stale_acp = AcpResidentSession(label="scoped.task.stale", runtime_label="Agy", parse_resident=_parse, use_warm_pool=False)
+        await stale_acp.start([sys.executable, "-c", "pass"], cwd=str(tmp_path), signature="sig-stale")
+        stale_acp._active = True
+        stale_task.claude = stale_acp
+        stale_task.session_id = "saved-sid-stale"
+        stale_task.last_activity = 100.0
+
+        await scoped_agent._router.reclaim_idle(now=2500.0)
+        assert not stale_task.claude.started
+        assert stale_task.session_id == "saved-sid-stale"
+
+    asyncio.run(check())
+

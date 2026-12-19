@@ -757,6 +757,7 @@ class AcpResidentSession:
         self._interrupting: asyncio.Task[None] | None = None
         self._tree: proc_tree.TurnTree | None = None
         self._readying = False
+        self._idle_stopping = False
         self._writing: asyncio.Future[None] | None = None
         self._active = False
         self._new_session = False
@@ -796,8 +797,17 @@ class AcpResidentSession:
 
     @property
     def idle(self) -> bool:
-        # ACP v1 has no background-work quiescence acknowledgement.
-        return False
+        return bool(
+            self.started
+            and not self._idle_stopping
+            and self._done is None
+            and not self._readying
+            and self._prompt_id is None
+            and not self._prompt_ids
+            and not self._pending
+            and self._interrupting is None
+            and not self._write_lock.locked()
+        )
 
     @property
     def command(self) -> list[str]:
@@ -848,6 +858,7 @@ class AcpResidentSession:
         self._session = parsed.session_id
         self._ended = False
         self._active = False
+        self._idle_stopping = False
         self._new_session = False
         self._can_append_system_prompt = False
         self._native_system_prompt_sent = False
@@ -860,7 +871,15 @@ class AcpResidentSession:
         self._autonomous = autonomous
 
     async def try_stop_if_idle(self) -> bool:
-        return False
+        """Stop an idle ACP resident process while preserving ``totals`` for later ``session/load`` resume."""
+        if not self.idle:
+            return False
+        self._idle_stopping = True
+        try:
+            await self.stop()
+        finally:
+            self._idle_stopping = False
+        return True
 
     async def stop(self, *, kill: bool = False) -> None:
         """Stop the ACP process and forget the session configuration."""
@@ -871,6 +890,7 @@ class AcpResidentSession:
         self._signature = None
         self._session = None
         self._ended = False
+        self._idle_stopping = False
         self._can_append_system_prompt = False
         self._native_system_prompt_sent = False
         self._capabilities = {}
@@ -2136,6 +2156,8 @@ class FallbackAcpResidentSession:
 
     @property
     def idle(self) -> bool:
+        if self._done is not None:
+            return False
         return self._fallback.idle if self._fallback_active else self._acp.idle
 
     @property
@@ -2295,9 +2317,17 @@ class FallbackAcpResidentSession:
         return done.result()
 
     async def try_stop_if_idle(self) -> bool:
-        if self._fallback_active:
-            return await self._fallback.try_stop_if_idle()
-        return await self._acp.try_stop_if_idle()
+        if self._done is not None:
+            return False
+        stopped = (
+            await self._fallback.try_stop_if_idle()
+            if self._fallback_active
+            else await self._acp.try_stop_if_idle()
+        )
+        if stopped:
+            self._command = []
+            self._signature = None
+        return stopped
 
     async def stop(self, *, kill: bool = False) -> None:
         await self._acp.stop(kill=kill)

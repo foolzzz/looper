@@ -1928,6 +1928,95 @@ def test_cold_miss_auto_primes_blank_pool_and_second_session_hits_same_gemini_di
     assert out["final_size"] == 0
 
 
+def test_acp_resident_try_stop_if_idle_evicts_quiescent_process_and_guards_active_work(tmp_path: Path) -> None:
+    executable, _ = _executable(tmp_path, "multi_turn")
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("system prompt", encoding="utf-8")
+    parse = _spec_parser(executable, tmp_path / "gemini", prompt_file=prompt)
+
+    async def run() -> None:
+        session = AcpResidentSession(label="manager-task-1", runtime_label="Agy", parse_resident=parse, use_warm_pool=False)
+        # Before start: not started, not idle, try_stop_if_idle returns False.
+        assert not session.started and not session.idle
+        assert await session.try_stop_if_idle() is False
+
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-1", totals=Usage(cost_usd=0.25))
+        events = Events()
+        turn = await session.run_turn("hello", events)
+        assert not turn.result_event.get("is_error")
+        assert session._active is True
+        assert session.started is True
+        assert session.pid is not None
+        saved_totals = session.totals
+
+        # Active indicators must refuse idle eviction without stopping the subprocess.
+        pid_before = session.pid
+        session._done = asyncio.get_running_loop().create_future()
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        session._done = None
+
+        session._readying = True
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        session._readying = False
+
+        session._prompt_id = 7
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        session._prompt_id = None
+
+        session._prompt_ids.append(8)
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        session._prompt_ids.clear()
+
+        session._pending[9] = asyncio.get_running_loop().create_future()
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        session._pending.clear()
+
+        session._interrupting = asyncio.create_task(asyncio.sleep(0))
+        assert not session.idle and await session.try_stop_if_idle() is False and session.pid == pid_before
+        await session._interrupting
+        session._interrupting = None
+
+        # Once quiescent (even with _active == True), try_stop_if_idle stops the subprocess and preserves totals.
+        assert session.idle is True
+        assert await session.try_stop_if_idle() is True
+        assert session.pid is None
+        assert session.started is False
+        assert session.totals == saved_totals
+        # Second idle stop is a no-op.
+        assert await session.try_stop_if_idle() is False
+
+    _go(run())
+
+
+def test_fallback_acp_resident_try_stop_if_idle_clears_wrapper_state(tmp_path: Path) -> None:
+    executable, _ = _executable(tmp_path, "multi_turn")
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("system prompt", encoding="utf-8")
+    parse = _spec_parser(executable, tmp_path / "gemini", prompt_file=prompt)
+
+    async def run() -> None:
+        acp = AcpResidentSession(label="fallback-idle", runtime_label="Agy", parse_resident=parse, use_warm_pool=False)
+        session = FallbackAcpResidentSession(label="fallback-idle", acp=acp, fallback=_FakePerTurnSession(label="fallback-idle"))
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig-fb")
+        await session.run_turn("hello", Events())
+        assert session.started is True and session.idle is True and session.pid is not None
+
+        # Wrapper-level in-flight turn guard.
+        session._done = asyncio.get_running_loop().create_future()
+        assert not session.idle and await session.try_stop_if_idle() is False
+        session._done = None
+
+        assert await session.try_stop_if_idle() is True
+        assert session.started is False
+        assert session.pid is None
+        assert session._command == []
+        assert session._signature is None
+        assert await session.try_stop_if_idle() is False
+
+    _go(run())
+
+
+
 
 
 
