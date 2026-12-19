@@ -144,6 +144,13 @@ import {
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
 } from "./sse-client";
+import { StandaloneEngineManager } from "../core/standalone-engine";
+import {
+  isRunningFromReadOnlyVolume,
+  locateBundledRuntimeDir,
+  resolveStandalonePaths,
+} from "../core/standalone-paths";
+import type { AppQuitPolicy, EngineMode } from "../core/standalone-state";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -157,12 +164,13 @@ const QUICK_ASK_MAX_HEIGHT = 480;
 const SHORTCUTS_POPOVER_WIDTH = 360;
 const SHORTCUTS_POPOVER_HEIGHT = 432;
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
+const IS_STANDALONE_SMOKE_TEST = process.argv.includes("--standalone-smoke-test");
 const SCREENSHOT_DIR_INDEX = process.argv.indexOf("--capture-screenshots");
 const SCREENSHOT_DIR =
   SCREENSHOT_DIR_INDEX >= 0 && process.argv[SCREENSHOT_DIR_INDEX + 1]
     ? path.resolve(process.argv[SCREENSHOT_DIR_INDEX + 1])
     : null;
-const IS_HEADLESS_MODE = IS_SMOKE_TEST || Boolean(SCREENSHOT_DIR);
+const IS_HEADLESS_MODE = IS_SMOKE_TEST || IS_STANDALONE_SMOKE_TEST || Boolean(SCREENSHOT_DIR);
 
 type ResolvedTheme = "dark" | "light";
 
@@ -193,6 +201,10 @@ const PRELOAD_WORKSPACE = path.resolve(__dirname, "..", "preload", "preload-work
 let mainWindow: BaseWindow | null = null;
 let chromeView: WebContentsView | null = null;
 let workspaceView: WebContentsView | null = null;
+let offlineStatusView: WebContentsView | null = null;
+let standaloneEngine: StandaloneEngineManager | null = null;
+let standaloneAvoidDefaultPort = false;
+let quitConfirmedByUser = false;
 let quickAskWindow: BrowserWindow | null = null;
 let pendingQuickAskFrontmostApp: FrontmostAppSnapshot | null = null;
 let quickAskOpenSeq = 0;
@@ -811,9 +823,13 @@ function getActiveServer(): LooperServerEntry {
   return serverStore.getActive();
 }
 
+function getActiveLocalRuntimeRoot(): string {
+  return standaloneEngine ? standaloneEngine.getActiveLocalRuntimeRoot() : resolveRuntimeRoot();
+}
+
 function getEffectiveUrl(server: LooperServerEntry): string {
   if (server.kind === "local") {
-    const discovered = discoverLocalServerUrl(resolveRuntimeRoot());
+    const discovered = discoverLocalServerUrl(getActiveLocalRuntimeRoot());
     if (server.url !== discovered && serverStore) {
       serverStore.setLocalUrl(discovered);
     }
@@ -824,7 +840,7 @@ function getEffectiveUrl(server: LooperServerEntry): string {
 
 function getBearerForServer(server: LooperServerEntry): string | null {
   if (server.kind === "local") {
-    return readOperatorToken(resolveRuntimeRoot());
+    return readOperatorToken(getActiveLocalRuntimeRoot());
   }
   if (server.authMode === "device_token") {
     const cached = activeServerTokens.get(server.id);
@@ -1035,6 +1051,7 @@ function buildShellState() {
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
     shortcuts: shortcutManager?.getState(),
+    standaloneEngine: standaloneEngine?.getSnapshot() ?? null,
   };
 }
 
@@ -1083,6 +1100,13 @@ function isTrustedShellSender(sender: Electron.WebContents): boolean {
   ) {
     return true;
   }
+  if (
+    offlineStatusView &&
+    !offlineStatusView.webContents.isDestroyed() &&
+    offlineStatusView.webContents === sender
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1091,6 +1115,9 @@ function broadcastShellState(): void {
   const payload = buildShellState();
   if (chromeView && !chromeView.webContents.isDestroyed()) {
     chromeView.webContents.send("looper-shell:state", payload);
+  }
+  if (offlineStatusView && !offlineStatusView.webContents.isDestroyed()) {
+    offlineStatusView.webContents.send("looper-shell:state", payload);
   }
   if (quickAskWindow && !quickAskWindow.isDestroyed()) {
     quickAskWindow.webContents.send("looper-shell:state", payload);
@@ -1118,12 +1145,53 @@ function layoutViews(): void {
       height: Math.max(0, height - CHROME_HEIGHT),
     });
   }
+  if (offlineStatusView) {
+    offlineStatusView.setBounds({
+      x: 0,
+      y: CHROME_HEIGHT,
+      width,
+      height: Math.max(0, height - CHROME_HEIGHT),
+    });
+  }
+}
+
+function destroyOfflineStatusView(): void {
+  if (offlineStatusView) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.contentView.removeChildView(offlineStatusView);
+    }
+    if (!offlineStatusView.webContents.isDestroyed()) {
+      offlineStatusView.webContents.close();
+    }
+    offlineStatusView = null;
+  }
+}
+
+async function showOfflineStatusPage(): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!offlineStatusView || offlineStatusView.webContents.isDestroyed()) {
+    offlineStatusView = new WebContentsView({
+      webPreferences: {
+        preload: PRELOAD_SHELL,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    mainWindow.contentView.addChildView(offlineStatusView);
+    layoutViews();
+    await offlineStatusView.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
+      query: { locale: currentLocale, theme: getResolvedTheme() },
+    });
+  }
+  broadcastShellState();
 }
 
 function recreateWorkspaceViewForServer(server: LooperServerEntry, targetUrl: string): WebContentsView {
   if (!mainWindow) {
     throw new Error("Main window not created");
   }
+  destroyOfflineStatusView();
   const partitionName = `persist:looper-${server.id}`;
   configureServerPartition(server, targetUrl);
 
@@ -1285,7 +1353,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
   const view = recreateWorkspaceViewForServer(server, targetUrl);
 
   if (server.kind === "local") {
-    const token = readOperatorToken(resolveRuntimeRoot());
+    const token = readOperatorToken(getActiveLocalRuntimeRoot());
     if (token) {
       try {
         const signInUrl = await requestLocalSignInUrl(targetUrl, token);
@@ -1302,9 +1370,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
         latestSummary = summary;
         broadcastShellState();
         if (!summary.reachable) {
-          await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
-            query: { locale: currentLocale, theme: getResolvedTheme() },
-          });
+          await showOfflineStatusPage();
           if (!IS_HEADLESS_MODE) {
             offlineRetryTimer = setTimeout(() => {
               void attachActiveServer();
@@ -1320,9 +1386,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       ensureMainSseClientStarted(true);
       return { loadedUrl: view.webContents.getURL(), authenticated: false };
     } catch {
-      await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
-        query: { locale: currentLocale, theme: getResolvedTheme() },
-      });
+      await showOfflineStatusPage();
       if (!IS_HEADLESS_MODE) {
         offlineRetryTimer = setTimeout(() => {
           void attachActiveServer();
@@ -1961,7 +2025,7 @@ async function openRegisteredPopoutWindow(options: {
     if (server.kind === "local") {
       const existingCookies = await getCookieHeaderForServer(server, targetUrl);
       if (!existingCookies) {
-        const token = readOperatorToken(resolveRuntimeRoot());
+        const token = readOperatorToken(getActiveLocalRuntimeRoot());
         if (token) {
           try {
             const signInUrl = await requestLocalSignInUrl(targetUrl, token);
@@ -2429,10 +2493,14 @@ function executeTrayAction(action: TrayMenuAction): void {
       openPairDialog();
       return;
     case "service-action":
-      void runLooperServiceAction(action.action).then(() => attachActiveServer());
+      if (standaloneEngine?.isAvailable() && standaloneEngine.getState().mode === "standalone") {
+        void standaloneEngine.restartEngine().then(() => attachActiveServer()).catch(() => {});
+      } else {
+        void runLooperServiceAction(action.action).then(() => attachActiveServer());
+      }
       return;
     case "open-serve-log":
-      void shell.openPath(resolveServeLogPath(resolveRuntimeRoot()));
+      void shell.openPath(resolveServeLogPath(getActiveLocalRuntimeRoot()));
       return;
     case "toggle-desktop-service": {
       const op = latestDesktopServiceRunning
@@ -2909,18 +2977,97 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("looper-shell:open-service-menu", (_event, x: number, y: number) => {
     if (!mainWindow) return;
-    const menu = Menu.buildFromTemplate([
-      {
-        label: tx("启动本地 Looper 服务", "Start Local Looper Service"),
-        click: () => void runLooperServiceAction("start").then(() => attachActiveServer()),
-      },
-      {
-        label: tx("重启本地 Looper 服务", "Restart Local Looper Service"),
-        click: () => void runLooperServiceAction("restart").then(() => attachActiveServer()),
-      },
+    const engSnap = standaloneEngine?.getSnapshot();
+    const isStandaloneActive = Boolean(engSnap?.available && engSnap.mode === "standalone");
+    const menuItems: Electron.MenuItemConstructorOptions[] = [];
+
+    if (isStandaloneActive && engSnap) {
+      menuItems.push(
+        {
+          label: tx(
+            `内嵌引擎: v${engSnap.bundle?.looperVersion ?? "?"} (PG :${engSnap.pgPort} · HTTP :${engSnap.httpPort})`,
+            `Embedded Engine: v${engSnap.bundle?.looperVersion ?? "?"} (PG :${engSnap.pgPort} · HTTP :${engSnap.httpPort})`,
+          ),
+          enabled: false,
+        },
+        {
+          label: tx("重启内嵌 Looper 引擎", "Restart Embedded Engine"),
+          click: () => void restartStandaloneAndAttach(),
+        },
+        {
+          label: tx("停止内嵌 Looper 引擎", "Stop Embedded Engine"),
+          click: () => void standaloneEngine?.stopEngine().then(() => showOfflineStatusPage()),
+        },
+        {
+          label: tx("开机自启后台引擎", "Start Engine at Login"),
+          type: "checkbox",
+          checked: engSnap.runAtLoad,
+          click: (item) => void standaloneEngine?.setRunAtLoad(item.checked),
+        },
+        {
+          label: tx("退出桌面应用时…", "When Quitting Desktop App…"),
+          submenu: [
+            {
+              label: tx("每次询问", "Ask Every Time"),
+              type: "radio",
+              checked: engSnap.quitPolicy === "ask",
+              click: () => standaloneEngine?.setQuitPolicy("ask"),
+            },
+            {
+              label: tx("保持后台引擎继续运行", "Keep Engine Running in Background"),
+              type: "radio",
+              checked: engSnap.quitPolicy === "keep_running",
+              click: () => standaloneEngine?.setQuitPolicy("keep_running"),
+            },
+            {
+              label: tx("停止后台引擎并退出", "Stop Engine on Quit"),
+              type: "radio",
+              checked: engSnap.quitPolicy === "stop_engine",
+              click: () => standaloneEngine?.setQuitPolicy("stop_engine"),
+            },
+          ],
+        },
+        { type: "separator" },
+        {
+          label: tx("安装命令行工具 (looper / loopercli)…", "Install CLI Tools (looper / loopercli)…"),
+          click: () => void handleInstallStandaloneCliInteractive(),
+        },
+        {
+          label: tx("导出脱敏诊断包…", "Export Sanitized Diagnostics…"),
+          click: () => void handleExportStandaloneDiagnosticsInteractive(),
+        },
+        {
+          label: tx("打开 Standalone 数据目录", "Open Standalone Data Folder"),
+          click: () => void shell.openPath(engSnap.appSupportRoot),
+        },
+        {
+          label: tx("切换为接入外部 ~/.looper 服务", "Switch to External ~/.looper Service"),
+          click: () => void handleStandaloneModeChoice("external_local"),
+        },
+      );
+    } else {
+      menuItems.push(
+        {
+          label: tx("启动本地 Looper 服务", "Start Local Looper Service"),
+          click: () => void runLooperServiceAction("start").then(() => attachActiveServer()),
+        },
+        {
+          label: tx("重启本地 Looper 服务", "Restart Local Looper Service"),
+          click: () => void runLooperServiceAction("restart").then(() => attachActiveServer()),
+        },
+      );
+      if (engSnap?.available) {
+        menuItems.push({
+          label: tx("切换为内嵌 Standalone 引擎", "Switch to Embedded Standalone Engine"),
+          click: () => void handleStandaloneModeChoice("standalone"),
+        });
+      }
+    }
+
+    menuItems.push(
       {
         label: tx("打开 serve.log", "Open serve.log"),
-        click: () => void shell.openPath(resolveServeLogPath(resolveRuntimeRoot())),
+        click: () => void shell.openPath(resolveServeLogPath(getActiveLocalRuntimeRoot())),
       },
       { type: "separator" },
       { label: tx("立即刷新状态", "Refresh Status Now"), click: () => void pollSummaryNow() },
@@ -2931,7 +3078,9 @@ function registerIpcHandlers(): void {
         label: "语言 / Language",
         submenu: buildLanguageSubmenu(),
       },
-    ]);
+    );
+
+    const menu = Menu.buildFromTemplate(menuItems);
     menu.popup({ window: mainWindow, x, y });
   });
 
@@ -3247,7 +3396,53 @@ function registerIpcHandlers(): void {
     return runLooperServiceAction(action);
   });
   ipcMain.handle("looper-shell:open-serve-log", async () => {
-    await shell.openPath(resolveServeLogPath(resolveRuntimeRoot()));
+    await shell.openPath(resolveServeLogPath(getActiveLocalRuntimeRoot()));
+  });
+  ipcMain.handle("looper-standalone:get-state", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:get-state");
+    }
+    return standaloneEngine?.getSnapshot() ?? null;
+  });
+  ipcMain.handle("looper-standalone:choose-mode", async (event, mode: EngineMode) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:choose-mode");
+    }
+    return handleStandaloneModeChoice(mode);
+  });
+  ipcMain.handle("looper-standalone:restart", async (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:restart");
+    }
+    return restartStandaloneAndAttach();
+  });
+  ipcMain.handle("looper-standalone:stop", async (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:stop");
+    }
+    if (!standaloneEngine) return { ok: false, error: "Standalone engine not initialized" };
+    try {
+      await standaloneEngine.stopEngine();
+      await showOfflineStatusPage();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle("looper-standalone:export-diagnostics", async (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:export-diagnostics");
+    }
+    return handleExportStandaloneDiagnosticsInteractive();
+  });
+  ipcMain.handle("looper-standalone:install-cli", async (event, force: boolean) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-standalone:install-cli");
+    }
+    if (!standaloneEngine) {
+      return { ok: false, installedPaths: [], conflicts: [], error: "Standalone engine unavailable" };
+    }
+    return standaloneEngine.installCliSymlinks({ force: Boolean(force) });
   });
   ipcMain.handle("looper-shell:pair-uri", async (_event, uri: string) => handlePairingUri(uri));
   ipcMain.handle(
@@ -3787,7 +3982,27 @@ app.on("open-url", (event, url) => {
   }
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (
+    !IS_HEADLESS_MODE &&
+    !quitConfirmedByUser &&
+    standaloneEngine?.isAvailable() &&
+    standaloneEngine.getState().mode === "standalone"
+  ) {
+    const policy: AppQuitPolicy = standaloneEngine.getState().quitPolicy;
+    if (policy === "stop_engine") {
+      event.preventDefault();
+      quitConfirmedByUser = true;
+      void standaloneEngine.stopEngine().catch(() => {}).finally(() => app.quit());
+      return;
+    }
+    if (policy === "ask") {
+      event.preventDefault();
+      void promptStandaloneQuitDecision();
+      return;
+    }
+  }
+
   persistOpenPopoutWindowsSnapshot();
   isQuitting = true;
   if (mainWindowReadyFallbackTimer) {
@@ -3866,6 +4081,294 @@ async function runScreenshotCaptureAndExit(outDir: string): Promise<void> {
   }
 }
 
+async function promptStandaloneQuitDecision(): Promise<void> {
+  if (!standaloneEngine) {
+    quitConfirmedByUser = true;
+    app.quit();
+    return;
+  }
+  const activeHint =
+    latestSummary.runningTasks > 0
+      ? tx(
+          `当前有 ${latestSummary.runningTasks} 个任务正在后台运行。`,
+          `There are currently ${latestSummary.runningTasks} running task(s).`,
+        )
+      : tx(
+          "后台引擎会继续保持定时任务、飞书/Telegram 渠道与远端访问在线。",
+          "Keeping the engine running preserves schedules, channels, and remote access.",
+        );
+
+  const res = await dialog.showMessageBox({
+    type: "question",
+    title: tx("退出 Looper", "Quit Looper"),
+    message: tx("退出桌面界面时如何处理内嵌 Looper 引擎？", "Keep the embedded Looper engine running after quitting?"),
+    detail: activeHint,
+    buttons: [
+      tx("仅退出界面（保持后台运行）", "Quit UI Only (Keep Engine Running)"),
+      tx("停止引擎并完全退出", "Stop Engine & Quit"),
+      tx("取消", "Cancel"),
+    ],
+    defaultId: 0,
+    cancelId: 2,
+    checkboxLabel: tx("记住我的选择（可在菜单中更改）", "Remember my choice (changeable in menu)"),
+    checkboxChecked: false,
+  });
+
+  if (res.response === 2) {
+    return;
+  }
+  if (res.response === 0) {
+    if (res.checkboxChecked) {
+      standaloneEngine.setQuitPolicy("keep_running");
+    }
+    quitConfirmedByUser = true;
+    app.quit();
+    return;
+  }
+  if (res.checkboxChecked) {
+    standaloneEngine.setQuitPolicy("stop_engine");
+  }
+  quitConfirmedByUser = true;
+  await standaloneEngine.stopEngine().catch(() => {});
+  app.quit();
+}
+
+async function restartStandaloneAndAttach(): Promise<{ ok: boolean; error?: string }> {
+  if (!standaloneEngine) {
+    return { ok: false, error: "Standalone engine not initialized" };
+  }
+  await showOfflineStatusPage();
+  try {
+    await standaloneEngine.restartEngine();
+    await attachActiveServer();
+    return { ok: true };
+  } catch (err) {
+    await showOfflineStatusPage();
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function handleStandaloneModeChoice(
+  mode: EngineMode,
+): Promise<{ ok: boolean; error?: string; snapshot?: ReturnType<StandaloneEngineManager["getSnapshot"]> | null }> {
+  if (!standaloneEngine) {
+    return { ok: false, error: "Standalone engine unavailable" };
+  }
+  standaloneEngine.setMode(mode, { isolatedHttpPort: standaloneAvoidDefaultPort });
+  if (mode === "external_local") {
+    destroyOfflineStatusView();
+    await attachActiveServer();
+    return { ok: true, snapshot: standaloneEngine.getSnapshot() };
+  }
+  await showOfflineStatusPage();
+  try {
+    await standaloneEngine.startOrUpgradeEngine({
+      avoidDefaultHttpPort: standaloneAvoidDefaultPort,
+    });
+    await attachActiveServer();
+    return { ok: true, snapshot: standaloneEngine.getSnapshot() };
+  } catch (err) {
+    await showOfflineStatusPage();
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      snapshot: standaloneEngine.getSnapshot(),
+    };
+  }
+}
+
+async function handleExportStandaloneDiagnosticsInteractive(): Promise<{
+  ok: boolean;
+  path?: string;
+  error?: string;
+}> {
+  if (!standaloneEngine) {
+    return { ok: false, error: "Standalone engine unavailable" };
+  }
+  const stamp = new Date().toISOString().replaceAll(":", "-").slice(0, 19);
+  const saveRes = await dialog.showSaveDialog({
+    title: tx("导出 Looper 诊断包", "Export Looper Diagnostics"),
+    defaultPath: path.join(os.homedir(), "Desktop", `looper-diagnostics-${stamp}.zip`),
+    filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+  });
+  if (saveRes.canceled || !saveRes.filePath) {
+    return { ok: false, error: "Canceled" };
+  }
+  return standaloneEngine.exportSanitizedDiagnostics(saveRes.filePath);
+}
+
+async function handleInstallStandaloneCliInteractive(): Promise<void> {
+  if (!standaloneEngine) return;
+  let result = standaloneEngine.installCliSymlinks({ force: false });
+  if (!result.ok && result.conflicts.length > 0) {
+    const confirm = await dialog.showMessageBox({
+      type: "warning",
+      title: tx("命令行工具已存在", "Existing CLI Binaries Detected"),
+      message: tx(
+        "检测到 ~/.local/bin 中已有 looper / loopercli：",
+        "Existing looper / loopercli binaries were found in ~/.local/bin:",
+      ),
+      detail: result.conflicts.join("\n"),
+      buttons: [tx("覆盖并指向 Standalone", "Overwrite with Standalone"), tx("取消", "Cancel")],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (confirm.response === 0) {
+      result = standaloneEngine.installCliSymlinks({ force: true });
+    } else {
+      return;
+    }
+  }
+  await dialog.showMessageBox({
+    type: result.ok ? "info" : "error",
+    title: tx("安装命令行工具", "Install CLI Tools"),
+    message: result.ok
+      ? tx("已安装 looper 与 loopercli 到 ~/.local/bin", "Installed looper and loopercli into ~/.local/bin")
+      : tx("安装失败", "Installation Failed"),
+    detail: result.ok ? result.installedPaths.join("\n") : (result.error ?? ""),
+  });
+}
+
+async function bootstrapStandaloneBeforeAttach(): Promise<boolean> {
+  if (!standaloneEngine || !standaloneEngine.isAvailable()) {
+    return true;
+  }
+  const active = getActiveServer();
+  if (active.kind !== "local") {
+    return true;
+  }
+
+  if (!IS_HEADLESS_MODE && !process.defaultApp && isRunningFromReadOnlyVolume(process.execPath)) {
+    void dialog.showMessageBox({
+      type: "info",
+      title: tx("建议移入应用程序文件夹", "Move Looper to Applications"),
+      message: tx(
+        "检测到 Looper 正从只读磁盘映像运行，建议先将其拖入「应用程序 (/Applications)」文件夹。",
+        "Looper is running from a read-only disk image. Move Looper.app into /Applications for stable permissions and updates.",
+      ),
+    });
+  }
+
+  const currentMode = standaloneEngine.getState().mode;
+  if (currentMode === "external_local") {
+    return true;
+  }
+
+  if (currentMode === "unconfigured") {
+    await showOfflineStatusPage();
+    const probe = await standaloneEngine.probeExistingExternalLocal();
+    if (probe.reachable || probe.hasConfig) {
+      standaloneAvoidDefaultPort = true;
+      standaloneEngine.markAwaitingModeChoice(probe.url);
+      return false;
+    }
+    standaloneEngine.setMode("standalone", { isolatedHttpPort: false });
+  }
+
+  await showOfflineStatusPage();
+  try {
+    await standaloneEngine.startOrUpgradeEngine({
+      avoidDefaultHttpPort: standaloneAvoidDefaultPort,
+    });
+    return true;
+  } catch {
+    await showOfflineStatusPage();
+    return false;
+  }
+}
+
+async function runStandaloneSmokeTestAndExit(): Promise<void> {
+  const timer = setTimeout(() => {
+    console.error(JSON.stringify({ ok: false, error: "Standalone smoke test timed out after 150s" }));
+    app.exit(1);
+  }, 150_000);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "looper standalone smoke "));
+  const appSupportRoot = path.join(tmpRoot, "Library", "Application Support", "Looper");
+  // Short runtimeRoot under /tmp keeps keeper sockets within macOS's 103-byte sun_path limit
+  // while still exercising spaces in appSupportRoot (runtimes/, pgdata/, ops.toml).
+  const shortRuntimeRoot = path.join("/tmp", `lpr-smk-${process.pid}`);
+  fs.rmSync(shortRuntimeRoot, { recursive: true, force: true });
+  const bundledRuntimeDir = locateBundledRuntimeDir({
+    resourcesPath: process.resourcesPath,
+    devFallbackDir: path.resolve(__dirname, "..", "..", "build", "runtime-bundle"),
+  });
+
+  if (!bundledRuntimeDir) {
+    clearTimeout(timer);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    console.error(JSON.stringify({ ok: false, error: "No standalone runtime-bundle found" }));
+    app.exit(1);
+    return;
+  }
+
+  const paths = resolveStandalonePaths({
+    homeDir: tmpRoot,
+    appSupportRoot,
+    runtimeRoot: shortRuntimeRoot,
+    env: { HOME: tmpRoot },
+  });
+  const smokeEngine = new StandaloneEngineManager({
+    bundledRuntimeDir,
+    paths,
+    homeDir: tmpRoot,
+    useLaunchd: false,
+    env: { HOME: tmpRoot, PATH: "/usr/bin:/bin" },
+  });
+  standaloneEngine = smokeEngine;
+
+  const cleanup = () => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(shortRuntimeRoot, { recursive: true, force: true });
+  };
+
+  try {
+    const startedAt = Date.now();
+    const snap = await smokeEngine.startOrUpgradeEngine({ avoidDefaultHttpPort: true });
+    const bootMs = Date.now() - startedAt;
+    const localUrl = discoverLocalServerUrl(smokeEngine.getActiveLocalRuntimeRoot());
+    serverStore?.setLocalUrl(localUrl);
+    const attached = await attachActiveServer();
+    const summary = await pollSummaryNow();
+    await smokeEngine.stopEngine();
+
+    clearTimeout(timer);
+    const report = {
+      ok: snap.pgHealthy && snap.serveHealthy && summary.reachable && attached.authenticated,
+      bootMs,
+      bundleId: snap.activeBundleId,
+      pgPort: snap.pgPort,
+      httpPort: snap.httpPort,
+      runtimeRoot: paths.runtimeRoot,
+      url: localUrl,
+      authenticated: attached.authenticated,
+      version: summary.version,
+    };
+    console.log(JSON.stringify(report, null, 2));
+    cleanup();
+    app.exit(report.ok ? 0 : 1);
+  } catch (err) {
+    clearTimeout(timer);
+    await smokeEngine.stopEngine().catch(() => {});
+    const serveLog = path.join(paths.runtimeRoot, "logs", "serve.log");
+    const pgLog = paths.postgresLogFile;
+    console.error(
+      JSON.stringify(
+        {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          pgLogTail: fs.existsSync(pgLog) ? fs.readFileSync(pgLog, "utf8").slice(-1500) : "",
+          serveLogTail: fs.existsSync(serveLog) ? fs.readFileSync(serveLog, "utf8").slice(-1500) : "",
+        },
+        null,
+        2,
+      ),
+    );
+    cleanup();
+    app.exit(1);
+  }
+}
+
 async function runSmokeTestAndExit(): Promise<void> {
   const timer = setTimeout(() => {
     console.error(JSON.stringify({ ok: false, error: "Smoke test timed out after 15s" }));
@@ -3908,7 +4411,20 @@ app.whenReady().then(async () => {
     app.setAsDefaultProtocolClient("looper");
   }
 
-  const localUrl = discoverLocalServerUrl(resolveRuntimeRoot());
+  const bundledRuntimeDir = locateBundledRuntimeDir({
+    resourcesPath: process.resourcesPath,
+    devFallbackDir: path.resolve(__dirname, "..", "..", "build", "runtime-bundle"),
+  });
+  if (!IS_STANDALONE_SMOKE_TEST) {
+    standaloneEngine = new StandaloneEngineManager({
+      bundledRuntimeDir,
+      onStateChange: () => {
+        broadcastShellState();
+      },
+    });
+  }
+
+  const localUrl = discoverLocalServerUrl(getActiveLocalRuntimeRoot());
   const appearancePath = getAppearanceFilePath();
   if (!IS_HEADLESS_MODE) {
     const appearance = loadAppearanceConfig(appearancePath);
@@ -3957,6 +4473,11 @@ app.whenReady().then(async () => {
     return;
   }
 
+  if (IS_STANDALONE_SMOKE_TEST) {
+    await runStandaloneSmokeTestAndExit();
+    return;
+  }
+
   if (IS_SMOKE_TEST) {
     await runSmokeTestAndExit();
     return;
@@ -4002,7 +4523,10 @@ app.whenReady().then(async () => {
     pendingDeepLinkUri = null;
     await handlePairingUri(initialUri);
   } else {
-    await attachActiveServer();
+    const shouldAttach = await bootstrapStandaloneBeforeAttach();
+    if (shouldAttach) {
+      await attachActiveServer();
+    }
   }
 
   startupDeferralQueue.enqueue("sse-and-fallback-polling", () => {

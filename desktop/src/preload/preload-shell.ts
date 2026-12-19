@@ -30,6 +30,10 @@ export type {
   ResidentSpecialistItem,
   TaskCollaborationScorecard,
 };
+import type { EngineSnapshot, InstallCliSymlinksResult } from "../core/standalone-engine";
+import type { AppQuitPolicy, EngineMode } from "../core/standalone-state";
+
+export type { AppQuitPolicy, EngineMode, EngineSnapshot, InstallCliSymlinksResult };
 
 export interface ShellGatePreview {
   taskId: string;
@@ -206,6 +210,7 @@ export interface ShellStatePayload {
   waitingUserGates: ShellGatePreview[];
   waitingUserGatesTotal: number;
   shortcuts?: ShellShortcutsState;
+  standaloneEngine?: EngineSnapshot | null;
 }
 
 contextBridge.exposeInMainWorld("looperShell", {
@@ -228,6 +233,20 @@ contextBridge.exposeInMainWorld("looperShell", {
   setLocale: (locale: "zh" | "en"): Promise<void> =>
     ipcRenderer.invoke("looper-desktop:set-locale", locale),
   retryLocalAttach: (): Promise<void> => ipcRenderer.invoke("looper-shell:retry-local-attach"),
+  getStandaloneEngine: (): Promise<EngineSnapshot | null> =>
+    ipcRenderer.invoke("looper-standalone:get-state"),
+  chooseStandaloneMode: (
+    mode: EngineMode,
+  ): Promise<{ ok: boolean; error?: string; snapshot?: EngineSnapshot | null }> =>
+    ipcRenderer.invoke("looper-standalone:choose-mode", mode),
+  restartStandaloneEngine: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("looper-standalone:restart"),
+  stopStandaloneEngine: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("looper-standalone:stop"),
+  exportStandaloneDiagnostics: (): Promise<{ ok: boolean; path?: string; error?: string }> =>
+    ipcRenderer.invoke("looper-standalone:export-diagnostics"),
+  installStandaloneCli: (force?: boolean): Promise<InstallCliSymlinksResult> =>
+    ipcRenderer.invoke("looper-standalone:install-cli", Boolean(force)),
   startLocalService: (): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
     ipcRenderer.invoke("looper-shell:service-action", "start"),
   openServeLog: (): Promise<void> => ipcRenderer.invoke("looper-shell:open-serve-log"),
