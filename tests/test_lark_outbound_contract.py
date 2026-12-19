@@ -17,6 +17,7 @@ import pytest
 from looper.agents.card_actions import Card, lark_card
 from looper.agents.channels import lark_cli
 from looper.agents.channels.lark_api import LarkApi
+from looper.agents.channels.lark_single_card import build_streaming_card_json
 from tests.test_markdown_images import has_live_image as _live_image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -81,6 +82,16 @@ def test_cards_carry_no_remote_image(payload: str) -> None:
     for card in (Card(text=payload), Card(text=payload, mention="ou_abc123")):
         text = lark_card(card)["body"]["elements"][0]["content"]
         assert not _live_image(text), text
+    streaming_card = build_streaming_card_json(payload)
+    assert not _live_image(streaming_card["body"]["elements"][0]["content"]), streaming_card
+
+
+@pytest.mark.parametrize("payload", PAYLOADS)
+def test_cardkit_stream_element_carries_no_remote_image(api: tuple[LarkApi, Recorder], payload: str) -> None:
+    client, recorder = api
+    asyncio.run(client.stream_card_element_content("card_x", "content", payload, 1))
+    assert len(recorder.writes) == 1
+    assert not _live_image(recorder.writes[0][2]["content"]), recorder.writes[0][2]
 
 
 def test_the_image_probe_detects_a_live_image() -> None:
@@ -108,6 +119,7 @@ MARKDOWN_BUILDERS = {
     ("looper/agents/channels/lark_api.py", "_message"),
     ("looper/agents/channels/lark_cli.py", "_body"),
     ("looper/agents/card_actions.py", "lark_card"),
+    ("looper/agents/channels/lark_single_card.py", "build_streaming_card_json"),
 }
 CLI_WRITE_FLAGS = ("+messages-send", "+messages-reply", "+messages-edit")
 CLI_WRITE_FILE = "looper/agents/channels/lark_cli.py"

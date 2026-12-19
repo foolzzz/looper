@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import threading
@@ -20,15 +21,31 @@ from ..chat_attachments import TooLarge
 from .markdown_images import neutralize_images
 from .lark_cli import LarkCliError, MESSAGE_GONE_CODES, normalize_key, sent_message_id
 
-__all__ = ["BASE_URLS", "FEISHU_BASE_URL", "LARK_BASE_URL", "MESSAGE_GONE_CODES", "BotInfo", "LarkApi",
-           "LarkApiError"]
+__all__ = ["BASE_URLS", "CARDKIT_UNSUPPORTED_CODES", "FEISHU_BASE_URL", "LARK_BASE_URL", "MESSAGE_GONE_CODES",
+           "BotInfo", "LarkApi", "LarkApiError", "is_cardkit_unsupported_error"]
+
+logger = logging.getLogger(__name__)
 
 FEISHU_BASE_URL = "https://open.feishu.cn"
 LARK_BASE_URL = "https://open.larksuite.com"
 BASE_URLS = {"feishu": FEISHU_BASE_URL, "lark": LARK_BASE_URL}
 TOKEN_INVALID_CODES = frozenset({99991661, 99991663})
+CARDKIT_UNSUPPORTED_CODES = frozenset({99991672, 99991668, 99991663, 200100, 200300, 200301, 200302, 300301})
+_RATE_LIMIT_CODES = frozenset({230020, 99991400})
 SCAN_CALLS_MAX = 40
 MAX_RETRY_HINT = 86400  # Reject implausible seconds/epoch/millisecond values.
+
+
+def is_cardkit_unsupported_error(exc: BaseException) -> bool:
+    """Return True when a CardKit v1 error indicates missing scope, permission, or unsupported API."""
+    if not isinstance(exc, LarkCliError):
+        return False
+    if exc.code in _RATE_LIMIT_CODES:
+        return False
+    if exc.code in CARDKIT_UNSUPPORTED_CODES:
+        return True
+    status = getattr(exc, "http_status", None)
+    return status in {400, 403, 404}
 
 
 class LarkApiError(LarkCliError):
@@ -92,6 +109,22 @@ class LarkApi:
         self._token_lock = asyncio.Lock()
         self._names: dict[str, tuple[float, str]] = {}
         self._user_chats: dict[str, str] = {}
+        self._cardkit_unsupported: bool = False
+        self._cardkit_fallback_logged: bool = False
+
+    @property
+    def cardkit_supported(self) -> bool:
+        return not getattr(self, "_cardkit_unsupported", False)
+
+    def mark_cardkit_unsupported(self, reason: str = "") -> None:
+        self._cardkit_unsupported = True
+        if not getattr(self, "_cardkit_fallback_logged", False):
+            self._cardkit_fallback_logged = True
+            logger.warning(
+                "Lark CardKit v1 streaming unavailable for app_id=%s (%s); falling back to interactive card PATCH mode",
+                getattr(self, "_app_id", ""),
+                reason or "unsupported",
+            )
 
     @property
     def app_id(self) -> str:
@@ -313,6 +346,56 @@ class LarkApi:
         """Replace a card the bot sent (a shared card: everyone in the chat sees the new one)."""
         await self.call("PATCH", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}",
                         body={"content": json.dumps(card, ensure_ascii=False)})
+
+    async def create_streaming_card(self, card_json: dict[str, Any]) -> str:
+        """Create a CardKit v1 streaming card entity and return its ``card_id``."""
+        try:
+            answer = await self.call(
+                "POST",
+                "/open-apis/cardkit/v1/cards",
+                body={"type": "card_json", "data": json.dumps(card_json, ensure_ascii=False)},
+            )
+        except LarkApiError as exc:
+            if is_cardkit_unsupported_error(exc):
+                self.mark_cardkit_unsupported(str(exc))
+            raise
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+        card_id = data.get("card_id")
+        if not isinstance(card_id, str) or not card_id:
+            raise LarkApiError("the Lark platform returned no card_id")
+        return card_id
+
+    async def stream_card_element_content(
+        self, card_id: str, element_id: str, content: str, sequence: int,
+    ) -> None:
+        """Push incremental markdown content to a CardKit v1 streaming card element."""
+        path = f"/open-apis/cardkit/v1/cards/{quote(card_id, safe='')}/elements/{quote(element_id, safe='')}/content"
+        try:
+            await self.call(
+                "PUT",
+                path,
+                body={"content": neutralize_images(content), "sequence": int(sequence)},
+            )
+        except LarkApiError as exc:
+            if is_cardkit_unsupported_error(exc):
+                self.mark_cardkit_unsupported(str(exc))
+            raise
+
+    async def close_streaming_card(
+        self, card_id: str, settings_json: dict[str, Any], sequence: int,
+    ) -> None:
+        """Update CardKit v1 card settings (e.g. ``streaming_mode=False``) to finalize streaming."""
+        path = f"/open-apis/cardkit/v1/cards/{quote(card_id, safe='')}/settings"
+        try:
+            await self.call(
+                "PATCH",
+                path,
+                body={"settings": json.dumps(settings_json, ensure_ascii=False), "sequence": int(sequence)},
+            )
+        except LarkApiError as exc:
+            if is_cardkit_unsupported_error(exc):
+                self.mark_cardkit_unsupported(str(exc))
+            raise
 
     async def react(self, message_id: str, emoji: str = "Get") -> None:
         await self.call("POST", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}/reactions",
