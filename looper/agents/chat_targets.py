@@ -104,6 +104,10 @@ def build_chat_targets(
     step_by_worker = {s["worker_id"]: s for s in steps if s.get("worker_id")}
     agents_by_task: dict[str, dict[str, dict[str, Any]]] = {}
     for run in runs:
+        # Live Worker seats are exposed via /api/v1/live_workers/list with direct chat support;
+        # exclude their live-lw-* LLM record rows from legacy read-only step agent targets.
+        if str(run.get("agent_id") or "").startswith("live-lw-"):
+            continue
         agents = agents_by_task.setdefault(run["task_id"], {})
         agent = agents.get(run["agent_id"])
         if agent is None:

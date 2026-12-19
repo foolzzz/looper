@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ArrowLeft, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -21,6 +21,7 @@ import {
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { ConsensusStatusBadge } from "@/components/consensus-badge";
 import { DirectWorkerChatView } from "@/components/direct-worker-chat-view";
+import { RunTree } from "@/components/run-tree";
 import {
   LiveWorkerPanel,
   LiveWorkerReviewToggle,
@@ -312,6 +313,17 @@ export function WorkPage({
         commandPaletteManaged={commandPaletteManaged}
       />
     </WorkConversationStateProvider>
+  );
+}
+
+export function filterLegacyStepAgents(
+  targets: ChatTargetInfo[],
+  isEmployeeMode: boolean,
+  hasHistoricalSteps: boolean,
+): ChatTargetInfo[] {
+  if (isEmployeeMode && !hasHistoricalSteps) return [];
+  return targets.filter(
+    (t) => (t.kind === "worker" || t.kind === "reviewer") && !t.id.startsWith("live-lw-"),
   );
 }
 
@@ -1375,14 +1387,41 @@ function WorkPageContent({
   const canArchiveCurrentSession = Boolean(
     activeManagerId === "manager" && currentManagerSessionId && currentSessionMeta?.state !== "archived",
   );
-  const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
+  const isEmployeeMode = selected?.coordinator_mode === "employee" || liveWorkersCoordinatorMode === "employee";
+  const hasHistoricalSteps = (selected?.steps?.length ?? 0) > 0;
+  const stepAgents = filterLegacyStepAgents(taskAgents, isEmployeeMode, hasHistoricalSteps);
   const plannerAgent = taskAgents.find((t) => t.kind === "planner");
   const selectedStepAgent = selectedTaskAgentId ? stepAgents.find((t) => t.id === selectedTaskAgentId) : undefined;
-  const isEmployeeMode = selected?.coordinator_mode === "employee" || liveWorkersCoordinatorMode === "employee";
   const selectedLiveWorker = selectedLiveWorkerId
     ? liveWorkers.find((w) => w.dispatch_id === selectedLiveWorkerId) ?? null
     : null;
+  const taskManagerId = selected?.manager_id || liveWorkers[0]?.manager_id || "manager";
+  const taskCoordinatorLabel = formatEmployeeDisplayName(
+    {
+      id: taskManagerId,
+      name: selected?.manager_name?.trim() || managerRoster.find((m) => m.id === taskManagerId)?.name || "",
+    },
+    locale,
+  );
   const idleLiveWorkerCount = liveWorkers.filter((w) => w.state === "idle").length;
+
+  // Redirect legacy #work/task/<id>/agent/live-lw-<dispatch_id> deep links into the interactive LiveWorkerPanel.
+  useEffect(() => {
+    if (
+      !taskId
+      || !selectedTaskAgentId
+      || !selectedTaskAgentId.startsWith("live-lw-")
+      || selectedTaskAgentId.length <= "live-lw-".length
+    ) {
+      return;
+    }
+    const dispatchId = selectedTaskAgentId.slice("live-".length);
+    setSelectedLiveWorkerId(dispatchId);
+    if (!splitOpen && taskCenterTab !== "conversation") {
+      setTaskCenterTab("conversation");
+    }
+    openTaskAgent(taskId);
+  }, [taskId, selectedTaskAgentId, splitOpen, taskCenterTab, openTaskAgent]);
   const rootPx = rootRem();
   // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
   const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
@@ -1471,7 +1510,7 @@ function WorkPageContent({
 
   const appendToTaskComposer = useCallback((snippet: string) => {
     if (!taskId || !snippet.trim()) return;
-    const identity = globalMode === "task"
+    const identity = (isEmployeeMode || globalMode === "task")
       ? ({ kind: "task", taskId } as const)
       : ({ kind: "planner", taskId } as const);
     const key = workConversationKey(identity);
@@ -1486,7 +1525,7 @@ function WorkPageContent({
         ?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"], textarea[aria-label="Message"]')
         ?.focus();
     }, 0);
-  }, [taskId, globalMode, conversations, splitOpen, taskCenterTab]);
+  }, [taskId, isEmployeeMode, globalMode, conversations, splitOpen, taskCenterTab]);
 
   const appendToManagerComposer = useCallback((snippet: string) => {
     if (!snippet.trim()) return;
@@ -1530,7 +1569,7 @@ function WorkPageContent({
     setSplitOpen((prev) => {
       if (!prev) {
         let nextTab = splitTab;
-        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
+        if (taskCenterTab === "trace" || taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
           nextTab = taskCenterTab;
           setSplitTab(nextTab);
         }
@@ -2238,22 +2277,32 @@ function WorkPageContent({
                     )}
                   </div>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
-                    <div role="tablist" aria-label={tx("任务工作区视图", "Task workspace views")} className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                    <div role="tablist" aria-label={tx("任务工作区视图", "Task workspace views")} className="inline-flex max-w-full overflow-x-auto rounded-lg border border-border/70 bg-muted/40 p-0.5 [scrollbar-width:none]">
                       <button
                         type="button"
                         role="tab"
                         aria-selected={!splitOpen && taskCenterTab === "conversation"}
                         onClick={() => selectCenterView("conversation")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         {tx("对话", "Conversation")}
                       </button>
                       <button
                         type="button"
                         role="tab"
+                        data-work-tab="trace"
+                        aria-selected={splitOpen ? splitTab === "trace" : taskCenterTab === "trace"}
+                        onClick={() => selectCenterView("trace")}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "trace" : taskCenterTab === "trace") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        {tx("轨迹", "Trace")}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
                         aria-selected={splitOpen ? splitTab === "diff" : taskCenterTab === "diff"}
                         onClick={() => selectCenterView("diff")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         {tx("代码改动", "Diff")}
                       </button>
@@ -2262,7 +2311,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "files" : taskCenterTab === "files"}
                         onClick={() => selectCenterView("files")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         {tx("文件", "Files")}
                       </button>
@@ -2271,7 +2320,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "artifacts" : taskCenterTab === "artifacts"}
                         onClick={() => selectCenterView("artifacts")}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "artifacts" : taskCenterTab === "artifacts") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "artifacts" : taskCenterTab === "artifacts") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         <span>{tx("画布产物", "Artifacts")}</span>
                         {taskArtifacts.length > 0 && (
@@ -2285,7 +2334,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "preview" : taskCenterTab === "preview"}
                         onClick={() => selectCenterView("preview")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         {tx("预览", "Preview")}
                       </button>
@@ -2294,7 +2343,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr"}
                         onClick={() => selectCenterView("git_pr")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         Git &amp; PR
                       </button>
@@ -2303,7 +2352,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "room" : taskCenterTab === "room"}
                         onClick={() => selectCenterView("room")}
-                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         {tx("协作室", "Room")}
                       </button>
@@ -2316,15 +2365,26 @@ function WorkPageContent({
                     aria-label={tx("活 Worker 席位", "Live Worker seats")}
                     className="flex flex-wrap items-center gap-1.5 pt-1"
                   >
-                    {selectedLiveWorker && (
+                    {liveWorkers.length > 0 && (
                       <button
                         type="button"
-                        data-live-worker-back-thread=""
+                        data-live-worker-coordinator-pill=""
+                        data-live-worker-back-thread={selectedLiveWorker ? "" : undefined}
+                        aria-pressed={!selectedLiveWorker}
                         onClick={() => setSelectedLiveWorkerId(null)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-muted/45 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        className={cn(
+                          "inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                          !selectedLiveWorker
+                            ? "border-primary/40 bg-primary/12 text-primary"
+                            : "border-border/70 bg-muted/45 text-muted-foreground hover:bg-accent hover:text-foreground",
+                        )}
                       >
-                        <ArrowLeft className="h-3 w-3" aria-hidden="true" />
-                        <span>{tx("主对话", "Main thread")}</span>
+                        {selectedLiveWorker ? (
+                          <ArrowLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{taskCoordinatorLabel}</span>
                       </button>
                     )}
                     {liveWorkers.map((worker) => {
@@ -2333,6 +2393,17 @@ function WorkPageContent({
                         worker.role_kind === "review" && worker.review_mode === "async"
                           ? tx("异步跟审", "Async Shadow")
                           : liveWorkerStateLabel(worker.state, locale);
+                      const hasSeatConcern = Boolean(
+                        liveWorkersConsensus?.open_concerns.some(
+                          (c) => c.from === worker.seat_key || c.to.includes(worker.seat_key),
+                        ),
+                      );
+                      const isSeatAgreed = Boolean(
+                        !hasSeatConcern
+                        && worker.state !== "working"
+                        && worker.state !== "starting"
+                        && liveWorkersConsensus?.agreed_seats.includes(worker.seat_key),
+                      );
                       return (
                         <button
                           key={worker.dispatch_id}
@@ -2359,11 +2430,24 @@ function WorkPageContent({
                           <span className="font-mono">{worker.seat_key}</span>
                           <span aria-hidden="true" className="text-muted-foreground">·</span>
                           <span className="text-muted-foreground">{pillStatus}</span>
+                          {hasSeatConcern ? (
+                            <AlertTriangle
+                              className="h-3 w-3 shrink-0 text-warning"
+                              aria-hidden="true"
+                              data-seat-consensus-concern=""
+                            />
+                          ) : isSeatAgreed ? (
+                            <CheckCircle2
+                              className="h-3 w-3 shrink-0 text-success"
+                              aria-hidden="true"
+                              data-seat-consensus-agreed=""
+                            />
+                          ) : null}
                         </button>
                       );
                     })}
                     {liveWorkersConsensus && (
-                      <ConsensusStatusBadge consensus={liveWorkersConsensus} />
+                      <ConsensusStatusBadge consensus={liveWorkersConsensus} inlineWithSeats />
                     )}
                     <LiveWorkerReviewToggle
                       taskId={taskId}
@@ -2448,7 +2532,7 @@ function WorkPageContent({
                       onClick={() => openTaskAgent(taskId)}
                       className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                     >
-                      {isEmployeeMode ? tx("数字员工会话", "Employee session") : tx("规划者会话", "Planner session")}
+                      {isEmployeeMode ? taskCoordinatorLabel : tx("规划者会话", "Planner session")}
                     </button>
                     {stepAgents.map((agent) => {
                       const activeTab = selectedStepAgent?.id === agent.id;
@@ -2489,7 +2573,6 @@ function WorkPageContent({
                       taskId={taskId}
                       worker={selectedLiveWorker}
                       projectId={selected.project_id}
-                      consensus={liveWorkersConsensus}
                       onWorkerUpdated={(updated) => {
                         setLiveWorkers((prev) =>
                           prev.map((w) => (w.dispatch_id === updated.dispatch_id ? updated : w)),
@@ -2508,9 +2591,7 @@ function WorkPageContent({
                     <div className="min-h-0 flex-1 overflow-y-auto">
                       <WorkDraft key={taskId} task={selected} onRefresh={refreshDetail} disabled={controlBusy} onBusy={setDraftSaving} />
                     </div>
-                  ) : !globalMode ? (
-                    <p role="status" className="p-4">{tx("正在检查对话可用性", "Checking conversation availability…")}</p>
-                  ) : globalMode === "task" ? (
+                  ) : isEmployeeMode || globalMode === "task" ? (
                     <TaskWorkConversation
                       key={taskId}
                       taskId={taskId}
@@ -2522,6 +2603,8 @@ function WorkPageContent({
                       onOpenArtifact={handleOpenTaskArtifact}
                       onArtifactsChange={handleTaskArtifactsChange}
                     />
+                  ) : !globalMode ? (
+                    <p role="status" className="p-4">{tx("正在检查对话可用性", "Checking conversation availability…")}</p>
                   ) : (
                     <PlannerWorkConversation
                       key={taskId}
@@ -2541,12 +2624,22 @@ function WorkPageContent({
                   );
 
                   const renderInspector = (tab: WorkSplitInspectorTab) => {
+                    if (tab === "trace") {
+                      return (
+                        <div data-work-trace-panel="" className="h-full overflow-y-auto">
+                          <RunTree
+                            taskId={taskId}
+                            refreshKey={`${selected.updated_at}:${liveWorkersRefreshToken}`}
+                          />
+                        </div>
+                      );
+                    }
                     if (tab === "diff") {
                       return (
                         <WorkDiffViewer
                           taskId={taskId}
                           initialPath={diffFocusPath}
-                          dispatchMode={globalMode === "task" ? "task" : "planner"}
+                          dispatchMode={isEmployeeMode || globalMode === "task" ? "task" : "planner"}
                           onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
                         />
                       );
@@ -2572,7 +2665,7 @@ function WorkPageContent({
                         <WorkGitPrPanel
                           taskId={taskId}
                           projectId={selected.project_id}
-                          dispatchMode={globalMode === "task" ? "task" : "planner"}
+                          dispatchMode={isEmployeeMode || globalMode === "task" ? "task" : "planner"}
                           onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
                         />
                       );
@@ -2602,7 +2695,7 @@ function WorkPageContent({
                       />
                     );
                   }
-                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
+                  if (taskCenterTab === "trace" || taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
                     return renderInspector(taskCenterTab);
                   }
                   return conversationPane;

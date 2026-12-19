@@ -125,6 +125,20 @@ class TestBuildChatTargets:
         assert workers[0]["status"] == "running"
         assert workers[0]["started_at"] == T0 + timedelta(minutes=1)
 
+    def test_live_worker_runs_are_excluded_from_legacy_step_targets(self) -> None:
+        targets = build_chat_targets(
+            tasks=[_task("t1", 0, "running")],
+            live_planners=[],
+            steps=[_step("t1", 0, "worker-a")],
+            runs=[
+                _run("live-lw-89c03b470782", "t1", 1, status="running"),
+                _run("live-lw-075f6884fd88", "t1", 2, status="completed"),
+                _run("worker-a", "t1", 3, status="completed"),
+                _run("reviewer-a", "t1", 4, status="completed", step_id="t1-s0"),
+            ],
+        )
+        assert _ids(targets) == ["manager", "planner-t1", "worker-a", "reviewer-a"]
+
 
 class TestListChatTargets:
     def _router(self, tmp: str) -> TaskRouter:

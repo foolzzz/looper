@@ -1041,11 +1041,11 @@ export function LiveWorkerPanel({
                   </Badge>
                 )}
               </>
-            ) : (
+            ) : detail.role_key && detail.role_key !== detail.seat_key ? (
               <Badge variant="outline" className="text-[11px]">
-                {detail.role_key || tx("执行席位", "Worker")}
+                {detail.role_key}
               </Badge>
-            )}
+            ) : null}
 
             <Badge
               variant={liveWorkerStateBadgeVariant(detail.state)}
