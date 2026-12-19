@@ -420,25 +420,30 @@ def agy_token_filename(auth_slot: str) -> str:
     return AGY_UNIFIED_TOKEN_FILE if auth_slot == "unified" else AGY_LEGACY_TOKEN_FILE
 
 
-_NESTED_LOCAL_SESSION_DIRS: frozenset[str] = frozenset({"manager-sessions", "explorer-homes"})
+_NESTED_LOCAL_SESSION_DIRS: frozenset[str] = frozenset({"manager-sessions", "explorer-homes", "live-workers"})
 _NESTED_ROOT_SESSION_DIRS: frozenset[str] = frozenset({"task-managers"})
 
 
 def normalize_vault_root(runtime_root: Path | None = None) -> Path:
     """Resolve nested session roots back to the top-level Looper ``runtime_root`` where ``.local/accounts`` lives.
 
-    ``SystemPrompt.write_file`` places prompts under nested session directories for:
+    ``SystemPrompt.write_file`` and live worker startup prompts place prompts under nested session
+    directories for:
     - non-main Manager sessions (``<runtime_root>/.local/manager-sessions/<digest>``),
     - Explorer subagent runs (``<runtime_root>/.local/explorer-homes/<agent_id>``),
+    - Live Worker sessions (``<runtime_root>/.local/live-workers/<task_id>/<seat_key>`` and
+      ``<runtime_root>/.local/live-workers/direct/<dispatch_id>``),
     - Task Manager conversations (``<runtime_root>/task-managers/<task_id>``).
     Runtimes that derive ``runtime_root`` from ``_local_dir(prompt_file).parent`` therefore pass
-    the nested session root rather than the top-level ``runtime_root``.
+    the nested session root (or ``<runtime_root>/.local/live-workers``) rather than the top-level
+    ``runtime_root``.
     """
     root = (runtime_root if runtime_root is not None else instructions.runtime_root()).absolute()
     if root.name == ".local":
         root = root.parent
-    if root.parent.name in _NESTED_LOCAL_SESSION_DIRS and root.parent.parent.name == ".local":
-        return root.parent.parent.parent
+    for candidate in (root, root.parent, root.parent.parent):
+        if candidate.name in _NESTED_LOCAL_SESSION_DIRS and candidate.parent.name == ".local":
+            return candidate.parent.parent
     if root.parent.name in _NESTED_ROOT_SESSION_DIRS:
         return root.parent.parent
     return root
