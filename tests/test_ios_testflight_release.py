@@ -57,7 +57,7 @@ def test_ios_testflight_workflow_structure_and_cleanup() -> None:
     }
 
     job = doc["jobs"]["testflight"]
-    assert job["runs-on"] == "macos-15"
+    assert job["runs-on"] == "macos-26"
     assert job["environment"] == "apple-release"
     assert job["permissions"] == {"contents": "read"}
 
@@ -95,7 +95,7 @@ def test_ios_udid_release_workflow_structure_encryption_and_cleanup() -> None:
     }
 
     job = doc["jobs"]["udid-adhoc"]
-    assert job["runs-on"] == "macos-15"
+    assert job["runs-on"] == "macos-26"
     assert job["environment"] == "apple-release"
     assert job["permissions"] == {"contents": "read"}
 
@@ -545,6 +545,12 @@ def test_render_project_spec_derives_three_bundle_ids_and_manual_signing() -> No
     assert app["entitlements"]["properties"]["keychain-access-groups"] == [
         "$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)"
     ]
+    assert set(app["info"]["properties"]["UISupportedInterfaceOrientations~ipad"]) == {
+        "UIInterfaceOrientationPortrait",
+        "UIInterfaceOrientationPortraitUpsideDown",
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight",
+    }
 
     for target_cfg, expected_profile in (
         (app, "Looper CI IOS_APP_STORE com.example.looper"),

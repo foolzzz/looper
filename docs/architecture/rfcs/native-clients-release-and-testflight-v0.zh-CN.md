@@ -151,7 +151,7 @@ bash scripts/ship-testflight.sh \
 
 ### 4.3 GitHub Actions TestFlight 自动化发布（`.github/workflows/ios-testflight.yml`）
 
-- **安全隔离**：严格锁定在 GitHub Hosted Runner（`runs-on: macos-15`），绝不使用自托管池（满足 `scripts/ci/check_phy_workflows.py` 零违规）；绑定受保护的 GitHub Environment `apple-release`（Deployment branches 仅放行 `main`），仅支持 `workflow_dispatch` 手动触发，最小权限 `permissions: contents: read`。
+- **安全隔离**：严格锁定在 GitHub Hosted Runner（`runs-on: macos-26`，自带 Xcode 26+ / iOS 26+ SDK），绝不使用自托管池（满足 `scripts/ci/check_phy_workflows.py` 零违规）；绑定受保护的 GitHub Environment `apple-release`（Deployment branches 仅放行 `main`），仅支持 `workflow_dispatch` 手动触发，最小权限 `permissions: contents: read`。
 - **临时钥匙串与中间证书**：CI 步骤在 `$RUNNER_TEMP` 创建一次性钥匙串，导入 Xcode 内置的 Apple WWDR G3 中间证书（`AppleWWDRCA-2030.cer`）和 `IOS_DIST_CERT_P12_BASE64`（`security import -f pkcs12`），将其加入 `list-keychains` 并设置 `set-key-partition-list -S apple-tool:,apple:`，校验 `1 valid identities found` 后再归档。
 - **必需 GitHub Environment Secrets（`apple-release`）**：
   - `APPLE_TEAM_ID`：10 位 Apple Developer Team ID
