@@ -18,6 +18,32 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.93] - 2026-12-19
+
+### Fixed
+
+- **Employee task visibility, live activity, and coordinator chat**: persist employee coordinator replies to `task-chat:<task_id>` with live `chat.message` SSE streaming, resolve `task_id` across `task:web:<task_id>` / wake / handoff envelopes so coordinator and Live Worker lifecycle events stream to task activity, and show human-readable employee status & worker summaries in `WorkNow` instead of raw `pending` phase labels.
+- **Live Worker completion wake-up, account failover, and lifecycle guards**: wake the employee coordinator when Live Workers finish (`succeeded`, suppressed during active unapproved async review) or fail without an error message; integrate 3-tier account pool quarantine/rotation, profile fallback, and auto-offline (`worker_auth_offline`) on `AccountPoolError` / `401` / rate-limit failures; stop lingering coordinator turns and orphan in-memory live workers before `start`/`restart`/`start_over`/`stop`/`cancel`; include active employee tasks and live workers in `build_overview`; and instruct employee coordinators to yield after dispatch instead of running runtime-internal schedule loops.
+
+- **Docker release upgrade acceptance harness (`v2.15.91+` predecessor compatibility)**: Pinned `LOOPER_DEFAULT_COORDINATOR_MODE="planner"` in `docker/acceptance/serve.py` so the synthetic Planner + Worker send-barrier harness continues to run cleanly when upgrading from `v2.15.91+` images (which default to `employee` mode), and invoked the upgrade acceptance gate in `.github/workflows/release.yml` from `release-tools/docker/acceptance/upgrade.sh`.
+
+- **Digital Employee task progress, phase, activity, and Agent Trace visibility**:
+  - Included Live Worker (`live-lw-%`, split by `role_kind`) and `employee`-mode Digital Employee Coordinator (`manager` / `manager-%`) runs in `task_run_rows`, `process_record_runs`, `task_costs`, `list_records`, and `runs/tree` (with `kind = 'coordinator'` and Live Worker `seat_key` projection), while keeping `planner`-mode Manager chat exclusion intact and excluding Live Workers from Planner `step_attempts` missing-attempt checks.
+  - Persisted normalized `llm_record_events` (`system/init`, `assistant` thinking/text/tool_use, `user` tool_result, and `result`) and rich launch/profile metadata during Live Worker turns so Agent History displays full execution traces.
+  - Emitted full lifecycle `task_activity` (including throttled tool calls via SSE broadcaster), `tasks.phase` transitions (`pending` → `coordinating` → `working` → `completed`/`failed`), and structured `task_journal` progress notes across both Digital Employee Coordinator turns and Live Worker lifecycle events.
+
+### Changed
+
+- **Employee Task Progress & One-Click Agent Trace Access (Web)**:
+  - Added clickable **Trace / 轨迹** links to every node in `RunTree` (plus localized **Coordinator / 数字员工协调器** labels for `coordinator` / `manager` runs and seat chips), and refreshed `RunTree` automatically when active employee task activity or Live Worker states change.
+  - Added a direct **Trace / 执行轨迹** link (`#history/live-<dispatch_id>?task=<task_id>`) in the `LiveWorkerPanel` header for instant inspection of full `llm_record_events` traces.
+  - Updated `TaskAgentsTab` for `employee`-mode tasks to display **Employee Coordinator / 数字员工协调器** runs alongside Live Worker and Reviewer runs (including runs with `step_id: null` and empty `steps`) with direct Agent Trace links.
+  - Added an **Employee Execution Progress / 数字员工执行进展** summary card in Task Detail `OverviewTab` showing coordinator status, Live Worker seats, and direct trace links, plus a subtle one-click **Trace / 追踪** link (`#tasks/<task_id>?tab=run-tree`) in the Workbench task header for `employee` tasks.
+
+### Added
+
+- **macOS Standalone desktop packaging and embedded engine**: added a self-contained macOS `arm64` runtime packager (`scripts/build-standalone-runtime.py`) that bundles relocatable Python 3.11, `looper`, and a pruned/relocated PostgreSQL server with `otool -L` host-path leak auditing, alongside Desktop `StandaloneEngineManager` lifecycle management (isolated `~/Library/Application Support/Looper/` storage, smart coexistence with existing `~/.looper`, dual `launchd` LaunchAgents, versioned runtime upgrades, CLI symlink installation, sanitized diagnostic export, and bottom-up Hardened Runtime nested Mach-O signing).
+
 ## [2.15.92] - 2026-12-19
 
 ### Fixed

@@ -1,3 +1,0 @@
-### Added
-
-- **macOS Standalone desktop packaging and embedded engine**: added a self-contained macOS `arm64` runtime packager (`scripts/build-standalone-runtime.py`) that bundles relocatable Python 3.11, `looper`, and a pruned/relocated PostgreSQL server with `otool -L` host-path leak auditing, alongside Desktop `StandaloneEngineManager` lifecycle management (isolated `~/Library/Application Support/Looper/` storage, smart coexistence with existing `~/.looper`, dual `launchd` LaunchAgents, versioned runtime upgrades, CLI symlink installation, sanitized diagnostic export, and bottom-up Hardened Runtime nested Mach-O signing).
