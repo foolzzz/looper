@@ -83,7 +83,12 @@ def _parse_acp_error(response: Mapping[str, Any], method: str) -> tuple[str, boo
     return f"agy {method} failed: {text}", login_required, rate_limited
 
 
-def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
+def classify_acp_error(
+    response: Mapping[str, Any],
+    method: str,
+    *,
+    record_host_login: bool = True,
+) -> dict[str, Any]:
     """Classify an agy JSON-RPC error response for login and rate-limit signals."""
     from . import agy_login
 
@@ -93,9 +98,15 @@ def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, An
         fields["api_error_status"] = 429
         fields["api_error_typed"] = rate_limited
     if login_required:
-        fields["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {message}"]
+        notice = (
+            agy_login.SIGNED_OUT_NOTICE
+            if record_host_login
+            else agy_login.POOLED_SIGNED_OUT_NOTICE
+        )
+        fields["errors"] = [f"{notice}: {message}"]
         fields["login_required"] = True
-        agy_login.note_run_signed_out()
+        if record_host_login:
+            agy_login.note_run_signed_out()
     return fields
 
 
@@ -108,7 +119,8 @@ class AgyChannel:
                  mcp_servers: Sequence[Mapping[str, Any]] = (), directories: Sequence[str] = (),
                  read_only: bool = False, no_tools: bool = False, run_dir: Path | None = None,
                  resume_session_id: str | None = None, fork_session: bool = False,
-                 consult_meta: Path | None = None, warm_handle: WarmAcpHandle | None = None) -> None:
+                 consult_meta: Path | None = None, warm_handle: WarmAcpHandle | None = None,
+                 record_host_login: bool = True) -> None:
         if warm_handle is not None and (resume_session_id is not None or consult_meta is not None):
             raise ValueError("warm_handle is only supported for fresh sessions")
         self._process, self._cwd = process, cwd
@@ -138,6 +150,7 @@ class AgyChannel:
         self._can_fork = False
         self._can_load = warm_handle.can_load if warm_handle is not None else False
         self._login_required = False
+        self._record_host_login = bool(record_host_login)
         self._rate_limited: bool | None = None  # None: no rate-limit error; True: typed 429; False: from the text
         self._cancel_sent = False
 
@@ -332,11 +345,17 @@ class AgyChannel:
                 event["api_error_status"] = 429
                 event["api_error_typed"] = self._rate_limited
             if self._login_required:
-                # Never a silent failure: the run says why, and the login state (Needs you) hears of it at once.
-                event["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {error}"]
+                # Never a silent failure: the run says why, and the host login state hears of it when non-pooled.
+                notice = (
+                    agy_login.SIGNED_OUT_NOTICE
+                    if self._record_host_login
+                    else agy_login.POOLED_SIGNED_OUT_NOTICE
+                )
+                event["errors"] = [f"{notice}: {error}"]
                 event["login_required"] = True
-                agy_login.note_run_signed_out()
-        else:
+                if self._record_host_login:
+                    agy_login.note_run_signed_out()
+        elif self._record_host_login:
             agy_login.note_run_succeeded()
         return event
 

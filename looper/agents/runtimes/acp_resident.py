@@ -570,7 +570,16 @@ class AcpResidentTurn:
     def _tool_call(self, update: Mapping[str, Any], ident: str) -> None:
         self._close()
         raw = update.get("rawInput")
-        call_input = dict(raw) if isinstance(raw, Mapping) else ({"value": raw} if raw is not None else {})
+        if isinstance(raw, Mapping):
+            call_input: dict[str, Any] = dict(raw)
+        elif isinstance(raw, str) and raw.strip().startswith("{"):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            call_input = parsed if isinstance(parsed, dict) else {"value": raw}
+        else:
+            call_input = {"value": raw} if raw is not None else {}
         name = str(update.get("name") or update.get("title") or update.get("kind") or f"{self.runtime_name} tool")
         self._blocks.append({"type": "tool_use", "id": ident, "name": name, "input": call_input})
 

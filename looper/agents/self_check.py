@@ -557,6 +557,10 @@ async def agy_login_check() -> Check:
         return Check("agy_login", "Agy login", SKIP, "not checked: Agy is not installed")
     try:
         profiles = await profile_registry.login_profile_count("agy")
+        if profiles:
+            all_pooled, active_count = await _pooled_oauth_coverage("agy")
+            if all_pooled and active_count > 0:
+                return Check("agy_login", "Agy login", OK, f"managed by account pool ({active_count} active)")
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the agy login", exc_info=True)
         profiles = None
