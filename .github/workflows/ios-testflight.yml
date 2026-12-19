@@ -36,6 +36,7 @@ jobs:
   testflight:
     name: Build, Sign & Upload iOS TestFlight
     runs-on: macos-15
+    environment: apple-release
     timeout-minutes: 45
     permissions:
       contents: read

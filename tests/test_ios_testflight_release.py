@@ -55,6 +55,7 @@ def test_ios_testflight_workflow_structure_and_cleanup() -> None:
 
     job = doc["jobs"]["testflight"]
     assert job["runs-on"] == "macos-15"
+    assert job["environment"] == "apple-release"
     assert job["permissions"] == {"contents": "read"}
 
     steps = job["steps"]
