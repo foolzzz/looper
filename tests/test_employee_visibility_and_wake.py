@@ -503,3 +503,107 @@ def test_build_overview_includes_active_employee_tasks_and_live_workers():
         assert ov["projects"][0]["workers"]["running"] == 1
 
     asyncio.run(_run())
+
+
+def test_record_employee_task_activity_with_broadcaster_and_error_isolation() -> None:
+    """_record_employee_task_activity publishes structured activity_row and never aborts startup if broadcast fails."""
+    async def _run() -> None:
+        from looper.agents import projects
+
+        published: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = []
+
+        class _OkBroadcaster:
+            def publish(self, task_id: str, event: dict[str, Any], *, activity_row: dict[str, Any] | None = None) -> None:
+                published.append((task_id, event, activity_row))
+
+        lw_ok = SimpleNamespace(broadcaster=_OkBroadcaster())
+        with patch("looper.db.activity.insert_activity", new=AsyncMock(return_value=42)):
+            await projects._record_employee_task_activity("task-bcast-ok", "Task started (employee mode)", live_workers=lw_ok)
+
+        assert len(published) == 1
+        tid, ev, row = published[0]
+        assert tid == "task-bcast-ok"
+        assert ev["summary"] == "Task started (employee mode)"
+        assert row is not None and row["seq"] == 42 and isinstance(row["created_at"], str)
+
+        # Even if broadcaster.publish raises, start_ready_task must still wake the employee coordinator.
+        class _BoomBroadcaster:
+            def publish(self, *args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("broadcaster boom")
+
+        published_envelopes: list[MessageEnvelope] = []
+        bus = SimpleNamespace(publish=AsyncMock(side_effect=lambda env: published_envelopes.append(env)))
+        lw_boom = SimpleNamespace(
+            broadcaster=_BoomBroadcaster(),
+            cancel_pending_wakes=MagicMock(),
+            stop_coordinator=AsyncMock(),
+            stop_workers=AsyncMock(),
+        )
+        task_row = {
+            "id": "task-bcast-boom",
+            "project_id": "proj-1",
+            "status": "init",
+            "requirement": "Run triage",
+            "title": "Alarm task",
+            "work_dir": "/tmp/ws",
+            "manager_id": "manager",
+            "coordinator_mode": "employee",
+            "coordinator_session_key": "task:web:task-bcast-boom",
+        }
+        with (
+            patch("looper.agents.projects.db_tasks.get_task", new=AsyncMock(return_value=task_row)),
+            patch("looper.agents.projects.db_tasks.update_task_status", new=AsyncMock()),
+            patch("looper.db.activity.insert_activity", new=AsyncMock(return_value=43)),
+            patch("looper.agents.tiers.task_manager.current_pool", return_value=None),
+        ):
+            await projects.start_ready_task("task-bcast-boom", bus, channel_address("web", "channel-web"), live_workers=lw_boom)
+
+        assert len(published_envelopes) == 1
+        assert published_envelopes[0].metadata["live_worker_wake"]["task_id"] == "task-bcast-boom"
+
+    asyncio.run(_run())
+
+
+def test_manager_skips_stale_live_worker_wake_for_non_active_task() -> None:
+    """Replayed or late live_worker_wake envelopes for stopped/completed tasks must be skipped without running a turn."""
+    async def _run() -> None:
+        from pathlib import Path
+        from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+
+        mgr = ManagerAgent(config=ManagerConfig(work_dir=Path("/tmp")), runtime_root=Path("/tmp"))
+        mgr._bus = SimpleNamespace()  # type: ignore[assignment]
+        mgr._answer_user_message = AsyncMock()  # type: ignore[method-assign]
+
+        wake_env = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"),
+            target=manager_address("manager"),
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "[EMPLOYEE TASK TASK_START — task-stopped-1]"},
+            metadata={
+                "task_id": "task-stopped-1",
+                "target_session_key": "task:web:task-stopped-1",
+                "live_worker_wake": {"task_id": "task-stopped-1", "reason": "task_start"},
+            },
+        )
+        for terminal in ("stopped", "cancelled", "completed", "failed"):
+            with patch("looper.agents.tiers.manager.db_tasks.get_task", new=AsyncMock(return_value={"id": "task-stopped-1", "status": terminal})):
+                assert await mgr._should_skip_stale_employee_wake(wake_env) is True
+                await mgr._handle_user_message(wake_env)
+        assert mgr._answer_user_message.await_count == 0
+
+        # Active task wakes must NOT be skipped.
+        with patch("looper.agents.tiers.manager.db_tasks.get_task", new=AsyncMock(return_value={"id": "task-stopped-1", "status": "executing"})):
+            assert await mgr._should_skip_stale_employee_wake(wake_env) is False
+
+        # Direct operator chat messages (no live_worker_wake) must NEVER be skipped even for stopped tasks.
+        user_env = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"),
+            target=manager_address("manager"),
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "why did this stop?", "channel_context": {"session_id": "task-chat:task-stopped-1"}},
+            metadata={"task_id": "task-stopped-1", "target_session_key": "task:web:task-stopped-1"},
+        )
+        with patch("looper.agents.tiers.manager.db_tasks.get_task", new=AsyncMock(return_value={"id": "task-stopped-1", "status": "stopped"})):
+            assert await mgr._should_skip_stale_employee_wake(user_env) is False
+
+    asyncio.run(_run())

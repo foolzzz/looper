@@ -1987,6 +1987,8 @@ class ManagerAgent:
 
     async def _handle_user_message(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
+        if await self._should_skip_stale_employee_wake(envelope):
+            return
         if chat_settings.metrics_enabled():
             turn_metrics.background(self._mark_metrics_replied(envelope))
         if is_stop_command(envelope.payload.get("text", "")):
@@ -2120,6 +2122,30 @@ class ManagerAgent:
             return None
         meta = envelope.metadata.get("live_worker_wake")
         return meta if isinstance(meta, Mapping) and meta.get("task_id") else None
+
+    async def _should_skip_stale_employee_wake(self, envelope: MessageEnvelope) -> bool:
+        """Drop automated ``live_worker_wake`` envelopes (e.g. journal replays after restart) when the task is no
+        longer active, so stopped/completed employee tasks do not spawn zombie coordinator runs."""
+        wake = self._live_worker_wake(envelope)
+        if wake is None:
+            return False
+        task_id = str(wake.get("task_id") or "").strip()
+        if not task_id:
+            return False
+        try:
+            task = await db_tasks.get_task(task_id)
+        except Exception:
+            return False
+        if task is None:
+            return False
+        status = str(task.get("status") or "")
+        if status and status not in db_tasks.ACTIVE_STATUSES:
+            logger.info(
+                "%s: skipping stale live_worker_wake for non-active task %s (status=%s, reason=%s, message_id=%s)",
+                self._log, task_id, status, wake.get("reason") or "", envelope.message_id,
+            )
+            return True
+        return False
 
     async def _persist_user(self, envelope: MessageEnvelope, text: str) -> None:
         if self._delegated_handoff(envelope) is not None or self._live_worker_wake(envelope) is not None:
