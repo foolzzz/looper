@@ -14,6 +14,7 @@ import {
   MessagesSquare,
   OctagonX,
   RefreshCw,
+  ScrollText,
   Send,
   ShieldCheck,
   Sparkles,
@@ -56,6 +57,7 @@ import {
 import { errorText } from "@/lib/use-action";
 import { formatWhen } from "@/lib/work";
 import { cn } from "@/lib/utils";
+import { historyHref } from "@/pages/agent-history";
 
 const DISCONNECTED_FALLBACK_POLL_MS = 10_000;
 export const MAX_LIVE_WORKER_EVENTS = 200;
@@ -1082,6 +1084,22 @@ export function LiveWorkerPanel({
                 {tx(`缓存 ${cachePct}%`, `Cache ${cachePct}%`)}
               </Badge>
             )}
+            <a
+              href={historyHref(`live-${detail.dispatch_id}`, taskId)}
+              data-live-worker-trace-link=""
+              aria-label={tx(`查看 ${detail.seat_key} 执行轨迹`, `Inspect trace for ${detail.seat_key}`)}
+              title={tx(
+                "查看完整执行轨迹（思考、工具调用、Token 用量与费用）",
+                "Inspect full Agent Trace (thinking, tool calls, tokens & cost)",
+              )}
+              className={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-muted/45 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground pointer-coarse:h-11",
+                FOCUS,
+              )}
+            >
+              <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{tx("执行轨迹", "Trace")}</span>
+            </a>
             <button
               type="button"
               data-live-worker-promote=""

@@ -1055,10 +1055,19 @@ describe("Work page shell", () => {
 
     // 2. Navigate to employee-mode task #work/task/t-emp.
     window.history.replaceState(null, "", "#work/task/t-emp");
-    await render(<WorkPage sub="task/t-emp" onNavigate={vi.fn()} />);
+    const onNavigate = vi.fn();
+    await render(<WorkPage sub="task/t-emp" onNavigate={onNavigate} />);
     await settle();
 
     expect(calls.some((c) => c.url.includes("/api/v1/live_workers/list") && c.body.task_id === "t-emp")).toBe(true);
+    const traceLink = host.querySelector<HTMLAnchorElement>("[data-work-trace-link]");
+    expect(traceLink).not.toBeNull();
+    expect(traceLink?.getAttribute("href")).toBe("#tasks/t-emp?tab=run-tree");
+    expect(traceLink?.textContent).toContain("追踪");
+    await act(async () => {
+      traceLink?.click();
+    });
+    expect(onNavigate).toHaveBeenCalledWith("view/tasks/t-emp?tab=run-tree");
     const strip = host.querySelector("[data-live-workers-strip]")!;
     expect(strip).not.toBeNull();
     expect(strip.querySelector('[data-live-worker-pill="backend@w1"]')?.textContent).toContain("工作中");
@@ -1114,6 +1123,85 @@ describe("Work page shell", () => {
     await settle();
     expect(calls.filter((c) => c.url.includes("/api/v1/live_workers/list")).length).toBeGreaterThan(prevListCount + 1);
     expect(host.querySelector("[data-live-workers-error]")).toBeNull();
+  });
+
+  it("shows one-click Trace link in Workbench header for employee tasks even before any Live Workers spawn", async () => {
+    handler = (url, method, body) => {
+      if (url.includes("tasks/detail") && body.task_id === "t-emp-empty") {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: "t-emp-empty",
+              title: "Employee Starting Task",
+              name: "Employee Starting Task",
+              requirement: "Analyze repo",
+              status: "running",
+              group: "in_progress",
+              phase: "executing",
+              project_id: "p-beta",
+              project_name: "Beta",
+              work_dir: "/repo/beta",
+              coordinator_mode: "employee",
+              steps: [],
+              gates: [],
+              roles: [],
+              agents: null,
+              builtin_role_stats: { worker: { runs: 0, cost_usd: 0 }, reviewer: { runs: 0, cost_usd: 0 } },
+              created_at: "2026-12-18T04:00:00Z",
+              updated_at: "2026-12-18T04:05:00Z",
+              completed_at: null,
+              attempt_ended_at: null,
+              config: {},
+              origin_channel_id: "web",
+              result_summary: null,
+              error: null,
+              fail_kind: null,
+              task_budget_usd: null,
+              own_budget_usd: null,
+              goal_id: "g-emp-empty",
+              planner_id: null,
+              correlation_id: "c-emp-empty",
+              schedule_id: null,
+              schedule_name: null,
+              continues_schedule_session: false,
+            },
+          },
+        };
+      }
+      if (url.includes("/api/v1/live_workers/list") && body.task_id === "t-emp-empty") {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: "t-emp-empty",
+              coordinator_mode: "employee",
+              coordinator_session_key: "task:web:t-emp-empty",
+              workers: [],
+              review_enabled: false,
+              global_review_enabled: false,
+              task_review_override: null,
+            },
+          },
+        };
+      }
+      return workHandler(url, method, body);
+    };
+
+    const onNavigate = vi.fn();
+    window.history.replaceState(null, "", "#work/task/t-emp-empty");
+    await render(<WorkPage sub="task/t-emp-empty" onNavigate={onNavigate} />);
+    await settle();
+
+    const traceLink = host.querySelector<HTMLAnchorElement>("[data-work-trace-link]");
+    expect(traceLink).not.toBeNull();
+    expect(traceLink?.getAttribute("href")).toBe("#tasks/t-emp-empty?tab=run-tree");
+    await act(async () => {
+      traceLink?.click();
+    });
+    expect(onNavigate).toHaveBeenCalledWith("view/tasks/t-emp-empty?tab=run-tree");
   });
 });
 

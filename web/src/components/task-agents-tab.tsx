@@ -1,5 +1,5 @@
 import { OutsideModeBadge } from "@/components/outside-mode-badge";
-import { Bot, ChevronRight, Loader2 } from "lucide-react";
+import { Bot, ChevronRight, Loader2, ScrollText } from "lucide-react";
 import { TaskAgentsSection } from "@/components/task-agents";
 import { LlmRequestExport } from "@/components/llm-request-export";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +13,7 @@ import {
   type TaskRole,
   type TaskStep,
 } from "@/lib/api";
+import { useLocale } from "@/lib/i18n";
 import { formatWhen, type TaskRuns } from "@/lib/node-cards";
 import { consultRunTree } from "@/lib/consults";
 import { roleLabel } from "@/lib/runtime-catalog";
@@ -72,6 +73,8 @@ export interface StepRun {
   agentId: string;
   /** null: a step that is not in the task's plan now (a start over replaced it), or a run that recorded none. */
   step: TaskStep | null;
+  /** Optional Live Worker seat label recorded in run metadata. */
+  seat?: string | null;
   /** "Worker" or "Reviewer", or the Planner-defined role it ran as ("tester · work"). */
   role: string;
   /** It ran as a role the Planner defined (named in mono). */
@@ -95,10 +98,18 @@ export function stepRuns(steps: TaskStep[], records: Record<TaskLimitRole, LlmRe
     .map(({ role, record }) => {
       const profile = runProfile(record);
       const defined = record.metadata?.prompt_layers?.task_role;
+      const meta = record.metadata as Record<string, unknown> | null | undefined;
+      const rawSeat = typeof meta?.seat_key === "string"
+        ? meta.seat_key
+        : typeof meta?.seat === "string"
+          ? meta.seat
+          : null;
+      const seat = rawSeat?.trim() || null;
       return {
         id: record.id,
         agentId: record.agent_id,
         step: stepOf(record),
+        ...(seat ? { seat } : {}),
         role: defined ? `${defined.id} · ${defined.kind}` : roleLabel(role),
         definedRole: !!defined,
         profile: profile && profileName({ name: profile.name, effort: record.metadata?.model_choice?.effort ?? null }),
@@ -118,13 +129,25 @@ const STATUS_VARIANTS: Record<LlmRecord["status"], "success" | "destructive" | "
 
 const CELL = "px-4 py-2 align-top";
 
-export function StepRunsTable({ runs, taskId }: { runs: StepRun[]; taskId: string }) {
+export function StepRunsTable({
+  runs,
+  taskId,
+  employeeMode = false,
+}: {
+  runs: StepRun[];
+  taskId: string;
+  employeeMode?: boolean;
+}) {
+  const { tx } = useLocale();
+  const headers = employeeMode
+    ? [tx("席位 / 步骤", "Seat / Step"), tx("角色", "Role"), AGENT_PROFILE.name, tx("来源", "Source"), tx("状态", "Status"), tx("运行轨迹", "Trace")]
+    : ["Step", "Role", AGENT_PROFILE.name, "Source", "Status", "Run"];
   return (
     <div className="overflow-x-auto rounded-lg border border-border bg-card">
       <table className="w-full whitespace-nowrap text-left text-xs">
         <thead className="text-muted-foreground">
           <tr>
-            {["Step", "Role", AGENT_PROFILE.name, "Source", "Status", "Run"].map((name) => (
+            {headers.map((name) => (
               <th key={name} scope="col" className="px-4 py-2 font-medium">
                 {name}
               </th>
@@ -133,13 +156,23 @@ export function StepRunsTable({ runs, taskId }: { runs: StepRun[]; taskId: strin
         </thead>
         <tbody className="divide-y divide-border border-t border-border">
           {runs.map((run) => (
-            <tr key={run.id}>
+            <tr key={run.id} data-step-run-id={run.id}>
               <td className={CELL} title={run.step?.instruction}>
                 {run.step ? (
                   <>
                     <span className="text-muted-foreground">#{run.step.step_index + 1}</span>{" "}
                     <span className="font-mono">{run.step.step_key}</span>
                   </>
+                ) : employeeMode ? (
+                  run.seat ? (
+                    <span className="font-mono text-foreground">{run.seat}</span>
+                  ) : run.agentId.startsWith("live-") ? (
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {tx("执行席位", "Live Worker")}
+                    </Badge>
+                  ) : (
+                    <span className="text-muted-foreground">{tx("自主运行", "Autonomous run")}</span>
+                  )
                 ) : (
                   <span className="text-muted-foreground">not in the plan now</span>
                 )}
@@ -153,10 +186,12 @@ export function StepRunsTable({ runs, taskId }: { runs: StepRun[]; taskId: strin
               <td className={CELL}>
                 <a
                   href={historyHref(run.agentId, taskId)}
-                  title="Open this run's history"
-                  className="font-mono text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  data-run-trace-link={run.id}
+                  title={tx("打开本次运行的完整执行轨迹", "Open this run's history & Agent Trace")}
+                  className="inline-flex items-center gap-1.5 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
                 >
-                  {run.agentId}
+                  <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{run.agentId}</span>
                 </a>
               </td>
             </tr>
@@ -167,18 +202,72 @@ export function StepRunsTable({ runs, taskId }: { runs: StepRun[]; taskId: strin
   );
 }
 
+/** Employee coordinator runs (`runs.planner`) shown clearly for employee-mode tasks with direct Trace links. */
+function EmployeeCoordinatorRuns({ task, records, error }: { task: TaskDetail; records: TaskRuns | null; error: string }) {
+  const { tx } = useLocale();
+  const coordinatorRuns = records?.planner ?? [];
+  return (
+    <section aria-labelledby="task-coordinator-runs-title" data-employee-coordinator-runs="">
+      <h3 id="task-coordinator-runs-title" className="mb-1 text-sm font-semibold">
+        {tx("数字员工协调器", "Employee Coordinator")}
+      </h3>
+      <p className="mb-2 text-xs text-muted-foreground">
+        {tx(
+          "数字员工协调器的全部调度与决策轮次，点击即可查看完整思考、工具调用与费用轨迹。",
+          "Every Employee Coordinator run for this task, with direct links to its full Agent Trace.",
+        )}
+      </p>
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {tx(`无法读取运行记录：${error}`, `Could not read the runs: ${error}`)}
+        </p>
+      )}
+      {!records && !error && (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
+          {tx("正在读取运行记录…", "Reading the runs…")}
+        </p>
+      )}
+      {records && coordinatorRuns.length === 0 && (
+        <p className="text-xs text-muted-foreground">
+          {tx("暂无数字员工协调器运行记录。", "No Employee Coordinator runs recorded yet.")}
+        </p>
+      )}
+      {coordinatorRuns.length > 0 && (
+        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+          {coordinatorRuns.map((record) => (
+            <li key={record.id} className="px-4 py-2.5">
+              <RunLine
+                record={record}
+                label={tx("数字员工协调器", "Employee Coordinator")}
+                taskId={task.task_id}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 /** What each of the task's step runs ran on. */
 function StepRuns({ task, records, error }: { task: TaskDetail; records: TaskRuns | null; error: string }) {
+  const { tx } = useLocale();
+  const isEmployeeTask = task.coordinator_mode === "employee";
   const steps = task.steps || [];
   const runs = records ? stepRuns(steps, records) : [];
   return (
     <section aria-labelledby="task-step-runs-title">
       <h3 id="task-step-runs-title" className="mb-1 text-sm font-semibold">
-        What each step ran on
+        {isEmployeeTask ? tx("执行席位与评审运行", "Worker & Reviewer runs") : "What each step ran on"}
       </h3>
       <p className="mb-2 text-xs text-muted-foreground">
-        Every Worker and Reviewer run of the task's steps, with the {AGENT_PROFILE.name} it ran on and where that came
-        from. A run keeps the profile it started with.
+        {isEmployeeTask
+          ? tx(
+              `本任务下全部 Live Worker 与评审者运行记录及其 ${AGENT_PROFILE.name}，点击可直接打开完整执行轨迹。`,
+              `Every Live Worker and Reviewer run for this task, with the ${AGENT_PROFILE.name} it ran on and a direct Agent Trace link.`,
+            )
+          : `Every Worker and Reviewer run of the task's steps, with the ${AGENT_PROFILE.name} it ran on and where that came from. A run keeps the profile it started with.`}
       </p>
       {error && (
         <p role="alert" className="text-xs text-destructive">
@@ -191,14 +280,19 @@ function StepRuns({ task, records, error }: { task: TaskDetail; records: TaskRun
           Reading the runs…
         </p>
       )}
-      {records && runs.length === 0 && <p className="text-xs text-muted-foreground">No step has run yet.</p>}
-      {runs.length > 0 && <StepRunsTable runs={runs} taskId={task.task_id} />}
+      {records && runs.length === 0 && (
+        <p className="text-xs text-muted-foreground">
+          {isEmployeeTask ? tx("暂无执行席位或评审运行记录。", "No worker or reviewer runs yet.") : "No step has run yet."}
+        </p>
+      )}
+      {runs.length > 0 && <StepRunsTable runs={runs} taskId={task.task_id} employeeMode={isEmployeeTask} />}
     </section>
   );
 }
 
 /** A run's line in the consults' run tree: what it ran as and on, its status, and a link to its history. */
 function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; taskId: string }) {
+  const { tx } = useLocale();
   const profile = runProfile(record);
   const on = profile ? profileName({ name: profile.name, effort: record.metadata?.model_choice?.effort ?? null })
     : record.model;
@@ -211,10 +305,12 @@ function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; 
       <span className="text-muted-foreground">{formatWhen(record.created_at)}</span>
       <a
         href={historyHref(record.agent_id, taskId)}
-        title="Open this run's history"
-        className="font-mono text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        data-run-trace-link={record.id}
+        title={tx("打开本次运行的完整执行轨迹", "Open this run's history & Agent Trace")}
+        className="inline-flex items-center gap-1 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
       >
-        {record.agent_id}
+        <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{record.agent_id}</span>
       </a>
     </div>
   );
@@ -223,24 +319,50 @@ function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; 
 /** The consults' runs, each under the Planner run that asked: every round of the advisor and every check of a
  * request is a run of its own. Nothing in a task without consults. */
 function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | null }) {
+  const { tx } = useLocale();
+  const isEmployeeTask = task.coordinator_mode === "employee";
+  const coordinatorLabel = isEmployeeTask ? tx("数字员工协调器", "Employee Coordinator") : "Planner";
   const tree = records?.consults?.length ? consultRunTree(records.planner, records.consults) : [];
   if (!tree.length) return null;
   return (
     <section aria-labelledby="task-consult-runs-title">
       <h3 id="task-consult-runs-title" className="mb-1 text-sm font-semibold">
-        The advisor&apos;s runs
+        {tx("顾问运行记录", "The advisor's runs")}
       </h3>
       <p className="mb-2 text-xs text-muted-foreground">
-        Each round of the advisor and each check of the Planner&apos;s request (advice check), under the Planner run
-        that asked.
+        {isEmployeeTask
+          ? tx(
+              "按发起咨询的数字员工协调器运行分组，展示每轮顾问回答及请求校验（advice check）。",
+              "Each round of the advisor and each check of the Employee Coordinator's request (advice check), under the Employee Coordinator run that asked.",
+            )
+          : tx(
+              "按发起咨询的规划者运行分组，展示每轮顾问回答及请求校验（advice check）。",
+              "Each round of the advisor and each check of the Planner's request (advice check), under the Planner run that asked.",
+            )}
       </p>
       <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {tree.map(({ parent, runs }) => (
           <li key={parent?.id ?? "none"} className="space-y-1.5 px-4 py-2.5">
-            {parent ? <RunLine record={parent} label="Planner" taskId={task.task_id} />
-              : <p className="text-xs text-muted-foreground">Started by a Planner run that is not listed</p>}
-            <ul aria-label={parent ? `Runs the Planner run ${parent.id} started` : "Runs without a listed Planner run"}
-                className="ml-1.5 space-y-1.5 border-l border-border pl-3">
+            {parent ? <RunLine record={parent} label={coordinatorLabel} taskId={task.task_id} />
+              : (
+                <p className="text-xs text-muted-foreground">
+                  {isEmployeeTask
+                    ? tx("由未列出的数字员工协调器运行发起", "Started by an Employee Coordinator run that is not listed")
+                    : tx("由未列出的规划者运行发起", "Started by a Planner run that is not listed")}
+                </p>
+              )}
+            <ul
+              aria-label={
+                parent
+                  ? isEmployeeTask
+                    ? tx(`数字员工协调器运行 ${parent.id} 发起的子运行`, `Runs the Employee Coordinator run ${parent.id} started`)
+                    : tx(`规划者运行 ${parent.id} 发起的子运行`, `Runs the Planner run ${parent.id} started`)
+                  : isEmployeeTask
+                    ? tx("未关联数字员工协调器运行的子运行", "Runs without a listed Employee Coordinator run")
+                    : tx("未关联规划者运行的子运行", "Runs without a listed Planner run")
+              }
+              className="ml-1.5 space-y-1.5 border-l border-border pl-3"
+            >
               {runs.map((run) => (
                 <li key={run.record.id}>
                   <RunLine record={run.record} label={roleLabel(run.kind)} taskId={task.task_id} />
@@ -256,8 +378,10 @@ function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | 
 
 /** Explorer runs grouped under their persisted spawner; absent when the task has none. */
 function ExplorerRuns({ task, records }: { task: TaskDetail; records: TaskRuns | null }) {
+  const { tx } = useLocale();
   const explorers = records?.explorers ?? [];
   if (!explorers.length) return null;
+  const coordinatorLabel = task.coordinator_mode === "employee" ? tx("数字员工协调器", "Employee Coordinator") : "Planner";
   const parents = [...records!.planner, ...records!.worker, ...records!.reviewer, ...(records!.consults ?? []).map((run) => run.record)];
   const parentIds = [...new Set(explorers.map((run) => run.parentId))];
   return <section aria-labelledby="task-explorer-runs-title">
@@ -266,7 +390,7 @@ function ExplorerRuns({ task, records }: { task: TaskDetail; records: TaskRuns |
       {parentIds.map((id) => {
         const parent = parents.find((record) => record.id === id);
         const consult = records!.consults?.find((run) => run.record === parent);
-        const role = parent && (consult ? roleLabel(consult.kind) : records!.planner.includes(parent) ? "Planner" : records!.worker.includes(parent) ? "Worker" : "Reviewer");
+        const role = parent && (consult ? roleLabel(consult.kind) : records!.planner.includes(parent) ? coordinatorLabel : records!.worker.includes(parent) ? "Worker" : "Reviewer");
         return <li key={id ?? "none"} className="space-y-2 px-4 py-3">
           {parent ? <RunLine record={parent} label={role!} taskId={task.task_id} /> : <p className="text-xs text-muted-foreground">Spawner run not listed</p>}
           <ul aria-label={`Runs run ${id ?? "unknown"} started`} className="ml-1.5 space-y-2 border-l border-border pl-3">
@@ -312,11 +436,13 @@ export function TaskAgentsTab({ task, onAgents, runs = null, runsError = "" }: {
   runs?: TaskRuns | null;
   runsError?: string;
 }) {
+  const isEmployeeTask = task.coordinator_mode === "employee";
   return (
     <div className="space-y-6 p-5">
       <LlmRequestExport filter={{ task_id: task.task_id }} checkVisibility />
       {task.agents && <TaskAgentsSection taskId={task.task_id} agents={task.agents} onSaved={onAgents} />}
       {task.roles?.length ? <DefinedRoles roles={task.roles} /> : null}
+      {isEmployeeTask && <EmployeeCoordinatorRuns task={task} records={runs} error={runsError} />}
       <StepRuns task={task} records={runs} error={runsError} />
       <ConsultRuns task={task} records={runs} />
       <ExplorerRuns task={task} records={runs} />

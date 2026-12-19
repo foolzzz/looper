@@ -244,3 +244,71 @@ it.each(["advisor", "advice_check"] as const)("labels an explorer's %s parent wi
   expect(explorerSection).toContain(`>${expected}</span>`);
   expect(explorerSection).not.toContain(">Reviewer</span>");
 });
+
+describe("TaskAgentsTab employee mode", () => {
+  it("shows Employee Coordinator runs and Live Worker runs with direct Agent Trace links even when steps are empty", () => {
+    const employeeTask = {
+      task_id: "t-emp-1",
+      project_id: "p1",
+      status: "running",
+      coordinator_mode: "employee",
+      steps: [],
+      roles: [],
+      agents: null,
+    } as unknown as TaskDetail;
+    const coordRun = {
+      ...record(10, "task-manager-t-emp-1", "", "role"),
+      metadata: {
+        ...record(10, "task-manager-t-emp-1", "", "role").metadata,
+        step_id: undefined,
+      },
+    } as LlmRecord;
+    const liveWorkerRun = {
+      ...record(11, "live-dw-be-1", "", "role"),
+      metadata: {
+        ...record(11, "live-dw-be-1", "", "role").metadata,
+        step_id: undefined,
+        seat_key: "backend@w1",
+      },
+    } as LlmRecord;
+    const liveWorkerNoSeat = {
+      ...record(12, "live-dw-fe-2", "", "role"),
+      metadata: {
+        ...record(12, "live-dw-fe-2", "", "role").metadata,
+        step_id: undefined,
+      },
+    } as LlmRecord;
+    const reviewerRun = {
+      ...record(13, "live-dw-rev-1", "", "role"),
+      metadata: {
+        ...record(13, "live-dw-rev-1", "", "role").metadata,
+        step_id: undefined,
+        seat_key: "reviewer@r1",
+      },
+    } as LlmRecord;
+
+    const html = renderToStaticMarkup(
+      <TaskAgentsTab
+        task={employeeTask}
+        runs={{
+          planner: [coordRun],
+          worker: [liveWorkerRun, liveWorkerNoSeat],
+          reviewer: [reviewerRun],
+          consults: [],
+        }}
+        onAgents={() => {}}
+      />,
+    );
+
+    expect(html).toContain("data-employee-coordinator-runs");
+    expect(text(html)).toContain("Employee Coordinator");
+    expect(html).toContain('href="#history/task-manager-t-emp-1?task=t-emp-1"');
+    expect(html).toContain('href="#history/live-dw-be-1?task=t-emp-1"');
+    expect(html).toContain('href="#history/live-dw-fe-2?task=t-emp-1"');
+    expect(html).toContain('href="#history/live-dw-rev-1?task=t-emp-1"');
+    expect(text(html)).toContain("backend@w1");
+    expect(text(html)).toContain("Live Worker");
+    expect(text(html)).toContain("reviewer@r1");
+    expect(text(html)).not.toContain("not in the plan now");
+  });
+});

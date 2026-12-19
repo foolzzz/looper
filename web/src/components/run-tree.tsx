@@ -1,33 +1,109 @@
 import { useEffect, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader2, ScrollText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { fetchRunTree, type RunTreeCost, type RunTreeNode } from "@/lib/api";
+import { useLocale } from "@/lib/i18n";
 import { formatSeconds, formatWhen } from "@/lib/node-cards";
 import { formatUsd } from "@/lib/usage";
+import { historyHref, isHistoryRole } from "@/pages/agent-history";
+
+type RunTreeNodeView = RunTreeNode & {
+  agent_id?: string | null;
+  seat?: string | null;
+};
 
 const STATES: Record<string, string> = {
   queued: "Queued", asking: "Running", finishing: "Finishing", cancelling: "Cancelling", cancelled: "Cancelled",
   answered: "Answered", failed: "Failed", over_budget: "Over budget", running: "Running", completed: "Completed",
   interrupted: "Interrupted", drafting: "Drafting", linting: "Checking request", needs_info: "Needs information", blocked: "Blocked",
 };
-const KINDS: Record<string, string> = { planner: "Planner", worker: "Worker", reviewer: "Reviewer", advisor: "Advisor",
-  advice_check: "Advice check", consult: "Room consult", explorer: "Explorer", standard: "Run" };
+const KINDS: Record<string, string> = {
+  coordinator: "Coordinator",
+  manager: "Coordinator",
+  task_manager: "Coordinator",
+  planner: "Planner",
+  worker: "Worker",
+  reviewer: "Reviewer",
+  advisor: "Advisor",
+  advice_check: "Advice check",
+  consult: "Room consult",
+  explorer: "Explorer",
+  standard: "Run",
+};
 const REASONS: Record<string, string> = { parent_ended: "the parent run ended", task_ended: "the task ended",
   step_dropped: "the step was dropped", requested: "requested by the spawner", operator: "cancelled by the operator", server: "the server stopped" };
 const time = (value: string) => new Date(value).getTime();
 const order = (a: RunTreeNode, b: RunTreeNode) => a.started_at.localeCompare(b.started_at) || a.id - b.id;
-const title = (node: RunTreeNode) => `${KINDS[node.kind] ?? node.kind} · Run ${node.id}`;
+
+function kindLabel(kind: string, tx: (zh: string, en: string) => string): string {
+  if (kind === "coordinator" || kind === "manager" || kind === "task_manager") {
+    return tx("数字员工协调器", "Coordinator");
+  }
+  return KINDS[kind] ?? kind;
+}
+
+function nodeTitle(node: RunTreeNode, tx: (zh: string, en: string) => string): string {
+  return `${kindLabel(node.kind, tx)} · Run ${node.id}`;
+}
+
+function nodeSeat(node: RunTreeNodeView): string | null {
+  return typeof node.seat === "string" && node.seat.trim() ? node.seat.trim() : null;
+}
+
+export function runTraceHref(
+  node: RunTreeNodeView,
+  taskId?: string,
+  agentIdsByRecordId?: ReadonlyMap<number, string>,
+): string {
+  const explicit =
+    (typeof node.agent_id === "string" && node.agent_id.trim()) ||
+    agentIdsByRecordId?.get(node.id) ||
+    "";
+  if (explicit) return historyHref(explicit, taskId);
+  if (node.kind === "planner" && taskId) return historyHref(`planner-${taskId}`, taskId);
+  if (node.kind === "coordinator" || node.kind === "manager" || node.kind === "task_manager") {
+    return historyHref("", taskId, "manager");
+  }
+  if (isHistoryRole(node.kind)) return historyHref("", taskId, node.kind);
+  return historyHref("", taskId, "worker");
+}
 
 function Cost({ value }: { value: RunTreeCost }) {
   return <span>{value.subscription_usd == null ? "cost unknown" : formatUsd(value.subscription_usd)} subscription equivalent · {value.api_usd == null ? "cost unknown" : formatUsd(value.api_usd)} API</span>;
 }
-function NodeDetails({ node }: { node: RunTreeNode }) {
+function NodeDetails({
+  node,
+  taskId,
+  agentIdsByRecordId,
+}: {
+  node: RunTreeNodeView;
+  taskId?: string;
+  agentIdsByRecordId?: ReadonlyMap<number, string>;
+}) {
+  const { tx } = useLocale();
   const state = node.state ?? node.status;
+  const seat = nodeSeat(node);
+  const traceHref = runTraceHref(node, taskId, agentIdsByRecordId);
   return <article className="min-w-0 rounded-md border border-border bg-card px-3 py-3">
     <div className="flex flex-wrap items-center gap-2">
-      <h4 className="text-sm font-medium">{title(node)}</h4>
+      <h4 className="text-sm font-medium">{nodeTitle(node, tx)}</h4>
+      {seat && (
+        <Badge variant="outline" data-run-seat={seat} className="font-mono text-[11px]">
+          {seat}
+        </Badge>
+      )}
       <Badge variant={state === "failed" || state === "over_budget" ? "destructive" : state === "answered" || state === "completed" ? "success" : "outline"}>{STATES[state] ?? state}</Badge>
       <span className="text-xs text-muted-foreground">{formatSeconds(((node.ended_at ? time(node.ended_at) : Date.now()) - time(node.started_at)) / 1000)}{!node.ended_at && " so far"}</span>
+      <a
+        href={traceHref}
+        data-run-trace-link={node.id}
+        aria-label={tx(`查看运行 ${node.id} 的执行轨迹`, `Inspect trace for run ${node.id}`)}
+        title={tx("查看该运行的完整执行轨迹（思考、工具调用、用量与费用）", "Open full Agent Trace (thinking, tool calls, usage & cost)")}
+        className="ml-auto inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:px-3"
+      >
+        <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span>{tx("轨迹", "Trace")}</span>
+      </a>
     </div>
     <p className="mt-1 break-words text-xs text-muted-foreground">Created by {node.spawner.seat ?? node.spawner.role ?? "task"} · {node.reason}</p>
     <p className="mt-1 break-all font-mono text-xs">{node.model ?? "Model not recorded"}</p>
@@ -43,7 +119,16 @@ function NodeDetails({ node }: { node: RunTreeNode }) {
 }
 
 /** One task's persisted runs: the hierarchy keeps record parents; narrow screens replace bars with a time list. */
-export function RunTreeContent({ nodes }: { nodes: RunTreeNode[] }) {
+export function RunTreeContent({
+  nodes,
+  taskId,
+  agentIdsByRecordId,
+}: {
+  nodes: RunTreeNode[];
+  taskId?: string;
+  agentIdsByRecordId?: ReadonlyMap<number, string>;
+}) {
+  const { tx } = useLocale();
   if (!nodes.length) return <p className="p-5 text-sm text-muted-foreground">No runs yet</p>;
   const sorted = [...nodes].sort(order);
   const ids = new Set(nodes.map((node) => node.id));
@@ -54,7 +139,7 @@ export function RunTreeContent({ nodes }: { nodes: RunTreeNode[] }) {
     seen.add(node.id);
     const children = sorted.filter((child) => child.parent_record_id === node.id && !seen.has(child.id));
     return <li key={node.id} data-run-id={node.id} className="min-w-0 space-y-2">
-      <NodeDetails node={node} />
+      <NodeDetails node={node} taskId={taskId} agentIdsByRecordId={agentIdsByRecordId} />
       {children.length > 0 && <ul className="ml-2 space-y-2 border-l border-border pl-3 sm:ml-4">{children.map(branch)}</ul>}
     </li>;
   };
@@ -70,9 +155,9 @@ export function RunTreeContent({ nodes }: { nodes: RunTreeNode[] }) {
       <p className="mb-3 mt-1 text-xs text-muted-foreground">{formatWhen(sorted[0].started_at)} · {formatSeconds((end - start) / 1000)} · Dashed segments are waits for sub-agents.</p>
       <ul className="space-y-2">
         {sorted.map((node) => <li key={node.id} className="grid grid-cols-[10rem_1fr] items-center gap-3 text-xs">
-          <span>{title(node)}</span>
+          <span className="truncate">{nodeTitle(node, tx)}</span>
           <div className="relative h-6 rounded bg-muted">
-            <span data-run-bar={node.id} role="img" aria-label={`${title(node)}: ${STATES[node.state ?? node.status] ?? node.status}`} className="absolute inset-y-1 min-w-0.5 rounded bg-primary/60"
+            <span data-run-bar={node.id} role="img" aria-label={`${nodeTitle(node, tx)}: ${STATES[node.state ?? node.status] ?? node.status}`} className="absolute inset-y-1 min-w-0.5 rounded bg-primary/60"
               style={{ left: percent(time(node.started_at)), width: percent((node.ended_at ? time(node.ended_at) : end) - time(node.started_at) + start) }} />
             {node.wait_intervals.map((wait, i) => <span key={i} role="img" aria-label="Waiting for sub-agents" className="absolute inset-y-1 min-w-0.5 rounded border-2 border-dashed border-foreground bg-card"
               title={`${formatWhen(wait.started_at)} – ${wait.ended_at ? formatWhen(wait.ended_at) : "still waiting"}`}
@@ -82,7 +167,7 @@ export function RunTreeContent({ nodes }: { nodes: RunTreeNode[] }) {
       </ul>
     </section>
     <ol aria-label="Runs in time order" className="space-y-2 sm:hidden">
-      {sorted.map((node) => <li key={node.id} data-run-id={node.id} className="text-xs text-muted-foreground">{formatWhen(node.started_at)} · {title(node)} · {STATES[node.state ?? node.status] ?? node.status}{node.wait_intervals.length > 0 && ` · ${node.wait_intervals.length} wait${node.wait_intervals.length === 1 ? "" : "s"}`}</li>)}
+      {sorted.map((node) => <li key={node.id} data-run-id={node.id} className="text-xs text-muted-foreground">{formatWhen(node.started_at)} · {nodeTitle(node, tx)} · {STATES[node.state ?? node.status] ?? node.status}{node.wait_intervals.length > 0 && ` · ${node.wait_intervals.length} wait${node.wait_intervals.length === 1 ? "" : "s"}`}</li>)}
     </ol>
     <section aria-label="Run hierarchy" className="min-w-0">
       <h3 className="mb-3 text-sm font-semibold">Run tree</h3>
@@ -91,7 +176,15 @@ export function RunTreeContent({ nodes }: { nodes: RunTreeNode[] }) {
   </div>;
 }
 
-export function RunTree({ taskId, refreshKey = "" }: { taskId: string; refreshKey?: string }) {
+export function RunTree({
+  taskId,
+  refreshKey = "",
+  agentIdsByRecordId,
+}: {
+  taskId: string;
+  refreshKey?: string;
+  agentIdsByRecordId?: ReadonlyMap<number, string>;
+}) {
   const [data, setData] = useState<{ taskId: string; nodes: RunTreeNode[] } | null>(null);
   const nodes = data?.taskId === taskId ? data.nodes : null;
   const [error, setError] = useState("");
@@ -105,6 +198,6 @@ export function RunTree({ taskId, refreshKey = "" }: { taskId: string; refreshKe
   return <>
     {error && <p role="alert" className="p-5 text-sm text-destructive">Could not read the run tree: {error}</p>}
     {nodes === null && !error && <p role="status" className="flex items-center gap-2 p-5 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />Loading run tree…</p>}
-    {nodes !== null && <RunTreeContent nodes={nodes} />}
+    {nodes !== null && <RunTreeContent nodes={nodes} taskId={taskId} agentIdsByRecordId={agentIdsByRecordId} />}
   </>;
 }
