@@ -351,10 +351,14 @@ def test_held_chat_reply_survives_restart(agent_db, tmp_path, monkeypatch, chann
             answers = [call.kwargs for call in saved.await_args_list if call.kwargs["role"] == "assistant"]
             assert len(answers) == 1 and answers[0]["delivery_failure"] is None
             deliveries = replied.await_args_list if group else sent.await_args_list
-            if channel != "telegram" and not restart_before_delivery:
-                # Single-bubble finalization: status message goes to the routed chat/parent and is edited in place.
+            if not restart_before_delivery:
+                # Single-bubble finalization: status/streaming message goes to the routed chat/parent and is edited in place.
                 assert len(deliveries) == 1
-                edits = [call for call in transport.edit.await_args_list if call.kwargs.get("markdown") == "好的"]
+                if channel == "telegram":
+                    edits = [call for call in outbound._app.bot.edit_message_text.await_args_list
+                             if call.kwargs.get("text") == "好的"]
+                else:
+                    edits = [call for call in transport.edit.await_args_list if call.kwargs.get("markdown") == "好的"]
                 assert len(edits) == 1
                 if group:
                     assert all(call.args == ("om_question",) for call in deliveries)
@@ -364,8 +368,6 @@ def test_held_chat_reply_survives_restart(agent_db, tmp_path, monkeypatch, chann
             else:
                 final = [call for call in deliveries if call.kwargs.get("markdown", call.kwargs.get("text")) == "好的"]
                 assert len(final) == 1
-                if not restart_before_delivery:
-                    assert len(deliveries) > 1  # the resumed turn's status also reached the chat
                 if group:
                     assert all(call.args == ("om_question",) for call in deliveries)
                     sent.assert_not_awaited()  # never broadcast the group reply

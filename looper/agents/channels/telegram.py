@@ -25,7 +25,8 @@ import io
 import json
 import logging
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,7 +93,7 @@ from .chat_routing import (
 )
 from ...db.chat_bindings import latest_chat_route_manager
 from ...db.routing_rules import ReplyAttribution
-from .status_line import Reactions, StatusKind, StatusLines, status_kind
+from .status_line import FINISHED_MAX, Reactions, StatusKind, StatusLines, status_kind
 from .telegram_inbox import TelegramInbox
 from .telegram_stream import (
     TelegramStreamTracker,
@@ -136,6 +137,32 @@ def _is_reaction_permission_error(exc: Exception) -> bool:
         return True
     lowered = str(exc).lower()
     return any(marker in lowered for marker in _REACTION_PERMISSION_MARKERS)
+
+
+class _ChatLockPool:
+    """Ref-counted per-chat asyncio.Lock pool: parallel across chats, FIFO within one chat."""
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def acquire(self, chat_id: int) -> AsyncIterator[None]:
+        entry = self._entries.get(chat_id)
+        if entry is None:
+            lock = asyncio.Lock()
+            waiters = 0
+        else:
+            lock, waiters = entry
+        self._entries[chat_id] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            cur_lock, cur_waiters = self._entries[chat_id]
+            if cur_waiters <= 1:
+                self._entries.pop(chat_id, None)
+            else:
+                self._entries[chat_id] = (cur_lock, cur_waiters - 1)
 
 _BOT_COMMANDS = chat_commands.COMMANDS
 
@@ -229,6 +256,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._channel_outbox: Outbox | None = None
         self._outbound_task: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._chat_locks = _ChatLockPool()
         self._running = False
         # correlation_id → telegram chat_id for reply routing (bounded, oldest evicted first)
         self._correlation_chat: OrderedDict[str, int] = OrderedDict()
@@ -861,9 +889,18 @@ class TelegramChannelAdapter(ChannelAdapter):
             if is_ignored_status_payload(envelope.payload):
                 return DeliveryReceipt(channel="telegram", success=True)
         paths = envelope.metadata.get("attachment_paths", [])
-        envelope = replace(envelope, payload={
-            key: self._redact(value, paths=paths) if isinstance(value, str) else value
-            for key, value in envelope.payload.items()})
+        redacted_payload: dict[str, Any] = {}
+        for key, value in envelope.payload.items():
+            if isinstance(value, str):
+                redacted_payload[key] = self._redact(value, paths=paths)
+            elif key == "tool_start" and isinstance(value, dict):
+                redacted_payload[key] = {
+                    k: redact(self._redact(v, paths=paths)) if isinstance(v, str) else v
+                    for k, v in value.items()
+                }
+            else:
+                redacted_payload[key] = value
+        envelope = replace(envelope, payload=redacted_payload)
         if envelope.message_type is MessageType.CHAT_NOTICE:
             # A task's end, to the chat it recorded, in order behind its progress; sent like an answer.
             try:
@@ -1092,8 +1129,15 @@ class TelegramChannelAdapter(ChannelAdapter):
             return True
         open_lines.pop(corr_id, None)
         finished = getattr(status, "_finished", None)
-        if isinstance(finished, dict):
+        if isinstance(finished, OrderedDict):
             finished[corr_id] = None
+            finished.move_to_end(corr_id)
+            while len(finished) > FINISHED_MAX:
+                finished.popitem(last=False)
+        elif isinstance(finished, dict):
+            finished[corr_id] = None
+            while len(finished) > FINISHED_MAX:
+                del finished[next(iter(finished))]
         close_fn = getattr(status, "_close", None)
         if callable(close_fn):
             close_fn(line)
@@ -1158,7 +1202,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return
         await send_action(chat_id=chat_id, action="typing")
 
-    def _spawn_background(self, coro: Awaitable[Any], *, label: str) -> None:
+    def _spawn_background(self, coro: Awaitable[Any], *, label: str) -> asyncio.Task[Any]:
         async def _run() -> None:
             try:
                 await coro
@@ -1170,6 +1214,17 @@ class TelegramChannelAdapter(ChannelAdapter):
         task = asyncio.create_task(_run())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    @staticmethod
+    async def _await_bookkeeping(tasks: Sequence[asyncio.Task[Any]]) -> None:
+        if not tasks:
+            return
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            await cancel_tasks(list(tasks))
+            raise
 
     async def _stop_background_tasks(self) -> None:
         tasks = list(self._bg_tasks)
@@ -1547,22 +1602,29 @@ class TelegramChannelAdapter(ChannelAdapter):
         route = await self._admitted(update)
         if route is None:
             return
-        if self._resolve_chat is not None:
+        observe_task = (
             self._spawn_background(
                 observe_chat(self.channel_id, str(update.effective_chat.id), suppressed=False),
                 label="observe_chat",
             )
-        if route.explicit and await self._turned_off(update.effective_chat.id, route, "/start"):
-            return
-        log_route(logger, self.channel_id, str(update.effective_chat.id), route)
-        text = ("Looper Agent 已就绪。直接发消息给我，或使用:\n"
-            "/status — 查看当前任务进度\n"
-            "/new — 开始新的 Manager 会话\n"
-            "/stop — 停止管家当前的回复\n"
-            "/profile — 查看或切换本会话的 Agent Profile\n"
-            "/help — 帮助信息"
+            if self._resolve_chat is not None
+            else None
         )
-        await self._command_reply(update, text)
+        try:
+            if route.explicit and await self._turned_off(update.effective_chat.id, route, "/start"):
+                return
+            log_route(logger, self.channel_id, str(update.effective_chat.id), route)
+            text = ("Looper Agent 已就绪。直接发消息给我，或使用:\n"
+                "/status — 查看当前任务进度\n"
+                "/new — 开始新的 Manager 会话\n"
+                "/stop — 停止管家当前的回复\n"
+                "/profile — 查看或切换本会话的 Agent Profile\n"
+                "/help — 帮助信息"
+            )
+            await self._command_reply(update, text)
+        finally:
+            if observe_task is not None:
+                await self._await_bookkeeping([observe_task])
 
     async def _cmd_status(self, update: Any, context: Any) -> None:
         """``/status`` is the typed command while the status card is on; off, it is still the progress question."""
@@ -1583,15 +1645,22 @@ class TelegramChannelAdapter(ChannelAdapter):
         route = await self._admitted(update)
         if route is None:
             return
-        if self._resolve_chat is not None:
+        observe_task = (
             self._spawn_background(
                 observe_chat(self.channel_id, str(update.effective_chat.id), suppressed=False),
                 label="observe_chat",
             )
-        if route.explicit and await self._turned_off(update.effective_chat.id, route, "/help"):
-            return
-        log_route(logger, self.channel_id, str(update.effective_chat.id), route)
-        await self._command_reply(update, chat_commands.help_text())
+            if self._resolve_chat is not None
+            else None
+        )
+        try:
+            if route.explicit and await self._turned_off(update.effective_chat.id, route, "/help"):
+                return
+            log_route(logger, self.channel_id, str(update.effective_chat.id), route)
+            await self._command_reply(update, chat_commands.help_text())
+        finally:
+            if observe_task is not None:
+                await self._await_bookkeeping([observe_task])
 
     async def _command_reply(self, update: Any, text: str) -> None:
         if chat_settings.outbound_enabled():
@@ -1693,10 +1762,24 @@ class TelegramChannelAdapter(ChannelAdapter):
         await self._forward_command(update)
 
     async def _forward(self, update: Any, text: str | None, *, status: bool = False) -> None:
+        """Serialize same-chat ingress under concurrent_updates while letting different chats run in parallel."""
+        chat_id = update.effective_chat.id
+        chat_locks = getattr(self, "_chat_locks", None)
+        if chat_locks is None:
+            bookkeeping = await self._forward_locked(update, text, status=status)
+        else:
+            async with chat_locks.acquire(chat_id):
+                bookkeeping = await self._forward_locked(update, text, status=status)
+        if bookkeeping:
+            await self._await_bookkeeping(bookkeeping)
+
+    async def _forward_locked(
+        self, update: Any, text: str | None, *, status: bool = False
+    ) -> list[asyncio.Task[Any]]:
         """Pin admission once before observation or any visible side effect."""
         route = await self._admitted(update, text_required=text is None)
         if route is None:
-            return
+            return []
         text = update.message.text if text is None else text
         assert self._bus is not None
         import uuid as _uuid
@@ -1716,7 +1799,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 mentioned = self._is_group_mention(update, text)
                 if not mentioned:
                     if route.admit_mode is not AdmitMode.AMBIENT or is_bot:
-                        return
+                        if self._resolve_chat is not None:
+                            return [self._spawn_background(
+                                observe_chat(self.channel_id, str(chat_id), suppressed=False),
+                                label="observe_chat",
+                            )]
+                        return []
                     trigger_kind = TriggerKind.AMBIENT
                 else:
                     trigger_kind = TriggerKind.MENTION
@@ -1748,7 +1836,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 event_recorder=self._routing_event_recorder,
             )
             if resolved_global.action is RouteOutcomeAction.IGNORE or resolved_global.manager_id is None:
-                return
+                if self._resolve_chat is not None:
+                    return [self._spawn_background(
+                        observe_chat(self.channel_id, str(chat_id), suppressed=False),
+                        label="observe_chat",
+                    )]
+                return []
             text = resolved_global.text
             route = replace(route, manager_id=resolved_global.manager_id, route_layer=resolved_global.route_layer)
         elif len(route.pool) > 1:
@@ -1777,11 +1870,11 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         if await self._turned_off(update.effective_chat.id, route, text):
             if self._resolve_chat is not None:
-                self._spawn_background(
+                return [self._spawn_background(
                     observe_chat(self.channel_id, str(chat_id), suppressed=False),
                     label="observe_chat",
-                )
-            return
+                )]
+            return []
         active_route = resolved_global or resolved_pool
         handoff_context: dict[str, Any] | None = None
         if (active_route is not None
@@ -1808,16 +1901,18 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._remember(correlation_id, chat_id)
         self._acknowledge(update)
         self._typing.start(chat_id, correlation_id)
-        # Keep PG observation / route bookkeeping off the pre-reaction & pre-Bus-publish critical path.
+        # Start PG observation / route bookkeeping concurrently with Bus publish so T+0ms feedback
+        # and Bus dispatch never wait on PG, then await them before _forward() returns.
+        bookkeeping: list[asyncio.Task[Any]] = []
         if self._resolve_chat is not None:
-            self._spawn_background(
+            bookkeeping.append(self._spawn_background(
                 observe_chat(self.channel_id, str(chat_id), suppressed=False),
                 label="observe_chat",
-            )
+            ))
         if (active_route is not None and update.message is not None
                 and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
             recorder = self._route_recorder or record_message_route_safe
-            self._spawn_background(
+            bookkeeping.append(self._spawn_background(
                 recorder(
                     self.channel_id,
                     str(update.message.message_id),
@@ -1827,7 +1922,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                     route_layer=active_route.route_layer.value,
                 ),
                 label="record_inbound_route",
-            )
+            ))
 
         context: dict[str, Any] = {"chat_id": chat_id}
         if not status:
@@ -1889,6 +1984,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         )
         self._reached_publish.add(update.update_id)
         await self._bus.publish(envelope)
+        return bookkeeping
 
     # --- Outbound: Bus → Telegram ---
 
@@ -1923,22 +2019,20 @@ class TelegramChannelAdapter(ChannelAdapter):
             route = route if isinstance(route, dict) else {}
             chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
             record_delivery(self.channel_id, envelope, receipt, chat=chat, group=chat.startswith("-"))
-        if (envelope.message_type is not MessageType.STATUS_UPDATE
-                or envelope.metadata.get("chat_record")
-                or envelope.metadata.get("snapshot_token")):
-            await record_reply(self.channel_type, envelope, receipt,
-                               runtime_root=self._bus.runtime_root)
+        await record_reply(self.channel_type, envelope, receipt,
+                           runtime_root=self._bus.runtime_root)
 
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
         sem = asyncio.Semaphore(self._outbound_concurrency)
         queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
         workers: dict[str, asyncio.Task[None]] = {}
+        stopping = False
 
         async def _chat_worker(chat_key: str) -> None:
             queue = queues[chat_key]
             try:
-                while self._running:
+                while self._running and not stopping:
                     try:
                         envelope = queue.get_nowait()
                     except asyncio.QueueEmpty:
@@ -1953,11 +2047,11 @@ class TelegramChannelAdapter(ChannelAdapter):
                     finally:
                         queue.task_done()
             finally:
-                if queue.empty():
+                if queue.empty() or stopping or not self._running:
                     queues.pop(chat_key, None)
                     if workers.get(chat_key) is asyncio.current_task():
                         workers.pop(chat_key, None)
-                elif self._running:
+                else:
                     workers[chat_key] = asyncio.create_task(_chat_worker(chat_key))
 
         try:
@@ -1980,13 +2074,15 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if worker is None or worker.done():
                     workers[chat_key] = asyncio.create_task(_chat_worker(chat_key))
         except asyncio.CancelledError:
+            stopping = True
             await cancel_tasks(list(workers.values()))
         finally:
             active = [task for task in workers.values() if not task.done()]
             if active:
-                if self._running:
+                if self._running and not stopping:
                     await asyncio.gather(*active, return_exceptions=True)
                 else:
+                    stopping = True
                     await cancel_tasks(active)
 
     @staticmethod

@@ -432,6 +432,8 @@ class TelegramStreamTracker:
         session.text_parts.append(chunk)
         if chunk.strip():
             session.has_text = True
+            # Clear any active tool banner once answer tokens resume streaming.
+            session.active_tool = None
         if not session.has_text:
             return
         await self._push(session)

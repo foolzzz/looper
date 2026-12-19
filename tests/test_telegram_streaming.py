@@ -121,16 +121,21 @@ def test_stream_tracker_thinking_tool_delta_and_in_place_single_message_finalize
         assert len(edits) == 1
         assert edits[-1][2] == "🔧 Read"
 
-        # Answer text arrives -> hides thinking_delta, keeps 🔧 Read above streaming text.
+        # Answer text arrives -> hides thinking_delta and clears stale tool banner.
         now += 0.85
         assert await tracker.handle_status("c1", 7, {"kind": "delta", "text": "Part 1. "})
         assert len(edits) == 2
         assert "💭" not in edits[-1][2]
-        assert edits[-1][2] == "🔧 Read\n\nPart 1. "
+        assert edits[-1][2] == "Part 1. "
+
+        # A subsequent tool call mid-stream shows 🔧 Grep above accumulated text until text resumes.
+        now += 0.85
+        assert await tracker.handle_status("c1", 7, {"kind": "tool_start", "name": "Grep"})
+        assert edits[-1][2] == "🔧 Grep\n\nPart 1. "
 
         now += 0.85
         assert await tracker.handle_status("c1", 7, {"text": "Part 2.", "delta": True})
-        assert edits[-1][2] == "🔧 Read\n\nPart 1. Part 2."
+        assert edits[-1][2] == "Part 1. Part 2."
 
         # Finalize <= 4096 chars -> edits existing streaming bubble in-place (ONE message total!).
         outcome = await tracker.finalize("c1", "Final clean answer.")
@@ -741,10 +746,13 @@ def test_active_turn_followup_attaches_steer_unless_queue_and_observation_does_n
         bus = MessageBus(runtime_root=tmp_path)
         obs_entered = asyncio.Event()
         obs_release = asyncio.Event()
+        obs_completed = 0
 
         async def slow_observe(channel_id: str, chat_id: str, *, suppressed: bool = False) -> None:
+            nonlocal obs_completed
             obs_entered.set()
             await obs_release.wait()
+            obs_completed += 1
 
         monkeypatch.setattr("looper.agents.channels.telegram.observe_chat", slow_observe)
 
@@ -754,22 +762,35 @@ def test_active_turn_followup_attaches_steer_unless_queue_and_observation_does_n
             resolve_chat=lambda c, i: RouteDecision(RouteAction.ADMIT, "manager"),
         )
         adapter._bus = bus
+        react_mock = AsyncMock(return_value=True)
+        typing_mock = AsyncMock(return_value=True)
         adapter._app = SimpleNamespace(bot=SimpleNamespace(
-            set_message_reaction=AsyncMock(return_value=True),
-            send_chat_action=AsyncMock(return_value=True),
+            set_message_reaction=react_mock,
+            send_chat_action=typing_mock,
         ))
 
         try:
-            # First message: slow observe_chat MUST NOT block Bus publish or typing/reaction!
+            # First message: slow observe_chat MUST NOT delay typing/reaction or Bus publish,
+            # yet _on_message still awaits observe_chat before returning for deterministic counts.
+            first_task = asyncio.create_task(
+                adapter._on_message(_tg_update(update_id=1, user_id=7, chat_id=7, text="first task"), None)
+            )
             async with asyncio.timeout(2):
-                await adapter._on_message(_tg_update(update_id=1, user_id=7, chat_id=7, text="first task"), None)
-            first = bus.get_queue("manager").get_nowait()
+                await obs_entered.wait()
+                first = await bus.get_queue("manager").get()
             assert "delivery" not in first.payload
+            assert not first_task.done()  # still awaiting observe_chat before returning
+
+            obs_release.set()
+            async with asyncio.timeout(2):
+                await first_task
+            assert obs_completed == 1
 
             # Follow-up while first turn is still active -> attaches delivery="steer"!
             await adapter._on_message(_tg_update(update_id=2, user_id=7, chat_id=7, text="actually use Go"), None)
             second = bus.get_queue("manager").get_nowait()
             assert second.payload.get("delivery") == "steer"
+            assert obs_completed == 2
 
             # Explicit /queue prefix -> does NOT attach delivery="steer"!
             await adapter._on_message(_tg_update(update_id=3, user_id=7, chat_id=7, text="/queue do this later"), None)
@@ -789,6 +810,95 @@ def test_active_turn_followup_attaches_steer_unless_queue_and_observation_does_n
             await adapter._reactions.stop()
             await adapter._stop_background_tasks()
             await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_per_chat_ingress_lock_serializes_same_chat_and_parallelizes_distinct_chats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter = TelegramChannelAdapter(
+            bot_token="0:synthetic",
+            allowlist=SenderAllowlist("channel-telegram", frozenset({"7", "8"})),
+        )
+        adapter._bus = bus
+        adapter._app = SimpleNamespace(bot=SimpleNamespace(
+            set_message_reaction=AsyncMock(return_value=True),
+            send_chat_action=AsyncMock(return_value=True),
+        ))
+
+        first_publish_entered = asyncio.Event()
+        release_first_publish = asyncio.Event()
+        published: list[tuple[int, str, str | None]] = []
+        orig_publish = bus.publish
+
+        async def gated_publish(env: MessageEnvelope) -> None:
+            chat_id = env.payload["channel_context"]["chat_id"]
+            text = env.payload["text"]
+            if chat_id == 7 and text == "m1":
+                first_publish_entered.set()
+                await release_first_publish.wait()
+            published.append((chat_id, text, env.payload.get("delivery")))
+            await orig_publish(env)
+
+        monkeypatch.setattr(bus, "publish", gated_publish)
+        try:
+            t1 = asyncio.create_task(adapter._on_message(_tg_update(update_id=1, user_id=7, chat_id=7, text="m1"), None))
+            await first_publish_entered.wait()
+            # Concurrent follow-up in SAME chat 7 must wait behind m1 (strict FIFO + steer).
+            t2 = asyncio.create_task(adapter._on_message(_tg_update(update_id=2, user_id=7, chat_id=7, text="m2"), None))
+            # Concurrent message in DIFFERENT chat 8 must NOT be blocked by chat 7!
+            t3 = asyncio.create_task(adapter._on_message(_tg_update(update_id=3, user_id=8, chat_id=8, text="other"), None))
+            async with asyncio.timeout(2):
+                await t3
+            assert published == [(8, "other", None)]
+            assert not t2.done()
+
+            release_first_publish.set()
+            async with asyncio.timeout(2):
+                await asyncio.gather(t1, t2)
+            assert published == [(8, "other", None), (7, "m1", None), (7, "m2", "steer")]
+            assert not adapter._chat_locks._entries
+        finally:
+            release_first_publish.set()
+            await adapter._typing.stop()
+            await adapter._reactions.stop()
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_tool_start_label_is_redacted_before_streaming(tmp_path: Path) -> None:
+    from looper.agents import chat_attachments
+
+    async def run() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter = TelegramChannelAdapter(
+            bot_token="0:synthetic",
+            allowlist=SenderAllowlist("channel-telegram", frozenset({"7"})),
+        )
+        adapter._bus = bus
+        adapter._correlation_chat["c1"] = 7
+        sent: list[str] = []
+
+        async def send_message(**kwargs: Any) -> Any:
+            sent.append(kwargs["text"])
+            return SimpleNamespace(message_id=1)
+
+        adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=send_message, edit_message_text=AsyncMock()))
+        secret_path = str((chat_attachments.root(tmp_path) / "chat1" / "secret.txt").resolve())
+        env = _envelope(
+            MessageType.STATUS_UPDATE,
+            {"tool_start": {"tool_use_id": "t1", "name": "", "label": f"Reading {secret_path}"}},
+            correlation_id="c1",
+        )
+        env.metadata["attachment_paths"] = [secret_path]
+        await adapter.deliver(env)
+        assert sent and secret_path not in sent[0] and "[attachment]" in sent[0]
+        await adapter._stream.stop()
+        await bus.shutdown()
 
     asyncio.run(run())
 
