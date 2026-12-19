@@ -66,18 +66,36 @@ async def read(task_id: str, *, pool=None) -> dict[str, Any]:
     """
     pool = pool or get_pool()
     rows = await pool.fetch(f"""
-        WITH RECURSIVE task_runs AS MATERIALIZED (
+        WITH RECURSIVE task_meta AS (
+            SELECT EXISTS (
+                SELECT 1 FROM tasks WHERE id = $1 AND coordinator_mode = 'employee'
+            ) AS is_employee
+        ), task_runs AS MATERIALIZED (
             SELECT id, parent_record_id, status, created_at, finished_at,
                    cost_usd, failure_class, failure_cause, left(output_summary,300) AS output_summary,
-                   COALESCE(run_kind, {run_kind_case('agent_id')}) AS kind,
+                   CASE
+                       WHEN COALESCE(run_kind, {run_kind_case('agent_id')}) = 'manager'
+                            AND (SELECT is_employee FROM task_meta)
+                       THEN 'coordinator'
+                       ELSE COALESCE(run_kind, {run_kind_case('agent_id')})
+                   END AS kind,
                    {EQUIVALENT} AS equivalent,
                    COALESCE(model,metadata->'model_choice'->>'model',
                        COALESCE(metadata->'profile',metadata->'agent')->>'model') AS model,
-                   jsonb_build_object('seat',metadata->'seat','step_key',metadata->'step_key',
-                       'step_id',metadata->'step_id') AS metadata
+                   jsonb_build_object(
+                       'seat', COALESCE(metadata->'seat', metadata->'seat_key'),
+                       'step_key', metadata->'step_key',
+                       'step_id', metadata->'step_id'
+                   ) AS metadata
             FROM llm_records WHERE task_id=$1
-                AND COALESCE(run_kind, {run_kind_case('agent_id')}) IN
-                    ('planner','worker','reviewer','advisor','advice_check','outbound_check','consult','explorer')
+                AND (
+                    COALESCE(run_kind, {run_kind_case('agent_id')}) IN
+                        ('planner','worker','reviewer','advisor','advice_check','outbound_check','consult','explorer')
+                    OR (
+                        COALESCE(run_kind, {run_kind_case('agent_id')}) = 'manager'
+                        AND (SELECT is_employee FROM task_meta)
+                    )
+                )
         ), descendants(root_id, member_id) AS (
             SELECT id, id FROM task_runs
             UNION
@@ -133,6 +151,7 @@ async def read(task_id: str, *, pool=None) -> dict[str, Any]:
     for row in rows:
         spawn = _object(row["spawn"])
         brief, result = _object(spawn.get("brief")), _object(spawn.get("result"))
+        row_metadata = _object(row["metadata"])
         parent = records.get(row["parent_record_id"])
         parent_metadata = _object(parent["metadata"]) if parent else {}
         role = parent["kind"] if parent else None
@@ -147,7 +166,8 @@ async def read(task_id: str, *, pool=None) -> dict[str, Any]:
             summary = row["output_summary"]
         nodes.append({
             "id": row["id"], "kind": row["kind"] or "unknown", "parent_record_id": parent["id"] if parent else None,
-            "spawner": {"role": role, "seat": seat}, "reason": brief.get("goal") or row["kind"] or "unknown",
+            "spawner": {"role": role, "seat": seat},
+            "reason": brief.get("goal") or row_metadata.get("seat") or row["kind"] or "unknown",
             "model": row["model"],
             "status": row["status"], "started_at": _time(row["created_at"]), "ended_at": _time(row["finished_at"]),
             "own_cost": _cost([own[row["id"]]]),

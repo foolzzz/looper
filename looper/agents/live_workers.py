@@ -1055,6 +1055,101 @@ class LiveWorkerPool:
             self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
         return seq
 
+    @staticmethod
+    def _build_record_metadata(handle: _LiveHandle) -> dict[str, Any]:
+        """Build structured ``llm_records.metadata`` for a live worker turn."""
+        meta: dict[str, Any] = {
+            "seat": handle.seat_key,
+            "seat_key": handle.seat_key,
+            "dispatch_id": handle.dispatch_id,
+            "role_kind": handle.role_kind,
+            "role_key": handle.role_key,
+            "dispatch_kind": handle.dispatch_kind,
+            "cwd": handle.work_dir,
+        }
+        if handle.specialist_id:
+            meta["specialist_id"] = handle.specialist_id
+        settings = handle.launch_settings
+        if settings is not None:
+            profile = getattr(settings, "profile", None)
+            if profile is not None and callable(getattr(profile, "record", None)):
+                prof_source = getattr(getattr(settings, "profile_source", None), "value", None) or "builtin"
+                meta["profile"] = {**profile.record(), "source": prof_source}
+            model_name = getattr(settings, "model", None) or getattr(profile, "model", None)
+            effort = getattr(profile, "effort", None) if profile is not None else None
+            if model_name or effort:
+                meta["model_choice"] = {
+                    "model": model_name,
+                    "source": getattr(getattr(settings, "profile_source", None), "value", None) or "profile",
+                    "effort": effort or None,
+                }
+            if callable(getattr(settings, "sources", None)):
+                with contextlib.suppress(Exception):
+                    meta["settings_sources"] = settings.sources()
+        elif getattr(handle.session, "runtime_type", None):
+            meta["profile"] = {
+                "name": handle.role_key or handle.seat_key,
+                "source": "builtin",
+                "runtime": {"type": handle.session.runtime_type, "name": handle.session.runtime_type},
+            }
+        return meta
+
+    async def _advance_task_phase(
+        self,
+        task_id: str,
+        phase: str,
+        *,
+        only_from: tuple[str, ...] | None = None,
+    ) -> None:
+        """Advance ``tasks.phase`` safely without breaking worker execution on DB errors."""
+        from ..db import connection as db_connection
+
+        try:
+            pool = db_connection.get_pool()
+            if only_from:
+                await pool.execute(
+                    "UPDATE tasks SET phase = $2, updated_at = now() "
+                    "WHERE id = $1 AND status NOT IN ('completed', 'failed', 'stopped', 'cancelled') "
+                    "AND (phase IS NULL OR phase = '' OR phase = ANY($3::text[]))",
+                    task_id, phase, list(only_from),
+                )
+            else:
+                await db_tasks.update_task_phase(task_id, phase)
+        except Exception:
+            logger.debug("live_workers: failed to advance phase for task %s -> %s", task_id, phase, exc_info=True)
+
+    async def _append_task_progress(
+        self,
+        task_id: str,
+        *,
+        done: str = "",
+        now: str = "",
+        next_step: str = "",
+        risks: str = "",
+        estimate: str = "",
+    ) -> None:
+        """Append a structured progress note to ``task_journal`` so ``task.progress`` stays up to date."""
+        from ..db import connection as db_connection, journal as db_journal
+        from .tiers.planner_protocol import ProgressNote
+
+        try:
+            note = ProgressNote(
+                done=done[:500],
+                now=now[:500],
+                next=next_step[:500],
+                risks=risks[:500],
+                estimate=estimate[:500],
+            )
+            pool = db_connection.get_pool()
+            async with pool.acquire() as conn:
+                await db_journal.insert(
+                    conn,
+                    task_id,
+                    [{"step_id": "", "kind": "progress", "summary": note.to_json()}],
+                )
+        except Exception:
+            logger.debug("live_workers: failed to append progress note for task %s", task_id, exc_info=True)
+
     def _emit_delta_now(
         self,
         *,
@@ -2087,16 +2182,25 @@ class LiveWorkerPool:
                 roster_prefix=roster_prefix,
             )
             seat_label = str(item["seat_key"])
-            title_label = str(item.get("title") or seat_label)
+            title_label = str(item.get("title") or "").strip() or str(item.get("spec") or "").strip()[:120] or seat_label
             await self._record_task_activity(
                 tid,
                 worker=f"@{seat_label}",
                 kind="phase",
                 category=db_activity.ActivityCategory.PROGRESS,
-                summary=f"Worker @{seat_label} dispatched ({title_label})",
+                summary=f"Worker @{seat_label} dispatched: {title_label}"[:500],
                 metadata={"dispatch_id": str(row["id"]), "seat_key": seat_label, "reused": reused},
             )
             results.append(serialize_worker(row, reused=reused))
+
+        if results:
+            await self._advance_task_phase(tid, "working", only_from=("pending", "coordinating"))
+            seat_names = ", ".join(f"@{w['seat_key']}" for w in results)
+            await self._append_task_progress(
+                tid,
+                now=f"Workers running: {seat_names}",
+                next_step="Await worker updates and verification",
+            )
 
         if eff_review and not has_review_seat:
             rev_row = await self._ensure_shadow_reviewer(
@@ -2248,6 +2352,7 @@ class LiveWorkerPool:
             last_idle_at=self._clock(),
             event_seq=initial_rev_seq,
             persist_event_cb=self._schedule_persist_event,
+            launch_settings=getattr(session, "_looper_launch_settings", None),
         )
         handle.append_event("standby", "Async shadow reviewer ready")
         self._handles[dispatch_id] = handle
@@ -2830,6 +2935,7 @@ class LiveWorkerPool:
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
             turn_started_mono = self._clock()
             run_kind = "reviewer" if handle.role_kind == "review" else "worker"
+            record_meta = self._build_record_metadata(handle)
             llm_record_id: int | None = None
             try:
                 llm_record_id = await db_llm_records.start_record(
@@ -2838,17 +2944,67 @@ class LiveWorkerPool:
                     session_id=handle.session.session_id,
                     input_text=current_prompt,
                     run_kind=run_kind,
-                    metadata={
-                        "dispatch_id": handle.dispatch_id,
-                        "seat_key": handle.seat_key,
-                        "role_kind": handle.role_kind,
-                        "role_key": handle.role_key,
-                        "dispatch_kind": handle.dispatch_kind,
-                        **({"specialist_id": handle.specialist_id} if handle.specialist_id else {}),
-                    },
+                    metadata=record_meta,
                 )
             except Exception:
                 logger.debug("could not start llm_record for live worker %s", handle.dispatch_id, exc_info=True)
+
+            trace_seq = 0
+            trace_buf: list[tuple[int, dict[str, Any]]] = []
+            last_trace_flush = turn_started_mono
+            saw_result_event = False
+            delta_text_chunks: list[str] = []
+            delta_thinking_chunks: list[str] = []
+            pending_tool_starts: dict[str, dict[str, Any]] = {}
+
+            def _push_trace(ev: dict[str, Any]) -> None:
+                nonlocal trace_seq
+                if llm_record_id is None:
+                    return
+                trace_seq += 1
+                trace_buf.append((trace_seq, ev))
+
+            async def _flush_trace(*, force: bool = False) -> None:
+                nonlocal last_trace_flush
+                if llm_record_id is None or not trace_buf:
+                    return
+                now_m = self._clock()
+                if not force and len(trace_buf) < 8 and (now_m - last_trace_flush) < 2.0:
+                    return
+                batch = list(trace_buf)
+                trace_buf.clear()
+                last_trace_flush = now_m
+                with contextlib.suppress(Exception):
+                    await db_llm_records.append_events(llm_record_id, batch)
+
+            def _flush_pending_deltas_to_trace() -> None:
+                blocks: list[dict[str, Any]] = []
+                if delta_thinking_chunks:
+                    blocks.append({"type": "thinking", "thinking": "".join(delta_thinking_chunks)})
+                    delta_thinking_chunks.clear()
+                if delta_text_chunks:
+                    blocks.append({"type": "text", "text": "".join(delta_text_chunks)})
+                    delta_text_chunks.clear()
+                for pending in pending_tool_starts.values():
+                    blocks.append(pending)
+                pending_tool_starts.clear()
+                if blocks:
+                    _push_trace({"type": "assistant", "message": {"content": blocks}})
+
+            if llm_record_id is not None:
+                init_model = (
+                    (record_meta.get("model_choice") or {}).get("model")
+                    or (record_meta.get("profile") or {}).get("model")
+                )
+                _push_trace({
+                    "type": "system",
+                    "subtype": "init",
+                    "model": init_model,
+                    "session_id": handle.session.session_id,
+                    "runtime": handle.session.runtime_type,
+                    "cwd": handle.work_dir,
+                    "seat_key": handle.seat_key,
+                })
 
             # Notify any attached workbench chat sinks that a turn has started.
             for sink in list(handle.chat_sinks):
@@ -2858,6 +3014,28 @@ class LiveWorkerPool:
             streamed_text = False
             streamed_thinking = False
             tool_starts_announced: set[str] = set()
+            last_tool_activity_at = 0.0
+            last_tool_activity_name = ""
+
+            async def _maybe_record_tool_activity(tname: str, label: str) -> None:
+                nonlocal last_tool_activity_at, last_tool_activity_name
+                if not handle.task_id or handle.dispatch_kind != "task":
+                    return
+                now_m = self._clock()
+                if tname == last_tool_activity_name and (now_m - last_tool_activity_at) < 1.5:
+                    return
+                last_tool_activity_at = now_m
+                last_tool_activity_name = tname
+                from ..db import activity as db_activity
+
+                await self._record_task_activity(
+                    handle.task_id,
+                    worker=f"@{handle.seat_key}",
+                    kind="tool",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary=(label or tname)[:240],
+                    metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key, "tool": tname},
+                )
 
             async def _sink_notify(method: str, *args: Any, **kwargs: Any) -> None:
                 for sink in list(handle.chat_sinks):
@@ -2867,11 +3045,16 @@ class LiveWorkerPool:
                             await fn(*args, **kwargs)
 
             async def _on_event(event: dict[str, Any]) -> None:
-                nonlocal streamed_text, streamed_thinking
+                nonlocal streamed_text, streamed_thinking, saw_result_event
                 etype = str(event.get("type") or "assistant")
                 text = ""
                 ev_kind = "assistant"
                 if etype == "steer":
+                    return
+                if etype == "system":
+                    if event.get("subtype") != "init":
+                        _push_trace(dict(event))
+                        await _flush_trace()
                     return
                 if etype == "stream_event":
                     inner = event.get("event")
@@ -2882,6 +3065,7 @@ class LiveWorkerPool:
                             chunk = str(delta.get("text") or "")
                             if chunk:
                                 streamed_text = True
+                                delta_text_chunks.append(chunk)
                                 self._publish_delta(
                                     task_id=delta_task_id,
                                     dispatch_id=handle.dispatch_id,
@@ -2896,6 +3080,7 @@ class LiveWorkerPool:
                             chunk = str(delta.get("thinking") or delta.get("text") or delta.get("delta") or "")
                             if chunk:
                                 streamed_thinking = True
+                                delta_thinking_chunks.append(chunk)
                                 self._publish_delta(
                                     task_id=delta_task_id,
                                     dispatch_id=handle.dispatch_id,
@@ -2923,6 +3108,13 @@ class LiveWorkerPool:
                                     meta={"tool_use_id": tuid, "name": tname, "label": tname},
                                 )
                                 await _sink_notify("on_tool_start", tuid, tname, tname)
+                                await _maybe_record_tool_activity(tname, tname)
+                            pending_tool_starts[tuid or f"tool-{len(pending_tool_starts)}"] = {
+                                "type": "tool_use",
+                                "id": tuid,
+                                "name": tname,
+                                "input": dict(block.get("input")) if isinstance(block.get("input"), Mapping) else {},
+                            }
                             return
                     if isinstance(inner, Mapping) and inner.get("type") == "tool_call_start":
                         tuid = str(inner.get("tool_use_id") or inner.get("id") or "")
@@ -2940,6 +3132,13 @@ class LiveWorkerPool:
                                 meta={"tool_use_id": tuid, "name": tname, "label": label},
                             )
                             await _sink_notify("on_tool_start", tuid, tname, label)
+                            await _maybe_record_tool_activity(tname, label)
+                        pending_tool_starts[tuid or f"tool-{len(pending_tool_starts)}"] = {
+                            "type": "tool_use",
+                            "id": tuid,
+                            "name": tname,
+                            "input": dict(inner.get("input")) if isinstance(inner.get("input"), Mapping) else ({"label": label} if label != tname else {}),
+                        }
                         handle.append_event("tool", label[:1000], {"raw_type": "tool_call_start"})
                         return
                     return
@@ -2947,6 +3146,7 @@ class LiveWorkerPool:
                     chunk = str(event.get("delta") or event.get("thinking") or event.get("text") or "")
                     if chunk:
                         streamed_thinking = True
+                        delta_thinking_chunks.append(chunk)
                         self._publish_delta(
                             task_id=delta_task_id,
                             dispatch_id=handle.dispatch_id,
@@ -2973,9 +3173,19 @@ class LiveWorkerPool:
                             meta={"tool_use_id": tuid, "name": tname, "label": label},
                         )
                         await _sink_notify("on_tool_start", tuid, tname, label)
+                        await _maybe_record_tool_activity(tname, label)
+                    pending_tool_starts[tuid or f"tool-{len(pending_tool_starts)}"] = {
+                        "type": "tool_use",
+                        "id": tuid,
+                        "name": tname,
+                        "input": dict(event.get("input")) if isinstance(event.get("input"), Mapping) else ({"label": label} if label != tname else {}),
+                    }
                     handle.append_event("tool", label[:1000], {"raw_type": etype})
                     return
                 if etype == "user":
+                    _flush_pending_deltas_to_trace()
+                    _push_trace(dict(event))
+                    await _flush_trace()
                     msg = event.get("message")
                     blocks = msg.get("content") if isinstance(msg, Mapping) else None
                     if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
@@ -3009,6 +3219,8 @@ class LiveWorkerPool:
                             handle.append_event("tool", res_text[:1000], {"raw_type": "tool_result", **meta})
                     return
                 if etype == "assistant":
+                    delta_text_chunks.clear()
+                    delta_thinking_chunks.clear()
                     msg = event.get("message")
                     if isinstance(msg, Mapping):
                         parts = []
@@ -3044,6 +3256,8 @@ class LiveWorkerPool:
                                 ev_kind = "tool"
                                 tuid = str(b.get("id") or "")
                                 tname = str(b.get("name") or "tool")
+                                if tuid:
+                                    pending_tool_starts.pop(tuid, None)
                                 parts.append(tname)
                                 if not tuid or tuid not in tool_starts_announced:
                                     if tuid:
@@ -3057,11 +3271,18 @@ class LiveWorkerPool:
                                         meta={"tool_use_id": tuid, "name": tname, "label": tname},
                                     )
                                     await _sink_notify("on_tool_start", tuid, tname, tname)
+                                    await _maybe_record_tool_activity(tname, tname)
                         text = "\n".join(parts)
+                    _push_trace(dict(event))
+                    await _flush_trace()
                     # Reset per-segment streaming trackers for multi-tool turns.
                     streamed_text = False
                     streamed_thinking = False
                 elif etype == "result":
+                    saw_result_event = True
+                    _flush_pending_deltas_to_trace()
+                    _push_trace(dict(event))
+                    await _flush_trace(force=True)
                     ev_kind = "error" if event.get("is_error") else "done"
                     text = str(event.get("result") or "")
                     self._publish_delta(
@@ -3077,6 +3298,21 @@ class LiveWorkerPool:
                     tuid = str(event.get("id") or "")
                     tname = str(event.get("name") or "tool")
                     text = tname
+                    if tuid:
+                        pending_tool_starts.pop(tuid, None)
+                    _flush_pending_deltas_to_trace()
+                    _push_trace({
+                        "type": "assistant",
+                        "message": {
+                            "content": [{
+                                "type": "tool_use",
+                                "id": tuid,
+                                "name": tname,
+                                "input": dict(event.get("input")) if isinstance(event.get("input"), Mapping) else {},
+                            }],
+                        },
+                    })
+                    await _flush_trace()
                     if not tuid or tuid not in tool_starts_announced:
                         if tuid:
                             tool_starts_announced.add(tuid)
@@ -3089,11 +3325,25 @@ class LiveWorkerPool:
                             meta={"tool_use_id": tuid, "name": tname, "label": tname},
                         )
                         await _sink_notify("on_tool_start", tuid, tname, tname)
+                        await _maybe_record_tool_activity(tname, tname)
                 elif etype == "tool_result":
                     ev_kind = "tool"
                     text = str(event.get("content") or event.get("result") or "")
                     tuid = str(event.get("tool_use_id") or "")
                     is_err = bool(event.get("is_error", False))
+                    _flush_pending_deltas_to_trace()
+                    _push_trace({
+                        "type": "user",
+                        "message": {
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": tuid,
+                                "content": text,
+                                "is_error": is_err,
+                            }],
+                        },
+                    })
+                    await _flush_trace()
                     self._publish_delta(
                         task_id=delta_task_id,
                         dispatch_id=handle.dispatch_id,
@@ -3106,6 +3356,8 @@ class LiveWorkerPool:
                 elif etype == "error":
                     ev_kind = "error"
                     text = str(event.get("message") or "")
+                    _push_trace(dict(event))
+                    await _flush_trace()
                     self._publish_delta(
                         task_id=delta_task_id,
                         dispatch_id=handle.dispatch_id,
@@ -3120,6 +3372,16 @@ class LiveWorkerPool:
                 result = await handle.session.run_turn(current_prompt, _on_event)
             except asyncio.CancelledError:
                 if llm_record_id is not None:
+                    _flush_pending_deltas_to_trace()
+                    if not saw_result_event:
+                        _push_trace({
+                            "type": "result",
+                            "subtype": "error",
+                            "is_error": True,
+                            "num_turns": 1,
+                            "result": "cancelled",
+                        })
+                    await _flush_trace(force=True)
                     with contextlib.suppress(Exception):
                         await db_llm_records.finish_record(
                             llm_record_id,
@@ -3131,6 +3393,19 @@ class LiveWorkerPool:
             except Exception as exc:
                 logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
                 result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
+
+            if llm_record_id is not None:
+                _flush_pending_deltas_to_trace()
+                if not saw_result_event:
+                    is_err_res = bool(result.outcome == "failed" or result.interrupted)
+                    _push_trace({
+                        "type": "result",
+                        "subtype": "error" if is_err_res else "success",
+                        "is_error": is_err_res,
+                        "num_turns": 1,
+                        "result": result.summary or result.error or "",
+                    })
+                await _flush_trace(force=True)
 
             wall_turn_ms = max(0, int((self._clock() - turn_started_mono) * 1000))
             turn_duration_ms = int(result.duration_ms) if int(result.duration_ms or 0) > 0 else wall_turn_ms
@@ -3306,7 +3581,7 @@ class LiveWorkerPool:
                 elif handle.role_kind == "work" and result.outcome == "succeeded" and not result.interrupted:
                     self._maybe_schedule_async_review(handle.task_id, handle.dispatch_id, turn_count=new_turn_count)
 
-            if updated_row is not None and updated_row.get("specialist_id"):
+            if handle.specialist_id and updated_row is not None and updated_row.get("specialist_id"):
                 try:
                     await self._maybe_enqueue_specialist_distill(
                         updated_row,
@@ -3341,6 +3616,11 @@ class LiveWorkerPool:
                             "failure_cause": auth_failure.cause.value if auth_failure is not None else "login",
                         },
                     )
+                    await self._append_task_progress(
+                        handle.task_id,
+                        now=f"Worker @{handle.seat_key} offline (auth unavailable)",
+                        risks=first_err,
+                    )
                 elif next_state == "failed":
                     err_text = (result.error or result.summary or "worker turn failed").strip()
                     first_err = err_text.splitlines()[0][:350]
@@ -3353,6 +3633,11 @@ class LiveWorkerPool:
                         detail=err_text if len(err_text) > 350 else None,
                         metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key},
                     )
+                    await self._append_task_progress(
+                        handle.task_id,
+                        now=f"Worker @{handle.seat_key} failed",
+                        risks=first_err,
+                    )
                 elif not result.interrupted:
                     done_text = (result.summary or "").strip()
                     first_done = done_text.splitlines()[0][:350] if done_text else "completed"
@@ -3364,6 +3649,11 @@ class LiveWorkerPool:
                         summary=f"Worker @{handle.seat_key} finished: {first_done}"[:500],
                         detail=done_text if len(done_text) > 350 else None,
                         metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key},
+                    )
+                    await self._append_task_progress(
+                        handle.task_id,
+                        done=f"@{handle.seat_key}: {first_done}",
+                        now="Coordinator reviewing worker result",
                     )
 
             if auth_offline:
@@ -4065,6 +4355,26 @@ class LiveWorkerPool:
                 result_extra["async_review_triggered"] = True
 
         self._publish_state(updated or row)
+        from ..db import activity as db_activity
+
+        done_line = (summary or "").strip().splitlines()[0][:350] if (summary or "").strip() else outcome
+        verdict_suffix = f" ({result_extra['review_verdict']})" if result_extra.get("review_verdict") else ""
+        is_failed = outcome == "failed" or result_extra.get("review_verdict") == "changes_requested"
+        await self._record_task_activity(
+            task_id,
+            worker=f"@{seat_key}",
+            kind="error" if outcome == "failed" else "phase",
+            category=db_activity.ActivityCategory.STEP_FAILED if outcome == "failed" else db_activity.ActivityCategory.PROGRESS,
+            summary=f"Worker @{seat_key} reported done{verdict_suffix}: {done_line}"[:500],
+            detail=summary if summary and len(summary) > 350 else None,
+            metadata={"dispatch_id": did, "seat_key": seat_key, "outcome": outcome, **({"verdict": verdict} if verdict else {})},
+        )
+        await self._append_task_progress(
+            task_id,
+            done="" if is_failed else f"@{seat_key}{verdict_suffix}: {done_line}",
+            now=f"@{seat_key} reported {outcome}{verdict_suffix}",
+            risks=done_line if is_failed else "",
+        )
         return {
             "task_id": task_id,
             "dispatch_id": did,
@@ -4192,12 +4502,13 @@ class LiveWorkerPool:
                 await db_room.settle_open_threads_on_complete(task_id)
 
         await db_tasks.update_task_status(task_id, status, result_summary=summary, notify=False)
+        await self._advance_task_phase(task_id, "completed" if status == "completed" else "failed")
         from ..db import activity as db_activity
 
         first_summary = (summary or "").strip().splitlines()[0][:350] if (summary or "").strip() else status
         await self._record_task_activity(
             task_id,
-            worker="coordinator",
+            worker=str(task.get("manager_id") or "coordinator"),
             kind="error" if status == "failed" else "phase",
             category=(
                 db_activity.ActivityCategory.STEP_FAILED
@@ -4206,6 +4517,12 @@ class LiveWorkerPool:
             ),
             summary=(f"Task failed: {first_summary}" if status == "failed" else f"Task finished: {first_summary}")[:500],
             detail=summary if summary and len(summary) > 350 else None,
+        )
+        await self._append_task_progress(
+            task_id,
+            done=first_summary if status == "completed" else "",
+            now="Completed" if status == "completed" else "Failed",
+            risks="" if status == "completed" else first_summary,
         )
         with contextlib.suppress(Exception):
             await db_task_outcomes.record_outcomes(
@@ -4704,6 +5021,7 @@ class LiveWorkerPool:
                     last_idle_at=self._clock(),
                     event_seq=initial_seq,
                     persist_event_cb=self._schedule_persist_event,
+                    launch_settings=getattr(session, "_looper_launch_settings", None),
                 )
                 if before_launch is not None:
                     await before_launch(chat_session_id)
