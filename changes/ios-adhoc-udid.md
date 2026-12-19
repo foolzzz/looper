@@ -1,0 +1,3 @@
+### Added
+
+- **Dedicated iOS UDID (Ad Hoc) release workflow**: Added `.github/workflows/ios-udid-release.yml` (`iOS UDID Release`, hosted `macos-15`, protected `apple-release` environment) separate from `iOS TestFlight Release`, extended `mobile/ios/scripts/asc_provisioning.py` with idempotent App Store Connect UDID device registration and `IOS_APP_ADHOC` profile sync, added `mobile/ios/ExportOptions-AdHoc.plist.template` (`method=release-testing`), extended `mobile/ios/scripts/ship-testflight.sh` with `--channel` and `--install-usb`, and encrypted uploaded Ad Hoc IPA artifacts with AES-256-CBC (PBKDF2).
