@@ -139,14 +139,34 @@ async def build_overview(
     manager_id: str | None = None,
     project_ids: Sequence[str] | None = None,
     managers: Any = None,
+    live_workers: Any = None,
 ) -> dict[str, Any]:
     """The overview, read now; raises when the database cannot be read. With ``manager_id``, the same keys for that
     Manager's tasks, its and its tasks' spend, and its own component only (no schedules)."""
     since = local_midnight()
     raw_planners = task_router.running_planners()
-    runs = sorted(worker_pool.runs() if worker_pool else [], key=lambda r: (r["state"] != "running", r["since"]))
+    live_runs_snapshot = (
+        list(live_workers.active_worker_runs())
+        if live_workers is not None and hasattr(live_workers, "active_worker_runs")
+        else []
+    )
+    runs = sorted(
+        [*(worker_pool.runs() if worker_pool else []), *live_runs_snapshot],
+        key=lambda r: (r["state"] != "running", r["since"]),
+    )
     counted = live_runs.counted()
     live_tasks = {run.task_id for run in counted if run.task_id}
+
+    async def _load_active_employee_tasks() -> list[dict[str, Any]]:
+        from ..db import live_workers as db_live_workers
+
+        try:
+            return await db_live_workers.list_active_employee_tasks(
+                manager_id=None if project_ids is not None else manager_id,
+                project_ids=project_ids,
+            )
+        except (PoolNotInitializedError, Exception):
+            return []
 
     async def _load_status_counts() -> list[dict[str, Any]]:
         try:
@@ -171,13 +191,14 @@ async def build_overview(
         else None
     )
 
-    rows, spend, current_tasks, owners, fleet, schedules = await asyncio.gather(
+    rows, spend, current_tasks, owners, fleet, schedules, employee_tasks = await asyncio.gather(
         _load_status_counts(),
         db_llm_records.spend_since(since, manager_id=manager_id, project_ids=project_ids),
         db_tasks.names_and_projects_of({r["task_id"] for r in runs} | live_tasks),
         db_tasks.manager_of(owner_task_ids) if owner_task_ids is not None else _const(None),
         _fleet_managers(managers) if managers is not None else _const(None),
         schedule_overview(since) if manager_id is None else _const(empty_schedule_overview()),
+        _load_active_employee_tasks(),
     )
 
     names = {row["project_id"]: row["project_name"] for row in rows if row["project_id"] is not None}
@@ -194,6 +215,24 @@ async def build_overview(
          "project_name": names.get(p["project_id"]), "requirement": p["requirement"], "name": p["name"]}
         for p in raw_planners
     ]
+    seen_running = {p["task_id"] for p in planners}
+    for emp in employee_tasks:
+        tid = str(emp["id"])
+        if tid in seen_running:
+            continue
+        pid = emp.get("project_id")
+        req = str(emp.get("requirement") or "")
+        name = db_tasks.task_name(title=emp.get("title"), goal_id=emp.get("goal_id"),
+                                  requirement=req, task_id=tid)
+        planners.append({
+            "agent_id": f"employee-{tid}",
+            "task_id": tid,
+            "project_id": pid,
+            "project_name": names.get(pid),
+            "requirement": req,
+            "name": name,
+        })
+        seen_running.add(tid)
     # A task can move while its Workers run; dispatch-time project IDs are no longer its scope.
     current_projects = {task_id: task["project_id"] for task_id, task in current_tasks.items()}
     runs = [{**r, "project_id": current_projects.get(r["task_id"], r["project_id"])} for r in runs]
@@ -202,7 +241,9 @@ async def build_overview(
         runs = [r for r in runs if current_projects.get(r["task_id"]) in project_ids]
         counted = [run for run in counted if current_projects.get(run.task_id or "") in project_ids]
     elif manager_id is not None and owners is not None:
-        own = {task_id for task_id, owner in owners.items() if owner == manager_id}
+        own = {task_id for task_id, owner in owners.items() if owner == manager_id} | {
+            str(emp["id"]) for emp in employee_tasks
+        }
         planners = [p for p in planners if p["task_id"] in own]
         runs = [r for r in runs if r["task_id"] in own]
         counted = [run for run in counted if run.agent_id == manager_id or run.task_id in own]

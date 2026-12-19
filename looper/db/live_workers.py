@@ -702,3 +702,34 @@ async def list_employee_tasks_for_manager(
     )
     archived = await task_archive.archived_ids(pool=pool)
     return [dict(record) for record in records if str(record["id"]) not in archived]
+
+
+async def list_active_employee_tasks(
+    *,
+    manager_id: str | None = None,
+    project_ids: Sequence[str] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Active (executing/waiting/planning/etc.) employee-mode tasks for overview projections."""
+    from . import tasks as db_tasks
+
+    conn = pool or get_pool()
+    clauses = ["coordinator_mode = 'employee'", "status = ANY($1::text[])"]
+    args: list[Any] = [list(db_tasks.ACTIVE_STATUSES)]
+    if project_ids is not None:
+        args.append(list(project_ids))
+        clauses.append(f"project_id = ANY(${len(args)}::text[])")
+    elif manager_id is not None:
+        args.append(manager_id)
+        clauses.append(f"manager_id = ${len(args)}")
+    where = " AND ".join(clauses)
+    records = await conn.fetch(
+        f"""
+        SELECT id, manager_id, status, title, goal_id, requirement, project_id, coordinator_session_key
+        FROM tasks
+        WHERE {where}
+        ORDER BY updated_at DESC, created_at DESC
+        """,
+        *args,
+    )
+    return [dict(record) for record in records]

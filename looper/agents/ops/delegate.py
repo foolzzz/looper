@@ -362,9 +362,17 @@ async def _run(call: Call) -> dict[str, Any]:
         },
     }
     if routed_task_id is not None:
+        delegated_meta["task_id"] = routed_task_id
         delegated_meta["target_session_key"] = routed_session_key
     if envelope is not None and "reply_route" in envelope.metadata:
         delegated_meta["reply_route"] = envelope.metadata["reply_route"]
+    elif routed_task_id is not None:
+        from ...db.chat import task_thread
+
+        delegated_meta["reply_route"] = {
+            "session_id": task_thread(routed_task_id),
+            "message_id": f"delegated-{collab_id}:reply",
+        }
 
     handoff_envelope = replace(
         MessageEnvelope.create(

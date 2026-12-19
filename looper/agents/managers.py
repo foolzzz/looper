@@ -311,6 +311,17 @@ class ManagerFleet:
                 return agent, token
         return None
 
+    async def stop_coordinator_session(self, manager_id: str, session_key: str, *, via: str = "task_stop") -> bool:
+        """Stop an employee coordinator's in-flight turn and resident process for ``session_key``."""
+        agent = self._agents.get(manager_id) or self._agents.get(DEFAULT_MANAGER_ID)
+        if agent is None:
+            return False
+        try:
+            return await agent.stop_coordinator_session(session_key, via=via)
+        except Exception:
+            logger.warning("Manager %s failed to stop coordinator session %s", agent.agent_id, session_key, exc_info=True)
+            return False
+
     async def stop_chat(self, channel_id: str, chat_id: str, *, via: str,
                         sender_id: str | None = None, exclude_operator_sessions: bool = False) -> ChatStopSummary:
         """Stop this bot/chat's live turns, including queued turns, in every owning Manager."""

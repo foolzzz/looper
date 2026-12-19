@@ -254,6 +254,16 @@ When coordinating an execution task, prefer direct duplex Live Workers (`looper_
 - All seats share one Task Room and coordinate green-zone contract/type/bug alignment autonomously
   via `@mention` (`looper_room_post`). You (`@lead`) step in only for red-zone decisions,
   3-round ping-pong circuit breaks, or final consensus.
+- **Yield after dispatching**: after calling `looper_worker_start` (or `looper_worker_send`),
+  summarize your dispatch clearly and **end your turn immediately**. Looper automatically wakes
+  your task coordinator session when workers finish, fail, or escalate in the room.
+- **Never poll or schedule inside a turn**: never call runtime-internal `schedule`, timer, or
+  shell `sleep` tools to wait for workers or external state (they block the task session lock,
+  hide progress from the user, and are lost on restart).
+- **Account/auth unavailable workers**: if a worker goes offline with `worker_auth_offline`
+  (account `signed_out`, missing credentials, or exhausted rate limit with no automatic backup),
+  do **not** retry that broken profile—either dispatch a replacement worker on a healthy available
+  profile or proceed with the remaining healthy seats and report the unavailable profile clearly.
 - Optional `@reviewer` seats act as read-only Peer Critics inside the room (not exit gatekeepers).
   Call `looper_task_finish` once `consensus.ready` is true (all working seats idle and no unresolved
   room concerns), or pass `override_consensus=true` after explicitly settling a disagreement.
@@ -995,6 +1005,28 @@ def _chat_record(envelope: MessageEnvelope, message_id: str, *, manager_session:
     return {CHAT_RECORD: chat_record(key, message_id, manager_session=manager_session)}
 
 
+def _coordinator_task_id(envelope: MessageEnvelope, session: Any = None) -> str | None:
+    """Resolve the owning task ID for an employee coordinator turn across metadata, wake payloads, and session key."""
+    tid = envelope.metadata.get("task_id")
+    if isinstance(tid, str) and tid:
+        return tid
+    for nested_key in ("live_worker_wake", "delegated_handoff"):
+        nested = envelope.metadata.get(nested_key)
+        if isinstance(nested, Mapping):
+            ntid = nested.get("task_id")
+            if isinstance(ntid, str) and ntid:
+                return ntid
+    skey = getattr(session, "key", None) or envelope.metadata.get("target_session_key") or ""
+    if isinstance(skey, str) and skey.startswith("task:web:"):
+        return skey.removeprefix("task:web:") or None
+    ctx = envelope.payload.get("channel_context")
+    if isinstance(ctx, Mapping):
+        ctid = ctx.get("task_id")
+        if isinstance(ctid, str) and ctid:
+            return ctid
+    return None
+
+
 def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
     """Keep reply routing in the journaled answer, independent of the channel's in-memory correlation map."""
     paths = [item["path"] for item in envelope.payload.get("attachments") or []
@@ -1007,6 +1039,14 @@ def _reply_route(envelope: MessageEnvelope) -> dict[str, Any]:
             session, client_id = context.get("session_id"), context.get("client_message_id")
             if isinstance(session, str) and session and isinstance(client_id, str) and client_id:
                 return {**attachments, "reply_route": {"session_id": session, "message_id": f"{client_id}:reply"}}
+        explicit_route = envelope.metadata.get("reply_route")
+        if (isinstance(explicit_route, Mapping)
+                and isinstance(explicit_route.get("session_id"), str) and explicit_route["session_id"]
+                and isinstance(explicit_route.get("message_id"), str) and explicit_route["message_id"]):
+            return {**attachments, "reply_route": {
+                "session_id": explicit_route["session_id"],
+                "message_id": explicit_route["message_id"],
+            }}
         return attachments
     if not origin["chat"] or not (origin["channel"] == "telegram" or is_lark(origin["channel"])):
         return attachments
@@ -3119,11 +3159,7 @@ class ManagerAgent:
                 prepared.state, launch, prepared.switch, persona_scope=run.persona_scope),
                                                self._state_generation)
         asked = f"{note}\n\n{prepared.message}" if (note := self.ops.live_note(prepared.turn, prepared.note) if self.ops is not None else prepared.note) else prepared.message
-        coordinator_task_id = envelope.metadata.get("task_id")
-        if not coordinator_task_id:
-            skey = getattr(session, "key", None) or envelope.metadata.get("target_session_key") or ""
-            if isinstance(skey, str) and skey.startswith("task:web:"):
-                coordinator_task_id = skey.removeprefix("task:web:") or None
+        coordinator_task_id = _coordinator_task_id(envelope, session)
         run.recorder = recorder = ClaudeRunRecorder(
             agent_id=self.agent_id,
             task_id=coordinator_task_id,
@@ -3896,7 +3932,22 @@ class ManagerAgent:
         message, context_envelope, ops_turn, note = prepared.message, prepared.envelope, prepared.turn, prepared.note
         retried, launch, run = prepared.retried, prepared.launch, prepared.run
         recorder, command, brief, resuming = run.recorder, run.command, run.brief, run.resuming
-        task_id = context_envelope.metadata.get("task_id")
+        task_id = _coordinator_task_id(context_envelope, session)
+        is_employee_coord = bool(
+            task_id and (
+                self._live_worker_wake(context_envelope) is not None
+                or (isinstance(getattr(session, "key", None), str) and session.key.startswith("task:web:"))
+            )
+        )
+        if is_employee_coord and task_id:
+            wake = self._live_worker_wake(context_envelope)
+            wake_reason = str(wake.get("reason") or "turn") if isinstance(wake, Mapping) else "turn"
+            await self._record_task_activity(
+                task_id,
+                kind="phase",
+                category=db_activity.ActivityCategory.PROGRESS,
+                summary=f"Coordinator started ({wake_reason})",
+            )
         text_parts: list[str] = []
         streamed_partials = False
         streamed_thinking = False
@@ -4226,11 +4277,14 @@ class ManagerAgent:
             await turn_admission.retry_quota_probe(token, recorder, model_output=model_output)
             if admission.probing():
                 self._settle(token)
-            if isinstance(exc, TurnBlocked) and task_id:
-                try:
-                    await db_activity.insert_activity(task_id=task_id, worker=self.agent_id, kind="error", category=db_activity.ActivityCategory.PROGRESS, summary=error)
-                except Exception:
-                    logger.debug("failed to record manager activity", exc_info=True)
+            if task_id:
+                await self._record_task_activity(
+                    task_id,
+                    kind="error",
+                    category=db_activity.ActivityCategory.STEP_FAILED,
+                    summary=f"Coordinator failed: {error}"[:500],
+                    detail=error if len(error) > 500 else None,
+                )
             await self._link_turn_task(recorder, ops_turn)
             if isinstance(exc, manager_shell_sandbox.SandboxRefused):  # told as it is: why the turn did not run
                 raise TurnFailed(exc.reply, exc.error) from None
@@ -4346,16 +4400,15 @@ class ManagerAgent:
                 session.process = None
 
         if task_id:
-            try:
-                await db_activity.insert_activity(
-                    task_id=task_id,
-                    worker=self.agent_id,
-                    kind="text", category=db_activity.ActivityCategory.PROGRESS,
-                    summary=final_text[:500] if final_text else None,
-                    detail=final_text if len(final_text) > 500 else None,
-                )
-            except Exception:
-                logger.debug("failed to record manager activity", exc_info=True)
+            summary_line = final_text.strip().splitlines()[0][:300] if final_text and final_text.strip() else ""
+            await self._record_task_activity(
+                task_id,
+                kind="phase" if is_employee_coord else "text",
+                category=db_activity.ActivityCategory.MESSAGE if (is_employee_coord and summary_line) else db_activity.ActivityCategory.PROGRESS,
+                summary=(f"Coordinator finished: {summary_line}" if (is_employee_coord and summary_line)
+                         else (final_text[:500] if final_text else "Coordinator finished")),
+                detail=final_text if final_text and len(final_text) > 300 else None,
+            )
 
         if over_cap:
             raise OverCap(over_cap)
@@ -4501,6 +4554,83 @@ class ManagerAgent:
             await self._router.changed()
         finally:
             self._current.reset(token)
+
+    async def _record_task_activity(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        category: db_activity.ActivityCategory,
+        summary: str | None = None,
+        detail: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Persist a task activity row and publish a structured SSE event to the broadcaster."""
+        seq: int | None = None
+        try:
+            seq = await db_activity.insert_activity(
+                task_id=task_id,
+                worker=self.agent_id,
+                kind=kind,
+                category=category,
+                summary=summary,
+                detail=detail,
+                metadata=metadata,
+            )
+        except Exception:
+            logger.debug("failed to record manager activity for task %s", task_id, exc_info=True)
+            return None
+        if self._broadcaster is not None and isinstance(seq, int) and seq > 0:
+            published_event: dict[str, Any] = {
+                "kind": kind,
+                "summary": summary,
+                "worker": self.agent_id,
+            }
+            activity_row: dict[str, Any] = {
+                **published_event,
+                "seq": seq,
+                "task_id": task_id,
+                "metadata": metadata,
+                "input_tokens": None,
+                "output_tokens": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if detail is not None:
+                activity_row["detail"] = detail
+            self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
+        return seq
+
+    async def stop_coordinator_session(self, session_key: str, *, via: str = "task_stop") -> bool:
+        """Stop any in-flight coordinator turn and resident process bound to ``session_key`` (``task:web:<task_id>``)."""
+        task_id = session_key.removeprefix("task:web:") if session_key.startswith("task:web:") else None
+        stopped_any = False
+        for tok in list(self._turns.live()):
+            env = tok.envelope
+            if env is None:
+                continue
+            target_key = env.metadata.get("target_session_key")
+            ctx = env.payload.get("channel_context")
+            ctx_sid = ctx.get("session_id") if isinstance(ctx, Mapping) else None
+            env_tid = _coordinator_task_id(env)
+            if target_key == session_key or ctx_sid == session_key or (task_id and env_tid == task_id):
+                res = await self.stop_turn(tok.message_id, via=via)
+                if res in (StopResult.STOPPING, StopResult.ALREADY_STOPPING):
+                    stopped_any = True
+                elif tok.request_stop(via):
+                    if tok.ops_turn is not None and self.ops is not None:
+                        self.ops.stop_turn(tok.ops_turn)
+                    stopped_any = True
+        session = self._sessions.get(session_key)
+        if session is not None:
+            claude = getattr(session, "claude", None)
+            if claude is not None and getattr(claude, "started", False):
+                try:
+                    await claude.stop(kill=True)
+                    stopped_any = True
+                except Exception:
+                    logger.warning("%s: failed to stop coordinator process for %s", self._log, session_key, exc_info=True)
+                session.process = None
+        return stopped_any
 
     async def archive_operator_session(self, key: session_routing.SessionKey) -> None:
         """Stop the process of an archived operator session once its turn lock is free. The session id and the

@@ -491,6 +491,8 @@ def test_wave2_specialists_crud_promote_memory_cas_scope_and_worktree_isolation(
             assert Path(w2["work_dir"]).resolve() != repo.resolve()
 
             # 7. 1-click promote_from_dispatch from ephemeral w2
+            if (h_res := lw._handles.get(w1_resumed["dispatch_id"])) is not None and h_res.turn_task is not None:
+                await h_res.turn_task
             enqueued_jobs.clear()
             promoted = await specialists_domain.run(server, op_promote, {
                 "dispatch_id": w2["dispatch_id"],

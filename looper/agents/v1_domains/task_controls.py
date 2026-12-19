@@ -94,7 +94,8 @@ async def run(server, operation, arguments, principal, headers):
 
         result = await overview.build_overview(task_router=server._task_router, worker_pool=server._worker_pool,
                                                manager=server._manager, supervisor=server._supervisor,
-                                               managers=server._managers)
+                                               managers=server._managers,
+                                               live_workers=getattr(server, "_live_workers", None))
         return _serialize(result)
     try:
         return await projects.edit_requirement(
