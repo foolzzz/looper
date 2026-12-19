@@ -33,11 +33,21 @@ class SQLiteInbox:
     async def open(cls: type[S], path: Path) -> S:
         inbox = cls()
         try:
-            await asyncio.get_running_loop().run_in_executor(inbox._executor, inbox._open, path)
+            await asyncio.get_running_loop().run_in_executor(inbox._executor, inbox._open_and_configure, path)
         except BaseException:
             await inbox.close()
             raise
         return inbox
+
+    def _open_and_configure(self, path: Path) -> None:
+        self._open(path)
+        self._configure_connection()
+
+    def _configure_connection(self) -> None:
+        if db := getattr(self, "_db", None):
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+            db.execute("PRAGMA busy_timeout = 5000")
 
     async def close(self) -> None:
         if self._closed:

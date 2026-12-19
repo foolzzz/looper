@@ -56,6 +56,18 @@ def _delivery(envelope: MessageEnvelope) -> str | None:
     return value if value in ("queue", "steer") else None
 
 
+def is_im_steer_channel(envelope: MessageEnvelope) -> bool:
+    """True for Lark / Telegram user envelopes that support live mid-turn steer delivery."""
+    from .tiers.manager import _message_origin
+
+    channel = _message_origin(envelope)["channel"]
+    return is_lark(channel) or channel == "telegram"
+
+
+def _is_im_steer(envelope: MessageEnvelope) -> bool:
+    return _delivery(envelope) == "steer" and is_im_steer_channel(envelope)
+
+
 def _session_for_token(agent: ManagerAgent, token: TurnToken | None) -> ManagerSession | None:
     if token is not None:
         sessions = getattr(agent, "_sessions", None)
@@ -209,10 +221,13 @@ class MidTurnInputs:
         task.add_done_callback(finished)
 
     def open(self, token: TurnToken, prepared: Prepared, text: str) -> str:
-        accepts = (enabled(self.agent.agent_id) and prepared.turn is not None
-                   and prepared.turn.origin is TurnOrigin.USER
-                   and Capability.MID_TURN_INPUT in prepared.launch.runtime.capabilities
-                   and isinstance(prepared.session.claude, MidTurnInput))
+        accepts = (
+            bool(self.agent.agent_id and str(self.agent.agent_id).strip())
+            and prepared.turn is not None
+            and prepared.turn.origin is TurnOrigin.USER
+            and Capability.MID_TURN_INPUT in prepared.launch.runtime.capabilities
+            and isinstance(prepared.session.claude, MidTurnInput)
+        )
         previous = self._turns.get(token.message_id)
         if previous is not None:  # a failed resume retries inputs already accepted, even after switching off
             previous.prepared, previous.session, previous.accepting = prepared, prepared.session, accepts
@@ -279,8 +294,11 @@ class MidTurnInputs:
             return False
         previous = self._settlers.get(session.key)
         token = session.running_token
-        if previous is None and (not enabled(self.agent.agent_id)
-                                 or token is None or token.message_id not in self._turns):
+        if previous is None and (
+            not (enabled(self.agent.agent_id) or _is_im_steer(envelope))
+            or token is None
+            or token.message_id not in self._turns
+        ):
             return False
 
         async def settle() -> None:
@@ -333,9 +351,13 @@ class MidTurnInputs:
     async def _merge(self, session: ManagerSession, envelope: MessageEnvelope) -> bool:
         current = mode(self.agent.agent_id)
         delivery = _delivery(envelope)
+        im_steer = _is_im_steer(envelope)
         # Decided here, behind the settlement chain, so a message queued behind an unsettled steer keeps its order.
-        if (current is MidTurnMode.OFF or envelope.message_type is not MessageType.USER_MESSAGE
-                or delivery == "queue" or (delivery is None and current is not MidTurnMode.ALL)):
+        if (
+            envelope.message_type is not MessageType.USER_MESSAGE
+            or delivery == "queue"
+            or (not im_steer and (current is MidTurnMode.OFF or (delivery is None and current is not MidTurnMode.ALL)))
+        ):
             return False
         token = session.running_token
         running = self._turns.get(token.message_id) if token is not None else None
@@ -465,8 +487,13 @@ class MidTurnInputs:
             try:
                 async with asyncio.timeout(10):
                     await self.agent._persist_user(envelope, text)
-                    await self.agent._send_status(envelope, "已并入当前回复", phase=True,
-                                                  **({"steer": "merged"} if delivery == "steer" else {}))
+                    await self.agent._send_status(
+                        envelope,
+                        "已并入当前回复",
+                        phase=False,
+                        merged_ack=True,
+                        **({"steer": "merged"} if delivery == "steer" else {}),
+                    )
             except Exception:
                 logger.warning("could not persist/show merged input %s", envelope.message_id, exc_info=True)
             if chat_settings.metrics_enabled():
