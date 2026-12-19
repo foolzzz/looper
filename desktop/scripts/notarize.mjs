@@ -58,6 +58,11 @@ export default async function notarize(context) {
   const zipPath = path.join(tmpDir, `${appName}.zip`);
 
   try {
+    console.log(`Verifying deep code signature of ${appName}.app before notarization...`);
+    execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], {
+      stdio: "inherit",
+    });
+
     console.log(`Packaging ${appName}.app for Apple notarization...`);
     execFileSync("/usr/bin/ditto", ["-c", "-k", "--keepParent", appPath, zipPath], {
       stdio: "inherit",

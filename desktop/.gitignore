@@ -4,3 +4,5 @@ release/
 *.tsbuildinfo
 !build/
 !build/**
+build/runtime-bundle/
+build/.runtime-bundle.staging.*

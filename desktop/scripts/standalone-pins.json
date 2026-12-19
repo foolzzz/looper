@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "arch": "arm64",
+  "python": {
+    "version": "3.11.18",
+    "release": "20261215",
+    "filename": "cpython-3.11.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+    "sha256": "4532afc17efb9c01267f8ff8e691b5cbd7479e5dfa77c8987043c8d6124af2c8"
+  },
+  "postgres": {
+    "version": "17.12.0",
+    "major": 17,
+    "filename": "postgresql-17.12.0-aarch64-apple-darwin.tar.gz",
+    "url": "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-aarch64-apple-darwin.tar.gz",
+    "sha256": "2f752033b208f9a6a12ef64a9ee23bf19149cff160841980db1e221bf7d24809"
+  }
+}

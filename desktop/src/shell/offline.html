@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
-    <title>Looper Offline</title>
+    <title>Looper</title>
     <style>
       :root, :root[data-theme="dark"] {
         --bg: #151518;
@@ -36,7 +36,7 @@
         -webkit-font-smoothing: antialiased;
       }
       .card {
-        width: 460px;
+        width: 500px;
         max-width: 92vw;
         background: var(--card);
         border: 1px solid var(--border);
@@ -45,6 +45,24 @@
       }
       h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
       p { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+      .stage-badge {
+        display: none;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 14px;
+        padding: 8px 12px;
+        border-radius: 8px;
+        background: var(--bg);
+        font-size: 12px;
+        color: var(--fg);
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--accent);
+        flex-shrink: 0;
+      }
       .actions { display: flex; gap: 8px; flex-wrap: wrap; }
       button {
         height: 34px;
@@ -62,6 +80,7 @@
         border-color: var(--accent);
         color: #fff;
       }
+      button:disabled { opacity: 0.55; cursor: default; }
       pre {
         margin-top: 14px;
         padding: 10px;
@@ -71,6 +90,8 @@
         font-size: 11px;
         max-height: 140px;
         overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
         display: none;
       }
     </style>
@@ -78,15 +99,25 @@
   <body>
     <div class="card">
       <h1 id="offline-title">Local Looper Service Is Offline</h1>
+      <div id="stage-badge" class="stage-badge">
+        <span class="dot"></span>
+        <span id="stage-text"></span>
+      </div>
       <p id="offline-desc">
         Looper Desktop could not reach the local server. Start the local service below,
         inspect <code>serve.log</code>, or switch to a remote server in the top bar.
         Auto-retrying every 3 seconds…
       </p>
-      <div class="actions">
+      <div id="actions-offline" class="actions">
         <button id="btn-start" class="primary" type="button">Start Local Looper Service</button>
         <button id="btn-retry" type="button">Retry Now</button>
         <button id="btn-log" type="button">Open serve.log</button>
+        <button id="btn-diag" type="button" style="display: none;">Export Diagnostics…</button>
+        <button id="btn-switch-external" type="button" style="display: none;">Use Existing ~/.looper</button>
+      </div>
+      <div id="actions-choice" class="actions" style="display: none;">
+        <button id="btn-choose-external" class="primary" type="button">Attach to Existing Local Looper</button>
+        <button id="btn-choose-standalone" type="button">Run Isolated Standalone Engine</button>
       </div>
       <pre id="out"></pre>
     </div>
@@ -95,9 +126,17 @@
       const out = document.getElementById("out");
       const titleEl = document.getElementById("offline-title");
       const descEl = document.getElementById("offline-desc");
+      const stageBadge = document.getElementById("stage-badge");
+      const stageText = document.getElementById("stage-text");
+      const actionsOffline = document.getElementById("actions-offline");
+      const actionsChoice = document.getElementById("actions-choice");
       const btnStart = document.getElementById("btn-start");
       const btnRetry = document.getElementById("btn-retry");
       const btnLog = document.getElementById("btn-log");
+      const btnDiag = document.getElementById("btn-diag");
+      const btnSwitchExternal = document.getElementById("btn-switch-external");
+      const btnChooseExternal = document.getElementById("btn-choose-external");
+      const btnChooseStandalone = document.getElementById("btn-choose-standalone");
 
       function resolveInitialLocale() {
         try {
@@ -121,13 +160,103 @@
       }
 
       let currentLocale = resolveInitialLocale();
+      let engineState = null;
+
       function tx(zh, en) {
         return currentLocale === "zh" ? zh : en;
       }
 
-      function applyLocaleStrings() {
+      function stageLabel(stage) {
+        switch (stage) {
+          case "probing_existing": return tx("正在检测本机已有 Looper 服务…", "Checking for existing local Looper…");
+          case "syncing_runtime": return tx("正在同步内嵌运行时…", "Preparing embedded runtime…");
+          case "initializing_pg": return tx("正在初始化内嵌 PostgreSQL 数据库…", "Initializing embedded PostgreSQL…");
+          case "starting_pg": return tx("正在启动内嵌 PostgreSQL…", "Starting embedded PostgreSQL…");
+          case "writing_ops_config": return tx("正在写入独立配置…", "Writing standalone configuration…");
+          case "starting_serve": return tx("正在启动 Looper 后端服务…", "Starting Looper backend…");
+          case "upgrading_serve": return tx("正在热升级 Looper 后端服务…", "Upgrading Looper backend…");
+          case "stopping": return tx("正在停止 Looper 引擎…", "Stopping Looper engine…");
+          default: return "";
+        }
+      }
+
+      function renderView() {
         const isZh = currentLocale === "zh";
         document.documentElement.lang = isZh ? "zh-CN" : "en";
+        const eng = engineState;
+        const bootingStages = new Set([
+          "probing_existing",
+          "syncing_runtime",
+          "initializing_pg",
+          "starting_pg",
+          "writing_ops_config",
+          "starting_serve",
+          "upgrading_serve",
+          "stopping",
+        ]);
+
+        if (eng && eng.available && eng.stage === "awaiting_mode_choice") {
+          document.title = tx("选择 Looper 运行模式", "Choose Looper Engine Mode");
+          titleEl.textContent = tx("检测到本机已有 Looper 环境", "Existing Local Looper Detected");
+          descEl.innerHTML = tx(
+            "检测到 <code>~/.looper</code> 环境。你可以直接接入现有本机服务，或启用内置的独立 Standalone 引擎（数据隔离在 <code>~/Library/Application Support/Looper</code> 并自动避让端口）。",
+            "An existing <code>~/.looper</code> setup was detected. You can attach directly to your existing local service, or launch the embedded Standalone engine with isolated data under <code>~/Library/Application Support/Looper</code>.",
+          );
+          stageBadge.style.display = "none";
+          actionsOffline.style.display = "none";
+          actionsChoice.style.display = "flex";
+          btnChooseExternal.textContent = tx("接入现有本机服务", "Attach to Existing Local Looper");
+          btnChooseStandalone.textContent = tx("启用独立 Standalone 引擎", "Run Isolated Standalone Engine");
+          return;
+        }
+
+        actionsChoice.style.display = "none";
+        actionsOffline.style.display = "flex";
+
+        if (eng && eng.available && bootingStages.has(eng.stage)) {
+          document.title = tx("正在启动 Looper 引擎", "Starting Looper Engine");
+          titleEl.textContent = tx("正在启动内嵌 Looper 引擎", "Starting Embedded Looper Engine");
+          descEl.textContent = tx(
+            "首次启动会自动初始化内嵌 PostgreSQL 数据库与 Looper 后端，完成后将自动免密进入工作台。",
+            "First launch initializes the embedded PostgreSQL database and Looper backend automatically, then signs you in.",
+          );
+          stageBadge.style.display = "flex";
+          stageText.textContent = stageLabel(eng.stage) || eng.stageMessage || "";
+          btnStart.style.display = "none";
+          btnRetry.style.display = "none";
+          btnLog.style.display = "inline-block";
+          btnDiag.style.display = "none";
+          btnSwitchExternal.style.display = "none";
+          return;
+        }
+
+        stageBadge.style.display = "none";
+        btnStart.style.display = "inline-block";
+        btnRetry.style.display = "inline-block";
+
+        if (eng && eng.available && eng.mode === "standalone") {
+          document.title = tx("Looper 引擎未运行", "Looper Engine Stopped");
+          titleEl.textContent =
+            eng.stage === "failed"
+              ? tx("内嵌 Looper 引擎启动失败", "Embedded Looper Engine Failed to Start")
+              : tx("内嵌 Looper 引擎已停止", "Embedded Looper Engine Is Stopped");
+          descEl.textContent =
+            eng.lastError && eng.lastError.message
+              ? eng.lastError.message
+              : tx(
+                  "你可以重新启动内嵌 Looper 引擎、查看日志，或导出脱敏诊断包排查问题。",
+                  "You can restart the embedded Looper engine, inspect logs, or export sanitized diagnostics.",
+                );
+          btnStart.textContent = tx("启动内嵌 Looper 引擎", "Start Embedded Engine");
+          btnRetry.textContent = tx("立即重试", "Retry Now");
+          btnLog.textContent = tx("打开 serve.log", "Open serve.log");
+          btnDiag.style.display = "inline-block";
+          btnDiag.textContent = tx("导出诊断包…", "Export Diagnostics…");
+          btnSwitchExternal.style.display = "inline-block";
+          btnSwitchExternal.textContent = tx("切换为外部 ~/.looper", "Use Existing ~/.looper");
+          return;
+        }
+
         document.title = tx("Looper 已离线", "Looper Offline");
         titleEl.textContent = tx("本地 Looper 服务已离线", "Local Looper Service Is Offline");
         descEl.innerHTML = tx(
@@ -137,6 +266,8 @@
         btnStart.textContent = tx("启动本地 Looper 服务", "Start Local Looper Service");
         btnRetry.textContent = tx("立即重试", "Retry Now");
         btnLog.textContent = tx("打开 serve.log", "Open serve.log");
+        btnDiag.style.display = "none";
+        btnSwitchExternal.style.display = "none";
       }
 
       function applyState(s) {
@@ -146,11 +277,14 @@
         }
         if (s.locale === "zh" || s.locale === "en") {
           currentLocale = s.locale;
-          applyLocaleStrings();
         }
+        if ("standaloneEngine" in s) {
+          engineState = s.standaloneEngine || null;
+        }
+        renderView();
       }
 
-      applyLocaleStrings();
+      renderView();
       if (api) {
         api.getState().then(applyState).catch(() => {});
         api.onStateChanged(applyState);
@@ -159,13 +293,21 @@
         const detail = event && event.detail;
         if (detail && (detail.locale === "zh" || detail.locale === "en")) {
           currentLocale = detail.locale;
-          applyLocaleStrings();
+          renderView();
         }
       });
 
       btnStart.addEventListener("click", async () => {
         if (!api) return;
         out.style.display = "block";
+        if (engineState && engineState.available && engineState.mode === "standalone") {
+          out.textContent = tx("正在启动内嵌 Looper 引擎…", "Starting embedded Looper engine…");
+          const res = await api.restartStandaloneEngine();
+          out.textContent = res.ok
+            ? tx("引擎已启动，正在连接…", "Engine started. Connecting…")
+            : (res.error || tx("启动引擎失败", "Failed to start engine"));
+          return;
+        }
         out.textContent = tx("正在启动本地 Looper 服务…", "Starting local looper service…");
         const res = await api.startLocalService();
         out.textContent = res.ok
@@ -177,6 +319,31 @@
       });
       btnRetry.addEventListener("click", () => api && api.retryLocalAttach());
       btnLog.addEventListener("click", () => api && api.openServeLog());
+      btnDiag.addEventListener("click", async () => {
+        if (!api) return;
+        out.style.display = "block";
+        out.textContent = tx("正在导出诊断包…", "Exporting diagnostics…");
+        const res = await api.exportStandaloneDiagnostics();
+        out.textContent = res.ok
+          ? tx("诊断包已导出：" + (res.path || ""), "Diagnostics exported: " + (res.path || ""))
+          : (res.error || tx("导出失败", "Export failed"));
+      });
+      btnSwitchExternal.addEventListener("click", async () => {
+        if (!api) return;
+        await api.chooseStandaloneMode("external_local");
+      });
+      btnChooseExternal.addEventListener("click", async () => {
+        if (!api) return;
+        btnChooseExternal.disabled = true;
+        btnChooseStandalone.disabled = true;
+        await api.chooseStandaloneMode("external_local");
+      });
+      btnChooseStandalone.addEventListener("click", async () => {
+        if (!api) return;
+        btnChooseExternal.disabled = true;
+        btnChooseStandalone.disabled = true;
+        await api.chooseStandaloneMode("standalone");
+      });
     </script>
   </body>
 </html>

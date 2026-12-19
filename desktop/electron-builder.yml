@@ -10,6 +10,7 @@ protocols:
   - name: Looper Pairing
     schemes:
       - looper
+afterPack: scripts/sign-standalone-runtime.mjs
 afterSign: scripts/notarize.mjs
 mac:
   category: public.app-category.developer-tools

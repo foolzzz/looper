@@ -1,0 +1,6 @@
+extends: ./electron-builder.yml
+extraResources:
+  - from: build/runtime-bundle
+    to: runtime-bundle
+    filter:
+      - "**/*"
