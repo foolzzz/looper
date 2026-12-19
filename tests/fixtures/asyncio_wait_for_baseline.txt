@@ -17,7 +17,6 @@ looper/agents/channels/lark.py	LarkChannelAdapter._card_action	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._catch_up	0	stop-or-cancel-path
 looper/agents/channels/lark.py	LarkChannelAdapter.read_quote	0	plain-timeout
 looper/agents/channels/lark.py	LarkChannelAdapter._collect	0	plain-timeout
-looper/agents/channels/lark.py	LarkChannelAdapter._sender_name	0	plain-timeout
 looper/agents/channels/lark_bot.py	BotTransport.get_message	0	plain-timeout
 looper/agents/channels/lark_bot.py	BotTransport.get_message	1	plain-timeout
 looper/agents/channels/lark_stream.py	stream_events.answer_card	0	stop-or-cancel-path

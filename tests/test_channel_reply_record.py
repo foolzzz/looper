@@ -196,7 +196,12 @@ def test_lark_stores_an_answer_after_sending_it_and_a_refused_or_lost_one_as_not
         _answer(LARK, "third", corr="c-before-a-restart", record={"session_id": "lark:oc_dm",
                                                                     "message_id": "m3:reply"})],
         saved, 3)
-    assert [(r["session_id"], r["channel"], r["delivery_failure"]) for r in saved.rows] == [
+    by_id = {r["message_id"]: r for r in saved.rows}
+    assert [(by_id[mid]["session_id"], by_id[mid]["channel"], by_id[mid]["delivery_failure"])
+            for mid in ("m1:reply", "m2:reply", "m3:reply")] == [
         ("lark:oc_dm", "lark", None), ("lark:oc_gone", "lark", DeliveryFailure.SEND_FAILED),
         ("lark:oc_dm", "lark", DeliveryFailure.NO_CHAT)]
-    assert "lark-cli exited" in saved.rows[1]["delivery_error"]
+    # Same-chat FIFO is preserved (m1:reply before m3:reply in oc_dm) even with per-chat concurrency.
+    ids_in_order = [r["message_id"] for r in saved.rows]
+    assert ids_in_order.index("m1:reply") < ids_in_order.index("m3:reply")
+    assert "lark-cli exited" in by_id["m2:reply"]["delivery_error"]
