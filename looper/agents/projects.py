@@ -1793,6 +1793,12 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
                 execution = await intent_rule_execution.get_execution(conn, task_id=task_id, lock=True)
                 if execution is None or execution["revoke_state"] != "none":
                     raise RequestError(HTTP_409, "the rule task has been revoked")
+        if lw is not None:
+            if hasattr(lw, "cancel_pending_wakes"):
+                lw.cancel_pending_wakes(task_id)
+            if hasattr(lw, "stop_coordinator"):
+                await lw.stop_coordinator(str(task.get("manager_id") or "manager"), coord_key, via="task_start")
+            await lw.stop_workers(task_id=task_id, action="release")
         await db_tasks.update_task_status(task_id, "executing", notify=False)
         await _record_employee_task_activity(task_id, "Task started (employee mode)", live_workers=lw)
         await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="task_start")
@@ -1915,8 +1921,8 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
         if lw is not None:
             if hasattr(lw, "cancel_pending_wakes"):
                 lw.cancel_pending_wakes(task_id)
-            if action == "start_over" and hasattr(lw, "stop_coordinator"):
-                await lw.stop_coordinator(manager_id, coord_key, via="task_start_over")
+            if hasattr(lw, "stop_coordinator"):
+                await lw.stop_coordinator(manager_id, coord_key, via=f"task_{action}")
             await lw.stop_workers(task_id=task_id, action="kill" if action == "start_over" else "release")
         await db_tasks.update_task_status(task_id, "executing", notify=False)
         await _record_employee_task_activity(

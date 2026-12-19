@@ -2688,7 +2688,7 @@ class LiveWorkerPool:
                     new_settings = dc_replace(settings, pool_account=next_acct)
                     new_spec = dc_replace(spec, resume_session_id=None)
                     with contextlib.suppress(Exception):
-                        await handle.session.close()
+                        await handle.session.stop()
                     new_session = await self._build_session(new_spec, settings_override=new_settings)
                     handle.session = new_session
                     handle.session_spec = new_spec
@@ -2739,7 +2739,7 @@ class LiveWorkerPool:
                     try:
                         new_spec = dc_replace(spec, profile_id=next_settings.profile.id, resume_session_id=None)
                         with contextlib.suppress(Exception):
-                            await handle.session.close()
+                            await handle.session.stop()
                         new_session = await self._build_session(new_spec, settings_override=next_settings)
                         handle.session = new_session
                         handle.session_spec = new_spec
@@ -3772,10 +3772,15 @@ class LiveWorkerPool:
                 raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found in task {task_id!r}")
             targets = [row]
         else:
-            targets = await db_live_workers.list_dispatches(
+            targets = list(await db_live_workers.list_dispatches(
                 task_id=task_id,
                 states=("starting", "working", "idle", "stopping"),
-            )
+            ))
+            seen_ids = {str(r["id"]) for r in targets}
+            for h in list(self._handles.values()):
+                if h.task_id == task_id and h.dispatch_id not in seen_ids:
+                    targets.append({"id": h.dispatch_id, "seat_key": h.seat_key, "state": h.state})
+                    seen_ids.add(h.dispatch_id)
 
         stopped: list[dict[str, Any]] = []
         for row in targets:

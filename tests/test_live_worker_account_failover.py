@@ -88,7 +88,7 @@ def test_live_worker_tier1_rotates_to_healthy_pooled_account_and_succeeds():
         bad_session.can_steer = False
         bad_session.session_id = None
         bad_session.runtime_type = "agy"
-        bad_session.close = AsyncMock()
+        bad_session.stop = AsyncMock()
         bad_session.run_turn = AsyncMock(return_value=LiveTurnResult(
             outcome="failed",
             summary="AccountPoolError: pooled Agy credential file is missing for slot unified",
@@ -149,7 +149,7 @@ def test_live_worker_tier1_rotates_to_healthy_pooled_account_and_succeeds():
             await asyncio.sleep(0.05)
 
         fail_mock.assert_awaited_once()
-        bad_session.close.assert_awaited_once()
+        bad_session.stop.assert_awaited_once()
         good_session.run_turn.assert_awaited_once()
         assert handle.state == "idle"
         assert handle.launch_settings.pool_account == good_acct
@@ -191,7 +191,7 @@ def test_live_worker_tier2_falls_back_to_configured_backup_profile():
         bad_session.can_steer = False
         bad_session.session_id = None
         bad_session.runtime_type = "codex"
-        bad_session.close = AsyncMock()
+        bad_session.stop = AsyncMock()
         bad_session.run_turn = AsyncMock(return_value=LiveTurnResult(
             outcome="failed",
             summary="",
@@ -353,5 +353,78 @@ def test_live_worker_tier3_takes_seat_offline_and_instructs_coordinator_when_no_
         assert wakes[0][1] == "worker_auth_offline"
         assert "Do NOT retry this profile" in wakes[0][2]
         assert "replacement worker" in wakes[0][2]
+
+    asyncio.run(_run())
+
+
+def test_restart_and_stop_workers_clean_up_lingering_coordinator_and_in_memory_handles():
+    from looper.agents import projects
+    from looper.agents.message import channel_address
+
+    async def _run():
+        stopper = AsyncMock(return_value=True)
+        lw = LiveWorkerPool()
+        lw.coordinator_stopper = stopper
+        # Simulate an in-memory orphan worker handle whose DB row is already not in active states.
+        orphan_session = MagicMock()
+        orphan_session.stop = AsyncMock()
+        lw._handles["lw-orphan"] = _LiveHandle(
+            dispatch_id="lw-orphan",
+            task_id="task-rst1",
+            project_id="proj-1",
+            manager_id="manager",
+            seat_key="rev_orphan",
+            role_kind="work",
+            role_key="rev_orphan",
+            session=orphan_session,
+            prompt_signature="sig-o",
+            run_id="run-o",
+            work_dir="/tmp/ws",
+            state="working",
+            dispatch_kind="task",
+        )
+        lw._operator_wake_notes["task-rst1"] = ["stale wake"]
+
+        task_row = {
+            "id": "task-rst1",
+            "status": "stopped",
+            "coordinator_mode": "employee",
+            "coordinator_session_key": "task:web:task-rst1",
+            "manager_id": "manager",
+            "work_dir": "/tmp/ws",
+            "title": "Restart test",
+            "requirement": "Check",
+            "run_no": 1,
+        }
+        published = []
+        bus = SimpleNamespace(
+            has_pending_task_start=MagicMock(return_value=False),
+            publish=AsyncMock(side_effect=lambda env: published.append(env)),
+        )
+
+        with (
+            patch("looper.agents.projects.db_tasks.get_task", new=AsyncMock(return_value=task_row)),
+            patch("looper.agents.projects.db_tasks.update_task_status", new=AsyncMock()),
+            patch("looper.agents.live_workers.db_live_workers.list_dispatches", new=AsyncMock(return_value=[])),
+            patch("looper.agents.live_workers.db_live_workers.update_dispatch", new=AsyncMock(return_value={
+                "id": "lw-orphan", "task_id": "task-rst1", "manager_id": "manager", "work_dir": "/tmp/ws",
+                "state": "released", "seat_key": "rev_orphan", "role_kind": "work",
+            })),
+            patch("looper.db.activity.insert_activity", new=AsyncMock(return_value=1)),
+        ):
+            await projects.control_task(
+                "task-rst1",
+                "restart",
+                bus,
+                channel_address("web", "channel-web"),
+                live_workers=lw,
+            )
+
+        stopper.assert_awaited_once_with("manager", "task:web:task-rst1", via="task_restart")
+        orphan_session.stop.assert_awaited_once()
+        assert "lw-orphan" not in lw._handles
+        assert "task-rst1" not in lw._operator_wake_notes
+        assert len(published) == 1
+        assert published[0].metadata["live_worker_wake"]["reason"] == "restart"
 
     asyncio.run(_run())
