@@ -4968,7 +4968,8 @@ class LiveWorkerPool:
         task = await db_live_workers.get_task_coordinator(task_id)
         if task is None or task.get("coordinator_mode") != "employee":
             return False
-        if task.get("status") not in db_tasks.ACTIVE_STATUSES:
+        task_status = task.get("status")
+        if task_status is not None and task_status not in db_tasks.ACTIVE_STATUSES:
             return False
         manager_id = str(task.get("manager_id") or DEFAULT_MANAGER_ID)
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)

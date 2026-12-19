@@ -2100,8 +2100,9 @@ async def _run_agent_system_watched(
                 after_overload=delayed_carry_on if delayed else None,
                 after_resume=after_delayed_resume if delayed else None,
                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
-            if left_running.employee:
-                await wake_left_running_employee_tasks(live_workers, left_running.employee)
+            employee_left = getattr(left_running, "employee", ())
+            if isinstance(employee_left, (list, tuple)) and employee_left:
+                await wake_left_running_employee_tasks(live_workers, employee_left)
             check_starting()
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
                 await note_proven_exit(left_running, overload_exit.streams_paused_seconds)
