@@ -150,8 +150,11 @@ _RUN_KIND_IDS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 
 def run_kind_of(agent_id: str) -> str | None:
     """The kind of a run recorded as ``agent_id`` (``_RUN_KIND_IDS``); None when its id does not say."""
-    return next((kind for kind, exact, prefixes in _RUN_KIND_IDS
-                 if agent_id in exact or agent_id.startswith(prefixes)), None)
+    found = next((kind for kind, exact, prefixes in _RUN_KIND_IDS
+                  if agent_id in exact or agent_id.startswith(prefixes)), None)
+    if found is None and agent_id.startswith("live-lw-"):
+        return "worker"
+    return found
 
 
 def run_kind_case(column: str) -> str:
@@ -159,9 +162,14 @@ def run_kind_case(column: str) -> str:
     def like(prefix: str) -> str:
         return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
+    meta = f"{column.rsplit('.', 1)[0]}.metadata" if "." in column else "metadata"
     whens = []
     for kind, exact, prefixes in _RUN_KIND_IDS:
         tests = [f"{column} = '{value}'" for value in exact] + [f"{column} LIKE '{like(value)}'" for value in prefixes]
+        if kind == "worker":
+            tests.append(f"({column} LIKE 'live-lw-%' AND COALESCE({meta}->>'role_kind', 'work') <> 'review')")
+        elif kind == "reviewer":
+            tests.append(f"({column} LIKE 'live-lw-%' AND {meta}->>'role_kind' = 'review')")
         whens.append(f"WHEN {' OR '.join(tests)} THEN '{kind}'")
     return f"CASE {' '.join(whens)} END"
 
@@ -475,8 +483,8 @@ async def list_events(
 _ROLE_FILTERS = {
     "manager": "(agent_id = 'manager' OR agent_id LIKE 'manager-%')",
     "planner": "agent_id LIKE 'planner-%'",
-    "worker": "agent_id LIKE 'worker-%'",
-    "reviewer": "agent_id LIKE 'reviewer-%'",
+    "worker": "(agent_id LIKE 'worker-%' OR (agent_id LIKE 'live-lw-%' AND COALESCE(metadata->>'role_kind', 'work') <> 'review'))",
+    "reviewer": "(agent_id LIKE 'reviewer-%' OR (agent_id LIKE 'live-lw-%' AND metadata->>'role_kind' = 'review'))",
     "processor": "agent_id LIKE 'processor:%'",
     "task_manager": "agent_id LIKE 'task-manager-%'",
 }
@@ -579,13 +587,30 @@ async def task_run_rows(task_id: str, *, pool: asyncpg.Pool | None = None) -> li
     profile = "COALESCE(metadata->'profile', metadata->'agent')"
     rows = await pool.fetch(
         f"""
-        SELECT id, {_TASK_ROLE} AS role, agent_id, metadata->>'step_id' AS step_id, status, created_at,
+        WITH task_meta AS (
+            SELECT EXISTS (
+                SELECT 1 FROM tasks WHERE id = $1 AND coordinator_mode = 'employee'
+            ) AS is_employee
+        )
+        SELECT id,
+               CASE WHEN (SELECT is_employee FROM task_meta) AND {_TASK_ROLE} IS NULL AND {_ROLE_FILTERS['manager']}
+                    THEN 'planner'
+                    ELSE {_TASK_ROLE}
+               END AS role,
+               agent_id, metadata->>'step_id' AS step_id, status, created_at,
                {profile}->'runtime'->>'type' AS runtime_type, {profile}->'runtime'->>'name' AS runtime_name,
                COALESCE(model, metadata->'model_choice'->>'model', {profile}->>'model') AS model,
                metadata->'model_choice'->>'effort' AS effort,
                {profile}->>'name' AS profile_name, {profile}->>'source' AS profile_source,
-               metadata->'prompt_layers'->'task_role' AS task_role, {RUN_KIND} AS kind, parent_record_id, mode_selection
-        FROM llm_records WHERE task_id = $1 AND {TASK_RUN}
+               metadata->'prompt_layers'->'task_role' AS task_role,
+               CASE WHEN (SELECT is_employee FROM task_meta) AND ({RUN_KIND}) = 'manager'
+                    THEN 'coordinator'
+                    ELSE {RUN_KIND}
+               END AS kind,
+               parent_record_id, mode_selection
+        FROM llm_records
+        WHERE task_id = $1
+          AND ({TASK_RUN} OR ((SELECT is_employee FROM task_meta) AND {_ROLE_FILTERS['manager']}))
         ORDER BY created_at, id
         """,
         task_id,
@@ -607,7 +632,17 @@ async def process_record_runs(task_id: str, *, pool: asyncpg.Pool | None = None)
     """All task runs, with model requests separate from reports and no prompt/event bodies."""
     pool = pool or get_pool()
     rows = await pool.fetch(
-        f"""SELECT id, {_TASK_ROLE} AS role, model,
+        f"""WITH task_meta AS (
+                SELECT EXISTS (
+                    SELECT 1 FROM tasks WHERE id = $1 AND coordinator_mode = 'employee'
+                ) AS is_employee
+            )
+            SELECT id,
+                   CASE WHEN (SELECT is_employee FROM task_meta) AND {_TASK_ROLE} IS NULL AND {_ROLE_FILTERS['manager']}
+                        THEN 'planner'
+                        ELSE {_TASK_ROLE}
+                   END AS role,
+                   model,
             jsonb_build_object('profile',
                 COALESCE(NULLIF(NULLIF(metadata->'profile', 'null'::jsonb), '{{}}'::jsonb), metadata->'agent'),
                 'model_choice', metadata->'model_choice', 'fallback_from', metadata->'fallback_from',
@@ -618,7 +653,10 @@ async def process_record_runs(task_id: str, *, pool: asyncpg.Pool | None = None)
                 jsonb_build_object('model_display', metadata->'model_display') ELSE '{{}}'::jsonb END
             || CASE WHEN metadata ? 'routed_model' THEN
                 jsonb_build_object('routed_model', metadata->'routed_model') ELSE '{{}}'::jsonb END AS metadata
-            FROM llm_records WHERE task_id = $1 AND {TASK_RUN} ORDER BY created_at, id""", task_id)
+            FROM llm_records
+            WHERE task_id = $1
+              AND ({TASK_RUN} OR ((SELECT is_employee FROM task_meta) AND {_ROLE_FILTERS['manager']}))
+            ORDER BY created_at, id""", task_id)
     return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in rows]
 
 
@@ -774,10 +812,14 @@ async def task_costs(
     )
     # An unused/off project keeps its existing response shape. Historical
     # explorer spend remains visible if an operator later disables the project.
+    task_meta = await pool.fetch(
+        "SELECT t.id, t.coordinator_mode, p.subagents FROM tasks t "
+        "LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ANY($1::text[])",
+        task_ids,
+    )
     explorer_tasks = {row["task_id"] for row in rows if row["role"] == "explorer"}
-    explorer_tasks.update(row["id"] for row in await pool.fetch(
-        "SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id "
-        "WHERE t.id=ANY($1::text[]) AND p.subagents='on'", task_ids))
+    explorer_tasks.update(row["id"] for row in task_meta if row["subagents"] == "on")
+    employee_tasks = {row["id"] for row in task_meta if row["coordinator_mode"] == "employee"}
     # Consult is a key only for a task that has consult rows, not for every task.
     consult_tasks = {row["task_id"] for row in rows if row["role"] == "consult"}
     task_manager_tasks = {row["task_id"] for row in rows if row["role"] == "task_manager"}
@@ -793,14 +835,16 @@ async def task_costs(
     }
     for row in rows:
         cost = costs[row["task_id"]]
-        manager = row["role"] == "manager"
+        is_employee_coord = row["role"] == "manager" and row["task_id"] in employee_tasks
+        manager = row["role"] == "manager" and not is_employee_coord
+        effective_role = "planner" if is_employee_coord else row["role"]
         if not manager:
             for key in ("runs", "running", "unpriced_runs", "equivalent_runs", "provider_price_runs"):
                 cost[key] += row[key]
             cost["cost_usd"] += row["cost_usd"] or Decimal(0)
             for models in row["unknown_models"] or ():
                 cost["unknown_models"].update(json.loads(models) if isinstance(models, str) else models)
-            role = cost["by_role"][row["role"]]
+            role = cost["by_role"][effective_role]
             role["cost_usd"] += row["cost_usd"] or Decimal(0)
             role["runs"] += row["runs"]
         models = cost["manager_by_model" if manager else "by_model"]
@@ -850,7 +894,7 @@ async def role_runs(task_id: str, *, pool: asyncpg.Pool | None = None) -> list[d
 
 
 # ``_SPEND_ROLE`` and ``EQUIVALENT`` of the runs ``r`` of a query that joins their tasks ``t``.
-_RUN_SPEND_ROLE = _SPEND_ROLE.replace("agent_id", "r.agent_id")
+_RUN_SPEND_ROLE = _SPEND_ROLE.replace("agent_id", "r.agent_id").replace("metadata", "r.metadata")
 _RUN_EQUIVALENT = EQUIVALENT.replace("metadata", "r.metadata")
 # The runs started in [$1, $2) (a NULL bound is none). With $3, only the runs of project $3's tasks that make up
 # their cost, room consults included, the same way ``task_costs`` counts them. A null project does not filter by

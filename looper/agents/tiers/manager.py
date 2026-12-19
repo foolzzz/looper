@@ -3175,6 +3175,12 @@ class ManagerAgent:
         try:
             await token.keep("recorder_start", recorder.start(), 10)
             await token.step("recorder_annotate", manager_budget.annotate(session, recorder))
+            if coordinator_task_id and (
+                self._live_worker_wake(envelope) is not None
+                or self._delegated_handoff(envelope) is not None
+                or (isinstance(getattr(session, "key", None), str) and session.key.startswith("task:web:"))
+            ):
+                await token.step("recorder_annotate", recorder.annotate({"coordinator_mode": "employee"}))
             if session.scope is not None:
                 scope = session.scope
                 await token.step("recorder_annotate", recorder.annotate({
@@ -3933,13 +3939,23 @@ class ManagerAgent:
         retried, launch, run = prepared.retried, prepared.launch, prepared.run
         recorder, command, brief, resuming = run.recorder, run.command, run.brief, run.resuming
         task_id = _coordinator_task_id(context_envelope, session)
-        is_employee_coord = bool(
+        known_employee_coord = bool(
             task_id and (
                 self._live_worker_wake(context_envelope) is not None
+                or self._delegated_handoff(context_envelope) is not None
                 or (isinstance(getattr(session, "key", None), str) and session.key.startswith("task:web:"))
             )
         )
+        is_employee_coord = known_employee_coord
+        if task_id and not is_employee_coord:
+            is_employee_coord = await self._is_employee_coordinator_task(task_id)
         if is_employee_coord and task_id:
+            if not known_employee_coord and recorder.record_id is not None:
+                try:
+                    await recorder.annotate({"coordinator_mode": "employee"})
+                except Exception:
+                    logger.debug("failed to annotate employee coordinator_mode for task %s", task_id, exc_info=True)
+            await self._advance_employee_task_phase(task_id, "coordinating", only_from=("pending",))
             wake = self._live_worker_wake(context_envelope)
             wake_reason = str(wake.get("reason") or "turn") if isinstance(wake, Mapping) else "turn"
             await self._record_task_activity(
@@ -3947,6 +3963,25 @@ class ManagerAgent:
                 kind="phase",
                 category=db_activity.ActivityCategory.PROGRESS,
                 summary=f"Coordinator started ({wake_reason})",
+            )
+        last_coord_tool_at = 0.0
+        last_coord_tool_name = ""
+
+        async def _record_coord_tool(tool_name: str, label: str) -> None:
+            nonlocal last_coord_tool_at, last_coord_tool_name
+            if not (is_employee_coord and task_id):
+                return
+            now_m = time.monotonic()
+            if tool_name == last_coord_tool_name and (now_m - last_coord_tool_at) < 1.5:
+                return
+            last_coord_tool_at = now_m
+            last_coord_tool_name = tool_name
+            await self._record_task_activity(
+                task_id,
+                kind="tool",
+                category=db_activity.ActivityCategory.PROGRESS,
+                summary=(label or tool_name)[:240],
+                metadata={"tool": tool_name},
             )
         text_parts: list[str] = []
         streamed_partials = False
@@ -4089,6 +4124,7 @@ class ManagerAgent:
                             await self._send_tool_start(
                                 context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
                             )
+                        await _record_coord_tool(tool_name, label)
 
             elif event_type == "stream_event":
                 event = payload.get("event")
@@ -4121,6 +4157,7 @@ class ManagerAgent:
                                 await self._send_tool_start(
                                     context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
                                 )
+                            await _record_coord_tool(tool_name, label)
                 elif top_level and isinstance(event, dict) and event.get("type") == "tool_call_start":
                     thinking_announced = False
                     tool_use_id = str(event.get("tool_use_id") or event.get("id") or "")
@@ -4133,6 +4170,7 @@ class ManagerAgent:
                             await self._send_tool_start(
                                 context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
                             )
+                        await _record_coord_tool(tool_name, label)
 
             elif event_type == "assistant":
                 msg = payload.get("message")
@@ -4167,6 +4205,7 @@ class ManagerAgent:
                                     await self._send_tool_start(
                                         context_envelope, tool_use_id=tool_use_id, name=tool_name, label=label
                                     )
+                                await _record_coord_tool(tool_name, label)
                             await show(
                                 label,
                                 phase=True,
@@ -4409,6 +4448,8 @@ class ManagerAgent:
                          else (final_text[:500] if final_text else "Coordinator finished")),
                 detail=final_text if final_text and len(final_text) > 300 else None,
             )
+            if is_employee_coord:
+                await self._append_employee_task_progress(task_id, summary_line or "Coordinator turn completed")
 
         if over_cap:
             raise OverCap(over_cap)
@@ -4555,6 +4596,55 @@ class ManagerAgent:
         finally:
             self._current.reset(token)
 
+    async def _is_employee_coordinator_task(self, task_id: str) -> bool:
+        """Return whether ``task_id`` is a Digital Employee coordinated task."""
+        try:
+            row = await db_connection.get_pool().fetchrow(
+                "SELECT coordinator_mode FROM tasks WHERE id = $1", task_id,
+            )
+            return bool(row is not None and row["coordinator_mode"] == "employee")
+        except Exception:
+            logger.debug("failed to inspect coordinator_mode for task %s", task_id, exc_info=True)
+            return False
+
+    async def _advance_employee_task_phase(
+        self,
+        task_id: str,
+        phase: str,
+        *,
+        only_from: tuple[str, ...] = ("pending",),
+    ) -> None:
+        """Advance ``tasks.phase`` for an active employee task when in an expected earlier phase."""
+        try:
+            await db_connection.get_pool().execute(
+                "UPDATE tasks SET phase = $2, updated_at = now() "
+                "WHERE id = $1 AND status NOT IN ('completed', 'failed', 'stopped', 'cancelled') "
+                "AND (phase IS NULL OR phase = '' OR phase = ANY($3::text[]))",
+                task_id, phase, list(only_from),
+            )
+        except Exception:
+            logger.debug("failed to advance employee task phase for %s -> %s", task_id, phase, exc_info=True)
+
+    async def _append_employee_task_progress(self, task_id: str, now_text: str) -> None:
+        """Append a structured progress note to ``task_journal`` while an employee task is still active."""
+        from ...db import journal as db_journal
+        from .planner_protocol import ProgressNote
+
+        try:
+            pool = db_connection.get_pool()
+            status = await pool.fetchval("SELECT status FROM tasks WHERE id = $1", task_id)
+            if status in (None, "completed", "failed", "stopped", "cancelled"):
+                return
+            note = ProgressNote(done="", now=now_text[:500], next="", risks="", estimate="")
+            async with pool.acquire() as conn:
+                await db_journal.insert(
+                    conn,
+                    task_id,
+                    [{"step_id": "", "kind": "progress", "summary": note.to_json()}],
+                )
+        except Exception:
+            logger.debug("failed to append employee task progress for %s", task_id, exc_info=True)
+
     async def _record_task_activity(
         self,
         task_id: str,
@@ -4580,7 +4670,12 @@ class ManagerAgent:
         except Exception:
             logger.debug("failed to record manager activity for task %s", task_id, exc_info=True)
             return None
-        if self._broadcaster is not None and isinstance(seq, int) and seq > 0:
+        broadcaster = self._broadcaster or getattr(
+            getattr(getattr(self.ops, "platform", None), "live_workers", None),
+            "broadcaster",
+            None,
+        )
+        if broadcaster is not None and isinstance(seq, int) and seq > 0:
             published_event: dict[str, Any] = {
                 "kind": kind,
                 "summary": summary,
@@ -4597,7 +4692,7 @@ class ManagerAgent:
             }
             if detail is not None:
                 activity_row["detail"] = detail
-            self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
+            broadcaster.publish(task_id, published_event, activity_row=activity_row)
         return seq
 
     async def stop_coordinator_session(self, session_key: str, *, via: str = "task_stop") -> bool:
