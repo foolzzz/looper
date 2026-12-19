@@ -1131,6 +1131,9 @@ def test_nested_session_roots_resolve_top_level_account_pool_vault(tmp_path: Pat
     runtime_root = tmp_path / "runtime"
     manager_session_root = runtime_root / ".local" / "manager-sessions" / "e758b84f6c37"
     explorer_session_root = runtime_root / ".local" / "explorer-homes" / "exp-001"
+    live_workers_root = runtime_root / ".local" / "live-workers"
+    live_worker_task_root = live_workers_root / "task-abc123"
+    live_worker_seat_root = live_worker_task_root / "lane_neon"
     task_manager_root = runtime_root / "task-managers" / "task-abc123"
 
     # 1. Vault root normalization for every nested session layout and top-level root.
@@ -1139,10 +1142,20 @@ def test_nested_session_roots_resolve_top_level_account_pool_vault(tmp_path: Pat
     assert account_pool.normalize_vault_root(manager_session_root) == runtime_root.absolute()
     assert account_pool.normalize_vault_root(manager_session_root / ".local") == runtime_root.absolute()
     assert account_pool.normalize_vault_root(explorer_session_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(live_workers_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(live_worker_task_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(live_worker_seat_root) == runtime_root.absolute()
     assert account_pool.normalize_vault_root(task_manager_root) == runtime_root.absolute()
 
     expected_vault = runtime_root.absolute() / ".local" / "accounts" / "agy" / "acct_5cb150394bf1"
-    for nested in (manager_session_root, explorer_session_root, task_manager_root):
+    for nested in (
+        manager_session_root,
+        explorer_session_root,
+        live_workers_root,
+        live_worker_task_root,
+        live_worker_seat_root,
+        task_manager_root,
+    ):
         assert account_pool.resolve_account_dir(nested, "agy/acct_5cb150394bf1") == expected_vault
         staged = account_pool.resolve_staging_dir(nested, "claude-code", "acct_5cb150394bf1", "stage1")
         assert staged == runtime_root.absolute() / ".local" / "claude-code" / "pool-staging" / "acct_5cb150394bf1" / "stage1"
@@ -1158,13 +1171,28 @@ def test_nested_session_roots_resolve_top_level_account_pool_vault(tmp_path: Pat
     })
     (agy_vault / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(initial_token, encoding="utf-8")
 
-    # Agy resident command with prompt_file under nested manager-sessions and task-managers roots.
+    # Agy resident command with prompt_file under nested manager-sessions, task-managers, and live-workers roots.
     expected_access_token = "ya29.initial-token"
-    for session_root, label in (
-        (manager_session_root, "manager.group.e758b84f6c37"),
-        (task_manager_root, "task-manager-task-abc123"),
+    for prompt_file, expected_parent, label, expiry in (
+        (
+            manager_session_root / ".local" / "prompts" / "deadbeef.md",
+            manager_session_root,
+            "manager.group.e758b84f6c37",
+            "2026-12-16T05:00:00Z",
+        ),
+        (
+            task_manager_root / ".local" / "prompts" / "deadbeef.md",
+            task_manager_root,
+            "task-manager-task-abc123",
+            "2026-12-16T06:00:00Z",
+        ),
+        (
+            live_worker_seat_root / "prompt.md",
+            live_worker_task_root,
+            "live-task-abc123-lane_neon",
+            "2026-12-16T07:00:00Z",
+        ),
     ):
-        prompt_file = session_root / ".local" / "prompts" / "deadbeef.md"
         prompt_file.parent.mkdir(parents=True, exist_ok=True)
         prompt_file.write_text("# system prompt\n", encoding="utf-8")
 
@@ -1187,14 +1215,14 @@ def test_nested_session_roots_resolve_top_level_account_pool_vault(tmp_path: Pat
         assert json.loads(staged_token.read_text(encoding="utf-8"))["access_token"] == expected_access_token
         assert (home / "antigravity-cli" / account_pool.AGY_UNIFIED_SESSION_FILE).is_file()
         # Session home stays isolated inside the nested session root.
-        assert session_root.absolute() in home.parents
+        assert expected_parent.absolute() in home.parents
 
         # Simulate Agy refreshing the OAuth access token inside the nested session dir and verify CAS write-back.
         next_access_token = f"ya29.refreshed-{label}"
         refreshed_token = json.dumps({
             "access_token": next_access_token,
             "refresh_token": "1//refresh-stable",
-            "expiry": "2026-12-16T05:00:00Z" if "group" in label else "2026-12-16T06:00:00Z",
+            "expiry": expiry,
             "token_type": "Bearer",
         })
         staged_token.write_text(refreshed_token, encoding="utf-8")
