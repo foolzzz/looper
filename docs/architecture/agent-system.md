@@ -1,33 +1,39 @@
 # Agent System Architecture
 
-The Looper agent system is a three-tier multi-agent architecture with a web
-dashboard for task management and real-time monitoring.
+The Looper agent system is a multi-tier Digital Employee and autonomous
+multi-agent collaboration architecture with a real-time Web workbench, macOS
+Desktop workstation (`Looper.app`), native Swift 6 iOS client (`LooperApp`),
+and low-latency IM channels (Lark and Telegram).
 
 ## Tiers
 
 ```
 User / Channels / Webhooks / Connectors (Web, Desktop, iOS, Lark, Telegram, GitHub)
   → [Ingress Gate → Global Message Router (R0–R4 / Unified InboundEvent Bus)]
-  → L1 Front-Desk Executive Secretary (`manager`, single default entry; delegates via `looper_delegate`)
-  → L2 Back-Office Domain Leaders (`manager-<domain>`, M:N decoupled from Projects; owns domain SOUL, Playbooks, EntityWatches)
-  → L3 TaskRouter → Tech Backbone (`PlannerAgent`, inherits Domain Leader Playbooks) ⇄ L4 Principal Architect (`Advisor` / `NoProgressAdvisor`)
-  → L5 Execution & Review Squad (`WorkerPool` / `AgentRoom` / `WaitService` → Agent Runtime)
+  → L1 Front-Desk Executive Secretary (`manager`, single default entry; Cut 1 T+0ms ack; 3-way deterministic `looper_delegate`)
+  → L2 Digital Employee Coordinator (`manager-<domain>` or `manager`, per-task isolated session `task:web:<task_id>`)
+       └── Default `employee` mode (`default_coordinator_mode() == "employee"`):
+           0-extra-turn dispatch into `LiveWorkerPool` (reused duplex Chat/Steer Workers + Global/Project Resident Specialists)
+           ⇄ Autonomous Single Task Room (`room_messages`, natural `@mention` Wake-on-Mention, 3-round circuit breaker,
+             All-Seats Consensus + optional read-only Peer Critic Reviewer)
+  → [Legacy Compatibility — Sunsetted `planner` mode: explicit `workflow` presets / `LOOPER_DEFAULT_COORDINATOR_MODE=planner` harnesses]
+       `TaskRouter` → `PlannerAgent` (`task_plans` / `task_steps` DAG) ⇄ `Advisor` → `WorkerPool`
 ```
 
 > **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 & Phase 2 implemented, including R2 `routing_rules`, unified bot reply attribution / cross-Manager handoff, Settings → Routing simulator, and `manager_metrics.get` `routing` observability; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)). Phase 3 unified `InboundEvent` routing, bidirectional connectors, durable `EntityWatch` state machines, L0–L3 trust graduation, and layered memory tidy-up are specified in [Digital Employee Autonomy Layer RFC (v1)](rfcs/digital-employee-autonomy-v1.zh-CN.md).
 
 ## End-to-End Message & Agent Communication Flow
 
-Looper models its agents as a five-role engineering organization separating **Front Desk** reception (**Executive Secretary**, `manager`, plus `User Gates`), **Domain Leadership** (**Back-Office Domain Leaders**, `manager-<domain>`, M:N decoupled from `Projects`), **Back Office** autonomous delivery (**Tech Backbone** `PlannerAgent`, **Principal Architect** `Advisor` / `NoProgressAdvisor`, and **Execution Squad** `WorkerPool` / `AgentRoom`), and **Async Consumers** (`Dashboard`, `Message stream`, `Memory`, `Intents`, and `Ledger`). Messages traverse six decoupled stages:
+Looper models its agents as a streamlined Digital Employee organization separating **Front Desk** reception (**Executive Secretary**, `manager`, plus `User Gates`), **Digital Employee Coordination** (per-task isolated `task:web:<task_id>` sessions owning domain `SOUL`, `Playbooks`, and `EntityWatches`), **Autonomous Execution & Single Task Room Collaboration** (`LiveWorkerPool`, reused duplex Chat/Steer Workers, Global/Project Resident Specialists, and optional read-only Peer Critic Reviewer), and **Observability & Async Side Consumers** (`RealtimeHub` SSE, 4D Collaboration Metrics, Module Memory Distillation, Vault Memory Drafts, Intents, and Work Ledger). Messages traverse six decoupled stages:
 
-1. **Ingress & Routing**: Web/Desktop SSE (`operator_chat_streams.py`), Mobile/Relay (`mobile_auth.py`, `remote_access.py`), Lark long-connection frames (`lark_stream.py`), and Telegram long polling (`telegram.py`) authenticate callers, apply optional inbound coalescing and `<untrusted>` prompt-injection fences (`untrusted.py`), resolve target Managers (`chat_routing.py` `legacy_bot` or R0–R4 `global_router`), and isolate turns by `SessionKey` (`session_routing.py`: `main`, `operator:web:op-<32hex>`, `client:api:<id>`, `group:<channel>:<chat>[~<fp>]`, `dm:<channel>:<chat>`).
-2. **Front-Desk Secretary & Back-Office Domain Leader Delegation**: `ManagerAgent` persists messages (`chat_messages` / `chat_threads`), serializes turns per session (with optional lane preemption and bounded `MidTurnInputs` steering), and splits into **Branch A** (direct read-only answer streamed back over SSE or `OutboundGateway`), **Branch B1** (single-hop `looper_delegate` handoff from the Front-Desk Secretary `manager` to an enabled Back-Office Domain Leader `manager-<domain>`, persisting a typed `employee_collab_requests` `handoff` row and waking the Domain Leader asynchronously to select across its M:N-decoupled `Projects` without interrogating the operator; the Web chat renders compact collapsible `WorkDelegationCapsule` receipts instead of verbose 10-line configuration dumps), or **Branch B2** (direct transactional task mutations via `looper_task_create`, `looper_task_instruct`, `looper_task_gate_reply`, and `looper_task_control` followed by `MessageBus` wake-ups).
-3. **TaskRouter, Tech Backbone Planner & Principal Architect Advisor**: `TaskRouter` (`tiers/task.py`) prepares task workspaces and spawns a dedicated **Tech Backbone** `PlannerAgent` (`planner-<task_id>`), which inherits matched domain `Playbooks` from the task's owning Domain Leader (`tasks.manager_id`), maintains the `task_plans` / `task_steps` DAG (`work`, `wait`, `gate` steps) under strict JSON contracts (`planner_protocol.py`), consults the **Principal Architect** (`Advisor` / `NoProgressAdvisor`) on critical checkpoints or repeated no-progress loops, and dispatches ready steps to `WorkerPool`.
-4. **Execution, AgentRoom & Subagents**: `WorkerPool` (`tiers/worker.py`) enforces host admission (`host_admission.py`), concurrency slots, and spend holds (`cost_holds.py`), runs Workers and Reviewers in isolated `step_workspaces` across heterogeneous runtimes, and supports structured in-task collaboration via `RoomService` (`room_messages`), read-only session-fork `ConsultService` (`room_consults`), and bounded read-only `explorer` fan-out (`subagents.py` / `agent_spawns`).
-5. **Feedback & Outbound Gateway**: `GateCourier` (`gate_courier.py`) polls `task_user_gate_messages` and posts blocking gate prompts/cards back to the originating chat or task page; `CompletionService` (`completion_service.py`) wakes the originating Manager session (`origin_thread`) via `manager_events` / `COMPLETION_DUE` for a read-only `[COMPLETION]` summary (falling back cleanly to deterministic `CHAT_NOTICE`); all external channel writes pass through `Gateway` rate-limiting/circuit-breaking and durable `Outbox` (`channel_outbox`) with `proactive_deliveries` receipts.
-6. **Async Side Consumers**: `memory_closeout` + `MemoryDraftService` (`memory_candidates`), `IntentRecognitions` + `intent_rule_engine` (`source_events`, `intents`), and `LedgerReconciler` (`ledger_items`) consume persisted PostgreSQL records asynchronously without adding latency to front-desk turns.
+1. **Ingress, Streaming Channels & Routing**: Web/Desktop/iOS clients connect over HTTP/1.1 `Keep-Alive` + `gzip` with unified global SSE multiplexing (`GET /api/v1/events/stream`, `RealtimeHub`, zero active polling when connected) and per-turn chat SSE (`operator_chat_streams.py`); Mobile/Relay (`mobile_auth.py`, `remote_access.py`), Lark long-connection frames (`lark_stream.py`, CardKit v1 native streaming with automatic `SingleCardReply` `PATCH` fallback), and Telegram long polling (`telegram.py`, `concurrent_updates(16)`, `TelegramStreamTracker` live edits + `TelegramTypingTracker`) authenticate callers, apply optional inbound coalescing and `<untrusted>` prompt-injection fences (`untrusted.py`), resolve target Managers (`chat_routing.py` `legacy_bot` or R0–R4 `global_router`), and isolate turns by `SessionKey` (`session_routing.py`: `main`, `operator:web:op-<32hex>`, `task:web:<task_id>`, `client:api:<id>`, `group:<channel>:<chat>[~<fp>]`, `dm:<channel>:<chat>`). Durable channel inboxes (`SQLiteInbox`: `LarkInbox` and `TelegramInbox`) run in `WAL` + `NORMAL` mode.
+2. **Front-Desk Secretary Fast-Path, Live Steer & 3-Way Delegation**: `ManagerAgent` persists messages (`chat_messages` / `chat_threads`), emits Manager Cut 1 `T+0ms` instant ack across `web`, `lark`, `lark_bot`, and `telegram`, uses memory-first 0-DB quick-route guards + `config_revision` snapshot caching, and serializes turns per session with bounded `MidTurnInputs` live `delivery="steer"` across Web, Lark, and Telegram (`merged_ack=True` prevents orphan `⏳` status bubbles on IM channels). Requests split into **Branch A** (direct read-only answer streamed over SSE, CardKit v1, or live Telegram edits), **Branch B1** (single-hop deterministic 3-way `looper_delegate` handoff from the Front-Desk Secretary `manager` to an enabled Digital Employee `manager-<domain>`, persisting an `employee_collab_requests` row and routing to an existing `task:web:<task_id>`, a newly pre-allocated `new_task` `task:web:<task_id>`, or `home` read-only chat, rendered in Web as a compact `WorkDelegationCapsule`), or **Branch B2** (direct transactional task mutations via `looper_task_create`, `looper_task_instruct`, `looper_task_gate_reply`, and `looper_task_control`).
+3. **Digital Employee Coordinator (`employee` Default) & Legacy Pipeline Sunset**: In production (`default_coordinator_mode() == "employee"`), task creation/start, `QuickSquad`, and `kind="agent"` schedules route directly into the owning Digital Employee's per-task isolated session (`task:web:<task_id>`, or `schedule:<schedule_id>` when `continues_schedule_session=True`) with zero extra planning LLM turns—dispatching Workers directly via `looper_worker_start` / `looper_worker_send` and closing via `looper_task_finish`. The legacy `TaskRouter` → `PlannerAgent` → `task_plans`/`task_steps` DAG pipeline (`coordinator_mode = 'planner'`) is sunsetted to backward-compatibility only (explicit `workflow` presets, historical read-only views, and test harnesses pinned via `LOOPER_DEFAULT_COORDINATOR_MODE=planner`); legacy workflow-free `planner` tasks automatically cut over to `employee` on `restart` / `start_over`.
+4. **LiveWorkerPool, Autonomous Single Task Room & Resident Specialists**: `LiveWorkerPool` (`looper/agents/live_workers.py`) enforces `host_admission.py`, concurrency slots, and `cost_holds.py`, and launches reused duplex Chat/Steer seats (`AgyLiveSession` backed by the Option-A blank `WarmAcpPool` with native `_meta.antigravity.systemPrompt.append`, `ClaudeLiveSession`, and `CodexLiveSession` backed by `CodexSharedServerPool`) connected to the shared in-process Streamable HTTP MCP server (`looper/agents/http_mcp.py`, `POST /api/agent/v1/mcp`). All seats share one task-scoped AgentRoom (`room_messages`) with natural `@mention` parsing, concurrency-safe inline Wake-on-Mention (`steered`/`queued`/`woken`/`resumed`/`ignored`), a dual-dimension 3-round ping-pong hard circuit breaker, and All-Seats Consensus (`LiveWorkerPool.consensus_status(task_id)`, `override_consensus`). Reviewer (`live_workers.review_enabled` / `tasks.review_enabled`, default off) acts as an optional read-only Peer Critic in the room rather than a blocking serial exit gate. Global and Project Resident Specialists (`worker_specialists`, `specialist_memories`) attach bounded 4-section module memory (`<= 8,000` chars), support 1-click promotion and Direct Workbench Chat (`target.kind = "live_worker" | "specialist"`, fail-closed `409 Conflict` `worktree_dirty` close guard), and distill learnings asynchronously via RFC 0001 `specialist_memory_distill`.
+5. **Feedback, Zero-Polling SSE & Outbound Gateway**: `GateCourier` (`gate_courier.py`) delivers blocking gate prompts/cards back to the originating chat or task page; `CompletionService` (`completion_service.py`) delivers completion summaries (falling back deterministically to `CHAT_NOTICE`); live updates push over `GET /api/v1/events/stream` (`Broadcaster` + `RealtimeHub` with 30ms token/thought/tool coalescing and zero-PG memory-fed `tasks.activity_stream`); external channel writes run through per-`chat_id` concurrent FIFO outbound workers, `Gateway` rate-limiting/circuit-breaking, durable `Outbox` (`channel_outbox`), and `proactive_deliveries` receipts.
+6. **Observability & Async Side Consumers**: Zero-LLM-cost 4D Collaboration Efficiency Metrics (`looper/db/collab_metrics.py`, `/api/v1/metrics/task_collaboration` and `/api/v1/metrics/collaboration_overview`), `SpecialistMemoryDistillService` (`specialist_memory_distill`), `memory_closeout` + `MemoryDraftService` (`memory_candidates`), `IntentRecognitions` + `intent_rule_engine` (`source_events`, `intents`), and `LedgerReconciler` (`ledger_items`) consume persisted PostgreSQL records asynchronously without adding latency to front-desk turns.
 
-For full sequence/data-flow diagrams, front-desk vs. back-office contracts, per-stage source/table mappings, and the communication primitives cheat sheet, see [Agent Communication Flow (zh-CN)](agent-communication-flow.zh-CN.md).
+For full sequence/data-flow diagrams, front-desk vs. Digital Employee vs. autonomous Task Room contracts, IM streaming parity, per-stage source/table mappings, and the communication primitives cheat sheet, see [Agent Communication Flow (zh-CN)](agent-communication-flow.zh-CN.md).
 
 ## Tier Details
 
@@ -1633,7 +1639,92 @@ markers are set. This guard is a speed bump: the task
 Manager shares the operator's account and can read its token file or call HTTP
 directly. It is not an isolation boundary.
 
+### Digital Employee Coordinator, LiveWorkerPool & Resident Specialists (`looper/agents/live_workers.py`)
+
+Default production task execution runs in `coordinator_mode = "employee"`
+(`live_workers.default_coordinator_mode() == "employee"`, overridable via
+`execution.default_coordinator_mode` or `LOOPER_DEFAULT_COORDINATOR_MODE`;
+design in [Live Employee Coordinator & Workers RFC](rfcs/live-employee-coordinator-and-workers-v0.zh-CN.md)
+and [Autonomous Room Collaboration & Resident Specialists RFC](rfcs/autonomous-room-collaboration-and-resident-specialists-v0.zh-CN.md)):
+
+- **Per-Task Isolated Coordinator Session (`SessionKind.TASK`)**: Every
+  `employee` task owns a dedicated `ManagerSession` keyed as
+  `task:web:<task_id>` (or `schedule:<schedule_id>` for `kind="agent"`
+  schedules with `continues_schedule_session=True`), inheriting the Digital
+  Employee's `SOUL`, `MEMORY`, `Playbooks`, and permissions without blocking
+  its `main` Home Chat or introducing an extra cold-start planning LLM round.
+  The coordinator dispatches and steers seats via `looper_worker_start`,
+  `looper_worker_send`, `looper_worker_list`, `looper_worker_read`,
+  `looper_worker_stop`, `looper_specialist_list`, and closes tasks with
+  `looper_task_finish` (`looper/agents/ops/live_workers.py`); workers report
+  back via `looper_worker_done`.
+- **Reused Duplex Chat/Steer Seats & Prefix-Stable KV Cache**: `LiveWorkerPool`
+  launches seats in duplex streaming Chat mode (`AgyLiveSession` via
+  `WarmAcpPool`, `ClaudeLiveSession` via `ResidentClaude`, and
+  `CodexLiveSession` via `CodexSharedServerPool`), bound to the shared
+  in-process Streamable HTTP MCP server (`looper/agents/http_mcp.py`,
+  `POST /api/agent/v1/mcp`, keeping `looper mcp-server` stdio fallback). Static
+  identity, seat charter, project knowledge, and tool schemas are frozen under
+  a `v=3` `prompt_signature` (injected via native
+  `_meta.antigravity.systemPrompt.append` on ACP `session/new`, omitted on
+  `session/load`), while evolving instructions and room messages append as
+  `<assignment_update>` / delta turns to preserve prefix Prompt Cache hits.
+- **Autonomous Single Task Room `@mention` & All-Seats Consensus**: All seats
+  in a task collaborate inside one task-scoped AgentRoom (`room_messages`,
+  extended by migration `2770` `autonomous_room_and_specialists` with
+  `thread_id`, `round_no`, `delivery_state`, `first_action_at`, `resolved_by`,
+  and `resolved_at`). Natural `@mention` parsing (`@backend`, `@web`, `@all`,
+  `@lead`/`@coordinator`) drives per-seat locked inline Wake-on-Mention
+  (`steered` at 0ms when live-steerable, `queued` when busy without steer,
+  `woken` when `idle`, `resumed` by `provider_session_id` when `released`, or
+  `ignored` with `@lead` escalation). A dual-dimension 3-round ping-pong hard
+  circuit breaker (`delivery_state='circuit_broken'`) halts runaway loops and
+  wakes `@lead`. Task completion enforces All-Seats Consensus
+  (`LiveWorkerPool.consensus_status(task_id)` returning `ready`,
+  `agreed_seats`, `working_seats`, and `open_concerns`; overrideable only by
+  explicit `override_consensus=True` on `looper_task_finish`).
+- **Reviewer as Optional Read-Only Peer Critic**: Controlled by
+  `live_workers.review_enabled` (default `false`) and per-task
+  `tasks.review_enabled` (toggleable at any time via
+  `POST /api/v1/live_workers/set_review`). When enabled in `employee` mode,
+  the Reviewer participates as an equal read-only Peer Critic inside the single
+  Task Room (bidirectional `WORK <-> REVIEW` `question`/`answer` with
+  `cc_planner=True`) rather than a blocking serial exit gate.
+- **4D Collaboration Efficiency Metrics & Global / Project Resident
+  Specialists**: Zero-LLM-cost 4-dimension metrics (Efficiency, Collaboration
+  Health, Cost & Cache Economics, Outcome Quality) are served at
+  `/api/v1/metrics/task_collaboration` and
+  `/api/v1/metrics/collaboration_overview` (`looper/db/collab_metrics.py`).
+  Global (`scope='global'`) and Project (`scope='project'`) Resident
+  Specialists (`worker_specialists`, `specialist_memories`,
+  `specialist_memory_revisions`, `live_worker_events`; `/api/v1/specialists/*`)
+  carry bounded 4-section module memory (`<= 8,000` chars) distilled
+  asynchronously by `SpecialistMemoryDistillService`
+  (`looper/agents/specialist_memory_distill.py`, registered as RFC 0001
+  `specialist_memory_distill` under `Group.MEMORY` with zero-LLM repo-path
+  verification, `protected_tokens` draft demotion, and CAS commit/approval/rollback).
+  Operators can promote task workers in 1 click
+  (`/api/v1/specialists/promote_from_dispatch`) or start Direct Workbench Chat
+  (`operator_chat.send` with `target.kind = "live_worker" | "specialist"`,
+  `delivery="steer"`, `worker-chat:` thread isolation, Task Room audit mirroring
+  `via='operator_direct'`, and fail-closed `409 Conflict` `worktree_dirty`
+  protection on `/api/v1/specialists/direct_chat/close` unless `force=true`).
+- **Legacy Pipeline Sunset**: `projects.control_task()` handles `stop`,
+  `cancel`, `restart`, and `start_over` natively for `employee` tasks (and
+  automatically cuts over legacy workflow-free `planner` tasks to `employee` on
+  `restart` / `start_over` when `default_coordinator_mode() == "employee"` and
+  live workers are wired). Legacy `TaskRouter` / `PlannerAgent` /
+  `task_plans` / `task_steps` remain supported only for explicit `workflow`
+  presets, historical read-only `PipelineTab` inspection, and test harnesses
+  pinned with `LOOPER_DEFAULT_COORDINATOR_MODE=planner`.
+
 ### TaskRouter (`looper/agents/tiers/task.py`)
+
+> **Legacy compatibility (`planner` mode):** In production, tasks default to
+> `coordinator_mode = "employee"` (see above) and bypass `TaskRouter` /
+> `PlannerAgent`. `TaskRouter` remains active for explicit `workflow`-bound
+> tasks, legacy `planner` tasks, and isolated test harnesses configured with
+> `LOOPER_DEFAULT_COORDINATOR_MODE=planner`.
 
 - Every task belongs to exactly one project (`project_id`) and runs in its
   `work_dir`. The directory is the one given
@@ -11122,13 +11213,18 @@ lock, for at most that long.
 ## Message Bus
 
 All inter-agent communication uses typed `MessageEnvelope` over an in-process
-async message bus (`looper/agents/bus.py`). Every message is journaled before
-delivery and marked delivered once consumed. The WorkerPool consumes
-`WORK_ITEM` and `VERIFY_REQUEST` through topic consumers that take delivery.
-On restart the bus replays undelivered messages for the Manager, the TaskRouter
-and channels. It drops messages for Planners and Workers: those exist per task,
-and a resumed task's Planner works out what to run again from its plan in the
-database. The journal is then compacted.
+async message bus (`looper/agents/bus.py`). Non-transient envelopes are written
+to an append-only JSONL journal using leader-follower WAL group-commit batching
+(`append_batch`, with inline uncontended publish) so bursts commit in a single
+`os.write` + `os.fsync` without blocking concurrent publishers; status/progress
+deltas (`STATUS_UPDATE`) are transient and never written to disk. State updates
+(`claim_notice`, `checkpoint_answer`, `mark_consumed`, `reply_parts`) append
+lightweight `_delta` records instead of rewriting the full journal file and are
+folded on replay and bounded periodic/shutdown compaction. The WorkerPool
+consumes `WORK_ITEM` and `VERIFY_REQUEST` through topic consumers that take
+delivery. On restart the bus replays undelivered messages for the Manager, the
+TaskRouter and channels, and drops stale Planner/Worker frames (task recovery
+reads PostgreSQL state). The journal is then compacted.
 
 Key message types:
 
@@ -11154,6 +11250,18 @@ Key message types:
 | `WORKER_INPUT_RESULT` | WorkerPool → Planner | Whether that text was delivered |
 
 ## How a task runs
+
+Default production tasks run in **`employee` mode** (see
+[Digital Employee Coordinator, LiveWorkerPool & Resident Specialists](#digital-employee-coordinator-liveworkerpool--resident-specialists-looperagentslive_workerspy)):
+creating or starting a task (unless bound to an explicit `workflow` preset or
+pinned via `LOOPER_DEFAULT_COORDINATOR_MODE=planner`) immediately marks it
+`executing`, wakes the owning Digital Employee's `task:web:<task_id>` session,
+dispatches reused duplex Chat/Steer seats via `LiveWorkerPool` into a single
+autonomous `@mention` Task Room, and finishes via All-Seats Consensus +
+`looper_task_finish`.
+
+The numbered flow below describes the legacy / explicit-workflow **`planner`
+mode** (`TaskRouter` → `PlannerAgent` → `task_plans`/`task_steps` DAG):
 
 1. The Manager sends `TASK_REQUEST` to the TaskRouter, which records the task
    ready (the dashboard creates one the same way). When a user starts it
@@ -11670,9 +11778,47 @@ the server finishes starting (see
 
 ### Real-Time Updates
 
-- **Activity SSE**: `GET /api/tasks/:id/activity/stream` — server-sent events from Worker subprocess
-- **Task polling**: 2-second interval with auto-stop on terminal status
-- **Chat SSE**: `POST /api/v1/operator_chat/reply_events` (`correlation_id`) and `POST /api/v1/operator_chat/thread_events` (`session_id`, optional `manager`) — real-time replies, autonomous thread messages and task profile-selection events (`task.event` on the task thread); the `answer.final` of a Manager reply carries its `outcome` (`answered`, `failed`, `stopped` or `confirm`; absent reads as `answered`), which the page uses to send queued messages only after `answered`
+- **Unified Global SSE Event Bus (`GET /api/v1/events/stream`)**: Single
+  multiplexed server-sent event stream (`?topics=`, `Last-Event-ID` replay with
+  `resync_required`, 15s heartbeats) broadcasting central `*.changed` mutation
+  invalidation events, `room.message`, `schedule.changed`, and 30ms
+  micro-batched `live_worker.delta` / `live_worker.state` updates. The Web
+  workbench (`RealtimeHub` in `web/src/lib/realtime-hub.ts` +
+  `useRealtimeTopic`), `Looper Desktop` main-process SSE client, and native
+  Swift 6 iOS (`LooperKit` + `LooperApp`) all subscribe to this stream with
+  **zero active polling** while connected (downgrading gracefully to polite
+  fallback polling only when disconnected).
+- **Zero-PG Activity SSE (`tasks.activity_stream`)**: Live task activity
+  streams consume structured payloads directly from `Broadcaster` in memory
+  (zero PostgreSQL re-queries on the hot path), falling back to DB catch-up
+  only on initial connect, `since_seq` replay, or queue overflow.
+- **Chat SSE & Coalescing**: `POST /api/v1/operator_chat/reply_events`
+  (`correlation_id`) and `POST /api/v1/operator_chat/thread_events`
+  (`session_id`, optional `manager`) stream `turn.started`, `answer.thinking`,
+  `agent.tool.start`, `agent.tool`, `answer.delta`, `answer.final`,
+  `task.event`, and `chat.message` with 30ms / 256-char delta coalescing and
+  barrier flushes on tool/phase/final events. `answer.final` carries `outcome`
+  (`answered`, `failed`, `stopped`, or `confirm`), used to drain staged queued
+  messages only after `answered`.
+- **Transport, Hot-Path & Frontend Ergonomics (`v2.15.90`–`v2.15.91`)**:
+  - **HTTP/1.1 Keep-Alive, `gzip` & Wire-Diet**: Persistent connections
+    (`timeout=30, max=200`), automatic `gzip` compression for compressible
+    bodies `> 1024B`, and optional `wire_diet=true` trimming on
+    `operator_chat.messages` paired with on-demand `operator_chat.message_detail`.
+  - **Parallelized Queries & Fast Startup**: `projects.task_detail` and
+    `overview.build_overview` parallelize independent PostgreSQL reads via
+    `asyncio.gather` with a 2s TTL LRU watermark-validated projection cache;
+    startup preloads applied migrations in 1 SQL query (`looper/db/connection.py`)
+    and defers unconfigured optional background loops (`looper/agents/serve.py`).
+  - **Zero-Spinner Web Switching, 60fps Streaming & Workstation Ergonomics**:
+    SWR instant switching + hover/pointerdown/neighbor prefetch in `WorkList`;
+    `requestAnimationFrame` + `isInputPending` streaming with memoized
+    top-level Markdown blocks and `@tanstack/react-virtual` windowing (>40
+    rows); per-key conversation store subscriptions; frame-1 `<16ms` `Cmd+K`;
+    6-session LRU terminal PTY keep-alive + 8ms cooperative draining + WebGL;
+    full keyboard navigation (`Mod+F` in-conversation find, `Mod+/` overlay);
+    presence-aware unread auto-ack; and continuous multi-file Diff with SWR
+    cache and line draft persistence.
 - **Work Manager conversation**: the pinned Manager in `#work/manager` uses
   the default Manager's current `looper-chat-session-id` thread. A Manager-scoped history read must confirm
   ownership before messages are shown, the thread is watched or sending is enabled. A foreign pointer starts
@@ -12607,6 +12753,62 @@ seeded default from before the recommendation was tracked get the current one.
 
 ## Channels
 
+### IM Streaming, Live Mid-Turn Steer & Low-Latency Parity (`v2.15.92`)
+
+Lark Bot (`lark_bot`), Lark CLI (`lark`), and Telegram (`telegram`) share low-latency
+streaming and live-steer foundations aligned with the Web workbench:
+
+- **Manager Cut 1 (`T+0ms` Instant Ack) & Durable WAL Inboxes**:
+  `_is_instant_ack_eligible` (`looper/agents/tiers/manager.py`) emits an
+  immediate `T+0ms` `thinking` status update across `web`, `lark`, `lark_bot`,
+  and `telegram` (excluding slash commands, reply/quote refs, and API clients;
+  `turn_started` remains web-only). `SQLiteInbox`
+  (`looper/agents/channels/sqlite_inbox.py`, backing both `LarkInbox` and
+  `TelegramInbox`) configures `PRAGMA journal_mode = WAL`,
+  `PRAGMA synchronous = NORMAL`, and `PRAGMA busy_timeout = 5000` on its
+  dedicated I/O executor thread.
+- **Live Operator Mid-Turn `delivery="steer"` Without Orphan Bubbles**:
+  When an operator sends a follow-up message in a Lark or Telegram chat with an
+  active in-flight turn (and without `/queue`, `/stop`, or `/new`), the adapter
+  attaches `delivery="steer"`. `MidTurnInputs` (`looper/agents/mid_turn_input.py`)
+  injects it directly into live-steer-capable runtimes and emits a merged-input
+  status carrying `phase=False, merged_ack=True`, which `status_line.py`
+  classifies as `StatusKind.IGNORED` (skipped before regex redaction) so no
+  orphan stuck `⏳` bubble is ever opened on IM channels.
+- **Lark Bot Native CardKit v1 Streaming (`lark_api.py`, `lark_single_card.py`, `lark_bot.py`, `lark.py`)**:
+  - `BotTransport` defaults to `single_card_streaming=True` (`CliTransport`
+    remains `False`), streaming live `thinking_delta` (auto-collapsed once
+    answer text starts), `tool_start` (`🔧 <tool>`), and `answer.delta` onto a
+    native CardKit v1 schema 2.0 streaming card (`streaming_mode=True`, 250ms
+    typewriter cadence, monotonic `sequence`, remote-image neutralization,
+    in-place finalize with clean `>28 KiB` balanced-fence overflow chunking).
+  - On HTTP 400/403/404 or unsupported/permission error codes, `LarkApi` flips
+    a per-client capability flag once and automatically falls back to
+    `SingleCardReply` interactive card `PATCH` mode (1.2s cadence, capped at 18
+    intermediate edits) without dropping the active turn's reply.
+  - Non-blocking ingress moves cold `_sender_name()` lookups outside
+    `_ingress_lock` (with `asyncio.timeout`), fires ack reactions immediately
+    upon admission, moves `observe_chat` / `record_message_route_safe` to
+    tracked background tasks, skips ignored `STATUS_UPDATE` frames before
+    redaction, and replaces the serial outbound loop with per-`chat_id`
+    concurrent FIFO workers (`_OUTBOUND_CHAT_CONCURRENCY = 8`).
+- **Telegram Bot Live Streaming (`telegram_stream.py`, `telegram.py`, `telegram_inbox.py`)**:
+  - `TelegramStreamTracker` streams `thinking_delta`, `tool_start`, and
+    accumulated `answer.delta` previews in place at a ~0.8s `editMessageText`
+    cadence (with `max_edits=None`, `RetryAfter` 429 backoff without losing
+    accumulated text, and Markdown-to-plain-text fallback), finalizing
+    `AGENT_REPLY` in place on the same bubble (`<= 4,096` chars as a single
+    message, or chunk 1 in place plus sequential follow-up chunks `2..N`).
+  - `TelegramTypingTracker` sends `sendChatAction("typing")` immediately upon
+    admission and refreshes every ~4.5s until turn end; admitted Telegram
+    group/supergroup messages also receive a non-blocking `👀` reaction
+    alongside private DMs.
+  - Throughput upgrades include `Application.builder().concurrent_updates(16)`,
+    deduplicated `TelegramInbox` writes skipping update IDs already committed by
+    `PollingRequest`, backgrounded `observe_chat`/`record_message_route_safe`,
+    pre-redact filtering of ignored `STATUS_UPDATE`s, and per-`chat_id`
+    concurrent FIFO outbound workers (`DEFAULT_OUTBOUND_CONCURRENCY = 16`).
+
 The Web channel is always on. Telegram and Lark are built in; `looper serve`
 takes no flags for them. At startup it reads `channel_configs`, which
 Settings → Channels edits, and starts each enabled channel. Bot credentials and
@@ -12795,14 +12997,21 @@ implementation supplies it and is retested.
   naming the field), exported as it is. A direct chat from that sender is the
   user's own turn (`operator_identity`), which operator-only features such as
   the Manager's leads search require; without it only the dashboard is.
-- **One status message per message** (`looper/agents/channels/status_line.py`,
-  Telegram and Lark): the Manager's phases (`STATUS_UPDATE` with `phase`,
-  `activity` `thinking` or `tool` with the `tool`'s name; streamed text is
-  never sent) become one status message, sent at the first phase
-  (「⏳ 处理中：思考中 · 0s」; a tool shows as, say, 「运行命令 (Bash)」 or
-  「读文件 (Read)」, with the seconds so far) and edited in place: only when its
-  text changed, every 3 s for the first 30 s, then with a gap of at least
-  0.8 times the elapsed time at the previous edit (and always at least 3 s).
+- **One status message per message (CLI / fallback path)** (`looper/agents/channels/status_line.py`,
+  Lark CLI and fallback status lines): `StatusLines` classifies `STATUS_UPDATE`
+  events (including `StatusKind.THINKING`, `StatusKind.TOOL_START`, and
+  `StatusKind.IGNORED` for `merged_ack=True`), parameterized with
+  `min_edit_interval` and `max_edits` (default 18 for Lark to stay inside
+  Feishu's 20-edit limit; `None` disables the cap for Telegram). On `BotTransport`
+  Lark Bot and Telegram Bot, live streaming replies now default to CardKit v1 /
+  `SingleCardReply` and `TelegramStreamTracker` respectively (see
+  [IM Streaming, Live Mid-Turn Steer & Low-Latency Parity (`v2.15.92`)](#im-streaming-live-mid-turn-steer--low-latency-parity-v21592));
+  on `CliTransport` and non-streaming fallback paths, phases become one status
+  message sent at the first phase (「⏳ 处理中：思考中 · 0s」; a tool shows as,
+  say, 「运行命令 (Bash)」 or 「读文件 (Read)」, with the seconds so far) and
+  edited in place: only when its text changed, every 3 s for the first 30 s,
+  then with a gap of at least 0.8 times the elapsed time at the previous edit
+  (and always at least 3 s).
   A phase that comes sooner is shown by one trailing edit, using the same
   schedule. There are at most 18 progress edits, covering about 55 minutes
   with frequent phases; the last says 「⏳ 仍在处理（已用时 N 分钟）」 with the
@@ -12811,15 +13020,15 @@ implementation supplies it and is retested.
   The Manager emits the first phase before reading a quoted thread, still
   within its ordered, stoppable, replayable preparation; stopping or
   withdrawing during the read closes the line as 「已停止」.
-  On Lark, a short normal single-bubble answer (`< 15s` since the status message
+  On Lark CLI, a short normal single-bubble answer (`< 15s` since the status message
   opened, fitting within Lark's single-message edit limit, with no cards,
   standalone task progress, or intervening chat messages) replaces the status
   message in place (`--markdown`). Longer turns (`>= 15s`), turns with
   intervening chat messages or standalone task progress, cards, multi-part
-  replies, failed or stopped turns, and failed in-place edits (and all Telegram
-  replies) send the answer as a new message at the bottom of the chat so the
-  user is notified in chronological order, and then edit the status message a
-  last time to 「✅ 完成 · 用时 Ns · 工具 N 次」, 「已停止」, or 「❌ 出错：<reason>」
+  replies, failed or stopped turns, and failed in-place edits send the answer
+  as a new message at the bottom of the chat so the user is notified in
+  chronological order, and then edit the status message a last time to
+  「✅ 完成 · 用时 Ns · 工具 N 次」, 「已停止」, or 「❌ 出错：<reason>」
   when the reply carries an `error` (the Manager's failed turns do); Lark never
   recalls/deletes the status message on normal replies. A failed send or edit is
   logged once and the status message is left alone: it never becomes more
@@ -12846,12 +13055,13 @@ implementation supplies it and is retested.
   --message-id <om_…> --data '{"reaction_type":{"emoji_type":"Get"}}'`, with
   the channel's `--profile`; the app needs the
   `im:message.reactions:write_only` scope) and Telegram's 👀
-  (`set_message_reaction`). The call runs in the background, so the message
-  reaches the Manager without waiting for it. A failed reaction is not
-  retried and never becomes a chat message; the first failure of a run of the
-  channel is logged, naming the missing scope when lark-cli reports one. A
-  rejected sender, a Lark group message that does not @-mention the bot, a
-  Telegram group message and an empty message get no reaction. An admitted
+  (`set_message_reaction`, sent on both private DMs and admitted group/supergroup
+  messages, silently tolerating group permission errors). The call runs in the
+  background, so the message reaches the Manager without waiting for it. A
+  failed reaction is not retried and never becomes a chat message; the first
+  failure of a run of the channel is logged, naming the missing scope when
+  lark-cli reports one. A rejected sender, a Lark group message that does not
+  @-mention the bot, and an empty message get no reaction. An admitted
   unsupported Lark type gets a reply instead, with no reaction or Manager turn
   (unless its chat is silent or its Manager is turned off).
 - **Telegram**: the token is the one saved in Settings → Channels
@@ -13523,55 +13733,53 @@ proxying SSE streams:
   semantic compact tool cards, keyboard-first Gate cards, and `Looper.app`'s
   `Cmd+J` built-in worktree terminal drawer (`UX-4`).
 
-## Platform Evolution, Shipped Milestones (`v2.15.84`), and Wave 2 Architecture
+## Platform Evolution, Shipped Milestones (`v2.15.84` – `v2.15.92`), and RFC Index
 
 ```mermaid
 flowchart LR
-    subgraph SURFACES["Operator & External Surfaces"]
-        WEB["Web Workbench\n(Split Pane, Diff, Files, Preview, Git/PR)"]
-        DESK["Looper Desktop v2 (Wave 2)\n(xterm PTY, Super Quick Ask, Actionable Tray, Pop-out)"]
-        IOS["Native iOS M3/M4 (Wave 2)\n(4-Tab Task, Mode C/Cost Hold Inbox, APNs Actions, Mode M)"]
-        EXT["Channels & Connectors\n(Lark, Telegram, Webhooks, GitHub Issues/PR)"]
+    subgraph SURFACES["Operator & IM Surfaces (Zero-Polling SSE + Live IM Streaming)"]
+        WEB["Web Workbench\n(SWR Zero-Spinner, rAF Block MD, PTY WebGL, Continuous Diff, Cmd+K)"]
+        DESK["Looper Desktop\n(Persistent SSE, Deferred Boot, Pop-out Restore, Specialists)"]
+        IOS["Native Swift 6 iOS\n(LooperKit SSE Parity, Consensus Pills, 4D Scorecard, Specialists)"]
+        IM["IM Channels (v2.15.92)\n(Lark CardKit v1 Streaming, Telegram Live Edit + Typing, Live Steer, WAL Inbox)"]
     end
 
-    subgraph AUTONOMY["Control Plane & Digital Employee Autonomy (Wave 2)"]
-        ROUTE["Ingress Gate & Global Router\n(Phase 1-2 Shipped; Phase 3 InboundEvent Bus Planned)"]
-        DE["Digital Employee Layer (DE-1..DE-4)\n(SOUL, Playbooks, Proactive Governance, Work Ledger,\nEntityWatch + Fingerprint Gate, L0-L3 Trust, Layered Memory)"]
+    subgraph COORD["Front Desk & Digital Employee Coordinator (Default employee Mode)"]
+        ROUTE["Ingress Gate, Global Router (R0-R4) & Cut 1 T+0ms Ack"]
+        SEC["Front-Desk Secretary (manager) -> 3-Way looper_delegate"]
+        DE["Digital Employee Coordinator (task:web:<task_id>)\n(SOUL, Playbooks, EntityWatch, 0-Extra-Turn Dispatch)"]
     end
 
-    subgraph KERNEL["Core Execution & Reliability Kernel (v2.15.84)"]
-        ORCH["Manager -> Planner -> WorkerPool / AgentRoom\n(Quick Squad, task_roles, Full-Role Steer)"]
-        RES["Resilience & Isolation\n(Awake Clock, Rework Resume, No-Progress Guard,\nStorm Breaker, Reliable Alert Queue, Provider Pool, Env Providers)"]
+    subgraph EXEC["Autonomous Execution, Runtime Pools & Observability"]
+        ROOM["LiveWorkerPool + Single Task Room (@mention, 3-Round Circuit Breaker,\nAll-Seats Consensus, Optional Read-Only Peer Critic)"]
+        SPEC["Global / Project Resident Specialists\n(4-Section Module Memory, RFC 0001 specialist_memory_distill, Direct Chat 409 Guard)"]
+        FAST["Ultra-Fast Kernel\n(WarmAcpPool, In-Process HTTP MCP, CodexSharedServerPool,\nHTTP Keep-Alive/gzip, WAL Group-Commit Bus, 3-Layer Worktree & <1ms Trash Rename)"]
     end
 
     SURFACES --> ROUTE
-    ROUTE --> DE
-    DE --> ORCH
-    ORCH --- RES
+    ROUTE --> SEC
+    SEC --> DE
+    DE --> ROOM
+    ROOM <--> SPEC
+    ROOM --- FAST
 ```
 
-### Completed Milestones through `v2.15.84` (Phase E1–E5 & Wave W1–W5)
+### Completed Milestones through `v2.15.92`
 
 | Milestone | Key Capabilities Shipped | Architecture RFC |
 | --- | --- | --- |
 | **Remote Access & Desktop v1** | Direct-First `looper://pair` v1.1, self-signed ECDSA TLS SHA-256 pinning, zero-config Docker + Caddy Relay (`looper/relay/`), and Electron dual-`WebContentsView` `Looper.app` with zero-password local attach and worktree opener. | [looper-remote-access-v0.zh-CN.md](rfcs/looper-remote-access-v0.zh-CN.md), [desktop-client-v0.zh-CN.md](rfcs/desktop-client-v0.zh-CN.md) |
 | **UX-1 – UX-4** | Agents & Multi-Session sidebar navigator + `Cmd+K` palette (`UX-1`), rich composer with inline Profile pill / clipboard attachments / `/` & `@` autocomplete / quote (`UX-2`), built-in Unified/Split Diff + line comments (`UX-3`), compact tool cards, keyboard-first Gate cards, and `Cmd+J` terminal drawer (`UX-4`). | [orca-interaction-ux-v1.zh-CN.md](rfcs/orca-interaction-ux-v1.zh-CN.md) |
-| **Phase E1** | Multi-account Provider Login Pool (`provider_login_pool` migration `2660`), quota observability, quota groups, and two-tier auto-failover. | [provider-account-pool-v0.zh-CN.md](rfcs/provider-account-pool-v0.zh-CN.md), [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md) |
-| **Phase E2** | Event-driven Webhook Gateway (`webhooks_gateway` migration `2680`, pre-auth HMAC-SHA256 `POST /api/webhooks/<id>`, prototype-safe `where` / `pick` / `subject_from` folding, Settings UI) and sidebar `GlobalAttentionPill`. | [phase-e2-webhooks-and-attention-v0.zh-CN.md](rfcs/phase-e2-webhooks-and-attention-v0.zh-CN.md) |
-| **Phase E3** | macOS `CLOCK_UPTIME_RAW` awake-only clock (`awake_clock.py`), Worker rework warm session continuation with automatic cold fallback, zero-gap atomic Keeper socket publish, and `ProcessStormGuard`. | [phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md](rfcs/phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md) |
-| **Phase E4** | Mode A incremental `browser_snapshot` deltas (`delta=true`), Mode C fail-closed dangerous shortcut guard + Web Settings/Work inline `DesktopApprovalBanner` + `Looper.app` `DesktopServiceManager`, and iOS `EndpointHysteresisTracker`. | [phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md](rfcs/phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md) |
-| **Phase E5** | Opt-in declarative worktree lifecycle hooks (`copy_files`, `setup_command`, `teardown_command`, `.looper/workspace.yaml`) and pluggable execution environment providers (`local`, `ssh_devbox`, `recipe`) with write-ahead `workspace_env_instances` ledger (`workspace_env_provider` migration `2690`). | [phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md](rfcs/phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md) |
-| **Wave W1** | Split-pane workbench (`WorkSplitPane`), read-only workspace file explorer (`tasks.files_list` / `tasks.file_read`), local port detection (`tasks.ports_list`), and live web preview with Design Mode element capture (`WorkLivePreview`). | [workbench-split-files-and-design-preview-v0.zh-CN.md](rfcs/workbench-split-files-and-design-preview-v0.zh-CN.md) |
-| **Wave W2** | Message-level session forking (`operator_chat.fork_session`), UI isolated OAuth login flow (`provider_pool.oauth_start` / `oauth_poll`), session-level account pinning, and native CLI session handoff inside the terminal drawer. | [session-fork-oauth-and-cli-handoff-v0.zh-CN.md](rfcs/session-fork-oauth-and-cli-handoff-v0.zh-CN.md) |
-| **Wave W3** | Workbench `Git & PR` closed-loop panel (`tasks.git_status`, `tasks.git_commit_push`, `tasks.pr_status`, `tasks.pr_create`) with explicit-path staging, sensitive-file refusal, CI failure log excerpts, and one-click dispatch back to the task agent. | [workbench-git-pr-ci-loop-v0.zh-CN.md](rfcs/workbench-git-pr-ci-loop-v0.zh-CN.md) |
-| **Wave W4** | Worker deterministic `no_progress_loop` circuit breaker (`no_progress.py`) and PostgreSQL-backed bounded outbound alert retry queue (`outbound_alert_retries` migration `2700`, dedupe, 500-row cap, exponential backoff, recovery superseding). | [no-progress-guard-and-reliable-alerts-v0.zh-CN.md](rfcs/no-progress-guard-and-reliable-alerts-v0.zh-CN.md) |
-| **Wave W5** | Reproducible macOS/iOS brand icon pipeline, Hardened Runtime notarization + DMG/ZIP build + trusted GitHub Release update checker for `Looper.app`, and `ship-testflight.sh` compliance/archive pipeline for `LooperApp`. | [native-clients-release-and-testflight-v0.zh-CN.md](rfcs/native-clients-release-and-testflight-v0.zh-CN.md) |
+| **Phase E1 – E5 & Wave W1 – W5 (`v2.15.84`)** | Multi-account Provider Login Pool (`2660`), Webhook Gateway (`2680`), macOS `awake_clock.py` + rework warm resume + `ProcessStormGuard`, Mode A incremental snapshots & Mode C Desktop approval guard, declarative worktree hooks & remote env providers (`2690`), split-pane workbench + live preview, message-level session fork + isolated OAuth login, Git & PR loop, deterministic `no_progress_loop` breaker + reliable outbound alert queue (`2700`), and Desktop/iOS release pipelines. | [provider-account-pool-v0.zh-CN.md](rfcs/provider-account-pool-v0.zh-CN.md), [phase-e2-webhooks-and-attention-v0.zh-CN.md](rfcs/phase-e2-webhooks-and-attention-v0.zh-CN.md), [phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md](rfcs/phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md), [phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md](rfcs/phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md), [phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md](rfcs/phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md), [workbench-split-files-and-design-preview-v0.zh-CN.md](rfcs/workbench-split-files-and-design-preview-v0.zh-CN.md), [session-fork-oauth-and-cli-handoff-v0.zh-CN.md](rfcs/session-fork-oauth-and-cli-handoff-v0.zh-CN.md), [workbench-git-pr-ci-loop-v0.zh-CN.md](rfcs/workbench-git-pr-ci-loop-v0.zh-CN.md), [no-progress-guard-and-reliable-alerts-v0.zh-CN.md](rfcs/no-progress-guard-and-reliable-alerts-v0.zh-CN.md) |
+| **Live Employee Coordinator (`v2.15.89`)** | Per-task isolated `task:web:<task_id>` sessions (`SessionKind.TASK`), 0-extra-turn `LiveWorkerPool` duplex Chat/Steer dispatch, 3-way deterministic `looper_delegate`, 0s edge-triggered room wake coalescing, and optional async Reviewer (`live_workers.review_enabled` default `false`). | [live-employee-coordinator-and-workers-v0.zh-CN.md](rfcs/live-employee-coordinator-and-workers-v0.zh-CN.md) |
+| **Sub-Second SSE, HTTP MCP & Blank Warm Pool (`v2.15.90`)** | Option-A process-isolated blank ACP warm pool (`WarmAcpPool`), native ACP `_meta.antigravity.systemPrompt.append` on `session/new`, in-process Streamable HTTP MCP (`looper/agents/http_mcp.py`, `POST /api/agent/v1/mcp`), unified global SSE bus (`GET /api/v1/events/stream`, `RealtimeHub`, zero active polling across Web/Desktop/iOS), Manager `<50ms` fast-path with `T+0ms` Cut 1 ack, and `<assignment_update>` KV-Cache-preserving worker resume. | [subsecond-sse-http-mcp-and-warm-pool.zh-CN.md](rfcs/subsecond-sse-http-mcp-and-warm-pool.zh-CN.md) |
+| **Autonomous Room, 4D Metrics & Resident Specialists (`v2.15.91`)** | Migration `2770` (`autonomous_room_and_specialists`), production switch to default `employee` coordinator mode (Pipeline DAG sunsetted to legacy/explicit-workflow compatibility), single Task Room `@mention` inline Wake-on-Mention + 3-round ping-pong circuit breaker + All-Seats Consensus with optional read-only Peer Critic Reviewer, zero-LLM-cost 4D Collaboration Efficiency Metrics, Global/Project Resident Specialists with 4-section bounded memory + RFC 0001 `specialist_memory_distill` (`SpecialistMemoryDistillService`), 1-click promotion, and Direct Workbench Chat with fail-closed `409 Conflict` `worktree_dirty` guard across Web, Desktop, and iOS. | [autonomous-room-collaboration-and-resident-specialists-v0.zh-CN.md](rfcs/autonomous-room-collaboration-and-resident-specialists-v0.zh-CN.md) |
+| **Orca-Grade Speed & Ergonomics S1–S4 (`v2.15.91`)** | HTTP/1.1 `Keep-Alive` + `gzip` + `wire_diet`; parallel `task_detail`/`overview` with 2s watermark cache; zero-PG Activity SSE; leader-follower WAL group-commit `MessageBus` with append-only deltas; 1-SQL startup migration preload + lazy idle loops; single-spawn `read_diff` + zero-git stamp cache + `GitCatFileBatchPool`; 3-layer worktree acceleration (`WorktreePreparationPool`, APFS CoW, `checkout.workers=4`) + `<1ms` O(1) guarded trash-rename (`WorktreeTrashReaper`); `CodexSharedServerPool` + 5m model listing cache; Web zero-spinner SWR + `rAF`/`isInputPending` block Markdown + `@tanstack/react-virtual` + `<16ms` `Cmd+K` + PTY LRU/WebGL + `Mod+F` + presence-aware unread + continuous Diff; Desktop deferred boot & pop-out restore. | [orca-speed-and-ergonomics-v1.zh-CN.md](rfcs/orca-speed-and-ergonomics-v1.zh-CN.md) |
+| **IM Streaming & Legacy Employee Cutover (`v2.15.92`)** | Manager Cut 1 `T+0ms` ack on `lark`/`lark_bot`/`telegram`; `SQLiteInbox` `WAL + NORMAL`; operator mid-turn `delivery="steer"` with `merged_ack=True` eliminating orphan `⏳` bubbles; Lark Bot native CardKit v1 streaming card (`streaming_mode=True`, 250ms cadence, auto-fallback to `SingleCardReply` `PATCH`, non-blocking `_sender_name`, pre-redact skip, per-`chat_id` concurrent FIFO outbound); Telegram Bot `TelegramStreamTracker` (~0.8s cadence, 429 backoff, `<=4096` in-place finalize, `TelegramTypingTracker` + group `👀`, `concurrent_updates(16)`, deduped `TelegramInbox`, per-`chat_id` concurrent FIFO outbound); automatic legacy workflow-free `planner` → `employee` cutover on `restart` / `start_over`. | [lark-single-card-and-graceful-interrupt.zh-CN.md](rfcs/lark-single-card-and-graceful-interrupt.zh-CN.md), [2026-10-14-telegram-channel-v0.zh-CN.md](rfcs/2026-10-14-telegram-channel-v0.zh-CN.md), [autonomous-room-collaboration-and-resident-specialists-v0.zh-CN.md](rfcs/autonomous-room-collaboration-and-resident-specialists-v0.zh-CN.md) |
 
-### Wave 2 Planned Architecture & RFC Index
+### Additional Architecture & Roadmap RFC Index
 
-- **Desktop Shell v2 & Workbench Surpass (`W2-D1`–`W2-D3`)** ([orca-surpass-desktop-mobile-v2.zh-CN.md](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md)):
-  Real `@xterm/xterm` multi-tab PTY with dynamic `TIOCSWINSZ`/`SIGWINCH` resize; Super `Option+Space` Quick Ask with multi-target switching, clipboard image/drag-drop attachments, and inline Gate approvals; actionable macOS Tray with amber attention badge and direct Gate actions; multi-monitor window bounds persistence, multi-window Pop-out, and presence-aware quiet notifications; 10-second Quick Squad creation mapped onto `task_roles.py`, `AgentRoom`, and full-role `delivery=steer`; and optimistic-lock `tasks.file_write` (`expected_sha256` / `409 file_conflict`) quick-edit in `WorkFileExplorer`.
-- **Native iOS M3/M4 & Mode M Simulator Verification Driver (`W2-M1`–`W2-M2`)** ([orca-surpass-desktop-mobile-v2.zh-CN.md](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md)):
-  Multi-Manager/session switching with Fork and Steer; 4-tab Task detail (Chat / Diff / Files / Git & PR); unified Inbox adding Mode C Desktop Approvals and Cost Hold; periodic `EndpointHysteresisTracker` direct-promotion probing while on Relay; APNs lock-screen interactive approval with cross-device silent dismissal; `SFSpeechRecognizer` native voice input; Share Sheet + App Intents; and automated Mode M iOS Simulator verification via `xcrun simctl` + macOS AX-tree inspection against disposable server instances.
+- **Desktop Shell v2 & Native iOS M3/M4** ([orca-surpass-desktop-mobile-v2.zh-CN.md](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md)):
+  Multi-tab `@xterm/xterm` PTY with `TIOCSWINSZ`/`SIGWINCH`, Super `Option+Space` Quick Ask, actionable macOS Tray, multi-window pop-out persistence, iOS 4-tab Task detail, APNs lock-screen approvals, `SFSpeechRecognizer` voice input, and Mode M Simulator verification.
 - **Digital Employee Autonomy Layer (`DE-1`–`DE-4`)** ([digital-employee-autonomy-v1.zh-CN.md](rfcs/digital-employee-autonomy-v1.zh-CN.md)):
-  Six-pillar autonomy architecture: (1) Digital Employee Entity (`SOUL` spec, on-demand `manager_playbooks`, owned Schedules/Webhooks view, built-in `Safe Read-Only Investigator` template); (2) Proactive Governance DE-1 (`intent_rules` & `triage_settings` UI/CLI, 1-click Proactive Preset with quiet hours/daily cap/morning brief, stale attention bulk-acknowledge with undo, all-employee Work Ledger); (3) Global Routing Phase 3 unified `InboundEvent` bus, native GitHub Issues/PR bidirectional connector, and monotonic Security Profile intersection; (4) engine-level durable `EntityWatch` state machine (`watching -> triaging -> waiting_gate -> acting -> human_takeover_paused -> circuit_broken -> resolved`) with 3-strike circuit breaker, human-takeover auto-pause, and Fingerprint-Guarded Action Gate (`409 fingerprint_drifted`); (5) L0–L3 Trust & Autonomy Graduation across 4 Stakes levels with automatic demotion circuit breaker; and (6) Layered Memory & Self-Learning Flywheel (bounded nightly Working Scratchpad `Tidy-up` with Undo, Diff-gated Playbook/Knowledge updates, and strict [RFC 0001](../../rfc/0001-model-uses-are-configurable.md) model-use configurability).
+  Six-pillar autonomy roadmap covering Digital Employee `SOUL` / `Playbooks`, Proactive Governance (`DE-1`), Global Routing Phase 3 unified `InboundEvent` bus & bidirectional connectors, durable `EntityWatch` state machines with Fingerprint-Guarded Action Gates (`409 fingerprint_drifted`), L0–L3 Trust & Autonomy Graduation, and Layered Memory / Self-Learning Flywheel with strict [RFC 0001](../../rfc/0001-model-uses-are-configurable.md) model-use configurability.
