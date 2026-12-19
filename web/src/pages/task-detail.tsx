@@ -102,9 +102,12 @@ import {
 import "@xyflow/react/dist/style.css";
 import { useProjects } from "@/lib/use-projects";
 import {
+  fetchChatHistory,
+  watchChat,
   fetchTaskDetail,
   fetchTaskActivityWindow,
   fetchTaskConversation,
+  type DbChatMessage,
   streamTaskActivity,
   stopTask,
   isActiveTask,
@@ -197,6 +200,7 @@ function taskStatusBadge(status: string) {
     case "waiting":
       return <Badge variant="outline" className="text-sm">Waiting</Badge>;
     case "running":
+    case "executing":
       return <Badge variant="default" className="text-sm">Running</Badge>;
     case "completed":
       return <Badge variant="success" className="text-sm">Completed</Badge>;
@@ -237,6 +241,40 @@ function waitingPhaseLabel(waits: TaskWait[] | undefined): string {
     .map((wait) => wait.topic.trim())
     .filter(Boolean);
   return topics.length ? `Waiting: ${topics.join(", ")}` : PHASE_CONFIG.waiting.label;
+}
+
+/** Employee-mode status badge in the Task Detail header (replaces legacy Planner `Pending`). */
+export function employeePhaseBadge(
+  task: Pick<TaskDetail, "task_id" | "status" | "phase" | "waits">,
+  liveWorkers: LiveWorkerSummary[],
+  tx: (zh: string, en: string) => string,
+) {
+  if (task.status === "waiting_user" || task.status === "awaiting_budget") {
+    return null;
+  }
+  if (task.status === "waiting") {
+    return phaseBadge(task, false);
+  }
+  const scoped = liveWorkers.filter((w) => w.task_id === task.task_id);
+  const running = scoped.filter((w) => w.state === "working" || w.state === "starting").length;
+  const stopping = scoped.filter((w) => w.state === "stopping").length;
+  const idle = scoped.filter((w) => w.state === "idle").length;
+  let label: string;
+  if (running > 0) {
+    label = tx(`${running} 位执行中`, `${running} working`);
+  } else if (stopping > 0) {
+    label = tx(`${stopping} 位停止中`, `${stopping} stopping`);
+  } else if (task.phase === "coordinating" || task.phase === "working" || idle > 0) {
+    label = tx("数字员工协同中", "Coordinating");
+  } else {
+    label = tx("等待数字员工响应", "Waking coordinator");
+  }
+  return (
+    <div className="flex items-center gap-1.5">
+      <Loader2 className="h-4 w-4 motion-safe:animate-spin text-primary" aria-hidden="true" />
+      <span className="text-sm font-medium text-primary">{label}</span>
+    </div>
+  );
 }
 
 /** The task's phase. A waiting task names its wait; the icon spins only while a Worker or the Planner runs. */
@@ -1617,7 +1655,249 @@ export function SessionsTab({ taskId, status, generation = 0 }: { taskId: string
 
 // --- Conversation Tab ---
 
-export function ConversationTab({ taskId }: { taskId: string }) {
+interface EmployeeConversationRow {
+  key: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+}
+
+function EmployeeConversationTab({ taskId, managerId }: { taskId: string; managerId?: string | null }) {
+  const { tx } = useLocale();
+  const [chatRows, setChatRows] = useState<EmployeeConversationRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
+  const sessionId = `task-chat:${taskId}`;
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let alive = true;
+    setChatRows([]);
+    setLoading(true);
+    setLoadError("");
+    fetchChatHistory(sessionId, {
+      limit: 100,
+      signal: ctrl.signal,
+      ...(managerId ? { managerId } : {}),
+    })
+      .then((page) => {
+        if (!alive || ctrl.signal.aborted) return;
+        const rows: EmployeeConversationRow[] = page.messages
+          .filter((m: DbChatMessage) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim().length > 0)
+          .map((m: DbChatMessage) => ({
+            key: m.message_id,
+            role: m.role === "user" ? "user" : "assistant",
+            content: m.content,
+            createdAt: m.created_at,
+          }));
+        setChatRows((prev) => {
+          if (prev.length === 0) return rows;
+          const byKey = new Map<string, EmployeeConversationRow>();
+          for (const row of rows) byKey.set(row.key, row);
+          for (const row of prev) {
+            if (!byKey.has(row.key)) byKey.set(row.key, row);
+          }
+          return Array.from(byKey.values());
+        });
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!alive || ctrl.signal.aborted) return;
+        setLoading(false);
+        setLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [sessionId, managerId, reloadTick]);
+
+  useEffect(() => {
+    let alive = true;
+    const stop = watchChat(
+      sessionId,
+      (msg) => {
+        if (!alive) return;
+        const msgId = typeof msg.message_id === "string" ? msg.message_id : "";
+        const role = msg.role === "user" || msg.role === "assistant" ? msg.role : null;
+        const content = typeof msg.content === "string" ? msg.content : "";
+        if (!msgId || !role || !content.trim()) return;
+        const incomingCreatedAt = typeof msg.created_at === "string" && msg.created_at ? msg.created_at : null;
+        setChatRows((prev) => {
+          const idx = prev.findIndex((r) => r.key === msgId);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = {
+              ...next[idx],
+              role,
+              content,
+              createdAt: incomingCreatedAt ?? next[idx].createdAt,
+            };
+            return next;
+          }
+          return [
+            ...prev,
+            {
+              key: msgId,
+              role,
+              content,
+              createdAt: incomingCreatedAt ?? new Date().toISOString(),
+            },
+          ];
+        });
+      },
+      managerId ?? undefined,
+    );
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, [sessionId, managerId]);
+
+  if (!loading && !loadError && chatRows.length === 0) {
+    return <EmployeeLegacyFallbackConversation taskId={taskId} />;
+  }
+
+  return (
+    <div className="h-full overflow-y-auto p-5 space-y-3">
+      {loading && chatRows.length === 0 && (
+        <div className="flex h-48 items-center justify-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+          <span>{tx("正在加载对话记录…", "Loading conversation…")}</span>
+        </div>
+      )}
+      {!loading && loadError && chatRows.length === 0 && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 break-words">
+            {tx("加载对话失败：", "Failed to load conversation: ")}
+            {loadError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setReloadTick((n) => n + 1)}
+            className="shrink-0 rounded border border-destructive/40 px-2.5 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+          >
+            {tx("重试", "Retry")}
+          </button>
+        </div>
+      )}
+      {chatRows.map((msg) => {
+        const isUser = msg.role === "user";
+        return (
+          <div
+            key={msg.key}
+            className={cn("flex gap-3", isUser ? "justify-end" : "justify-start")}
+          >
+            {!isUser && (
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/10">
+                <Bot className="h-3.5 w-3.5 text-primary" />
+              </div>
+            )}
+            <div
+              className={cn(
+                "max-w-[75%] rounded-lg px-4 py-2.5 text-sm",
+                isUser
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-muted text-foreground",
+              )}
+            >
+              {isUser ? (
+                <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+              ) : (
+                <Markdown>{msg.content}</Markdown>
+              )}
+              <p className="mt-1 text-xs opacity-60">{formatTime(msg.createdAt)}</p>
+            </div>
+            {isUser && (
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent">
+                <User className="h-3.5 w-3.5 text-muted-foreground" />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function EmployeeLegacyFallbackConversation({ taskId }: { taskId: string }) {
+  const { tx } = useLocale();
+  const { events: legacyEvents, loadingEarlier, scrollRef, onScroll } = useEventWindow(
+    taskId,
+    (before, signal) => fetchTaskConversation(taskId, before, signal),
+  );
+
+  return (
+    <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto p-5 space-y-3">
+      {loadingEarlier && <EarlierLine />}
+      {legacyEvents.length === 0 && (
+        <div className="flex h-48 flex-col items-center justify-center gap-2 text-center">
+          <p className="text-sm text-muted-foreground">
+            {tx("暂无对话记录", "No conversation for this task yet")}
+          </p>
+          <a
+            href={`#work/task/${encodeURIComponent(taskId)}`}
+            className="inline-flex items-center rounded-md px-2 py-1 text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+          >
+            {tx("前往工作台与数字员工对话", "Open in Work to talk with the coordinator")}
+          </a>
+        </div>
+      )}
+      {legacyEvents.map((msg) => {
+        const isUser = msg.kind === "user_message";
+        return (
+          <div
+            key={msg.seq}
+            className={cn("flex gap-3", isUser ? "justify-end" : "justify-start")}
+          >
+            {!isUser && (
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary/10">
+                <Bot className="h-3.5 w-3.5 text-primary" />
+              </div>
+            )}
+            <div
+              className={cn(
+                "max-w-[70%] rounded-lg px-4 py-2.5 text-sm",
+                isUser
+                  ? "bg-primary text-primary-foreground"
+                  : "bg-muted text-foreground",
+              )}
+            >
+              <p className="whitespace-pre-wrap">{msg.summary || ""}</p>
+              <p className="mt-1 text-xs opacity-60">{formatTime(msg.created_at)}</p>
+            </div>
+            {isUser && (
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent">
+                <User className="h-3.5 w-3.5 text-muted-foreground" />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ConversationTab({
+  taskId,
+  isEmployeeTask = false,
+  managerId,
+}: {
+  taskId: string;
+  isEmployeeTask?: boolean;
+  managerId?: string | null;
+}) {
+  if (isEmployeeTask) {
+    return <EmployeeConversationTab taskId={taskId} managerId={managerId} />;
+  }
+  return <PlannerConversationTab taskId={taskId} />;
+}
+
+function PlannerConversationTab({ taskId }: { taskId: string }) {
   const { events: messages, loadingEarlier, scrollRef, onScroll } = useEventWindow(
     taskId,
     (before, signal) => fetchTaskConversation(taskId, before, signal),
@@ -2642,7 +2922,11 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
               {task?.continues_schedule_session && !isEmployeeTask && (
                 <span className={cn("text-xs text-muted-foreground", folded)}>continues the schedule&apos;s Planner session</span>
               )}
-              {task && isActiveTask(task) && task.phase && task.phase !== task.status && phaseBadge(task, true)}
+              {task && isActiveTask(task) && (
+                isEmployeeTask
+                  ? employeePhaseBadge(task, liveWorkers, tx)
+                  : (task.phase && task.phase !== task.status ? phaseBadge(task, true) : null)
+              )}
               {task && (
                 <span className={cn("contents", folded)}>
                   <TaskProjectControl
@@ -2667,7 +2951,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             </div>
             {task && <TaskCreatedBy task={task} className={cn("max-sm:order-2 max-lg:basis-full", folded)} />}
           </div>
-          {task && <TaskChatEntry taskId={taskId} availability={chatAvailability} />}
+          {task && <TaskChatEntry taskId={taskId} availability={chatAvailability} coordinatorMode={task.coordinator_mode} />}
           {task && isActiveTask(task) && (
             <button
               type="button"
@@ -2860,7 +3144,9 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
           <TaskAgentsTab task={task} runs={taskRuns.runs} runsError={taskRuns.error} onAgents={(agents) => setTask((t) => (t ? { ...t, agents } : t))} />
         )}
         {task && effectiveTab === "sessions" && <SessionsTab taskId={taskId} status={task.status} generation={activityGeneration} />}
-        {task && effectiveTab === "conversation" && <ConversationTab taskId={taskId} />}
+        {task && effectiveTab === "conversation" && (
+          <ConversationTab taskId={taskId} isEmployeeTask={isEmployeeTask} managerId={task.manager_id} />
+        )}
       </div>
     </div>
   );

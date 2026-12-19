@@ -27,10 +27,19 @@ export function useTaskChatTargets(enabled = true, mode: "once" | "poll" = "poll
   return availability;
 }
 
-export function TaskChatEntry({ taskId, availability }: { taskId: string; availability: Availability }) {
+export function TaskChatEntry({
+  taskId,
+  availability,
+  coordinatorMode,
+}: {
+  taskId: string;
+  availability: Availability;
+  coordinatorMode?: string | null;
+}) {
   const reasonId = useId();
   const { tx } = useLocale();
   const planner = availability.targets.find(t => t.kind === "planner" && t.task_id === taskId && t.can_send);
+  const canChat = Boolean(planner) || coordinatorMode === "employee";
   const reason = availability.reasonKey === "checking"
     ? tx("正在检查对话可用性", "Checking chat availability")
     : availability.reasonKey === "unavailable"
@@ -40,7 +49,7 @@ export function TaskChatEntry({ taskId, availability }: { taskId: string; availa
   const labelText = tx("与此任务对话", "Talk to this task");
   const label = <><MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />{labelText}</>;
 
-  return planner ? (
+  return canChat ? (
     <a
       href={`#work/task/${encodeURIComponent(taskId)}`}
       onClick={event => event.stopPropagation()}

@@ -1257,7 +1257,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                     </button>
                   ) : (
                     <>
-                      <TaskChatEntry taskId={task.task_id} availability={chatAvailability} />
+                      <TaskChatEntry taskId={task.task_id} availability={chatAvailability} coordinatorMode={task.coordinator_mode} />
                       {isActiveTask(task) && (
                         <button
                           type="button"
