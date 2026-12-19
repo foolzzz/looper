@@ -126,7 +126,8 @@ async def _overview(call: Call) -> dict[str, Any]:
     view = await build_overview(task_router=platform.task_router, worker_pool=platform.worker_pool,
                                 manager=platform.manager, supervisor=platform.supervisor, manager_id=manager_id,
                                 project_ids=f.project_ids,
-                                managers=getattr(platform, "managers", None) if not f.bounded else None)
+                                managers=getattr(platform, "managers", None) if not f.bounded else None,
+                                live_workers=getattr(platform, "live_workers", None))
     agents = view["agents"]
     own = await db_layers.task_concurrency([p["task_id"] for p in agents["planners"]])
     return {

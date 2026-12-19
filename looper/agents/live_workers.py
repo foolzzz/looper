@@ -886,12 +886,14 @@ class LiveWorkerPool:
         self._direct_chat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes (specialist_id, project_id) creation
         self._cold_wake_history: dict[tuple[str, str], deque[float]] = {}  # sliding-window cold-wake cap
         self._scheduler: Any = None
+        self._coordinator_stopper: Callable[..., Awaitable[bool]] | None = None
         self._review_events: dict[str, asyncio.Event] = {}  # task_id -> review state change event
         self._review_tasks: dict[str, set[asyncio.Task[None]]] = {}  # task_id -> background async review tasks
         self._review_generation: dict[str, int] = {}  # task_id -> monotonic epoch invalidating stale async reviews
         self._event_persist_tasks: set[asyncio.Task[None]] = set()
         self._operator_wake_timers: dict[str, asyncio.TimerHandle] = {}
         self._operator_wake_notes: dict[str, list[str]] = {}
+        self._operator_wake_reasons: dict[str, str] = {}
         self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
         self._message_seq: int = 0
         self._reaper_task: asyncio.Task[None] | None = None
@@ -906,6 +908,103 @@ class LiveWorkerPool:
     @broadcaster.setter
     def broadcaster(self, value: Broadcaster | None) -> None:
         self._broadcaster = value
+
+    @property
+    def coordinator_stopper(self) -> Callable[..., Awaitable[bool]] | None:
+        return self._coordinator_stopper
+
+    @coordinator_stopper.setter
+    def coordinator_stopper(self, value: Callable[..., Awaitable[bool]] | None) -> None:
+        self._coordinator_stopper = value
+
+    async def stop_coordinator(self, manager_id: str, session_key: str, *, via: str = "task_stop") -> bool:
+        """Stop an employee coordinator's in-flight turn/process when the operator stops or cancels a task."""
+        if self._coordinator_stopper is None:
+            return False
+        try:
+            return bool(await self._coordinator_stopper(manager_id, session_key, via=via))
+        except Exception:
+            logger.warning("live_workers: coordinator_stopper failed for %s", session_key, exc_info=True)
+            return False
+
+    def cancel_pending_wakes(self, task_id: str) -> None:
+        """Cancel any scheduled debounced coordinator wake for ``task_id``."""
+        timer = self._operator_wake_timers.pop(task_id, None)
+        if timer is not None:
+            timer.cancel()
+        self._operator_wake_notes.pop(task_id, None)
+        self._operator_wake_reasons.pop(task_id, None)
+
+    def active_worker_runs(self) -> list[dict[str, Any]]:
+        """Snapshot currently active task live workers for dashboard overview projections."""
+        out: list[dict[str, Any]] = []
+        now_dt = datetime.now(timezone.utc)
+        now_mono = self._clock()
+        for h in list(self._handles.values()):
+            if h.dispatch_kind != "task" or not h.task_id:
+                continue
+            if h.state not in ("starting", "working"):
+                continue
+            age = max(0.0, now_mono - h.last_idle_at) if h.last_idle_at else 0.0
+            out.append({
+                "agent_id": f"live-{h.dispatch_id}",
+                "role": "reviewer" if h.role_kind == "review" else "worker",
+                "task_id": h.task_id,
+                "project_id": h.project_id,
+                "step": h.seat_key,
+                "instruction": (h.role_charter[:120] if h.role_charter else h.seat_key),
+                "state": "running" if h.state == "working" else "waiting",
+                "since": now_dt - timedelta(seconds=age),
+            })
+        return out
+
+    async def _record_task_activity(
+        self,
+        task_id: str,
+        *,
+        worker: str,
+        kind: str,
+        category: Any,
+        summary: str,
+        detail: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Persist a structured task activity row and push it via the SSE broadcaster."""
+        from ..db import activity as db_activity
+
+        seq: int | None = None
+        try:
+            seq = await db_activity.insert_activity(
+                task_id=task_id,
+                worker=worker,
+                kind=kind,
+                category=category,
+                summary=summary,
+                detail=detail,
+                metadata=metadata,
+            )
+        except Exception:
+            logger.debug("live_workers: failed to insert activity for task %s", task_id, exc_info=True)
+            return None
+        if self._broadcaster is not None and isinstance(seq, int) and seq > 0:
+            published_event: dict[str, Any] = {
+                "kind": kind,
+                "summary": summary,
+                "worker": worker,
+            }
+            activity_row: dict[str, Any] = {
+                **published_event,
+                "seq": seq,
+                "task_id": task_id,
+                "metadata": metadata,
+                "input_tokens": None,
+                "output_tokens": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if detail is not None:
+                activity_row["detail"] = detail
+            self._broadcaster.publish(task_id, published_event, activity_row=activity_row)
+        return seq
 
     def _emit_delta_now(
         self,
@@ -1154,9 +1253,20 @@ class LiveWorkerPool:
         self._event_persist_tasks.add(task)
         task.add_done_callback(self._event_persist_tasks.discard)
 
-    def _schedule_operator_lead_wake(self, task_id: str, note: str, *, immediate: bool = False) -> None:
+    def _schedule_operator_lead_wake(
+        self,
+        task_id: str,
+        note: str,
+        *,
+        immediate: bool = False,
+        reason: str = "operator_direct",
+        delay_seconds: float = 15.0,
+    ) -> None:
         notes = self._operator_wake_notes.setdefault(task_id, [])
         notes.append(note)
+        prev_reason = self._operator_wake_reasons.get(task_id)
+        if prev_reason is None or reason in ("worker_failed", "worker_completed"):
+            self._operator_wake_reasons[task_id] = reason
         timer = self._operator_wake_timers.pop(task_id, None)
         if timer is not None:
             timer.cancel()
@@ -1164,13 +1274,14 @@ class LiveWorkerPool:
         def _fire() -> None:
             self._operator_wake_timers.pop(task_id, None)
             collected = self._operator_wake_notes.pop(task_id, [])
+            wake_reason = self._operator_wake_reasons.pop(task_id, reason)
             if not collected:
                 return
             summary = " | ".join(collected[-5:])
             try:
                 asyncio.create_task(
-                    self.wake_coordinator(task_id, reason="operator_direct", summary=summary),
-                    name=f"live-operator-wake:{task_id}",
+                    self.wake_coordinator(task_id, reason=wake_reason, summary=summary),
+                    name=f"live-coord-wake:{task_id}",
                 )
             except RuntimeError:
                 pass
@@ -1180,7 +1291,7 @@ class LiveWorkerPool:
             return
         try:
             loop = asyncio.get_running_loop()
-            self._operator_wake_timers[task_id] = loop.call_later(15.0, _fire)
+            self._operator_wake_timers[task_id] = loop.call_later(max(0.05, delay_seconds), _fire)
         except RuntimeError:
             pass
 
@@ -1198,6 +1309,7 @@ class LiveWorkerPool:
             timer.cancel()
         self._operator_wake_timers.clear()
         self._operator_wake_notes.clear()
+        self._operator_wake_reasons.clear()
         for tasks in list(self._review_tasks.values()):
             for t in list(tasks):
                 if not t.done():
@@ -1881,6 +1993,8 @@ class LiveWorkerPool:
         with contextlib.suppress(Exception):
             await db_live_workers.mark_first_worker_started(tid)
 
+        from ..db import activity as db_activity
+
         results: list[dict[str, Any]] = []
         for item in normalized_specs:
             roster_prefix = _render_team_roster(tid, roster_entries, current_seat=item["seat_key"])
@@ -1891,6 +2005,16 @@ class LiveWorkerPool:
                 item=item,
                 existing=existing_by_seat.get(item["seat_key"]),
                 roster_prefix=roster_prefix,
+            )
+            seat_label = str(item["seat_key"])
+            title_label = str(item.get("title") or seat_label)
+            await self._record_task_activity(
+                tid,
+                worker=f"@{seat_label}",
+                kind="phase",
+                category=db_activity.ActivityCategory.PROGRESS,
+                summary=f"Worker @{seat_label} dispatched ({title_label})",
+                metadata={"dispatch_id": str(row["id"]), "seat_key": seat_label, "reused": reused},
             )
             results.append(serialize_worker(row, reused=reused))
 
@@ -2892,7 +3016,7 @@ class LiveWorkerPool:
 
                 ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
                 idle_expires_at = None if handle.keep_open else (datetime.now(timezone.utc) + timedelta(seconds=ttl))
-                next_state = "failed" if (result.outcome == "failed" and not result.interrupted and result.error) else "idle"
+                next_state = "failed" if (result.outcome == "failed" and not result.interrupted) else "idle"
                 handle.state = next_state
                 handle.last_idle_at = self._clock()
                 handle.append_event(
@@ -2952,15 +3076,65 @@ class LiveWorkerPool:
                         exc_info=True,
                     )
 
+            if handle.task_id is not None and handle.dispatch_kind == "task":
+                from ..db import activity as db_activity
+
+                if next_state == "failed":
+                    err_text = (result.error or result.summary or "worker turn failed").strip()
+                    first_err = err_text.splitlines()[0][:350]
+                    await self._record_task_activity(
+                        handle.task_id,
+                        worker=f"@{handle.seat_key}",
+                        kind="error",
+                        category=db_activity.ActivityCategory.STEP_FAILED,
+                        summary=f"Worker @{handle.seat_key} failed: {first_err}"[:500],
+                        detail=err_text if len(err_text) > 350 else None,
+                        metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key},
+                    )
+                elif not result.interrupted:
+                    done_text = (result.summary or "").strip()
+                    first_done = done_text.splitlines()[0][:350] if done_text else "completed"
+                    await self._record_task_activity(
+                        handle.task_id,
+                        worker=f"@{handle.seat_key}",
+                        kind="phase",
+                        category=db_activity.ActivityCategory.PROGRESS,
+                        summary=f"Worker @{handle.seat_key} finished: {first_done}"[:500],
+                        detail=done_text if len(done_text) > 350 else None,
+                        metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key},
+                    )
+
             if next_state == "failed":
                 if handle.task_id is not None and handle.dispatch_kind == "task":
                     self._schedule_operator_lead_wake(
                         handle.task_id,
-                        f"seat @{handle.seat_key} failed: {(result.error or result.summary or '')[:200]}",
+                        f"seat @{handle.seat_key} failed: {(result.error or result.summary or 'worker turn failed')[:200]}",
                         immediate=True,
+                        reason="worker_failed",
                     )
                 await self._release_handle(handle.dispatch_id, persist=False)
             else:
+                if handle.task_id is not None and handle.dispatch_kind == "task" and not result.interrupted:
+                    remaining_working: list[dict[str, Any]] = []
+                    with contextlib.suppress(Exception):
+                        remaining_working = await db_live_workers.list_dispatches(
+                            task_id=handle.task_id,
+                            states=("starting", "working"),
+                        )
+                    all_done = len(remaining_working) == 0
+                    sum_snippet = (result.summary or "").strip().replace("\n", " ")[:200]
+                    note = (
+                        f"seat @{handle.seat_key} finished"
+                        + (f": {sum_snippet}" if sum_snippet else "")
+                        + (" (all workers idle/done)" if all_done else f" ({len(remaining_working)} still working)")
+                    )
+                    self._schedule_operator_lead_wake(
+                        handle.task_id,
+                        note,
+                        immediate=all_done,
+                        reason="worker_completed",
+                        delay_seconds=2.0,
+                    )
                 await self._enforce_idle_lru(exclude_dispatch_id=handle.dispatch_id)
 
     async def _enforce_idle_lru(self, *, exclude_dispatch_id: str | None = None) -> None:
@@ -3719,6 +3893,21 @@ class LiveWorkerPool:
                 await db_room.settle_open_threads_on_complete(task_id)
 
         await db_tasks.update_task_status(task_id, status, result_summary=summary, notify=False)
+        from ..db import activity as db_activity
+
+        first_summary = (summary or "").strip().splitlines()[0][:350] if (summary or "").strip() else status
+        await self._record_task_activity(
+            task_id,
+            worker="coordinator",
+            kind="error" if status == "failed" else "phase",
+            category=(
+                db_activity.ActivityCategory.STEP_FAILED
+                if status == "failed"
+                else db_activity.ActivityCategory.STEP_FINISHED
+            ),
+            summary=(f"Task failed: {first_summary}" if status == "failed" else f"Task finished: {first_summary}")[:500],
+            detail=summary if summary and len(summary) > 350 else None,
+        )
         with contextlib.suppress(Exception):
             await db_task_outcomes.record_outcomes(
                 [task_id],
@@ -3940,6 +4129,9 @@ class LiveWorkerPool:
             return False
         manager_id = str(task.get("manager_id") or DEFAULT_MANAGER_ID)
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+        from ..db.chat import task_thread
+
+        reply_id = f"emp-{uuid.uuid4().hex[:12]}:reply"
         text = f"[LIVE WORKER WAKE ({reason}) — Task {task_id}]\n{summary or 'Check live worker status or room updates.'}"
         envelope = MessageEnvelope.create(
             source=channel_address("web", "channel-web"),
@@ -3951,7 +4143,9 @@ class LiveWorkerPool:
             },
             metadata={
                 "origin_channel_id": "channel-web",
+                "task_id": task_id,
                 "target_session_key": coord_key,
+                "reply_route": {"session_id": task_thread(task_id), "message_id": reply_id},
                 "live_worker_wake": {"task_id": task_id, "reason": reason},
             },
         )
