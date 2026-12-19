@@ -794,7 +794,7 @@ jobs:
           PREVIOUS_IMAGE: ${{ steps.previous.outputs.previous_image }}
         run: |
           set -euo pipefail
-          script="docker/acceptance/upgrade.sh"
+          script="release-tools/docker/acceptance/upgrade.sh"
           if [ ! -f "$script" ]; then
             echo "::error::$script is not in this checkout. The compose change supplies it; an image release cannot publish without that acceptance."
             exit 1

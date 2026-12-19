@@ -2864,9 +2864,12 @@ def test_release_image_gate_uses_the_shared_lock_and_the_upgrade_script() -> Non
     )
     assert "git fetch" not in decide_resolve["run"]
     assert "gh api" in decide_resolve["run"]
-    assert "docker/acceptance/upgrade.sh" in text
+    assert "release-tools/docker/acceptance/upgrade.sh" in text
     assert '--previous-image "$PREVIOUS_IMAGE"' in text
     assert "--candidate-image looper:candidate" in text
+    serve_script = (ROOT / "docker/acceptance/serve.py").read_text(encoding="utf-8")
+    assert 'LOOPER_DEFAULT_COORDINATOR_MODE' in serve_script
+    assert '"planner"' in serve_script
     assert "provenance: mode=min" in text
     assert "id-token" not in text
     anonymous = next(
