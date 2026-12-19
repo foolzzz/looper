@@ -33,20 +33,32 @@ This updates:
 
 ## 3. Building & Distributing for macOS
 
-### Local Unsigned DMG + ZIP Build
+### Local Unsigned DMG + ZIP Build (Standalone & Thin)
 
-Produces `release/mac-arm64/Looper.app`, `release/Looper-0.2.0-arm64.dmg`, and `release/Looper-0.2.0-arm64-mac.zip` without requiring an Apple Developer certificate:
+By default `scripts/release-macos.sh` builds the **Standalone** `Looper.app` (embedding relocatable Python 3.11, Looper backend, and a pruned/relocated PostgreSQL server under `Contents/Resources/runtime-bundle/`). It produces `release/mac-arm64/Looper.app`, `release/Looper-0.2.0-arm64.dmg`, and `release/Looper-0.2.0-arm64-mac.zip` without requiring an Apple Developer certificate:
 
 ```bash
 cd desktop
 bash scripts/release-macos.sh
 ```
 
-To build only the unpacked `release/mac-arm64/Looper.app` directory:
+Useful build options:
 
 ```bash
-cd desktop
+# Unpacked Standalone Looper.app only (skip DMG/ZIP)
 bash scripts/release-macos.sh --dir-only
+
+# Use a local Homebrew PostgreSQL prefix instead of downloading pinned PG binaries
+bash scripts/release-macos.sh --pg-prefix /opt/homebrew/opt/postgresql@18
+
+# Build the thin desktop shell (connects to an external local or remote server)
+bash scripts/release-macos.sh --thin
+```
+
+To run the isolated end-to-end Standalone smoke test (boots embedded PostgreSQL + `looper serve` inside a throwaway `HOME` with spaces, verifies `/api/sign_in_link` and `/api/v1/system/overview`, and cleans up without touching `~/.looper` or `~/Library/LaunchAgents`):
+
+```bash
+release/mac-arm64/Looper.app/Contents/MacOS/Looper --standalone-smoke-test
 ```
 
 ### Signed & Notarized Production Release
