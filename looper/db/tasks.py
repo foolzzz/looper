@@ -919,10 +919,12 @@ async def start_ready_task(task_id: str, *, pool: asyncpg.Pool | None = None) ->
 
 async def started_task_ids(*, besides: list[str], pool: asyncpg.Pool | None = None) -> list[str]:
     """The tasks a previous server left started without a Planner (``pending``), but ``besides`` (resumed instead),
-    oldest first."""
+    oldest first. Excludes ``employee``-mode tasks, which are coordinated by a Digital Employee rather than TaskRouter."""
     pool = pool or get_pool()
     rows = await pool.fetch(
-        "SELECT id FROM tasks WHERE status = 'pending' AND completed_at IS NULL AND NOT (id = ANY($1::text[])) "
+        "SELECT id FROM tasks WHERE status = 'pending' AND completed_at IS NULL "
+        "AND COALESCE(coordinator_mode, 'planner') != 'employee' "
+        "AND NOT (id = ANY($1::text[])) "
         "ORDER BY created_at, id", list(besides),
     )
     return [row["id"] for row in rows]

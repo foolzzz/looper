@@ -638,25 +638,45 @@ async def _back_up_before_schema_change(pool: Any, ops: OpsConfig, runtime_root:
 
 @dataclass(frozen=True)
 class LeftRunning:
-    """The tasks a previous server was running that carry on: from their live plan (``resumable``), or from the start
-    (``starting``: it had started them without giving them a Planner yet)."""
+    """The tasks a previous server was running that carry on: from their live plan (``resumable``), from the start
+    (``starting``: it had started them without giving them a Planner yet), or in ``employee`` coordinator mode
+    (``employee``: Digital Employee sessions woken after orphaned live worker handles are released)."""
 
     resumable: list[str]
     starting: list[str]
+    employee: list[str] = dataclasses.field(default_factory=list)
 
 
 async def tasks_left_running(pool: Any) -> LeftRunning:
     """The tasks the previous server was running that carry on (``carry_on_tasks``, once the agents are up); every
     other task it was running is marked stopped now."""
+    from ..db.live_workers import active_employee_task_ids
     from ..db.plans import resumable_task_ids
     from ..db.tasks import ACTIVE_STATUSES, mark_orphaned_tasks_stopped, started_task_ids
 
     resumable = await resumable_task_ids(ACTIVE_STATUSES, pool=pool)
     starting = await started_task_ids(besides=resumable, pool=pool)
-    orphan_count = await mark_orphaned_tasks_stopped(keep=resumable + starting, pool=pool)
+    employee = await active_employee_task_ids(ACTIVE_STATUSES, pool=pool)
+    orphan_count = await mark_orphaned_tasks_stopped(keep=[*resumable, *starting, *employee], pool=pool)
     if orphan_count:
         logger.info("marked %d orphaned task(s) as stopped", orphan_count)
-    return LeftRunning(resumable, starting)
+    return LeftRunning(resumable, starting, employee)
+
+
+async def wake_left_running_employee_tasks(live_workers: Any, employee_ids: Sequence[str]) -> None:
+    """Wake Digital Employee coordinators whose tasks stayed active across a server restart."""
+    if not employee_ids or live_workers is None or not hasattr(live_workers, "wake_coordinator"):
+        return
+    logger.info("waking %d active employee-mode task(s) after server restart", len(employee_ids))
+    summary = (
+        "Server restarted; previously active worker handles were released with saved sessions—"
+        "call looper_worker_list to inspect workspace/room state and resume or finish."
+    )
+    for task_id in employee_ids:
+        try:
+            await live_workers.wake_coordinator(task_id, reason="server_restart", summary=summary)
+        except Exception:
+            logger.warning("task %s: failed to wake employee coordinator after restart", task_id, exc_info=True)
 
 
 async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
@@ -2080,6 +2100,8 @@ async def _run_agent_system_watched(
                 after_overload=delayed_carry_on if delayed else None,
                 after_resume=after_delayed_resume if delayed else None,
                 streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
+            if left_running.employee:
+                await wake_left_running_employee_tasks(live_workers, left_running.employee)
             check_starting()
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
                 await note_proven_exit(left_running, overload_exit.streams_paused_seconds)

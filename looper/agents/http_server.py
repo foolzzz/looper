@@ -1395,18 +1395,66 @@ class AgentHTTPServer:
         if operation is not None and operation.stream and refused is None and answer.get("status") == "ok":
             return outcome  # the stream is written
         if method in ("POST", "PUT", "PATCH", "DELETE") and answer.get("status") == "ok":
-            self._on_v1_mutation(path, operation, answer)
+            if not (
+                path == "/api/v1/system/capability_settings"
+                and (self._v1_body(body) or {}).get("action", "get") == "get"
+            ):
+                self._on_v1_mutation(path, operation, answer)
         writer.write(_json_response(status, answer, headers=V1_HEADERS))
         await writer.drain()
         return outcome
 
+    @staticmethod
+    def _is_v1_read_only(path: str, op_id: str, operation: api_v1.Operation | None) -> bool:
+        """True when a v1 POST/GET operation is read-only and must never emit ``*.changed`` SSE mutations."""
+        if operation is not None and operation.risk == "read":
+            return True
+        tail = path.rsplit("/", 1)[-1]
+        if tail.endswith("_get") or path.endswith((
+            "/list",
+            "/get",
+            "/read",
+            "/status",
+            "/summary",
+            "/search",
+            "/inspect",
+            "/preview",
+            "/page",
+            "/export",
+            "/import_preview",
+            "/conversations",
+            "/messages",
+            "/whoami",
+            "/check",
+            "/openapi.json",
+        )):
+            return True
+        if op_id in ("whoami", "openapi", "system.check"):
+            return True
+        return op_id.endswith((
+            ".list",
+            ".get",
+            "_get",
+            ".read",
+            ".status",
+            ".summary",
+            ".search",
+            ".inspect",
+            ".preview",
+            ".page",
+            ".export",
+            ".import_preview",
+            ".conversations",
+            ".messages",
+        ))
+
     def _on_v1_mutation(self, path: str, operation: api_v1.Operation | None, answer: Mapping[str, Any]) -> None:
         """Emit lightweight ``*.changed`` SSE events and bump ``config_revision`` after successful v1 writes."""
-        if operation is not None and operation.risk == "read":
-            return
         if operation is None and path not in ("/api/v1/system/capability_settings", "/api/v1/confirm"):
             return
         op_id = operation.operation_id if operation is not None else path.removeprefix("/api/v1/").replace("/", ".")
+        if self._is_v1_read_only(path, op_id, operation):
+            return
         topics = _v1_change_topics(path, op_id)
         if topics:
             ts = datetime.now(timezone.utc).isoformat()

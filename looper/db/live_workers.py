@@ -733,3 +733,24 @@ async def list_active_employee_tasks(
         *args,
     )
     return [dict(record) for record in records]
+
+
+async def active_employee_task_ids(
+    statuses: Sequence[str],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[str]:
+    """Return active ``employee``-mode task IDs to preserve and wake across server restarts."""
+    conn = pool or get_pool()
+    records = await conn.fetch(
+        """
+        SELECT id
+        FROM tasks
+        WHERE status = ANY($1::text[])
+          AND completed_at IS NULL
+          AND coordinator_mode = 'employee'
+        ORDER BY created_at, id
+        """,
+        list(statuses),
+    )
+    return [str(record["id"]) for record in records]
