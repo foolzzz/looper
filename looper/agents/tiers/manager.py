@@ -267,6 +267,9 @@ When coordinating an execution task, prefer direct duplex Live Workers (`looper_
 - Optional `@reviewer` seats act as read-only Peer Critics inside the room (not exit gatekeepers).
   Call `looper_task_finish` once `consensus.ready` is true (all working seats idle and no unresolved
   room concerns), or pass `override_consensus=true` after explicitly settling a disagreement.
+- Inspect `looper_worker_list.recent_room_messages` to read teammate progress, review feedback, and
+  room questions/escalations. Reply or resolve room threads as `@lead` via
+  `looper_worker_send(task_id=..., to="@<seat>"|"@all", body=..., kind="room", reply_to=<msg_id>, resolved=True)`.
 """
 
 # Appended to the (editable) system prompt on every call: Looper's tools are code's, so is how to use them.
@@ -4723,6 +4726,8 @@ class ManagerAgent:
 
     async def stop_coordinator_session(self, session_key: str, *, via: str = "task_stop") -> bool:
         """Stop any in-flight coordinator turn and resident process bound to ``session_key`` (``task:web:<task_id>``)."""
+        if session_key.startswith("schedule:"):
+            session_key = session_routing.task_key(f"schedule-{session_key.removeprefix('schedule:')}").text
         task_id = session_key.removeprefix("task:web:") if session_key.startswith("task:web:") else None
         stopped_any = False
         for tok in list(self._turns.live()):

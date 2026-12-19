@@ -699,6 +699,25 @@ async def _instruct(call: Call, *, from_operator: bool | None = None) -> dict[st
             await call.platform.bus.publish(MessageEnvelope.create(
                 source=call.manager_address, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
                 payload={"task_id": task_id}))
+        elif task.get("coordinator_mode") == "employee":
+            lw = getattr(call.platform, "live_workers", None) or project_ops.current_live_workers()
+            snippet = str(call.arguments["text"]).strip()[:400]
+            if lw is not None and hasattr(lw, "wake_coordinator"):
+                await lw.wake_coordinator(
+                    task_id,
+                    reason="task_supplement",
+                    summary=f"New task supplement (#{supplement_id}): {snippet}",
+                )
+            else:
+                from ..session_routing import task_key
+                coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+                await project_ops._wake_employee_coordinator(
+                    call.platform.bus,
+                    task,
+                    coord_key=coord_key,
+                    reason="task_supplement",
+                    note=f"New task supplement (#{supplement_id}): {snippet}",
+                )
         return supplement_id
 
     from .service import operator_call

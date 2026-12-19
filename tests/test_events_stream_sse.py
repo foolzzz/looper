@@ -824,3 +824,55 @@ def test_scheduler_emits_schedule_changed_on_command_finish(monkeypatch: pytest.
         bc.unsubscribe_events(sub)
 
     asyncio.run(_run())
+
+
+def test_v1_read_only_risk_none_operations_do_not_emit_sse_or_bump_config_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read-only v1 endpoints with Operation.risk=None (e.g. attention.settings_get, cost_guard.get)
+    must never trigger _on_v1_mutation SSE feedback loops or config_revision bumps."""
+    from looper.agents import api_v1
+
+    bc = Broadcaster(ring_size=16, epoch="ro1")
+    sub = bc.subscribe_events("*")
+    server = AgentHTTPServer(
+        host="127.0.0.1",
+        port=0,
+        web_adapter=WebChannelAdapter(),
+        task_router=SimpleNamespace(),
+        supervisor=SimpleNamespace(agents=[]),
+        broadcaster=bc,
+    )
+    rev_before = config_revision.current()
+
+    # Read-only endpoints with risk=None (real registered Operations) must publish ZERO events.
+    ops_by_path = {op.path: op for op in api_v1.operations()}
+    read_cases = [
+        ("/api/v1/attention/settings_get", ops_by_path.get("/api/v1/attention/settings_get")),
+        ("/api/v1/cost_guard/get", ops_by_path.get("/api/v1/cost_guard/get")),
+        ("/api/v1/ledger/page", ops_by_path.get("/api/v1/ledger/page")),
+        ("/api/v1/operator_chat/messages", ops_by_path.get("/api/v1/operator_chat/messages")),
+        ("/api/v1/system/check", SimpleNamespace(operation_id="system.check", risk=None)),
+    ]
+    for path, op in read_cases:
+        assert op is not None, f"expected registered operation for {path}"
+        server._on_v1_mutation(path, op, {"status": "ok", "result": {}})
+    assert sub.empty(), "Read-only v1 operations must not emit SSE *.changed events"
+    assert config_revision.current() == rev_before
+
+    # Genuine mutations still publish SSE topics and bump config_revision when applicable.
+    ack_op = SimpleNamespace(operation_id="attention.ack", risk="low")
+    server._on_v1_mutation("/api/v1/attention/ack", ack_op, {"status": "ok", "result": {}})
+    eid, tid, ev = sub.get_nowait()
+    assert eid == "ro1:1" and tid == "*"
+    assert ev["type"] == "attention.changed"
+    assert ev["operation"] == "attention.ack"
+
+    prof_op = SimpleNamespace(operation_id="profiles.update", risk="low")
+    server._on_v1_mutation("/api/v1/profiles/update", prof_op, {"status": "ok", "result": {}})
+    eid2, _, ev2 = sub.get_nowait()
+    assert eid2 == "ro1:2"
+    assert ev2["type"] == "system.changed"
+    assert config_revision.current() > rev_before
+    bc.unsubscribe_events(sub)
+

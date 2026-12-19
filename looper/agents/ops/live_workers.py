@@ -55,6 +55,8 @@ async def _worker_send(call: Call) -> dict[str, Any]:
         delivery=str(args.get("delivery") or "steer"),
         interrupt=bool(args.get("interrupt", False)),
         keep_open=args.get("keep_open"),
+        reply_to=args.get("reply_to"),
+        resolved=bool(args.get("resolved", False)),
     )
 
 
@@ -204,8 +206,8 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         name="looper_worker_send",
         description=(
-            "Send an instruction, follow-up, steer, or interrupt message to one or more live workers "
-            "(by dispatch_id, seat_key, @all, @idle, or @<role>)."
+            "Send an instruction, follow-up, steer, interrupt, or Task Room (@lead) message to one or more live "
+            "workers (by dispatch_id, seat_key, @all, @idle, or @<role>)."
         ),
         schema={
             "type": "object",
@@ -219,6 +221,8 @@ TOOLS: tuple[Tool, ...] = (
                 "delivery": {"type": "string", "enum": ["steer", "interrupt", "queue"]},
                 "interrupt": {"type": "boolean"},
                 "keep_open": {"type": "boolean"},
+                "reply_to": {"type": "integer", "minimum": 1},
+                "resolved": {"type": "boolean"},
             },
         },
         risk=Risk.WRITE,

@@ -39,7 +39,7 @@ from .library import EMPTY_LIBRARY
 from .managers_api import DEFAULT_MANAGER_ID
 from .message import MessageEnvelope, MessageType, channel_address, manager_address
 from .ops import ErrorCode, OpError
-from .room import Member, MemberKind, Presence, RoomInput, Seat
+from .room import PLANNER, Member, MemberKind, Presence, RoomInput, Seat
 from .runtimes import RuntimeUnsupported
 from .runtimes.channel import DeliveryResult
 from .runtimes.live_session import LiveChatSession, LiveTurnResult, build_live_session
@@ -3716,6 +3716,37 @@ class LiveWorkerPool:
                             reason="worker_completed",
                             delay_seconds=2.0,
                         )
+                elif (
+                    handle.task_id is not None
+                    and handle.dispatch_kind == "task"
+                    and handle.role_kind == "review"
+                    and not result.interrupted
+                ):
+                    refreshed = None
+                    all_task_rows = []
+                    with contextlib.suppress(Exception):
+                        refreshed = await db_live_workers.get_dispatch(handle.dispatch_id)
+                        all_task_rows = await db_live_workers.list_dispatches(task_id=handle.task_id)
+                    if refreshed is not None and refreshed.get("review_verdict") == "approved":
+                        remaining_working = [
+                            r for r in all_task_rows
+                            if r.get("id") != handle.dispatch_id and r.get("state") in ("starting", "working")
+                        ]
+                        other_unapproved = any(
+                            r.get("role_kind") == "review"
+                            and r.get("id") != handle.dispatch_id
+                            and r.get("state") not in ("released", "failed")
+                            and r.get("review_verdict") != "approved"
+                            for r in all_task_rows
+                        )
+                        if not remaining_working and not other_unapproved:
+                            self._schedule_operator_lead_wake(
+                                handle.task_id,
+                                f"reviewer @{handle.seat_key} turn finished (approved)",
+                                immediate=True,
+                                reason="review_approved",
+                                delay_seconds=1.0,
+                            )
                 await self._enforce_idle_lru(exclude_dispatch_id=handle.dispatch_id)
 
     async def _enforce_idle_lru(self, *, exclude_dispatch_id: str | None = None) -> None:
@@ -3810,11 +3841,29 @@ class LiveWorkerPool:
         """Compute All-Seats Consensus for ``task_id`` across active seats and unresolved room concern threads."""
         rows = await db_live_workers.list_dispatches(task_id=task_id)
         working_seats = [str(r["seat_key"]) for r in rows if r["state"] in ("starting", "working")]
-        agreed_seats = [
-            str(r["seat_key"])
+        agreed_seats: list[str] = []
+        for r in rows:
+            if r["state"] not in ("idle", "released") or r.get("last_outcome") == "failed":
+                continue
+            if r["role_kind"] == "review":
+                if r.get("review_verdict") == "approved":
+                    agreed_seats.append(str(r["seat_key"]))
+            elif int(r.get("turn_count") or 0) > 0 or r.get("last_outcome") == "succeeded":
+                agreed_seats.append(str(r["seat_key"]))
+        any_work_done = any(
+            r["role_kind"] == "work" and (int(r.get("turn_count") or 0) > 0 or r.get("last_outcome") == "succeeded")
             for r in rows
-            if r["state"] in ("idle", "released") and r.get("last_outcome") != "failed"
-        ]
+        )
+        unapproved_active_reviewer = any(
+            r["role_kind"] == "review"
+            and r["state"] not in ("released", "failed")
+            and (
+                r.get("review_verdict") == "changes_requested"
+                or (any_work_done and r.get("review_verdict") != "approved")
+            )
+            for r in rows
+        )
+        any_failed_active_seat = any(r["role_kind"] == "work" and r["state"] == "failed" for r in rows) and not any_work_done
         open_concerns: list[dict[str, Any]] = []
         try:
             msgs = await db_room.messages(task_id)
@@ -3863,7 +3912,12 @@ class LiveWorkerPool:
                     "body_preview": str(latest_q.get("body") or "").strip()[:200],
                 })
         return {
-            "ready": len(working_seats) == 0 and len(open_concerns) == 0,
+            "ready": (
+                len(working_seats) == 0
+                and len(open_concerns) == 0
+                and not unapproved_active_reviewer
+                and not any_failed_active_seat
+            ),
             "agreed_seats": agreed_seats,
             "working_seats": working_seats,
             "open_concerns": open_concerns,
@@ -3878,6 +3932,26 @@ class LiveWorkerPool:
         task_override = task.get("review_enabled")
         eff_rev = resolve_effective_review_enabled(task_override, glob_rev)
         consensus = await self.consensus_status(task_id)
+        recent_room_messages: list[dict[str, Any]] = []
+        try:
+            msgs = await db_room.messages(task_id, limit=20, newest_first=True)
+            for msg in reversed(msgs):
+                recent_room_messages.append({
+                    "id": int(msg["id"]),
+                    "thread_id": int(msg.get("thread_id") or msg["id"]),
+                    "sender_seat": str(msg.get("sender_seat") or ""),
+                    "sender_kind": str(msg.get("sender_kind") or ""),
+                    "kind": str(msg.get("kind") or "info"),
+                    "audience": list(msg.get("audience") or ()),
+                    "audience_all": bool(msg.get("audience_all")),
+                    "reply_to": msg.get("reply_to"),
+                    "delivery_state": msg.get("delivery_state"),
+                    "resolved_by": msg.get("resolved_by"),
+                    "body": str(msg.get("body") or "")[:500],
+                    "created_at": _stamp(msg.get("created_at")) or "",
+                })
+        except Exception:
+            logger.debug("could not read recent room messages for task %s", task_id, exc_info=True)
         return {
             "task_id": task_id,
             "coordinator_mode": str(task.get("coordinator_mode") or DEFAULT_COORDINATOR_MODE),
@@ -3886,6 +3960,7 @@ class LiveWorkerPool:
             "global_review_enabled": glob_rev,
             "task_review_override": task_override,
             "consensus": consensus,
+            "recent_room_messages": recent_room_messages,
             "workers": [serialize_worker(row) for row in rows],
         }
 
@@ -3971,6 +4046,8 @@ class LiveWorkerPool:
         delivery: str = "steer",
         interrupt: bool = False,
         keep_open: bool | None = None,
+        reply_to: int | None = None,
+        resolved: bool = False,
     ) -> dict[str, Any]:
         text = body.strip()
         if not text:
@@ -3980,6 +4057,32 @@ class LiveWorkerPool:
         targets = await self._resolve_targets(task_id, to)
         if not targets:
             raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
+
+        if (kind == "room" or reply_to is not None) and self._room is not None:
+            room_on = False
+            with contextlib.suppress(Exception):
+                room_on = await self._room.enabled(task_id)
+            if room_on:
+                room_to = ["all"] if to.strip() == "@all" else [str(r["seat_key"]) for r in targets]
+                room_kind = "answer" if reply_to is not None else ("announce" if room_to == ["all"] else "info")
+                room_post = await self._room.post(
+                    task_id,
+                    Seat(PLANNER, PLANNER, MemberKind.PLANNER),
+                    kind=room_kind,
+                    body=text,
+                    to=room_to,
+                    reply_to=int(reply_to) if reply_to is not None else None,
+                    resolved=bool(resolved),
+                )
+                matched_ids = [str(r["id"]) for r in targets]
+                return {
+                    "task_id": task_id,
+                    "matched_dispatches": matched_ids,
+                    "delivery_mode": "room_posted",
+                    "delivery_modes": ["room_posted" for _ in matched_ids],
+                    "interrupt_statuses": ["room_posted" for _ in matched_ids],
+                    "room_message": room_post,
+                }
 
         formatted = f"[{kind.upper()}] {text}" if kind and kind != "instruct" else text
         matched_ids: list[str] = []
@@ -4296,6 +4399,36 @@ class LiveWorkerPool:
                     )
                 self._signal_review_event(task_id)
                 result_extra["review_verdict"] = "approved"
+                all_task_rows: list[dict[str, Any]] = []
+                with contextlib.suppress(Exception):
+                    all_task_rows = await db_live_workers.list_dispatches(task_id=task_id)
+                other_working = any(
+                    r.get("id") != did and r.get("state") in ("starting", "working")
+                    for r in all_task_rows
+                )
+                other_unapproved = any(
+                    r.get("role_kind") == "review"
+                    and r.get("id") != did
+                    and r.get("state") not in ("released", "failed")
+                    and r.get("review_verdict") != "approved"
+                    for r in all_task_rows
+                )
+                if not other_working and not other_unapproved:
+                    self._schedule_operator_lead_wake(
+                        task_id,
+                        f"reviewer @{seat_key} approved: {(summary or 'approved').strip()[:180]}",
+                        immediate=True,
+                        reason="review_approved",
+                    )
+                await self._mirror_done_to_room(
+                    task_id=task_id,
+                    seat_key=seat_key,
+                    role_kind="review",
+                    outcome=outcome,
+                    summary=summary,
+                    files=files,
+                    review_verdict="approved",
+                )
             else:
                 rounds = int(row.get("fast_fix_rounds") or 0)
                 total_ff = int(row.get("total_fast_fix_rounds") or 0)
@@ -4329,6 +4462,17 @@ class LiveWorkerPool:
                         result_extra["fast_fix_round"] = rounds + 1
                         result_extra["fast_fix_target"] = work_target["seat_key"]
                         result_extra["fast_fix_delivery"] = send_res["delivery_mode"]
+                    await self._mirror_done_to_room(
+                        task_id=task_id,
+                        seat_key=seat_key,
+                        role_kind="review",
+                        outcome=outcome,
+                        summary=summary,
+                        files=files,
+                        review_verdict="changes_requested",
+                        target_seat=str(work_target["seat_key"]) if work_target is not None else None,
+                        fast_fix_round=rounds + 1,
+                    )
                 else:
                     updated = await db_live_workers.update_dispatch(did, updates)
                     self._signal_review_event(task_id)
@@ -4342,6 +4486,17 @@ class LiveWorkerPool:
                     )
                     result_extra["escalated_to_coordinator"] = True
                     result_extra["coordinator_woken"] = woke
+                    await self._mirror_done_to_room(
+                        task_id=task_id,
+                        seat_key=seat_key,
+                        role_kind="review",
+                        outcome=outcome,
+                        summary=summary,
+                        files=files,
+                        review_verdict="changes_requested",
+                        target_seat=str(work_target["seat_key"]) if work_target is not None else None,
+                        fast_fix_round=rounds,
+                    )
         else:
             if outcome == "failed" and row.get("first_pass_approved") is None:
                 updates["first_pass_approved"] = False
@@ -4353,6 +4508,14 @@ class LiveWorkerPool:
                 effective_turn = (turn_no + 1) if (handle is not None and handle.state == "working") else turn_no
                 self._maybe_schedule_async_review(task_id, did, turn_count=effective_turn)
                 result_extra["async_review_triggered"] = True
+            await self._mirror_done_to_room(
+                task_id=task_id,
+                seat_key=seat_key,
+                role_kind="work",
+                outcome=outcome,
+                summary=summary,
+                files=files,
+            )
 
         self._publish_state(updated or row)
         from ..db import activity as db_activity
@@ -4730,6 +4893,68 @@ class LiveWorkerPool:
             logger.debug("remind_seat failed for %s/%s", task_id, seat_key, exc_info=True)
             return False
 
+    async def _mirror_done_to_room(
+        self,
+        *,
+        task_id: str,
+        seat_key: str,
+        role_kind: str,
+        outcome: str,
+        summary: str,
+        files: Sequence[str] = (),
+        review_verdict: str | None = None,
+        target_seat: str | None = None,
+        fast_fix_round: int | None = None,
+    ) -> None:
+        """Mirror a seat's ``looper_worker_done`` report into Task Room so teammates and the Room tab stay in sync."""
+        if self._room is None:
+            return
+        try:
+            if not await self._room.enabled(task_id):
+                return
+            snippet = (summary or ("LGTM" if review_verdict == "approved" else "Turn completed.")).strip()[:900]
+            if role_kind == "review":
+                if review_verdict == "approved":
+                    body = f"[REVIEW APPROVED] {snippet}"
+                    kind = "announce"
+                    audience: list[str] = []
+                    audience_all = True
+                    cc_planner = True
+                else:
+                    round_tag = f" · fast-fix {fast_fix_round}/{MAX_FAST_FIX_ROUNDS}" if fast_fix_round else ""
+                    body = f"[CHANGES REQUESTED{round_tag}] {snippet}"
+                    kind = "info"
+                    audience = [target_seat] if target_seat else []
+                    audience_all = not bool(audience)
+                    cc_planner = True
+                sender_kind = "review"
+            else:
+                file_line = f"\nFiles: {', '.join(files[:10])}" if files else ""
+                body = f"[DONE · {outcome}] {snippet}{file_line}"
+                kind = "announce"
+                audience = []
+                audience_all = True
+                cc_planner = False
+                sender_kind = "work"
+            stored = await db_room.add(
+                task_id,
+                sender_seat=seat_key,
+                sender_kind=sender_kind,
+                kind=kind,
+                body=body,
+                audience=audience,
+                audience_all=audience_all,
+                cc_planner=cc_planner,
+                via="worker_done",
+                assign_self_thread=True,
+            )
+            if hasattr(self._room, "_publish_room_message"):
+                self._room._publish_room_message(task_id, stored)
+            if hasattr(self._room, "_wake_inboxes"):
+                self._room._wake_inboxes(task_id)
+        except Exception:
+            logger.debug("task %s: failed to mirror worker_done to room", task_id, exc_info=True)
+
     async def wake_coordinator(
         self,
         task_id: str,
@@ -4742,6 +4967,9 @@ class LiveWorkerPool:
             return False
         task = await db_live_workers.get_task_coordinator(task_id)
         if task is None or task.get("coordinator_mode") != "employee":
+            return False
+        task_status = task.get("status")
+        if task_status is not None and task_status not in db_tasks.ACTIVE_STATUSES:
             return False
         manager_id = str(task.get("manager_id") or DEFAULT_MANAGER_ID)
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)

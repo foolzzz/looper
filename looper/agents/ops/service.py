@@ -810,9 +810,11 @@ class ManagerOps:
             return _error(ErrorCode.INVALID, f"no tool {name!r}; the tools are: {', '.join(self._scope.tools)}")
         # With session routing on, sessions run in parallel: a call belongs only to the turn its binding names.
         bound = self._bindings.get(binding) if binding else None
-        self._observe_turn(name, binding, bound, enforced=enforced)
-        turn = (bound if enforced else self._turn) or Turn(channel=None, chat=None)
         resolved_session = session_key or (self._binding_sessions.get(binding) if binding else None) or MAIN_SESSION
+        self._observe_turn(name, binding, bound, enforced=enforced, session_key=resolved_session)
+        turn = (
+            bound if enforced else (self._session_turns.get(resolved_session) or self._turn)
+        ) or Turn(channel=None, chat=None)
         if _audience(tool) is Audience.OPERATOR:
             # Only the turn the call is bound to, whatever the stop switch: no binding, or one Looper did not give, is
             # Claude's own turn; a turn that ended refuses it (below).
@@ -1488,12 +1490,25 @@ class ManagerOps:
     # --- The Manager's turns ---
 
     def register(self, turn: Turn, binding: str, *, session_key: str = MAIN_SESSION) -> None:
-        """Calls that carry ``binding`` belong to ``turn``; the last ``BINDINGS_KEPT`` stay, ended turns too."""
+        """Calls that carry ``binding`` belong to ``turn``; the last ``BINDINGS_KEPT`` stay, ended turns too.
+        Active answering turns are preserved ahead of ended turns when pruning."""
         self._bindings[binding] = turn
         self._binding_sessions[binding] = session_key
         self._bindings.move_to_end(binding)
         while len(self._bindings) > BINDINGS_KEPT:
-            old, _ = self._bindings.popitem(last=False)
+            active_published = set(self._published_bindings.values()) if hasattr(self, "_published_bindings") else set()
+            victim: str | None = None
+            for candidate, candidate_turn in self._bindings.items():
+                if candidate == binding:
+                    continue
+                if candidate_turn.state is not TurnState.ANSWERING and candidate not in active_published:
+                    victim = candidate
+                    break
+            if victim is not None:
+                self._bindings.pop(victim, None)
+                old = victim
+            else:
+                old, _ = self._bindings.popitem(last=False)
             self._binding_sessions.pop(old, None)
             self._expected.pop(old, None)
             self._expected_event.pop(old, None)
@@ -1573,10 +1588,21 @@ class ManagerOps:
 
     # --- Observe-only binding (stop off) ---
 
-    def _observe_turn(self, tool: str, binding: str | None, bound: Turn | None, *, enforced: bool) -> None:
-        """Count a call whose binding names another turn than the one running when it came (which it runs in
-        while the binding only observes)."""
-        running = self._turn
+    def _observe_turn(
+        self,
+        tool: str,
+        binding: str | None,
+        bound: Turn | None,
+        *,
+        enforced: bool,
+        session_key: str | None = None,
+    ) -> None:
+        """Count a call whose binding names another turn than the one running in its session when it came."""
+        running = (
+            self._session_turns.get(session_key)
+            if session_key and session_key in self._session_turns
+            else (self._turn if session_key in (None, MAIN_SESSION) else None)
+        )
         if binding is None:
             if running is not None:
                 self._mismatch("no_binding", running, tool, enforced=enforced)

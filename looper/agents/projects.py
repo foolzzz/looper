@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from collections import OrderedDict
@@ -542,6 +543,12 @@ async def delete_project(project_id: str, bus: MessageBus, source: AgentAddress,
     return {"deleted": project_id}
 
 
+def _remove_live_workers_dir(runtime_root: Path, task_id: str) -> None:
+    live_workers_dir = runtime_root / ".local" / "live-workers" / task_id
+    if live_workers_dir.exists():
+        shutil.rmtree(live_workers_dir, ignore_errors=True)
+
+
 async def delete_task(task_id: str, runtime_root: Path | None, *,
                       task_router: TaskRouter | None = None,
                       expected_project_id: str | None = None) -> dict[str, Any]:
@@ -578,11 +585,15 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         # Steps belong to the task checkout. Commit what the task left to its result branch, which stays.
         await task_workspaces.finish(task_id, deleted=True, pool=conn)
         await db_tasks.delete_task(task_id, pool=conn)
+    if lw := current_live_workers():
+        with suppress(Exception):
+            await lw.on_task_ended(task_id)
     task_containers.on_task_deleted(task_id, container_roots)  # queued for the steward; never waits for Docker
     if runtime_root is not None:
         from .acceptance_artifacts import remove_task as remove_evidence
         from .room import remove_run_sessions
         await asyncio.to_thread(remove_evidence, runtime_root, task_id)
+        await asyncio.to_thread(_remove_live_workers_dir, runtime_root, task_id)
         await asyncio.to_thread(remove_run_sessions, runtime_root, task_id)
     if task_router is not None:
         task_router.forget_task(task_id)
@@ -2092,6 +2103,15 @@ async def edit_requirement(
         await bus.publish(MessageEnvelope.create(
             source=source, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
             payload={"task_id": task_id}))
+    elif task.get("coordinator_mode") == "employee" and task["status"] in db_tasks.ACTIVE_STATUSES:
+        lw = current_live_workers()
+        note = f"Task requirement updated (v{version}): {requirement.strip()[:400]}"
+        if lw is not None and hasattr(lw, "wake_coordinator"):
+            await lw.wake_coordinator(task_id, reason="requirement_edited", summary=note)
+        else:
+            from .session_routing import task_key
+            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+            await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="requirement_edited", note=note)
     return {"task_id": task_id, "version": version, "requirement": requirement}
 
 

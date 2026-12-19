@@ -658,6 +658,25 @@ class RoomService:
 
     # --- Context ---
 
+    async def _roster_with_live(
+        self,
+        task_id: str,
+        steps: Sequence[Mapping[str, Any]],
+        consulting: set[str] | None = None,
+    ) -> list[Member]:
+        roster = members(steps, self._runs(task_id), consulting or set())
+        if self.live_workers_provider is not None:
+            extra = self.live_workers_provider(task_id)
+            if inspect.isawaitable(extra):
+                extra = await extra
+            if extra:
+                seen = {m.seat for m in roster}
+                for member in extra:
+                    if member.seat not in seen:
+                        roster.append(member)
+                        seen.add(member.seat)
+        return roster
+
     async def _context(self, task_id: str, *, live: bool = True) -> _Context:
         task = await db_tasks.get_task(task_id)
         if task is None:
@@ -671,17 +690,7 @@ class RoomService:
                                                "more messages")
         steps = await db_steps.list_steps(task_id)
         consulting = {c["seat"] for c in await db_room.consults(task_id) if c["state"] == "running"}
-        roster = members(steps, self._runs(task_id), consulting)
-        if self.live_workers_provider is not None:
-            extra = self.live_workers_provider(task_id)
-            if inspect.isawaitable(extra):
-                extra = await extra
-            if extra:
-                seen = {m.seat for m in roster}
-                for member in extra:
-                    if member.seat not in seen:
-                        roster.append(member)
-                        seen.add(member.seat)
+        roster = await self._roster_with_live(task_id, steps, consulting)
         return _Context(task, execution, roster)
 
     def _runs(self, task_id: str) -> dict[str, tuple[str, datetime]]:
@@ -1329,8 +1338,8 @@ class RoomService:
                 return await db_room.move_consult(consult_id, "failed", expect=expect, pool=conn,
                                                   fallback_reason=FallbackReason.ROOM_OFF.value,
                                                   detail="its task's agent room was turned off")
-            context = _Context(task, execution, members(await db_steps.list_steps(task_id, pool=conn),
-                                                        self._runs(task_id)))
+            roster = await self._roster_with_live(task_id, await db_steps.list_steps(task_id, pool=conn))
+            context = _Context(task, execution, roster)
             member = context.member(seat)
             kind = MemberKind.REVIEW if member and member.kind is MemberKind.REVIEW else MemberKind.WORK
             row = await db_room.move_consult(consult_id, state, expect=expect, pool=conn, **columns)
@@ -1636,8 +1645,8 @@ class RoomService:
                        and w["seat"] != seat.key]
             if not watches:
                 return
-            context = _Context({}, ProjectExecution(), members(await db_steps.list_steps(task_id),
-                                                               self._runs(task_id)))
+            roster = await self._roster_with_live(task_id, await db_steps.list_steps(task_id))
+            context = _Context({}, ProjectExecution(), roster)
             for watch in watches:
                 await self._fire(task_id, context, watch, f"{seat.key} is {state}")
         except Exception:
@@ -1733,7 +1742,34 @@ class RoomService:
                 self._wake_deadlines.pop(task_id, None)
         if self.live_worker_pool is not None and hasattr(self.live_worker_pool, "wake_coordinator"):
             try:
-                woke = self.live_worker_pool.wake_coordinator(task_id)
+                summary = ""
+                try:
+                    recent = await db_room.messages(task_id, limit=6, newest_first=True)
+                    pending = [
+                        r for r in reversed(recent)
+                        if r.get("planner_pending")
+                        or PLANNER in (r.get("audience") or ())
+                        or r.get("delivery_state") == "circuit_broken"
+                    ]
+                    chosen = pending[-3:] if pending else list(reversed(recent))[-2:]
+                    if chosen:
+                        lines = [
+                            f"- #{m['id']} (thread #{m.get('thread_id') or m['id']}) {m.get('sender_seat')} [{m.get('kind')}]: "
+                            f"{_line(str(m.get('body') or ''), 180)}"
+                            for m in chosen
+                        ]
+                        lines.append(
+                            "Inspect via looper_worker_list or reply/resolve in the room via "
+                            "looper_worker_send(kind='room', reply_to=<msg_id>, resolved=True)."
+                        )
+                        summary = "\n".join(lines)
+                except Exception:
+                    logger.debug("task %s: could not build room wake summary", task_id, exc_info=True)
+                sig = inspect.signature(self.live_worker_pool.wake_coordinator)
+                if "summary" in sig.parameters:
+                    woke = self.live_worker_pool.wake_coordinator(task_id, reason="room", summary=summary)
+                else:
+                    woke = self.live_worker_pool.wake_coordinator(task_id)
                 if inspect.isawaitable(woke):
                     woke = await woke
                 if woke:
