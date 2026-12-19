@@ -226,6 +226,61 @@ def test_live_worker_turn_success_records_activity_and_wakes_coordinator():
     asyncio.run(_run())
 
 
+def test_live_worker_turn_success_skips_coordinator_wake_while_unapproved_shadow_reviewer_is_active():
+    async def _run():
+        pool = LiveWorkerPool(idle_ttl_seconds=60)
+        wakes: list[tuple[str, str, str]] = []
+
+        async def fake_wake(task_id: str, *, reason: str = "room", summary: str = "") -> bool:
+            wakes.append((task_id, reason, summary))
+            return True
+
+        pool.wake_coordinator = fake_wake  # type: ignore[method-assign]
+        session = MagicMock()
+        session.can_steer = False
+        session.run_turn = AsyncMock(return_value=LiveTurnResult(outcome="succeeded", summary="Fast-fix applied."))
+        handle = _LiveHandle(
+            dispatch_id="lw-ff",
+            task_id="task-ff1",
+            project_id="proj-1",
+            manager_id="manager",
+            seat_key="dev@w1",
+            role_kind="work",
+            role_key="dev",
+            session=session,
+            prompt_signature="sig-ff",
+            run_id="run-ff",
+            work_dir="/tmp/ws",
+            state="working",
+            dispatch_kind="task",
+        )
+        pool._handles["lw-ff"] = handle
+
+        with (
+            patch("looper.agents.live_workers.db_llm_records.start_record", new=AsyncMock(return_value=9)),
+            patch("looper.agents.live_workers.db_llm_records.finish_record", new=AsyncMock()),
+            patch("looper.agents.live_workers.db_live_workers.get_dispatch", new=AsyncMock(return_value={
+                "id": "lw-ff", "task_id": "task-ff1", "turn_count": 0, "state": "working",
+                "seat_key": "dev@w1", "role_kind": "work",
+            })),
+            patch("looper.agents.live_workers.db_live_workers.update_dispatch", new=AsyncMock(return_value={
+                "id": "lw-ff", "task_id": "task-ff1", "manager_id": "manager", "work_dir": "/tmp/ws",
+                "state": "idle", "seat_key": "dev@w1", "role_kind": "work",
+            })),
+            patch("looper.agents.live_workers.db_live_workers.list_dispatches", new=AsyncMock(return_value=[
+                {"id": "lw-ff", "role_kind": "work", "state": "idle", "review_verdict": None},
+                {"id": "lw-rev", "role_kind": "review", "state": "idle", "review_verdict": "changes_requested"},
+            ])),
+            patch("looper.db.activity.insert_activity", new=AsyncMock(return_value=1)),
+        ):
+            await pool._run_turn_loop(handle, "Fix line 42", 1)
+            await asyncio.sleep(0.05)
+
+        assert wakes == []
+
+    asyncio.run(_run())
+
+
 def test_live_worker_failure_with_empty_error_still_fails_records_error_and_wakes():
     async def _run():
         pool = LiveWorkerPool(idle_ttl_seconds=60)

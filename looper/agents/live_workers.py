@@ -3114,27 +3114,39 @@ class LiveWorkerPool:
                     )
                 await self._release_handle(handle.dispatch_id, persist=False)
             else:
-                if handle.task_id is not None and handle.dispatch_kind == "task" and not result.interrupted:
-                    remaining_working: list[dict[str, Any]] = []
+                if (
+                    handle.task_id is not None
+                    and handle.dispatch_kind == "task"
+                    and handle.role_kind == "work"
+                    and not result.interrupted
+                ):
+                    all_task_rows: list[dict[str, Any]] = []
                     with contextlib.suppress(Exception):
-                        remaining_working = await db_live_workers.list_dispatches(
-                            task_id=handle.task_id,
-                            states=("starting", "working"),
+                        all_task_rows = await db_live_workers.list_dispatches(task_id=handle.task_id)
+                    active_unapproved_reviewer = any(
+                        r.get("role_kind") == "review"
+                        and r.get("state") != "released"
+                        and r.get("review_verdict") != "approved"
+                        for r in all_task_rows
+                    )
+                    if not active_unapproved_reviewer:
+                        remaining_working = [
+                            r for r in all_task_rows if r.get("state") in ("starting", "working")
+                        ]
+                        all_done = len(remaining_working) == 0
+                        sum_snippet = (result.summary or "").strip().replace("\n", " ")[:200]
+                        note = (
+                            f"seat @{handle.seat_key} finished"
+                            + (f": {sum_snippet}" if sum_snippet else "")
+                            + (" (all workers idle/done)" if all_done else f" ({len(remaining_working)} still working)")
                         )
-                    all_done = len(remaining_working) == 0
-                    sum_snippet = (result.summary or "").strip().replace("\n", " ")[:200]
-                    note = (
-                        f"seat @{handle.seat_key} finished"
-                        + (f": {sum_snippet}" if sum_snippet else "")
-                        + (" (all workers idle/done)" if all_done else f" ({len(remaining_working)} still working)")
-                    )
-                    self._schedule_operator_lead_wake(
-                        handle.task_id,
-                        note,
-                        immediate=all_done,
-                        reason="worker_completed",
-                        delay_seconds=2.0,
-                    )
+                        self._schedule_operator_lead_wake(
+                            handle.task_id,
+                            note,
+                            immediate=all_done,
+                            reason="worker_completed",
+                            delay_seconds=2.0,
+                        )
                 await self._enforce_idle_lru(exclude_dispatch_id=handle.dispatch_id)
 
     async def _enforce_idle_lru(self, *, exclude_dispatch_id: str | None = None) -> None:

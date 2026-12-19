@@ -599,6 +599,12 @@ def test_async_live_reviewer_toggle_fast_fix_and_finish_convergence(tmp_path: Pa
             assert blocked["finish_blocked_by_review"] is True
             assert (await db_tasks.get_task(tid))["status"] != "completed"
 
+            # Clear any initial completion wake emitted before async review was toggled ON;
+            # during active review fast-fix rounds 1 & 2, neither work completion nor reviewer
+            # changes_requested should wake the coordinator.
+            await asyncio.sleep(0)
+            published.clear()
+
             # Fast-fix round 1 & 2: reviewer changes_requested -> 0ms direct steer/dispatch to dev@w1 (NO coordinator wake!)
             r1 = await lw_pool.record_worker_done(
                 task_id=tid,
