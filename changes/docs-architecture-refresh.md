@@ -1,3 +1,0 @@
-### Changed
-
-- **Core architecture documentation refresh**: Updated `docs/architecture/agent-system.md` and `docs/architecture/agent-communication-flow.zh-CN.md` to reflect the default Digital Employee Coordinator (`employee` mode) + autonomous Single Task Room `@mention` & All-Seats Consensus / Peer Critic architecture, Legacy Pipeline sunset, Global/Project Resident Specialists & 4D collaboration metrics, Option-A blank ACP warm pool + in-process HTTP MCP + `CodexSharedServerPool`, HTTP/1.1 Keep-Alive/`gzip` + zero-polling global SSE (`RealtimeHub`) + WAL group-commit `MessageBus` + Git/Worktree speedups, and `v2.15.92` Lark CardKit v1 / Telegram live streaming & mid-turn steer parity.
