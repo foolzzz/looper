@@ -1,4 +1,4 @@
-"""Comprehensive tests for Wave IM-2: Lark CardKit v1 streaming, automatic fallback,
+"""Comprehensive tests for Lark CardKit v1 streaming, automatic fallback,
 rich live streaming cards, non-blocking ingress, pre-redact filtering, steer follow-ups,
 and per-chat concurrent outbound delivery.
 """
