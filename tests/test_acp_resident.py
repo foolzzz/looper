@@ -1928,6 +1928,33 @@ def test_cold_miss_auto_primes_blank_pool_and_second_session_hits_same_gemini_di
     assert out["final_size"] == 0
 
 
+def test_acp_resident_turn_parses_json_string_tool_input():
+    from looper.agents.runtimes.acp_resident import AcpResidentTurn
+
+    turn = AcpResidentTurn(runtime_name="agy", model="gemini-4-neon-high", session_id="sid-1")
+    # JSON-object string rawInput parses into a structured dict for turn-binding canonical comparison.
+    str_events = turn.feed({
+        "method": "session/update",
+        "params": {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-json",
+                "name": "looper_worker_list",
+                "status": "in_progress",
+                "rawInput": '{"task_id": "task-1"}',
+            }
+        },
+    })
+    assert len(str_events) == 1
+    assert str_events[0]["type"] == "assistant"
+    block = str_events[0]["message"]["content"][0]
+    assert block["type"] == "tool_use"
+    assert block["name"] == "looper_worker_list"
+    assert block["input"] == {"task_id": "task-1"}
+
+
+
+
 
 
 

@@ -700,6 +700,9 @@ def parse_resident_command(
         else:
             agy_login.note_run_succeeded()
 
+    def _on_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
+        return classify_acp_error(response, method, record_host_login=pool_relpath is None)
+
     resolved_argv = [
         executable,
         "acp",
@@ -745,7 +748,7 @@ def parse_resident_command(
             pool_relpath=pool_relpath,
             pool_slot=pool_slot,
         ),
-        on_error_hook=classify_acp_error,
+        on_error_hook=_on_error,
         on_success_hook=_on_success,
         prompt_steers=True,
         warm_key=key,
@@ -1069,20 +1072,22 @@ class AgyRuntime(RuntimeAdapter):
         from .agy_channel import AgyChannel
 
         del max_turns
+        record_host_login = getattr(launch, "pool_account", None) is None
         if launch.no_tools:
             return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model,
-                              mcp_servers=(), directories=(), read_only=True, no_tools=True, run_dir=session_dir)
+                              mcp_servers=(), directories=(), read_only=True, no_tools=True, run_dir=session_dir,
+                              record_host_login=record_host_login)
         if launch.consult:
             consult_meta = (session_dir / CONSULT_META_FILE) if session_dir is not None else None
             return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model,
                               mcp_servers=(), directories=(), read_only=True, run_dir=session_dir,
-                              consult_meta=consult_meta)
+                              consult_meta=consult_meta, record_host_login=record_host_login)
         visible = {**child_env.inherited(), **dict(launch.env)}
         servers, _ = acp_mcp_servers(launch.library, visible)
         directories = [*launch.knowledge.add_dirs, *launch.read_dirs]
         return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model, mcp_servers=servers,
                           directories=list(dict.fromkeys(directories)), read_only=launch.read_only,
-                          run_dir=session_dir)
+                          run_dir=session_dir, record_host_login=record_host_login)
 
     def resident_session(self, label: str) -> AcpResidentSession:
         from .acp_resident import AcpResidentSession

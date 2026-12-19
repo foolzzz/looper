@@ -214,6 +214,76 @@ def test_startup_login_check_never_executes_models(monkeypatch, tmp_path, instal
     assert result.status == self_check.SKIP and _calls(calls) == []
 
 
+def test_pooled_agy_accounts_satisfy_login_check_and_login_view(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from looper.db import profile_registry
+
+    executable, _ = _binary(tmp_path, "echo gemini-4-neon-low")
+    monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", executable)
+    monkeypatch.setattr(profile_registry, "login_profile_count", AsyncMock(return_value=1))
+    monkeypatch.setattr(self_check, "_pooled_oauth_coverage", AsyncMock(return_value=(True, 2)))
+    agy_login.note_run_signed_out()
+
+    check = asyncio.run(self_check.agy_login_check())
+    assert check.status == self_check.OK
+    assert check.detail == "managed by account pool (2 active)"
+
+    view = asyncio.run(agy_login.login_view(executable))
+    assert view == {"state": "logged_in", "detail": "managed by account pool (2 active)"}
+
+
+def test_pooled_agy_auth_error_emits_login_failure_without_poisoning_host_login(tmp_path):
+    from looper.agents.runtimes.agy import parse_resident_command
+    from looper.agents.runtimes.agy_channel import AgyChannel, classify_acp_error
+
+    # Resident pooled spec hook sets login_required=True for per-account failover without mutating host login.
+    prompt_file = tmp_path / ".local" / "prompts" / "p.md"
+    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+    prompt_file.write_text("# prompt\n", encoding="utf-8")
+    acct_dir = tmp_path / ".local" / "accounts" / "agy" / "acct_5cb150394bf1"
+    acct_dir.mkdir(parents=True, exist_ok=True)
+    (acct_dir / "antigravity-unified-oauth-token").write_text(
+        '{"access_token":"tok","refresh_token":"ref"}', encoding="utf-8"
+    )
+    spec = parse_resident_command(
+        ["/usr/local/bin/agy", "acp", "--prompt-file", str(prompt_file), "--pool-relpath", "agy/acct_5cb150394bf1",
+         "--pool-slot", "unified"],
+        label="manager.task.demo",
+    )
+    assert spec.on_error_hook is not None
+    fields = spec.on_error_hook({"error": {"code": -32000, "message": "Please sign in first"}}, "session/prompt")
+    assert fields["login_required"] is True
+    assert agy_login.POOLED_SIGNED_OUT_NOTICE in fields["errors"][0]
+    assert agy_login.observed_status() is None
+
+    # Direct classify_acp_error(record_host_login=False) leaves a healthy host login intact.
+    agy_login.note_run_succeeded()
+    pooled_fields = classify_acp_error(
+        {"error": {"code": -32000, "message": "Unauthenticated"}},
+        "initialize",
+        record_host_login=False,
+    )
+    assert pooled_fields["login_required"] is True
+    assert agy_login.observed_status() is not None
+    assert agy_login.observed_status().state is agy_login.LoginState.LOGGED_IN
+
+    # One-shot pooled AgyChannel also emits FailureCause.LOGIN without overwriting host login.
+    channel = AgyChannel.__new__(AgyChannel)
+    channel._session = "s-1"
+    channel._text = []
+    channel._model = "gemini-4-neon-high"
+    channel._denials = []
+    channel._rate_limited = None
+    channel._login_required = True
+    channel._record_host_login = False
+    event = channel._result(error="agy session/prompt failed: Authentication failed")
+    assert event["login_required"] is True
+    assert agy_login.POOLED_SIGNED_OUT_NOTICE in event["errors"][0]
+    assert AGY.failure_signal(event, None) == Failure(FailureCause.LOGIN)
+    assert agy_login.observed_status().state is agy_login.LoginState.LOGGED_IN
+
+
 def test_upgrade_preserves_a_custom_agy_login_name_and_quota_source(monkeypatch):
     import asyncpg
 
