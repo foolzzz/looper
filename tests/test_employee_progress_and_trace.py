@@ -703,3 +703,36 @@ def test_live_workers_do_not_trigger_missing_attempts_alerts(tmp_path: Path) -> 
         assert counts_after["missing_attempts"] == 1
 
     run_db(check)
+
+
+def test_record_employee_task_activity_broadcasts_utc_timestamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: _record_employee_task_activity must not raise NameError on timezone.utc when broadcasting."""
+    from looper.agents import projects as agents_projects
+
+    published: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    class FakeBroadcaster:
+        def publish(self, task_id: str, event: dict[str, Any], *, activity_row: dict[str, Any]) -> None:
+            published.append((task_id, event, activity_row))
+
+    async def fake_insert_activity(**_kwargs: Any) -> int:
+        return 42
+
+    monkeypatch.setattr(db_activity, "insert_activity", fake_insert_activity)
+    fake_lw = SimpleNamespace(broadcaster=FakeBroadcaster())
+
+    asyncio.run(
+        agents_projects._record_employee_task_activity(
+            "task-tz-regression",
+            "Task started (employee mode)",
+            live_workers=fake_lw,
+        )
+    )
+
+    assert len(published) == 1
+    tid, event, row = published[0]
+    assert tid == "task-tz-regression"
+    assert event["summary"] == "Task started (employee mode)"
+    assert row["seq"] == 42
+    parsed_dt = datetime.fromisoformat(row["created_at"])
+    assert parsed_dt.tzinfo is not None
