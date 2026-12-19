@@ -1325,11 +1325,14 @@ class SessionRouter:
         """Whether any worker has a message."""
         return any(self.holds(session) for session in self._agent._sessions.values())
 
+    def _idle_unlocked(self, session: ManagerSession) -> bool:
+        """Whether ``session`` runs nothing and holds nothing, excluding ``lifecycle_gate``."""
+        return not (session.key in self._reservations or session.key in self._resolving or session.key in self._ending or self.holds(session)
+                    or session.turn_lock.locked() or session.running_token is not None)
+
     def idle(self, session: ManagerSession) -> bool:
         """Whether ``session`` runs nothing and holds nothing: its process may be stopped."""
-        return not (session.key in self._reservations or session.key in self._resolving or session.key in self._ending or self.holds(session)
-                    or session.turn_lock.locked() or session.running_token is not None
-                    or session.lifecycle_gate.locked())
+        return self._idle_unlocked(session) and not session.lifecycle_gate.locked()
 
     async def stop(self) -> None:
         """Cancel every worker; what one was handling stays unsettled (a restart replays it)."""
@@ -1457,8 +1460,13 @@ class SessionRouter:
         if close is None:
             return False
         async with session.lifecycle_gate:
+            if not session.claude.started or not self._idle_unlocked(session):
+                return False
             try:
                 stopped = bool(await close())
+                if not stopped and _can_evict_idle_acp(session.claude):
+                    await session.claude.stop()
+                    stopped = True
             except Exception as exc:
                 logger.warning("%s: could not stop the idle session %s (%s)", self._agent._log, session.key,
                                type(exc).__name__)
@@ -1487,6 +1495,38 @@ class SessionRouter:
 
     def resident_count(self) -> int:
         return sum(1 for session in self._agent._sessions.values() if session.claude.started)
+
+
+def _can_evict_idle_acp(resident: Any) -> bool:
+    """Whether an ACP resident session has no turn or prompt in flight and can be evicted when idle.
+
+    ``AcpResidentSession.try_stop_if_idle`` and ``AcpGrok.try_stop_if_idle`` always return False because
+    ACP v1 has no background-work quiescence acknowledgement. Routed Manager sessions on ACP run no
+    in-process background subagents, so when both the router and the ACP transport have no active turn or
+    in-flight prompt it is safe to stop the process and let the next turn resume via ``session/load``.
+    """
+    from ..runtimes.acp_resident import AcpResidentSession, FallbackAcpResidentSession
+    from ..runtimes.grok_acp import AcpGrok
+
+    if isinstance(resident, FallbackAcpResidentSession):
+        if resident._fallback_active or resident._done is not None:
+            return False
+        resident = resident._acp
+    if isinstance(resident, AcpResidentSession):
+        return (
+            resident.started
+            and resident._done is None
+            and resident._prompt_id is None
+            and not resident._prompt_ids
+        )
+    if isinstance(resident, AcpGrok):
+        return (
+            resident.started
+            and not resident._fallback
+            and resident._prompt_id is None
+            and not resident._pending
+        )
+    return False
 
 
 def _is_coalesceable(envelope: MessageEnvelope) -> bool:
