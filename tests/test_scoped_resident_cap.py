@@ -326,3 +326,95 @@ def test_resident_limits_operations(fleet, tmp_path, monkeypatch):
         assert await system_settings.get_settings([
             session_routing.MAX_RESIDENT_TOTAL_KEY, session_routing.IDLE_RECLAIM_KEY]) == {}
     run_db(check, monkeypatch, timeout=30)
+
+
+def test_evicts_idle_acp_manager_session_under_cap(fleet):
+    from looper.agents.runtimes.acp_resident import AcpResidentSession, FallbackAcpResidentSession
+    from looper.agents.runtimes.grok_acp import AcpGrok
+
+    async def check():
+        agent = fleet("manager", "off")
+        session_routing.set_max_resident(2)
+        old = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-old"))
+        acp = AcpResidentSession(label="manager.task.old", runtime_label="Agy", parse_resident=lambda *a, **kw: None)
+        acp._command = ["agy", "acp"]
+        acp._end_process = AsyncMock()
+        old.claude = acp
+        old.session_id = "agy-session-old"
+        old.last_activity = 10
+
+        new = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-new"))
+        new.claude = Resident(started=False)
+        new.last_activity = 20
+
+        await asyncio.wait_for(agent._router.admit(new, message(agent)), 1)
+        assert not old.claude.started
+        assert old.session_id == "agy-session-old"
+        acp._end_process.assert_awaited_once()
+        await agent._router.release(new)
+
+        # FallbackAcpResidentSession in ACP mode also evicts cleanly when idle.
+        fb_sess = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-fb"))
+        fb_acp = AcpResidentSession(label="manager.task.fb", runtime_label="Cursor", parse_resident=lambda *a, **kw: None)
+        fb_acp._command = ["cursor", "acp"]
+        fb_acp._end_process = AsyncMock()
+        fb = FallbackAcpResidentSession(
+            label="manager.task.fb",
+            acp=fb_acp,
+            fallback=Resident(started=False),
+        )
+        fb_sess.claude = fb
+        fb_sess.session_id = "cursor-session-fb"
+        assert await agent._router._stop_idle(fb_sess) is True
+        assert not fb.started
+        assert fb_sess.session_id == "cursor-session-fb"
+        fb_acp._end_process.assert_awaited_once()
+
+        # AcpGrok also evicts when idle and refuses when a prompt is active.
+        grok_sess = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-grok"))
+        grok = AcpGrok(label="manager.task.grok")
+        grok._command = ["grok", "acp"]
+        grok._end_process = AsyncMock()
+        grok._prompt_id = 1
+        grok_sess.claude = grok
+        assert await agent._router._stop_idle(grok_sess) is False
+        assert grok.started
+        grok._prompt_id = None
+        assert await agent._router._stop_idle(grok_sess) is True
+        assert not grok.started
+        grok._end_process.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+def test_refuses_evicting_busy_acp_session_and_non_acp_refusal(fleet):
+    from looper.agents.runtimes.acp_resident import AcpResidentSession
+
+    async def check():
+        agent = fleet("manager", "off")
+        s = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-busy"))
+        acp = AcpResidentSession(label="manager.task.busy", runtime_label="Agy", parse_resident=lambda *a, **kw: None)
+        acp._command = ["agy", "acp"]
+        acp._end_process = AsyncMock()
+        acp._done = asyncio.get_running_loop().create_future()
+        s.claude = acp
+
+        assert await agent._router._stop_idle(s) is False
+        assert acp.started
+        acp._end_process.assert_not_awaited()
+
+        # In-flight prompt_id also blocks eviction.
+        acp._done = None
+        acp._prompt_id = 7
+        assert await agent._router._stop_idle(s) is False
+        assert acp.started
+        acp._end_process.assert_not_awaited()
+
+        # Non-ACP resident returning False from try_stop_if_idle is still retained.
+        non_acp = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-keep"))
+        non_acp.claude = Resident(started=True, stops=False)
+        assert await agent._router._stop_idle(non_acp) is False
+        assert non_acp.claude.started
+
+    asyncio.run(check())
+
