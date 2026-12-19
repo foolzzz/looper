@@ -106,6 +106,7 @@ async def contract_counts(since: datetime, until: datetime, project: str | None,
                (SELECT count(*) FROM (SELECT DISTINCT task_id FROM window_runs) picked JOIN LATERAL (
                     SELECT 1 FROM llm_records r
                     WHERE r.task_id = picked.task_id AND {TASK_RUN} AND {RUN_KIND} = 'worker'
+                      AND r.agent_id NOT LIKE 'live-lw-%'
                       AND r.attempt_id IS NULL AND $6::timestamptz IS NOT NULL AND r.created_at >= $6) m ON true)
                AS missing_attempts
         FROM runs
@@ -140,6 +141,7 @@ async def task_missing_attempts(task_id: str, floor: datetime | None, *, pool: D
         return 0
     return await (pool or get_pool()).fetchval(
         f"""SELECT count(*) FROM llm_records WHERE task_id = $1 AND {TASK_RUN} AND {RUN_KIND} = 'worker'
+            AND agent_id NOT LIKE 'live-lw-%'
             AND attempt_id IS NULL AND created_at >= $2""", task_id, floor)
 
 
@@ -157,4 +159,5 @@ async def missing_attempts(*, pool: Database | None = None) -> int:
         f"""SELECT COALESCE(sum(m.n), 0)::bigint FROM tasks t CROSS JOIN LATERAL (
                 SELECT count(*) AS n FROM llm_records r
                 WHERE r.task_id = t.id AND {TASK_RUN} AND {RUN_KIND} = 'worker'
+                  AND r.agent_id NOT LIKE 'live-lw-%'
                   AND r.attempt_id IS NULL AND r.created_at >= $1) m""", floor)

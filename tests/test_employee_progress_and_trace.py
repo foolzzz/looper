@@ -623,3 +623,83 @@ def test_manager_employee_coordinator_turn_updates_phase_activity_progress_and_m
         assert tree["nodes"][0]["kind"] == "coordinator"
 
     run_db(check, monkeypatch)
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_live_workers_do_not_trigger_missing_attempts_alerts(tmp_path: Path) -> None:
+    from datetime import timedelta
+    from looper.db import metrics as db_metrics, task_outcomes as db_task_outcomes
+
+    async def check(pool) -> None:
+        proj = await db_projects.create_project(name="lw-metrics", work_dir=str(tmp_path), pool=pool)
+        emp_tid = "task-lw-metrics-emp"
+        plan_tid = "task-lw-metrics-plan"
+        for tid in (emp_tid, plan_tid):
+            await db_tasks.create_task(
+                task_id=tid,
+                project_id=proj["id"],
+                requirement="Metrics regression check",
+                work_dir=str(tmp_path),
+                title=f"Title {tid}",
+                pool=pool,
+            )
+        await db_live_workers.set_task_coordinator(
+            emp_tid,
+            coordinator_mode="employee",
+            coordinator_session_key=f"task:web:{emp_tid}",
+            pool=pool,
+        )
+
+        # Establish coverage floor via a Planner step_attempt on a separate task so coverage_since() is non-null.
+        floor_before = datetime.now(timezone.utc) - timedelta(minutes=5)
+        await pool.execute(
+            "INSERT INTO step_attempts (task_id, step_key, task_run_no, attempt, trigger, started_at) "
+            "VALUES ($1, 'step-init', 1, 1, 'first', $2)",
+            plan_tid, floor_before,
+        )
+
+        # Record Live Worker & Live Reviewer runs (no step_attempts / attempt_id IS NULL).
+        lw_work = await db_llm_records.start_record(
+            agent_id="live-lw-metrics0001",
+            task_id=emp_tid,
+            run_kind="worker",
+            metadata={"seat_key": "backend@work", "role_kind": "work"},
+            pool=pool,
+        )
+        await db_llm_records.finish_record(lw_work, status="completed", cost_usd=0.05, pool=pool)
+        lw_rev = await db_llm_records.start_record(
+            agent_id="live-lw-metrics0002",
+            task_id=emp_tid,
+            run_kind="reviewer",
+            metadata={"seat_key": "reviewer@review", "role_kind": "review"},
+            pool=pool,
+        )
+        await db_llm_records.finish_record(lw_rev, status="completed", cost_usd=0.02, pool=pool)
+        await db_task_outcomes.record_outcomes([emp_tid], "completed", "employee_end", pool=pool)
+
+        since = floor_before - timedelta(minutes=5)
+        until = datetime.now(timezone.utc) + timedelta(minutes=5)
+        assert await db_metrics.task_missing_attempts(emp_tid, floor_before, pool=pool) == 0
+        assert await db_metrics.missing_attempts(pool=pool) == 0
+        counts = await db_metrics.contract_counts(
+            since=since, until=until, project=proj["id"], profile=None, difficulty=None, floor=floor_before, pool=pool,
+        )
+        assert counts["missing_attempts"] == 0
+
+        # Positive control: a legacy Planner worker-% run without attempt_id IS still detected!
+        legacy_missing = await db_llm_records.start_record(
+            agent_id="worker-missing-1",
+            task_id=plan_tid,
+            run_kind="worker",
+            pool=pool,
+        )
+        await db_llm_records.finish_record(legacy_missing, status="completed", cost_usd=0.03, pool=pool)
+        await db_task_outcomes.record_outcomes([plan_tid], "completed", "planner_end", pool=pool)
+        assert await db_metrics.task_missing_attempts(plan_tid, floor_before, pool=pool) == 1
+        assert await db_metrics.missing_attempts(pool=pool) == 1
+        counts_after = await db_metrics.contract_counts(
+            since=since, until=until, project=proj["id"], profile=None, difficulty=None, floor=floor_before, pool=pool,
+        )
+        assert counts_after["missing_attempts"] == 1
+
+    run_db(check)

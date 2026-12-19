@@ -3005,7 +3005,6 @@ class LiveWorkerPool:
                     "cwd": handle.work_dir,
                     "seat_key": handle.seat_key,
                 })
-                await _flush_trace(force=True)
 
             # Notify any attached workbench chat sinks that a turn has started.
             for sink in list(handle.chat_sinks):
@@ -3582,7 +3581,7 @@ class LiveWorkerPool:
                 elif handle.role_kind == "work" and result.outcome == "succeeded" and not result.interrupted:
                     self._maybe_schedule_async_review(handle.task_id, handle.dispatch_id, turn_count=new_turn_count)
 
-            if updated_row is not None and updated_row.get("specialist_id"):
+            if handle.specialist_id and updated_row is not None and updated_row.get("specialist_id"):
                 try:
                     await self._maybe_enqueue_specialist_distill(
                         updated_row,
