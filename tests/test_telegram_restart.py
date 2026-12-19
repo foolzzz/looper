@@ -80,7 +80,7 @@ def check_bot_api_observations(monkeypatch):
     yield
     for api in BotAPI.instances:
         assert all(present for _, present in api.acknowledged_rows), api.acknowledged_rows
-        assert set(api.other_methods) <= {"setMyCommands", "setMessageReaction"}
+        assert set(api.other_methods) <= {"setMyCommands", "setMessageReaction", "sendChatAction"}
 
 
 @pytest.mark.parametrize("backlog_seconds", [600, 30])

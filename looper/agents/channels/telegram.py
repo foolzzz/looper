@@ -94,6 +94,13 @@ from ...db.chat_bindings import latest_chat_route_manager
 from ...db.routing_rules import ReplyAttribution
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
 from .telegram_inbox import TelegramInbox
+from .telegram_stream import (
+    TelegramStreamTracker,
+    TelegramTypingTracker,
+    classify_stream_event,
+    is_ignored_status_payload,
+    is_merged_ack,
+)
 from .outbound import Gateway, Outbox, OutboundProtocol, OutboxSource, derived_key
 
 logger = logging.getLogger(__name__)
@@ -102,6 +109,33 @@ logger = logging.getLogger(__name__)
 # oldest entries are evicted first. Autonomous replies reuse recent correlations, so losing
 # the oldest is safe. Matches the web channel's bound.
 _CORRELATION_MAX = 1000
+DEFAULT_CONCURRENT_UPDATES = 16
+DEFAULT_OUTBOUND_CONCURRENCY = 16
+
+_REACTION_PERMISSION_MARKERS = (
+    "reaction",
+    "not enough rights",
+    "chat_admin_required",
+    "forbidden",
+    "unavailable",
+    "can't",
+    "cannot",
+)
+
+
+def _is_reaction_permission_error(exc: Exception) -> bool:
+    from telegram.error import BadRequest, Forbidden
+    from .telegram_request import TelegramWriteError
+    from .outbound import ErrorClass
+
+    if isinstance(exc, Forbidden):
+        return True
+    if isinstance(exc, TelegramWriteError) and exc.error_class == ErrorClass.REJECTED:
+        return True
+    if isinstance(exc, BadRequest):
+        return True
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in _REACTION_PERMISSION_MARKERS)
 
 _BOT_COMMANDS = chat_commands.COMMANDS
 
@@ -149,6 +183,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         resolve_chat: ChatResolver | None = None,
         stop_chat: Callable[..., Awaitable[Any]] | None = None,
         backlog_max_age_seconds: int = 600,
+        concurrent_updates: int = DEFAULT_CONCURRENT_UPDATES,
+        outbound_concurrency: int = DEFAULT_OUTBOUND_CONCURRENCY,
     ) -> None:
         if channel_id is not None:
             parsed = parse_channel_id(channel_id)
@@ -172,7 +208,13 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._operator_id_loader: Any = None
         if type(backlog_max_age_seconds) is not int or backlog_max_age_seconds <= 0:
             raise ValueError("backlog_max_age_seconds must be a positive integer")
+        if type(concurrent_updates) is not int or concurrent_updates <= 0:
+            raise ValueError("concurrent_updates must be a positive integer")
+        if type(outbound_concurrency) is not int or outbound_concurrency <= 0:
+            raise ValueError("outbound_concurrency must be a positive integer")
         self._backlog_max_age_seconds = backlog_max_age_seconds
+        self._concurrent_updates = concurrent_updates
+        self._outbound_concurrency = outbound_concurrency
         self._inbox: TelegramInbox | None = None
         self._stop_boundary: Awaitable[None] | None = None
         self._reached_publish: set[int] = set()
@@ -186,12 +228,23 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._gateway: Gateway | None = None
         self._channel_outbox: Outbox | None = None
         self._outbound_task: asyncio.Task[Any] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         # correlation_id → telegram chat_id for reply routing (bounded, oldest evicted first)
         self._correlation_chat: OrderedDict[str, int] = OrderedDict()
         # One status message per message answered, edited in place (``status_line``).
         self._status = StatusLines(channel=self._channel_id, send=self._send_status, edit=self._edit_status)
         self._reactions = Reactions(channel=self._channel_id, react=self._react)
+        self._stream = TelegramStreamTracker(
+            send=self._send_stream_message,
+            edit=self._edit_stream_message,
+            split=lambda text, max_len: self._split_message(text, max_len=max_len),
+            channel=self._channel_id,
+        )
+        self._typing = TelegramTypingTracker(
+            send_typing=self._send_typing,
+            channel=self._channel_id,
+        )
 
     @property
     def channel_type(self) -> str:
@@ -274,6 +327,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             builder.get_updates_request(self._requests[0])
             builder.request(self._requests[1])
             builder.update_queue(self._inbox)
+            builder.concurrent_updates(self._concurrent_updates)
             self._app = builder.build()
 
             self._app.add_handler(CommandHandler("start", self._durable(self._cmd_start)))
@@ -358,9 +412,15 @@ class TelegramChannelAdapter(ChannelAdapter):
                 await cleanup("updater.stop", updater.stop)
             if self._app.running:
                 await cleanup("stop", self._app.stop)
-        # Application.stop drains received updates, whose handlers can still add reactions.
+        # Application.stop drains received updates, whose handlers can still add reactions/typing.
+        if getattr(self, "_stream", None) is not None:
+            await cleanup("stream", self._stream.stop)
+        if getattr(self, "_typing", None) is not None:
+            await cleanup("typing", self._typing.stop)
         if getattr(self, "_status", None) is not None:
             await cleanup("status", self._status.stop)
+        if getattr(self, "_bg_tasks", None):
+            await cleanup("background", self._stop_background_tasks)
         await cleanup("reactions", self._reactions.stop)
         if self._channel_outbox is not None:
             await cleanup("outbox", self._channel_outbox.stop)
@@ -791,8 +851,15 @@ class TelegramChannelAdapter(ChannelAdapter):
         return await task_notice_delivery.send(envelope, post)
 
     async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
-        """Show a phase on the message's status line, send task progress or a task's end notice as a message of
-        its own, or send the answer to the Telegram user who wrote and close its status line."""
+        """Show a phase on the message's status line, stream live deltas/tools in place, send task progress or a
+        task's end notice as a message of its own, or finalize/send the answer to the Telegram user."""
+        if envelope.message_type is MessageType.STATUS_UPDATE:
+            if is_merged_ack(envelope.payload):
+                if (typing := getattr(self, "_typing", None)) is not None:
+                    typing.stop_turn(envelope.correlation_id)
+                return DeliveryReceipt(channel="telegram", success=True)
+            if is_ignored_status_payload(envelope.payload):
+                return DeliveryReceipt(channel="telegram", success=True)
         paths = envelope.metadata.get("attachment_paths", [])
         envelope = replace(envelope, payload={
             key: self._redact(value, paths=paths) if isinstance(value, str) else value
@@ -858,19 +925,33 @@ class TelegramChannelAdapter(ChannelAdapter):
             )
 
         if envelope.message_type is MessageType.STATUS_UPDATE:
+            stream = getattr(self, "_stream", None)
+            if stream is not None and classify_stream_event(envelope.payload) is not None:
+                if await self._adopt_status_for_stream(corr_id, chat_id):
+                    await stream.handle_status(corr_id, chat_id, envelope.payload)
+                return DeliveryReceipt(channel="telegram", success=True)
             match status_kind(envelope.payload):
                 case StatusKind.PHASE:
-                    await self._status.update(corr_id, str(chat_id), envelope.payload)
+                    if stream is None or not stream.has_active(corr_id):
+                        await self._status.update(corr_id, str(chat_id), envelope.payload)
                 case StatusKind.PROGRESS:
                     # Task progress leaves the status line alone.
+                    if getattr(self, "_status", None) is not None:
+                        self._status.note_progress(corr_id)
                     await store_envelope_body(self.channel_id, envelope, str(envelope.payload["text"]),
                                               chat=str(chat_id), group=chat_id < 0)
                     return await self._send_answer(chat_id, str(envelope.payload["text"]),
                                                    message_id=envelope.message_id, source=OutboxSource.PROGRESS)
             return DeliveryReceipt(channel="telegram", success=True)
 
+        is_autonomous = bool(envelope.payload.get("autonomous"))
+        if not is_autonomous and (typing := getattr(self, "_typing", None)) is not None:
+            typing.stop_turn(corr_id)
+        stream = getattr(self, "_stream", None)
         text = self._format_reply(envelope)
         if not text:
+            if not is_autonomous and stream is not None and stream.has_active(corr_id):
+                await stream.dismiss(corr_id)
             return DeliveryReceipt(channel="telegram", success=True)
         if (envelope.source.agent_type == "manager"
                 and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
@@ -893,13 +974,46 @@ class TelegramChannelAdapter(ChannelAdapter):
         progress = None if journal is not None else ReplyProgress(self._bus, envelope)
         in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         receipt = DeliveryReceipt("telegram", True)
+        stream_finalized = False
         if text and not in_cards:
-            if progress is None or not progress.resumed("text"):
+            if (
+                not is_autonomous
+                and stream is not None
+                and stream.has_active(corr_id)
+                and (progress is None or not progress.resumed("text"))
+            ):
+                fallback_receipt: DeliveryReceipt | None = None
+
+                async def _stream_fallback(final_text: str) -> tuple[bool, tuple[str, ...], str | None]:
+                    nonlocal fallback_receipt
+                    with direct_reply(progress, "text"):
+                        fallback_receipt = await self._send_answer(
+                            chat_id, final_text, message_id=envelope.message_id, envelope=envelope
+                        )
+                    mids = (fallback_receipt.external_id,) if fallback_receipt.external_id else ()
+                    return fallback_receipt.success, mids, fallback_receipt.error
+
+                outcome = await stream.finalize(corr_id, text, fallback_send=_stream_fallback)
+                stream_finalized = outcome.handled
+                if fallback_receipt is not None:
+                    receipt = fallback_receipt
+                else:
+                    receipt = DeliveryReceipt(
+                        channel="telegram",
+                        success=outcome.success,
+                        external_id=outcome.message_ids[-1] if outcome.message_ids else None,
+                        error=redact(outcome.error) if outcome.error else None,
+                    )
+                if progress is not None and receipt.success:
+                    progress.sent("text")
+            elif progress is None or not progress.resumed("text"):
                 with direct_reply(progress, "text"):
                     receipt = await self._send_answer(chat_id, text, message_id=envelope.message_id,
                                                      envelope=envelope)
                 if progress is not None and receipt.success:
                     progress.sent("text")
+        elif not is_autonomous and stream is not None and stream.has_active(corr_id):
+            await stream.dismiss(corr_id)
         target = NotifyTarget(TargetKind.CHAT, str(chat_id))
         if cards and receipt.success and not receipt.pending and journal is not None:
             async def send_card(card: card_actions.Card, index: int, use_outbox: bool) -> DeliveryReceipt:
@@ -945,11 +1059,123 @@ class TelegramChannelAdapter(ChannelAdapter):
         note = getattr(self._bus, "note_send_returned", None)
         if receipt.success and not receipt.pending and note is not None:
             note(envelope.message_id)
-        if not envelope.payload.get("autonomous"):
+        if not is_autonomous and not stream_finalized:
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       stopped=envelope.payload.get("outcome") == "stopped",
                                       send_failed=not receipt.success)
         return receipt
+
+    async def _adopt_status_for_stream(self, corr_id: str, chat_id: int) -> bool:
+        """Hand an open status bubble over to ``_stream`` so streaming edits a single message in place.
+
+        Returns False when standalone task progress messages already interleaved on ``_status``,
+        preserving the dedicated task-progress status line.
+        """
+        status = getattr(self, "_status", None)
+        stream = getattr(self, "_stream", None)
+        if status is None or stream is None:
+            return True
+        if stream.has_active(corr_id):
+            return True
+        open_lines = getattr(status, "_open", None)
+        if not isinstance(open_lines, dict):
+            return True
+        line = open_lines.get(corr_id)
+        if line is None:
+            return True
+        if getattr(line, "has_progress", False):
+            return False
+        if getattr(line, "broken", False) or getattr(line, "done", False):
+            return True
+        mid = getattr(line, "message_id", None)
+        if mid is None:
+            return True
+        open_lines.pop(corr_id, None)
+        finished = getattr(status, "_finished", None)
+        if isinstance(finished, dict):
+            finished[corr_id] = None
+        close_fn = getattr(status, "_close", None)
+        if callable(close_fn):
+            close_fn(line)
+        trailing = getattr(line, "trailing", None)
+        if trailing is not None and not trailing.done():
+            await asyncio.gather(trailing, return_exceptions=True)
+        stream.adopt_message(corr_id, chat_id, str(mid), shown_text=getattr(line, "shown", None))
+        return True
+
+    async def _send_stream_message(
+        self,
+        chat_id: int,
+        text: str,
+        formatted: bool,
+        reply_to_message_id: int | None,
+    ) -> str | None:
+        import telegram
+        from .telegram_request import classify_write_only
+
+        if self._app is None:
+            return None
+        kwargs: dict[str, Any] = {}
+        if formatted:
+            kwargs["parse_mode"] = telegram.constants.ParseMode.MARKDOWN_V2
+        if reply_to_message_id is not None:
+            kwargs["reply_to_message_id"] = reply_to_message_id
+            kwargs["allow_sending_without_reply"] = True
+        with classify_write_only():
+            msg = await self._app.bot.send_message(chat_id=chat_id, text=self._redact(text), **kwargs)
+        return str(msg.message_id) if getattr(msg, "message_id", None) is not None else None
+
+    async def _edit_stream_message(
+        self,
+        chat_id: int,
+        message_id: str,
+        text: str,
+        formatted: bool,
+    ) -> None:
+        import telegram
+        from .telegram_request import classify_write_only
+
+        if self._app is None:
+            return
+        kwargs: dict[str, Any] = {}
+        if formatted:
+            kwargs["parse_mode"] = telegram.constants.ParseMode.MARKDOWN_V2
+        with classify_write_only():
+            await self._app.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=int(message_id),
+                text=self._redact(text),
+                **kwargs,
+            )
+
+    async def _send_typing(self, chat_id: int) -> None:
+        app = self._app
+        if app is None:
+            return
+        bot = getattr(app, "bot", None)
+        send_action = getattr(bot, "send_chat_action", None)
+        if send_action is None:
+            return
+        await send_action(chat_id=chat_id, action="typing")
+
+    def _spawn_background(self, coro: Awaitable[Any], *, label: str) -> None:
+        async def _run() -> None:
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("%s: background %s failed", self._channel_id, label, exc_info=True)
+
+        task = asyncio.create_task(_run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _stop_background_tasks(self) -> None:
+        tasks = list(self._bg_tasks)
+        self._bg_tasks.clear()
+        if tasks:
+            await cancel_tasks(tasks)
 
     async def _send_status(self, chat_id: str, text: str) -> str | None:
         if self._app is None:
@@ -966,7 +1192,16 @@ class TelegramChannelAdapter(ChannelAdapter):
         await self._app.bot.edit_message_text(chat_id=int(chat_id), message_id=int(message_id), text=self._redact(text))
 
     async def _react(self, chat_id: str, message_id: str) -> None:
-        await self._app.bot.set_message_reaction(chat_id=int(chat_id), message_id=int(message_id), reaction="👀")
+        if self._app is None:
+            return
+        cid = int(chat_id)
+        try:
+            await self._app.bot.set_message_reaction(chat_id=cid, message_id=int(message_id), reaction="👀")
+        except Exception as exc:
+            if cid < 0 and _is_reaction_permission_error(exc):
+                logger.debug("%s: group reaction ignored in chat %s: %s", self._channel_id, chat_id, exc)
+                return
+            raise
 
     async def _turned_off(self, chat_id: int, route: RouteDecision, text: str) -> bool:
         """Refuse an unavailable destination, while allowing fleet stop to reach its older turns."""
@@ -1133,14 +1368,22 @@ class TelegramChannelAdapter(ChannelAdapter):
                 await self.outbound_gate.wait(f"{self.channel_id}.sendMessage")
             answer = DirectAnswer(journal, envelope, "telegram", str(chat_id), text)
             receipt = DeliveryReceipt("telegram", True)
-            for part, chunk in enumerate(self._split_message(text, max_len=4000)):
-                async def send(formatted: bool) -> str:
+            chunks = self._split_message(text, max_len=4000)
+            last_part = len(chunks) - 1
+            has_cards = bool(envelope.metadata.get("cards")) if envelope is not None else False
+            for part, chunk in enumerate(chunks):
+                async def send(formatted: bool, _chunk: str = chunk) -> str:
                     options = {"parse_mode": telegram.constants.ParseMode.MARKDOWN_V2} if formatted else {}
                     with classify_write_only():
-                        message = await self._app.bot.send_message(chat_id=chat_id, text=chunk, **options)
+                        message = await self._app.bot.send_message(chat_id=chat_id, text=_chunk, **options)
                     return str(message.message_id)
 
-                receipt = await answer.send_part(part, send, formatted=formatted)
+                receipt = await answer.send_part(
+                    part,
+                    send,
+                    formatted=formatted,
+                    checkpoint_success=(part < last_part) or has_cards,
+                )
                 if not receipt.success or receipt.pending:
                     break
             return await answer.complete(receipt)
@@ -1198,9 +1441,10 @@ class TelegramChannelAdapter(ChannelAdapter):
         return self._allowlist.admits(getattr(user, "id", None), chat_senders=chat_senders)
 
     def _acknowledge(self, update: Any) -> None:
-        """React to a direct message the Manager gets, in the background: the bot saw it."""
+        """React to an admitted message the Manager gets (private DM or group), in the background."""
         chat = update.effective_chat
-        if getattr(chat, "type", None) == "private" and update.message is not None:
+        chat_type = getattr(chat, "type", None)
+        if chat_type in ("private", "group", "supergroup") and update.message is not None:
             self._reactions.add(str(chat.id), str(update.message.message_id))
 
     # --- Telegram handlers ---
@@ -1212,14 +1456,18 @@ class TelegramChannelAdapter(ChannelAdapter):
         async def handle(update: Any, context: Any) -> None:
             assert self._inbox is not None
             try:
-                if await self._inbox.processed(update.update_id):
+                if hasattr(self._inbox, "inspect_update"):
+                    already_processed, age_at_stop = await self._inbox.inspect_update(update.update_id)
+                else:
+                    already_processed = await self._inbox.processed(update.update_id)
+                    age_at_stop = None if already_processed else await self._inbox.age_at_stop(update.update_id)
+                if already_processed:
                     logger.info("%s: duplicate Telegram update_id=%s ignored", self.channel_id, update.update_id)
                     return
                 message = update.effective_message
                 # A button's press is as old as the card it is on; the card's own expiry bounds it.
                 date = getattr(message, "date", None) if getattr(update, "callback_query", None) is None else None
                 age = (datetime.now(timezone.utc) - date).total_seconds() if date is not None else 0
-                age_at_stop = await self._inbox.age_at_stop(update.update_id)
                 if age_at_stop is not None:
                     age = age_at_stop
                 if age > self._backlog_max_age_seconds:
@@ -1288,15 +1536,23 @@ class TelegramChannelAdapter(ChannelAdapter):
             return None
         if text_required and (not update.message or not update.message.text):
             return None
-        if self._resolve_chat is not None:
-            await observe_chat(self.channel_id, str(chat_id), suppressed=route.action is RouteAction.SILENT)
         if route.action is RouteAction.SILENT:
+            if self._resolve_chat is not None:
+                await observe_chat(self.channel_id, str(chat_id), suppressed=True)
             log_route(logger, self.channel_id, str(chat_id), route)
-        return route if route.action is RouteAction.ADMIT else None
+            return None
+        return route
 
     async def _cmd_start(self, update: Any, context: Any) -> None:
         route = await self._admitted(update)
-        if route is None or (route.explicit and await self._turned_off(update.effective_chat.id, route, "/start")):
+        if route is None:
+            return
+        if self._resolve_chat is not None:
+            self._spawn_background(
+                observe_chat(self.channel_id, str(update.effective_chat.id), suppressed=False),
+                label="observe_chat",
+            )
+        if route.explicit and await self._turned_off(update.effective_chat.id, route, "/start"):
             return
         log_route(logger, self.channel_id, str(update.effective_chat.id), route)
         text = ("Looper Agent 已就绪。直接发消息给我，或使用:\n"
@@ -1325,7 +1581,14 @@ class TelegramChannelAdapter(ChannelAdapter):
 
     async def _cmd_help(self, update: Any, context: Any) -> None:
         route = await self._admitted(update)
-        if route is None or (route.explicit and await self._turned_off(update.effective_chat.id, route, "/help")):
+        if route is None:
+            return
+        if self._resolve_chat is not None:
+            self._spawn_background(
+                observe_chat(self.channel_id, str(update.effective_chat.id), suppressed=False),
+                label="observe_chat",
+            )
+        if route.explicit and await self._turned_off(update.effective_chat.id, route, "/help"):
             return
         log_route(logger, self.channel_id, str(update.effective_chat.id), route)
         await self._command_reply(update, chat_commands.help_text())
@@ -1447,6 +1710,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         )
         resolved_pool = None
         resolved_global = None
+        loaded_operator_id: str | None = None
         if route.global_router and not route.explicit:
             if group:
                 mentioned = self._is_group_mention(update, text)
@@ -1458,7 +1722,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                     trigger_kind = TriggerKind.MENTION
             else:
                 trigger_kind = TriggerKind.DIRECT
-            operator_id = await self._load_operator_id()
+            loaded_operator_id = await self._load_operator_id()
             replied = getattr(update.message, "reply_to_message", None) if update.message is not None else None
             reply_refs = [str(replied.message_id)] if replied is not None else []
             resolved_global = await resolve_global_route(
@@ -1471,7 +1735,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                 trigger_kind=trigger_kind,
                 person=is_person,
                 reply_refs=reply_refs,
-                operator_id=operator_id,
+                operator_id=loaded_operator_id,
                 default_manager_id=self._manager_id,
                 ambient_min_conf=route.ambient_min_conf,
                 ambient_rate_limit=route.ambient_rate_limit,
@@ -1488,7 +1752,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             text = resolved_global.text
             route = replace(route, manager_id=resolved_global.manager_id, route_layer=resolved_global.route_layer)
         elif len(route.pool) > 1:
-            operator_id = await self._load_operator_id()
+            loaded_operator_id = await self._load_operator_id()
             replied = getattr(update.message, "reply_to_message", None) if update.message is not None else None
             reply_refs = [str(replied.message_id)] if replied is not None else []
             resolved_pool = await resolve_message_route(
@@ -1501,7 +1765,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                 group=group,
                 person=is_person,
                 reply_refs=reply_refs,
-                operator_id=operator_id,
+                operator_id=loaded_operator_id,
                 managers_loader=self._manager_info_loader,
                 route_lookup=self._route_lookup,
                 gate_lookup=self._gate_lookup,
@@ -1512,6 +1776,11 @@ class TelegramChannelAdapter(ChannelAdapter):
             route = replace(route, manager_id=resolved_pool.manager_id, route_layer=resolved_pool.route_layer)
 
         if await self._turned_off(update.effective_chat.id, route, text):
+            if self._resolve_chat is not None:
+                self._spawn_background(
+                    observe_chat(self.channel_id, str(chat_id), suppressed=False),
+                    label="observe_chat",
+                )
             return
         active_route = resolved_global or resolved_pool
         handoff_context: dict[str, Any] | None = None
@@ -1529,25 +1798,36 @@ class TelegramChannelAdapter(ChannelAdapter):
                     "turns": route.handoff_context_turns,
                     "bot_manager_id": self._manager_id,
                 }
-        if (active_route is not None and update.message is not None
-                and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
-            recorder = self._route_recorder or record_message_route_safe
-            await recorder(
-                self.channel_id,
-                str(update.message.message_id),
-                str(chat_id),
-                route.manager_id,
-                direction="inbound",
-                route_layer=active_route.route_layer.value,
-            )
         log_route(logger, self.channel_id, str(update.effective_chat.id), route,
                   via_chat_senders=str(update.effective_user.id) not in self._allowlist.ids,
                   route_layer=active_route.route_layer if active_route is not None else None,
                   pool_size=active_route.pool_size if active_route is not None else None,
                   router_latency_ms=active_route.router_latency_ms if active_route is not None else None)
-        self._acknowledge(update)
+        has_active_turn = self._typing.has_active_turn(chat_id)
         correlation_id = str(_uuid.uuid4())
         self._remember(correlation_id, chat_id)
+        self._acknowledge(update)
+        self._typing.start(chat_id, correlation_id)
+        # Keep PG observation / route bookkeeping off the pre-reaction & pre-Bus-publish critical path.
+        if self._resolve_chat is not None:
+            self._spawn_background(
+                observe_chat(self.channel_id, str(chat_id), suppressed=False),
+                label="observe_chat",
+            )
+        if (active_route is not None and update.message is not None
+                and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
+            recorder = self._route_recorder or record_message_route_safe
+            self._spawn_background(
+                recorder(
+                    self.channel_id,
+                    str(update.message.message_id),
+                    str(chat_id),
+                    route.manager_id,
+                    direction="inbound",
+                    route_layer=active_route.route_layer.value,
+                ),
+                label="record_inbound_route",
+            )
 
         context: dict[str, Any] = {"chat_id": chat_id}
         if not status:
@@ -1578,11 +1858,32 @@ class TelegramChannelAdapter(ChannelAdapter):
             metadata["handoff_context"] = handoff_context
         if resolved_global is not None:
             metadata["global_routed"] = True
+        payload: dict[str, Any] = {"text": text, "language": "zh", "channel_context": context}
+        uid_str = str(update.effective_user.id) if getattr(update, "effective_user", None) is not None else None
+        stripped_lower = text.lstrip().lower()
+        is_operator_followup = (
+            is_person
+            and uid_str is not None
+            and (
+                is_operator_sender(uid_str, loaded_operator_id)
+                if loaded_operator_id is not None
+                else uid_str in self._allowlist.ids
+            )
+        )
+        if (
+            has_active_turn
+            and not status
+            and is_operator_followup
+            and not stripped_lower.startswith("/queue")
+            and not stripped_lower.startswith("/stop")
+            and not stripped_lower.startswith("/new")
+        ):
+            payload["delivery"] = "steer"
         envelope = MessageEnvelope.create(
             source=self._address,
             target=manager_address(route.manager_id),
             message_type=MessageType.USER_MESSAGE,
-            payload={"text": text, "language": "zh", "channel_context": context},
+            payload=payload,
             correlation_id=correlation_id,
             metadata=metadata,
         )
@@ -1591,35 +1892,102 @@ class TelegramChannelAdapter(ChannelAdapter):
 
     # --- Outbound: Bus → Telegram ---
 
+    def _outbound_chat_key(self, envelope: MessageEnvelope) -> str:
+        if envelope.message_type is MessageType.CHAT_NOTICE:
+            chat = envelope.payload.get("chat")
+            return str(chat) if chat is not None and str(chat) else "__notice__"
+        chat_id = self._correlation_chat.get(envelope.correlation_id)
+        if chat_id is not None:
+            return str(chat_id)
+        route = envelope.metadata.get("reply_route")
+        if isinstance(route, dict) and route.get("chat_id") is not None:
+            return str(route["chat_id"])
+        return f"__corr__:{envelope.correlation_id}"
+
+    async def _deliver_outbound_envelope(self, envelope: MessageEnvelope) -> None:
+        assert self._bus is not None
+        # An answer is stored once it was sent, or as not delivered (the Manager names its record).
+        with journal_answer(self._bus):
+            receipt = await self.deliver(envelope)
+        # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+        # before post-processing or taking the next envelope. A cancellation during that wait still records
+        # the accepted delivery with the observer.
+        try:
+            if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                if (settlement := settle_sent(self._bus, envelope)) is not None:
+                    await settlement
+        finally:
+            self.record_envelope_delivery(envelope, receipt)
+        if envelope.metadata.get("proactive"):
+            route = envelope.metadata.get("reply_route")
+            route = route if isinstance(route, dict) else {}
+            chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
+            record_delivery(self.channel_id, envelope, receipt, chat=chat, group=chat.startswith("-"))
+        if (envelope.message_type is not MessageType.STATUS_UPDATE
+                or envelope.metadata.get("chat_record")
+                or envelope.metadata.get("snapshot_token")):
+            await record_reply(self.channel_type, envelope, receipt,
+                               runtime_root=self._bus.runtime_root)
+
     async def _outbound_loop(self) -> None:
         assert self._bus is not None
+        sem = asyncio.Semaphore(self._outbound_concurrency)
+        queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+        workers: dict[str, asyncio.Task[None]] = {}
+
+        async def _chat_worker(chat_key: str) -> None:
+            queue = queues[chat_key]
+            try:
+                while self._running:
+                    try:
+                        envelope = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    try:
+                        async with sem:
+                            await self._deliver_outbound_envelope(envelope)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("%s: telegram outbound worker failed for chat %s", self._channel_id, chat_key)
+                    finally:
+                        queue.task_done()
+            finally:
+                if queue.empty():
+                    queues.pop(chat_key, None)
+                    if workers.get(chat_key) is asyncio.current_task():
+                        workers.pop(chat_key, None)
+                elif self._running:
+                    workers[chat_key] = asyncio.create_task(_chat_worker(chat_key))
+
         try:
             # settle=False: a message is marked delivered only after its send finished, not when the loop is
             # cancelled mid-body, so a stop never replays (and sends a second time) what Telegram already sent.
             async for envelope in self._bus.subscribe(self.channel_id, settle=False):
                 if not self._running:
                     break
-                # An answer is stored once it was sent, or as not delivered (the Manager names its record).
-                with journal_answer(self._bus):
-                    receipt = await self.deliver(envelope)
-                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
-                # before post-processing or taking the next envelope. A cancellation during that wait still records
-                # the accepted delivery with the observer.
-                try:
-                    if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                        if (settlement := settle_sent(self._bus, envelope)) is not None:
-                            await settlement
-                finally:
-                    self.record_envelope_delivery(envelope, receipt)
-                if envelope.metadata.get("proactive"):
-                    route = envelope.metadata.get("reply_route")
-                    route = route if isinstance(route, dict) else {}
-                    chat = str(route.get("chat_id") or self._correlation_chat.get(envelope.correlation_id) or "")
-                    record_delivery(self.channel_id, envelope, receipt, chat=chat, group=chat.startswith("-"))
-                await record_reply(self.channel_type, envelope, receipt,
-                                   runtime_root=self._bus.runtime_root)
+                # Skip ignored STATUS_UPDATE envelopes (including merged_ack) before redact() or queueing.
+                if envelope.message_type is MessageType.STATUS_UPDATE:
+                    if is_merged_ack(envelope.payload):
+                        self._typing.stop_turn(envelope.correlation_id)
+                        continue
+                    if is_ignored_status_payload(envelope.payload):
+                        continue
+                chat_key = self._outbound_chat_key(envelope)
+                queue = queues.setdefault(chat_key, asyncio.Queue())
+                queue.put_nowait(envelope)
+                worker = workers.get(chat_key)
+                if worker is None or worker.done():
+                    workers[chat_key] = asyncio.create_task(_chat_worker(chat_key))
         except asyncio.CancelledError:
-            pass
+            await cancel_tasks(list(workers.values()))
+        finally:
+            active = [task for task in workers.values() if not task.done()]
+            if active:
+                if self._running:
+                    await asyncio.gather(*active, return_exceptions=True)
+                else:
+                    await cancel_tasks(active)
 
     @staticmethod
     def _format_reply(envelope: MessageEnvelope) -> str:
