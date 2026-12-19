@@ -1808,11 +1808,33 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
     start_pending = action == "stop" and bus.has_pending_task_start(task_id)
     task = await check_task_control(task_id, action, start_pending=start_pending, expected_run_no=expected_run_no)
 
-    if task.get("coordinator_mode") == "employee":
+    lw = live_workers if live_workers is not None else current_live_workers()
+    use_employee = task.get("coordinator_mode") == "employee"
+    if (
+        not use_employee
+        and action in ("restart", "start_over")
+        and lw is not None
+        and not task.get("workflow")
+    ):
+        from . import live_workers as live_workers_mod
+
+        if await live_workers_mod.default_coordinator_mode() == "employee":
+            from ..db import live_workers as db_live_workers
+            from .session_routing import task_key
+
+            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+            await db_live_workers.set_task_coordinator(
+                task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=coord_key,
+            )
+            task = {**task, "coordinator_mode": "employee", "coordinator_session_key": coord_key}
+            use_employee = True
+
+    if use_employee:
         from ..db import live_workers as db_live_workers, task_outcomes as db_task_outcomes
         from .session_routing import task_key
 
-        lw = live_workers if live_workers is not None else current_live_workers()
         sched = scheduler if scheduler is not None else (getattr(lw, "scheduler", None) if lw is not None else None)
         if action in ("stop", "cancel"):
             if lw is not None:
@@ -1846,10 +1868,16 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                     logger.warning("task %s: scheduler.task_ended failed on %s", task_id, action, exc_info=True)
             return
 
-        # restart / start_over in employee mode: release old handles, reset to executing, wake Digital Employee.
+        # restart / start_over in employee mode: clear any failure hold, release old handles, wake Digital Employee.
         from .ops import optional_capabilities
 
         await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
+        if operator_actor is not None:
+            from .failure_handling import get_service
+
+            service = get_service()
+            if service is not None and service.mode.value == "act":
+                await service.operator_reset(task_id, operator=True, actor=operator_actor)
         if lw is not None:
             await lw.stop_workers(task_id=task_id, action="kill" if action == "start_over" else "release")
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)

@@ -82,29 +82,68 @@ class StatusKind(Enum):
 
     PHASE = "phase"  # shown on its message's status line
     PROGRESS = "progress"  # the Manager's task progress: sent as a message of its own
-    IGNORED = "ignored"  # streamed text, or no text
+    THINKING = "thinking"  # streamed reasoning/thinking chunk
+    TOOL_START = "tool_start"  # immediate tool-call start before tool completion
+    IGNORED = "ignored"  # streamed text, merged acks, or no text
+
+
+_UNSET: Any = object()
 
 
 def status_kind(payload: Mapping[str, Any]) -> StatusKind:
+    if payload.get("merged_ack") is True:
+        return StatusKind.IGNORED
     if payload.get("delta"):
         return StatusKind.IGNORED
+    if payload.get("kind") == "thinking_delta" or (
+        isinstance(payload.get("thinking_delta"), str) and bool(payload["thinking_delta"])
+    ):
+        return StatusKind.THINKING
+    if payload.get("kind") == "tool_start" or isinstance(payload.get("tool_start"), Mapping):
+        return StatusKind.TOOL_START
     if payload.get("phase"):
         return StatusKind.PHASE
     return StatusKind.PROGRESS if str(payload.get("text") or "").strip() else StatusKind.IGNORED
 
 
 def phase_label(payload: Mapping[str, Any]) -> tuple[str, bool] | None:
-    """A phase's short label and whether it is a tool run; None for a status that is not a phase."""
-    if status_kind(payload) is not StatusKind.PHASE:
-        return None
-    if payload.get("activity") == "tool":
-        tool = str(payload.get("tool") or "tool")
-        word = _TOOL_WORDS.get(tool) or ("调用工具" if tool.startswith("mcp__") else "使用工具")
-        return f"{word} ({tool})", True
-    if payload.get("activity") == "thinking":
-        return "思考中", False
-    text = " ".join(str(payload.get("text") or "").split())
-    return (text[:40] or "处理中"), False
+    """A phase/tool_start/thinking status's short label and whether it is a tool run; None otherwise."""
+    kind = status_kind(payload)
+    if kind is StatusKind.PHASE:
+        if payload.get("activity") == "tool":
+            tool = str(payload.get("tool") or "tool")
+            word = _TOOL_WORDS.get(tool) or ("调用工具" if tool.startswith("mcp__") else "使用工具")
+            return f"{word} ({tool})", True
+        if payload.get("activity") == "thinking":
+            return "思考中", False
+        text = " ".join(str(payload.get("text") or "").split())
+        return (text[:40] or "处理中"), False
+    if kind is StatusKind.TOOL_START:
+        info = payload.get("tool_start")
+        if isinstance(info, Mapping):
+            tool = str(info.get("name") or info.get("tool") or payload.get("name") or payload.get("tool") or "tool")
+            raw_label = str(info.get("label") or payload.get("label") or "").strip()
+        else:
+            tool = str(payload.get("name") or payload.get("tool") or "tool")
+            raw_label = str(payload.get("label") or payload.get("text") or "").strip()
+        word = _TOOL_WORDS.get(tool)
+        if word:
+            return f"🔧 {word} ({tool})", True
+        compact_label = " ".join(raw_label.split())
+        if compact_label and compact_label != tool and not compact_label.startswith("正在使用工具"):
+            return f"🔧 {compact_label[:36]}", True
+        return f"🔧 {tool[:36]}", True
+    if kind is StatusKind.THINKING:
+        raw = payload.get("thinking_delta")
+        if not isinstance(raw, str) or not raw.strip():
+            raw = str(payload.get("text") or payload.get("delta") or "")
+        compact = " ".join(raw.split())
+        if not compact:
+            return "思考中", False
+        if len(compact) > 36:
+            compact = "…" + compact[-35:]
+        return f"思考中：{compact}", False
+    return None
 
 
 @dataclass
@@ -129,20 +168,32 @@ class _Line:
 class StatusLines:
     """The status messages of one channel, by correlation id (one per user message)."""
 
-    def __init__(self, *, channel: str, send: SendStatus, edit: EditStatus,
-                 clock: Callable[[], float] = time.monotonic, interval: float = EDIT_INTERVAL_SECONDS,
-                 max_edits: int = MAX_PROGRESS_EDITS) -> None:
+    def __init__(
+        self,
+        *,
+        channel: str,
+        send: SendStatus,
+        edit: EditStatus,
+        clock: Callable[[], float] = time.monotonic,
+        interval: float = EDIT_INTERVAL_SECONDS,
+        min_edit_interval: float | None = None,
+        max_edits: int | None = _UNSET,
+    ) -> None:
         self._channel = channel
         self._send = send
         self._edit = edit
         self._clock = clock
-        self._interval = interval
-        self._max_edits = max_edits
+        self._interval = interval if min_edit_interval is None else min_edit_interval
+        self._max_edits: int | None = MAX_PROGRESS_EDITS if max_edits is _UNSET else max_edits
         self._open: OrderedDict[str, _Line] = OrderedDict()
         self._finished: OrderedDict[str, None] = OrderedDict()
 
     def _text(self, line: _Line) -> str:
-        if line.message_id is not None and line.edits == self._max_edits - 1:
+        if (
+            self._max_edits is not None
+            and line.message_id is not None
+            and line.edits == self._max_edits - 1
+        ):
             return f"⏳ 仍在处理（已用时 {int((self._clock() - line.started) // 60)} 分钟）"
         return f"⏳ 处理中：{line.label} · {int(self._clock() - line.started)}s"
 
@@ -178,11 +229,18 @@ class StatusLines:
     async def _progress(self, line: _Line) -> None:
         """Edit the line now if one is allowed and due; else leave one trailing edit for when it is."""
         async with line.lock:
-            if line.broken or line.done or line.edits >= self._max_edits:
+            if line.broken or line.done or (self._max_edits is not None and line.edits >= self._max_edits):
                 return
             elapsed = line.last_edit - line.started
-            gap = (max(self._interval, PROGRESS_ELAPSED_RATIO * elapsed)
-                   if elapsed >= PROGRESS_WARMUP_SECONDS else self._interval)
+            gap = (
+                self._interval
+                if self._max_edits is None
+                else (
+                    max(self._interval, PROGRESS_ELAPSED_RATIO * elapsed)
+                    if elapsed >= PROGRESS_WARMUP_SECONDS
+                    else self._interval
+                )
+            )
             wait = gap - (self._clock() - line.last_edit)
             if wait > 0:
                 if line.trailing is None or line.trailing.done():
