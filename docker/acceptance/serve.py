@@ -116,5 +116,7 @@ elif fault == "online":
     asyncpg.Connection.execute = execute
 
 os.environ["LOOPER_DATABASE_URL"] = database_url()
+# The synthetic upgrade harness (`fake_agent.py`) exercises a Planner + Worker send barrier.
+os.environ.setdefault("LOOPER_DEFAULT_COORDINATOR_MODE", "planner")
 os.environ["PATH"] = f"/opt/looper-acceptance:{os.environ['PATH']}"
 raise SystemExit(cli.main(SERVE_ARGS))
