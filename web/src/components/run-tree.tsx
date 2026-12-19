@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Loader2, ScrollText } from "lucide-react";
+import { Loader2, MessageSquare, ScrollText } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { fetchRunTree, type RunTreeCost, type RunTreeNode } from "@/lib/api";
 import { useLocale } from "@/lib/i18n";
@@ -83,6 +83,14 @@ function NodeDetails({
   const { tx } = useLocale();
   const state = node.state ?? node.status;
   const seat = nodeSeat(node);
+  const explicitAgentId =
+    (typeof node.agent_id === "string" && node.agent_id.trim()) ||
+    agentIdsByRecordId?.get(node.id) ||
+    "";
+  const seatChatHref =
+    taskId && explicitAgentId.startsWith("live-lw-")
+      ? `#work/task/${encodeURIComponent(taskId)}/agent/${encodeURIComponent(explicitAgentId)}`
+      : null;
   const traceHref = runTraceHref(node, taskId, agentIdsByRecordId);
   return <article className="min-w-0 rounded-md border border-border bg-card px-3 py-3">
     <div className="flex flex-wrap items-center gap-2">
@@ -94,16 +102,29 @@ function NodeDetails({
       )}
       <Badge variant={state === "failed" || state === "over_budget" ? "destructive" : state === "answered" || state === "completed" ? "success" : "outline"}>{STATES[state] ?? state}</Badge>
       <span className="text-xs text-muted-foreground">{formatSeconds(((node.ended_at ? time(node.ended_at) : Date.now()) - time(node.started_at)) / 1000)}{!node.ended_at && " so far"}</span>
-      <a
-        href={traceHref}
-        data-run-trace-link={node.id}
-        aria-label={tx(`查看运行 ${node.id} 的执行轨迹`, `Inspect trace for run ${node.id}`)}
-        title={tx("查看该运行的完整执行轨迹（思考、工具调用、用量与费用）", "Open full Agent Trace (thinking, tool calls, usage & cost)")}
-        className="ml-auto inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:px-3"
-      >
-        <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
-        <span>{tx("轨迹", "Trace")}</span>
-      </a>
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {seatChatHref && (
+          <a
+            href={seatChatHref}
+            data-run-seat-chat-link={node.id}
+            aria-label={tx(`打开 ${seat ?? explicitAgentId} 席位对话`, `Open seat chat for ${seat ?? explicitAgentId}`)}
+            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:px-3"
+          >
+            <MessageSquare className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{tx("席位对话", "Open seat")}</span>
+          </a>
+        )}
+        <a
+          href={traceHref}
+          data-run-trace-link={node.id}
+          aria-label={tx(`查看运行 ${node.id} 的执行轨迹`, `Inspect trace for run ${node.id}`)}
+          title={tx("查看该运行的完整执行轨迹（思考、工具调用、用量与费用）", "Open full Agent Trace (thinking, tool calls, usage & cost)")}
+          className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:px-3"
+        >
+          <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>{tx("轨迹", "Trace")}</span>
+        </a>
+      </div>
     </div>
     <p className="mt-1 break-words text-xs text-muted-foreground">Created by {node.spawner.seat ?? node.spawner.role ?? "task"} · {node.reason}</p>
     <p className="mt-1 break-all font-mono text-xs">{node.model ?? "Model not recorded"}</p>

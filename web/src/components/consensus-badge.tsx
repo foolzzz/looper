@@ -8,6 +8,12 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 
 export interface ConsensusStatusBadgeProps {
   consensus?: LiveWorkerConsensus | null;
+  /**
+   * When rendered inline beside interactive Live Worker seat pills, suppress redundant
+   * working/agreed seat summary boxes and only surface consensus-ready or expandable
+   * peer/critic open concerns as an overlay popover.
+   */
+  inlineWithSeats?: boolean;
   className?: string;
 }
 
@@ -15,35 +21,51 @@ export interface ConsensusStatusBadgeProps {
  * Displays the All-Workers Consensus status pill (`ready` green vs `working_seats` / `open_concerns` amber)
  * with an expandable list of open Peer Critic (`@reviewer` or peer) questions/challenges.
  */
-export function ConsensusStatusBadge({ consensus, className }: ConsensusStatusBadgeProps) {
+export function ConsensusStatusBadge({
+  consensus,
+  inlineWithSeats = false,
+  className,
+}: ConsensusStatusBadgeProps) {
   const { tx } = useWorkLocale();
   const [expanded, setExpanded] = useState(false);
 
   if (!consensus) return null;
 
   const { ready, agreed_seats, working_seats, open_concerns } = consensus;
-  const hasDetails = open_concerns.length > 0 || working_seats.length > 0 || agreed_seats.length > 0;
   const isReady = ready && open_concerns.length === 0 && working_seats.length === 0;
+
+  if (inlineWithSeats && !isReady && open_concerns.length === 0) {
+    return null;
+  }
+
+  const hasDetails = inlineWithSeats
+    ? open_concerns.length > 0
+    : open_concerns.length > 0 || working_seats.length > 0 || agreed_seats.length > 0;
 
   const summaryLabel = isReady
     ? tx(
         `全员共识就绪 (${agreed_seats.length})`,
         `Consensus ready (${agreed_seats.length})`,
       )
-    : open_concerns.length > 0 && working_seats.length > 0
+    : inlineWithSeats
       ? tx(
-          `${working_seats.length} 席位执行中 · ${open_concerns.length} 项待澄清质疑`,
-          `${working_seats.length} working · ${open_concerns.length} open ${open_concerns.length === 1 ? "concern" : "concerns"}`,
+          `${open_concerns.length} 项待澄清质疑`,
+          `${open_concerns.length} open ${open_concerns.length === 1 ? "concern" : "concerns"}`,
         )
-      : open_concerns.length > 0
+      : open_concerns.length > 0 && working_seats.length > 0
         ? tx(
-            `${open_concerns.length} 项同行质疑待达成一致`,
-            `${open_concerns.length} open ${open_concerns.length === 1 ? "concern" : "concerns"}`,
+            `${working_seats.length} 席位执行中 · ${open_concerns.length} 项待澄清质疑`,
+            `${working_seats.length} working · ${open_concerns.length} open ${open_concerns.length === 1 ? "concern" : "concerns"}`,
           )
-        : tx(
-            `${working_seats.length} 席位执行中`,
-            `${working_seats.length} working`,
-          );
+        : open_concerns.length > 0
+          ? tx(
+              `${open_concerns.length} 项同行质疑待达成一致`,
+              `${open_concerns.length} open ${open_concerns.length === 1 ? "concern" : "concerns"}`,
+            )
+          : tx(
+              `${working_seats.length} 席位执行中`,
+              `${working_seats.length} working`,
+            );
 
   return (
     <div
@@ -86,9 +108,14 @@ export function ConsensusStatusBadge({ consensus, className }: ConsensusStatusBa
       {expanded && hasDetails && (
         <div
           data-consensus-details=""
-          className="mt-1.5 w-full min-w-[260px] max-w-md space-y-2 rounded-lg border border-border bg-card p-3 text-xs shadow-sm"
+          className={cn(
+            "w-full min-w-[260px] max-w-md space-y-2 rounded-lg border border-border bg-card p-3 text-xs shadow-sm",
+            inlineWithSeats
+              ? "absolute left-0 top-full z-30 mt-1.5 w-[min(24rem,calc(100vw-2rem))] shadow-md"
+              : "mt-1.5",
+          )}
         >
-          {working_seats.length > 0 && (
+          {!inlineWithSeats && working_seats.length > 0 && (
             <div className="space-y-1">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {tx("运行中席位", "Working seats")} ({working_seats.length})
@@ -136,7 +163,7 @@ export function ConsensusStatusBadge({ consensus, className }: ConsensusStatusBa
             </div>
           )}
 
-          {agreed_seats.length > 0 && (
+          {!inlineWithSeats && agreed_seats.length > 0 && (
             <div className="space-y-1">
               <div className="text-[11px] font-medium text-muted-foreground">
                 {tx("已达成一致席位", "Agreed seats")} ({agreed_seats.length})

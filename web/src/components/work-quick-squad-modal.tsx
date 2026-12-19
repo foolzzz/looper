@@ -601,7 +601,7 @@ export function WorkQuickSquadModal({
                   id="squad-goal"
                   aria-label="整体任务目标"
                   rows={3}
-                  placeholder="描述交付目标、验收标准与关键约束，Planner 将据此拆解步骤并分派给下列角色…"
+                  placeholder="描述交付目标、验收标准与关键约束，数字员工将据此协调分工并派发给下列席位…"
                   value={squadGoal}
                   onChange={(event) => setSquadGoal(event.target.value)}
                   className={INPUT_CLASS}
@@ -690,7 +690,7 @@ export function WorkQuickSquadModal({
 
         <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border px-5 py-3">
           <span className="text-xs text-muted-foreground">
-            启动后自动接入 Planner、AgentRoom、独立评审与 Cost Guard
+            启动后自动接入数字员工、任务协作室、独立评审与 Cost Guard
           </span>
           <div className="flex items-center gap-2">
             <Button type="button" variant="outline" onClick={onClose} disabled={submitting}>

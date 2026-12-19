@@ -15,8 +15,10 @@ import { errorText } from "@/lib/use-action";
 
 function agentKindLabel(target: ChatTargetInfo): string {
   if (target.task_role) return `${target.task_role.id}（${target.task_role.kind === "review" ? "评审" : "执行"}）`;
-  if (target.kind === "reviewer") return "评审者";
-  if (target.kind === "worker") return "执行者";
+  const shortId = target.id.replace(/^(worker|reviewer)-/, "").slice(0, 8);
+  const suffix = shortId ? ` ${shortId}` : "";
+  if (target.kind === "reviewer") return `评审者${suffix}`;
+  if (target.kind === "worker") return `执行者${suffix}`;
   return "规划者";
 }
 

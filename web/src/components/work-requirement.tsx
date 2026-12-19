@@ -43,14 +43,15 @@ function versionsOf(task: TaskDetail): RequirementVersion[] {
     : [];
 }
 
-function Delivery({ version }: { version: RequirementVersion }) {
+function Delivery({ version, isEmployeeMode }: { version: RequirementVersion; isEmployeeMode: boolean }) {
   if (version.delivered_at) return <> · <time dateTime={version.delivered_at}>{version.delivered_at}</time></>;
-  if (version.version > 1) return <> · 规划者尚未读取</>;
+  if (version.version > 1 && !isEmployeeMode) return <> · 规划者尚未读取</>;
   return null;
 }
 
 /** The Work column's requirement. It renders the task it is given and asks the page to read that task back after a save. */
 export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefresh: () => Promise<void> }) {
+  const isEmployeeMode = task.coordinator_mode === "employee";
   const body = requirementText(task);
   const versions = versionsOf(task);
   const current = versions.length > 0 ? versions[versions.length - 1] : null;
@@ -174,7 +175,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
       {current && (
         <p data-requirement-version className="mt-1 text-xs text-muted-foreground">
           版本 {current.version}
-          <Delivery version={current} />
+          <Delivery version={current} isEmployeeMode={isEmployeeMode} />
         </p>
       )}
       {editing ? (
@@ -208,7 +209,7 @@ export function WorkRequirement({ task, onRefresh }: { task: TaskDetail; onRefre
             <li key={version.version} data-version={version.version} className="rounded-md border border-border bg-card px-3 py-2">
               <p className="text-xs text-muted-foreground">
                 版本 {version.version} · 来源 {version.via} · <time dateTime={version.created_at}>{version.created_at}</time>
-                <Delivery version={version} />
+                <Delivery version={version} isEmployeeMode={isEmployeeMode} />
               </p>
               <p className={`mt-1 text-sm ${BODY}`}>{version.text}</p>
             </li>
