@@ -647,7 +647,7 @@ def test_telegram_reacts_with_eyes_to_an_admitted_direct_message(caplog: pytest.
         adapter._bus = bus
         await adapter._on_message(_tg_message(7), None)
         await adapter._on_message(_tg_message(8), None)  # not on the list
-        await adapter._on_message(_tg_message(7, chat_type="group"), None)  # answered, not acknowledged
+        await adapter._on_message(_tg_message(7, chat_type="group"), None)  # answered and acknowledged in groups too
         await adapter._cmd_status(_tg_message(7), None)
         await adapter._on_message(_tg_message(7), None)
         await _settled(adapter)
@@ -657,12 +657,12 @@ def test_telegram_reacts_with_eyes_to_an_admitted_direct_message(caplog: pytest.
 
     bot = _Bot()
     assert asyncio.run(main(bot)) == ["build it", "build it", "当前任务进度怎么样？", "build it"]
-    assert bot.calls == [("react", {"chat_id": 7, "message_id": 55, "reaction": "👀"})] * 3
+    assert bot.calls == [("react", {"chat_id": 7, "message_id": 55, "reaction": "👀"})] * 4
 
     failing = _Bot(fail_reaction=True)
     with caplog.at_level(logging.WARNING):
         assert len(asyncio.run(main(failing))) == 4
-    assert len(failing.calls) == 3  # one call per message, none retried, nothing sent
+    assert len(failing.calls) == 4  # one call per message, none retried, nothing sent
     (line,) = [r.getMessage() for r in caplog.records if "could not react" in r.getMessage()]
     assert line.startswith("channel-telegram: could not react to a message") and "unavailable" in line
 

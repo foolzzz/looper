@@ -40,7 +40,10 @@ def test_stop_drains_reactions_from_already_queued_messages(tmp_path, monkeypatc
     async def run():
         bus = MessageBus(runtime_root=tmp_path)
         adapter = TelegramChannelAdapter(
-            bot_token="0:synthetic", allowlist=SenderAllowlist("channel-telegram", frozenset({"7"})))
+            bot_token="0:synthetic",
+            allowlist=SenderAllowlist("channel-telegram", frozenset({"7"})),
+            concurrent_updates=1,
+        )
         help_started, help_release = asyncio.Event(), asyncio.Event()
         stop_started, reaction_started, reaction_finished = (asyncio.Event() for _ in range(3))
         events, reactions, closed, transport_snapshots = [], [], [], []
@@ -139,7 +142,8 @@ def test_stop_drains_reactions_from_already_queued_messages(tmp_path, monkeypatc
             before = list(events)
             await adapter.stop()
             assert events == before
-            assert other_methods and set(other_methods) == {"setMyCommands"}
+            assert other_methods and set(other_methods) <= {"setMyCommands", "sendChatAction"}
+            assert "setMyCommands" in other_methods
         finally:
             # A failing-first assertion must not leave real Application tasks or HTTP clients behind.
             help_release.set()
