@@ -543,6 +543,12 @@ async def delete_project(project_id: str, bus: MessageBus, source: AgentAddress,
     return {"deleted": project_id}
 
 
+def _remove_live_workers_dir(runtime_root: Path, task_id: str) -> None:
+    live_workers_dir = runtime_root / ".local" / "live-workers" / task_id
+    if live_workers_dir.exists():
+        shutil.rmtree(live_workers_dir, ignore_errors=True)
+
+
 async def delete_task(task_id: str, runtime_root: Path | None, *,
                       task_router: TaskRouter | None = None,
                       expected_project_id: str | None = None) -> dict[str, Any]:
@@ -587,9 +593,7 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         from .acceptance_artifacts import remove_task as remove_evidence
         from .room import remove_run_sessions
         await asyncio.to_thread(remove_evidence, runtime_root, task_id)
-        live_workers_dir = runtime_root / ".local" / "live-workers" / task_id
-        if live_workers_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, live_workers_dir, True)
+        await asyncio.to_thread(_remove_live_workers_dir, runtime_root, task_id)
         await asyncio.to_thread(remove_run_sessions, runtime_root, task_id)
     if task_router is not None:
         task_router.forget_task(task_id)
