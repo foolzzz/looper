@@ -1,0 +1,4 @@
+### Fixed
+
+- **Employee task visibility, live activity, and coordinator chat**: persist employee coordinator replies to `task-chat:<task_id>` with live `chat.message` SSE streaming, resolve `task_id` across `task:web:<task_id>` / wake / handoff envelopes so coordinator and Live Worker lifecycle events stream to task activity, and show human-readable employee status & worker summaries in `WorkNow` instead of raw `pending` phase labels.
+- **Live Worker completion wake-up and stop lifecycle**: wake the employee coordinator when Live Workers finish (`succeeded`) or fail without an error message, stop the active employee coordinator turn/process when stopping or cancelling an employee task, include active employee tasks and live workers in `build_overview`, and instruct employee coordinators to yield after dispatch instead of running runtime-internal schedule loops.

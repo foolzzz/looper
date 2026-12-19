@@ -1036,6 +1036,45 @@ describe("task conversation", () => {
     expect(threadStops[3]).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
   });
+
+  it("renders live chat.message SSE events from employee coordinator and dedupes by message_id", async () => {
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    expect(container.textContent).toContain("还没有对话");
+
+    act(() => {
+      threadEmit({
+        kind: "chat.message",
+        payload: {
+          message_id: "emp-1:reply",
+          role: "assistant",
+          content: "已派发 3 位评审员并行执行。",
+          created_at: "2026-12-18T23:18:00Z",
+        },
+      });
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain("还没有对话");
+    expect(container.textContent).toContain("已派发 3 位评审员并行执行。");
+
+    // Duplicate message_id updates in place without duplicating rows.
+    act(() => {
+      threadEmit({
+        kind: "chat.message",
+        payload: {
+          message_id: "emp-1:reply",
+          role: "assistant",
+          content: "已派发 3 位评审员并行执行（已更新）。",
+          created_at: "2026-12-18T23:18:05Z",
+        },
+      });
+    });
+    await flush();
+
+    const rows = container.querySelectorAll('[data-message-id="emp-1:reply"]');
+    expect(rows.length).toBe(1);
+    expect(container.textContent).toContain("已派发 3 位评审员并行执行（已更新）。");
+  });
 });
 
 function json(result: unknown): Response {
