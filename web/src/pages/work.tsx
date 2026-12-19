@@ -2499,6 +2499,7 @@ function WorkPageContent({
                       taskId={taskId}
                       detail={selected}
                       task={selected}
+                      liveWorkers={liveWorkers.filter((w) => w.task_id === taskId)}
                       onGateChanged={onGateChanged}
                       mentions={projectMentions}
                       onOpenArtifact={handleOpenTaskArtifact}
@@ -2510,6 +2511,7 @@ function WorkPageContent({
                       taskId={taskId}
                       detail={selected}
                       task={selected}
+                      liveWorkers={liveWorkers.filter((w) => w.task_id === taskId)}
                       onGateChanged={onGateChanged}
                       onOpenArtifact={handleOpenTaskArtifact}
                       onArtifactsChange={handleTaskArtifactsChange}

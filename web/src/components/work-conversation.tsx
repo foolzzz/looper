@@ -21,6 +21,7 @@ import {
   type TaskDetail,
   type UserGate,
 } from "@/lib/api";
+import type { LiveWorkerSummary } from "@/lib/api-live-workers";
 import {
   deleteTaskAttachment,
   downloadTaskAttachment,
@@ -99,6 +100,7 @@ export interface WorkConversationProps {
   detail?: WorkConversationDetail | null;
   messages: WorkPaneMessage[];
   task?: TaskDetail;
+  liveWorkers?: LiveWorkerSummary[];
   onGateChanged?: (gate: UserGate) => void;
   records?: WorkFeedRecord[];
   events?: SSEEvent[];
@@ -873,6 +875,7 @@ export function WorkConversation(props: WorkConversationProps) {
             task={props.task}
             messages={shown}
             onGateChanged={props.onGateChanged}
+            liveWorkers={props.liveWorkers}
             records={props.records}
             dividerBefore={position.divider}
             onOpenArtifact={props.onOpenArtifact}
@@ -1293,15 +1296,17 @@ export function ManagerWorkConversation(
 /** Task-thread adapter. The Work page mounts it only while `tasks.conversations.enabled` is on. */
 export function TaskWorkConversation(
   props: TaskConversationInput & {
+    liveWorkers?: LiveWorkerSummary[];
     mentions?: ComposerMentionItem[];
     onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
     onArtifactsChange?: (collection: ArtifactCollection) => void;
   },
 ) {
-  const { mentions, onOpenArtifact, onArtifactsChange, ...hookOptions } = props;
+  const { liveWorkers, mentions, onOpenArtifact, onArtifactsChange, ...hookOptions } = props;
   return (
     <WorkConversation
       {...useWorkTaskConversation(hookOptions)}
+      liveWorkers={liveWorkers}
       mentions={mentions}
       onOpenArtifact={onOpenArtifact}
       onArtifactsChange={onArtifactsChange}
@@ -1317,6 +1322,7 @@ export function PlannerWorkConversation({
   taskId,
   detail = null,
   task,
+  liveWorkers,
   onGateChanged,
   missing = false,
   onOpenArtifact,
@@ -1325,6 +1331,7 @@ export function PlannerWorkConversation({
   taskId: string;
   detail?: WorkConversationDetail | null;
   task?: TaskDetail;
+  liveWorkers?: LiveWorkerSummary[];
   onGateChanged?: (gate: UserGate) => void;
   missing?: boolean;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
@@ -1724,6 +1731,7 @@ export function PlannerWorkConversation({
       refusal={availabilityView.reason || undefined}
       detail={detail}
       task={task}
+      liveWorkers={liveWorkers}
       onGateChanged={onGateChanged}
       messages={view.messages}
       history={view.history}

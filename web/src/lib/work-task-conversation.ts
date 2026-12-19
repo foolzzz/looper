@@ -575,7 +575,11 @@ function prependMessages(current: WorkPaneMessage[], older: WorkPaneMessage[]): 
   return [...older.filter((message) => !seen.has(message.id)), ...current];
 }
 
-function mergeServerMessages(server: WorkPaneMessage[], current: WorkPaneMessage[]): WorkPaneMessage[] {
+function mergeServerMessages(
+  server: WorkPaneMessage[],
+  current: WorkPaneMessage[],
+  liveIds?: ReadonlySet<string>,
+): WorkPaneMessage[] {
   const serverIds = new Set(server.map((message) => message.id));
   const streamingUsers = new Set(
     current
@@ -583,7 +587,7 @@ function mergeServerMessages(server: WorkPaneMessage[], current: WorkPaneMessage
       .map((message) => message.id.slice(0, -":reply".length)),
   );
   const liveOnly = current.filter(
-    (message) => !serverIds.has(message.id) && (message.streaming || streamingUsers.has(message.id)),
+    (message) => !serverIds.has(message.id) && (message.streaming || streamingUsers.has(message.id) || Boolean(liveIds?.has(message.id))),
   );
   return [...server, ...liveOnly];
 }
@@ -651,6 +655,7 @@ export function useWorkTaskConversation({
   const restoreDraftRef = useRef<(extra?: string[]) => void>(() => {});
   const steersRef = useRef<Set<() => void>>(new Set());
   const steerUserByReplyRef = useRef<Map<string, string>>(new Map());
+  const sseMessageIdsRef = useRef<Set<string>>(new Set());
   const revealRef = useRef<StreamRevealScheduler<ChatStreamDeltaBatch> | null>(null);
   const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
@@ -663,6 +668,7 @@ export function useWorkTaskConversation({
     turnStopped.current = false;
     revealRef.current?.cancel();
     steerUserByReplyRef.current.clear();
+    sseMessageIdsRef.current.clear();
   }
   const reply = useReplyStream(() => ({ id: taskRef.current, threadId: `task-chat:${taskRef.current}` }));
   const replyRef = useRef(reply);
@@ -764,6 +770,7 @@ export function useWorkTaskConversation({
   useEffect(() => () => {
     revealRef.current?.cancel();
     steerUserByReplyRef.current.clear();
+    sseMessageIdsRef.current.clear();
     if (liveRef.current.taskId === taskId && liveRef.current.history !== "loading" && liveRef.current.messages.length > 0) {
       store.cache(cacheKey, { messages: liveRef.current.messages });
     }
@@ -795,14 +802,15 @@ export function useWorkTaskConversation({
         const merged = mergeHistory(current.records, current.eventKeys, parsed);
         const running = state === "running";
         const historyStopped = parsed.records.some((record) => record.source === "task-event" && record.kind === "stopped");
-        const messages = !historyStopped && merged.records.some((record) => record.source === "task-event" && record.kind === "stopped")
+        const baseMessages = !historyStopped && merged.records.some((record) => record.source === "task-event" && record.kind === "stopped")
           ? withStopped(parsed.messages) : parsed.messages;
+        const messages = mergeServerMessages(baseMessages, current.messages, sseMessageIdsRef.current);
         return {
           ...current,
           messages,
           records: merged.records,
           eventKeys: merged.keys,
-          history: parsed.messages.length === 0 && merged.records.length === 0 ? "empty" : "ready",
+          history: messages.length === 0 && merged.records.length === 0 ? "empty" : "ready",
           historyError: "",
           turnState: state,
           replying: running || sending.current,
@@ -838,6 +846,42 @@ export function useWorkTaskConversation({
     const handleEvent = (event: SSEEvent) => {
       if (!isActive()) return;
       delayMs = THREAD_RETRY_INITIAL_MS;
+      if (event.kind === "chat.message") {
+        const p = event.payload;
+        if (
+          isRecord(p)
+          && isString(p.message_id)
+          && p.message_id
+          && (p.role === "assistant" || p.role === "user")
+          && isString(p.content)
+        ) {
+          const msgId = p.message_id;
+          const msgRole = p.role;
+          const msgContent = p.content;
+          const msgCreatedAt = isString(p.created_at) ? p.created_at : undefined;
+          setLive((current) => {
+            if (current.taskId !== taskId) return current;
+            const idx = current.messages.findIndex((m) => m.id === msgId);
+            if (idx < 0 && msgContent.trim().length === 0) return current;
+            sseMessageIdsRef.current.add(msgId);
+            const messages = idx >= 0
+              ? current.messages.map((m, i) => (i === idx ? {
+                ...m,
+                role: msgRole,
+                content: msgContent,
+                created_at: msgCreatedAt ?? m.created_at,
+                streaming: false,
+              } : m))
+              : [...current.messages, { id: msgId, role: msgRole, content: msgContent, created_at: msgCreatedAt }];
+            return {
+              ...current,
+              messages,
+              history: "ready",
+            };
+          });
+        }
+        return;
+      }
       if (event.kind !== "agent.tool" && event.kind !== "agent.tool.start" && event.kind !== "task.event") return;
       if (event.kind === "task.event" && asEvent(event.payload)?.kind === "stopped") {
         turnStopped.current = true;
@@ -885,7 +929,7 @@ export function useWorkTaskConversation({
           const historyStopped = parsed.records.some((record) => record.source === "task-event" && record.kind === "stopped");
           const serverMessages = !historyStopped && merged.records.some((record) => record.source === "task-event" && record.kind === "stopped")
             ? withStopped(parsed.messages) : parsed.messages;
-          const messages = mergeServerMessages(serverMessages, current.messages);
+          const messages = mergeServerMessages(serverMessages, current.messages, sseMessageIdsRef.current);
           return {
             ...current,
             messages,
@@ -1146,7 +1190,7 @@ export function useWorkTaskConversation({
               setLive((current) => {
                 if (current.taskId !== taskId) return current;
                 const merged = mergeHistory(current.records, current.eventKeys, parsed);
-                const messages = withStopped(mergeServerMessages(parsed.messages, current.messages))
+                const messages = withStopped(mergeServerMessages(parsed.messages, current.messages, sseMessageIdsRef.current))
                   .map((message) => message.id === assistantId ? { ...message, streaming: false } : message);
                 return {
                   ...current,
@@ -1171,7 +1215,7 @@ export function useWorkTaskConversation({
                 const merged = mergeHistory(current.records, current.eventKeys, parsed);
                 return {
                   ...current,
-                  messages: mergeServerMessages(parsed.messages, current.messages),
+                  messages: mergeServerMessages(parsed.messages, current.messages, sseMessageIdsRef.current),
                   records: merged.records,
                   eventKeys: merged.keys,
                   turnState: state,

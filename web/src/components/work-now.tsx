@@ -5,6 +5,8 @@ import { TaskGates } from "@/components/task-gates";
 import { Button } from "@/components/ui/button";
 import type { TaskDetail, TaskStep, TaskWait, UserGate } from "@/lib/api";
 import { isActiveTask } from "@/lib/api";
+import type { LiveWorkerSummary } from "@/lib/api-live-workers";
+import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { gateWaitsOn, isGateShown, isGateWaiting } from "@/lib/gates";
 import { downloadResultMarkdown, fileDeliveryDegradationText, fullResultMarkdown } from "@/lib/result-file";
 import { cn } from "@/lib/utils";
@@ -49,8 +51,62 @@ function stepSummary(step: TaskStep): string {
   return text(result.summary) || text(result.verify_summary) || text(result.error);
 }
 
+function scopedTaskWorkers(task: TaskDetail, liveWorkers?: LiveWorkerSummary[]): LiveWorkerSummary[] {
+  if (!liveWorkers || liveWorkers.length === 0) return [];
+  return liveWorkers.filter((w) => !w.task_id || w.task_id === task.task_id);
+}
+
+function employeeWorkerSummary(liveWorkers: LiveWorkerSummary[], locale: Locale): string {
+  if (liveWorkers.length === 0) return "";
+  let running = 0;
+  let stopping = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let idle = 0;
+  let released = 0;
+  for (const w of liveWorkers) {
+    if (w.state === "starting" || w.state === "working") running += 1;
+    else if (w.state === "stopping") stopping += 1;
+    else if (w.state === "failed" || w.last_outcome === "failed") failed += 1;
+    else if (w.last_outcome === "succeeded") succeeded += 1;
+    else if (w.state === "released") released += 1;
+    else if (w.state === "idle") idle += 1;
+  }
+  const parts: string[] = [];
+  const en = locale === "en";
+  if (running > 0) parts.push(en ? `${running} running` : `${running} 位运行中`);
+  if (stopping > 0) parts.push(en ? `${stopping} stopping` : `${stopping} 位停止中`);
+  if (succeeded > 0) parts.push(en ? `${succeeded} completed` : `${succeeded} 位已完成`);
+  if (failed > 0) parts.push(en ? `${failed} failed` : `${failed} 位失败`);
+  if (released > 0) parts.push(en ? `${released} released` : `${released} 位已释放`);
+  if (idle > 0) parts.push(en ? `${idle} idle` : `${idle} 位待命`);
+  return parts.join(" · ");
+}
+
+function employeeWorkerConclusion(task: TaskDetail, liveWorkers: LiveWorkerSummary[], locale: Locale): string {
+  if (liveWorkers.length === 0) return "";
+  const parseTs = (iso?: string | null) => {
+    const ms = Date.parse(iso || "");
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const withSummary = [...liveWorkers]
+    .filter((w) => text(w.last_summary))
+    .sort((a, b) => parseTs(b.updated_at) - parseTs(a.updated_at));
+  const preferred = task.status === "failed"
+    ? (withSummary.find((w) => w.state === "failed" || w.last_outcome === "failed") ?? withSummary[0])
+    : (withSummary.find((w) => w.last_outcome === "succeeded") ?? withSummary[0]);
+  if (!preferred) return "";
+  const sep = locale === "en" ? ": " : "：";
+  return `@${preferred.seat_key}${sep}${text(preferred.last_summary)}`;
+}
+
 /** The last work step's result summary, else the Planner's last message, else the task result. */
-export function nowConclusion(task: TaskDetail, messages: WorkPaneMessage[]): string {
+export function nowConclusion(
+  task: TaskDetail,
+  messages: WorkPaneMessage[],
+  liveWorkers?: LiveWorkerSummary[],
+  locale: Locale = "zh",
+): string {
   const works = (task.steps ?? []).filter((step) => step.kind === "work").sort((a, b) => a.step_index - b.step_index);
   for (let i = works.length - 1; i >= 0; i -= 1) {
     const summary = stepSummary(works[i]);
@@ -62,7 +118,9 @@ export function nowConclusion(task: TaskDetail, messages: WorkPaneMessage[]): st
   if (note && text(note.done)) return text(note.done);
   if (note && text(note.now)) return text(note.now);
   if (text(task.result_summary)) return text(task.result_summary);
-  return "还没有结论。";
+  const workerNote = employeeWorkerConclusion(task, scopedTaskWorkers(task, liveWorkers), locale);
+  if (workerNote) return workerNote;
+  return locale === "en" ? "No conclusion yet." : "还没有结论。";
 }
 
 function checkClause(wait: TaskWait): string {
@@ -107,7 +165,15 @@ function userGate(task: TaskDetail): UserGate | undefined {
   return (task.gates ?? []).find((gate) => isGateShown(gate) && isGateWaiting(gate) && gateWaitsOn(gate, active) === "user");
 }
 
-function described(task: TaskDetail): { state: string; errorDetail: string } {
+function described(
+  task: TaskDetail,
+  liveWorkers?: LiveWorkerSummary[],
+  locale: Locale = "zh",
+): { state: string; errorDetail: string } {
+  const scoped = scopedTaskWorkers(task, liveWorkers);
+  const workerCounts = employeeWorkerSummary(scoped, locale);
+  const isEmployee = task.coordinator_mode === "employee" || scoped.length > 0;
+  const en = locale === "en";
   if (task.network_pause) {
     const pause = task.network_pause;
     return { state: `任务因网络暂停，直到 ${formatWhen(pause.deadline) || pause.deadline}，原因：${pause.reason}`, errorDetail: "" };
@@ -131,7 +197,12 @@ function described(task: TaskDetail): { state: string; errorDetail: string } {
   }
   if (task.status === "failed") return { state: `任务失败：${text(task.error) || text(task.result_summary) || "没有错误说明"}`, errorDetail: "" };
   if (task.status === "completed") return { state: text(task.result_summary) ? `任务已完成：${text(task.result_summary)}` : "任务已完成", errorDetail: "" };
-  if (task.status === "stopped") return { state: "任务已停止", errorDetail: "" };
+  if (task.status === "stopped") {
+    if (workerCounts) {
+      return { state: en ? `Task stopped (${workerCounts})` : `任务已停止（${workerCounts}）`, errorDetail: "" };
+    }
+    return { state: en ? "Task stopped" : "任务已停止", errorDetail: "" };
+  }
   if (task.status === "cancelled") return { state: "任务已取消", errorDetail: "" };
   if (task.status === "waiting_user") return { state: "任务在等你回复，但没有待答关卡", errorDetail: "" };
   const steps = task.steps ?? [];
@@ -142,29 +213,44 @@ function described(task: TaskDetail): { state: string; errorDetail: string } {
   if (running && now) return { state: `正在执行步骤「${running.step_key}」：${now}`, errorDetail: "" };
   if (running) return { state: `正在执行步骤「${running.step_key}」，阶段 ${phase}`, errorDetail: "" };
   if (now) return { state: `正在进行：${now}`, errorDetail: "" };
+  if (isEmployee && steps.length === 0) {
+    return {
+      state: workerCounts
+        ? (en ? `Digital employees collaborating: ${workerCounts}` : `数字员工协作中：${workerCounts}`)
+        : (en ? "Digital employee coordinating" : "数字员工协作进行中"),
+      errorDetail: "",
+    };
+  }
   if (task.status === "waiting" || task.phase === "waiting") return { state: `任务在等待，阶段 ${phase}`, errorDetail: "" };
   if (phase) return { state: `任务进行中，阶段 ${phase}`, errorDetail: "" };
   return { state: "还没有状态", errorDetail: "" };
 }
 
-export function nowCopy(task: TaskDetail, messages: WorkPaneMessage[]): NowCopy {
+export function nowCopy(
+  task: TaskDetail,
+  messages: WorkPaneMessage[],
+  liveWorkers?: LiveWorkerSummary[],
+  locale: Locale = "zh",
+): NowCopy {
   const gates = (task.gates ?? []).filter(isGateShown);
-  const describedState = described(task);
+  const describedState = described(task, liveWorkers, locale);
   return {
     state: describedState.state,
-    conclusion: nowConclusion(task, messages),
+    conclusion: nowConclusion(task, messages, liveWorkers, locale),
     needsYou: gates.some((gate) => isGateWaiting(gate) && gateWaitsOn(gate, isActiveTask(task)) === "user"),
     errorDetail: describedState.errorDetail,
   };
 }
 
 /** The fixed "现在" block. An open gate reuses TaskGates; it is not mounted anywhere else. */
-export function WorkNow({ task, messages, onGateChanged }: {
+export function WorkNow({ task, messages, onGateChanged, liveWorkers }: {
   task: TaskDetail;
   messages: WorkPaneMessage[];
   onGateChanged?: (gate: UserGate) => void;
+  liveWorkers?: LiveWorkerSummary[];
 }) {
-  const copy = nowCopy(task, messages);
+  const { locale } = useWorkLocale();
+  const copy = nowCopy(task, messages, liveWorkers, locale);
   const shown = (task.gates ?? []).filter(isGateShown);
   const waiting = shown.some(isGateWaiting);
   const closedCount = shown.filter((gate) => !isGateWaiting(gate)).length;

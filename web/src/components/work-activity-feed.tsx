@@ -9,6 +9,7 @@ import {
 } from "@/components/work-delegation-capsule";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
+import type { LiveWorkerSummary } from "@/lib/api-live-workers";
 import type { ArtifactVersion } from "@/lib/artifacts";
 import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
@@ -343,11 +344,12 @@ export function WorkSinceAway() {
   return <p role="separator" className="my-3 border-t border-border pt-2 text-center text-xs text-muted-foreground">你离开之后</p>;
 }
 
-export function WorkActivityFeed({ identity, messages, task, onGateChanged, records = [], dividerBefore, onOpenArtifact, artifactsByMessage, scrollElement = null }: {
+export function WorkActivityFeed({ identity, messages, task, onGateChanged, liveWorkers, records = [], dividerBefore, onOpenArtifact, artifactsByMessage, scrollElement = null }: {
   identity: WorkIdentity;
   messages: WorkPaneMessage[];
   task?: TaskDetail;
   onGateChanged?: (gate: UserGate) => void;
+  liveWorkers?: LiveWorkerSummary[];
   records?: WorkFeedRecord[];
   dividerBefore?: string | null;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
@@ -561,7 +563,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
 
   return (
     <>
-      {shared && <PlaceNow><WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} /></PlaceNow>}
+      {shared && <PlaceNow><WorkNow task={shared} messages={messages} onGateChanged={onGateChanged} liveWorkers={liveWorkers} /></PlaceNow>}
       {taskId && <div className="border-b border-border">
         <Button type="button" variant="outline" className="my-2" aria-pressed={showAll} onClick={() => setShowAll(value => !value)}>显示全部活动</Button>
       </div>}
