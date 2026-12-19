@@ -1,3 +1,0 @@
-### Added
-
-- **Telegram live streaming, concurrent updates, and per-chat outbound**: added `TelegramStreamTracker` to stream `thinking_delta`, `tool_start`, and `answer.delta` updates in place at a ~0.8s edit cadence with Telegram 429 `RetryAfter` backoff, plain-text fallback on incomplete markdown, and single-message in-place finalization (or chunked follow-ups when exceeding 4,096 chars); added immediate `sendChatAction("typing")` heartbeats, group `👀` reactions, `concurrent_updates(16)`, deduplicated `TelegramInbox` persistence, off-critical-path chat/route bookkeeping, active-turn `delivery="steer"` follow-ups, pre-redact skipping of ignored status updates and `merged_ack`, and per-`chat_id` concurrent outbound workers.

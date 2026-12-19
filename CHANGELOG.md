@@ -18,6 +18,37 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.92] - 2026-12-19
+
+### Fixed
+
+- **Bound group chats auto-start tasks for the operator**: `looper_task_create(..., start=True)` now creates and starts the task in one call when invoked by the operator in an explicitly bound group chat (or an operator group session), omitting private configuration details and removing the redundant `现在开始吗？@我回复「开始」就会启动。` follow-up prompt so operators confirm at most once. Unbound groups, non-operator members, bot senders, API clients, and scoped chat sessions remain unchanged.
+
+### Changed
+
+- **Core architecture documentation refresh**: Updated `docs/architecture/agent-system.md` and `docs/architecture/agent-communication-flow.zh-CN.md` to reflect the default Digital Employee Coordinator (`employee` mode) + autonomous Single Task Room `@mention` & All-Seats Consensus / Peer Critic architecture, Legacy Pipeline sunset, Global/Project Resident Specialists & 4D collaboration metrics, Option-A blank ACP warm pool + in-process HTTP MCP + `CodexSharedServerPool`, HTTP/1.1 Keep-Alive/`gzip` + zero-polling global SSE (`RealtimeHub`) + WAL group-commit `MessageBus` + Git/Worktree speedups, and `v2.15.92` Lark CardKit v1 / Telegram live streaming & mid-turn steer parity.
+
+- **Legacy task restart auto-cutover to Digital Employee**: `control_task("restart" | "start_over")` automatically transitions legacy `planner` tasks (without an explicit `workflow`) to `coordinator_mode="employee"` when `default_coordinator_mode() == "employee"` and live workers are wired, clearing any active operator failure hold and waking the task's Digital Employee coordinator, while `stop` and `cancel` continue to honor the task's current mode.
+- **Manager Cut 1 instant ack opened to Lark & Telegram**: `_is_instant_ack_eligible` now includes `lark`, `lark_bot`, and `telegram` alongside `web` so ordinary IM turns emit their initial `thinking` status before database and turn preparation work.
+- **IM live mid-turn steer & orphan status bubble fix**: Lark and Telegram operator follow-ups carrying `delivery="steer"` can now inject directly into live-steer-capable turns even when `MidTurnMode` is off (preserving all authorization, scope, command, and non-steer guards), and merged follow-ups emit `phase=False` with `merged_ack=True` so IM channels never open an unclosed `⏳` status bubble for a merged message.
+- **Channel status line classification & per-channel edit budgets**: `status_line` classifies `thinking_delta` (`StatusKind.THINKING`), `tool_start` (`StatusKind.TOOL_START`), and `merged_ack=True` (`StatusKind.IGNORED`), renders concise fallback labels for thinking and tool starts, and lets channels configure `min_edit_interval` and `max_edits=None` (while preserving the 18-edit default for Lark).
+- **Durable channel inbox SQLite WAL mode**: `SQLiteInbox` configures `journal_mode=WAL`, `synchronous=NORMAL`, and `busy_timeout=5000` on connection initialization for `LarkInbox` and `TelegramInbox`.
+
+### Added
+
+- **Lark Bot native CardKit v1 streaming & fast inbound/outbound**:
+  - Added CardKit v1 streaming card lifecycle (`POST /open-apis/cardkit/v1/cards`, `PUT .../elements/{element_id}/content`, `PATCH .../settings`) to `LarkApi` and `BotTransport` with one-time automatic fallback to interactive card `PATCH` on unsupported/permission errors.
+  - Enabled `single_card_streaming` by default on `BotTransport` (keeping `CliTransport` off) with live `thinking_delta` tail preview (auto-collapsed once answer text arrives), immediate `tool_start` indicators, 250ms CardKit / 1.2s PATCH throttling with monotonic sequence numbers, in-place finalization, and clean >28KB overflow chunking.
+  - Moved cold group `_sender_name()` lookup out of `_ingress_lock` (using `asyncio.timeout`), fired ack reactions before background PG persistence, attached `delivery="steer"` on active-turn follow-ups (unless prefixed `/queue`), skipped ignored `STATUS_UPDATE` / `merged_ack` envelopes before redaction, and refactored `_outbound_loop` to per-`chat_id` concurrent workers with strict per-chat FIFO ordering.
+
+- **Telegram live streaming, concurrent updates, and per-chat outbound**: added `TelegramStreamTracker` to stream `thinking_delta`, `tool_start`, and `answer.delta` updates in place at a ~0.8s edit cadence with Telegram 429 `RetryAfter` backoff, plain-text fallback on incomplete markdown, and single-message in-place finalization (or chunked follow-ups when exceeding 4,096 chars); added immediate `sendChatAction("typing")` heartbeats, group `👀` reactions, `concurrent_updates(16)`, deduplicated `TelegramInbox` persistence, off-critical-path chat/route bookkeeping, active-turn `delivery="steer"` follow-ups, pre-redact skipping of ignored status updates and `merged_ack`, and per-`chat_id` concurrent outbound workers.
+
+- **Dedicated iOS UDID (Ad Hoc) release workflow & TestFlight validation fixes**: Added `.github/workflows/ios-udid-release.yml` (`iOS UDID Release`, hosted `macos-26`, protected `apple-release` environment) separate from `iOS TestFlight Release`, extended `mobile/ios/scripts/asc_provisioning.py` with idempotent App Store Connect UDID device registration and `IOS_APP_ADHOC` profile sync, added `mobile/ios/ExportOptions-AdHoc.plist.template` (`method=release-testing`), extended `mobile/ios/scripts/ship-testflight.sh` with `--channel` and `--install-usb`, encrypted uploaded Ad Hoc IPA artifacts with AES-256-CBC (PBKDF2), upgraded both iOS release workflows to `macos-26` (iOS 26+ SDK), and added `UISupportedInterfaceOrientations` / `UISupportedInterfaceOrientations~ipad` to `mobile/ios/project.yml`.
+
+- **iOS TestFlight GitHub Actions release pipeline & ASC provisioning sync**: Added `.github/workflows/ios-testflight.yml` (hosted `macos-15`, `workflow_dispatch` with optional `dry_run`, ephemeral keychain + WWDR G3 setup, and automatic cleanup), `mobile/ios/scripts/asc_provisioning.py` for zero-dependency App Store Connect `IOS_APP_STORE` provisioning profile sync, and fixed 3-target Bundle ID derivation (`LooperApp` + Share + Widgets extensions) and `keychain-access-groups` in `mobile/ios/project.yml` and `mobile/ios/scripts/ship-testflight.sh`.
+
+- **Worker startup system prompt inspector**: `POST /api/v1/live_workers/read` now returns the exact startup `system_prompt` persisted in each worker's `prompt.md` (read asynchronously off the event loop with a 256 KiB safety cap, while keeping `live_workers/list` and SSE summaries lean). The Web/Desktop `LiveWorkerPanel` and native iOS `LiveWorkerDetailSheet` display a collapsed-by-default **Startup System Prompt** viewer with character count, one-click Copy, and graceful fallback when no prompt file is present.
+
 ## [2.15.91] - 2026-12-18
 
 ### Added
