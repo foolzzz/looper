@@ -356,4 +356,52 @@ describe("TaskDetailPage Pipeline UI hiding & historical preservation", () => {
       subSpy.mockRestore();
     }
   });
+
+  it("shows an actionable error alert and neutral KPI placeholder when listLiveWorkers fails instead of claiming 0 workers or handled directly", async () => {
+    const task = baseTask({ status: "completed", group: "completed", phase: "completed", coordinator_mode: "employee", steps: [] });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/tasks/detail")) {
+        return new Response(JSON.stringify({ status: "ok", result: task }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/live_workers/list")) {
+        return new Response(
+          JSON.stringify({ status: "error", error: { code: "unavailable", message: "Live workers database unavailable" } }),
+          { status: 503 },
+        );
+      }
+      if (url.includes("/runs")) {
+        return new Response(JSON.stringify({ status: "ok", result: { runs: [] } }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/tasks/activity")) {
+        return new Response(JSON.stringify({ status: "ok", result: { activity: [] } }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/tasks/conversation")) {
+        return new Response(JSON.stringify({ status: "ok", result: { rows: [], has_more: false } }), { status: 200 });
+      }
+      if (url.includes("/api/v1/metrics/")) {
+        return new Response(JSON.stringify({ status: "error", error: { code: "not_found", message: "not found" } }), { status: 404 });
+      }
+      if (url.endsWith("/api/v1/operator_chat/targets")) {
+        return new Response(JSON.stringify({ status: "ok", result: { targets: [] } }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/project_admin/list")) {
+        return new Response(JSON.stringify({ status: "ok", result: { projects: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 });
+    }));
+
+    await act(async () => {
+      root.render(<TaskDetailRoute taskId="task-pipe-1" onBack={vi.fn()} />);
+    });
+    await settle();
+
+    const alert = host.querySelector('[data-employee-workers-error][role="alert"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain("Live workers database unavailable");
+    expect(host.querySelector("[data-employee-execution-summary]")?.textContent).not.toContain("Handled directly");
+    const kpi = host.querySelector("[data-overview-workers-kpi]");
+    expect(kpi?.textContent).toContain("–");
+    expect(kpi?.textContent).not.toContain("0 workers");
+  });
 });

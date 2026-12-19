@@ -54,16 +54,22 @@ describe("Run tree", () => {
       agent_id: "task-manager-t-emp",
     };
     const liveWorkerNode = {
-      ...node(11, { kind: "worker", parent_record_id: 10, spawner: { role: "coordinator", seat: "backend@w1" }, reason: "Build API" }),
+      ...node(11, { kind: "worker", parent_record_id: 10, spawner: { role: "coordinator", seat: "coordinator@lead" }, reason: "Build API" }),
       agent_id: "live-dw-42",
       seat: "backend@w1",
     };
+    const childWithoutOwnSeat = node(13, {
+      kind: "explorer",
+      parent_record_id: 11,
+      spawner: { role: "worker", seat: "backend@w1" },
+      reason: "Search files",
+    });
     const mgrNode = node(12, { kind: "manager", spawner: { role: null, seat: null }, reason: "Follow up" });
 
     applyLocale("en");
     const htmlEn = renderToStaticMarkup(
       <RunTreeContent
-        nodes={[coordNode, liveWorkerNode, mgrNode]}
+        nodes={[coordNode, liveWorkerNode, childWithoutOwnSeat, mgrNode]}
         taskId="t-emp"
         agentIdsByRecordId={new Map([[12, "manager-core"]])}
       />,
@@ -72,7 +78,10 @@ describe("Run tree", () => {
     hostEn.innerHTML = htmlEn;
     expect(hostEn.textContent).toContain("Coordinator · Run 10");
     expect(hostEn.textContent).toContain("Coordinator · Run 12");
-    expect(hostEn.querySelector('[data-run-seat="backend@w1"]')?.textContent).toBe("backend@w1");
+    expect(hostEn.querySelector('[data-run-id="11"] > article [data-run-seat="backend@w1"]')?.textContent).toBe("backend@w1");
+    // A node with only spawner.seat (parent's seat) must not render that seat as its own seat chip.
+    expect(hostEn.querySelector('[data-run-id="13"] > article [data-run-seat]')).toBeNull();
+    expect(hostEn.querySelector('[data-run-id="13"] > article')?.textContent).toContain("Created by backend@w1");
     expect(hostEn.querySelector('[data-run-trace-link="10"]')?.getAttribute("href")).toBe("#history/task-manager-t-emp?task=t-emp");
     expect(hostEn.querySelector('[data-run-trace-link="11"]')?.getAttribute("href")).toBe("#history/live-dw-42?task=t-emp");
     expect(hostEn.querySelector('[data-run-trace-link="12"]')?.getAttribute("href")).toBe("#history/manager-core?task=t-emp");

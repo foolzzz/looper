@@ -2154,7 +2154,7 @@ function WorkPageContent({
                     </a>
                     {isEmployeeMode && (
                       <a
-                        className={cn(LINK, "inline-flex shrink-0 items-center gap-1")}
+                        className={cn(LINK, "inline-flex shrink-0 items-center gap-1 pointer-coarse:min-h-11")}
                         data-work-trace-link=""
                         title={tx("查看数字员工运行树与执行轨迹", "Inspect employee run tree & Agent Traces")}
                         href={`#tasks/${encodeURIComponent(taskId)}?tab=run-tree`}

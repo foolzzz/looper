@@ -688,21 +688,52 @@ function StepSpan({ step, active }: { step: TaskStep; active: boolean }) {
   return span && <span className="text-xs tabular-nums text-muted-foreground">{span.label} {span.text}</span>;
 }
 
+function employeeStatusLabel(
+  status: string,
+  isActive: boolean,
+  tx: (zh: string, en: string) => string,
+): string {
+  if (isActive) return tx("协调器运行中", "Coordinator active");
+  switch (status) {
+    case "completed":
+      return tx("已完成", "Completed");
+    case "failed":
+      return tx("失败", "Failed");
+    case "stopped":
+      return tx("已停止", "Stopped");
+    case "cancelled":
+      return tx("已取消", "Cancelled");
+    case "init":
+    case "draft":
+      return tx("待开始", "Ready");
+    case "waiting":
+      return tx("等待中", "Waiting");
+    case "pending":
+      return tx("排队中", "Pending");
+    default:
+      return status;
+  }
+}
+
 /** Immediate execution visibility for employee-mode tasks when static Planner steps are absent. */
 function EmployeeExecutionSummary({
   task,
   liveWorkers,
   liveWorkersLoaded,
+  liveWorkersError = "",
   taskRuns,
   isActive,
   onOpenRunTree,
+  onRetryLiveWorkers,
 }: {
   task: TaskDetail;
   liveWorkers: LiveWorkerSummary[];
   liveWorkersLoaded: boolean;
+  liveWorkersError?: string;
   taskRuns: TaskRuns | null;
   isActive: boolean;
   onOpenRunTree?: () => void;
+  onRetryLiveWorkers?: () => void;
 }) {
   const { locale, tx } = useLocale();
   const coordinatorRuns = taskRuns?.planner ?? [];
@@ -725,13 +756,7 @@ function EmployeeExecutionSummary({
             {tx("数字员工执行进展", "Employee Execution Progress")}
           </h3>
           <Badge variant={isActive ? "default" : task.status === "completed" ? "success" : task.status === "failed" ? "destructive" : "outline"}>
-            {isActive
-              ? tx("协调器运行中", "Coordinator active")
-              : task.status === "completed"
-                ? tx("已完成", "Completed")
-                : task.status === "failed"
-                  ? tx("失败", "Failed")
-                  : task.status}
+            {employeeStatusLabel(task.status, isActive, tx)}
           </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -758,12 +783,33 @@ function EmployeeExecutionSummary({
           )}
           <a
             href={`#work/task/${encodeURIComponent(task.task_id)}`}
-            className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex items-center text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
           >
             {tx("在工作台查看", "Open in Work")}
           </a>
         </div>
       </div>
+
+      {liveWorkersError && (
+        <div
+          role="alert"
+          data-employee-workers-error=""
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="break-words">
+            {tx(`无法读取执行席位状态：${liveWorkersError}`, `Could not load Live Worker status: ${liveWorkersError}`)}
+          </span>
+          {onRetryLiveWorkers && (
+            <button
+              type="button"
+              onClick={onRetryLiveWorkers}
+              className="inline-flex shrink-0 items-center rounded px-2 py-0.5 font-medium underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+            >
+              {tx("重试", "Retry")}
+            </button>
+          )}
+        </div>
+      )}
 
       {liveWorkers.length > 0 ? (
         <div className="space-y-2">
@@ -831,14 +877,14 @@ function EmployeeExecutionSummary({
             ))}
           </ul>
         </div>
-      ) : !liveWorkersLoaded ? (
+      ) : liveWorkersError ? null : !liveWorkersLoaded ? (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
           {tx("正在读取执行席位状态…", "Loading Live Worker status…")}
         </p>
       ) : isActive ? (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
+          <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin text-primary" aria-hidden="true" />
           {tx(
             "数字员工协调器正在分析任务并调度执行，当前尚未派生独立 Live Worker 席位。",
             "Employee Coordinator is actively working; no separate Live Worker seats spawned yet.",
@@ -860,10 +906,12 @@ function OverviewTab({
   task,
   liveWorkers = [],
   liveWorkersLoaded = true,
+  liveWorkersError = "",
   taskRuns = null,
   onContinued,
   onOpenAgents,
   onOpenRunTree,
+  onRetryLiveWorkers,
   onRoleEdited,
   onGateChanged,
   gateFocus,
@@ -872,10 +920,12 @@ function OverviewTab({
   task: TaskDetail;
   liveWorkers?: LiveWorkerSummary[];
   liveWorkersLoaded?: boolean;
+  liveWorkersError?: string;
   taskRuns?: TaskRuns | null;
   onContinued: () => void;
   onOpenAgents: () => void;
   onOpenRunTree?: () => void;
+  onRetryLiveWorkers?: () => void;
   /** After the user saved a new version of one of the task's roles. */
   onRoleEdited: () => void;
   /** After the user wrote in a gate or ended its discussion, with the gate as the server answered. */
@@ -951,21 +1001,23 @@ function OverviewTab({
             {formatDuration(task.created_at, task.completed_at)}
           </p>
         </div>
-        <div className="rounded-lg border border-border bg-card p-4">
+        <div className="rounded-lg border border-border bg-card p-4" data-overview-workers-kpi="">
           {isEmployeeTask && steps.length === 0 ? (
             <>
               <p className="text-xs text-muted-foreground">{tx("执行席位", "Live Workers")}</p>
               <p className="mt-1 text-sm font-medium">
-                {liveWorkers.length > 0
-                  ? (() => {
-                      const activeWorkers = liveWorkers.filter((w) => w.state === "starting" || w.state === "working" || w.state === "idle").length;
-                      return activeWorkers > 0
-                        ? tx(`${activeWorkers} 活跃 / 共 ${liveWorkers.length}`, `${activeWorkers} active / ${liveWorkers.length}`)
-                        : tx(`${liveWorkers.length} 个席位`, `${liveWorkers.length} worker${liveWorkers.length === 1 ? "" : "s"}`);
-                    })()
-                  : isActive
-                    ? tx("协调器运行中", "Coordinator active")
-                    : tx("0 个席位", "0 workers")}
+                {!liveWorkersLoaded || liveWorkersError
+                  ? "–"
+                  : liveWorkers.length > 0
+                    ? (() => {
+                        const activeWorkers = liveWorkers.filter((w) => w.state === "starting" || w.state === "working" || w.state === "idle").length;
+                        return activeWorkers > 0
+                          ? tx(`${activeWorkers} 活跃 / 共 ${liveWorkers.length}`, `${activeWorkers} active / ${liveWorkers.length}`)
+                          : tx(`${liveWorkers.length} 个席位`, `${liveWorkers.length} worker${liveWorkers.length === 1 ? "" : "s"}`);
+                      })()
+                    : isActive
+                      ? tx("协调器运行中", "Coordinator active")
+                      : tx("0 个席位", "0 workers")}
               </p>
             </>
           ) : (
@@ -1012,9 +1064,11 @@ function OverviewTab({
           task={task}
           liveWorkers={liveWorkers}
           liveWorkersLoaded={liveWorkersLoaded}
+          liveWorkersError={liveWorkersError}
           taskRuns={taskRuns}
           isActive={isActive}
           onOpenRunTree={onOpenRunTree}
+          onRetryLiveWorkers={onRetryLiveWorkers}
         />
       )}
 
@@ -2451,31 +2505,39 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
   const isEmployeeTask = task?.coordinator_mode === "employee";
   const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
   const [liveWorkersLoaded, setLiveWorkersLoaded] = useState(false);
+  const [liveWorkersError, setLiveWorkersError] = useState("");
+  const [liveWorkersReload, setLiveWorkersReload] = useState(0);
   const [employeeActivityTick, setEmployeeActivityTick] = useState(0);
+  const liveWorkersRef = useRef<LiveWorkerSummary[]>([]);
+  liveWorkersRef.current = liveWorkers;
 
   useEffect(() => {
     if (!isEmployeeTask) {
       setLiveWorkers([]);
       setLiveWorkersLoaded(false);
+      setLiveWorkersError("");
       return;
     }
     const ctrl = new AbortController();
     let alive = true;
+    setLiveWorkersError("");
     listLiveWorkers(taskId, ctrl.signal)
       .then((res) => {
         if (!alive || ctrl.signal.aborted) return;
         setLiveWorkers(res.workers);
         setLiveWorkersLoaded(true);
+        setLiveWorkersError("");
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!alive || ctrl.signal.aborted) return;
         setLiveWorkersLoaded(true);
+        setLiveWorkersError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       alive = false;
       ctrl.abort();
     };
-  }, [taskId, isEmployeeTask, runs, task?.status, task?.cost?.runs, task?.cost?.running]);
+  }, [taskId, isEmployeeTask, runs, liveWorkersReload, task?.status, task?.cost?.runs, task?.cost?.running]);
 
   useEffect(() => {
     if (!isEmployeeTask) return;
@@ -2495,20 +2557,20 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             : [...prev, incoming];
         });
       } else if (typeof ev.dispatch_id === "string" && ev.dispatch_id) {
-        let matched = false;
-        setLiveWorkers((prev) =>
-          prev.map((w) => {
-            if (w.dispatch_id !== ev.dispatch_id) return w;
-            matched = true;
-            return {
-              ...w,
-              ...(typeof ev.state === "string" && ev.state ? { state: ev.state as LiveWorkerSummary["state"] } : {}),
-              ...(ev.review_verdict !== undefined ? { review_verdict: ev.review_verdict as LiveWorkerSummary["review_verdict"] } : {}),
-            };
-          }),
-        );
-        if (!matched) {
-          void listLiveWorkers(taskId).then((res) => setLiveWorkers(res.workers)).catch(() => {});
+        const matched = liveWorkersRef.current.some((w) => w.dispatch_id === ev.dispatch_id);
+        if (matched) {
+          setLiveWorkers((prev) =>
+            prev.map((w) => {
+              if (w.dispatch_id !== ev.dispatch_id) return w;
+              return {
+                ...w,
+                ...(typeof ev.state === "string" && ev.state ? { state: ev.state as LiveWorkerSummary["state"] } : {}),
+                ...(ev.review_verdict !== undefined ? { review_verdict: ev.review_verdict as LiveWorkerSummary["review_verdict"] } : {}),
+              };
+            }),
+          );
+        } else {
+          setLiveWorkersReload((n) => n + 1);
         }
       }
       setEmployeeActivityTick((n) => n + 1);
@@ -2724,8 +2786,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
               title={title}
               onClick={() => setTab(id)}
               className={cn(
-                "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors pointer-coarse:min-h-11",
-                id === "run-tree" && "shrink-0 whitespace-nowrap",
+                "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-sm font-medium transition-colors pointer-coarse:min-h-11",
                 effectiveTab === id
                   ? "bg-primary/10 text-primary"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground",
@@ -2757,10 +2818,12 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             task={task}
             liveWorkers={liveWorkers}
             liveWorkersLoaded={liveWorkersLoaded}
+            liveWorkersError={liveWorkersError}
             taskRuns={taskRuns.runs}
             onContinued={() => setRuns((n) => n + 1)}
             onOpenAgents={() => setTab("agents")}
             onOpenRunTree={() => setTab("run-tree")}
+            onRetryLiveWorkers={() => setLiveWorkersReload((n) => n + 1)}
             onRoleEdited={() => setRuns((n) => n + 1)}
             onGateChanged={(gate) => {
               // Show whom the gate waits for now, then read the whole task again.

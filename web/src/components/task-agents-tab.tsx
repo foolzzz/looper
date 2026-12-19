@@ -168,7 +168,7 @@ export function StepRunsTable({
                     <span className="font-mono text-foreground">{run.seat}</span>
                   ) : run.agentId.startsWith("live-") ? (
                     <Badge variant="outline" className="font-mono text-[11px]">
-                      {tx("活 Worker", "Live Worker")}
+                      {tx("执行席位", "Live Worker")}
                     </Badge>
                   ) : (
                     <span className="text-muted-foreground">{tx("自主运行", "Autonomous run")}</span>
@@ -188,7 +188,7 @@ export function StepRunsTable({
                   href={historyHref(run.agentId, taskId)}
                   data-run-trace-link={run.id}
                   title={tx("打开本次运行的完整执行轨迹", "Open this run's history & Agent Trace")}
-                  className="inline-flex items-center gap-1.5 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="inline-flex items-center gap-1.5 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
                 >
                   <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
                   <span>{run.agentId}</span>
@@ -224,7 +224,7 @@ function EmployeeCoordinatorRuns({ task, records, error }: { task: TaskDetail; r
       )}
       {!records && !error && (
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
           {tx("正在读取运行记录…", "Reading the runs…")}
         </p>
       )}
@@ -307,7 +307,7 @@ function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; 
         href={historyHref(record.agent_id, taskId)}
         data-run-trace-link={record.id}
         title={tx("打开本次运行的完整执行轨迹", "Open this run's history & Agent Trace")}
-        className="inline-flex items-center gap-1 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="inline-flex items-center gap-1 font-mono text-primary underline decoration-dotted underline-offset-2 hover:text-primary/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
       >
         <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
         <span>{record.agent_id}</span>
@@ -327,19 +327,42 @@ function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | 
   return (
     <section aria-labelledby="task-consult-runs-title">
       <h3 id="task-consult-runs-title" className="mb-1 text-sm font-semibold">
-        The advisor&apos;s runs
+        {tx("顾问运行记录", "The advisor's runs")}
       </h3>
       <p className="mb-2 text-xs text-muted-foreground">
-        Each round of the advisor and each check of the {coordinatorLabel}&apos;s request (advice check), under the {coordinatorLabel} run
-        that asked.
+        {isEmployeeTask
+          ? tx(
+              "按发起咨询的数字员工协调器运行分组，展示每轮顾问回答及请求校验（advice check）。",
+              "Each round of the advisor and each check of the Employee Coordinator's request (advice check), under the Employee Coordinator run that asked.",
+            )
+          : tx(
+              "按发起咨询的规划者运行分组，展示每轮顾问回答及请求校验（advice check）。",
+              "Each round of the advisor and each check of the Planner's request (advice check), under the Planner run that asked.",
+            )}
       </p>
       <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {tree.map(({ parent, runs }) => (
           <li key={parent?.id ?? "none"} className="space-y-1.5 px-4 py-2.5">
             {parent ? <RunLine record={parent} label={coordinatorLabel} taskId={task.task_id} />
-              : <p className="text-xs text-muted-foreground">Started by a {coordinatorLabel} run that is not listed</p>}
-            <ul aria-label={parent ? `Runs the ${coordinatorLabel} run ${parent.id} started` : `Runs without a listed ${coordinatorLabel} run`}
-                className="ml-1.5 space-y-1.5 border-l border-border pl-3">
+              : (
+                <p className="text-xs text-muted-foreground">
+                  {isEmployeeTask
+                    ? tx("由未列出的数字员工协调器运行发起", "Started by an Employee Coordinator run that is not listed")
+                    : tx("由未列出的规划者运行发起", "Started by a Planner run that is not listed")}
+                </p>
+              )}
+            <ul
+              aria-label={
+                parent
+                  ? isEmployeeTask
+                    ? tx(`数字员工协调器运行 ${parent.id} 发起的子运行`, `Runs the Employee Coordinator run ${parent.id} started`)
+                    : tx(`规划者运行 ${parent.id} 发起的子运行`, `Runs the Planner run ${parent.id} started`)
+                  : isEmployeeTask
+                    ? tx("未关联数字员工协调器运行的子运行", "Runs without a listed Employee Coordinator run")
+                    : tx("未关联规划者运行的子运行", "Runs without a listed Planner run")
+              }
+              className="ml-1.5 space-y-1.5 border-l border-border pl-3"
+            >
               {runs.map((run) => (
                 <li key={run.record.id}>
                   <RunLine record={run.record} label={roleLabel(run.kind)} taskId={task.task_id} />

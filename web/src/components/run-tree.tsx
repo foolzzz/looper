@@ -47,9 +47,7 @@ function nodeTitle(node: RunTreeNode, tx: (zh: string, en: string) => string): s
 }
 
 function nodeSeat(node: RunTreeNodeView): string | null {
-  const own = typeof node.seat === "string" && node.seat.trim() ? node.seat.trim() : null;
-  if (own) return own;
-  return node.spawner.seat?.trim() || null;
+  return typeof node.seat === "string" && node.seat.trim() ? node.seat.trim() : null;
 }
 
 export function runTraceHref(
