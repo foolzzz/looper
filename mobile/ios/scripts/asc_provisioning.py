@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""App Store Connect provisioning profile sync and XcodeGen spec renderer for Looper iOS.
+"""App Store Connect provisioning profile & UDID sync + XcodeGen spec renderer for Looper iOS.
 
 Zero third-party dependencies: uses Python 3 stdlib + ``/usr/bin/openssl`` for ES256 JWT
 signing so it runs identically on local macOS hosts and fresh GitHub Hosted macOS runners.
@@ -7,7 +7,8 @@ signing so it runs identically on local macOS hosts and fresh GitHub Hosted macO
 Subcommands:
   sync-profiles       Ensure ACTIVE provisioning profiles exist in App Store Connect for
                       LooperApp + Share + Widgets extensions matching the distribution
-                      certificate serial, install them locally, and emit a JSON map.
+                      certificate serial (and registered UDID device set for IOS_APP_ADHOC),
+                      install them locally, and emit a JSON map.
   render-project-spec Render a temporary XcodeGen project spec with derived 3-target
                       Bundle IDs, optional version/build overrides, production APNs
                       entitlement, and per-target Manual signing settings.
@@ -45,6 +46,9 @@ TARGET_SUFFIXES: tuple[tuple[str, str], ...] = (
 
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+_RE_UDID_MODERN = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$")
+_RE_UDID_USB_24 = re.compile(r"^[0-9A-Fa-f]{24}$")
+_RE_UDID_CLASSIC = re.compile(r"^[0-9A-Fa-f]{40}$")
 
 
 class ProvisioningError(RuntimeError):
@@ -67,6 +71,50 @@ def normalize_cert_serial(raw: str) -> str:
     if not cleaned or not _HEX_RE.match(cleaned):
         raise ProvisioningError(f"Invalid certificate serial hex: {raw!r}")
     return cleaned.upper().lstrip("0") or "0"
+
+
+def normalize_udid(raw: str) -> str:
+    """Validate and canonicalize an Apple iOS UDID (25-char modern, 24-char USB, or 40-char classic)."""
+    cleaned = (raw or "").strip()
+    if _RE_UDID_MODERN.match(cleaned):
+        return cleaned.upper()
+    if _RE_UDID_USB_24.match(cleaned):
+        upper = cleaned.upper()
+        return f"{upper[:8]}-{upper[8:]}"
+    if _RE_UDID_CLASSIC.match(cleaned):
+        return cleaned.lower()
+    raise ProvisioningError("Invalid iOS UDID format (expected 25-char XXXXXXXX-XXXXXXXXXXXXXXXX, 24-hex USB, or 40-hex)")
+
+
+def parse_adhoc_udids(text: str) -> list[tuple[str, str]]:
+    """Parse newline-delimited ``Name=UDID``, ``Name<TAB>UDID``, or bare ``UDID`` entries.
+
+    Skips blank lines and ``#`` comments, deduplicates by canonical UDID preserving order.
+    """
+    seen: set[str] = set()
+    devices: list[tuple[str, str]] = []
+    for line_no, raw_line in enumerate((text or "").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            raw_name, raw_udid = line.split("=", 1)
+        elif "\t" in line:
+            raw_name, raw_udid = line.split("\t", 1)
+        else:
+            raw_name, raw_udid = "", line
+        try:
+            udid = normalize_udid(raw_udid)
+        except ProvisioningError as exc:
+            raise ProvisioningError(f"Line {line_no} in UDID list: {exc}") from None
+        if udid in seen:
+            continue
+        seen.add(udid)
+        name = re.sub(r"[\r\n\t]+", " ", raw_name).strip()[:60]
+        if not name:
+            name = f"Looper-iOS-{udid[-6:]}"
+        devices.append((name, udid))
+    return devices
 
 
 def extract_cert_serial_from_pem(cert_pem_path: Path, openssl_bin: str = "/usr/bin/openssl") -> str:
@@ -235,7 +283,79 @@ def _parse_iso_ts(raw: str | None) -> dt.datetime | None:
         return None
 
 
-def _profile_matches(
+def sync_devices(
+    *,
+    request: Callable[[str, str, dict[str, Any] | None], dict[str, Any]],
+    desired_devices: list[tuple[str, str]],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently register iOS UDIDs in App Store Connect without logging plaintext UDIDs."""
+    if not desired_devices:
+        raise ProvisioningError("At least one iOS device UDID is required for IOS_APP_ADHOC provisioning")
+
+    existing_rows, _ = _paginate_get(request, "/v1/devices?filter[platform]=IOS&limit=200")
+    existing_by_udid: dict[str, dict[str, Any]] = {}
+    for row in existing_rows:
+        attrs = row.get("attributes") or {}
+        raw_udid = attrs.get("udid") or ""
+        try:
+            canon = normalize_udid(raw_udid)
+        except ProvisioningError:
+            continue
+        existing_by_udid[canon] = row
+
+    device_ids: list[str] = []
+    reused_count = 0
+    created_count = 0
+    would_create_count = 0
+
+    for name, udid in desired_devices:
+        existing = existing_by_udid.get(udid)
+        if existing is not None:
+            status = (existing.get("attributes") or {}).get("status") or ""
+            if status != "ENABLED":
+                raise ProvisioningError(
+                    f"Device {name!r} is registered in Apple Developer Portal with status={status!r} (must be ENABLED)"
+                )
+            device_ids.append(existing["id"])
+            reused_count += 1
+            continue
+
+        if dry_run:
+            would_create_count += 1
+            continue
+
+        created = request(
+            "POST",
+            "/v1/devices",
+            {
+                "data": {
+                    "type": "devices",
+                    "attributes": {
+                        "name": name,
+                        "platform": "IOS",
+                        "udid": udid,
+                    },
+                }
+            },
+        )
+        row = created.get("data")
+        if not row or not row.get("id"):
+            raise ProvisioningError(f"ASC API returned empty device payload when registering {name!r}")
+        device_ids.append(row["id"])
+        existing_by_udid[udid] = row
+        created_count += 1
+
+    return {
+        "device_ids": sorted(set(device_ids)),
+        "requested_count": len(desired_devices),
+        "reused_count": reused_count,
+        "created_count": created_count,
+        "would_create_count": would_create_count,
+    }
+
+
+def _profile_matches_base(
     profile: dict[str, Any],
     *,
     bundle_resource_id: str,
@@ -256,6 +376,14 @@ def _profile_matches(
     return cert_id in cert_rels
 
 
+def _profile_device_ids(
+    request: Callable[[str, str, dict[str, Any] | None], dict[str, Any]],
+    profile: dict[str, Any],
+) -> set[str]:
+    rows, _ = _paginate_get(request, f"/v1/profiles/{profile['id']}/devices?limit=200")
+    return {str(r["id"]) for r in rows if r.get("id")}
+
+
 def managed_profile_name(profile_type: str, bundle_id: str) -> str:
     return f"Looper CI {profile_type} {bundle_id}"
 
@@ -267,18 +395,27 @@ def sync_profiles(
     profile_type: str,
     cert_serial: str,
     profiles_dir: Path,
+    desired_devices: list[tuple[str, str]] | None = None,
     dry_run: bool = False,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Ensure active provisioning profiles for all 3 targets and install them locally."""
     if profile_type not in SUPPORTED_PROFILE_TYPES:
         raise ProvisioningError(f"Unsupported profile_type {profile_type!r}; expected one of {SUPPORTED_PROFILE_TYPES}")
-    if profile_type != "IOS_APP_STORE":
-        raise ProvisioningError("Only IOS_APP_STORE is currently enabled in this sync flow")
 
     target_bundles = derive_target_bundle_ids(base_bundle_id)
     normalized_serial = normalize_cert_serial(cert_serial)
     current_time = now or dt.datetime.now(dt.timezone.utc)
+
+    device_sync_summary: dict[str, Any] | None = None
+    target_device_ids: list[str] = []
+    if profile_type == "IOS_APP_ADHOC":
+        device_sync_summary = sync_devices(
+            request=request,
+            desired_devices=desired_devices or [],
+            dry_run=dry_run,
+        )
+        target_device_ids = device_sync_summary["device_ids"]
 
     # 1. Resolve matching Distribution certificate
     certs, _ = _paginate_get(request, "/v1/certificates?limit=200")
@@ -323,20 +460,32 @@ def sync_profiles(
         profiles_dir.mkdir(parents=True, exist_ok=True)
 
     result_targets: dict[str, dict[str, Any]] = {}
+    desired_device_id_set = set(target_device_ids)
+    has_unregistered_devices = bool(device_sync_summary and device_sync_summary["would_create_count"] > 0)
+
     for target_name, bundle_id in target_bundles.items():
         bundle_res_id = bundle_id_map[bundle_id]
         desired_name = managed_profile_name(profile_type, bundle_id)
 
-        matching = [
+        candidates = [
             p
             for p in existing_profiles
-            if _profile_matches(p, bundle_resource_id=bundle_res_id, cert_id=cert_id, now=current_time)
+            if _profile_matches_base(p, bundle_resource_id=bundle_res_id, cert_id=cert_id, now=current_time)
         ]
         # Prefer our managed profile name if present
-        matching.sort(key=lambda p: (0 if (p.get("attributes") or {}).get("name") == desired_name else 1))
+        candidates.sort(key=lambda p: (0 if (p.get("attributes") or {}).get("name") == desired_name else 1))
+
+        chosen: dict[str, Any] | None = None
+        if profile_type == "IOS_APP_ADHOC":
+            if not has_unregistered_devices:
+                for cand in candidates:
+                    if _profile_device_ids(request, cand) == desired_device_id_set:
+                        chosen = cand
+                        break
+        elif candidates:
+            chosen = candidates[0]
 
         action = "reused"
-        chosen: dict[str, Any] | None = matching[0] if matching else None
         if chosen is None:
             action = "would_create" if dry_run else "created"
             if not dry_run:
@@ -344,6 +493,14 @@ def sync_profiles(
                 for old in existing_profiles:
                     if (old.get("attributes") or {}).get("name") == desired_name:
                         request("DELETE", f"/v1/profiles/{old['id']}", None)
+                relationships: dict[str, Any] = {
+                    "bundleId": {"data": {"type": "bundleIds", "id": bundle_res_id}},
+                    "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
+                }
+                if profile_type == "IOS_APP_ADHOC":
+                    relationships["devices"] = {
+                        "data": [{"type": "devices", "id": did} for did in target_device_ids]
+                    }
                 created = request(
                     "POST",
                     "/v1/profiles",
@@ -354,10 +511,7 @@ def sync_profiles(
                                 "name": desired_name,
                                 "profileType": profile_type,
                             },
-                            "relationships": {
-                                "bundleId": {"data": {"type": "bundleIds", "id": bundle_res_id}},
-                                "certificates": {"data": [{"type": "certificates", "id": cert_id}]},
-                            },
+                            "relationships": relationships,
                         }
                     },
                 )
@@ -396,13 +550,21 @@ def sync_profiles(
                 "action": action,
             }
 
-    return {
+    summary: dict[str, Any] = {
         "base_bundle_id": base_bundle_id.strip(),
         "profile_type": profile_type,
         "certificate_id": cert_id,
         "certificate_serial": normalized_serial,
         "targets": result_targets,
     }
+    if device_sync_summary is not None:
+        summary["devices"] = {
+            "requested_count": device_sync_summary["requested_count"],
+            "reused_count": device_sync_summary["reused_count"],
+            "created_count": device_sync_summary["created_count"],
+            "would_create_count": device_sync_summary["would_create_count"],
+        }
+    return summary
 
 
 def render_project_spec_text(
@@ -504,6 +666,15 @@ def _cmd_sync_profiles(args: argparse.Namespace) -> int:
     if not cert_serial:
         raise ProvisioningError("Either --cert-serial or --cert-pem is required")
 
+    desired_devices: list[tuple[str, str]] | None = None
+    if args.udids_file:
+        udids_path = Path(args.udids_file)
+        if not udids_path.is_file():
+            raise ProvisioningError(f"UDIDs file not found: {udids_path}")
+        desired_devices = parse_adhoc_udids(udids_path.read_text(encoding="utf-8"))
+    elif args.profile_type == "IOS_APP_ADHOC":
+        raise ProvisioningError("--udids-file is required when --profile-type=IOS_APP_ADHOC")
+
     token = generate_asc_jwt(
         key_id=args.api_key,
         issuer_id=args.api_issuer,
@@ -516,12 +687,19 @@ def _cmd_sync_profiles(args: argparse.Namespace) -> int:
         profile_type=args.profile_type,
         cert_serial=cert_serial,
         profiles_dir=Path(args.profiles_dir).expanduser(),
+        desired_devices=desired_devices,
         dry_run=args.dry_run,
     )
     if args.output_json:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if "devices" in summary:
+        dev = summary["devices"]
+        print(
+            f"[asc-provisioning] devices synced: requested={dev['requested_count']} "
+            f"reused={dev['reused_count']} created={dev['created_count']} would_create={dev['would_create_count']}"
+        )
     for target, info in summary["targets"].items():
         print(
             f"[asc-provisioning] {target} ({info['bundle_id']}): {info['action']} "
@@ -560,6 +738,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--profile-type", default=DEFAULT_PROFILE_TYPE, choices=SUPPORTED_PROFILE_TYPES)
     p_sync.add_argument("--cert-serial", default="")
     p_sync.add_argument("--cert-pem", default="")
+    p_sync.add_argument("--udids-file", default="", help="Path to newline-delimited Name=UDID file (for IOS_APP_ADHOC)")
     p_sync.add_argument("--api-key", required=True)
     p_sync.add_argument("--api-issuer", required=True)
     p_sync.add_argument("--api-key-path", required=True)

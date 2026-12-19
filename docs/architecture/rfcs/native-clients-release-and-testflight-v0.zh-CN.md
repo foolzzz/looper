@@ -151,7 +151,7 @@ bash scripts/ship-testflight.sh \
 
 ### 4.3 GitHub Actions TestFlight 自动化发布（`.github/workflows/ios-testflight.yml`）
 
-- **安全隔离**：严格锁定在 GitHub Hosted Runner（`runs-on: macos-15`），绝不使用自托管池（满足 `scripts/ci/check_phy_workflows.py` 零违规）；绑定受保护的 GitHub Environment `apple-release`（Deployment branches 仅放行 `main`），仅支持 `workflow_dispatch` 手动触发，最小权限 `permissions: contents: read`。
+- **安全隔离**：严格锁定在 GitHub Hosted Runner（`runs-on: macos-26`，自带 Xcode 26+ / iOS 26+ SDK），绝不使用自托管池（满足 `scripts/ci/check_phy_workflows.py` 零违规）；绑定受保护的 GitHub Environment `apple-release`（Deployment branches 仅放行 `main`），仅支持 `workflow_dispatch` 手动触发，最小权限 `permissions: contents: read`。
 - **临时钥匙串与中间证书**：CI 步骤在 `$RUNNER_TEMP` 创建一次性钥匙串，导入 Xcode 内置的 Apple WWDR G3 中间证书（`AppleWWDRCA-2030.cer`）和 `IOS_DIST_CERT_P12_BASE64`（`security import -f pkcs12`），将其加入 `list-keychains` 并设置 `set-key-partition-list -S apple-tool:,apple:`，校验 `1 valid identities found` 后再归档。
 - **必需 GitHub Environment Secrets（`apple-release`）**：
   - `APPLE_TEAM_ID`：10 位 Apple Developer Team ID
@@ -159,6 +159,12 @@ bash scripts/ship-testflight.sh \
   - `IOS_BUNDLE_ID`：主 App Bundle ID（默认 `dev.looper.ios`，自动派生 `.share` / `.widgets`）
   - `IOS_DIST_CERT_P12_BASE64` / `IOS_DIST_CERT_PASSWORD`：Apple Distribution `.p12` 证书及导出密码
 - **防泄漏清理**：`if: always()` 步骤强制删除临时钥匙串、解码后的 `.p12`/`.p8` 与临时 Profile；支持 `dry_run=true` 只跑完整签名归档与导出校验、不上传 TestFlight。
+
+### 4.4 独立 UDID 绑定（Ad Hoc）发布流水线（`.github/workflows/ios-udid-release.yml`）
+
+- **职责分离**：`.github/workflows/ios-testflight.yml`（`iOS TestFlight Release`）专注 TestFlight 发布；`.github/workflows/ios-udid-release.yml`（`iOS UDID Release`）专注绑定 UDID 的 Ad Hoc 发布，两者使用各自独立的 `concurrency` 组，可独立或并行触发，并共用同一套底层脚本（`asc_provisioning.py`、`ship-testflight.sh`）与受保护的 `apple-release` Environment（仅放行 `main`）。
+- **UDID 幂等同步与 Profile 自动重建**：`asc_provisioning.py sync-profiles --profile-type IOS_APP_ADHOC --udids-file ...` 从 `apple-release` 环境的 `IOS_ADHOC_UDIDS` Secret 读取设备清单（每行 `设备名=UDID`，支持 `#` 注释与 24→25 位标准化），自动对比 `GET /v1/devices` 仅对新设备调用 `POST /v1/devices` 注册，并校验 3 个 `IOS_APP_ADHOC` Profile 绑定的设备集合是否完全一致（变化时自动删除旧同名 Profile 重建）。CI 日志与输出 JSON 严格禁止打印明文 UDID。
+- **Ad Hoc 导出与公开仓库防泄密交付**：`ship-testflight.sh --channel adhoc` 使用 `ExportOptions-AdHoc.plist.template`（`method=release-testing`）导出 `LooperApp-AdHoc.ipa`；因内嵌的 `embedded.mobileprovision` 明文包含注册设备 UDID 与开发者主体名，CI 使用 `IOS_ADHOC_ARCHIVE_PASSWORD` 通过 AES-256-CBC（PBKDF2 200,000 次迭代）加密为 `LooperApp-AdHoc-build-<N>.ipa.enc` 后再上传 GitHub Actions Artifact（保留 14 天）；本地解密后可通过 `xcrun devicectl device install app` 经 USB 直装真机。
 
 ---
 

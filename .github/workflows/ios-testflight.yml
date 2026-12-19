@@ -1,8 +1,8 @@
 name: iOS TestFlight Release
 
 # Dedicated GitHub Hosted macOS workflow for signed iOS TestFlight releases.
-# - Runs strictly on literal GitHub Hosted macOS (`macos-15`) so signing secrets
-#   never touch the self-hosted runner pool (`scripts/ci/check_phy_workflows.py`).
+# - Runs strictly on literal GitHub Hosted macOS (`macos-26`, Xcode 26+ / iOS 26+ SDK)
+#   so signing secrets never touch the self-hosted runner pool (`scripts/ci/check_phy_workflows.py`).
 # - Uses deterministic Manual signing backed by App Store Connect API profile sync
 #   (`mobile/ios/scripts/asc_provisioning.py`) and an ephemeral per-run keychain.
 on:
@@ -35,7 +35,7 @@ concurrency:
 jobs:
   testflight:
     name: Build, Sign & Upload iOS TestFlight
-    runs-on: macos-15
+    runs-on: macos-26
     environment: apple-release
     timeout-minutes: 45
     permissions:
@@ -88,7 +88,12 @@ jobs:
       - name: Ensure Xcode and XcodeGen are available
         run: |
           set -euo pipefail
+          NEWEST_XCODE="$(ls -d /Applications/Xcode_2*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)"
+          if [[ -n "${NEWEST_XCODE}" && -d "${NEWEST_XCODE}/Contents/Developer" ]]; then
+            sudo xcode-select -s "${NEWEST_XCODE}/Contents/Developer"
+          fi
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
