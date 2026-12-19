@@ -89,7 +89,7 @@ targets:
       properties:
         aps-environment: development
         keychain-access-groups:
-          - $(AppIdentifierPrefix)dev.looper.ios
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
 
   LooperShareExtension:
     type: app-extension

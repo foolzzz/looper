@@ -105,8 +105,10 @@ bash scripts/release-macos.sh
 | 1024×1024 严格不透明 RGB `AppIcon` | `mobile/ios/LooperApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` + `Contents.json` | 满足 Xcode 14+ 单尺寸通用图标格式并避免 `ITMS-90717`（Alpha 通道拒收） |
 | 全局品牌强调色 | `mobile/ios/LooperApp/Assets.xcassets/AccentColor.colorset/Contents.json` | 与 `project.yml` 中 `ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor` 对接 |
 | 出口加密合规声明 | `mobile/ios/project.yml` (`ITSAppUsesNonExemptEncryption: false`) | 免除每次上传 TestFlight 都在 App Store Connect 手工填写出口合规问卷 |
+| 三 Target Bundle ID 派生 | `ship-testflight.sh` 按主 `--bundle-id` 渲染临时 `project.yml`（主 App `<id>`、Share `<id>.share`、Widgets `<id>.widgets`），`keychain-access-groups` 使用 `$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)` | 避免 `xcodebuild` 命令行覆盖 `PRODUCT_BUNDLE_IDENTIFIER` 导致扩展与主 App 重名 |
 | 生产 APNs 权限 | `ship-testflight.sh` 在签名 Archive 前将生成的 `LooperApp.entitlements` 设为 `aps-environment = production` | 保证 TestFlight Release 包接入生产 APNs 通道，且不污染 Git 跟踪文件 |
-| 导出配置模板 | `mobile/ios/ExportOptions-AppStore.plist.template` | 预置 `method=app-store-connect`、`destination=upload`、`signingStyle=automatic`、`uploadSymbols=true`、`manageAppVersionAndBuildNumber=true` 与 `__TEAM_ID__` 占位符 |
+| ASC 自动 Profile 同步 | `mobile/ios/scripts/asc_provisioning.py`（纯 Python 标准库 + `/usr/bin/openssl`） | 基于 App Store Connect Team API Key（`.p8`）按证书序列号自动复用或重建 3 个 `IOS_APP_STORE` Provisioning Profile，并安装到本机目录供确定性 Manual 签名 |
+| 导出配置模板 | `mobile/ios/ExportOptions-AppStore.plist.template` | 支持自动签名或显式 `signingStyle=manual` + `provisioningProfiles` 映射，预置 `method=app-store-connect`、`uploadSymbols=true` |
 
 ### 4.2 iOS 一键验证与 TestFlight 交付命令
 
@@ -121,20 +123,42 @@ bash scripts/ship-testflight.sh --verify-only
 # 2. 签名归档并导出本地 LooperApp.ipa（不上传）
 bash scripts/ship-testflight.sh \
   --team-id YOUR_TEAM_ID \
-  --bundle-id com.yourteam.looper \
+  --bundle-id dev.looper.ios \
   --build-number 42 \
   --output-dir /tmp/looper-ios-release
 
-# 3. 端到端一键归档、导出并上传 TestFlight
+# 3. 确定性 Manual 签名（CI / 本机）：先用 ASC API 同步 3 个 App Store Profile，再归档并上传 TestFlight
+python3 scripts/asc_provisioning.py \
+  --bundle-id dev.looper.ios \
+  --profile-type IOS_APP_STORE \
+  --cert-serial YOUR_CERT_SERIAL_HEX \
+  --api-key YOUR_ASC_KEY_ID \
+  --api-issuer YOUR_ASC_ISSUER_UUID \
+  --api-key-path /path/to/AuthKey_YOUR_ASC_KEY_ID.p8 \
+  --output-json /tmp/looper-ios-profiles.json
+
 bash scripts/ship-testflight.sh \
   --team-id YOUR_TEAM_ID \
-  --bundle-id com.yourteam.looper \
+  --bundle-id dev.looper.ios \
+  --marketing-version 1.0.0 \
   --build-number 42 \
+  --profiles-json /tmp/looper-ios-profiles.json \
   --api-key YOUR_ASC_KEY_ID \
   --api-issuer YOUR_ASC_ISSUER_UUID \
   --api-key-path /path/to/AuthKey_YOUR_ASC_KEY_ID.p8 \
   --upload
 ```
+
+### 4.3 GitHub Actions TestFlight 自动化发布（`.github/workflows/ios-testflight.yml`）
+
+- **安全隔离**：严格锁定在 GitHub Hosted Runner（`runs-on: macos-15`），绝不使用自托管池（满足 `scripts/ci/check_phy_workflows.py` 零违规）；绑定受保护的 GitHub Environment `apple-release`（Deployment branches 仅放行 `main`），仅支持 `workflow_dispatch` 手动触发，最小权限 `permissions: contents: read`。
+- **临时钥匙串与中间证书**：CI 步骤在 `$RUNNER_TEMP` 创建一次性钥匙串，导入 Xcode 内置的 Apple WWDR G3 中间证书（`AppleWWDRCA-2030.cer`）和 `IOS_DIST_CERT_P12_BASE64`（`security import -f pkcs12`），将其加入 `list-keychains` 并设置 `set-key-partition-list -S apple-tool:,apple:`，校验 `1 valid identities found` 后再归档。
+- **必需 GitHub Environment Secrets（`apple-release`）**：
+  - `APPLE_TEAM_ID`：10 位 Apple Developer Team ID
+  - `APPLE_ASC_API_KEY_ID` / `APPLE_ASC_API_ISSUER_ID` / `APPLE_ASC_API_KEY_P8_BASE64`：App Store Connect Team API Key（需 `Admin` 角色以自动维护 Provisioning Profile）
+  - `IOS_BUNDLE_ID`：主 App Bundle ID（默认 `dev.looper.ios`，自动派生 `.share` / `.widgets`）
+  - `IOS_DIST_CERT_P12_BASE64` / `IOS_DIST_CERT_PASSWORD`：Apple Distribution `.p12` 证书及导出密码
+- **防泄漏清理**：`if: always()` 步骤强制删除临时钥匙串、解码后的 `.p12`/`.p8` 与临时 Profile；支持 `dry_run=true` 只跑完整签名归档与导出校验、不上传 TestFlight。
 
 ---
 

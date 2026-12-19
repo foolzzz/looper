@@ -1,0 +1,257 @@
+name: iOS TestFlight Release
+
+# Dedicated GitHub Hosted macOS workflow for signed iOS TestFlight releases.
+# - Runs strictly on literal GitHub Hosted macOS (`macos-15`) so signing secrets
+#   never touch the self-hosted runner pool (`scripts/ci/check_phy_workflows.py`).
+# - Uses deterministic Manual signing backed by App Store Connect API profile sync
+#   (`mobile/ios/scripts/asc_provisioning.py`) and an ephemeral per-run keychain.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git branch, tag, or commit SHA to build (default: main)"
+        type: string
+        default: "main"
+      marketing_version:
+        description: "Optional CFBundleShortVersionString override (blank keeps project.yml)"
+        type: string
+        default: ""
+      build_number:
+        description: "Optional CFBundleVersion override (blank uses github.run_number)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build, sign, and export TestFlight IPA without uploading to App Store Connect"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-release
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    name: Build, Sign & Upload iOS TestFlight
+    runs-on: macos-15
+    environment: apple-release
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate required secrets and inputs
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          APPLE_ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_ISSUER_ID }}
+          APPLE_ASC_API_KEY_P8_BASE64: ${{ secrets.APPLE_ASC_API_KEY_P8_BASE64 }}
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          MARKETING_VERSION: ${{ inputs.marketing_version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in \
+            APPLE_TEAM_ID \
+            APPLE_ASC_API_KEY_ID \
+            APPLE_ASC_API_ISSUER_ID \
+            APPLE_ASC_API_KEY_P8_BASE64 \
+            IOS_DIST_CERT_P12_BASE64 \
+            IOS_DIST_CERT_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets: ${missing[*]}"
+            exit 1
+          fi
+          if [[ -n "${MARKETING_VERSION}" && ! "${MARKETING_VERSION}" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+            echo "::error::Invalid marketing_version '${MARKETING_VERSION}'; expected X.Y or X.Y.Z"
+            exit 1
+          fi
+          if [[ -n "${BUILD_NUMBER}" && ! "${BUILD_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid build_number '${BUILD_NUMBER}'; expected positive integer"
+            exit 1
+          fi
+
+      - name: Ensure Xcode and XcodeGen are available
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Run LooperKit unit tests
+        working-directory: mobile/ios/LooperKit
+        run: |
+          set -euo pipefail
+          swift test
+
+      - name: Prepare ephemeral signing keychain and credentials
+        id: signing
+        env:
+          IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          APPLE_ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          APPLE_ASC_API_KEY_P8_BASE64: ${{ secrets.APPLE_ASC_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          SIGN_DIR="${RUNNER_TEMP}/ios-signing"
+          mkdir -p "${SIGN_DIR}"
+          chmod 700 "${SIGN_DIR}"
+
+          P12_PATH="${SIGN_DIR}/ios-distribution.p12"
+          CERT_PEM="${SIGN_DIR}/ios-distribution.pem"
+          P8_PATH="${SIGN_DIR}/AuthKey_${APPLE_ASC_API_KEY_ID}.p8"
+          KC_PATH="${SIGN_DIR}/ios-signing.keychain-db"
+
+          printf '%s' "${IOS_DIST_CERT_P12_BASE64}" | tr -d '\r\n' | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+
+          printf '%s' "${APPLE_ASC_API_KEY_P8_BASE64}" | tr -d '\r\n' | base64 --decode > "${P8_PATH}"
+          chmod 600 "${P8_PATH}"
+
+          # Extract leaf certificate PEM so asc_provisioning.py matches the exact certificate serial.
+          /usr/bin/openssl pkcs12 -in "${P12_PATH}" -clcerts -nokeys -passin env:IOS_DIST_CERT_PASSWORD -out "${CERT_PEM}"
+          chmod 600 "${CERT_PEM}"
+
+          KC_PASS="$(/usr/bin/openssl rand -hex 24)"
+          security create-keychain -p "${KC_PASS}" "${KC_PATH}"
+          security set-keychain-settings -lut 3600 "${KC_PATH}"
+          security unlock-keychain -p "${KC_PASS}" "${KC_PATH}"
+
+          # Import Apple WWDR G3 intermediate certificate bundled with Xcode so chain validation succeeds.
+          XCODE_DEV_DIR="$(xcode-select -p)"
+          WWDR_CER="$(find "$(dirname "${XCODE_DEV_DIR}")/SharedFrameworks" -name "AppleWWDRCA-2030.cer" 2>/dev/null | head -n 1 || true)"
+          if [[ -n "${WWDR_CER}" && -f "${WWDR_CER}" ]]; then
+            security import "${WWDR_CER}" -k "${KC_PATH}" >/dev/null
+          fi
+
+          # Omit `-t cert` so both the certificate and its private key are imported from PKCS#12.
+          security import "${P12_PATH}" -P "${IOS_DIST_CERT_PASSWORD}" -A -f pkcs12 -k "${KC_PATH}"
+          security list-keychains -d user -s "${KC_PATH}" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${KC_PASS}" "${KC_PATH}" >/dev/null
+
+          IDENTITIES="$(security find-identity -v -p codesigning "${KC_PATH}")"
+          if ! grep -q "Apple Distribution" <<<"${IDENTITIES}"; then
+            echo "::error::No valid Apple Distribution signing identity found in temporary keychain"
+            exit 1
+          fi
+          echo "Verified valid Apple Distribution signing identity in ephemeral keychain."
+
+          {
+            echo "sign_dir=${SIGN_DIR}"
+            echo "cert_pem=${CERT_PEM}"
+            echo "p8_path=${P8_PATH}"
+            echo "keychain_path=${KC_PATH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Sync App Store provisioning profiles via App Store Connect API
+        env:
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          APPLE_ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          APPLE_ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_ISSUER_ID }}
+          CERT_PEM: ${{ steps.signing.outputs.cert_pem }}
+          P8_PATH: ${{ steps.signing.outputs.p8_path }}
+          SIGN_DIR: ${{ steps.signing.outputs.sign_dir }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="${IOS_BUNDLE_ID:-dev.looper.ios}"
+          python3 mobile/ios/scripts/asc_provisioning.py sync-profiles \
+            --bundle-id "${BUNDLE_ID}" \
+            --profile-type IOS_APP_STORE \
+            --cert-pem "${CERT_PEM}" \
+            --api-key "${APPLE_ASC_API_KEY_ID}" \
+            --api-issuer "${APPLE_ASC_API_ISSUER_ID}" \
+            --api-key-path "${P8_PATH}" \
+            --output-json "${SIGN_DIR}/profiles.json"
+
+      - name: Archive, export, and upload to TestFlight
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          APPLE_ASC_API_KEY_ID: ${{ secrets.APPLE_ASC_API_KEY_ID }}
+          APPLE_ASC_API_ISSUER_ID: ${{ secrets.APPLE_ASC_API_ISSUER_ID }}
+          P8_PATH: ${{ steps.signing.outputs.p8_path }}
+          SIGN_DIR: ${{ steps.signing.outputs.sign_dir }}
+          MARKETING_VERSION: ${{ inputs.marketing_version }}
+          BUILD_NUMBER: ${{ inputs.build_number || github.run_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="${IOS_BUNDLE_ID:-dev.looper.ios}"
+          OUT_DIR="${RUNNER_TEMP}/ios-release-out"
+          mkdir -p "${OUT_DIR}"
+
+          SHIP_ARGS=(
+            mobile/ios/scripts/ship-testflight.sh
+            --team-id "${APPLE_TEAM_ID}"
+            --bundle-id "${BUNDLE_ID}"
+            --build-number "${BUILD_NUMBER}"
+            --profiles-json "${SIGN_DIR}/profiles.json"
+            --output-dir "${OUT_DIR}"
+          )
+          if [[ -n "${MARKETING_VERSION}" ]]; then
+            SHIP_ARGS+=(--marketing-version "${MARKETING_VERSION}")
+          fi
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            SHIP_ARGS+=(
+              --api-key "${APPLE_ASC_API_KEY_ID}"
+              --api-issuer "${APPLE_ASC_API_ISSUER_ID}"
+              --api-key-path "${P8_PATH}"
+              --upload
+            )
+          fi
+
+          bash "${SHIP_ARGS[@]}"
+
+          IPA_PATH="${OUT_DIR}/export/LooperApp.ipa"
+          IPA_SHA256="$(shasum -a 256 "${IPA_PATH}" | awk '{print $1}')"
+          IPA_SIZE="$(stat -f%z "${IPA_PATH}")"
+          {
+            echo "## iOS TestFlight Release Summary"
+            echo ""
+            echo "- **Build number**: \`${BUILD_NUMBER}\`"
+            echo "- **Marketing version**: \`${MARKETING_VERSION:-project.yml default}\`"
+            echo "- **Dry run (skip upload)**: \`${DRY_RUN}\`"
+            echo "- **Exported IPA size**: \`${IPA_SIZE}\` bytes"
+            echo "- **Exported IPA SHA-256**: \`${IPA_SHA256}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean up ephemeral keychain, keys, and profiles
+        if: always()
+        env:
+          SIGN_DIR: ${{ steps.signing.outputs.sign_dir }}
+          KC_PATH: ${{ steps.signing.outputs.keychain_path }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${KC_PATH:-}" && -f "${KC_PATH}" ]]; then
+            security delete-keychain "${KC_PATH}" || true
+          fi
+          if [[ -n "${SIGN_DIR:-}" && -f "${SIGN_DIR}/profiles.json" ]]; then
+            python3 - "${SIGN_DIR}/profiles.json" <<'PY' || true
+          import json
+          import sys
+          from pathlib import Path
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          for info in (data.get("targets") or {}).values():
+              p = info.get("profile_path")
+              if p:
+                  Path(p).unlink(missing_ok=True)
+          PY
+          fi
+          rm -rf "${RUNNER_TEMP}/ios-signing" "${RUNNER_TEMP}/ios-release-out"
