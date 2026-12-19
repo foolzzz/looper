@@ -911,12 +911,30 @@ class SingleCardTracker:
         if reply is None:
             return
         await reply.close()
+        deleted = False
         if delete_fn is not None and reply.message_id is not None:
             try:
                 await delete_fn(reply.message_id)
+                deleted = True
             except Exception as exc:
                 logger.warning("%s: could not retract single-card message %s: %s",
                                self._channel, reply.message_id, exc)
+        if (
+            not deleted
+            and reply.cardkit_active
+            and reply.card_id is not None
+            and reply._close_streaming_card is not None
+        ):
+            try:
+                reply._cardkit_seq += 1
+                await reply._close_streaming_card(
+                    reply.card_id,
+                    build_streaming_close_settings(summary="已完成"),
+                    reply._cardkit_seq,
+                )
+            except Exception as exc:
+                logger.warning("%s: could not close dismissed CardKit card %s: %s",
+                               self._channel, reply.card_id, exc)
 
     async def stop(self) -> None:
         replies = list(self._open.values())

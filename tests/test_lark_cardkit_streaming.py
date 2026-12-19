@@ -40,6 +40,7 @@ def _mock_cardkit_api(
     *,
     create_error: tuple[int, int, str] | None = None,
     stream_error_on_call: int | None = None,
+    stream_error_always: bool = False,
     stream_error: tuple[int, int, str] = (403, 99991672, "missing cardkit scope"),
 ) -> tuple[LarkApi, list[dict[str, Any]]]:
     """Create a LarkApi backed by httpx.MockTransport recording every HTTP call."""
@@ -66,7 +67,7 @@ def _mock_cardkit_api(
 
         if request.method == "PUT" and path.startswith("/open-apis/cardkit/v1/cards/") and path.endswith("/content"):
             stream_calls += 1
-            if stream_error_on_call is not None and stream_calls == stream_error_on_call:
+            if stream_error_always or (stream_error_on_call is not None and stream_calls == stream_error_on_call):
                 status, code, msg = stream_error
                 return httpx.Response(status, json={"code": code, "msg": msg})
             return httpx.Response(200, json={"code": 0, "data": {}})
@@ -644,20 +645,20 @@ def test_cold_sender_name_lookup_runs_outside_ingress_lock_and_does_not_block_ot
             await asyncio.sleep(0)
             assert "om_slow_1" in transport.reactions
 
-            # Another chat's message completes and publishes to bus IMMEDIATELY while slow_sender is still blocked!
+            # Another chat's message publishes to Bus IMMEDIATELY while slow_sender AND slow PG observe_chat are blocked!
+            task_fast = asyncio.create_task(adapter._handle_lark_event(other_chat_event))
+            q = bus.get_queue("manager")
             async with asyncio.timeout(2.0):
-                outcome_fast = await adapter._handle_lark_event(other_chat_event)
-            assert outcome_fast == "handled"
+                fast_env = await q.get()
+            assert fast_env.payload["text"] == "fast dm message"
             assert not task_slow.done()
 
-            q = bus.get_queue("manager")
-            fast_env = q.get_nowait()
-            assert fast_env.payload["text"] == "fast dm message"
-
-            # Now unblock slow sender and verify slow group message finishes with resolved name.
+            # Unblock PG observe_chat and slow sender; both ingress calls await observe_chat before returning.
+            pg_observe_gate.set()
             transport.slow_sender_release.set()
             async with asyncio.timeout(2.0):
-                outcome_slow = await task_slow
+                outcome_fast, outcome_slow = await asyncio.gather(task_fast, task_slow)
+            assert outcome_fast == "handled"
             assert outcome_slow == "handled"
             slow_env = q.get_nowait()
             assert slow_env.payload["text"] == "slow group message"
@@ -886,5 +887,300 @@ def test_active_turn_followup_attaches_delivery_steer_unless_queue_prefix(
             await adapter.stop()
             await bus.shutdown()
             await api._http.aclose()
+
+    asyncio.run(main())
+
+
+# --- 9. Real ManagerAgent wire payloads: {"thinking_delta": ...}, {"tool_start": {...}}, {"steer": "merged"} ---
+
+
+def test_real_manager_wire_payloads_stream_thinking_tool_delta_and_merged_ack(tmp_path: Path) -> None:
+    async def main() -> None:
+        now = 200.0
+        api, calls = _mock_cardkit_api()
+        adapter, bus = _bot_adapter_with_api(tmp_path, api)
+        adapter._single_cards._clock = lambda: now
+        adapter._correlation_chat["c_mgr"] = "oc_dm"
+        adapter._correlation_chat["c_steered"] = "oc_dm"
+        adapter._mark_turn_active("oc_dm", "c_steered")
+
+        try:
+            # 1) Real ManagerAgent thinking_delta payload: {"thinking_delta": str} (no kind, no text).
+            r1 = await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.STATUS_UPDATE,
+                payload={"thinking_delta": "inspecting lark channel handlers"},
+                correlation_id="c_mgr",
+            ))
+            assert r1.success
+            create_calls = [c for c in calls if c["path"] == "/open-apis/cardkit/v1/cards"]
+            assert len(create_calls) == 1
+            initial_md = json.loads(create_calls[0]["body"]["data"])["body"]["elements"][0]["content"]
+            assert "💭 思考中…" in initial_md
+            assert "inspecting lark channel handlers" in initial_md
+
+            # 2) Real ManagerAgent tool_start payload: {"tool_start": {"tool_use_id", "name", "label"}}.
+            now += 0.3
+            r2 = await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.STATUS_UPDATE,
+                payload={"tool_start": {"tool_use_id": "t1", "name": "Read", "label": "Read foo.py"}},
+                correlation_id="c_mgr",
+            ))
+            assert r2.success
+            puts = [c for c in calls if c["method"] == "PUT" and c["path"].endswith("/content")]
+            assert "🔧 Read foo.py" in puts[-1]["body"]["content"]
+
+            # 3) Real ManagerAgent answer delta: {"text": chunk, "delta": True, "phase": False}.
+            now += 0.3
+            r3 = await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.STATUS_UPDATE,
+                payload={"text": "Answer text", "delta": True, "phase": False},
+                correlation_id="c_mgr",
+            ))
+            assert r3.success
+            puts = [c for c in calls if c["method"] == "PUT" and c["path"].endswith("/content")]
+            assert puts[-1]["body"]["content"] == "Answer text"
+            assert "💭" not in puts[-1]["body"]["content"]
+            assert "🔧" not in puts[-1]["body"]["content"]
+
+            # 4) Real ManagerAgent merged_ack payload with steer="merged" opens NO card and clears active turn.
+            calls_before = len(calls)
+            r4 = await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.STATUS_UPDATE,
+                payload={"text": "merged", "phase": False, "merged_ack": True, "steer": "merged"},
+                correlation_id="c_steered",
+            ))
+            assert r4.success
+            assert len(calls) == calls_before
+            assert adapter._single_cards.has_active("c_steered") is False
+            assert "c_steered" not in adapter._active_turn_chat
+        finally:
+            await adapter.stop()
+            await bus.shutdown()
+            await api._http.aclose()
+
+    asyncio.run(main())
+
+
+# --- 10. Per-chat outbound worker recovers cleanly after unexpected exception ---
+
+
+def test_per_chat_outbound_worker_continues_after_envelope_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lark, "record_reply", AsyncMock())
+
+    async def main() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        await bus.start()
+        adapter = LarkChannelAdapter(
+            allowlist=SenderAllowlist("channel-lark_bot", frozenset({"ou_1"})),
+            runtime_root=tmp_path,
+            transport=CliTransport(),
+            channel_type="lark_bot",
+        )
+        adapter._bus = bus
+        adapter._running = True
+
+        delivered: list[str] = []
+        second_done = asyncio.Event()
+
+        async def flaky_deliver(envelope: MessageEnvelope) -> Any:
+            from looper.agents.channels.base import DeliveryReceipt
+
+            tag = envelope.payload["text"]
+            if tag == "boom":
+                raise RuntimeError("unexpected delivery crash")
+            delivered.append(tag)
+            if tag == "after_boom":
+                second_done.set()
+            return DeliveryReceipt(channel=adapter.channel_type, success=True, external_id="om_ok")
+
+        adapter.deliver = flaky_deliver  # type: ignore[method-assign]
+
+        for text in ("boom", "after_boom"):
+            await bus.publish(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.AGENT_REPLY,
+                payload={"text": text},
+                metadata={"reply_route": {"chat_id": "oc_same"}},
+            ))
+
+        loop_task = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(3.0):
+                await second_done.wait()
+            assert delivered == ["after_boom"]
+        finally:
+            adapter._running = False
+            loop_task.cancel()
+            await asyncio.gather(loop_task, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+# --- 11. Mid-stream HTTP 400 and token error 99991663 do NOT permanently disable CardKit ---
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "msg"),
+    [
+        (400, 230001, "sequence mismatch"),
+        (400, 99991663, "invalid access token"),
+    ],
+    ids=["midstream_400_sequence", "token_invalid_99991663"],
+)
+def test_midstream_400_and_token_invalid_do_not_permanently_disable_cardkit(
+    status: int, code: int, msg: str,
+) -> None:
+    async def main() -> None:
+        api, _calls = _mock_cardkit_api(stream_error_always=True, stream_error=(status, code, msg))
+        try:
+            card_id = await api.create_streaming_card(build_streaming_card_json("hi"))
+            assert card_id == "card_1"
+            with pytest.raises(LarkApiError):
+                await api.stream_card_element_content(card_id, STREAM_ELEMENT_ID, "updated", 1)
+            assert api.cardkit_supported is True
+        finally:
+            await api._http.aclose()
+
+    asyncio.run(main())
+
+
+# --- 12. Active streaming card is retracted when final reply delivers interactive button cards ---
+
+
+def test_active_streaming_card_is_retracted_when_final_reply_has_interactive_cards(tmp_path: Path) -> None:
+    async def main() -> None:
+        api, calls = _mock_cardkit_api()
+        adapter, bus = _bot_adapter_with_api(tmp_path, api)
+        deleted: list[str] = []
+
+        async def fake_delete(mid: str) -> None:
+            deleted.append(mid)
+
+        adapter._transport.inner.delete = fake_delete  # type: ignore[method-assign]
+        adapter._correlation_chat["c_btn"] = "oc_dm"
+
+        try:
+            await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.STATUS_UPDATE,
+                payload={"thinking_delta": "preparing approval card"},
+                correlation_id="c_btn",
+            ))
+            assert adapter._single_cards.has_active("c_btn") is True
+
+            res = await adapter.deliver(MessageEnvelope.create(
+                source=manager_address("manager"),
+                target=channel_address("lark_bot", adapter.channel_id),
+                message_type=MessageType.AGENT_REPLY,
+                payload={"text": "Confirm?\n\nApprove action?"},
+                correlation_id="c_btn",
+                metadata={"cards": [{"text": "Approve action?", "buttons": [{"label": "OK", "value": "tok:confirm"}]}]},
+            ))
+            assert res.success
+            assert adapter._single_cards.has_active("c_btn") is False
+            assert deleted == ["om_msg_1"]
+        finally:
+            await adapter.stop()
+            await bus.shutdown()
+            await api._http.aclose()
+
+    asyncio.run(main())
+
+
+# --- 13. DM CHAT_NOTICE (TargetKind.USER) shares FIFO queue with DM STATUS_UPDATE (oc_dm) ---
+
+
+def test_dm_chat_notice_shares_fifo_bucket_with_dm_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    monkeypatch.setattr(lark, "record_reply", AsyncMock())
+
+    async def main() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        await bus.start()
+        adapter = LarkChannelAdapter(
+            allowlist=SenderAllowlist("channel-lark_bot", frozenset({"ou_alice"})),
+            runtime_root=tmp_path,
+            transport=CliTransport(),
+            channel_type="lark_bot",
+        )
+        adapter._bus = bus
+        adapter._running = True
+        adapter._remember_user_chat("ou_alice", "oc_dm_alice")
+        adapter._correlation_chat["c_task"] = "oc_dm_alice"
+
+        order: list[str] = []
+        progress_started = asyncio.Event()
+        progress_release = asyncio.Event()
+        notice_done = asyncio.Event()
+
+        async def fake_deliver(envelope: MessageEnvelope) -> Any:
+            from looper.agents.channels.base import DeliveryReceipt
+
+            if envelope.message_type is MessageType.STATUS_UPDATE:
+                progress_started.set()
+                await progress_release.wait()
+                order.append("progress")
+            elif envelope.message_type is MessageType.CHAT_NOTICE:
+                order.append("notice")
+                notice_done.set()
+            return DeliveryReceipt(channel=adapter.channel_type, success=True, external_id="om_1")
+
+        adapter.deliver = fake_deliver  # type: ignore[method-assign]
+
+        progress_env = MessageEnvelope.create(
+            source=manager_address("manager"),
+            target=channel_address("lark_bot", adapter.channel_id),
+            message_type=MessageType.STATUS_UPDATE,
+            payload={"text": "进度更新: 1/1"},
+            correlation_id="c_task",
+            metadata={"reply_route": {"chat_id": "oc_dm_alice"}},
+        )
+        notice_env = MessageEnvelope.create(
+            source=manager_address("manager"),
+            target=channel_address("lark_bot", adapter.channel_id),
+            message_type=MessageType.CHAT_NOTICE,
+            payload=Notice(
+                channel=NotifyChannel.LARK_BOT,
+                channel_id=adapter.channel_id,
+                target=NotifyTarget(kind=TargetKind.USER, id="ou_alice"),
+                text="✅ 任务完成",
+            ).payload(),
+            correlation_id="c_task",
+        )
+        await bus.publish(progress_env)
+        await bus.publish(notice_env)
+
+        loop_task = asyncio.create_task(adapter._outbound_loop())
+        try:
+            async with asyncio.timeout(3.0):
+                await progress_started.wait()
+                await asyncio.sleep(0.05)
+                # Notice MUST wait behind in-flight DM progress!
+                assert order == []
+                progress_release.set()
+                await notice_done.wait()
+            assert order == ["progress", "notice"]
+        finally:
+            progress_release.set()
+            adapter._running = False
+            loop_task.cancel()
+            await asyncio.gather(loop_task, return_exceptions=True)
+            await bus.shutdown()
 
     asyncio.run(main())

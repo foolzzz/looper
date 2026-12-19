@@ -30,22 +30,28 @@ FEISHU_BASE_URL = "https://open.feishu.cn"
 LARK_BASE_URL = "https://open.larksuite.com"
 BASE_URLS = {"feishu": FEISHU_BASE_URL, "lark": LARK_BASE_URL}
 TOKEN_INVALID_CODES = frozenset({99991661, 99991663})
-CARDKIT_UNSUPPORTED_CODES = frozenset({99991672, 99991668, 99991663, 200100, 200300, 200301, 200302, 300301})
+CARDKIT_UNSUPPORTED_CODES = frozenset({99991672, 99991668, 200100, 200300, 200301, 200302, 300301})
 _RATE_LIMIT_CODES = frozenset({230020, 99991400})
 SCAN_CALLS_MAX = 40
 MAX_RETRY_HINT = 86400  # Reject implausible seconds/epoch/millisecond values.
 
 
-def is_cardkit_unsupported_error(exc: BaseException) -> bool:
-    """Return True when a CardKit v1 error indicates missing scope, permission, or unsupported API."""
+def is_cardkit_unsupported_error(exc: BaseException, *, allow_400: bool = False) -> bool:
+    """Return True when a CardKit v1 error indicates missing scope, permission, or unsupported API.
+
+    HTTP 400 is only treated as permanent unsupported during card creation (``allow_400=True``);
+    mid-stream 400s (e.g. sequence conflict or payload size) must not permanently disable CardKit.
+    """
     if not isinstance(exc, LarkCliError):
         return False
-    if exc.code in _RATE_LIMIT_CODES:
+    if exc.code in _RATE_LIMIT_CODES or exc.code in TOKEN_INVALID_CODES:
         return False
     if exc.code in CARDKIT_UNSUPPORTED_CODES:
         return True
     status = getattr(exc, "http_status", None)
-    return status in {400, 403, 404}
+    if status in {403, 404}:
+        return True
+    return bool(allow_400 and status == 400)
 
 
 class LarkApiError(LarkCliError):
@@ -356,7 +362,7 @@ class LarkApi:
                 body={"type": "card_json", "data": json.dumps(card_json, ensure_ascii=False)},
             )
         except LarkApiError as exc:
-            if is_cardkit_unsupported_error(exc):
+            if is_cardkit_unsupported_error(exc, allow_400=True):
                 self.mark_cardkit_unsupported(str(exc))
             raise
         data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
@@ -377,7 +383,7 @@ class LarkApi:
                 body={"content": neutralize_images(content), "sequence": int(sequence)},
             )
         except LarkApiError as exc:
-            if is_cardkit_unsupported_error(exc):
+            if is_cardkit_unsupported_error(exc, allow_400=False):
                 self.mark_cardkit_unsupported(str(exc))
             raise
 
@@ -393,7 +399,7 @@ class LarkApi:
                 body={"settings": json.dumps(settings_json, ensure_ascii=False), "sequence": int(sequence)},
             )
         except LarkApiError as exc:
-            if is_cardkit_unsupported_error(exc):
+            if is_cardkit_unsupported_error(exc, allow_400=False):
                 self.mark_cardkit_unsupported(str(exc))
             raise
 
