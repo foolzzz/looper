@@ -149,15 +149,110 @@ def test_cut2_memory_first_zero_db_quick_route_guards(monkeypatch: pytest.Monkey
     asyncio.run(_run())
 
 
+def _lark_bot_envelope(text: str) -> MessageEnvelope:
+    ctx: dict[str, Any] = {
+        "chat_id": "oc_dm_bot_1",
+        "chat_type": "p2p",
+        "sender_id": "ou_user_1",
+        "message_id": "om_bot_1",
+    }
+    return MessageEnvelope.create(
+        source=AgentAddress("channel", "channel-lark-bot", "lark_bot"),
+        target=manager_address("manager"),
+        message_type=MessageType.USER_MESSAGE,
+        payload={"text": text, "channel_context": ctx},
+    )
+
+
+def _telegram_envelope(text: str, *, reply_to_message_id: str | None = None) -> MessageEnvelope:
+    ctx: dict[str, Any] = {
+        "chat_id": "1001",
+        "user_id": "1001",
+        "message_id": "tg_1",
+    }
+    if reply_to_message_id:
+        ctx["reply_to_message_id"] = reply_to_message_id
+    return MessageEnvelope.create(
+        source=AgentAddress("channel", "channel-telegram", "telegram"),
+        target=manager_address("manager"),
+        message_type=MessageType.USER_MESSAGE,
+        payload={"text": text, "channel_context": ctx},
+    )
+
+
 def test_cut1_instant_ack_eligibility() -> None:
     assert _is_instant_ack_eligible("帮我查一下任务状态", _web_envelope("帮我查一下任务状态")) is True
+    assert _is_instant_ack_eligible("你好", _lark_envelope("你好")) is True
+    assert _is_instant_ack_eligible("你好", _lark_bot_envelope("你好")) is True
+    assert _is_instant_ack_eligible("hello", _telegram_envelope("hello")) is True
     for cmd in ("/new", "/help", "/stop", "/status", "/todo", "/gates", "/gate 1 hi", "/profile", "/profile 1"):
         assert _is_instant_ack_eligible(cmd, _web_envelope(cmd)) is False
+        assert _is_instant_ack_eligible(cmd, _lark_envelope(cmd)) is False
+        assert _is_instant_ack_eligible(cmd, _telegram_envelope(cmd)) is False
     for quick in ("G-12 approve", "建 I-42", "驳回 I-42 reason", "撤销 task-abc1", "确认 L-1", "记 M-1"):
         assert _is_instant_ack_eligible(quick, _web_envelope(quick)) is False
+        assert _is_instant_ack_eligible(quick, _lark_envelope(quick)) is False
     assert _is_instant_ack_eligible("reply", _lark_envelope("reply", reply_to="om_parent")) is False
-    assert _is_instant_ack_eligible("你好", _lark_envelope("你好")) is False
+    assert _is_instant_ack_eligible("reply", _telegram_envelope("reply", reply_to_message_id="tg_parent")) is False
     assert _is_instant_ack_eligible("你好", _web_envelope("你好", client={"id": "c1"})) is False
+    unknown_env = MessageEnvelope.create(
+        source=AgentAddress("channel", "channel-other", "other"),
+        target=manager_address("manager"),
+        message_type=MessageType.USER_MESSAGE,
+        payload={"text": "hello", "channel_context": {}},
+    )
+    assert _is_instant_ack_eligible("hello", unknown_env) is False
+
+
+def test_cut1_emit_instant_ack_skips_turn_started_on_im_channels(tmp_path: Path) -> None:
+    published: list[MessageEnvelope] = []
+
+    class _FakeBus:
+        async def publish(self, env: MessageEnvelope) -> None:
+            published.append(env)
+
+    async def _run() -> None:
+        mgr = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+        mgr._bus = _FakeBus()  # type: ignore[assignment]
+        mgr._claude = SimpleNamespace(can_interrupt=True)  # type: ignore[assignment]
+
+        for env in (_lark_envelope("你好"), _lark_bot_envelope("你好"), _telegram_envelope("hello")):
+            published.clear()
+            token = TurnToken(
+                message_id=env.message_id,
+                client_message_id=env.message_id,
+                channel=env.source.channel or "lark",
+                chat="chat-1",
+                received_at=datetime.now(timezone.utc),
+                phase=TurnPhase.STARTING,
+            )
+            sent_turn_started = await mgr._emit_instant_ack(env, token)
+            assert sent_turn_started is False
+            assert len(published) == 1
+            assert published[0].message_type is MessageType.STATUS_UPDATE
+            assert published[0].payload == {
+                "text": "thinking",
+                "delta": False,
+                "phase": True,
+                "activity": "thinking",
+            }
+
+        published.clear()
+        web_env = _web_envelope("你好")
+        web_token = TurnToken(
+            message_id=web_env.message_id,
+            client_message_id="cm-1",
+            channel="web",
+            chat="web-1",
+            received_at=datetime.now(timezone.utc),
+            phase=TurnPhase.STARTING,
+        )
+        assert await mgr._emit_instant_ack(web_env, web_token) is True
+        assert len(published) == 2
+        assert "turn_started" in published[0].payload
+        assert published[1].payload["activity"] == "thinking"
+
+    asyncio.run(_run())
 
 
 def test_cut1_cut3_cut4_hot_turn_fast_path_and_streaming(
