@@ -35,6 +35,8 @@ import {
   Download,
   Archive,
   ArchiveRestore,
+  Cpu,
+  ScrollText,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,6 +45,13 @@ import { ClampedText } from "@/components/clamped-text";
 import { Markdown } from "@/components/markdown";
 import { ScheduledBadge } from "@/components/scheduled-badge";
 import { historyHref } from "@/pages/agent-history";
+import {
+  liveWorkerStateBadgeVariant,
+  liveWorkerStateDotClass,
+  liveWorkerStateLabel,
+  liveWorkerVerdictLabel,
+  liveWorkerVerdictVariant,
+} from "@/components/live-worker-panel";
 import { RunTree } from "@/components/run-tree";
 import { TaskCostBreakdown } from "@/components/task-cost";
 import { CheckpointUnfinished, StepConsults } from "@/components/task-advice";
@@ -67,6 +76,8 @@ import { downloadResultMarkdown, fileDeliveryDegradationText, fullResultMarkdown
 import { TabStrip } from "@/components/tab-strip";
 import { GATE_STATES, GATE_TURNS, gateAnchor, gateLook, gateTurn, stepAnchor } from "@/lib/gates";
 import { useEventWindow } from "@/lib/use-event-window";
+import { listLiveWorkers, type LiveWorkerSummary } from "@/lib/api-live-workers";
+import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { startRealtimeTopic } from "@/lib/polling";
 import { useTaskRuns } from "@/lib/use-task-runs";
 import { type NodeCard, type TaskRuns, gateCard, waitCard, nodeCardId, plannerCard, resultCard, stepCard, stepSpan } from "@/lib/node-cards";
@@ -677,18 +688,194 @@ function StepSpan({ step, active }: { step: TaskStep; active: boolean }) {
   return span && <span className="text-xs tabular-nums text-muted-foreground">{span.label} {span.text}</span>;
 }
 
+/** Immediate execution visibility for employee-mode tasks when static Planner steps are absent. */
+function EmployeeExecutionSummary({
+  task,
+  liveWorkers,
+  liveWorkersLoaded,
+  taskRuns,
+  isActive,
+  onOpenRunTree,
+}: {
+  task: TaskDetail;
+  liveWorkers: LiveWorkerSummary[];
+  liveWorkersLoaded: boolean;
+  taskRuns: TaskRuns | null;
+  isActive: boolean;
+  onOpenRunTree?: () => void;
+}) {
+  const { locale, tx } = useLocale();
+  const coordinatorRuns = taskRuns?.planner ?? [];
+  const latestCoordinator = coordinatorRuns[coordinatorRuns.length - 1] ?? null;
+  const workingCount = liveWorkers.filter((w) => w.state === "starting" || w.state === "working").length;
+  const idleCount = liveWorkers.filter((w) => w.state === "idle").length;
+  const completedCount = liveWorkers.filter((w) => w.state === "released").length;
+  const failedCount = liveWorkers.filter((w) => w.state === "failed").length;
+
+  return (
+    <section
+      aria-labelledby="task-employee-execution-title"
+      data-employee-execution-summary=""
+      className="rounded-lg border border-border bg-card p-4 space-y-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Bot className="h-4 w-4 text-primary" aria-hidden="true" />
+          <h3 id="task-employee-execution-title" className="text-sm font-semibold">
+            {tx("数字员工执行进展", "Employee Execution Progress")}
+          </h3>
+          <Badge variant={isActive ? "default" : task.status === "completed" ? "success" : task.status === "failed" ? "destructive" : "outline"}>
+            {isActive
+              ? tx("协调器运行中", "Coordinator active")
+              : task.status === "completed"
+                ? tx("已完成", "Completed")
+                : task.status === "failed"
+                  ? tx("失败", "Failed")
+                  : task.status}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {latestCoordinator && (
+            <a
+              href={historyHref(latestCoordinator.agent_id, task.task_id)}
+              data-coordinator-trace-link=""
+              className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+            >
+              <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>{tx("协调器轨迹", "Coordinator Trace")}</span>
+            </a>
+          )}
+          {onOpenRunTree && (
+            <button
+              type="button"
+              data-open-run-tree=""
+              onClick={onOpenRunTree}
+              className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2 py-1 font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+            >
+              <Network className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+              <span>{tx("运行树与轨迹", "Run tree & traces")}</span>
+            </button>
+          )}
+          <a
+            href={`#work/task/${encodeURIComponent(task.task_id)}`}
+            className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            {tx("在工作台查看", "Open in Work")}
+          </a>
+        </div>
+      </div>
+
+      {liveWorkers.length > 0 ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>{tx(`共 ${liveWorkers.length} 个 Live Worker 席位`, `${liveWorkers.length} Live Worker seat${liveWorkers.length === 1 ? "" : "s"}`)}</span>
+            {workingCount > 0 && <span>· {tx(`${workingCount} 运行中`, `${workingCount} working`)}</span>}
+            {idleCount > 0 && <span>· {tx(`${idleCount} 待命保活`, `${idleCount} idle`)}</span>}
+            {completedCount > 0 && <span>· {tx(`${completedCount} 已释放`, `${completedCount} released`)}</span>}
+            {failedCount > 0 && <span className="text-destructive">· {tx(`${failedCount} 失败`, `${failedCount} failed`)}</span>}
+          </div>
+          <ul className="divide-y divide-border rounded-md border border-border bg-background/50">
+            {liveWorkers.map((worker) => (
+              <li
+                key={worker.dispatch_id}
+                data-overview-live-worker={worker.dispatch_id}
+                className="flex flex-wrap items-start justify-between gap-2 px-3 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-mono font-medium text-foreground">
+                      <Cpu className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      {worker.seat_key}
+                    </span>
+                    <Badge variant="outline" className="text-[11px]">
+                      {worker.role_kind === "review"
+                        ? (worker.review_mode === "async" ? tx("异步跟审", "Async Shadow") : tx("评审", "Review"))
+                        : (worker.role_key || tx("执行席位", "Worker"))}
+                    </Badge>
+                    <Badge variant={liveWorkerStateBadgeVariant(worker.state)} className="gap-1 text-[11px]">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full",
+                          liveWorkerStateDotClass(worker.state),
+                          worker.state === "working" && "motion-safe:animate-pulse",
+                        )}
+                      />
+                      <span>{liveWorkerStateLabel(worker.state, locale)}</span>
+                    </Badge>
+                    {worker.review_verdict && (
+                      <Badge variant={liveWorkerVerdictVariant(worker.review_verdict)} className="text-[11px]">
+                        {liveWorkerVerdictLabel(worker.review_verdict, locale)}
+                      </Badge>
+                    )}
+                    <span className="tabular-nums text-muted-foreground">
+                      {tx(`${worker.turn_count} 轮`, `${worker.turn_count} turn${worker.turn_count === 1 ? "" : "s"}`)}
+                    </span>
+                  </div>
+                  {(worker.last_summary || worker.title) && (
+                    <p className="line-clamp-2 break-words text-muted-foreground">
+                      {worker.last_summary || worker.title}
+                    </p>
+                  )}
+                </div>
+                <a
+                  href={historyHref(`live-${worker.dispatch_id}`, task.task_id)}
+                  data-overview-worker-trace={worker.dispatch_id}
+                  aria-label={tx(`查看 ${worker.seat_key} 执行轨迹`, `Inspect trace for ${worker.seat_key}`)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-card px-2 py-1 font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+                >
+                  <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{tx("执行轨迹", "Trace")}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : !liveWorkersLoaded ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          {tx("正在读取执行席位状态…", "Loading Live Worker status…")}
+        </p>
+      ) : isActive ? (
+        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
+          {tx(
+            "数字员工协调器正在分析任务并调度执行，当前尚未派生独立 Live Worker 席位。",
+            "Employee Coordinator is actively working; no separate Live Worker seats spawned yet.",
+          )}
+        </p>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {tx(
+            "本次任务由数字员工协调器直接处理，未派生独立 Live Worker 席位。",
+            "Handled directly by the Employee Coordinator (no separate Live Worker seats spawned).",
+          )}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function OverviewTab({
   task,
+  liveWorkers = [],
+  liveWorkersLoaded = true,
+  taskRuns = null,
   onContinued,
   onOpenAgents,
+  onOpenRunTree,
   onRoleEdited,
   onGateChanged,
   gateFocus,
   onGateShown,
 }: {
   task: TaskDetail;
+  liveWorkers?: LiveWorkerSummary[];
+  liveWorkersLoaded?: boolean;
+  taskRuns?: TaskRuns | null;
   onContinued: () => void;
   onOpenAgents: () => void;
+  onOpenRunTree?: () => void;
   /** After the user saved a new version of one of the task's roles. */
   onRoleEdited: () => void;
   /** After the user wrote in a gate or ended its discussion, with the gate as the server answered. */
@@ -697,11 +884,13 @@ function OverviewTab({
   gateFocus: TaskStep | null;
   onGateShown: () => void;
 }) {
+  const { tx } = useLocale();
   useEffect(() => {
     if (!gateFocus) return;
     showGate(gateFocus);
     onGateShown();
   }, [gateFocus, onGateShown]);
+  const isEmployeeTask = task.coordinator_mode === "employee";
   const steps = task.steps || [];
   // A gate step shows its gate's state, or whose turn it is while it is discussed.
   const gates = new Map((task.gates ?? []).map((gate) => [gate.step_id, gate]));
@@ -763,20 +952,40 @@ function OverviewTab({
           </p>
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
-          <p className="text-xs text-muted-foreground">Steps</p>
-          <p className="mt-1 text-sm font-medium">
-            {steps.length > 0 ? `${done}/${planned.length} done` : "No steps yet"}
-          </p>
-          {(inReview > 0 || dropped > 0 || cancelledGates > 0) && (
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {[
-                inReview > 0 && `${inReview} in review`,
-                dropped > 0 && `${dropped} skipped`,
-                cancelledGates > 0 && `${cancelledGates} gate${cancelledGates === 1 ? "" : "s"} cancelled`,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
+          {isEmployeeTask && steps.length === 0 ? (
+            <>
+              <p className="text-xs text-muted-foreground">{tx("执行席位", "Live Workers")}</p>
+              <p className="mt-1 text-sm font-medium">
+                {liveWorkers.length > 0
+                  ? (() => {
+                      const activeWorkers = liveWorkers.filter((w) => w.state === "starting" || w.state === "working" || w.state === "idle").length;
+                      return activeWorkers > 0
+                        ? tx(`${activeWorkers} 活跃 / 共 ${liveWorkers.length}`, `${activeWorkers} active / ${liveWorkers.length}`)
+                        : tx(`${liveWorkers.length} 个席位`, `${liveWorkers.length} worker${liveWorkers.length === 1 ? "" : "s"}`);
+                    })()
+                  : isActive
+                    ? tx("协调器运行中", "Coordinator active")
+                    : tx("0 个席位", "0 workers")}
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">Steps</p>
+              <p className="mt-1 text-sm font-medium">
+                {steps.length > 0 ? `${done}/${planned.length} done` : "No steps yet"}
+              </p>
+              {(inReview > 0 || dropped > 0 || cancelledGates > 0) && (
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {[
+                    inReview > 0 && `${inReview} in review`,
+                    dropped > 0 && `${dropped} skipped`,
+                    cancelledGates > 0 && `${cancelledGates} gate${cancelledGates === 1 ? "" : "s"} cancelled`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              )}
+            </>
           )}
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
@@ -797,6 +1006,17 @@ function OverviewTab({
       </div>
 
       <TaskProgress task={task} />
+
+      {isEmployeeTask && (
+        <EmployeeExecutionSummary
+          task={task}
+          liveWorkers={liveWorkers}
+          liveWorkersLoaded={liveWorkersLoaded}
+          taskRuns={taskRuns}
+          isActive={isActive}
+          onOpenRunTree={onOpenRunTree}
+        />
+      )}
 
       <TaskProcessRecord task={task} />
 
@@ -931,6 +1151,7 @@ const ENDINGS: Record<string, { title: string; Icon: typeof CheckCircle2; box: s
  * then the Planner's latest progress note, and the earlier ones below it. Nothing while there is neither.
  */
 function TaskProgress({ task }: { task: TaskDetail }) {
+  const { tx } = useLocale();
   const notes = task.progress ?? [];
   const ending = ENDINGS[task.status];
   const endingText = ending && (task.status === "failed" ? task.error : task.result_summary);
@@ -977,7 +1198,12 @@ function TaskProgress({ task }: { task: TaskDetail }) {
         )}
         {latest && (
           <div className="rounded-lg border border-border bg-card px-4 py-3">
-            <p className="mb-2 text-xs text-muted-foreground">Latest note from the Planner · {formatTime(latest.at)}</p>
+            <p className="mb-2 text-xs text-muted-foreground">
+              {task.coordinator_mode === "employee"
+                ? tx("数字员工协调器最新进展", "Latest note from the Coordinator")
+                : "Latest note from the Planner"}{" "}
+              · {formatTime(latest.at)}
+            </p>
             <NoteFields note={latest} />
           </div>
         )}
@@ -2223,19 +2449,105 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
   };
 
   const isEmployeeTask = task?.coordinator_mode === "employee";
+  const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
+  const [liveWorkersLoaded, setLiveWorkersLoaded] = useState(false);
+  const [employeeActivityTick, setEmployeeActivityTick] = useState(0);
+
+  useEffect(() => {
+    if (!isEmployeeTask) {
+      setLiveWorkers([]);
+      setLiveWorkersLoaded(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    let alive = true;
+    listLiveWorkers(taskId, ctrl.signal)
+      .then((res) => {
+        if (!alive || ctrl.signal.aborted) return;
+        setLiveWorkers(res.workers);
+        setLiveWorkersLoaded(true);
+      })
+      .catch(() => {
+        if (!alive || ctrl.signal.aborted) return;
+        setLiveWorkersLoaded(true);
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [taskId, isEmployeeTask, runs, task?.status, task?.cost?.runs, task?.cost?.running]);
+
+  useEffect(() => {
+    if (!isEmployeeTask) return;
+    return realtimeHub.subscribe(["live_worker.state", "task.activity"], (topic, data) => {
+      if (data.task_id !== taskId) return;
+      if (topic === "task.activity") {
+        setEmployeeActivityTick((n) => n + 1);
+        return;
+      }
+      const ev = data as unknown as LiveWorkerStateEvent;
+      if (ev.worker && typeof ev.worker === "object") {
+        const incoming = ev.worker;
+        setLiveWorkers((prev) => {
+          const exists = prev.some((w) => w.dispatch_id === incoming.dispatch_id);
+          return exists
+            ? prev.map((w) => (w.dispatch_id === incoming.dispatch_id ? { ...w, ...incoming } : w))
+            : [...prev, incoming];
+        });
+      } else if (typeof ev.dispatch_id === "string" && ev.dispatch_id) {
+        let matched = false;
+        setLiveWorkers((prev) =>
+          prev.map((w) => {
+            if (w.dispatch_id !== ev.dispatch_id) return w;
+            matched = true;
+            return {
+              ...w,
+              ...(typeof ev.state === "string" && ev.state ? { state: ev.state as LiveWorkerSummary["state"] } : {}),
+              ...(ev.review_verdict !== undefined ? { review_verdict: ev.review_verdict as LiveWorkerSummary["review_verdict"] } : {}),
+            };
+          }),
+        );
+        if (!matched) {
+          void listLiveWorkers(taskId).then((res) => setLiveWorkers(res.workers)).catch(() => {});
+        }
+      }
+      setEmployeeActivityTick((n) => n + 1);
+    });
+  }, [taskId, isEmployeeTask]);
+
+  const agentIdsByRecordId = useMemo(() => {
+    const map = new Map<number, string>();
+    if (!taskRuns.runs) return map;
+    for (const r of taskRuns.runs.planner) map.set(r.id, r.agent_id);
+    for (const r of taskRuns.runs.worker) map.set(r.id, r.agent_id);
+    for (const r of taskRuns.runs.reviewer) map.set(r.id, r.agent_id);
+    for (const c of taskRuns.runs.consults ?? []) map.set(c.record.id, c.record.agent_id);
+    for (const e of taskRuns.runs.explorers ?? []) map.set(e.record.id, e.record.agent_id);
+    return map;
+  }, [taskRuns.runs]);
+
+  const liveWorkerSignature = liveWorkers
+    .map((w) => `${w.dispatch_id}:${w.state}:${w.turn_count}`)
+    .join(",");
+  const runTreeRefreshKey = task
+    ? isEmployeeTask
+      ? `${task.status}:${task.cost?.runs}:${task.cost?.running}:${liveWorkerSignature}:${employeeActivityTick}`
+      : `${task.status}:${task.cost?.runs}:${task.cost?.running}`
+    : "";
+
   const hasHistoricalSteps = (task?.steps?.length ?? 0) > 0;
   // Hide legacy Pipeline tab for employee tasks unless historical steps exist or mode is planner.
   const showPipelineTab = !task || !isEmployeeTask || hasHistoricalSteps || task.coordinator_mode === "planner";
   const effectiveTab: Tab = !showPipelineTab && tab === "pipeline" ? "overview" : tab;
 
-  const tabs: { id: Tab; label: string; icon: React.ElementType }[] = [
-    { id: "overview", label: "Overview", icon: Activity },
+  const tabs: { id: Tab; label: string; title?: string; icon: React.ElementType }[] = [
+    { id: "overview", label: tx("概览", "Overview"), icon: Activity },
     ...(showPipelineTab ? [{ id: "pipeline" as const, label: "Pipeline", icon: GitBranch }] : []),
-    { id: "room", label: "Room", icon: MessagesSquare },
-    { id: "agents", label: "Agents", icon: Bot },
-    { id: "run-tree", label: "Run tree", icon: Network },
-    { id: "sessions", label: "Sessions", icon: Terminal },
-    { id: "conversation", label: "Conversation", icon: MessageSquare },
+    { id: "room", label: tx("协作室", "Room"), icon: MessagesSquare },
+    { id: "agents", label: tx("智能体", "Agents"), title: tx("智能体配置与全部运行轨迹", "Agent profiles & run traces"), icon: Bot },
+    { id: "run-tree", label: tx("运行树与轨迹", "Run tree"), title: tx("运行树与每轮执行轨迹", "Run tree & Agent Traces"), icon: Network },
+    { id: "sessions", label: tx("实时活动", "Sessions"), title: tx("任务实时活动日志", "Live task activity stream"), icon: Terminal },
+    { id: "conversation", label: tx("对话", "Conversation"), icon: MessageSquare },
   ];
 
   return (
@@ -2403,12 +2715,13 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
 
         {/* Tabs */}
         <TabStrip label="Task" selected={effectiveTab} className="mt-2 gap-1 lg:mt-3 [--gutter:--spacing(5)]">
-          {tabs.map(({ id, label, icon: Icon }) => (
+          {tabs.map(({ id, label, title, icon: Icon }) => (
             <button
               key={id}
               type="button"
               role="tab"
               aria-selected={effectiveTab === id}
+              title={title}
               onClick={() => setTab(id)}
               className={cn(
                 "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors pointer-coarse:min-h-11",
@@ -2442,8 +2755,12 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
         {task && effectiveTab === "overview" && (
           <OverviewTab
             task={task}
+            liveWorkers={liveWorkers}
+            liveWorkersLoaded={liveWorkersLoaded}
+            taskRuns={taskRuns.runs}
             onContinued={() => setRuns((n) => n + 1)}
             onOpenAgents={() => setTab("agents")}
+            onOpenRunTree={() => setTab("run-tree")}
             onRoleEdited={() => setRuns((n) => n + 1)}
             onGateChanged={(gate) => {
               // Show whom the gate waits for now, then read the whole task again.
@@ -2454,7 +2771,9 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             onGateShown={gateShown}
           />
         )}
-        {task && effectiveTab === "run-tree" && <RunTree taskId={taskId} refreshKey={`${task.status}:${task.cost?.runs}:${task.cost?.running}`} />}
+        {task && effectiveTab === "run-tree" && (
+          <RunTree taskId={taskId} refreshKey={runTreeRefreshKey} agentIdsByRecordId={agentIdsByRecordId} />
+        )}
         {task && effectiveTab === "pipeline" && showPipelineTab && (
           <>
             {isEmployeeTask && hasHistoricalSteps && (

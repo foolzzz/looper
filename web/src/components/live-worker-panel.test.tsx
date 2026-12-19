@@ -660,6 +660,12 @@ describe("LiveWorkerPanel realtime SSE push", () => {
     expect(emptyNotice).not.toBeNull();
     expect(emptyNotice?.textContent).toMatch(/暂无启动 System Prompt 记录|No startup system prompt recorded/);
 
+    // Header exposes direct Agent Trace link pointing to live-<dispatch_id> with task query.
+    const traceLink = host.querySelector<HTMLAnchorElement>("[data-live-worker-trace-link]");
+    expect(traceLink).not.toBeNull();
+    expect(traceLink?.getAttribute("href")).toBe("#history/live-dw-legacy?task=task-1");
+    expect(traceLink?.textContent).toMatch(/执行轨迹|Trace/);
+
     hub.destroy();
   });
 });

@@ -3,8 +3,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RunTree, RunTreeContent } from "@/components/run-tree";
+import { RunTree, RunTreeContent, runTraceHref } from "@/components/run-tree";
 import type { RunTreeNode } from "@/lib/api";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const node = (id: number, extra: Partial<RunTreeNode> = {}): RunTreeNode => ({
@@ -46,6 +47,46 @@ describe("Run tree", () => {
     expect(html).not.toContain("$0.0000");
     const partial = renderToStaticMarkup(<RunTreeContent nodes={[node(5, { own_cost: { subscription_usd: null, api_usd: 0.2 } })]} />);
     expect(partial).toContain("cost unknown"); expect(partial).toContain("$0.2000");
+  });
+  it("labels coordinator/manager runs, shows seat chips, and renders direct Agent Trace links per node", () => {
+    const coordNode = {
+      ...node(10, { kind: "coordinator", spawner: { role: null, seat: null }, reason: "Coordinate employee task" }),
+      agent_id: "task-manager-t-emp",
+    };
+    const liveWorkerNode = {
+      ...node(11, { kind: "worker", parent_record_id: 10, spawner: { role: "coordinator", seat: "backend@w1" }, reason: "Build API" }),
+      agent_id: "live-dw-42",
+      seat: "backend@w1",
+    };
+    const mgrNode = node(12, { kind: "manager", spawner: { role: null, seat: null }, reason: "Follow up" });
+
+    applyLocale("en");
+    const htmlEn = renderToStaticMarkup(
+      <RunTreeContent
+        nodes={[coordNode, liveWorkerNode, mgrNode]}
+        taskId="t-emp"
+        agentIdsByRecordId={new Map([[12, "manager-core"]])}
+      />,
+    );
+    const hostEn = document.createElement("div");
+    hostEn.innerHTML = htmlEn;
+    expect(hostEn.textContent).toContain("Coordinator · Run 10");
+    expect(hostEn.textContent).toContain("Coordinator · Run 12");
+    expect(hostEn.querySelector('[data-run-seat="backend@w1"]')?.textContent).toBe("backend@w1");
+    expect(hostEn.querySelector('[data-run-trace-link="10"]')?.getAttribute("href")).toBe("#history/task-manager-t-emp?task=t-emp");
+    expect(hostEn.querySelector('[data-run-trace-link="11"]')?.getAttribute("href")).toBe("#history/live-dw-42?task=t-emp");
+    expect(hostEn.querySelector('[data-run-trace-link="12"]')?.getAttribute("href")).toBe("#history/manager-core?task=t-emp");
+    expect(hostEn.querySelector('[data-run-trace-link="10"]')?.textContent).toContain("Trace");
+
+    applyLocale("zh");
+    const htmlZh = renderToStaticMarkup(<RunTreeContent nodes={[coordNode]} taskId="t-emp" />);
+    expect(htmlZh).toContain("数字员工协调器 · Run 10");
+    expect(htmlZh).toContain("轨迹");
+    applyLocale("en");
+
+    // Fallback href when neither node.agent_id nor agentIdsByRecordId is present.
+    expect(runTraceHref(node(99, { kind: "planner" }), "t-p1")).toBe("#history/planner-t-p1?task=t-p1");
+    expect(runTraceHref(node(100, { kind: "coordinator" }), "t-emp")).toBe("#history?task=t-emp&role=manager");
   });
 });
 

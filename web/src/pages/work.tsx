@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ArrowLeft, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
+import { Archive, ArrowLeft, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -2152,6 +2152,23 @@ function WorkPageContent({
                     >
                       {tx("打开任务页面", "Open task page")}
                     </a>
+                    {isEmployeeMode && (
+                      <a
+                        className={cn(LINK, "inline-flex shrink-0 items-center gap-1")}
+                        data-work-trace-link=""
+                        title={tx("查看数字员工运行树与执行轨迹", "Inspect employee run tree & Agent Traces")}
+                        href={`#tasks/${encodeURIComponent(taskId)}?tab=run-tree`}
+                        data-work-nav-self=""
+                        onClick={(event) => {
+                          if (!isPlainClick(event)) return;
+                          event.preventDefault();
+                          onNavigate(workViewSub("tasks", encodeURIComponent(taskId), "tab=run-tree"));
+                        }}
+                      >
+                        <Network className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>{tx("追踪", "Trace")}</span>
+                      </a>
+                    )}
                     {isArchivableTaskStatus(selected.status) && (
                       <div className="inline-flex flex-wrap items-center gap-1.5">
                         {isUnstartedTask(selected.status) && (
