@@ -502,6 +502,32 @@ class WorkerSessionSpec:
     knowledge: Any = None
 
 
+_LIVE_LOGIN_RE = re.compile(
+    r"accountpoolerror|credential file is missing|missing access_token|auth\.json is missing|"
+    r"\b401\b|unauthorized|missing bearer|authentication required|authentication_error|"
+    r"invalid[_\s]api[_\s]key|not logged in|token expired|re-?authenticate|signed[_\s]out",
+    re.IGNORECASE,
+)
+_LIVE_RATE_LIMIT_RE = re.compile(
+    r"\b429\b|rate[_\s-]?limit|ratelimitexceeded|too many requests|quota exceeded|usage[_\s-]?limit",
+    re.IGNORECASE,
+)
+
+
+def _classify_live_auth_failure(error: str | None, summary: str | None = None) -> Any | None:
+    """Classify a live worker failure text into ``Failure(LOGIN | RATE_LIMIT)`` for account/profile failover."""
+    from .failures import Failure, FailureCause, Signal
+
+    combined = "\n".join(part for part in (error or "", summary or "") if part).strip()
+    if not combined:
+        return None
+    if _LIVE_LOGIN_RE.search(combined):
+        return Failure(FailureCause.LOGIN, Signal.TEXT)
+    if _LIVE_RATE_LIMIT_RE.search(combined):
+        return Failure(FailureCause.RATE_LIMIT, Signal.TEXT)
+    return None
+
+
 @dataclass
 class _LiveHandle:
     dispatch_id: str
@@ -535,6 +561,8 @@ class _LiveHandle:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chat_sinks: list[Any] = field(default_factory=list)
     persist_event_cb: Callable[[str, int, str, str, str, dict[str, Any]], None] | None = None
+    session_spec: WorkerSessionSpec | None = None
+    launch_settings: Any = None
 
     def append_event(
         self,
@@ -1265,7 +1293,7 @@ class LiveWorkerPool:
         notes = self._operator_wake_notes.setdefault(task_id, [])
         notes.append(note)
         prev_reason = self._operator_wake_reasons.get(task_id)
-        if prev_reason is None or reason in ("worker_failed", "worker_completed"):
+        if prev_reason is None or reason in ("worker_failed", "worker_completed", "worker_auth_offline"):
             self._operator_wake_reasons[task_id] = reason
         timer = self._operator_wake_timers.pop(task_id, None)
         if timer is not None:
@@ -1469,13 +1497,18 @@ class LiveWorkerPool:
             return EMPTY_KNOWLEDGE
         return await project_knowledge.for_project(project_id, self._runtime_root, work_dir=work_dir)
 
-    async def _build_session(self, spec: WorkerSessionSpec) -> LiveChatSession:
+    async def _build_session(
+        self,
+        spec: WorkerSessionSpec,
+        *,
+        settings_override: Any = None,
+    ) -> LiveChatSession:
         if self._session_factory is not None:
             created = self._session_factory(spec)
             if asyncio.iscoroutine(created) or isinstance(created, Awaitable):
                 return await created  # type: ignore[return-value]
             return created  # type: ignore[return-value]
-        settings = await self._resolve_settings(
+        settings = settings_override if settings_override is not None else await self._resolve_settings(
             role_kind=spec.role_kind,
             project_id=spec.project_id,
             task_id=spec.task_id,
@@ -1516,7 +1549,7 @@ class LiveWorkerPool:
                 session_path = self._safe_direct_chat_path(spec.dispatch_id, "session")
                 label = f"live-direct-{spec.dispatch_id}"
             session_dir = await asyncio.to_thread(_ensure_dir, session_path)
-            return build_live_session(
+            session = build_live_session(
                 launch=launch,
                 work_dir=spec.work_dir,
                 prompt_file=spec.prompt_file,
@@ -1525,6 +1558,8 @@ class LiveWorkerPool:
                 resume_session_id=spec.resume_session_id,
                 session_dir=session_dir,
             )
+            setattr(session, "_looper_launch_settings", settings)
+            return session
         except RuntimeUnsupported as exc:
             raise OpError(ErrorCode.UNAVAILABLE, str(exc)) from None
 
@@ -2491,25 +2526,24 @@ class LiveWorkerPool:
             memory_markdown=memory_markdown,
             knowledge_section=proj_knowledge.prompt_section,
         )
-        session = await self._build_session(
-            WorkerSessionSpec(
-                dispatch_id=dispatch_id,
-                task_id=tid,
-                seat_key=seat_key,
-                role_kind=str(item["role_kind"]),
-                role_key=str(item["role_key"]),
-                work_dir=effective_work_dir,
-                prompt_file=prompt_file,
-                prompt_signature=sig,
-                profile_id=item["profile_id"],
-                project_id=project_id,
-                resume_session_id=resume_session_id,
-                mcp_token=mcp_token,
-                specialist_id=specialist_id,
-                memory_version_used=memory_version_used,
-                knowledge=proj_knowledge,
-            )
+        session_spec = WorkerSessionSpec(
+            dispatch_id=dispatch_id,
+            task_id=tid,
+            seat_key=seat_key,
+            role_kind=str(item["role_kind"]),
+            role_key=str(item["role_key"]),
+            work_dir=effective_work_dir,
+            prompt_file=prompt_file,
+            prompt_signature=sig,
+            profile_id=item["profile_id"],
+            project_id=project_id,
+            resume_session_id=resume_session_id,
+            mcp_token=mcp_token,
+            specialist_id=specialist_id,
+            memory_version_used=memory_version_used,
+            knowledge=proj_knowledge,
         )
+        session = await self._build_session(session_spec)
 
         row = await db_live_workers.upsert_dispatch({
             "id": dispatch_id,
@@ -2583,6 +2617,8 @@ class LiveWorkerPool:
             last_idle_at=self._clock(),
             event_seq=initial_event_seq,
             persist_event_cb=self._schedule_persist_event,
+            session_spec=session_spec,
+            launch_settings=getattr(session, "_looper_launch_settings", None),
         )
         new_handle.append_event(
             "resumed" if reused else "started",
@@ -2609,9 +2645,140 @@ class LiveWorkerPool:
             name=f"live-worker-turn:{handle.task_id}:{handle.seat_key}:{seq}",
         )
 
+    async def _try_auth_failover(
+        self,
+        handle: _LiveHandle,
+        auth_failure: Any,
+        *,
+        tried_pool_accounts: set[str],
+        tried_profiles: set[str],
+        record_id: int | None,
+    ) -> bool:
+        """Tier 1: quarantine failed pooled account and rotate to a healthy sibling account.
+        Tier 2: follow ``profile.fallback_profile_id`` respecting ``cross_runtime_fallback``.
+        Returns ``True`` when the handle's session was rebuilt on a healthy target and the turn should retry.
+        """
+        from dataclasses import replace as dc_replace
+        from ..db import activity as db_activity
+        from . import account_pool, fallback_policy
+
+        settings = handle.launch_settings
+        spec = handle.session_spec
+        if settings is None:
+            return False
+
+        # Tier 1: Same-provider account pool quarantine & rotation.
+        pool_acct = getattr(settings, "pool_account", None)
+        if pool_acct is not None and len(tried_pool_accounts) < account_pool.MAX_POOL_HOPS:
+            tried_pool_accounts.add(pool_acct.account_id)
+            next_acct = None
+            try:
+                next_acct = await account_pool.handle_account_failure_and_next(
+                    pool_acct,
+                    auth_failure,
+                    model=getattr(settings, "model", None),
+                    exclude=tried_pool_accounts,
+                    record_id=record_id,
+                    runtime_root=self._runtime_root,
+                )
+            except Exception:
+                logger.warning("live worker %s: account pool failover error", handle.dispatch_id, exc_info=True)
+            if next_acct is not None and spec is not None:
+                try:
+                    new_settings = dc_replace(settings, pool_account=next_acct)
+                    new_spec = dc_replace(spec, resume_session_id=None)
+                    with contextlib.suppress(Exception):
+                        await handle.session.close()
+                    new_session = await self._build_session(new_spec, settings_override=new_settings)
+                    handle.session = new_session
+                    handle.session_spec = new_spec
+                    handle.launch_settings = new_settings
+                    if handle.task_id and handle.dispatch_kind == "task":
+                        await self._record_task_activity(
+                            handle.task_id,
+                            worker=f"@{handle.seat_key}",
+                            kind="phase",
+                            category=db_activity.ActivityCategory.PROGRESS,
+                            summary=(
+                                f"Worker @{handle.seat_key} account failover: "
+                                f"{pool_acct.label} -> {next_acct.label} ({auth_failure.cause.value})"
+                            )[:500],
+                            metadata={
+                                "event": "provider_pool_failover",
+                                "from_account_id": pool_acct.account_id,
+                                "to_account_id": next_acct.account_id,
+                                "cause": auth_failure.cause.value,
+                            },
+                        )
+                    return True
+                except Exception:
+                    logger.warning("live worker %s: failed to rebuild session after account rotation", handle.dispatch_id, exc_info=True)
+
+        # Tier 2: Configured profile fallback chain.
+        cur_profile = getattr(settings, "profile", None)
+        fallback_target = getattr(cur_profile, "fallback_profile_id", None) if cur_profile is not None else None
+        if cur_profile is not None and fallback_target and spec is not None and len(tried_profiles) < 3:
+            tried_profiles.add(cur_profile.id)
+            if fallback_target not in tried_profiles:
+                role = AgentType.REVIEWER if handle.role_kind == "review" else AgentType.WORKER
+                next_settings = None
+                try:
+                    next_settings = await agent_settings.fallback_settings(settings, role)
+                except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                    if handle.task_id and handle.dispatch_kind == "task":
+                        await self._record_task_activity(
+                            handle.task_id,
+                            worker=f"@{handle.seat_key}",
+                            kind=fallback_policy.REFUSED_EVENT_KIND,
+                            category=db_activity.ActivityCategory.PROGRESS,
+                            summary=str(exc)[:500],
+                        )
+                except Exception:
+                    logger.warning("live worker %s: profile fallback lookup failed", handle.dispatch_id, exc_info=True)
+                if next_settings is not None and next_settings.profile.id not in tried_profiles:
+                    try:
+                        new_spec = dc_replace(spec, profile_id=next_settings.profile.id, resume_session_id=None)
+                        with contextlib.suppress(Exception):
+                            await handle.session.close()
+                        new_session = await self._build_session(new_spec, settings_override=next_settings)
+                        handle.session = new_session
+                        handle.session_spec = new_spec
+                        handle.launch_settings = next_settings
+                        with contextlib.suppress(Exception):
+                            await db_live_workers.update_dispatch(
+                                handle.dispatch_id,
+                                {
+                                    "profile_id": next_settings.profile.id,
+                                    "runtime_type": new_session.runtime_type,
+                                },
+                            )
+                        if handle.task_id and handle.dispatch_kind == "task":
+                            await self._record_task_activity(
+                                handle.task_id,
+                                worker=f"@{handle.seat_key}",
+                                kind="phase",
+                                category=db_activity.ActivityCategory.PROGRESS,
+                                summary=(
+                                    f"Worker @{handle.seat_key} profile fallback: "
+                                    f"{cur_profile.name} -> {next_settings.profile.name} ({auth_failure.cause.value})"
+                                )[:500],
+                                metadata={
+                                    "event": "profile_fallback",
+                                    "from_profile_id": cur_profile.id,
+                                    "to_profile_id": next_settings.profile.id,
+                                    "cause": auth_failure.cause.value,
+                                },
+                            )
+                        return True
+                    except Exception:
+                        logger.warning("live worker %s: failed to rebuild session on fallback profile", handle.dispatch_id, exc_info=True)
+        return False
+
     async def _run_turn_loop(self, handle: _LiveHandle, first_prompt: str, turn_seq: int) -> None:
         del turn_seq
         current_prompt: str | None = first_prompt
+        tried_pool_accounts: set[str] = set()
+        tried_profiles: set[str] = set()
         while current_prompt is not None:
             delta_task_id = handle.task_id or f"direct:{handle.dispatch_id}"
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
@@ -2957,6 +3124,22 @@ class LiveWorkerPool:
                 except Exception:
                     logger.debug("could not finish llm_record %s for live worker %s", llm_record_id, handle.dispatch_id, exc_info=True)
 
+            auth_failure = (
+                _classify_live_auth_failure(result.error, result.summary)
+                if (result.outcome == "failed" and not result.interrupted)
+                else None
+            )
+            if auth_failure is not None:
+                recovered = await self._try_auth_failover(
+                    handle,
+                    auth_failure,
+                    tried_pool_accounts=tried_pool_accounts,
+                    tried_profiles=tried_profiles,
+                    record_id=llm_record_id,
+                )
+                if recovered:
+                    continue
+
             sinks_to_finalize: list[Any] = []
             updated_row: dict[str, Any] | None = None
             async with handle.lock:
@@ -3016,21 +3199,37 @@ class LiveWorkerPool:
 
                 ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
                 idle_expires_at = None if handle.keep_open else (datetime.now(timezone.utc) + timedelta(seconds=ttl))
-                next_state = "failed" if (result.outcome == "failed" and not result.interrupted) else "idle"
+                auth_offline = bool(auth_failure is not None and result.outcome == "failed" and not result.interrupted)
+                if auth_offline:
+                    next_state = "released"
+                else:
+                    next_state = "failed" if (result.outcome == "failed" and not result.interrupted) else "idle"
                 handle.state = next_state
                 handle.last_idle_at = self._clock()
                 handle.append_event(
-                    "error" if next_state == "failed" else "done",
+                    "error" if (next_state == "failed" or auth_offline) else "done",
                     summary[:500],
-                    {"stage": "turn_finished", "outcome": result.outcome, "interrupted": result.interrupted, "state": next_state},
+                    {
+                        "stage": "turn_finished",
+                        "outcome": result.outcome,
+                        "interrupted": result.interrupted,
+                        "state": next_state,
+                        **({"auth_offline": True, "failure_cause": auth_failure.cause.value} if auth_offline else {}),
+                    },
                 )
                 self._publish_delta(
                     task_id=delta_task_id,
                     dispatch_id=handle.dispatch_id,
                     seat_key=handle.seat_key,
-                    kind="error" if next_state == "failed" else "done",
+                    kind="error" if (next_state == "failed" or auth_offline) else "done",
                     text=summary[:500],
-                    meta={"stage": "turn_finished", "outcome": result.outcome, "interrupted": result.interrupted, "state": next_state},
+                    meta={
+                        "stage": "turn_finished",
+                        "outcome": result.outcome,
+                        "interrupted": result.interrupted,
+                        "state": next_state,
+                        **({"auth_offline": True, "failure_cause": auth_failure.cause.value} if auth_offline else {}),
+                    },
                 )
                 updated_row = await db_live_workers.update_dispatch(
                     handle.dispatch_id,
@@ -3038,7 +3237,7 @@ class LiveWorkerPool:
                         **telemetry_updates,
                         "state": next_state,
                         "idle_expires_at": idle_expires_at if next_state == "idle" else None,
-                        "ended_at": datetime.now(timezone.utc) if next_state == "failed" else None,
+                        "ended_at": datetime.now(timezone.utc) if (next_state in ("failed", "released")) else None,
                     },
                 )
                 if updated_row is not None:
@@ -3079,7 +3278,24 @@ class LiveWorkerPool:
             if handle.task_id is not None and handle.dispatch_kind == "task":
                 from ..db import activity as db_activity
 
-                if next_state == "failed":
+                if auth_offline:
+                    err_text = (result.error or result.summary or "account/auth unavailable").strip()
+                    first_err = err_text.splitlines()[0][:350]
+                    await self._record_task_activity(
+                        handle.task_id,
+                        worker=f"@{handle.seat_key}",
+                        kind="error",
+                        category=db_activity.ActivityCategory.STEP_FAILED,
+                        summary=f"Worker @{handle.seat_key} taken offline (auth unavailable): {first_err}"[:500],
+                        detail=err_text if len(err_text) > 350 else None,
+                        metadata={
+                            "dispatch_id": handle.dispatch_id,
+                            "seat_key": handle.seat_key,
+                            "auth_offline": True,
+                            "failure_cause": auth_failure.cause.value if auth_failure is not None else "login",
+                        },
+                    )
+                elif next_state == "failed":
                     err_text = (result.error or result.summary or "worker turn failed").strip()
                     first_err = err_text.splitlines()[0][:350]
                     await self._record_task_activity(
@@ -3104,7 +3320,24 @@ class LiveWorkerPool:
                         metadata={"dispatch_id": handle.dispatch_id, "seat_key": handle.seat_key},
                     )
 
-            if next_state == "failed":
+            if auth_offline:
+                if handle.task_id is not None and handle.dispatch_kind == "task":
+                    prof_name = getattr(getattr(handle.launch_settings, "profile", None), "id", None) or (
+                        handle.session_spec.profile_id if handle.session_spec else "default"
+                    )
+                    err_snippet = (result.error or result.summary or "auth unavailable").strip().replace("\n", " ")[:200]
+                    self._schedule_operator_lead_wake(
+                        handle.task_id,
+                        (
+                            f"seat @{handle.seat_key} (profile {prof_name}) was taken offline because its account/auth "
+                            f"is unavailable ({err_snippet}). Do NOT retry this profile; dispatch a replacement worker "
+                            f"on a healthy available profile or proceed with the remaining healthy seats."
+                        ),
+                        immediate=True,
+                        reason="worker_auth_offline",
+                    )
+                await self._release_handle(handle.dispatch_id, persist=False)
+            elif next_state == "failed":
                 if handle.task_id is not None and handle.dispatch_kind == "task":
                     self._schedule_operator_lead_wake(
                         handle.task_id,

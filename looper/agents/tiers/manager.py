@@ -260,6 +260,10 @@ When coordinating an execution task, prefer direct duplex Live Workers (`looper_
 - **Never poll or schedule inside a turn**: never call runtime-internal `schedule`, timer, or
   shell `sleep` tools to wait for workers or external state (they block the task session lock,
   hide progress from the user, and are lost on restart).
+- **Account/auth unavailable workers**: if a worker goes offline with `worker_auth_offline`
+  (account `signed_out`, missing credentials, or exhausted rate limit with no automatic backup),
+  do **not** retry that broken profile—either dispatch a replacement worker on a healthy available
+  profile or proceed with the remaining healthy seats and report the unavailable profile clearly.
 - Optional `@reviewer` seats act as read-only Peer Critics inside the room (not exit gatekeepers).
   Call `looper_task_finish` once `consensus.ready` is true (all working seats idle and no unresolved
   room concerns), or pass `override_consensus=true` after explicitly settling a disagreement.
