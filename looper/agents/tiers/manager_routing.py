@@ -1516,8 +1516,12 @@ def _can_evict_idle_acp(resident: Any) -> bool:
         return (
             resident.started
             and resident._done is None
+            and not resident._readying
             and resident._prompt_id is None
             and not resident._prompt_ids
+            and not resident._pending
+            and resident._interrupting is None
+            and not resident._write_lock.locked()
         )
     if isinstance(resident, AcpGrok):
         return (

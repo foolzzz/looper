@@ -403,12 +403,25 @@ def test_refuses_evicting_busy_acp_session_and_non_acp_refusal(fleet):
         assert acp.started
         acp._end_process.assert_not_awaited()
 
-        # In-flight prompt_id also blocks eviction.
+        # In-flight prompt_id, setup readying, and pending RPC requests also block eviction.
         acp._done = None
         acp._prompt_id = 7
         assert await agent._router._stop_idle(s) is False
         assert acp.started
         acp._end_process.assert_not_awaited()
+
+        acp._prompt_id = None
+        acp._readying = True
+        assert await agent._router._stop_idle(s) is False
+        assert acp.started
+        acp._end_process.assert_not_awaited()
+
+        acp._readying = False
+        acp._pending[9] = asyncio.get_running_loop().create_future()
+        assert await agent._router._stop_idle(s) is False
+        assert acp.started
+        acp._end_process.assert_not_awaited()
+        acp._pending.clear()
 
         # Non-ACP resident returning False from try_stop_if_idle is still retained.
         non_acp = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-keep"))
