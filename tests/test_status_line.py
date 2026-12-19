@@ -272,14 +272,75 @@ def test_a_phase_after_the_answer_is_ignored_and_state_is_bounded() -> None:
     ({"text": "thinking", "delta": False, "phase": True, "activity": "thinking"}, StatusKind.PHASE),
     ({"text": "任务已分解为 3 个步骤，开始执行..."}, StatusKind.PROGRESS),
     ({"text": "进度更新: 1/3 完成", "delta": False, "phase": False}, StatusKind.PROGRESS),
+    ({"kind": "thinking_delta", "text": "Checking files"}, StatusKind.THINKING),
+    ({"thinking_delta": "Inspecting stack trace"}, StatusKind.THINKING),
+    ({"kind": "tool_start", "tool": "Read"}, StatusKind.TOOL_START),
+    ({"tool_start": {"tool_use_id": "tu-1", "name": "Bash", "label": "Running tests"}}, StatusKind.TOOL_START),
+    ({"text": "已并入当前回复", "phase": True, "merged_ack": True}, StatusKind.IGNORED),
+    ({"text": "已并入当前回复", "phase": False, "merged_ack": True, "steer": "merged"}, StatusKind.IGNORED),
     ({"text": "tok", "delta": True}, StatusKind.IGNORED),
     ({"text": "tok", "delta": True, "phase": True}, StatusKind.IGNORED),
+    ({"thinking_delta": ""}, StatusKind.IGNORED),
     ({"text": ""}, StatusKind.IGNORED),
     ({"text": "  \n"}, StatusKind.IGNORED),
     ({}, StatusKind.IGNORED),
 ])
 def test_status_kinds(payload: dict[str, Any], kind: StatusKind) -> None:
     assert status_kind(payload) is kind
+
+
+def test_phase_labels_for_tool_start_thinking_and_merged_ack() -> None:
+    assert phase_label({"kind": "tool_start", "tool": "Read"}) == ("🔧 读文件 (Read)", True)
+    assert phase_label({"tool_start": {"tool_use_id": "t1", "name": "looper_tasks", "label": "正在使用工具: looper_tasks"}}) == (
+        "🔧 looper_tasks", True
+    )
+    assert phase_label({"tool_start": {"tool_use_id": "t2", "name": "looper_gates", "label": "Inspecting gates"}}) == (
+        "🔧 Inspecting gates", True
+    )
+    assert phase_label({"kind": "thinking_delta", "text": "Check   logs\nnow"}) == ("思考中：Check logs now", False)
+    assert phase_label({"thinking_delta": "x" * 60}) == (f"思考中：…{'x' * 35}", False)
+    assert phase_label({"kind": "thinking_delta"}) == ("思考中", False)
+    assert phase_label({"text": "已并入当前回复", "phase": False, "merged_ack": True}) is None
+
+
+def test_merged_ack_never_opens_status_bubble() -> None:
+    chat = _Chat()
+
+    async def main() -> StatusLines:
+        lines = _lines(chat)
+        await lines.update("merged-1", "oc_1", {"text": "已并入当前回复", "phase": False, "merged_ack": True, "steer": "merged"})
+        await lines.update("merged-2", "oc_1", {"text": "已并入当前回复", "phase": True, "merged_ack": True})
+        return lines
+
+    lines = asyncio.run(main())
+    assert chat.sent == [] and chat.edits == []
+    assert lines.tracked() == 0
+
+
+def test_status_lines_min_edit_interval_and_unlimited_max_edits() -> None:
+    chat = _Chat()
+    now = 0.0
+
+    async def main() -> None:
+        nonlocal now
+        lines = _lines(chat, clock=lambda: now, min_edit_interval=1.0, max_edits=None)
+        await lines.update("tg-1", "1001", {"thinking_delta": "Starting analysis"})
+        for second in range(1, 30):
+            now = float(second)
+            if second % 2 == 0:
+                await lines.update("tg-1", "1001", {"tool_start": {"tool_use_id": f"tu-{second}", "name": "Read"}})
+            else:
+                await lines.update("tg-1", "1001", {"thinking_delta": f"Step {second} reasoning"})
+        await lines.finish("tg-1")
+
+    asyncio.run(main())
+    assert len(chat.sent) == 1
+    assert chat.sent[0].startswith("⏳ 处理中：思考中：Starting analysis")
+    # 29 progress edits (exceeding Lark's 18-edit cap) + 1 closing edit, never capped to "仍在处理"
+    assert len(chat.edits) == 30
+    assert all("仍在处理" not in text for text in chat.edits)
+    assert any("🔧 读文件 (Read)" in text for text in chat.edits)
+    assert chat.edits[-1].startswith("✅ 完成 · 用时 29s · 工具 14 次")
 
 
 # --- Lark, end to end through the stand-in lark-cli ---
@@ -647,7 +708,7 @@ def test_telegram_reacts_with_eyes_to_an_admitted_direct_message(caplog: pytest.
         adapter._bus = bus
         await adapter._on_message(_tg_message(7), None)
         await adapter._on_message(_tg_message(8), None)  # not on the list
-        await adapter._on_message(_tg_message(7, chat_type="group"), None)  # answered, not acknowledged
+        await adapter._on_message(_tg_message(7, chat_type="group"), None)  # answered and acknowledged in groups too
         await adapter._cmd_status(_tg_message(7), None)
         await adapter._on_message(_tg_message(7), None)
         await _settled(adapter)
@@ -657,12 +718,12 @@ def test_telegram_reacts_with_eyes_to_an_admitted_direct_message(caplog: pytest.
 
     bot = _Bot()
     assert asyncio.run(main(bot)) == ["build it", "build it", "当前任务进度怎么样？", "build it"]
-    assert bot.calls == [("react", {"chat_id": 7, "message_id": 55, "reaction": "👀"})] * 3
+    assert bot.calls == [("react", {"chat_id": 7, "message_id": 55, "reaction": "👀"})] * 4
 
     failing = _Bot(fail_reaction=True)
     with caplog.at_level(logging.WARNING):
         assert len(asyncio.run(main(failing))) == 4
-    assert len(failing.calls) == 3  # one call per message, none retried, nothing sent
+    assert len(failing.calls) == 4  # one call per message, none retried, nothing sent
     (line,) = [r.getMessage() for r in caplog.records if "could not react" in r.getMessage()]
     assert line.startswith("channel-telegram: could not react to a message") and "unavailable" in line
 

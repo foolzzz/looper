@@ -64,6 +64,15 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSSupportsLiveActivities: true
         UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UIBackgroundModes:
           - remote-notification
         NSCameraUsageDescription: "Scan the pairing QR code displayed in your Looper desktop Dashboard under Settings -> Devices."
@@ -89,7 +98,7 @@ targets:
       properties:
         aps-environment: development
         keychain-access-groups:
-          - $(AppIdentifierPrefix)dev.looper.ios
+          - $(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)
 
   LooperShareExtension:
     type: app-extension

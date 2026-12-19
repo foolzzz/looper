@@ -119,14 +119,17 @@ class LarkTransport(Protocol):
 # All protocol writes require explicit wrappers. Forward only reviewed reads/receive state, so a newly added
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
 # The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
-LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
+LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({
+    'send_card', 'reply_card', 'update_card',
+    'create_streaming_card', 'stream_card_element_content', 'close_streaming_card',
+})
 LARK_FILE_WRITE_METHODS: frozenset[str] = frozenset({'upload_file', 'send_file'})
 LARK_WRITE_METHODS: frozenset[str] = (
     frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS | LARK_FILE_WRITE_METHODS
 )
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
-                                 'chat_mode', 'user_chat_id'})  # card authorization checks whether the source chat is direct
+                                 'chat_mode', 'user_chat_id', 'cardkit_supported'})  # card authorization checks whether the source chat is direct
 
 
 def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list[dict[str, Any]] | None:
@@ -1015,6 +1018,36 @@ class GatedLarkTransport:
         if not self._enabled():
             return await self.inner.update_card(message_id, card)
         await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
+
+    async def create_streaming_card(self, card_json: dict[str, Any]) -> str:
+        await self._wait_for_startup("create_streaming_card")
+        if not self._enabled():
+            return await self.inner.create_streaming_card(card_json)
+        return await self.gateway.write("send", lambda: self.inner.create_streaming_card(card_json), keyed=False)
+
+    async def stream_card_element_content(
+        self, card_id: str, element_id: str, content: str, sequence: int,
+    ) -> None:
+        await self._wait_for_startup("stream_card_element_content")
+        if not self._enabled():
+            return await self.inner.stream_card_element_content(card_id, element_id, content, sequence)
+        await self.gateway.write(
+            "edit",
+            lambda: self.inner.stream_card_element_content(card_id, element_id, content, sequence),
+            keyed=True,
+        )
+
+    async def close_streaming_card(
+        self, card_id: str, settings_json: dict[str, Any], sequence: int,
+    ) -> None:
+        await self._wait_for_startup("close_streaming_card")
+        if not self._enabled():
+            return await self.inner.close_streaming_card(card_id, settings_json, sequence)
+        await self.gateway.write(
+            "edit",
+            lambda: self.inner.close_streaming_card(card_id, settings_json, sequence),
+            keyed=True,
+        )
 
     async def react(self, message_id: str) -> None:
         await self._wait_for_startup("react")

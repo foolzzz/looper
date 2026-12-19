@@ -90,6 +90,23 @@ class BotTransport:
     async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
         await self._api.update_card(message_id, card)
 
+    @property
+    def cardkit_supported(self) -> bool:
+        return self._api.cardkit_supported
+
+    async def create_streaming_card(self, card_json: dict[str, Any]) -> str:
+        return await self._api.create_streaming_card(card_json)
+
+    async def stream_card_element_content(
+        self, card_id: str, element_id: str, content: str, sequence: int,
+    ) -> None:
+        await self._api.stream_card_element_content(card_id, element_id, content, sequence)
+
+    async def close_streaming_card(
+        self, card_id: str, settings_json: dict[str, Any], sequence: int,
+    ) -> None:
+        await self._api.close_streaming_card(card_id, settings_json, sequence)
+
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None:
         await self._api.download(message_id, ref.key, ref.kind.value, part, max_bytes=max_bytes)
 
@@ -198,7 +215,8 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                  channel_id: str | None = None, manager_id: str = "manager",
                  manager_running: Callable[[str], bool] | None = None,
                  resolve_chat: ChatResolver | None = None,
-                 stop_chat: Callable[..., Awaitable[Any]] | None = None) -> LarkChannelAdapter:
+                 stop_chat: Callable[..., Awaitable[Any]] | None = None,
+                 single_card_streaming: bool | None = None) -> LarkChannelAdapter:
     """Build a bot-token channel with its app, sender policy and event identity."""
     from ...db.chat_admissions import AdmissionSenderPolicy, AdmitMode
     from ..operator_identity import is_operator_sender
@@ -260,13 +278,18 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                 adapter._remember_user_chat(raw_sender, raw_chat)
         return True
 
-    config = stored_config(config)
+    raw_streaming = single_card_streaming
+    if raw_streaming is None and "single_card_streaming" in config:
+        raw_streaming = bool(config["single_card_streaming"])
+    clean_config = {k: v for k, v in config.items() if k != "single_card_streaming"}
+    config = stored_config(clean_config)
     transport = BotTransport(config["app_id"], app_secret, base_url=base_url or BASE_URLS[config["domain"]],
                              admit=admit, prefilter=prefilter)
     adapter = LarkChannelAdapter(channel_type="lark_bot", transport=transport, runtime_root=runtime_root,
                               allowlist=allowlist, on_rejected=on_rejected, bot_open_id=bot_open_id, bot_app_id=config["app_id"], backoff=True,
                               channel_id=channel_id, manager_id=manager_id, manager_running=manager_running,
-                              resolve_chat=resolve_chat, stop_chat=stop_chat)
+                              resolve_chat=resolve_chat, stop_chat=stop_chat,
+                              single_card_streaming=(True if raw_streaming is None else bool(raw_streaming)))
 
     async def card_response(event: dict[str, Any]) -> dict[str, Any] | None:
         response = await adapter._card_action(event)

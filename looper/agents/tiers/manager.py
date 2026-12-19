@@ -687,9 +687,12 @@ def is_stop_command(text: str) -> bool:
     return text.strip().lower() == STOP_COMMAND
 
 
+_INSTANT_ACK_CHANNELS = frozenset({"web", "lark", "lark_bot", "telegram"})
+
+
 def _is_instant_ack_eligible(text: str, envelope: MessageEnvelope) -> bool:
-    """True for ordinary Web/dashboard operator chat messages eligible for immediate T+0ms turn.started + thinking ack."""
-    if _message_origin(envelope)["channel"] != "web":
+    """True for ordinary Web/Lark/Telegram chat messages eligible for immediate T+0ms thinking ack."""
+    if _message_origin(envelope)["channel"] not in _INSTANT_ACK_CHANNELS:
         return False
     channel_context = envelope.payload.get("channel_context")
     if isinstance(channel_context, Mapping) and bool(channel_context.get("client")):
@@ -1935,6 +1938,12 @@ class ManagerAgent:
                     continue
                 if session is RouteOutcome.HELD:
                     continue
+                if (
+                    session is None
+                    and envelope.message_type is MessageType.USER_MESSAGE
+                    and mid_turn_input.is_im_steer_channel(envelope)
+                ):
+                    session = self._sessions[MAIN_SESSION]
                 if session is not None:
                     merged = (await lanes.route_arrival(self, session, envelope) if lanes_settings.enabled()
                               else await self._mid_turn.merge(session, envelope))
@@ -6023,14 +6032,20 @@ class ManagerAgent:
         activity: str | None = None,
         tool: str | None = None,
         steer: str | None = None,
+        merged_ack: bool = False,
     ) -> None:
         """A status of the turn answering ``original``: streamed text (``delta``), or a phase (``phase``) with what
         it is (``activity``: ``thinking`` or ``tool``, with the ``tool``'s name). ``steer``: what became of a
-        per-message steer (``merged`` or ``queued``)."""
+        per-message steer (``merged`` or ``queued``). ``merged_ack``: marks a merged-input acknowledgement so
+        non-web channels do not open an unclosed status bubble."""
         if self._delegated_handoff(original) is not None:
             return
         assert self._bus is not None
-        extra = {key: value for key, value in (("activity", activity), ("tool", tool), ("steer", steer)) if value}
+        extra: dict[str, Any] = {
+            key: value for key, value in (("activity", activity), ("tool", tool), ("steer", steer)) if value
+        }
+        if merged_ack:
+            extra["merged_ack"] = True
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=original.source,

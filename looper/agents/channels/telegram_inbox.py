@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from .sqlite_inbox import SQLiteInbox, serialized
 
 PROCESSED_KEPT = 20_000
+_PERSISTED_CACHE_MAX = 4_096
 
 
 class TelegramInbox(SQLiteInbox, asyncio.Queue):
@@ -21,6 +24,26 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
     updates acknowledged by polling before their handler started. A clean polling
     stop also saves the boundary after which offline messages bypass the age cap.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._persisted_lock = threading.Lock()
+        self._persisted_ids: OrderedDict[int, None] = OrderedDict()
+
+    def _remember_persisted(self, *update_ids: int) -> None:
+        if not update_ids:
+            return
+        with self._persisted_lock:
+            for uid in update_ids:
+                self._persisted_ids[uid] = None
+                self._persisted_ids.move_to_end(uid)
+            while len(self._persisted_ids) > _PERSISTED_CACHE_MAX:
+                self._persisted_ids.popitem(last=False)
+
+    def is_persisted(self, update_id: int) -> bool:
+        """Whether ``update_id`` is already known to be durably persisted in SQLite."""
+        with self._persisted_lock:
+            return update_id in self._persisted_ids
 
     def _open(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,15 +95,29 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
         return row[0] if row else None
 
     @serialized
+    def inspect_update(self, update_id: int) -> tuple[bool, float | None]:
+        """Return ``(processed, age_at_stop)`` in a single SQLite lookup."""
+        row = self._db.execute(
+            "SELECT processed, age_at_stop FROM updates WHERE update_id = ?", (update_id,)
+        ).fetchone()
+        if row is None:
+            return False, None
+        return bool(row[0]), row[1]
+
+    @serialized
     def polling_received(self, updates: list[dict[str, Any]]) -> None:
         """Commit the response before PTB sees it; retire the old boundary after the last page."""
+        persisted_ids: list[int] = []
         with self._db:
             for update in updates:
-                self._save(update["update_id"], json.dumps(update))
+                uid = int(update["update_id"])
+                self._save(uid, json.dumps(update))
+                persisted_ids.append(uid)
             # PTB requests the default maximum of 100. A full page can leave old
             # updates at Telegram; a shutdown's final getUpdates must keep its stop.
             if len(updates) < 100 and not self._stopping:
                 self._db.execute("DELETE FROM polling")
+        self._remember_persisted(*persisted_ids)
 
     @serialized
     def polling_stopped(self, stopped_at: int) -> None:
@@ -92,13 +129,20 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
     async def put(self, update: Any) -> None:
         # Application's private stop sentinel is not a Telegram update.
         if hasattr(update, "update_id"):
-            await self._put_update(update.update_id, update.to_json())
+            uid = int(update.update_id)
+            # PollingRequest already persisted polled updates; skip the redundant second write.
+            if not self.is_persisted(uid):
+                await self._put_update(uid, update.to_json())
         await super().put(update)
 
     @serialized
     def _put_update(self, update_id: int, payload: str) -> None:
+        if self._db.execute("SELECT 1 FROM updates WHERE update_id = ?", (update_id,)).fetchone() is not None:
+            self._remember_persisted(update_id)
+            return
         with self._db:
             self._save(update_id, payload)
+        self._remember_persisted(update_id)
 
     @serialized
     def processed(self, update_id: int) -> bool:
@@ -115,6 +159,7 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
                 "DELETE FROM updates WHERE processed = 1 AND update_id <= ("
                 "SELECT update_id FROM updates WHERE processed = 1 ORDER BY update_id DESC LIMIT 1 OFFSET ?)",
                 (PROCESSED_KEPT,))
+        self._remember_persisted(update_id)
 
     async def replay(self, bot: Any) -> None:
         from telegram import Update
@@ -124,4 +169,6 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
 
     @serialized
     def _pending(self) -> list[tuple[str]]:
-        return self._db.execute("SELECT payload FROM updates WHERE processed = 0 ORDER BY update_id").fetchall()
+        rows = self._db.execute("SELECT update_id, payload FROM updates WHERE processed = 0 ORDER BY update_id").fetchall()
+        self._remember_persisted(*(int(uid) for uid, _ in rows))
+        return [(payload,) for _, payload in rows]
