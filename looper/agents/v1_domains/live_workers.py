@@ -59,6 +59,7 @@ _WORKER_FIELDS: dict[str, Any] = {
     "first_pass_approved": _NULL_BOOL,
 }
 _WORKER = _object(_WORKER_FIELDS, list(_WORKER_FIELDS))
+_WORKER_DETAIL = _object({**_WORKER_FIELDS, "system_prompt": _NULL_STR}, [*_WORKER_FIELDS, "system_prompt"])
 _STARTED_WORKER = _object({**_WORKER_FIELDS, "reused": _BOOL}, [*_WORKER_FIELDS, "reused"])
 
 _EVENT = _object({
@@ -145,7 +146,7 @@ _LIST_RES = _object(
 
 _READ_RES = _object(
     {
-        "worker": _WORKER,
+        "worker": _WORKER_DETAIL,
         "events": _array(_EVENT),
         "room_messages": _array(_ROOM_MESSAGE),
     },
@@ -212,7 +213,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/live_workers/read",
         "Read one live worker's recent events and room messages.",
-        "Read one live worker's recent events and room messages. Reads from the in-memory ring buffer and task room.",
+        "Read one live worker's recent events and room messages. Includes the worker's startup system prompt, in-memory ring buffer, and task room.",
         _object(
             {
                 "dispatch_id": {"type": "string", "minLength": 1},

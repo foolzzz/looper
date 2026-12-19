@@ -531,4 +531,135 @@ describe("LiveWorkerPanel realtime SSE push", () => {
 
     hub.destroy();
   });
+
+  it("displays collapsible Startup System Prompt, copies without toggling, preserves it across SSE state patches, and handles missing prompt gracefully", async () => {
+    const promptText = [
+      "You are live seat `worker-a` (role=frontend, kind=work, workspace=worktree).",
+      "",
+      "## Role Charter",
+      "Own web/",
+    ].join("\n");
+    const workerSummary = makeWorker();
+    const workerDetail = makeWorker({ system_prompt: promptText });
+
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/live_workers/read")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            result: { worker: workerDetail, events: [], room_messages: [] },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 });
+    }));
+
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={workerSummary} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Collapsed by default with character/line badge
+    const toggle = host.querySelector<HTMLButtonElement>("[data-live-worker-system-prompt-toggle]");
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector("[data-live-worker-system-prompt-text]")).toBeNull();
+    expect(host.querySelector("[data-live-worker-system-prompt-badge]")?.textContent).toContain(
+      String(promptText.length),
+    );
+
+    // Click Copy while collapsed -> copies exact prompt and keeps collapsed
+    const copyBtn = host.querySelector<HTMLButtonElement>("[data-live-worker-system-prompt-copy]");
+    expect(copyBtn).not.toBeNull();
+    await act(async () => {
+      copyBtn?.click();
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith(promptText);
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(copyBtn?.textContent).toMatch(/已复制|Copied/);
+
+    // Expand -> shows exact verbatim monospace prompt
+    await act(async () => {
+      toggle?.click();
+    });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-live-worker-system-prompt-text]")?.textContent).toBe(promptText);
+
+    // Lightweight SSE live_worker.state without system_prompt MUST NOT clobber loaded prompt
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emitOpen();
+      es.emit("live_worker.state", {
+        type: "live_worker.state",
+        task_id: "task-1",
+        dispatch_id: "dw-1",
+        seat_key: "worker-a",
+        state: "idle",
+        worker: makeWorker({ state: "idle", turn_count: 3 }),
+        ts: "2026-12-18T09:05:00Z",
+      });
+    });
+    expect(host.querySelector('[data-live-worker-state="idle"]')).not.toBeNull();
+    expect(host.querySelector("[data-live-worker-system-prompt-text]")?.textContent).toBe(promptText);
+
+    hub.destroy();
+  });
+
+  it("shows a muted empty notice when system_prompt is null", async () => {
+    const workerSummary = makeWorker({ dispatch_id: "dw-legacy", seat_key: "legacy-w" });
+    const workerDetail = makeWorker({
+      dispatch_id: "dw-legacy",
+      seat_key: "legacy-w",
+      system_prompt: null,
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          status: "ok",
+          result: { worker: workerDetail, events: [], room_messages: [] },
+        }),
+        { status: 200 },
+      ),
+    ));
+
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+
+    await act(async () => {
+      root.render(<LiveWorkerPanel taskId="task-1" worker={workerSummary} hub={hub} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(host.querySelector("[data-live-worker-system-prompt-copy]")).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>("[data-live-worker-system-prompt-toggle]");
+    await act(async () => {
+      toggle?.click();
+    });
+    const emptyNotice = host.querySelector("[data-live-worker-system-prompt-empty]");
+    expect(emptyNotice).not.toBeNull();
+    expect(emptyNotice?.textContent).toMatch(/暂无启动 System Prompt 记录|No startup system prompt recorded/);
+
+    hub.destroy();
+  });
 });

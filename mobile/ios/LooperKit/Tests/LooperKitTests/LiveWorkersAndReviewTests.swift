@@ -140,7 +140,8 @@ struct LiveWorkersAndReviewTests {
                           "task_id": "task-42",
                           "seat_key": "backend@w1",
                           "state": "idle",
-                          "files_modified": ["looper/api/live_workers.py"]
+                          "files_modified": ["looper/api/live_workers.py"],
+                          "system_prompt": "You are live seat `backend@w1` (role=backend, kind=work, workspace=shared).\n"
                         },
                         "events": [
                           {"seq": 1, "kind": "tool", "text": "pytest tests/test_live_workers.py", "created_at": "2026-12-18T04:10:00Z"},
@@ -287,6 +288,7 @@ struct LiveWorkersAndReviewTests {
         #expect(listed.workers[0].turnCount == 3)
         #expect(listed.workers[0].cacheHitPercent == 84)
         #expect(listed.workers[0].ownedPaths == ["looper/api/live_workers.py"])
+        #expect(listed.workers[0].systemPrompt == nil)
 
         let read = try await client.readLiveWorker(dispatchId: "disp-w1", limit: 50)
         // Defensive decoding fills safe defaults for omitted fields.
@@ -294,6 +296,7 @@ struct LiveWorkersAndReviewTests {
         #expect(read.worker.state == "idle")
         #expect(read.worker.turnCount == 0)
         #expect(read.worker.cacheHitPercent == nil)
+        #expect(read.worker.systemPrompt == "You are live seat `backend@w1` (role=backend, kind=work, workspace=shared).\n")
         #expect(read.events.count == 2)
         #expect(read.events[1].text == "12 passed")
         #expect(read.roomMessages.count == 1)

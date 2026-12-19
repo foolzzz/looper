@@ -3520,6 +3520,7 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
     public let createdAt: String
     public let updatedAt: String
     public let endedAt: String?
+    public let systemPrompt: String?
 
     enum CodingKeys: String, CodingKey {
         case dispatchId = "dispatch_id"
@@ -3551,6 +3552,7 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case endedAt = "ended_at"
+        case systemPrompt = "system_prompt"
     }
 
     public var isReviewer: Bool {
@@ -3609,7 +3611,8 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
         idleExpiresAt: String? = nil,
         createdAt: String = "",
         updatedAt: String = "",
-        endedAt: String? = nil
+        endedAt: String? = nil,
+        systemPrompt: String? = nil
     ) {
         self.dispatchId = dispatchId
         self.taskId = taskId
@@ -3640,6 +3643,7 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.endedAt = endedAt
+        self.systemPrompt = systemPrompt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -3674,6 +3678,7 @@ public struct LiveWorkerSummary: Identifiable, Codable, Sendable, Equatable {
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
         self.endedAt = try container.decodeIfPresent(String.self, forKey: .endedAt)
+        self.systemPrompt = try container.decodeIfPresent(String.self, forKey: .systemPrompt)
     }
 }
 

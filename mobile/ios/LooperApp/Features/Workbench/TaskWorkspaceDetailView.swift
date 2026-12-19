@@ -2322,6 +2322,8 @@ private struct LiveWorkerDetailSheet: View {
     @State private var errorMessage: String?
     @State private var actionNotice: String?
     @State private var isMetadataExpanded = false
+    @State private var isSystemPromptExpanded = false
+    @State private var copiedSystemPrompt = false
     @State private var isLiveThinkingExpanded = false
     @State private var messageDraft = ""
     @FocusState private var isDraftFocused: Bool
@@ -2367,10 +2369,21 @@ private struct LiveWorkerDetailSheet: View {
                 idleExpiresAt: base.idleExpiresAt,
                 createdAt: base.createdAt,
                 updatedAt: liveState.ts.isEmpty ? base.updatedAt : liveState.ts,
-                endedAt: base.endedAt
+                endedAt: base.endedAt,
+                systemPrompt: workerDetail?.worker.systemPrompt ?? base.systemPrompt
             )
         }
         return base
+    }
+
+    private var startupSystemPrompt: String? {
+        if let loaded = workerDetail?.worker.systemPrompt, !loaded.isEmpty {
+            return loaded
+        }
+        if let current = worker.systemPrompt, !current.isEmpty {
+            return current
+        }
+        return nil
     }
 
     private var events: [LiveWorkerEvent] {
@@ -2558,6 +2571,90 @@ private struct LiveWorkerDetailSheet: View {
                                 )
                             }
                             .padding(.top, 8)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(12)
+                        .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        // Collapsible Startup System Prompt (collapsed by default)
+                        DisclosureGroup(isExpanded: $isSystemPromptExpanded) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if let prompt = startupSystemPrompt {
+                                    HStack(spacing: 8) {
+                                        Text(
+                                            store.tx(
+                                                "\(prompt.count.formatted()) 字符",
+                                                "\(prompt.count.formatted()) chars"
+                                            )
+                                        )
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button {
+                                            UIPasteboard.general.string = prompt
+                                            LooperHaptics.selection()
+                                            copiedSystemPrompt = true
+                                            Task {
+                                                try? await Task.sleep(for: .seconds(1.8))
+                                                copiedSystemPrompt = false
+                                            }
+                                        } label: {
+                                            Label(
+                                                copiedSystemPrompt
+                                                    ? store.tx("已复制", "Copied")
+                                                    : store.tx("复制", "Copy"),
+                                                systemImage: copiedSystemPrompt ? "checkmark" : "doc.on.doc"
+                                            )
+                                            .font(.caption2.weight(.semibold))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .tint(copiedSystemPrompt ? LooperTheme.success : LooperTheme.accent)
+                                    }
+
+                                    ScrollView {
+                                        Text(prompt)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .frame(maxHeight: 260)
+                                    .padding(10)
+                                    .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                } else if isLoading && workerDetail == nil {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                        Text(store.tx("正在加载启动 System Prompt…", "Loading startup system prompt…"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Text(store.tx("暂无启动 System Prompt 记录", "No startup system prompt recorded"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.top, 8)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text")
+                                    .foregroundStyle(LooperTheme.accent)
+                                Text(store.tx("启动 System Prompt", "Startup System Prompt"))
+                                if let prompt = startupSystemPrompt {
+                                    Spacer(minLength: 4)
+                                    Text(
+                                        store.tx(
+                                            "\(prompt.count.formatted()) 字符",
+                                            "\(prompt.count.formatted()) chars"
+                                        )
+                                    )
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)

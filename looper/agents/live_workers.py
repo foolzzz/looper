@@ -61,6 +61,8 @@ MAX_FAST_FIX_ROUNDS = 2
 COLD_WAKE_WINDOW_SECONDS = 300.0
 COLD_WAKE_MAX_PER_WINDOW = 3
 EVENT_RING_SIZE = 200
+MAX_SYSTEM_PROMPT_READ_BYTES = 256 * 1024
+_SYSTEM_PROMPT_TRUNCATION_MARKER = "\n\n[... truncated at 256 KB ...]"
 DELTA_COALESCE_SECONDS = 0.030
 DELTA_COALESCE_MAX_CHARS = 256
 _COALESCED_DELTA_KINDS = frozenset({"assistant", "thinking"})
@@ -729,6 +731,25 @@ def _is_existing_dir(path: str | Path) -> bool:
 def _ensure_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _read_prompt_file_bounded(path: Path) -> str | None:
+    """Read a persisted startup ``prompt.md`` file safely with a 256 KiB cap."""
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_SYSTEM_PROMPT_READ_BYTES + 1)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    truncated = len(raw) > MAX_SYSTEM_PROMPT_READ_BYTES
+    chunk = raw[:MAX_SYSTEM_PROMPT_READ_BYTES] if truncated else raw
+    text = chunk.decode("utf-8", errors="replace")
+    if not text:
+        return None
+    return f"{text}{_SYSTEM_PROMPT_TRUNCATION_MARKER}" if truncated else text
 
 
 def _remove_worktree_under(live_root: Path, base_repo: str, wt_path: str | Path) -> None:
@@ -1454,6 +1475,30 @@ class LiveWorkerPool:
             prompt_file.write_text(content, encoding="utf-8")
         return prompt_file
 
+    def _read_system_prompt_for_row(self, row: Mapping[str, Any]) -> str | None:
+        """Read the persisted startup ``prompt.md`` for a worker dispatch (sync; call via ``asyncio.to_thread``)."""
+        raw_task_id = row.get("task_id")
+        dispatch_id = str(row.get("id") or "")
+        try:
+            live_root = (self._runtime_root / ".local" / "live-workers").resolve()
+            if not live_root.is_dir():
+                return None
+            if raw_task_id is not None and str(raw_task_id).strip():
+                tid = str(raw_task_id)
+                if TASK_THREAD.fullmatch(tid) is None:
+                    return None
+                seat_key = validate_seat_key(str(row.get("seat_key") or ""))
+                target = (live_root / tid / _safe_slug(seat_key) / "prompt.md").resolve()
+            elif dispatch_id and TASK_THREAD.fullmatch(dispatch_id) is not None:
+                target = (live_root / "direct" / dispatch_id / "prompt.md").resolve()
+            else:
+                return None
+        except (OpError, OSError):
+            return None
+        if not target.is_relative_to(live_root):
+            return None
+        return _read_prompt_file_bounded(target)
+
     async def _has_cross_task_owned_path_conflict(
         self,
         *,
@@ -1957,6 +2002,11 @@ class LiveWorkerPool:
                 mode=RoomInput.PUSHED,
                 live_worker=True,
             )
+        resume_sid = (
+            str(existing["provider_session_id"])
+            if (existing is not None and existing.get("provider_session_id") and existing.get("prompt_signature") == sig)
+            else None
+        )
         prompt_file = await asyncio.to_thread(
             self._write_frozen_prompt,
             task_id=tid,
@@ -1966,12 +2016,8 @@ class LiveWorkerPool:
             role_charter=charter,
             owned_paths=(),
             worktree_mode="shared",
+            overwrite=not bool(resume_sid),
             dispatch_id=dispatch_id,
-        )
-        resume_sid = (
-            str(existing["provider_session_id"])
-            if (existing is not None and existing.get("provider_session_id") and existing.get("prompt_signature") == sig)
-            else None
         )
         session = await self._build_session(
             WorkerSessionSpec(
@@ -2362,7 +2408,7 @@ class LiveWorkerPool:
             role_charter=effective_charter,
             owned_paths=item["owned_paths"],
             worktree_mode=str(item["worktree_mode"]),
-            overwrite=fresh_session,
+            overwrite=fresh_session or not bool(resume_session_id),
             dispatch_id=dispatch_id,
             memory_markdown=memory_markdown,
             knowledge_section=proj_knowledge.prompt_section,
@@ -3176,8 +3222,11 @@ class LiveWorkerPool:
                         })
             except Exception:
                 logger.debug("could not read room messages for live worker %s", dispatch_id, exc_info=True)
+        system_prompt = await asyncio.to_thread(self._read_system_prompt_for_row, row)
+        worker_payload = serialize_worker(row)
+        worker_payload["system_prompt"] = system_prompt
         return {
-            "worker": serialize_worker(row),
+            "worker": worker_payload,
             "events": events,
             "room_messages": room_messages,
         }
