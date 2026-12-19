@@ -18,6 +18,35 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.94] - 2026-12-19
+
+### Fixed
+
+- **Work view employee header & legacy entry cleanup**:
+  - Exclude Live Worker `live-lw-*` LLM runs from legacy read-only `operator_chat/targets` and redirect `#work/task/<id>/agent/live-lw-<dispatch_id>` deep links directly into the interactive `LiveWorkerPanel`, removing the redundant dead `数字员工会话 | 执行者 | 执行者` tab row on employee-mode tasks.
+  - Display the owning Digital Employee's actual name as the unified coordinator pill in the Live Worker seat strip, merge per-seat consensus indicators onto seat pills, suppress redundant inline working-seat dropdown boxes and duplicate `role_key` badges, add an in-place `Trace` (`轨迹`) tab in Work, and remove leftover Planner copy from employee-mode task surfaces.
+
+- **Agy account-pool login status check**: check `_pooled_oauth_coverage("agy")` in `self_check.agy_login_check()` and `agy_login.login_view()` (matching `codex_login` and `grok_login`), and stop pooled Agy ACP runs from mutating the host-level `agy_login` singleton on auth errors so a failed/removed pooled account no longer leaves a permanent false-positive "Agy login signed out" banner while active pooled accounts are healthy.
+- **ACP resident JSON-string `rawInput` parsing**: parse JSON-object string `rawInput` payloads in `AcpResidentTurn._tool_call` into structured dicts so turn-binding matching receives accurate tool arguments.
+
+- Guard employee task activity broadcast in `start_ready_task` / `control_task` so observability errors can never block coordinator wake-ups.
+- Skip stale or replayed `live_worker_wake` envelopes in `ManagerAgent` when the owning task is already stopped, cancelled, completed, or failed.
+- Show employee-mode conversation history (`task-chat:<task_id>` + live `watchChat` updates), enable "Talk to this task", and display factual employee coordination status instead of `Pending` on Task Detail.
+
+- **Evict idle ACP Manager sessions under resident cap**: `SessionRouter._stop_idle()` now stops idle `AcpResidentSession`, `FallbackAcpResidentSession` (ACP mode), and `AcpGrok` routed Manager sessions when no turn or prompt is in flight (keeping the saved `session_id` for `session/load` resume), preventing permanent `resident_busy` deadlocks once ACP Manager sessions fill `max_resident`.
+
+- **Live Worker pooled Agy credential staging**: include `live-workers` in `account_pool.normalize_vault_root()` so live worker prompts under `.local/live-workers/<task_id>/<seat_key>/prompt.md` (and `direct/<dispatch_id>/prompt.md`) resolve `.local/accounts` at the top-level `runtime_root` instead of failing with `pooled Agy credential file is missing for slot unified` and marking pooled accounts signed out.
+
+- **Eliminate 85ms SSE read-endpoint self-triggering loop**: guard `AgentHTTPServer._on_v1_mutation` against read-only v1 operations whose `Operation.risk` is `None` (such as `attention.settings_get`, `cost_guard.get`, and `system.capability_settings` with `action="get"`), stopping the infinite `POST -> attention.changed SSE -> refetch` feedback storm.
+- **Fix multi-agent collaboration, reviewer approval wake, consensus accuracy, and `@lead` Task Room bridge**:
+  - Wake the Digital Employee coordinator when a reviewer seat approves (`looper_worker_done(verdict="approved")` and review turn completion) once no seats remain working, eliminating the deadlock when async review is enabled.
+  - Require actual work completion (`turn_count > 0` or `last_outcome == "succeeded"`) for work seats and explicit `review_verdict == "approved"` for review seats in `consensus_status`, preventing idle standby or `changes_requested` reviewers from falsely marking `consensus.ready = True`.
+  - Mirror `looper_worker_done` work summaries and review verdicts into Task Room (`room_messages`), expose `recent_room_messages` in `looper_worker_list`, route `looper_worker_send(..., kind="room", reply_to=..., resolved=...)` through `RoomService.post` as `@lead`, include pending room message previews in coordinator room wakes, and include live worker members in `RoomService.presence_changed` and `finish_consult`.
+- **Fix concurrent session turn-binding observation & active-turn eviction**: compare `ManagerOps._observe_turn` against the call's resolved session turn (`_session_turns[session_key]`) instead of the shared main `_turn`, and avoid evicting active `TurnState.ANSWERING` bindings in `ManagerOps.register()`.
+- **Preserve active `employee`-mode tasks across restarts and fix lifecycle edges**: keep active `coordinator_mode = 'employee'` tasks alive across `looper serve` restarts (excluding them from `TaskRouter.started_task_ids` and waking their Digital Employee coordinators after orphaned worker release), wake employee coordinators on `looper_task_instruct` and `edit_requirement`, normalize `schedule:` keys in `ManagerAgent.stop_coordinator_session`, guard `wake_coordinator` against ended tasks, and clean up live worker state/dirs in `delete_task`.
+
+- **Employee task start/stop `NameError`** (#2606): import `timezone` in `looper/agents/projects.py` so broadcasting employee task activity and recording task stop/cancel timestamps no longer raise `NameError: name 'timezone' is not defined` and block coordinator wakeup.
+
 ## [2.15.93] - 2026-12-19
 
 ### Fixed
