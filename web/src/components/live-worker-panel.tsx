@@ -3,10 +3,13 @@ import {
   AlertCircle,
   ArrowLeft,
   Brain,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   FileCode2,
+  FileText,
   Loader2,
   MessagesSquare,
   OctagonX,
@@ -25,6 +28,7 @@ import { PromoteSpecialistModal } from "@/components/promote-specialist-modal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  mergeLiveWorkerDetail,
   readLiveWorker,
   sendToLiveWorker,
   setLiveWorkerReview,
@@ -208,7 +212,7 @@ export function applyLiveWorkerState(
   payload: LiveWorkerStateEvent,
 ): LiveWorkerDetail {
   const next: LiveWorkerDetail = payload.worker && typeof payload.worker === "object"
-    ? { ...prev, ...payload.worker, spec: prev.spec }
+    ? mergeLiveWorkerDetail(prev, payload.worker)
     : { ...prev };
   if (typeof payload.state === "string" && payload.state) {
     next.state = payload.state as LiveWorkerState;
@@ -622,7 +626,7 @@ export function LiveWorkerPanel({
   const initialCached = readLiveWorkerCache(cacheKey);
   const [renderedKey, setRenderedKey] = useState(cacheKey);
   const [detail, setDetail] = useState<LiveWorkerDetail>(() =>
-    initialCached ? { ...initialCached.detail, ...worker, spec: initialCached.detail.spec } : worker,
+    initialCached ? mergeLiveWorkerDetail(initialCached.detail, worker) : worker,
   );
   const [events, setEvents] = useState<LiveWorkerEvent[]>(() => initialCached?.events ?? []);
   const [roomMessages, setRoomMessages] = useState<LiveWorkerRoomMessage[]>(() => initialCached?.roomMessages ?? []);
@@ -630,18 +634,23 @@ export function LiveWorkerPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [systemPromptOpen, setSystemPromptOpen] = useState(false);
+  const [systemPromptCopied, setSystemPromptCopied] = useState(false);
   const [draft, setDraft] = useState("");
   const [sendingMode, setSendingMode] = useState<"steer" | "interrupt" | null>(null);
   const [releasing, setReleasing] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   if (renderedKey !== cacheKey) {
     const cached = readLiveWorkerCache(cacheKey);
     setRenderedKey(cacheKey);
     setDetailsOpen(false);
-    setDetail(cached ? { ...cached.detail, ...worker, spec: cached.detail.spec } : worker);
+    setSystemPromptOpen(false);
+    setSystemPromptCopied(false);
+    setDetail(cached ? mergeLiveWorkerDetail(cached.detail, worker) : worker);
     setEvents(cached?.events ?? []);
     setRoomMessages(cached?.roomMessages ?? []);
     setLoading(!cached);
@@ -658,11 +667,17 @@ export function LiveWorkerPanel({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
-    setDetail((prev) => (prev.dispatch_id === worker.dispatch_id ? { ...prev, ...worker, spec: prev.spec } : worker));
+    setDetail((prev) =>
+      prev.dispatch_id === worker.dispatch_id ? mergeLiveWorkerDetail(prev, worker) : worker,
+    );
   }, [worker]);
 
   const fetchSnapshot = useCallback(
@@ -934,6 +949,39 @@ export function LiveWorkerPanel({
     detail.transport_mode === "duplex_chat"
       ? tx("双工 Chat", "Duplex Chat")
       : tx("逐轮回退", "Per-turn");
+
+  const systemPrompt = typeof detail.system_prompt === "string" ? detail.system_prompt : null;
+  const hasSystemPrompt = Boolean(systemPrompt && systemPrompt.length > 0);
+  const systemPromptChars = systemPrompt ? systemPrompt.length : 0;
+  const systemPromptLines = systemPrompt ? systemPrompt.replace(/\n$/, "").split(/\r?\n/).length : 0;
+
+  const handleCopySystemPrompt = useCallback(async () => {
+    if (!systemPrompt) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(systemPrompt);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = systemPrompt;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      if (!mountedRef.current) return;
+      setSystemPromptCopied(true);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setSystemPromptCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      // Clipboard unavailable or denied — fail quietly without disrupting drawer
+    }
+  }, [systemPrompt]);
 
   return (
     <section
@@ -1281,6 +1329,93 @@ export function LiveWorkerPanel({
             )}
           </p>
         )}
+
+        {/* Collapsible Startup System Prompt inspector — collapsed by default */}
+        <div
+          data-live-worker-system-prompt=""
+          className="overflow-hidden rounded-lg border border-border/70 bg-card/55"
+        >
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+            <button
+              type="button"
+              data-live-worker-system-prompt-toggle=""
+              aria-expanded={systemPromptOpen}
+              onClick={() => setSystemPromptOpen((prev) => !prev)}
+              className={cn(
+                "flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-xs font-medium text-foreground/90 transition-colors hover:bg-accent hover:text-foreground pointer-coarse:min-h-11",
+                FOCUS,
+              )}
+            >
+              {systemPromptOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              )}
+              <FileText className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span className="truncate">{tx("启动 System Prompt", "Startup System Prompt")}</span>
+              {hasSystemPrompt && (
+                <span
+                  data-live-worker-system-prompt-badge=""
+                  className="shrink-0 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-normal tabular-nums text-muted-foreground"
+                >
+                  {tx(
+                    `${systemPromptChars.toLocaleString("zh-CN")} 字符 · ${systemPromptLines.toLocaleString("zh-CN")} 行`,
+                    `${systemPromptChars.toLocaleString("en-US")} chars · ${systemPromptLines.toLocaleString("en-US")} lines`,
+                  )}
+                </span>
+              )}
+            </button>
+            {hasSystemPrompt && (
+              <button
+                type="button"
+                data-live-worker-system-prompt-copy=""
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleCopySystemPrompt();
+                }}
+                aria-label={tx("复制启动 System Prompt", "Copy startup system prompt")}
+                className={cn(
+                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 bg-background/80 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-3",
+                  FOCUS,
+                )}
+              >
+                {systemPromptCopied ? (
+                  <>
+                    <Check className="h-3 w-3 text-success" aria-hidden="true" />
+                    <span className="text-success">{tx("已复制", "Copied")}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    <span>{tx("复制", "Copy")}</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+          {systemPromptOpen && (
+            hasSystemPrompt ? (
+              <pre
+                data-live-worker-system-prompt-text=""
+                className="max-h-80 overflow-auto whitespace-pre-wrap break-words border-t border-border/60 bg-background/85 p-3 font-mono text-xs leading-relaxed text-foreground/90"
+              >
+                {systemPrompt}
+              </pre>
+            ) : loading && detail.system_prompt === undefined ? (
+              <div className="flex items-center gap-1.5 border-t border-border/60 px-3 py-2.5 text-xs text-muted-foreground">
+                <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                <span>{tx("正在加载启动 System Prompt…", "Loading startup system prompt…")}</span>
+              </div>
+            ) : (
+              <div
+                data-live-worker-system-prompt-empty=""
+                className="border-t border-border/60 px-3 py-2.5 text-xs text-muted-foreground"
+              >
+                {tx("暂无启动 System Prompt 记录", "No startup system prompt recorded")}
+              </div>
+            )
+          )}
+        </div>
 
         {detail.files_modified.length > 0 && (
           <div data-live-worker-files="" className="space-y-1">

@@ -71,6 +71,24 @@ export interface LiveWorkerSummary {
 
 export interface LiveWorkerDetail extends LiveWorkerSummary {
   spec?: string;
+  system_prompt?: string | null;
+}
+
+/**
+ * Merge a lightweight summary or SSE state patch into an existing ``LiveWorkerDetail``
+ * without clobbering detail-only fields (``spec``, ``system_prompt``) when omitted.
+ */
+export function mergeLiveWorkerDetail(
+  prev: LiveWorkerDetail,
+  patch: Partial<LiveWorkerDetail>,
+): LiveWorkerDetail {
+  return {
+    ...prev,
+    ...patch,
+    spec: patch.spec !== undefined ? patch.spec : prev.spec,
+    system_prompt:
+      patch.system_prompt !== undefined ? patch.system_prompt : prev.system_prompt,
+  };
 }
 
 export interface LiveWorkerEvent {
@@ -281,8 +299,20 @@ export async function readLiveWorker(
         { signal: options?.signal },
       ),
     );
+    const rawWorker = res.worker;
+    const normalizedWorker: LiveWorkerDetail = {
+      ...rawWorker,
+      ...(rawWorker && "system_prompt" in rawWorker
+        ? {
+            system_prompt:
+              typeof rawWorker.system_prompt === "string"
+                ? rawWorker.system_prompt
+                : null,
+          }
+        : {}),
+    };
     return {
-      worker: res.worker,
+      worker: normalizedWorker,
       events: Array.isArray(res.events) ? res.events : [],
       room_messages: Array.isArray(res.room_messages) ? res.room_messages : [],
     };
