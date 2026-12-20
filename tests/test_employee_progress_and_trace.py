@@ -320,8 +320,12 @@ def test_employee_runs_costs_and_run_tree_include_coordinator_and_live_workers(t
         assert nodes[coord_id]["kind"] == "coordinator"
         assert nodes[lw_work_id]["kind"] == "worker"
         assert nodes[lw_work_id]["reason"] == "backend@work"
+        assert nodes[lw_work_id]["seat"] == "backend@work"
+        assert nodes[lw_work_id]["agent_id"] == "live-lw-aaa111222333"
         assert nodes[lw_rev_id]["kind"] == "reviewer"
         assert nodes[lw_rev_id]["reason"] == "reviewer@review"
+        assert nodes[lw_rev_id]["seat"] == "reviewer@review"
+        assert nodes[lw_rev_id]["agent_id"] == "live-lw-bbb111222333"
         assert nodes[child_id]["spawner"] == {"role": "worker", "seat": "backend@work"}
         tree_total = sum(
             Decimal(str(v))
