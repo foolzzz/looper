@@ -1876,6 +1876,15 @@ class Scheduler:
                     from . import projects as projects_mod
                     lw = self._live_workers if self._live_workers is not None else projects_mod.current_live_workers()
                     if lw is not None:
+                        if hasattr(lw, "cancel_pending_wakes"):
+                            lw.cancel_pending_wakes(run["task_id"])
+                        if hasattr(lw, "stop_coordinator"):
+                            coord_key = str(timed_task.get("coordinator_session_key") or f"task:web:{run['task_id']}")
+                            manager_id = str(timed_task.get("manager_id") or "manager")
+                            try:
+                                await lw.stop_coordinator(manager_id, coord_key, via="schedule_timeout")
+                            except Exception:
+                                logger.warning("task %s: failed to stop coordinator on timeout", run["task_id"], exc_info=True)
                         try:
                             await lw.stop_workers(task_id=run["task_id"], action="release")
                         except Exception:

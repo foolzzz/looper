@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RoomMessage, RoomView } from "@/lib/api";
-import { filterMessages, mergeRoom, roomNote, roomRoles } from "@/lib/room";
+import { appendPushedRoomMessage, filterMessages, mergeRoom, roomNote, roomRoles } from "@/lib/room";
 
 const message = (id: number, extra: Partial<RoomMessage> = {}): RoomMessage => ({
   id, from: "backend_rd@s1", to: "all", kind: "info", body: `message ${id}`, at: "2026-10-17T08:00:00Z",
@@ -69,4 +69,26 @@ it.each([
   [{ sent: 0, received: 1, unanswered: 1 }, "✉ 1 · 1 unanswered"],
 ])("a step's room note for %j", (counts, note) => {
   expect(roomNote(counts)).toBe(note);
+});
+
+describe("appendPushedRoomMessage", () => {
+  it("propagates thread resolved_by from coordinator info rulings and decrements unanswered questions", () => {
+    const q1 = message(10, { kind: "question", thread_id: 10, answered: false, resolved_by: null });
+    const prev = room([q1], {
+      counts: { messages: 1, by_kind: { question: 1 }, questions: 1, unanswered: 1 },
+    });
+    const ruling = message(11, {
+      from: "planner",
+      to: "all",
+      kind: "info",
+      reply_to: 10,
+      thread_id: 10,
+      resolved_by: "coordinator",
+    });
+    const next = appendPushedRoomMessage(prev, ruling);
+    expect(next).not.toBeNull();
+    expect(next!.messages[0]).toMatchObject({ id: 10, answered: true, resolved_by: "coordinator" });
+    expect(next!.counts.unanswered).toBe(0);
+    expect(next!.counts.messages).toBe(2);
+  });
 });

@@ -565,6 +565,9 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
     from .tiers.task_manager import current_pool
     if manager_pool := current_pool():
         await manager_pool.forget(task_id)
+    if lw := current_live_workers():
+        with suppress(Exception):
+            await lw.on_task_ended(task_id, include_keep_open=True)
     # Read before the task's rows go: the steward finds the task's containers from these directories afterwards.
     container_roots = await task_containers.capture_roots(task_id, runtime_root)
     async with db_connection.transaction() as conn:
@@ -587,7 +590,7 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
         await db_tasks.delete_task(task_id, pool=conn)
     if lw := current_live_workers():
         with suppress(Exception):
-            await lw.on_task_ended(task_id)
+            await lw.on_task_ended(task_id, include_keep_open=True)
     task_containers.on_task_deleted(task_id, container_roots)  # queued for the steward; never waits for Docker
     if runtime_root is not None:
         from .acceptance_artifacts import remove_task as remove_evidence
@@ -1736,9 +1739,11 @@ async def _wake_employee_coordinator(
     if note:
         lines.append(note)
     lines.append(
-        "Coordination rule: after dispatching workers with looper_worker_start/send, summarize your action and end "
-        "this turn immediately (Looper wakes you automatically when workers finish or fail). Never call runtime "
-        "built-in schedule/timer/sleep tools inside a turn."
+        "Coordination rule: if you dispatch workers with looper_worker_start/send, summarize your action and end "
+        "this turn immediately (Looper wakes you automatically when workers finish or fail). If you handle this "
+        f"task directly without starting workers, or all workers have finished and no user input is required, call "
+        f"looper_task_finish(task_id='{task_id}', status='completed', summary=...) before ending this turn. Never "
+        "call runtime built-in schedule/timer/sleep tools inside a turn."
     )
     if req:
         lines.extend(["", req])

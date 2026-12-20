@@ -71,7 +71,7 @@ async def read(task_id: str, *, pool=None) -> dict[str, Any]:
                 SELECT 1 FROM tasks WHERE id = $1 AND coordinator_mode = 'employee'
             ) AS is_employee
         ), task_runs AS MATERIALIZED (
-            SELECT id, parent_record_id, status, created_at, finished_at,
+            SELECT id, agent_id, parent_record_id, status, created_at, finished_at,
                    cost_usd, failure_class, failure_cause, left(output_summary,300) AS output_summary,
                    CASE
                        WHEN COALESCE(run_kind, {run_kind_case('agent_id')}) = 'manager'
@@ -164,8 +164,15 @@ async def read(task_id: str, *, pool=None) -> dict[str, Any]:
         summary = result.get("summary")
         if not isinstance(summary, str):
             summary = row["output_summary"]
+        own_seat = row_metadata.get("seat")
+        if not own_seat:
+            own_step = row_metadata.get("step_key") or row_metadata.get("step_id")
+            if own_step and row["kind"] in ("worker", "reviewer"):
+                own_seat = f"{row['kind']}@{own_step}"
         nodes.append({
-            "id": row["id"], "kind": row["kind"] or "unknown", "parent_record_id": parent["id"] if parent else None,
+            "id": row["id"], "agent_id": row["agent_id"],
+            "seat": own_seat if isinstance(own_seat, str) and own_seat else None,
+            "kind": row["kind"] or "unknown", "parent_record_id": parent["id"] if parent else None,
             "spawner": {"role": role, "seat": seat},
             "reason": brief.get("goal") or row_metadata.get("seat") or row["kind"] or "unknown",
             "model": row["model"],

@@ -813,7 +813,10 @@ class ManagerOps:
         resolved_session = session_key or (self._binding_sessions.get(binding) if binding else None) or MAIN_SESSION
         self._observe_turn(name, binding, bound, enforced=enforced, session_key=resolved_session)
         turn = (
-            bound if enforced else (self._session_turns.get(resolved_session) or self._turn)
+            bound if enforced else (
+                self._session_turns.get(resolved_session)
+                or (self._turn if resolved_session == MAIN_SESSION else None)
+            )
         ) or Turn(channel=None, chat=None)
         if _audience(tool) is Audience.OPERATOR:
             # Only the turn the call is bound to, whatever the stop switch: no binding, or one Looper did not give, is

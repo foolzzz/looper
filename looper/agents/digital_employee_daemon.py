@@ -21,6 +21,7 @@ Zero model or provider identifiers appear here (RFC 0001).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -83,6 +84,7 @@ async def run_heartbeat_sweep(
     now: datetime | None = None,
     sla_hours: float = ledger_heartbeat.DEFAULT_SLA_HOURS,
     manager_ids: Sequence[str] | None = None,
+    seen_fingerprints: dict[str, frozenset[str]] | None = None,
     pool=None,
 ) -> dict[str, Any]:
     """Run deterministic, zero-LLM Work-Ledger SLA patrol for active Digital Employees.
@@ -130,6 +132,8 @@ async def run_heartbeat_sweep(
 
         total_checked += res.scanned_count
         if res.outcome is ledger_heartbeat.HeartbeatOutcome.HEARTBEAT_OK:
+            if seen_fingerprints is not None:
+                seen_fingerprints.pop(mgr_id, None)
             logger.debug(
                 "digital employee heartbeat ok: manager=%s checked=%d",
                 mgr_id,
@@ -147,6 +151,29 @@ async def run_heartbeat_sweep(
         escalated_dicts = [item.to_dict() for item in res.escalated]
         total_overdue += res.due_count
         all_escalated.extend(escalated_dicts)
+
+        fingerprint = frozenset(
+            str(d.get("item_id") or d.get("id") or d.get("title") or "")
+            for d in escalated_dicts
+        )
+        if seen_fingerprints is not None and seen_fingerprints.get(mgr_id) == fingerprint:
+            logger.debug(
+                "digital employee heartbeat unchanged escalation: manager=%s checked=%d overdue=%d",
+                mgr_id,
+                res.scanned_count,
+                res.due_count,
+            )
+            manager_summaries.append({
+                "manager_id": mgr_id,
+                "checked": res.scanned_count,
+                "overdue": res.due_count,
+                "outcome": "escalated",
+                "suppressed": True,
+                "run_id": None,
+            })
+            continue
+        if seen_fingerprints is not None:
+            seen_fingerprints[mgr_id] = fingerprint
 
         run_id: str | None = None
         try:
@@ -353,6 +380,7 @@ class DigitalEmployeeMaintenanceDaemon:
         self.sweep_timeout = float(sweep_timeout)
         self._last_heartbeat_mono: float | None = None
         self._last_tidy_mono: float | None = None
+        self._heartbeat_fingerprints: dict[str, frozenset[str]] = {}
 
     async def run_if_due(
         self,
@@ -372,11 +400,14 @@ class DigitalEmployeeMaintenanceDaemon:
             self._last_heartbeat_mono = now_mono
             try:
                 async with asyncio.timeout(self.sweep_timeout):
-                    result["heartbeat"] = await run_heartbeat_sweep(
-                        now=utc_now,
-                        sla_hours=self.sla_hours,
-                        pool=pool,
-                    )
+                    sweep_kwargs: dict[str, Any] = {
+                        "now": utc_now,
+                        "sla_hours": self.sla_hours,
+                        "pool": pool,
+                    }
+                    if "seen_fingerprints" in inspect.signature(run_heartbeat_sweep).parameters:
+                        sweep_kwargs["seen_fingerprints"] = self._heartbeat_fingerprints
+                    result["heartbeat"] = await run_heartbeat_sweep(**sweep_kwargs)
             except asyncio.CancelledError:
                 raise
             except _POOL_UNAVAILABLE:

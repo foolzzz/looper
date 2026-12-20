@@ -56,7 +56,7 @@ async def _worker_send(call: Call) -> dict[str, Any]:
         interrupt=bool(args.get("interrupt", False)),
         keep_open=args.get("keep_open"),
         reply_to=args.get("reply_to"),
-        resolved=bool(args.get("resolved", False)),
+        resolved=bool(args["resolved"]) if args.get("resolved") is not None else None,
     )
 
 

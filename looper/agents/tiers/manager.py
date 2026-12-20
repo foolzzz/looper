@@ -2283,6 +2283,10 @@ class ManagerAgent:
                             token.metrics_delivery = TurnDelivery.FAILED
                             await self._send_reply(envelope, tools_down_reply(prepared.tools_problem),
                                                    error=prepared.tools_problem)
+                            await self._maybe_settle_scheduled_employee_task(
+                                envelope,
+                                failed_error=prepared.tools_problem,
+                            )
                             return
                         response = await delivery_guard.run(self, token, prepared)
                         break
@@ -2332,6 +2336,7 @@ class ManagerAgent:
                 response = ""  # answered below: the tools did not work
             elif (reply := manager_budget.cap_reply(self._session_now(), exc)) is not None:
                 await self._send_reply(envelope, _with_blocks(reply, turn.blocks), error=str(exc))
+                await self._maybe_settle_scheduled_employee_task(envelope, failed_error=str(exc))
                 return
             elif isinstance(exc, cost_guard.Held):
                 await self._send_reply(envelope, cost_manager.usage_reply(exc))
@@ -2345,10 +2350,12 @@ class ManagerAgent:
                     self.agent_id, channel_id=origin.get("channel_id"), chat=origin.get("chat"),
                     scope=exc.scope, runtime=exc.runtime, mode=exc.mode)
                 await self._send_reply(envelope, _with_blocks(str(exc), turn.blocks), error=str(exc))
+                await self._maybe_settle_scheduled_employee_task(envelope, failed_error=str(exc))
                 return
             elif isinstance(exc, (TurnFailed, cost_guard.Denied)):
                 logger.error("%s failed to answer %s: %s", self._log, envelope.message_id, exc.error)
                 await self._send_reply(envelope, _with_blocks(exc.reply, turn.blocks), error=exc.error)
+                await self._maybe_settle_scheduled_employee_task(envelope, failed_error=exc.error)
                 return
             else:
                 # Always answer: the chat stream waits for a final reply. What a tool did before is still shown.
@@ -2366,6 +2373,10 @@ class ManagerAgent:
                         await self._send_reply(envelope, _with_blocks(typed_reply, turn.blocks),
                                                error=f"{found.cls.value}/{found.cause.value}",
                                                details=reason_details)
+                        await self._maybe_settle_scheduled_employee_task(
+                            envelope,
+                            failed_error=f"{found.cls.value}/{found.cause.value}",
+                        )
                         return
                 hint = exc.hint() if isinstance(exc, ProfileUnavailable) else ""
                 handoff = self._delegated_handoff(envelope)
@@ -2380,6 +2391,7 @@ class ManagerAgent:
                 await self._send_reply(
                     envelope, _with_blocks(f"{err_prefix}Manager 出错，没能完成这次回复：{cause}{hint}", turn.blocks),
                     error=cause, details=reason_details)
+                await self._maybe_settle_scheduled_employee_task(envelope, failed_error=cause)
                 return
         if turn.refused:
             token.metrics_delivery = TurnDelivery.FAILED
@@ -2394,6 +2406,7 @@ class ManagerAgent:
                     failed_error=problem,
                 )
             await self._send_reply(envelope, _with_blocks(tools_down_reply(problem), turn.blocks), error=problem)
+            await self._maybe_settle_scheduled_employee_task(envelope, failed_error=problem)
             return
         asked = self.ops is not None and self.ops.asks_in(envelope.message_id)
         if (handoff := self._delegated_handoff(envelope)) is not None:
@@ -2414,6 +2427,79 @@ class ManagerAgent:
         await self._send_reply(envelope, _with_blocks(response, turn.blocks),
                                outcome=ReplyOutcome.CONFIRM if asked else None, cards=turn.cards,
                                resident_session_id=self.current_session_id if not turn.blocks and not turn.cards else None)
+        await self._maybe_settle_scheduled_employee_task(envelope, response_text=response, asked=asked)
+
+    async def _maybe_settle_scheduled_employee_task(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        response_text: str = "",
+        failed_error: str | None = None,
+        asked: bool = False,
+    ) -> None:
+        """Ensure unattended scheduled employee-mode tasks do not hang in ``executing`` when the coordinator
+        finishes a turn with no running live workers and did not explicitly call ``looper_task_finish``."""
+        task_id = _coordinator_task_id(envelope)
+        if not task_id or asked:
+            return
+        try:
+            from .. import projects as projects_mod
+            from ...db import live_workers as db_live_workers, tasks as db_tasks
+
+            lw = projects_mod.current_live_workers()
+            if lw is None:
+                return
+            task = await db_tasks.get_task(task_id)
+            if (
+                task is None
+                or task.get("coordinator_mode") != "employee"
+                or task.get("status") not in ("pending", "executing")
+            ):
+                return
+            wake = envelope.metadata.get("live_worker_wake")
+            wake_reason = wake.get("reason") if isinstance(wake, Mapping) else None
+            coord_key = str(task.get("coordinator_session_key") or "")
+            is_scheduled = (
+                bool(task.get("schedule_id"))
+                or wake_reason == "schedule_run"
+                or coord_key.startswith("schedule:")
+            )
+            if not is_scheduled:
+                return
+            dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+            if any(r.get("state") in ("starting", "working") for r in dispatches):
+                return
+            refreshed = await db_tasks.get_task(task_id)
+            if refreshed is None or refreshed.get("status") not in ("pending", "executing"):
+                return
+            if failed_error:
+                await lw.finish_task(
+                    task_id=task_id,
+                    status="failed",
+                    summary=failed_error.strip()[:1000] or "Coordinator turn failed.",
+                    skip_pending_review=True,
+                    override_consensus=True,
+                )
+                return
+            clean_response = (response_text or "").strip()
+            if not clean_response:
+                return
+            if any(r.get("role_kind") == "work" and r.get("state") == "failed" for r in dispatches):
+                await lw.finish_task(
+                    task_id=task_id,
+                    status="failed",
+                    summary=clean_response[:1000],
+                    skip_pending_review=True,
+                    override_consensus=True,
+                )
+                return
+            await lw.finish_task(
+                task_id=task_id,
+                status="completed",
+                summary=clean_response[:2000],
+            )
+        except Exception:
+            logger.warning("%s: failed to auto-settle scheduled employee task %s", self._log, task_id, exc_info=True)
 
     async def _answer_gate_command(self, envelope: MessageEnvelope, text: str) -> None:
         answer = await self._gate_command(envelope, text)
@@ -4726,9 +4812,14 @@ class ManagerAgent:
 
     async def stop_coordinator_session(self, session_key: str, *, via: str = "task_stop") -> bool:
         """Stop any in-flight coordinator turn and resident process bound to ``session_key`` (``task:web:<task_id>``)."""
-        if session_key.startswith("schedule:"):
-            session_key = session_routing.task_key(f"schedule-{session_key.removeprefix('schedule:')}").text
-        task_id = session_key.removeprefix("task:web:") if session_key.startswith("task:web:") else None
+        raw_key = session_key
+        routed_key = (
+            session_routing.task_key(f"schedule-{raw_key.removeprefix('schedule:')}").text
+            if raw_key.startswith("schedule:")
+            else raw_key
+        )
+        match_keys = {raw_key, routed_key}
+        task_id = raw_key.removeprefix("task:web:") if raw_key.startswith("task:web:") else None
         stopped_any = False
         for tok in list(self._turns.live()):
             env = tok.envelope
@@ -4738,7 +4829,7 @@ class ManagerAgent:
             ctx = env.payload.get("channel_context")
             ctx_sid = ctx.get("session_id") if isinstance(ctx, Mapping) else None
             env_tid = _coordinator_task_id(env)
-            if target_key == session_key or ctx_sid == session_key or (task_id and env_tid == task_id):
+            if target_key in match_keys or ctx_sid in match_keys or (task_id and env_tid == task_id):
                 res = await self.stop_turn(tok.message_id, via=via)
                 if res in (StopResult.STOPPING, StopResult.ALREADY_STOPPING):
                     stopped_any = True
@@ -4746,7 +4837,7 @@ class ManagerAgent:
                     if tok.ops_turn is not None and self.ops is not None:
                         self.ops.stop_turn(tok.ops_turn)
                     stopped_any = True
-        session = self._sessions.get(session_key)
+        session = self._sessions.get(routed_key) or self._sessions.get(raw_key)
         if session is not None:
             claude = getattr(session, "claude", None)
             if claude is not None and getattr(claude, "started", False):

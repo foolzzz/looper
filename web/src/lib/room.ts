@@ -106,19 +106,28 @@ export function extractPushedRoomMessage(data: Record<string, unknown>): RoomMes
 export function appendPushedRoomMessage(prev: RoomView | null, msg: RoomMessage): RoomView | null {
   if (!prev) return prev;
   if (prev.messages.some((m) => m.id === msg.id)) return prev;
-  let answeredOne = false;
-  const earlier = msg.kind === "answer" && msg.reply_to != null
+  let resolvedUnanswered = 0;
+  const resolvedBy = msg.resolved_by ?? null;
+  const targetThreadId = resolvedBy != null ? (msg.thread_id ?? msg.reply_to ?? null) : null;
+  const needsUpdate = (msg.kind === "answer" && msg.reply_to != null) || targetThreadId != null;
+  const earlier = needsUpdate
     ? prev.messages.map((m) => {
-        if (m.kind === "question" && m.id === msg.reply_to && !m.answered) {
-          answeredOne = true;
-          return { ...m, answered: true };
+        let next = m;
+        const inResolvedThread = targetThreadId != null && (m.thread_id ?? m.id) === targetThreadId;
+        if (inResolvedThread && resolvedBy != null && m.resolved_by == null) {
+          next = { ...next, resolved_by: resolvedBy };
         }
-        return m;
+        const answeredByReply = msg.kind === "answer" && msg.reply_to != null && m.id === msg.reply_to;
+        if (m.kind === "question" && !m.answered && (answeredByReply || inResolvedThread)) {
+          resolvedUnanswered += 1;
+          next = { ...next, answered: true };
+        }
+        return next;
       })
     : prev.messages;
   const nextByKind = { ...prev.counts.by_kind, [msg.kind]: (prev.counts.by_kind[msg.kind] ?? 0) + 1 };
   const addedQuestion = msg.kind === "question" ? 1 : 0;
-  const addedUnanswered = msg.kind === "question" && !msg.answered ? 1 : 0;
+  const addedUnanswered = msg.kind === "question" && !msg.answered && resolvedBy == null ? 1 : 0;
   return {
     ...prev,
     messages: [...earlier, msg],
@@ -127,7 +136,7 @@ export function appendPushedRoomMessage(prev: RoomView | null, msg: RoomMessage)
       messages: prev.counts.messages + 1,
       by_kind: nextByKind,
       questions: prev.counts.questions + addedQuestion,
-      unanswered: Math.max(0, prev.counts.unanswered + addedUnanswered - (answeredOne ? 1 : 0)),
+      unanswered: Math.max(0, prev.counts.unanswered + addedUnanswered - resolvedUnanswered),
     },
   };
 }

@@ -133,4 +133,17 @@ describe("TaskDetailRoute manager attribution", () => {
     expect(container.textContent).toContain("telegram ·");
     expect(container.textContent).not.toContain("loopercli");
   });
+
+  it("shows employee coordination status instead of legacy Pending in Overview Phase card", async () => {
+    await show({
+      status: "executing",
+      group: "in_progress",
+      phase: "coordinating",
+      coordinator_mode: "employee",
+      completed_at: null,
+      error: null,
+    });
+    expect(container.textContent).not.toContain("Pending");
+    expect(container.textContent).toMatch(/协调中|Coordinating|等待数字员工响应|Waking coordinator/);
+  });
 });

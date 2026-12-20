@@ -1527,8 +1527,12 @@ def _can_evict_idle_acp(resident: Any) -> bool:
         return (
             resident.started
             and not resident._fallback
+            and resident._done is None
+            and not resident._readying
             and resident._prompt_id is None
             and not resident._pending
+            and resident._interrupting is None
+            and resident._writing is None
         )
     return False
 

@@ -3852,6 +3852,8 @@ export interface RunTreeCost {
 }
 export interface RunTreeNode {
   id: number;
+  agent_id?: string | null;
+  seat?: string | null;
   kind: string;
   parent_record_id: number | null;
   spawner: { role: string | null; seat: string | null };
