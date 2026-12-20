@@ -21,6 +21,7 @@ Zero model or provider identifiers appear here (RFC 0001).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -399,12 +400,14 @@ class DigitalEmployeeMaintenanceDaemon:
             self._last_heartbeat_mono = now_mono
             try:
                 async with asyncio.timeout(self.sweep_timeout):
-                    result["heartbeat"] = await run_heartbeat_sweep(
-                        now=utc_now,
-                        sla_hours=self.sla_hours,
-                        seen_fingerprints=self._heartbeat_fingerprints,
-                        pool=pool,
-                    )
+                    sweep_kwargs: dict[str, Any] = {
+                        "now": utc_now,
+                        "sla_hours": self.sla_hours,
+                        "pool": pool,
+                    }
+                    if "seen_fingerprints" in inspect.signature(run_heartbeat_sweep).parameters:
+                        sweep_kwargs["seen_fingerprints"] = self._heartbeat_fingerprints
+                    result["heartbeat"] = await run_heartbeat_sweep(**sweep_kwargs)
             except asyncio.CancelledError:
                 raise
             except _POOL_UNAVAILABLE:
