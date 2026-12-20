@@ -224,6 +224,7 @@ function taskStatusBadge(status: string) {
 const PHASE_CONFIG: Record<string, { label: string; icon: typeof Clock; color: string }> = {
   pending: { label: "Pending", icon: Clock, color: "text-muted-foreground" },
   planning: { label: "Planning", icon: Bot, color: "text-blue-500" },
+  coordinating: { label: "Coordinating", icon: Bot, color: "text-primary" },
   executing: { label: "Worker Executing", icon: Terminal, color: "text-primary" },
   verifying: { label: "Verifying", icon: CheckCircle2, color: "text-amber-500" },
   completed: { label: "Completed", icon: CheckCircle2, color: "text-success" },
@@ -285,7 +286,7 @@ function phaseBadge(task: Pick<TaskDetail, "status" | "phase" | "waits">, live: 
   const Icon = cfg.icon;
   return (
     <div className="flex items-center gap-1.5">
-      {live && (phase === "planning" || phase === "executing") ? (
+      {live && (phase === "planning" || phase === "executing" || phase === "coordinating") ? (
         <Loader2 className={cn("h-4 w-4 animate-spin", cfg.color)} />
       ) : (
         <Icon className={cn("h-4 w-4", cfg.color)} />
@@ -1027,7 +1028,11 @@ function OverviewTab({
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
           <p className="text-xs text-muted-foreground">{isActive ? "Phase" : "Last phase"}</p>
-          <div className="mt-1">{phaseBadge(task, isActive)}</div>
+          <div className="mt-1">
+            {isActive && isEmployeeTask
+              ? (employeePhaseBadge(task, liveWorkers, tx) ?? phaseBadge(task, isActive))
+              : phaseBadge(task, isActive)}
+          </div>
         </div>
         <div className="rounded-lg border border-border bg-card p-4">
           <p className="text-xs text-muted-foreground">Created</p>

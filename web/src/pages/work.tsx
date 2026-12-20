@@ -814,7 +814,7 @@ function WorkPageContent({
       setLiveWorkersGlobalReviewEnabled(res.global_review_enabled === true);
       setLiveWorkersError(null);
       setSelectedLiveWorkerId((current) =>
-        current && res.workers.length > 0 && !res.workers.some((w) => w.dispatch_id === current)
+        current && !res.workers.some((w) => w.dispatch_id === current)
           ? null
           : current,
       );
@@ -827,12 +827,27 @@ function WorkPageContent({
 
   useEffect(() => {
     if (!taskId) return;
-    return realtimeHub.subscribe(["live_worker.state"], (_topic, data) => {
+    return realtimeHub.subscribe(["live_worker.state", "room.message"], (topic, data) => {
+      if (topic === "room.message") {
+        if (data.task_id === taskId) {
+          setLiveWorkersRefreshToken((n) => n + 1);
+        }
+        return;
+      }
       const ev = data as unknown as LiveWorkerStateEvent;
       if (ev.task_id !== taskId) return;
       if (typeof ev.review_enabled === "boolean") {
         setLiveWorkersReviewEnabled(ev.review_enabled);
       }
+      const nextState = typeof ev.worker?.state === "string"
+        ? ev.worker.state
+        : (typeof ev.state === "string" ? ev.state : "");
+      const shouldRefreshConsensus =
+        ev.review_verdict !== undefined
+        || ev.worker?.review_verdict !== undefined
+        || nextState === "idle"
+        || nextState === "failed"
+        || nextState === "released";
       if (ev.worker && typeof ev.worker === "object") {
         const incoming = ev.worker;
         setLiveWorkers((prev) => {
@@ -841,6 +856,9 @@ function WorkPageContent({
             ? prev.map((w) => (w.dispatch_id === incoming.dispatch_id ? { ...w, ...incoming } : w))
             : [...prev, incoming];
         });
+        if (shouldRefreshConsensus) {
+          setLiveWorkersRefreshToken((n) => n + 1);
+        }
         return;
       }
       if (typeof ev.dispatch_id === "string" && ev.dispatch_id) {
@@ -854,7 +872,7 @@ function WorkPageContent({
             ...(ev.review_verdict !== undefined ? { review_verdict: ev.review_verdict as LiveWorkerSummary["review_verdict"] } : {}),
           };
         }));
-        if (!matched) setLiveWorkersRefreshToken((n) => n + 1);
+        if (!matched || shouldRefreshConsensus) setLiveWorkersRefreshToken((n) => n + 1);
       }
     });
   }, [taskId]);
