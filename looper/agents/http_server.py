@@ -1407,8 +1407,11 @@ class AgentHTTPServer:
     @staticmethod
     def _is_v1_read_only(path: str, op_id: str, operation: api_v1.Operation | None) -> bool:
         """True when a v1 POST/GET operation is read-only and must never emit ``*.changed`` SSE mutations."""
-        if operation is not None and operation.risk == "read":
-            return True
+        if operation is not None:
+            if operation.risk == "read":
+                return True
+            if operation.risk is not None:
+                return False
         tail = path.rsplit("/", 1)[-1]
         if tail.endswith("_get") or path.endswith((
             "/list",

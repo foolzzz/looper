@@ -253,12 +253,24 @@ class AcpResidentSpec:
         return "default" if (self.read_only or self.platform_tools_only) else "bypassPermissions"
 
 
+def _as_json_object(value: Any) -> Mapping[str, Any] | None:
+    """Return ``value`` as a Mapping, parsing JSON-object strings emitted by some ACP adapters."""
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        if isinstance(parsed, Mapping):
+            return parsed
+    return None
+
+
 def _tool_input_mapping(tool: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Extract structured tool arguments from ``rawInput`` with fallback to ``args``; fail closed on mismatch."""
-    raw = tool.get("rawInput")
-    args = tool.get("args")
-    raw_map = raw if isinstance(raw, Mapping) else None
-    args_map = args if isinstance(args, Mapping) else None
+    raw_map = _as_json_object(tool.get("rawInput"))
+    args_map = _as_json_object(tool.get("args"))
     if raw_map is not None and args_map is not None:
         if raw_map and args_map and dict(raw_map) != dict(args_map):
             return None
@@ -570,14 +582,9 @@ class AcpResidentTurn:
     def _tool_call(self, update: Mapping[str, Any], ident: str) -> None:
         self._close()
         raw = update.get("rawInput")
-        if isinstance(raw, Mapping):
-            call_input: dict[str, Any] = dict(raw)
-        elif isinstance(raw, str) and raw.strip().startswith("{"):
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = None
-            call_input = parsed if isinstance(parsed, dict) else {"value": raw}
+        parsed_map = _as_json_object(raw)
+        if parsed_map is not None:
+            call_input: dict[str, Any] = dict(parsed_map)
         else:
             call_input = {"value": raw} if raw is not None else {}
         name = str(update.get("name") or update.get("title") or update.get("kind") or f"{self.runtime_name} tool")

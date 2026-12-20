@@ -682,25 +682,30 @@ async def wake_left_running_employee_tasks(live_workers: Any, employee_ids: Sequ
 async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
                          after_overload: list[asyncio.Task[None]] | None = None,
                          after_resume: Callable[[], None] | None = None,
-                         streams_paused_seconds: float = 0.0) -> None:
+                         streams_paused_seconds: float = 0.0,
+                         live_workers: Any = None) -> None:
     """Resume the tasks with a live plan and start those the previous server had not given a Planner yet.
     With ``after_overload`` (the previous server exited because the host was too overloaded to confirm its lock)
     they resume in a background task that waits for the host first; the task is appended to that list, and
     ``after_resume`` runs once they have resumed (the candidates' adoption window starts then, not before)."""
     if after_overload is not None:
         after_overload.append(asyncio.create_task(carry_on_after_overload(
-            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds)))
+            task_router, left, after_resume=after_resume, streams_paused_seconds=streams_paused_seconds,
+            live_workers=live_workers)))
         return
-    await resume_left_running(task_router, left)
+    await resume_left_running(task_router, left, live_workers=live_workers)
 
 
-async def resume_left_running(task_router: TaskRouter, left: LeftRunning) -> None:
+async def resume_left_running(task_router: TaskRouter, left: LeftRunning, *, live_workers: Any = None) -> None:
     if left.resumable:
         logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
         await task_router.resume_tasks(left.resumable)
     if left.starting:
         logger.info("starting %d task(s) the previous server had not given a Planner yet", len(left.starting))
         await task_router.start_tasks(left.starting)
+    employee_left = getattr(left, "employee", ())
+    if isinstance(employee_left, (list, tuple)) and employee_left:
+        await wake_left_running_employee_tasks(live_workers, employee_left)
 
 
 async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
@@ -722,7 +727,8 @@ async def _interrupted_steps(left: LeftRunning) -> dict[str, list[str]]:
 async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
                                   wait: Callable[[], Awaitable[tuple[float, bool]]] | None = None,
                                   after_resume: Callable[[], None] | None = None,
-                                  streams_paused_seconds: float = 0.0) -> None:
+                                  streams_paused_seconds: float = 0.0,
+                                  live_workers: Any = None) -> None:
     """The previous server exited because the host was too overloaded to confirm its lock: hold the interrupted
     tasks back while the host stays overloaded (bounded), resume them, and tell each task what was delayed."""
     from ..db import activity as db_activity
@@ -732,7 +738,7 @@ async def carry_on_after_overload(task_router: TaskRouter, left: LeftRunning, *,
     logger.warning("resuming interrupted tasks after a host-overload exit (waited %.0f s, recovered=%s)",
                    waited, recovered)
     try:
-        await resume_left_running(task_router, left)
+        await resume_left_running(task_router, left, live_workers=live_workers)
     finally:
         if after_resume is not None:
             after_resume()
@@ -2099,10 +2105,8 @@ async def _run_agent_system_watched(
                 task_router, left_running,
                 after_overload=delayed_carry_on if delayed else None,
                 after_resume=after_delayed_resume if delayed else None,
-                streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0)
-            employee_left = getattr(left_running, "employee", ())
-            if isinstance(employee_left, (list, tuple)) and employee_left:
-                await wake_left_running_employee_tasks(live_workers, employee_left)
+                streams_paused_seconds=overload_exit.streams_paused_seconds if delayed else 0.0,
+                live_workers=live_workers)
             check_starting()
             if overload_exit is not None and not delayed:  # proven loss: resumed at once, the operator still told
                 await note_proven_exit(left_running, overload_exit.streams_paused_seconds)

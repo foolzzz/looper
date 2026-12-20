@@ -16,7 +16,8 @@ _NULL_NUMBER = {"type": ["number", "null"]}
 _NULL_BOOL = {"type": ["boolean", "null"]}
 _COST = _object({"subscription_usd": _NULL_NUMBER, "api_usd": _NULL_NUMBER}, closed=True)
 RUN_TREE_NODE = _object({
-    "id": _INT, "kind": _STR, "parent_record_id": {"type": ["integer", "null"]},
+    "id": _INT, "agent_id": _NULL_STR, "seat": _NULL_STR,
+    "kind": _STR, "parent_record_id": {"type": ["integer", "null"]},
     "spawner": _object({"role": _NULL_STR, "seat": _NULL_STR}, closed=True), "reason": _STR,
     "model": _NULL_STR, "status": _STR, "started_at": _STR, "ended_at": _NULL_STR,
     "own_cost": _COST, "subtree_cost": _COST,

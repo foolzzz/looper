@@ -827,7 +827,7 @@ class RoomService:
 
     async def post(self, task_id: str, sender: Seat, *, kind: str, body: str, to: Sequence[str] | None = None,
                    reply_to: int | None = None, files: Sequence[str] = (), commits: Sequence[str] = (),
-                   mode: RoomInput = RoomInput.PULL, resolved: bool = False,
+                   mode: RoomInput = RoomInput.PULL, resolved: bool | None = None,
                    ) -> dict[str, Any]:
         """Post ``sender``'s message to ``task_id``'s room: checked, stored, then delivered (reminders, the
         Planner's wake, escalations, watches). Raises ``OpError`` for a message it refuses."""
@@ -976,14 +976,45 @@ class RoomService:
                         planner_pending=True,
                         pool=conn,
                     )
-                elif sender.kind is MemberKind.PLANNER and thread_id is not None:
-                    await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="coordinator", pool=conn)
-                    stored["resolved_by"] = "coordinator"
+                elif sender.kind is MemberKind.PLANNER:
+                    should_resolve = (
+                        resolved is True
+                        or (
+                            resolved is None
+                            and thread_id is not None
+                            and (has_prior_escalation or message_kind is MessageKind.ANSWER)
+                        )
+                    )
+                    if should_resolve and thread_id is not None:
+                        await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="coordinator", pool=conn)
+                        stored["resolved_by"] = "coordinator"
+                    elif resolved is True and thread_id is None and existing_rows:
+                        by_tid: dict[int, list[Mapping[str, Any]]] = {}
+                        for r in existing_rows:
+                            by_tid.setdefault(int(r.get("thread_id") or r["id"]), []).append(r)
+                        open_tids = [
+                            tid for tid, grp in by_tid.items()
+                            if any(m.get("resolved_by") is None for m in grp)
+                        ]
+                        broken_tids = [
+                            tid for tid in open_tids
+                            if any(
+                                m.get("delivery_state") == "circuit_broken"
+                                or m.get("reason") == Reason.PING_PONG_CIRCUIT_BREAK.value
+                                or m.get("kind") == MessageKind.ESCALATION.value
+                                for m in by_tid[tid]
+                            )
+                        ]
+                        target_tids = broken_tids or (open_tids if len(open_tids) == 1 else [])
+                        for tid in target_tids:
+                            await db_room.resolve_thread(task_id, tid, resolved_by="coordinator", pool=conn)
+                        if target_tids:
+                            stored["resolved_by"] = "coordinator"
                 elif (
                     not circuit_broken
                     and not has_prior_escalation
                     and sender.kind in (MemberKind.WORK, MemberKind.REVIEW)
-                    and (resolved or (message_kind is MessageKind.ANSWER and reply is not None))
+                    and (resolved is True or (message_kind is MessageKind.ANSWER and reply is not None))
                 ):
                     await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="peer", pool=conn)
                     stored["resolved_by"] = "peer"

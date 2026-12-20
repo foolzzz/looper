@@ -348,17 +348,23 @@ async def login_profile_count(runtime_type: str, *, pool: asyncpg.Pool | asyncpg
 # Every place that selects an Agent Profile for runs: layers, Managers and their sessions, tasks, schedules, task
 # roles and templates, and the lists of profiles a project lets its Planners choose from. (An empty list lets a
 # Planner choose any profile; that possibility selects none, so it does not count.)
+_ACTIVE_TASK_FILTER = "status NOT IN ('completed', 'failed', 'stopped', 'cancelled')"
 _PROFILE_SELECTIONS = (
-    "SELECT profile_id FROM agent_setting_layers", "SELECT profile_id FROM managers",
-    "SELECT selected_profile_id FROM agent_sessions", "SELECT selected_profile_id FROM operator_sessions",
-    "SELECT profile_id FROM task_profile_overrides",
-    "SELECT profile_id FROM task_planner_profiles", "SELECT profile_id FROM task_roles",
-    "SELECT profile_id FROM project_role_templates", "SELECT profile_id FROM schedule_profile_overrides",
-    "SELECT planner_profile_id FROM manager_task_templates", "SELECT worker_profile_id FROM manager_task_templates",
-    "SELECT reviewer_profile_id FROM manager_task_templates",
+    "SELECT profile_id FROM agent_setting_layers",
+    "SELECT profile_id FROM managers WHERE deleted_at IS NULL AND enabled",
+    "SELECT selected_profile_id FROM agent_sessions",
+    "SELECT selected_profile_id FROM operator_sessions",
+    f"SELECT o.profile_id FROM task_profile_overrides o JOIN tasks t ON t.id = o.task_id WHERE t.{_ACTIVE_TASK_FILTER}",
+    f"SELECT p.profile_id FROM task_planner_profiles p JOIN tasks t ON t.id = p.task_id WHERE t.{_ACTIVE_TASK_FILTER}",
+    f"SELECT r.profile_id FROM task_roles r JOIN tasks t ON t.id = r.task_id WHERE t.{_ACTIVE_TASK_FILTER}",
+    "SELECT profile_id FROM project_role_templates",
+    "SELECT o.profile_id FROM schedule_profile_overrides o JOIN schedules s ON s.id = o.schedule_id WHERE s.enabled",
+    "SELECT t.planner_profile_id FROM manager_task_templates t JOIN managers m ON m.id = t.manager_id WHERE m.deleted_at IS NULL AND m.enabled",
+    "SELECT t.worker_profile_id FROM manager_task_templates t JOIN managers m ON m.id = t.manager_id WHERE m.deleted_at IS NULL AND m.enabled",
+    "SELECT t.reviewer_profile_id FROM manager_task_templates t JOIN managers m ON m.id = t.manager_id WHERE m.deleted_at IS NULL AND m.enabled",
     "SELECT profile_id FROM project_allowed_profiles",
-    "SELECT advisor_profile_id FROM tasks",
-    "SELECT advice_check_profile_id FROM tasks",
+    f"SELECT advisor_profile_id FROM tasks WHERE {_ACTIVE_TASK_FILTER}",
+    f"SELECT advice_check_profile_id FROM tasks WHERE {_ACTIVE_TASK_FILTER}",
     "SELECT advisor_default_profile_id FROM projects",
 )
 # Workflow presets name profiles in ``profiles`` (role -> profile) and in each custom role's ``profile_id``.
@@ -371,13 +377,14 @@ _WORKFLOW_SELECTIONS = (
 async def runtimes_in_use(builtin_profile_id: str, roles: Sequence[str], *,
                           pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[dict[str, str]]:
     """The runtimes (``id``, ``type`` and ``executable``) of the Agent Profiles runs can use: those a layer, Manager,
-    session, task, schedule, task role, template, workflow preset or project allow-list selects, the profiles they
-    fall back to, and ``builtin_profile_id`` while the system layer and some role in ``roles`` have no profile of
-    their own (so that role runs the built-in one)."""
+    session, active task, enabled schedule, task role, template, workflow preset or project allow-list selects, the
+    profiles they fall back to, and ``builtin_profile_id`` while the system layer and some role in ``roles`` have no
+    profile of their own (so that role runs the built-in one)."""
     pool = pool or get_pool()
-    selected = " UNION ".join([
-        *(f"{select} WHERE {select.split()[1]} IS NOT NULL" for select in _PROFILE_SELECTIONS),
-        *(f"SELECT p FROM ({select}) AS s(p) WHERE p IS NOT NULL" for select in _WORKFLOW_SELECTIONS)])
+    selected = " UNION ".join(
+        f"SELECT p FROM ({select}) AS s(p) WHERE p IS NOT NULL"
+        for select in (*_PROFILE_SELECTIONS, *_WORKFLOW_SELECTIONS)
+    )
     rows = await pool.fetch(
         f"WITH RECURSIVE base(id) AS ({selected} UNION SELECT $1 WHERE "
         "NOT EXISTS (SELECT 1 FROM agent_setting_layers WHERE scope = 'system' AND profile_id IS NOT NULL) "

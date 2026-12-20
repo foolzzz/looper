@@ -1558,13 +1558,22 @@ class LiveWorkerPool:
     async def recover_orphaned_on_startup(self) -> int:
         return await db_live_workers.recover_orphaned_on_startup()
 
-    async def on_task_ended(self, task_id: str) -> None:
+    async def on_task_ended(self, task_id: str, *, include_keep_open: bool = False) -> None:
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+        seen_ids: set[str] = set()
         for row in dispatches:
-            if row["state"] in ("starting", "working", "idle", "stopping") and not row.get("keep_open"):
-                await self._release_handle(str(row["id"]), persist=True, cleanup_worktree=True)
-            elif row.get("worktree_mode") == "worktree" and not row.get("keep_open"):
+            did = str(row["id"])
+            seen_ids.add(did)
+            if not include_keep_open and row.get("keep_open"):
+                continue
+            if row["state"] in ("starting", "working", "idle", "stopping"):
+                await self._release_handle(did, persist=True, cleanup_worktree=True)
+            elif row.get("worktree_mode") == "worktree":
                 await self._cleanup_dispatch_worktree(row)
+        if include_keep_open:
+            for did, handle in list(self._handles.items()):
+                if handle.task_id == task_id and did not in seen_ids:
+                    await self._release_handle(did, persist=False, cleanup_worktree=True)
 
     async def _cleanup_dispatch_worktree(self, row: Mapping[str, Any]) -> None:
         if row.get("worktree_mode") != "worktree":
@@ -3851,7 +3860,9 @@ class LiveWorkerPool:
             elif int(r.get("turn_count") or 0) > 0 or r.get("last_outcome") == "succeeded":
                 agreed_seats.append(str(r["seat_key"]))
         any_work_done = any(
-            r["role_kind"] == "work" and (int(r.get("turn_count") or 0) > 0 or r.get("last_outcome") == "succeeded")
+            r["role_kind"] == "work"
+            and r.get("last_outcome") != "failed"
+            and (int(r.get("turn_count") or 0) > 0 or r.get("last_outcome") == "succeeded")
             for r in rows
         )
         unapproved_active_reviewer = any(
@@ -3863,7 +3874,7 @@ class LiveWorkerPool:
             )
             for r in rows
         )
-        any_failed_active_seat = any(r["role_kind"] == "work" and r["state"] == "failed" for r in rows) and not any_work_done
+        any_failed_active_seat = any(r["role_kind"] == "work" and r["state"] == "failed" for r in rows)
         open_concerns: list[dict[str, Any]] = []
         try:
             msgs = await db_room.messages(task_id)
@@ -4029,7 +4040,7 @@ class LiveWorkerPool:
             return [
                 r for r in rows
                 if r["state"] in ("starting", "working", "idle")
-                and (r["role_key"] == role or r["role_kind"] == role)
+                and (r["seat_key"] == role or r["role_key"] == role or r["role_kind"] == role)
             ]
         for row in rows:
             if row["id"] == target or row["seat_key"] == target:
@@ -4047,7 +4058,7 @@ class LiveWorkerPool:
         interrupt: bool = False,
         keep_open: bool | None = None,
         reply_to: int | None = None,
-        resolved: bool = False,
+        resolved: bool | None = None,
     ) -> dict[str, Any]:
         text = body.strip()
         if not text:
@@ -4055,16 +4066,47 @@ class LiveWorkerPool:
         if delivery == "interrupt":
             interrupt = True
         targets = await self._resolve_targets(task_id, to)
-        if not targets:
-            raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
 
         if (kind == "room" or reply_to is not None) and self._room is not None:
             room_on = False
             with contextlib.suppress(Exception):
                 room_on = await self._room.enabled(task_id)
             if room_on:
-                room_to = ["all"] if to.strip() == "@all" else [str(r["seat_key"]) for r in targets]
-                room_kind = "answer" if reply_to is not None else ("announce" if room_to == ["all"] else "info")
+                target_str = to.strip()
+                if target_str == "@all":
+                    room_to = ["all"]
+                    matched_ids = [str(r["id"]) for r in targets]
+                elif targets:
+                    room_to = [str(r["seat_key"]) for r in targets]
+                    matched_ids = [str(r["id"]) for r in targets]
+                else:
+                    token = target_str.lstrip("@")
+                    all_rows = await db_live_workers.list_dispatches(task_id=task_id)
+                    historical = [
+                        r for r in all_rows
+                        if r["id"] == target_str
+                        or r["seat_key"] == token
+                        or r["role_key"] == token
+                        or r["role_kind"] == token
+                    ]
+                    if not historical:
+                        raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
+                    room_to = list(dict.fromkeys(str(r["seat_key"]) for r in historical))
+                    matched_ids = [str(r["id"]) for r in historical]
+                is_question_reply = False
+                if reply_to is not None:
+                    replied_msg: Mapping[str, Any] | None = None
+                    try:
+                        replied_msg = await db_room.get(task_id, int(reply_to))
+                    except Exception:
+                        replied_msg = {"kind": "question"}
+                        with contextlib.suppress(Exception):
+                            for m in await db_room.messages(task_id):
+                                if int(m.get("id") or -1) == int(reply_to):
+                                    replied_msg = m
+                                    break
+                    is_question_reply = replied_msg is not None and replied_msg.get("kind") == "question"
+                room_kind = "answer" if is_question_reply else ("announce" if room_to == ["all"] else "info")
                 room_post = await self._room.post(
                     task_id,
                     Seat(PLANNER, PLANNER, MemberKind.PLANNER),
@@ -4072,9 +4114,8 @@ class LiveWorkerPool:
                     body=text,
                     to=room_to,
                     reply_to=int(reply_to) if reply_to is not None else None,
-                    resolved=bool(resolved),
+                    resolved=resolved,
                 )
-                matched_ids = [str(r["id"]) for r in targets]
                 return {
                     "task_id": task_id,
                     "matched_dispatches": matched_ids,
@@ -4083,6 +4124,8 @@ class LiveWorkerPool:
                     "interrupt_statuses": ["room_posted" for _ in matched_ids],
                     "room_message": room_post,
                 }
+        if not targets:
+            raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
 
         formatted = f"[{kind.upper()}] {text}" if kind and kind != "instruct" else text
         matched_ids: list[str] = []
@@ -4375,7 +4418,9 @@ class LiveWorkerPool:
             if eff_verdict == "approved":
                 # Supersede any stale async review tasks queued before this explicit approval.
                 self._review_generation[task_id] = self._review_generation.get(task_id, 0) + 1
-                sha = clean_reviewed_sha or await asyncio.to_thread(_git_head_sha, str(row["work_dir"]))
+                work_target = await self._pick_work_target(task_id, target_seat)
+                sha_dir = str((work_target or row)["work_dir"])
+                sha = clean_reviewed_sha or await asyncio.to_thread(_git_head_sha, sha_dir)
                 if sha:
                     updates["last_reviewed_sha"] = sha
                 # Reset per-cycle fast_fix_rounds WITHOUT resetting monotonic total_fast_fix_rounds!
@@ -4386,7 +4431,6 @@ class LiveWorkerPool:
                         and int(row.get("review_rejections") or 0) == 0
                     )
                 updated = await db_live_workers.update_dispatch(did, updates)
-                work_target = await self._pick_work_target(task_id, target_seat)
                 if work_target is not None and work_target.get("first_pass_approved") is None:
                     await db_live_workers.update_dispatch(
                         str(work_target["id"]),
@@ -4577,14 +4621,28 @@ class LiveWorkerPool:
             raise OpError(ErrorCode.NOT_FOUND, f"task {task_id!r} not found")
 
         consensus = await self.consensus_status(task_id)
-        if status == "completed" and not override_consensus and consensus["open_concerns"]:
+        failed_work_seats = [
+            str(r["seat_key"])
+            for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="work")
+            if r.get("state") == "failed"
+        ]
+        if status == "completed" and not override_consensus and (
+            consensus["open_concerns"] or consensus["working_seats"] or failed_work_seats
+        ):
+            reasons: list[str] = []
+            if consensus["working_seats"]:
+                reasons.append(f"seats still running ({', '.join(consensus['working_seats'])})")
+            if failed_work_seats:
+                reasons.append(f"failed work seat(s) ({', '.join(failed_work_seats)})")
+            if consensus["open_concerns"]:
+                reasons.append(f"{len(consensus['open_concerns'])} open room concern(s)")
             return {
                 "task_id": task_id,
                 "status": "consensus_pending",
                 "finish_blocked_by_review": False,
                 "finish_blocked_by_consensus": True,
                 "consensus": consensus,
-                "summary": f"{len(consensus['open_concerns'])} open room concern(s) need consensus before completing.",
+                "summary": f"Cannot complete yet: {'; '.join(reasons)} need resolution (or pass override_consensus=True).",
             }
 
         if status == "completed" and not skip_pending_review and not override_consensus:
@@ -4639,9 +4697,11 @@ class LiveWorkerPool:
                     r for r in await db_live_workers.list_dispatches(task_id=task_id, role_kind="review")
                     if r.get("state") != "released"
                 ]
+                primary_work = await self._pick_work_target(task_id, None)
                 for rev in final_revs:
                     verdict = rev.get("review_verdict") or "pending"
-                    head_sha = await asyncio.to_thread(_git_head_sha, str(rev["work_dir"]))
+                    head_dir = str((primary_work or rev)["work_dir"])
+                    head_sha = await asyncio.to_thread(_git_head_sha, head_dir)
                     tail_unreviewed = bool(
                         verdict == "approved"
                         and rev.get("last_reviewed_sha")
@@ -4945,7 +5005,7 @@ class LiveWorkerPool:
                 audience=audience,
                 audience_all=audience_all,
                 cc_planner=cc_planner,
-                via="worker_done",
+                via="agent",
                 assign_self_thread=True,
             )
             if hasattr(self._room, "_publish_room_message"):
@@ -4953,7 +5013,7 @@ class LiveWorkerPool:
             if hasattr(self._room, "_wake_inboxes"):
                 self._room._wake_inboxes(task_id)
         except Exception:
-            logger.debug("task %s: failed to mirror worker_done to room", task_id, exc_info=True)
+            logger.warning("task %s: failed to mirror worker_done to room", task_id, exc_info=True)
 
     async def wake_coordinator(
         self,
@@ -4971,12 +5031,19 @@ class LiveWorkerPool:
         task_status = task.get("status")
         if task_status is not None and task_status not in db_tasks.ACTIVE_STATUSES:
             return False
+        if reason == "server_restart" and task_status in ("waiting_user", "awaiting_budget"):
+            return False
         manager_id = str(task.get("manager_id") or DEFAULT_MANAGER_ID)
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
         from ..db.chat import task_thread
 
         reply_id = f"emp-{uuid.uuid4().hex[:12]}:reply"
         text = f"[LIVE WORKER WAKE ({reason}) — Task {task_id}]\n{summary or 'Check live worker status or room updates.'}"
+        if reason in ("worker_completed", "review_approved", "server_restart", "worker_failed"):
+            text += (
+                f"\nWhen all work is verified complete (or unrecoverably failed) and no user input is needed, "
+                f"call looper_task_finish(task_id='{task_id}', status='completed'|'failed', summary=...) before ending your turn."
+            )
         envelope = MessageEnvelope.create(
             source=channel_address("web", "channel-web"),
             target=manager_address(manager_id),
