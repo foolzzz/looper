@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { FailedChecksLine } from "@/components/failed-checks-line";
 import { TaskChatEntry, useTaskChatTargets } from "@/components/task-chat-entry";
+import { TaskAgentsToggleButton, TaskAgentsTree } from "@/components/work-task-agents";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -472,6 +473,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   /** The task whose Start over waits for its confirmation: it deletes the task's steps and plan. */
   const [confirmStartOver, setConfirmStartOver] = useState<string | null>(null);
+  const [expandedAgentTaskIds, setExpandedAgentTaskIds] = useState<Record<string, boolean>>({});
   const [archivedIds, setArchivedIds] = useState<Set<string>>(() => new Set());
   const [localArchivedTasks, setLocalArchivedTasks] = useState<Record<string, TaskInfo>>({});
   const [showArchived, setShowArchived] = useState(false);
@@ -1189,9 +1191,12 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         <div className="rounded-lg border border-border bg-card divide-y divide-border">
           {visibleTasks.map((task) => {
             const taskPending = pendingTaskIds.has(task.task_id);
+            const agentsExpanded = Boolean(expandedAgentTaskIds[task.task_id]);
+            const taskLabel = task.name || task.requirement || task.task_id;
             return (
             <div
               key={task.task_id}
+              data-tasks-row={task.task_id}
               className="px-5 py-4 cursor-pointer hover:bg-muted/50 transition-colors"
               onClick={() => setSelectedTaskId(task.task_id)}
             >
@@ -1257,6 +1262,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                     </button>
                   ) : (
                     <>
+                      <TaskAgentsToggleButton
+                        taskId={task.task_id}
+                        taskLabel={taskLabel}
+                        expanded={agentsExpanded}
+                        showLabel
+                        onToggle={() =>
+                          setExpandedAgentTaskIds((prev) => ({
+                            ...prev,
+                            [task.task_id]: !prev[task.task_id],
+                          }))
+                        }
+                      />
                       <TaskChatEntry taskId={task.task_id} availability={chatAvailability} coordinatorMode={task.coordinator_mode} />
                       {isActiveTask(task) && (
                         <button
@@ -1391,6 +1408,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   )}
                 </div>
               </div>
+              {!showArchived && agentsExpanded && (
+                <TaskAgentsTree
+                  taskId={task.task_id}
+                  expanded={agentsExpanded}
+                  taskStatusHint={task.status}
+                  coordinatorModeHint={task.coordinator_mode}
+                  className="ml-7 mt-2.5 max-w-md"
+                />
+              )}
             </div>
             );
           })}

@@ -1,5 +1,11 @@
 import { useState, type MouseEvent } from "react";
 import { Archive, Loader2, Trash2 } from "lucide-react";
+import {
+  TaskAgentsToggleButton,
+  TaskAgentsTree,
+  type ActiveTaskAgentsSnapshot,
+} from "@/components/work-task-agents";
+import type { LiveWorkerSummary } from "@/lib/api-live-workers";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
@@ -35,17 +41,30 @@ export function isPlainClick(event: MouseEvent): boolean {
 export function WorkTaskLink({
   task,
   current,
+  selectedLiveWorkerDispatchId = null,
+  selectedTaskAgentId = undefined,
+  activeTaskAgentsSnapshot = null,
   onActivate,
+  onSelectCoordinator,
+  onSelectLiveWorker,
+  onSelectStepAgent,
   onArchive,
   onDelete,
 }: {
   task: WorkTask;
   current: boolean;
+  selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskAgentId?: string;
+  activeTaskAgentsSnapshot?: ActiveTaskAgentsSnapshot | null;
   onActivate: () => void;
+  onSelectCoordinator?: (taskId: string) => void;
+  onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
+  onSelectStepAgent?: (taskId: string, agentId: string) => void;
   onArchive?: (task: WorkTask) => Promise<void> | void;
   onDelete?: (task: WorkTask) => Promise<void> | void;
 }) {
   const { locale, tx } = useWorkLocale();
+  const [agentsExpanded, setAgentsExpanded] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busy, setBusy] = useState<"archive" | "delete" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -89,8 +108,14 @@ export function WorkTaskLink({
   };
 
   return (
-    <div className="mx-1.5">
+    <div className="mx-1.5" data-work-task-row={task.task_id}>
       <div className="group relative flex items-center gap-0.5">
+        <TaskAgentsToggleButton
+          taskId={task.task_id}
+          taskLabel={title}
+          expanded={agentsExpanded}
+          onToggle={() => setAgentsExpanded((prev) => !prev)}
+        />
         <a
           href={`#work/task/${encodeURIComponent(task.task_id)}`}
           aria-current={current ? "page" : undefined}
@@ -192,6 +217,20 @@ export function WorkTaskLink({
       </div>
       {actionError && (
         <p role="alert" className="px-2 pb-1 text-[11px] text-destructive [overflow-wrap:anywhere]">{actionError}</p>
+      )}
+      {agentsExpanded && (
+        <TaskAgentsTree
+          taskId={task.task_id}
+          expanded={agentsExpanded}
+          taskStatusHint={task.status}
+          isCurrentTask={current}
+          selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+          selectedTaskAgentId={selectedTaskAgentId}
+          activeSnapshot={activeTaskAgentsSnapshot}
+          onSelectCoordinator={onSelectCoordinator ?? (() => onActivate())}
+          onSelectLiveWorker={onSelectLiveWorker}
+          onSelectStepAgent={onSelectStepAgent}
+        />
       )}
     </div>
   );
