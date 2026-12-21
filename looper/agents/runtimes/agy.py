@@ -49,6 +49,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -316,16 +317,53 @@ def _local_dir(prompt_file: Path) -> Path:
     return Path(prompt_file).absolute().parent.parent
 
 
-def _remove_idle_homes(runs: Path, now: float) -> None:
-    for home in runs.iterdir():
-        if not _RUN_HOME.fullmatch(home.name) or not home.is_dir() or home.is_symlink():
-            continue
+def _home_is_idle(home: Path, cutoff: float) -> bool:
+    """Return True iff ``home`` and every entry inside it has ``lstat().st_mtime < cutoff``.
+
+    Short-circuits in O(1) on ``home``'s own mtime (avoiding recursive walks for recently created/touched homes)
+    and aborts traversal on the first fresh descendant.
+    """
+    try:
+        if home.lstat().st_mtime >= cutoff:
+            return False
+    except OSError:
+        return False
+    stack: list[str] = [str(home)]
+    while stack:
+        current = stack.pop()
         try:
-            newest = max([home.stat().st_mtime, *(path.lstat().st_mtime for path in home.rglob("*"))])
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_mtime >= cutoff:
+                        return False
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
         except OSError:
             continue
-        if now - newest > RUN_HOME_IDLE_SEC:
-            shutil.rmtree(home, ignore_errors=True)
+    return True
+
+
+def _remove_idle_homes(runs: Path, now: float) -> None:
+    cutoff = now - RUN_HOME_IDLE_SEC
+    try:
+        with os.scandir(runs) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for entry in entries:
+        if not _RUN_HOME.fullmatch(entry.name):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if _home_is_idle(Path(entry.path), cutoff):
+            shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def _check_session_id(session_id: str) -> str:

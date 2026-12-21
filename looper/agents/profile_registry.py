@@ -1161,9 +1161,17 @@ def _login_modules() -> dict[str, Any]:
 
 
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """Read the login state for each listed OAuth provider from its runtime's ``login_view``."""
+    """Read the login state for each listed OAuth provider concurrently from its runtime's ``login_view``."""
+    import asyncio
+
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
-    return {kind: await module.login_view() for kind, module in _login_modules().items() if kind in types}
+    if not types:
+        return {}
+    modules = [(kind, module) for kind, module in _login_modules().items() if kind in types]
+    if not modules:
+        return {}
+    views = await asyncio.gather(*(module.login_view() for _, module in modules))
+    return {kind: dict(view) for (kind, _), view in zip(modules, views)}
 
 
 def unset_price_defaults(provider: ProviderSpec, name: str) -> dict[str, float | None]:
@@ -1328,7 +1336,12 @@ def _limits() -> dict[str, Any]:
     }
 
 
-async def registry_view(*, server_claude: str = "claude", manager_id: str | None = None) -> dict[str, Any]:
+async def _registry_view(
+    *,
+    server_claude: str = "claude",
+    manager_id: str | None = None,
+    include_logins: bool = True,
+) -> dict[str, Any]:
     """Runtime/vendor types and saved runtimes, accounts, models and profiles, with usage counts; with
     ``manager_id``, the usage only of that Manager's own tasks, session, profile and templates."""
     from ..db import profile_registry as db
@@ -1341,7 +1354,7 @@ async def registry_view(*, server_claude: str = "claude", manager_id: str | None
     await acp_reviewer_settings.ensure_registered(acp)
     uses = await db.profile_usage(manager_id=manager_id)
     providers = await db.list_providers()
-    logins = await _logins(providers)
+    logins = await _logins(providers) if include_logins else {}
     models = await db.list_models()
     runtime_rows = [row for row in await db.list_runtimes() if row["type"] != "acp" or acp.ready]
     runtime_types = [type_view(a) for a in runtimes.ADAPTERS.values() if a.type != "acp" or acp.ready]
@@ -1368,6 +1381,15 @@ async def registry_view(*, server_claude: str = "claude", manager_id: str | None
                    "models": {name: price.view() for name, price in BUILTIN_PRICES.items()}},
         "limits": _limits(),
     }
+
+
+async def registry_view(*, server_claude: str = "claude", manager_id: str | None = None) -> dict[str, Any]:
+    """Runtime/vendor types and saved runtimes, accounts, models and profiles, with usage counts; with
+    ``manager_id``, the usage only of that Manager's own tasks, session, profile and templates."""
+    return await _registry_view(server_claude=server_claude, manager_id=manager_id, include_logins=True)
+
+
+_DEFAULT_REGISTRY_VIEW = registry_view
 
 
 # --- Runtimes ---

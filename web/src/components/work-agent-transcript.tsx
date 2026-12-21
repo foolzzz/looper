@@ -11,20 +11,27 @@ import {
   type LlmRecordSummary,
 } from "@/lib/api";
 import { randomId } from "@/lib/ids";
+import type { Locale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 
-function agentKindLabel(target: ChatTargetInfo): string {
-  if (target.task_role) return `${target.task_role.id}（${target.task_role.kind === "review" ? "评审" : "执行"}）`;
+function agentKindLabel(target: ChatTargetInfo, locale: Locale = "zh"): string {
+  const en = locale === "en";
+  if (target.task_role) {
+    const roleTag = target.task_role.kind === "review" ? (en ? "Review" : "评审") : (en ? "Work" : "执行");
+    return en ? `${target.task_role.id} (${roleTag})` : `${target.task_role.id}（${roleTag}）`;
+  }
   const shortId = target.id.replace(/^(worker|reviewer)-/, "").slice(0, 8);
   const suffix = shortId ? ` ${shortId}` : "";
-  if (target.kind === "reviewer") return `评审者${suffix}`;
-  if (target.kind === "worker") return `执行者${suffix}`;
-  return "规划者";
+  if (target.kind === "reviewer") return `${en ? "Reviewer" : "评审者"}${suffix}`;
+  if (target.kind === "worker") return `${en ? "Worker" : "执行者"}${suffix}`;
+  return en ? "Planner" : "规划者";
 }
 
-export function taskAgentShortLabel(target: ChatTargetInfo): string {
-  const step = typeof target.step_index === "number" ? `步骤 ${target.step_index + 1} · ` : "";
-  return `${step}${agentKindLabel(target)}`;
+export function taskAgentShortLabel(target: ChatTargetInfo, locale: Locale = "zh"): string {
+  const step = typeof target.step_index === "number"
+    ? (locale === "en" ? `Step ${target.step_index + 1} · ` : `步骤 ${target.step_index + 1} · `)
+    : "";
+  return `${step}${agentKindLabel(target, locale)}`;
 }
 
 interface ParsedTranscriptBlock {

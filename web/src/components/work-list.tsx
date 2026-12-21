@@ -17,6 +17,11 @@ import { useWorkConversationStore } from "@/lib/use-work-conversation-state";
 import { HOVER_PREFETCH_DELAY_MS, NEIGHBOR_PREFETCH_DELAY_MS, prefetchWorkTask } from "@/lib/work-prefetch";
 import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
+import {
+  TaskAgentsToggleButton,
+  TaskAgentsTree,
+  type ActiveTaskAgentsSnapshot,
+} from "@/components/work-task-agents";
 import { WorkUserGates } from "@/components/work-user-gates";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -84,11 +89,15 @@ export function WorkList({
   taskRefreshToken = 0,
   preferredProjectId,
   selectedLiveWorkerDispatchId = null,
+  selectedTaskAgentId = undefined,
   selectedTaskManagerId = null,
+  activeTaskAgentsSnapshot = null,
   onOpenTask,
   onOpenManager,
   onSelectSession,
+  onSelectCoordinator,
   onSelectLiveWorker,
+  onSelectStepAgent,
   onOpenSpecialist,
   onOpenProject,
   onOpenGates,
@@ -102,11 +111,15 @@ export function WorkList({
   taskRefreshToken?: number;
   preferredProjectId: string | null;
   selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskAgentId?: string;
   selectedTaskManagerId?: string | null;
+  activeTaskAgentsSnapshot?: ActiveTaskAgentsSnapshot | null;
   onOpenTask: (taskId: string) => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
+  onSelectCoordinator?: (taskId: string) => void;
   onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
+  onSelectStepAgent?: (taskId: string, agentId: string) => void;
   onOpenSpecialist?: (specialist: WorkerSpecialist) => void;
   onOpenProject?: (projectId: string) => void;
   onOpenGates?: () => void;
@@ -595,6 +608,9 @@ export function WorkList({
                       <ProjectTaskTree
                         project={p}
                         selectedTaskId={selectedTaskId}
+                        selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+                        selectedTaskAgentId={selectedTaskAgentId}
+                        activeTaskAgentsSnapshot={activeTaskAgentsSnapshot}
                         archivedTaskIds={archivedTaskIds}
                         recentOnly={bgRecentOnly}
                         refreshToken={projectTreeRefreshToken}
@@ -604,6 +620,22 @@ export function WorkList({
                           workStorage.setLastProject(p.project_id);
                           onOpenTask(taskId);
                         }}
+                        onSelectCoordinator={(taskId) => {
+                          saveScroll();
+                          workStorage.setLastProject(p.project_id);
+                          if (onSelectCoordinator) onSelectCoordinator(taskId);
+                          else onOpenTask(taskId);
+                        }}
+                        onSelectLiveWorker={onSelectLiveWorker ? (taskId, worker) => {
+                          saveScroll();
+                          workStorage.setLastProject(p.project_id);
+                          onSelectLiveWorker(taskId, worker);
+                        } : undefined}
+                        onSelectStepAgent={onSelectStepAgent ? (taskId, agentId) => {
+                          saveScroll();
+                          workStorage.setLastProject(p.project_id);
+                          onSelectStepAgent(taskId, agentId);
+                        } : undefined}
                         onArchiveTask={handleArchiveTaskById}
                         onHoverPrefetchStart={scheduleHoverPrefetch}
                         onHoverPrefetchEnd={cancelHoverPrefetch}
@@ -634,6 +666,9 @@ export function WorkList({
             counts={open.counts}
             needsYouTotal={open.needsYouTotal}
             selection={selection}
+            selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+            selectedTaskAgentId={selectedTaskAgentId}
+            activeTaskAgentsSnapshot={activeTaskAgentsSnapshot}
             waitingOpen={waitingOpen}
             unstartedOpen={unstartedOpen}
             locale={locale}
@@ -641,6 +676,25 @@ export function WorkList({
             onToggleWaiting={() => setWaitingOpen((openNow) => !openNow)}
             onToggleUnstarted={() => setUnstartedOpen((openNow) => !openNow)}
             onOpenTask={openTask}
+            onSelectCoordinator={(tid) => {
+              saveScroll();
+              const matched = open.items.find((item) => item.task_id === tid);
+              if (matched?.project_id) workStorage.setLastProject(matched.project_id);
+              if (onSelectCoordinator) onSelectCoordinator(tid);
+              else onOpenTask(tid);
+            }}
+            onSelectLiveWorker={onSelectLiveWorker ? (tid, worker) => {
+              saveScroll();
+              const matched = open.items.find((item) => item.task_id === tid);
+              if (matched?.project_id) workStorage.setLastProject(matched.project_id);
+              onSelectLiveWorker(tid, worker);
+            } : undefined}
+            onSelectStepAgent={onSelectStepAgent ? (tid, agentId) => {
+              saveScroll();
+              const matched = open.items.find((item) => item.task_id === tid);
+              if (matched?.project_id) workStorage.setLastProject(matched.project_id);
+              onSelectStepAgent(tid, agentId);
+            } : undefined}
             onArchiveTask={handleArchiveTask}
             onDeleteTask={handleDeleteTask}
             onHoverPrefetchStart={scheduleHoverPrefetch}
@@ -685,7 +739,26 @@ export function WorkList({
               <WorkTaskLink
                 task={task}
                 current={selection.kind === "task" && selection.taskId === task.task_id}
+                selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+                selectedTaskAgentId={selectedTaskAgentId}
+                activeTaskAgentsSnapshot={activeTaskAgentsSnapshot}
                 onActivate={() => openTask(task)}
+                onSelectCoordinator={(tid) => {
+                  saveScroll();
+                  if (task.project_id) workStorage.setLastProject(task.project_id);
+                  if (onSelectCoordinator) onSelectCoordinator(tid);
+                  else onOpenTask(tid);
+                }}
+                onSelectLiveWorker={onSelectLiveWorker ? (tid, worker) => {
+                  saveScroll();
+                  if (task.project_id) workStorage.setLastProject(task.project_id);
+                  onSelectLiveWorker(tid, worker);
+                } : undefined}
+                onSelectStepAgent={onSelectStepAgent ? (tid, agentId) => {
+                  saveScroll();
+                  if (task.project_id) workStorage.setLastProject(task.project_id);
+                  onSelectStepAgent(tid, agentId);
+                } : undefined}
                 onArchive={handleArchiveTask}
                 onDelete={handleDeleteTask}
               />
@@ -785,6 +858,9 @@ function AttentionGroups({
   counts,
   needsYouTotal,
   selection,
+  selectedLiveWorkerDispatchId = null,
+  selectedTaskAgentId = undefined,
+  activeTaskAgentsSnapshot = null,
   waitingOpen,
   unstartedOpen,
   locale,
@@ -792,6 +868,9 @@ function AttentionGroups({
   onToggleWaiting,
   onToggleUnstarted,
   onOpenTask,
+  onSelectCoordinator,
+  onSelectLiveWorker,
+  onSelectStepAgent,
   onArchiveTask,
   onDeleteTask,
   onHoverPrefetchStart,
@@ -803,6 +882,9 @@ function AttentionGroups({
   counts: Record<string, number> | null;
   needsYouTotal: number | null;
   selection: WorkSelection;
+  selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskAgentId?: string;
+  activeTaskAgentsSnapshot?: ActiveTaskAgentsSnapshot | null;
   waitingOpen: boolean;
   unstartedOpen: boolean;
   locale: Locale;
@@ -810,6 +892,9 @@ function AttentionGroups({
   onToggleWaiting: () => void;
   onToggleUnstarted: () => void;
   onOpenTask: (task: WorkTask) => void;
+  onSelectCoordinator?: (taskId: string) => void;
+  onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
+  onSelectStepAgent?: (taskId: string, agentId: string) => void;
   onArchiveTask: (task: WorkTask) => Promise<void>;
   onDeleteTask: (task: WorkTask) => Promise<void>;
   onHoverPrefetchStart: (taskId: string) => void;
@@ -840,7 +925,13 @@ function AttentionGroups({
       <WorkTaskLink
         task={task}
         current={current(task)}
+        selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+        selectedTaskAgentId={selectedTaskAgentId}
+        activeTaskAgentsSnapshot={activeTaskAgentsSnapshot}
         onActivate={() => onOpenTask(task)}
+        onSelectCoordinator={onSelectCoordinator}
+        onSelectLiveWorker={onSelectLiveWorker}
+        onSelectStepAgent={onSelectStepAgent}
         onArchive={onArchiveTask}
         onDelete={onDeleteTask}
       />
@@ -989,11 +1080,17 @@ function ProjectTaskStatusIndicator({ status }: { status: string }) {
 function ProjectTaskTree({
   project,
   selectedTaskId,
+  selectedLiveWorkerDispatchId = null,
+  selectedTaskAgentId = undefined,
+  activeTaskAgentsSnapshot = null,
   archivedTaskIds,
   recentOnly,
   refreshToken,
   onCountChange,
   onOpenTask,
+  onSelectCoordinator,
+  onSelectLiveWorker,
+  onSelectStepAgent,
   onArchiveTask,
   onHoverPrefetchStart,
   onHoverPrefetchEnd,
@@ -1001,11 +1098,17 @@ function ProjectTaskTree({
 }: {
   project: Project;
   selectedTaskId: string;
+  selectedLiveWorkerDispatchId?: string | null;
+  selectedTaskAgentId?: string;
+  activeTaskAgentsSnapshot?: ActiveTaskAgentsSnapshot | null;
   archivedTaskIds: Set<string>;
   recentOnly: boolean;
   refreshToken: number;
   onCountChange?: (projectId: string, recentOnly: boolean, total: number) => void;
   onOpenTask: (taskId: string) => void;
+  onSelectCoordinator?: (taskId: string) => void;
+  onSelectLiveWorker?: (taskId: string, worker: LiveWorkerSummary) => void;
+  onSelectStepAgent?: (taskId: string, agentId: string) => void;
   onArchiveTask: (taskId: string) => Promise<void>;
   onHoverPrefetchStart: (taskId: string) => void;
   onHoverPrefetchEnd: () => void;
@@ -1019,6 +1122,7 @@ function ProjectTaskTree({
   const [archivingTaskId, setArchivingTaskId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
   const seqRef = useRef(0);
 
   useEffect(() => {
@@ -1144,48 +1248,74 @@ function ProjectTaskTree({
             const current = selectedTaskId === task.task_id;
             const canArchive = isArchivableTaskStatus(task.status);
             const archiving = archivingTaskId === task.task_id;
+            const agentsExpanded = Boolean(expandedTaskIds[task.task_id]);
             return (
-              <div key={task.task_id} className="group flex items-center gap-0.5">
-                <a
-                  href={`#work/task/${encodeURIComponent(task.task_id)}`}
-                  aria-current={current ? "page" : undefined}
-                  title={title}
-                  onMouseEnter={() => onHoverPrefetchStart(task.task_id)}
-                  onMouseLeave={onHoverPrefetchEnd}
-                  onPointerDown={() => onPrefetchNow(task.task_id)}
-                  onClick={(event) => {
-                    if (!isPlainClick(event)) return;
-                    event.preventDefault();
-                    onOpenTask(task.task_id);
-                  }}
-                  className={cn(
-                    "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-[12px] leading-[1.35] transition-colors",
-                    current
-                      ? "bg-muted/85 font-medium text-foreground"
-                      : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
-                    FOCUS,
-                  )}
-                >
-                  <ProjectTaskStatusIndicator status={task.status} />
-                  <span className="min-w-0 flex-1 truncate">{title}</span>
-                </a>
-                {canArchive && (
-                  <button
-                    type="button"
-                    disabled={archivingTaskId !== null}
-                    onClick={() => void handleArchive(task.task_id)}
-                    aria-label={tx(`归档任务 ${title}`, `Archive task ${title}`)}
-                    title={tx("归档任务", "Archive task")}
+              <div key={task.task_id} data-project-task-item={task.task_id}>
+                <div className="group flex items-center gap-0.5">
+                  <TaskAgentsToggleButton
+                    taskId={task.task_id}
+                    taskLabel={title}
+                    expanded={agentsExpanded}
+                    onToggle={() =>
+                      setExpandedTaskIds((prev) => ({ ...prev, [task.task_id]: !prev[task.task_id] }))
+                    }
+                  />
+                  <a
+                    href={`#work/task/${encodeURIComponent(task.task_id)}`}
+                    aria-current={current ? "page" : undefined}
+                    title={title}
+                    onMouseEnter={() => onHoverPrefetchStart(task.task_id)}
+                    onMouseLeave={onHoverPrefetchEnd}
+                    onPointerDown={() => onPrefetchNow(task.task_id)}
+                    onClick={(event) => {
+                      if (!isPlainClick(event)) return;
+                      event.preventDefault();
+                      onOpenTask(task.task_id);
+                    }}
                     className={cn(
-                      HEADER_ICON_BTN,
-                      "transition-opacity",
-                      archiving ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100",
+                      "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 pointer-coarse:min-h-10 text-[12px] leading-[1.35] transition-colors",
+                      current
+                        ? "bg-muted/85 font-medium text-foreground"
+                        : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
+                      FOCUS,
                     )}
                   >
-                    {archiving
-                      ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
-                      : <Archive className="h-3 w-3" aria-hidden="true" />}
-                  </button>
+                    <ProjectTaskStatusIndicator status={task.status} />
+                    <span className="min-w-0 flex-1 truncate">{title}</span>
+                  </a>
+                  {canArchive && (
+                    <button
+                      type="button"
+                      disabled={archivingTaskId !== null}
+                      onClick={() => void handleArchive(task.task_id)}
+                      aria-label={tx(`归档任务 ${title}`, `Archive task ${title}`)}
+                      title={tx("归档任务", "Archive task")}
+                      className={cn(
+                        HEADER_ICON_BTN,
+                        "transition-opacity",
+                        archiving ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100",
+                      )}
+                    >
+                      {archiving
+                        ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                        : <Archive className="h-3 w-3" aria-hidden="true" />}
+                    </button>
+                  )}
+                </div>
+                {agentsExpanded && (
+                  <TaskAgentsTree
+                    taskId={task.task_id}
+                    expanded={agentsExpanded}
+                    taskStatusHint={task.status}
+                    coordinatorModeHint={task.coordinator_mode}
+                    isCurrentTask={current}
+                    selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+                    selectedTaskAgentId={selectedTaskAgentId}
+                    activeSnapshot={activeTaskAgentsSnapshot}
+                    onSelectCoordinator={onSelectCoordinator ?? onOpenTask}
+                    onSelectLiveWorker={onSelectLiveWorker}
+                    onSelectStepAgent={onSelectStepAgent}
+                  />
                 )}
               </div>
             );

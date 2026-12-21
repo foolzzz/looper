@@ -296,32 +296,48 @@ def _without_noop_start(operation_id: str, arguments: Mapping[str, Any]) -> Mapp
     return arguments
 
 
+async def refusal_with_reason(
+    operation_id: str,
+    arguments: Any,
+    *,
+    client_id: str | None,
+    write: bool,
+    allow_request: bool = False,
+) -> tuple[str, str] | None:
+    """The refusal message and structured diagnostic code for an API client's call of ``operation_id``; None when allowed."""
+    rule = POLICY.get(operation_id)
+    if rule is not None and rule.what is not None:  # a NEVER operation, read or write
+        return never_message(rule.what), f"never_op:{rule.what.name.lower()}"
+    if not write:
+        return None
+    arguments = arguments if isinstance(arguments, Mapping) else {}
+    if (what := never_field(operation_id, arguments)) is not None:  # refused whole, whatever else it carries
+        return never_message(what), f"never_field:{what.name.lower()}"
+    if rule is None:
+        return MESSAGE, "unclassified_write"
+    if rule.kind is Class.AWAIT_REQUEST:
+        return None if allow_request else (MESSAGE, "await_request")
+    arguments = _without_noop_start(operation_id, arguments)  # start=false on a creation is a no-op
+    if rule.fields is not None and not set(arguments) <= rule.fields:
+        extra = ",".join(sorted(str(k) for k in (set(arguments) - rule.fields)))[:80]
+        return MESSAGE, f"disallowed_fields:{extra}"
+    if rule.target is Target.OWN_TASK and not await _own_task(arguments.get("task_id"), client_id):
+        return MESSAGE, "not_own_task"
+    if rule.target is Target.NEW_TASK and not await _existing_project(arguments):
+        return MESSAGE, "unknown_or_missing_project"
+    return None
+
+
 async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool,
                   allow_request: bool = False) -> str | None:
     """The refusal message for an API client's call of ``operation_id``; None when it may make it. ``write`` is the
     call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass, except ``NEVER``
     ones. When ``allow_request`` is True (a call whose ``ClientConfirmRule`` stores it as a pending request for the
     operator), an ``AWAIT_REQUEST`` call that carries no ``NEVER`` field passes through to ``ClientOps``."""
-    rule = POLICY.get(operation_id)
-    if rule is not None and rule.what is not None:  # a NEVER operation, read or write
-        return never_message(rule.what)
-    if not write:
-        return None
-    arguments = arguments if isinstance(arguments, Mapping) else {}
-    if (what := never_field(operation_id, arguments)) is not None:  # refused whole, whatever else it carries
-        return never_message(what)
-    if rule is None:
-        return MESSAGE
-    if rule.kind is Class.AWAIT_REQUEST:
-        return None if allow_request else MESSAGE
-    arguments = _without_noop_start(operation_id, arguments)  # start=false on a creation is a no-op
-    if rule.fields is not None and not set(arguments) <= rule.fields:
-        return MESSAGE
-    if rule.target is Target.OWN_TASK and not await _own_task(arguments.get("task_id"), client_id):
-        return MESSAGE
-    if rule.target is Target.NEW_TASK and not await _existing_project(arguments):
-        return MESSAGE
-    return None
+    found = await refusal_with_reason(
+        operation_id, arguments, client_id=client_id, write=write, allow_request=allow_request,
+    )
+    return found[0] if found is not None else None
 
 
 async def _own_task(task_id: Any, client_id: str | None) -> bool:

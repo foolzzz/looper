@@ -322,6 +322,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_groups.set": MACHINE,  # validates local git repositories and stores companion workspace group config
     "workspace_groups.provision_task_worktrees": MACHINE,  # atomically creates aligned local git worktrees across repos
     "workspace_groups.cleanup_task_worktrees": MACHINE,  # removes local task git worktrees across companion repos
+    "workspaces.cleanup_run": MACHINE,  # commits and removes stale local git worktrees and orphan checkouts
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
     "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
     "session_import.prepare_cli_handoff": MACHINE,  # writes a confined handoff Markdown file under the local runtime root

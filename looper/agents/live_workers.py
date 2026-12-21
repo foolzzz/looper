@@ -565,6 +565,8 @@ class _LiveHandle:
     persist_event_cb: Callable[[str, int, str, str, str, dict[str, Any]], None] | None = None
     session_spec: WorkerSessionSpec | None = None
     launch_settings: Any = None
+    launch: Any = None
+    fenced: bool = False
 
     def append_event(
         self,
@@ -929,6 +931,9 @@ class LiveWorkerPool:
         self._memory_distill = memory_distill
         self._handles: dict[str, _LiveHandle] = {}  # dispatch_id -> handle
         self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._fenced_dispatches: OrderedDict[str, str] = OrderedDict()  # dispatch_id -> abandon reason (bounded)
+        self._fenced_run_ids: set[str] = set()
+        self._abandon_tasks: set[asyncio.Task[None]] = set()
         self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
         self._seat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes cold-wake & start per seat
         self._dispatch_locks: dict[str, asyncio.Lock] = {}  # serializes direct-chat & per-dispatch ops
@@ -1070,23 +1075,38 @@ class LiveWorkerPool:
         if handle.specialist_id:
             meta["specialist_id"] = handle.specialist_id
         settings = handle.launch_settings
+        launch = getattr(handle, "launch", None)
+        if launch is not None and callable(getattr(launch, "record", None)):
+            with contextlib.suppress(Exception):
+                launch_rec = launch.record()
+                for key in ("llm_model", "pricing", "profile", "model_choice", "settings_sources"):
+                    if key in launch_rec and key not in meta:
+                        meta[key] = launch_rec[key]
+            prov = getattr(getattr(launch, "profile", None), "provider", None)
+            prov_auth = getattr(getattr(prov, "auth", None), "value", None) or getattr(prov, "auth", None)
+            if prov_auth == "oauth":
+                meta["accounting_basis"] = "subscription_equivalent"
         if settings is not None:
             profile = getattr(settings, "profile", None)
-            if profile is not None and callable(getattr(profile, "record", None)):
+            if "profile" not in meta and profile is not None and callable(getattr(profile, "record", None)):
                 prof_source = getattr(getattr(settings, "profile_source", None), "value", None) or "builtin"
                 meta["profile"] = {**profile.record(), "source": prof_source}
+            prov = getattr(profile, "provider", None) if profile is not None else None
+            prov_auth = getattr(getattr(prov, "auth", None), "value", None) or getattr(prov, "auth", None)
+            if prov_auth == "oauth" and "accounting_basis" not in meta:
+                meta["accounting_basis"] = "subscription_equivalent"
             model_name = getattr(settings, "model", None) or getattr(profile, "model", None)
             effort = getattr(profile, "effort", None) if profile is not None else None
-            if model_name or effort:
+            if "model_choice" not in meta and (model_name or effort):
                 meta["model_choice"] = {
                     "model": model_name,
                     "source": getattr(getattr(settings, "profile_source", None), "value", None) or "profile",
                     "effort": effort or None,
                 }
-            if callable(getattr(settings, "sources", None)):
+            if "settings_sources" not in meta and callable(getattr(settings, "sources", None)):
                 with contextlib.suppress(Exception):
                     meta["settings_sources"] = settings.sources()
-        elif getattr(handle.session, "runtime_type", None):
+        elif "profile" not in meta and getattr(handle.session, "runtime_type", None):
             meta["profile"] = {
                 "name": handle.role_key or handle.seat_key,
                 "source": "builtin",
@@ -1684,6 +1704,7 @@ class LiveWorkerPool:
                 session_dir=session_dir,
             )
             setattr(session, "_looper_launch_settings", settings)
+            setattr(session, "_looper_launch", launch)
             return session
         except RuntimeUnsupported as exc:
             raise OpError(ErrorCode.UNAVAILABLE, str(exc)) from None
@@ -2362,6 +2383,7 @@ class LiveWorkerPool:
             event_seq=initial_rev_seq,
             persist_event_cb=self._schedule_persist_event,
             launch_settings=getattr(session, "_looper_launch_settings", None),
+            launch=getattr(session, "_looper_launch", None),
         )
         handle.append_event("standby", "Async shadow reviewer ready")
         self._handles[dispatch_id] = handle
@@ -2779,6 +2801,7 @@ class LiveWorkerPool:
             persist_event_cb=self._schedule_persist_event,
             session_spec=session_spec,
             launch_settings=getattr(session, "_looper_launch_settings", None),
+            launch=getattr(session, "_looper_launch", None),
         )
         new_handle.append_event(
             "resumed" if reused else "started",
@@ -2787,6 +2810,7 @@ class LiveWorkerPool:
         )
         if chat_sink is not None:
             new_handle.chat_sinks.append(chat_sink)
+        self._fenced_dispatches.pop(dispatch_id, None)
         self._handles[dispatch_id] = new_handle
         self._by_seat[(tid, seat_key)] = dispatch_id
         self._publish_state(row, reused=reused)
@@ -2853,6 +2877,7 @@ class LiveWorkerPool:
                     handle.session = new_session
                     handle.session_spec = new_spec
                     handle.launch_settings = new_settings
+                    handle.launch = getattr(new_session, "_looper_launch", None)
                     if handle.task_id and handle.dispatch_kind == "task":
                         await self._record_task_activity(
                             handle.task_id,
@@ -2904,6 +2929,7 @@ class LiveWorkerPool:
                         handle.session = new_session
                         handle.session_spec = new_spec
                         handle.launch_settings = next_settings
+                        handle.launch = getattr(new_session, "_looper_launch", None)
                         with contextlib.suppress(Exception):
                             await db_live_workers.update_dispatch(
                                 handle.dispatch_id,
@@ -3431,11 +3457,46 @@ class LiveWorkerPool:
             if total_in_delta == 0 and (raw_in_delta or cache_read_delta or cache_create_delta):
                 total_in_delta = raw_in_delta + cache_read_delta + cache_create_delta
             out_tok_delta = max(0, int(result.output_tokens or 0))
-            cost_delta = max(0.0, float(result.cost_usd or 0.0))
+            from .run_usage import Usage as _RunUsage
+
+            launch = getattr(handle, "launch", None)
+            actual_model = result.model or (getattr(launch, "model", None) if launch is not None else None)
+            has_tokens = bool(raw_in_delta or out_tok_delta or cache_read_delta or cache_create_delta)
+            turn_usage = (
+                _RunUsage(
+                    input_tokens=raw_in_delta,
+                    output_tokens=out_tok_delta,
+                    cache_read_tokens=cache_read_delta,
+                    cache_creation_tokens=cache_create_delta,
+                )
+                if has_tokens
+                else _RunUsage()
+            )
+            effective_cost_source = (
+                launch.cost_source.value
+                if (launch is not None and getattr(launch, "cost_source", None) is not None)
+                else None
+            )
+            price_fn = getattr(launch, "price", None) if launch is not None else None
+            if price_fn is not None and actual_model:
+                if has_tokens:
+                    priced_cost: float | None = price_fn(actual_model, turn_usage)
+                else:
+                    mp = price_fn.model_price(actual_model) if hasattr(price_fn, "model_price") else None
+                    priced_cost = 0.0 if (mp is not None and getattr(mp, "complete", False)) else None
+            else:
+                raw_cost = float(result.cost_usd or 0.0)
+                priced_cost = raw_cost if raw_cost > 0 else None
+            cost_delta = max(0.0, float(priced_cost or 0.0))
             is_wasted = bool(result.outcome == "failed" or result.interrupted)
+            is_fenced = bool(handle.fenced or self._handles.get(handle.dispatch_id) is not handle)
 
             if llm_record_id is not None:
-                rec_status = "interrupted" if result.interrupted else ("failed" if result.outcome == "failed" else "completed")
+                rec_status = (
+                    "interrupted"
+                    if (result.interrupted or is_fenced)
+                    else ("failed" if result.outcome == "failed" else "completed")
+                )
                 try:
                     await db_llm_records.finish_record(
                         llm_record_id,
@@ -3446,13 +3507,17 @@ class LiveWorkerPool:
                         output_tokens=out_tok_delta,
                         cache_read_tokens=cache_read_delta,
                         cache_creation_tokens=cache_create_delta,
-                        cost_usd=cost_delta if cost_delta > 0 else None,
+                        cost_usd=priced_cost,
+                        cost_source=effective_cost_source,
                         duration_ms=turn_duration_ms,
-                        model=result.model,
-                        error=result.error,
+                        model=actual_model,
+                        error="abandoned and fenced" if is_fenced else result.error,
                     )
                 except Exception:
                     logger.debug("could not finish llm_record %s for live worker %s", llm_record_id, handle.dispatch_id, exc_info=True)
+
+            if is_fenced:
+                return
 
             auth_failure = (
                 _classify_live_auth_failure(result.error, result.summary)
@@ -3473,7 +3538,11 @@ class LiveWorkerPool:
             sinks_to_finalize: list[Any] = []
             updated_row: dict[str, Any] | None = None
             async with handle.lock:
-                if handle.dispatch_id not in self._handles or handle.state in ("stopping", "released"):
+                if (
+                    handle.fenced
+                    or self._handles.get(handle.dispatch_id) is not handle
+                    or handle.state in ("stopping", "released")
+                ):
                     return
                 existing = await db_live_workers.get_dispatch(handle.dispatch_id)
                 prev_turns = int((existing or {}).get("turn_count") or 0)
@@ -4242,15 +4311,88 @@ class LiveWorkerPool:
             "message_id": message_id,
         }
 
+    def is_dispatch_fenced(self, dispatch_id: str) -> bool:
+        """True when ``dispatch_id`` was abandoned/fenced and its late mutations must be rejected."""
+        return dispatch_id in self._fenced_dispatches
+
+    def _record_fenced_dispatch(self, dispatch_id: str, reason: str, *, run_id: str | None = None) -> None:
+        self._fenced_dispatches[dispatch_id] = reason
+        self._fenced_dispatches.move_to_end(dispatch_id)
+        while len(self._fenced_dispatches) > 2048:
+            self._fenced_dispatches.popitem(last=False)
+        if run_id:
+            self._fenced_run_ids.add(run_id)
+            if len(self._fenced_run_ids) > 4096:
+                self._fenced_run_ids.clear()
+
+    async def _abandon_dispatch(
+        self,
+        row: Mapping[str, Any],
+        *,
+        task_id: str,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Immediately fence an unresponsive dispatch so its seat can be re-dispatched without blocking."""
+        did = str(row["id"])
+        seat = str(row["seat_key"])
+        clean_reason = (str(reason or "").strip() or "abandoned and fenced by coordinator")[:1000]
+        handle = self._handles.pop(did, None)
+        if self._by_seat.get((task_id, seat)) == did:
+            self._by_seat.pop((task_id, seat), None)
+        self._record_fenced_dispatch(did, clean_reason, run_id=handle.run_id if handle is not None else None)
+        if handle is not None:
+            handle.fenced = True
+            handle.state = "failed"
+            handle.pending_prompts.clear()
+            handle.append_event("error", clean_reason, {"stage": "abandoned", "fenced": True})
+            self._archived_events[did] = deque(handle.events, maxlen=EVENT_RING_SIZE)
+            self._archived_events.move_to_end(did)
+            while len(self._archived_events) > 256:
+                self._archived_events.popitem(last=False)
+
+            async def _best_effort_stop() -> None:
+                try:
+                    async with asyncio.timeout(5.0):
+                        with contextlib.suppress(Exception):
+                            await handle.session.interrupt()
+                        with contextlib.suppress(Exception):
+                            await handle.session.stop()
+                except TimeoutError:
+                    logger.warning("abandoned live worker %s (%s) did not stop within 5s; left fenced", did, seat)
+                finally:
+                    t = handle.turn_task
+                    if t is not None and not t.done():
+                        t.cancel()
+
+            bg = asyncio.create_task(_best_effort_stop(), name=f"live-abandon:{did}")
+            self._abandon_tasks.add(bg)
+            bg.add_done_callback(self._abandon_tasks.discard)
+
+        updated = await db_live_workers.update_dispatch(
+            did,
+            {
+                "state": "failed",
+                "last_outcome": "failed",
+                "last_summary": f"[abandoned] {clean_reason}"[:1000],
+                "ended_at": datetime.now(timezone.utc),
+                "idle_expires_at": None,
+            },
+        )
+        if updated is not None:
+            self._publish_state(updated)
+        self._signal_review_event(task_id)
+        return {"dispatch_id": did, "seat_key": seat, "state": "failed", "fenced": True}
+
     async def stop_workers(
         self,
         *,
         task_id: str,
         dispatch_id: str | None = None,
         action: str = "release",
+        reason: str | None = None,
     ) -> dict[str, Any]:
-        if action not in ("interrupt", "release", "kill"):
-            raise OpError(ErrorCode.INVALID, "action must be 'interrupt', 'release', or 'kill'")
+        if action not in ("interrupt", "release", "kill", "abandon"):
+            raise OpError(ErrorCode.INVALID, "action must be 'interrupt', 'release', 'kill', or 'abandon'")
         if dispatch_id:
             row = await db_live_workers.get_dispatch(dispatch_id)
             if row is None or str(row["task_id"]) != task_id:
@@ -4272,7 +4414,9 @@ class LiveWorkerPool:
             did = str(row["id"])
             seat = str(row["seat_key"])
             handle = self._handles.get(did)
-            if action == "interrupt":
+            if action == "abandon":
+                stopped.append(await self._abandon_dispatch(row, task_id=task_id, reason=reason))
+            elif action == "interrupt":
                 if handle is not None:
                     async with handle.lock:
                         if handle.state == "working":
@@ -4388,6 +4532,8 @@ class LiveWorkerPool:
         if row is None:
             raise OpError(ErrorCode.NOT_FOUND, f"live worker seat {seat_key!r} not found in task {task_id!r}")
         did = str(row["id"])
+        if self.is_dispatch_fenced(did) or str(row.get("last_summary") or "").startswith("[abandoned]"):
+            raise OpError(ErrorCode.CONFLICT, f"live worker dispatch {did!r} was abandoned and fenced")
         files = [str(f).strip() for f in files_modified if str(f).strip()]
         updates: dict[str, Any] = {
             "last_outcome": "failed" if outcome == "failed" else "succeeded",
@@ -5317,6 +5463,7 @@ class LiveWorkerPool:
                     event_seq=initial_seq,
                     persist_event_cb=self._schedule_persist_event,
                     launch_settings=getattr(session, "_looper_launch_settings", None),
+                    launch=getattr(session, "_looper_launch", None),
                 )
                 if before_launch is not None:
                     await before_launch(chat_session_id)

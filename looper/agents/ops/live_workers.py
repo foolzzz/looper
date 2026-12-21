@@ -81,6 +81,7 @@ async def _worker_stop(call: Call) -> dict[str, Any]:
         task_id=str(args["task_id"]),
         dispatch_id=args.get("dispatch_id"),
         action=str(args.get("action") or "release"),
+        reason=args.get("reason"),
     )
 
 
@@ -261,7 +262,10 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="looper_worker_stop",
-        description="Interrupt, release, or kill one live worker (or all active workers of a task).",
+        description=(
+            "Interrupt, release, kill, or abandon/fence one live worker (or all active workers of a task). "
+            "Use action='abandon' to immediately fence a hung worker and free its seat for replacement."
+        ),
         schema={
             "type": "object",
             "additionalProperties": False,
@@ -269,7 +273,8 @@ TOOLS: tuple[Tool, ...] = (
             "properties": {
                 "task_id": {"type": "string", "minLength": 1, "maxLength": 96},
                 "dispatch_id": {"type": "string", "minLength": 1, "maxLength": 96},
-                "action": {"type": "string", "enum": ["interrupt", "release", "kill"]},
+                "action": {"type": "string", "enum": ["interrupt", "release", "kill", "abandon"]},
+                "reason": {"type": "string", "maxLength": 500},
             },
         },
         risk=Risk.WRITE,

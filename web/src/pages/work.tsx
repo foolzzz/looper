@@ -46,6 +46,7 @@ import { WorkChatFindBar, WorkShortcutsHelpDialog } from "@/components/work-chat
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
 import { isPlainClick } from "@/components/work-row";
+import type { ActiveTaskAgentsSnapshot } from "@/components/work-task-agents";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
 import { WorkGates } from "@/components/work-gates";
@@ -181,6 +182,7 @@ function collectVisibleWorkNavSubs(listRoot: HTMLElement | null): string[] {
   const seenSubs = new Set<string>();
   for (const el of nodes) {
     if (el.closest("[hidden]") && el.closest("[hidden]") !== listRoot) continue;
+    if (el.closest("[data-task-agents-tree]")) continue;
     let candidate: string | null = null;
     if (el.tagName === "BUTTON" && el.dataset.sessionId) {
       candidate = workManagerSub(el.dataset.originManagerId || "manager", el.dataset.sessionId);
@@ -554,11 +556,24 @@ function WorkPageContent({
       pendingSeenRef.current = null;
     }
     const pending = pendingLiveWorkerRef.current;
+    const urlLiveDispatchId =
+      selectedTaskAgentId
+      && selectedTaskAgentId.startsWith("live-")
+      && selectedTaskAgentId.length > "live-".length
+        ? selectedTaskAgentId.slice("live-".length)
+        : null;
     if (pending && pending.taskId === taskId) {
       pendingLiveWorkerRef.current = null;
       setSelectedLiveWorkerId(pending.worker.dispatch_id);
       setLiveWorkers([pending.worker]);
       setLiveWorkersCoordinatorMode("employee");
+    } else if (urlLiveDispatchId) {
+      setSelectedLiveWorkerId(urlLiveDispatchId);
+      setLiveWorkers([]);
+      setLiveWorkersConsensus(null);
+      setLiveWorkersCoordinatorMode("employee");
+      setLiveWorkersReviewEnabled(false);
+      setLiveWorkersGlobalReviewEnabled(false);
     } else {
       setSelectedLiveWorkerId(null);
       setLiveWorkers([]);
@@ -878,8 +893,15 @@ function WorkPageContent({
   }, [taskId]);
 
   const openTask = useCallback((id: string) => {
+    if (id === taskId) {
+      pendingLiveWorkerRef.current = null;
+      setSelectedLiveWorkerId(null);
+      if (!splitOpen && taskCenterTab !== "conversation") {
+        setTaskCenterTab("conversation");
+      }
+    }
     onNavigate(`task/${encodeURIComponent(id)}`);
-  }, [onNavigate]);
+  }, [taskId, splitOpen, taskCenterTab, onNavigate]);
   const openProject = useCallback((projectId: string) => {
     if (onOpenProject) {
       onOpenProject(projectId);
@@ -1346,7 +1368,34 @@ function WorkPageContent({
   const bumpLiveWorkers = useCallback(() => {
     setLiveWorkersRefreshToken((n) => n + 1);
   }, []);
+  const handleSelectTaskCoordinator = useCallback((targetTaskId: string) => {
+    closeDrawer("list");
+    pendingLiveWorkerRef.current = null;
+    if (targetTaskId === taskId) {
+      setSelectedLiveWorkerId(null);
+      if (!splitOpen && taskCenterTab !== "conversation") {
+        setTaskCenterTab("conversation");
+      }
+      if (selectedTaskAgentId) {
+        openTaskAgent(targetTaskId);
+      }
+      return;
+    }
+    openTask(targetTaskId);
+  }, [closeDrawer, taskId, splitOpen, taskCenterTab, selectedTaskAgentId, openTaskAgent, openTask]);
+
+  const handleSelectStepAgent = useCallback((targetTaskId: string, agentId: string) => {
+    closeDrawer("list");
+    pendingLiveWorkerRef.current = null;
+    setSelectedLiveWorkerId(null);
+    if (!splitOpen && taskCenterTab !== "conversation") {
+      setTaskCenterTab("conversation");
+    }
+    openTaskAgent(targetTaskId, agentId);
+  }, [closeDrawer, splitOpen, taskCenterTab, openTaskAgent]);
+
   const handleSelectLiveWorker = useCallback((targetTaskId: string, worker: LiveWorkerSummary) => {
+    closeDrawer("list");
     if (targetTaskId === taskId) {
       setSelectedLiveWorkerId(worker.dispatch_id);
       setLiveWorkers((prev) =>
@@ -1355,11 +1404,14 @@ function WorkPageContent({
       if (!splitOpen && taskCenterTab !== "conversation") {
         setTaskCenterTab("conversation");
       }
+      if (selectedTaskAgentId) {
+        openTaskAgent(targetTaskId);
+      }
       return;
     }
     pendingLiveWorkerRef.current = { taskId: targetTaskId, worker };
     openTask(targetTaskId);
-  }, [taskId, splitOpen, taskCenterTab, openTask]);
+  }, [closeDrawer, taskId, splitOpen, taskCenterTab, selectedTaskAgentId, openTaskAgent, openTask]);
   const handleReviewChanged = useCallback((res: SetLiveWorkerReviewResponse) => {
     setLiveWorkersReviewEnabled(res.review_enabled);
     setLiveWorkersGlobalReviewEnabled(res.global_review_enabled);
@@ -1423,13 +1475,13 @@ function WorkPageContent({
   );
   const idleLiveWorkerCount = liveWorkers.filter((w) => w.state === "idle").length;
 
-  // Redirect legacy #work/task/<id>/agent/live-lw-<dispatch_id> deep links into the interactive LiveWorkerPanel.
+  // Redirect #work/task/<id>/agent/live-<dispatch_id> deep links into the interactive LiveWorkerPanel.
   useEffect(() => {
     if (
       !taskId
       || !selectedTaskAgentId
-      || !selectedTaskAgentId.startsWith("live-lw-")
-      || selectedTaskAgentId.length <= "live-lw-".length
+      || !selectedTaskAgentId.startsWith("live-")
+      || selectedTaskAgentId.length <= "live-".length
     ) {
       return;
     }
@@ -1440,6 +1492,17 @@ function WorkPageContent({
     }
     openTaskAgent(taskId);
   }, [taskId, selectedTaskAgentId, splitOpen, taskCenterTab, openTaskAgent]);
+
+  const activeTaskAgentsSnapshot: ActiveTaskAgentsSnapshot | null = selected
+    ? {
+      taskId,
+      status: selected.status,
+      isEmployeeMode,
+      coordinatorLabel: isEmployeeMode ? taskCoordinatorLabel : tx("规划者", "Planner"),
+      liveWorkers: liveWorkers.filter((w) => w.task_id === taskId),
+      stepAgents,
+    }
+    : null;
   const rootPx = rootRem();
   // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
   const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
@@ -1784,11 +1847,15 @@ function WorkPageContent({
           taskRefreshToken={taskRefreshToken}
           preferredProjectId={preferredProjectId}
           selectedLiveWorkerDispatchId={selectedLiveWorkerId}
+          selectedTaskAgentId={selectedTaskAgentId}
           selectedTaskManagerId={selected?.manager_id ?? liveWorkers[0]?.manager_id ?? null}
+          activeTaskAgentsSnapshot={activeTaskAgentsSnapshot}
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
+          onSelectCoordinator={handleSelectTaskCoordinator}
           onSelectLiveWorker={handleSelectLiveWorker}
+          onSelectStepAgent={handleSelectStepAgent}
           onOpenSpecialist={(spec) => {
             closeDrawer("list");
             onNavigate(workSpecialistSub(spec.id, spec.project_id ?? undefined));

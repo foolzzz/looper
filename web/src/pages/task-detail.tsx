@@ -52,6 +52,7 @@ import {
   liveWorkerVerdictLabel,
   liveWorkerVerdictVariant,
 } from "@/components/live-worker-panel";
+import { workTaskAgentHref } from "@/components/work-task-agents";
 import { RunTree } from "@/components/run-tree";
 import { TaskCostBreakdown } from "@/components/task-cost";
 import { CheckpointUnfinished, StepConsults } from "@/components/task-advice";
@@ -903,15 +904,26 @@ function EmployeeExecutionSummary({
                     </p>
                   )}
                 </div>
-                <a
-                  href={historyHref(`live-${worker.dispatch_id}`, task.task_id)}
-                  data-overview-worker-trace={worker.dispatch_id}
-                  aria-label={tx(`查看 ${worker.seat_key} 执行轨迹`, `Inspect trace for ${worker.seat_key}`)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-card px-2 py-1 font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
-                >
-                  <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span>{tx("执行轨迹", "Trace")}</span>
-                </a>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <a
+                    href={workTaskAgentHref(task.task_id, { kind: "live_worker", dispatchId: worker.dispatch_id })}
+                    data-overview-worker-session={worker.dispatch_id}
+                    aria-label={tx(`查看 ${worker.seat_key} 会话`, `Open session for ${worker.seat_key}`)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2 py-1 font-medium text-primary transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+                  >
+                    <MessageSquare className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{tx("查看会话", "Session")}</span>
+                  </a>
+                  <a
+                    href={historyHref(`live-${worker.dispatch_id}`, task.task_id)}
+                    data-overview-worker-trace={worker.dispatch_id}
+                    aria-label={tx(`查看 ${worker.seat_key} 执行轨迹`, `Inspect trace for ${worker.seat_key}`)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/70 bg-card px-2 py-1 font-medium text-primary transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+                  >
+                    <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>{tx("执行轨迹", "Trace")}</span>
+                  </a>
+                </div>
               </li>
             ))}
           </ul>

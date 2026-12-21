@@ -1343,18 +1343,21 @@ class AgentHTTPServer:
         # refused below without ever parsing their body.
         raw_body: dict[str, Any] | None = None
         policy: str | None = None
+        policy_reason: str | None = None
         if principal.kind != "operator" and operation is not None and not operation.operator_only:
             raw_body = {} if upload is not None else self._v1_body(body)
             request_args = ({**raw_body, "action": operation.action}
                             if isinstance(raw_body, Mapping) and operation.action else raw_body)
             allow_request = (upload is None and isinstance(raw_body, Mapping)
                              and operation.client_confirm.applies(request_args))
-            policy = await client_policy.refusal(
+            refused_pair = await client_policy.refusal_with_reason(
                 operation.operation_id, raw_body,
                 client_id=principal.client_id, write=client_policy.writes(operation),
                 allow_request=allow_request)
+            if refused_pair is not None:
+                policy, policy_reason = refused_pair
         if policy is not None:
-            log_refusal(logger, operation, principal, "forbidden")
+            log_refusal(logger, operation, principal, f"forbidden ({policy_reason})" if policy_reason else "forbidden")
             if self._client_ops is not None:  # the action trail keeps the refused call, by name only
                 await self._client_ops.refused(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
                                                operation.operation_id, raw_body if upload is None else {},
