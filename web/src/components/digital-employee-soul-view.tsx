@@ -211,7 +211,7 @@ export function DigitalEmployeeSoulView({
             </div>
             <p className="text-xs text-muted-foreground">
               {tx(
-                "按真实运行时注入顺序（System Prompt → Turn-1 Context → Autonomy）还原该数字员工启动新会话时的完整上下文、受众隔离边界与按需 Playbook 触发结果。",
+                "按真实运行时注入顺序（System Prompt → Turn-1 Context → Autonomy）还原该 Bot 启动新会话时的完整上下文、受众隔离边界与按需 Playbook 触发结果。",
                 "Mirrors the exact runtime injection order (System Prompt -> Turn-1 Context -> Autonomy), audience isolation boundary, and on-demand Playbook triggers on a fresh session.",
               )}
             </p>

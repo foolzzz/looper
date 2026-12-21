@@ -490,8 +490,8 @@ function EventTriageCard({
           </div>
           <p className="text-xs text-muted-foreground">
             {tx(
-              "控制已确认的事件分诊订阅是否运行并唤醒数字员工处理重要事件；超出每日轮次上限的事件自动沉淀至晨报汇总。",
-              "Controls whether confirmed triage subscriptions run and wake the Digital Employee on important events; events beyond the daily turn cap fold into the morning brief.",
+              "控制已确认的事件分诊订阅是否运行并唤醒 Bot 处理重要事件；超出每日轮次上限的事件自动沉淀至晨报汇总。",
+              "Controls whether confirmed triage subscriptions run and wake the Bot on important events; events beyond the daily turn cap fold into the morning brief.",
             )}
           </p>
         </div>
@@ -517,7 +517,7 @@ function EventTriageCard({
             </p>
             <p className="text-xs text-muted-foreground">
               {enabled
-                ? tx("重要订阅事件将实时进入数字员工分诊流程。", "Important subscription events are routed to live triage.")
+                ? tx("重要订阅事件将实时进入 Bot 分诊流程。", "Important subscription events are routed to live triage.")
                 : tx("关闭状态下仅保留配置，不触发自动分诊。", "Disabled: subscriptions stay idle and trigger no triage turns.")}
             </p>
           </div>
@@ -1063,7 +1063,7 @@ export function DigitalEmployeeHubPage({
                             setHeaderRenaming(false);
                           }
                         }}
-                        aria-label={tx("修改数字员工名称", "Edit Digital Employee name")}
+                        aria-label={tx("修改 Bot 名称", "Edit Bot name")}
                         className="h-7 w-44 text-sm font-semibold"
                       />
                       <Button
@@ -1099,7 +1099,7 @@ export function DigitalEmployeeHubPage({
                         size="sm"
                         variant="ghost"
                         data-employee-header-rename=""
-                        aria-label={tx("修改数字员工名称", "Rename Digital Employee")}
+                        aria-label={tx("修改 Bot 名称", "Rename Bot")}
                         title={tx("改名", "Rename")}
                         onClick={() => {
                           setHeaderNameDraft(selectedName);
@@ -1183,7 +1183,7 @@ export function DigitalEmployeeHubPage({
                   {/* Dual Perspective Switcher: Configuration Center vs Prompt Assembly (SOUL.md) */}
                   <div
                     role="tablist"
-                    aria-label={tx("数字员工展示视角", "Digital Employee view perspective")}
+                    aria-label={tx("Bot 展示视角", "Bot view perspective")}
                     className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5"
                   >
                     <button
@@ -1248,7 +1248,7 @@ export function DigitalEmployeeHubPage({
               {!isSoulPerspective && !creatingNew && !consolidating && (
                 <div
                   role="tablist"
-                  aria-label={tx("数字员工中心分区", "Digital Employee Hub sections")}
+                  aria-label={tx("Bot 中心分区", "Bot Hub sections")}
                   className="mt-2.5 flex min-w-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap pt-0.5"
                 >
                   {configTabs.map(({ id: tabId, zh, en, icon: Icon }) => {
@@ -1319,12 +1319,12 @@ export function DigitalEmployeeHubPage({
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-semibold text-foreground">
-                      {tx("新建数字员工", "Create Digital Employee")}
+                      {tx("新建 Bot", "Create Bot")}
                     </h2>
                     <p className="text-xs text-muted-foreground">
                       {tx(
-                        "创建独立职责提示词、模型 Profile、工具权限与路由别名的场景数字员工。",
-                        "Create a dedicated scenario digital employee with its own SOUL prompt, Agent Profile, tools, and routing aliases.",
+                        "创建独立职责提示词、模型 Profile、工具权限与路由别名的 Bot（协调者）。",
+                        "Create a dedicated Bot (Coordinator) with its own SOUL prompt, Agent Profile, tools, and routing aliases.",
                       )}
                     </p>
                   </div>
@@ -1372,7 +1372,7 @@ export function DigitalEmployeeHubPage({
               <div data-employee-consolidate-panel="" className="space-y-2">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-foreground">
-                    {tx("归并停用员工配置", "Consolidate Employees")}
+                    {tx("归并停用 Bot 配置", "Consolidate Bots")}
                   </h2>
                   <Button
                     type="button"
@@ -1404,8 +1404,8 @@ export function DigitalEmployeeHubPage({
                         <p className="text-xs text-muted-foreground">
                           {selectedManager.description ||
                             tx(
-                              "统一查看并编辑该数字员工的基座模型、核心提示词、人设、技能渠道、职责手册、实体盯防与 SOUL.md 启始组装状态。",
-                              "Inspect and configure this Digital Employee's model profile, SOUL prompt, persona, skills/channels, playbooks, watches, and SOUL.md startup assembly.",
+                              "统一查看并编辑该 Bot 的基座模型、核心提示词、人设、技能与连接器、职责手册、实体盯防与 SOUL.md 启始组装状态。",
+                              "Inspect and configure this Bot's model profile, SOUL prompt, persona, skills/connectors, playbooks, watches, and SOUL.md startup assembly.",
                             )}
                         </p>
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -1452,7 +1452,7 @@ export function DigitalEmployeeHubPage({
                     </div>
 
                     <div
-                      aria-label={tx("数字员工状态总览", "Digital Employee status summary")}
+                      aria-label={tx("Bot 状态总览", "Bot status summary")}
                       className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-3"
                     >
                       <div
@@ -1658,8 +1658,8 @@ export function DigitalEmployeeHubPage({
       {deleteTarget && (
         <ConfirmDialog
           title={tx(
-            `确认删除数字员工「${formatEmployeeDisplayName(deleteTarget, locale)}」`,
-            `Delete Digital Employee "${formatEmployeeDisplayName(deleteTarget, locale)}"`,
+            `确认删除 Bot「${formatEmployeeDisplayName(deleteTarget, locale)}」`,
+            `Delete Bot "${formatEmployeeDisplayName(deleteTarget, locale)}"`,
           )}
           onClose={() => {
             if (!lifecycleBusy) {
@@ -1672,12 +1672,12 @@ export function DigitalEmployeeHubPage({
             <p className="text-muted-foreground">
               {deleteTarget.enabled
                 ? tx(
-                    "删除后该员工不再出现在数字员工列表中，历史会话会保留且其 Key 不可复用。",
-                    "Its conversations remain stored, it will no longer appear in the roster, and its key cannot be reused.",
+                    "删除后该 Bot 不再出现在 Bots 列表中，历史会话会保留且其 Key 不可复用。",
+                    "Its conversations remain stored, it will no longer appear in the Bots roster, and its key cannot be reused.",
                   )
                 : tx(
-                    "该停用员工的历史任务与定时计划（置为停用）将安全转挂至数字员工名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
-                    "Historical tasks and disabled schedules will be safely reassigned to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
+                    "该停用 Bot 的历史任务与定时计划（置为停用）将安全转挂至默认秘书名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
+                    "Historical tasks and disabled schedules will be safely reassigned to the default Secretary to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
                   )}
             </p>
             {lifecycleError && (

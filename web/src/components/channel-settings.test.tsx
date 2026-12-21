@@ -121,7 +121,7 @@ describe("Lark bot-token settings", () => {
     const attrLabel = [...container.querySelectorAll("label")].find((node) => node.textContent === "Reply attribution")!;
     const attrSelect = document.getElementById(attrLabel.htmlFor) as HTMLSelectElement;
     const handoffLabel = [...container.querySelectorAll("label")].find(
-      (node) => node.textContent === "Cross-Manager handoff turns",
+      (node) => node.textContent === "Cross-Bot handoff turns",
     )!;
     const handoffSelect = document.getElementById(handoffLabel.htmlFor) as HTMLSelectElement;
 

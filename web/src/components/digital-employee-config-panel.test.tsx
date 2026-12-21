@@ -150,12 +150,12 @@ describe("DigitalEmployeeConfigPanel Split-to-Backoffice flow", () => {
     const panel = host.querySelector("[data-split-backoffice-panel]")!;
     expect(panel).not.toBeNull();
 
-    // Target display name is prefilled from custom manager.name; secretary name defaults to 前台秘书
+    // Target display name is prefilled from custom manager.name; secretary name defaults to 秘书
     const keyInput = panel.querySelector<HTMLInputElement>("[data-split-target-key]")!;
     const nameInput = panel.querySelector<HTMLInputElement>("[data-split-target-name]")!;
     const secInput = panel.querySelector<HTMLInputElement>("[data-split-secretary-name]")!;
     expect(nameInput.value).toBe("值班专员");
-    expect(secInput.value).toBe("前台秘书");
+    expect(secInput.value).toBe("秘书");
 
     // Enter target key and run dry-run preview
     await act(async () => { setInputValue(keyInput, "domain-ops"); });
@@ -169,7 +169,7 @@ describe("DigitalEmployeeConfigPanel Split-to-Backoffice flow", () => {
           c.url === "/api/v1/digital_employees/split_to_backoffice"
           && c.body.target_key === "domain-ops"
           && c.body.target_name === "值班专员"
-          && c.body.secretary_name === "前台秘书"
+          && c.body.secretary_name === "秘书"
           && c.body.dry_run === true,
       ),
     ).toBe(true);

@@ -172,13 +172,13 @@ afterEach(() => {
 describe("task manager model choices", () => {
   it("hides the unavailable model section without requesting or polling", async () => {
     await show(<TaskBox taskId="A" snapshot={null} onReread={vi.fn()} />);
-    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Bot 模型"]')).toBeNull();
     expect(calls).toHaveLength(0);
   });
 
   it("shows the profiles passed in, and does not read", async () => {
     await show(<TaskBox taskId="A" snapshot={snap()} onReread={async () => snap()} />);
-    expect(host.textContent).toContain("数字员工模型");
+    expect(host.textContent).toContain("Bot 模型");
     for (const profile of [SONNET, OPUS]) {
       const row = choice(profile.profile_id);
       expect(row.textContent).toContain(profile.profile_id);
@@ -233,7 +233,7 @@ describe("task manager model choices", () => {
 
   it("disables switching when there are no choices", async () => {
     await show(<TaskBox taskId="A" snapshot={snap({ choices: [] })} onReread={async () => snap()} />);
-    expect(host.textContent).toContain("没有可用的数字员工模型");
+    expect(host.textContent).toContain("没有可用的 Bot 模型");
     expect(host.querySelector("input[type='radio']")).toBeNull();
     expect((button("切换模型") as HTMLButtonElement).disabled).toBe(true);
     expect(field("model")).toBe(SONNET.model);

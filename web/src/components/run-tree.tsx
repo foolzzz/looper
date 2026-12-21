@@ -37,7 +37,7 @@ const order = (a: RunTreeNode, b: RunTreeNode) => a.started_at.localeCompare(b.s
 
 function kindLabel(kind: string, tx: (zh: string, en: string) => string): string {
   if (kind === "coordinator" || kind === "manager" || kind === "task_manager") {
-    return tx("数字员工协调器", "Coordinator");
+    return tx("Bot 协调器", "Bot Coordinator");
   }
   return KINDS[kind] ?? kind;
 }

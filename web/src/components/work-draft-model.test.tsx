@@ -14,7 +14,7 @@ const INVALID = "unknown profile";
 const RUNTIME = "Profile codex/opus: the task Manager runs only on Claude Code for now.";
 
 const ZH = {
-  heading: "数字员工模型",
+  heading: "Bot 模型",
   profile: "配置",
   model: "模型",
   runtime: "运行时",
@@ -73,7 +73,7 @@ let generation: number;
 const calls: { url: string; method: string; raw: string }[] = [];
 
 const settle = async () => { for (let n = 0; n < 20; n += 1) await act(async () => { await Promise.resolve(); }); };
-const section = () => host.querySelector('[aria-label="数字员工模型"]');
+const section = () => host.querySelector('[aria-label="Bot 模型"]');
 const field = (name: string) => section()?.querySelector(`[data-field="${name}"]`)?.textContent ?? "";
 const button = (label: string, root: ParentNode = host) =>
   [...root.querySelectorAll("button")].find(item => item.textContent === label);

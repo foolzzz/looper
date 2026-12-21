@@ -963,7 +963,7 @@ export function DigitalEmployeeStudio({
           >
             {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
             <Sparkles className="h-3.5 w-3.5" />
-            {tx("数字员工工作台", "Digital Employee Studio")}
+            {tx("Bot 工作台", "Bot Studio")}
           </Button>
           {open && (
             <span className="text-xs text-muted-foreground">
@@ -979,7 +979,7 @@ export function DigitalEmployeeStudio({
             <div
               className="flex flex-wrap gap-1 border-b border-border pb-2"
               role="tablist"
-              aria-label={tx("数字员工工作台分区", "Digital Employee Studio sections")}
+              aria-label={tx("Bot 工作台分区", "Bot Studio sections")}
             >
               {tabs.map((item) => (
                 <Button
@@ -1002,7 +1002,7 @@ export function DigitalEmployeeStudio({
 
             {loading && (
               <p role="status" className="text-xs text-muted-foreground">
-                {tx("正在加载数字员工状态…", "Loading studio state…")}
+                {tx("正在加载 Bot 状态…", "Loading Bot studio state…")}
               </p>
             )}
             {error && (
@@ -1146,7 +1146,7 @@ export function DigitalEmployeeStudio({
               <div className="space-y-3">
                 {triggers.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
-                    {tx("当前数字员工尚未绑定任何定时任务或 Webhook。", "No schedules or webhooks bound to this Digital Employee.")}
+                    {tx("当前 Bot 尚未绑定任何定时任务或 Webhook。", "No schedules or webhooks bound to this Bot.")}
                   </p>
                 ) : (
                   <ul className="space-y-2">
@@ -1445,8 +1445,8 @@ export function DigitalEmployeeStudio({
               <div className="space-y-3">
                 <p className="text-xs text-muted-foreground">
                   {tx(
-                    "零工具受限草稿整理仅归档当前数字员工临时工作草稿中的重复、过期或超额未置顶条目，绝不触碰权威知识库与职责手册。",
-                    "Bounded zero-tool Tidy-up archives duplicate, stale, or excess unpinned entries strictly inside this employee's ephemeral working scratchpad. Authoritative vault notes and Playbooks are never touched.",
+                    "零工具受限草稿整理仅归档当前 Bot 临时工作草稿中的重复、过期或超额未置顶条目，绝不触碰权威知识库与职责手册。",
+                    "Bounded zero-tool Tidy-up archives duplicate, stale, or excess unpinned entries strictly inside this Bot's ephemeral working scratchpad. Authoritative vault notes and Playbooks are never touched.",
                   )}
                 </p>
                 <div className="flex flex-wrap items-end gap-2">
@@ -1499,7 +1499,7 @@ export function DigitalEmployeeStudio({
                 </div>
                 {!events || events.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
-                    {tx("该数字员工暂无入站事件记录。", "No inbound events recorded for this Digital Employee yet.")}
+                    {tx("该 Bot 暂无入站事件记录。", "No inbound events recorded for this Bot yet.")}
                   </p>
                 ) : (
                   <ul className="space-y-2">
@@ -1787,13 +1787,13 @@ export function DigitalEmployeeStudio({
                 <div className="space-y-2">
                   <p className="text-xs text-muted-foreground">
                     {tx(
-                      "类型化跨员工协作：question（跳数 ≤ 2）、handoff（worker 层级返回 403 拒绝）、status（仅记录不唤醒目标）。",
-                      "Typed Inter-Employee Collaboration: question (hop ≤ 2), handoff (worker tier refused with 403), status (logged without target wakeup).",
+                      "类型化跨 Bot 协作：question（跳数 ≤ 2）、handoff（worker 层级返回 403 拒绝）、status（仅记录不唤醒目标）。",
+                      "Typed Inter-Bot Collaboration: question (hop ≤ 2), handoff (worker tier refused with 403), status (logged without target wakeup).",
                     )}
                   </p>
                   {!collabs || collabs.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
-                      {tx("该数字员工暂无协作请求。", "No collaboration requests for this Digital Employee yet.")}
+                      {tx("该 Bot 暂无协作请求。", "No collaboration requests for this Bot yet.")}
                     </p>
                   ) : (
                     <ul className="space-y-2">
@@ -1860,7 +1860,7 @@ export function DigitalEmployeeStudio({
 
                   <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleSendCollab(e)}>
                     <div>
-                      <label className={LABEL} htmlFor={`${id}-col-to`}>{tx("目标数字员工 ID", "Target employee ID")}</label>
+                      <label className={LABEL} htmlFor={`${id}-col-to`}>{tx("目标 Bot ID", "Target Bot ID")}</label>
                       <Input id={`${id}-col-to`} value={collabTo} onChange={(e) => setCollabTo(e.target.value)} placeholder="manager-release" />
                     </div>
                     <div>
@@ -1904,8 +1904,8 @@ export function DigitalEmployeeStudio({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-muted-foreground">
                     {tx(
-                      "宿主托管加密连接器凭据库。明文密钥与密文绝不返回给客户端或数字员工。",
-                      "Host-managed encrypted connector credentials. Raw secrets and ciphertext are never returned to clients or employees.",
+                      "宿主托管加密连接器凭据库。明文密钥与密文绝不返回给客户端或 Bot。",
+                      "Host-managed encrypted connector credentials. Raw secrets and ciphertext are never returned to clients or Bots.",
                     )}
                   </p>
                   <Button
@@ -1960,7 +1960,7 @@ export function DigitalEmployeeStudio({
                             </div>
                           </div>
                           <p className="text-xs text-muted-foreground">
-                            {tx("授权数字员工：", "Allowed managers: ")}
+                            {tx("授权 Bot：", "Allowed Bots: ")}
                             {cred.allowed_managers.length > 0
                               ? cred.allowed_managers.join(", ")
                               : tx("无（默认拒绝）", "none (fail-closed)")}
@@ -1999,7 +1999,7 @@ export function DigitalEmployeeStudio({
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className={LABEL} htmlFor={`${id}-cv-mgrs`}>{tx("授权数字员工（逗号分隔）", "Allowed managers (comma-separated)")}</label>
+                    <label className={LABEL} htmlFor={`${id}-cv-mgrs`}>{tx("授权 Bot（逗号分隔）", "Allowed Bots (comma-separated)")}</label>
                     <Input id={`${id}-cv-mgrs`} value={credManagers} onChange={(e) => setCredManagers(e.target.value)} placeholder="manager-ops, manager-dev" />
                   </div>
                   <div className="sm:col-span-2">

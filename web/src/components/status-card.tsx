@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
 import { txStatic, useLocale, type Locale } from "@/lib/i18n";
 import { startRealtimeTopic } from "@/lib/polling";
 import { fetchStatusCard, isStatusCardOff, type StatusManager, type StatusSection, type StatusSession,
@@ -92,7 +93,11 @@ function ManagerLines({ managers }: { managers: StatusManager[] }) {
         const busy = m.sessions.filter((s) => s.state !== "idle");
         return (
           <li key={m.manager_id} className="break-words">
-            {managers.length > 1 && <span className="font-medium">{m.name || m.manager_id}: </span>}
+            {managers.length > 1 && (
+              <span className="font-medium">
+                {formatEmployeeDisplayName({ id: m.manager_id, name: m.name || m.manager_id }, locale)}:{" "}
+              </span>
+            )}
             {busy.length ? busy.map((s) => sessionText(s, locale)).join(tx("；", "; ")) : tx("空闲", "Idle")}
             <span className="text-muted-foreground">{tx(` · ${m.queued} 条排队`, ` · ${m.queued} queued`)}</span>
           </li>
@@ -114,7 +119,7 @@ function Rows({ sections }: { sections: StatusSection[] }) {
   const nextFire = schedules?.next?.find((n) => n.next_fire_at);
   return (
     <div className="divide-y divide-border">
-      {manager && <Row label={tx("数字员工", "Manager")} section={manager}><ManagerLines managers={manager.managers ?? []} /></Row>}
+      {manager && <Row label={tx("Bots", "Bots")} section={manager}><ManagerLines managers={manager.managers ?? []} /></Row>}
       {waiting && (
         <Row label={tx("待你处理", "Waiting for you")} section={waiting}>
           {kinds.length === 0 ? <span className="text-muted-foreground">{tx("无", "Nothing")}</span> : (

@@ -301,7 +301,7 @@ describe("TaskAgentsTab employee mode", () => {
     );
 
     expect(html).toContain("data-employee-coordinator-runs");
-    expect(text(html)).toContain("Employee Coordinator");
+    expect(text(html)).toContain("Bot Coordinator");
     expect(html).toContain('href="#history/task-manager-t-emp-1?task=t-emp-1"');
     expect(html).toContain('href="#history/live-dw-be-1?task=t-emp-1"');
     expect(html).toContain('href="#history/live-dw-fe-2?task=t-emp-1"');

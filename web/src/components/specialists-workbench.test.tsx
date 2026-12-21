@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CommandPalette, clearCommandPaletteCache } from "@/components/command-palette";
+import { clearCommandPaletteCache } from "@/components/command-palette";
 import { DirectWorkerChatView } from "@/components/direct-worker-chat-view";
 import { ProjectSpecialistsPanel } from "@/components/project-specialists-panel";
 import { WorkList } from "@/components/work-list";
@@ -137,45 +137,9 @@ describe("Resident Specialists Sidebar, Project Panel & Direct Worker Chat", () 
     await settle();
 
     const section = host.querySelector<HTMLElement>('[data-work-section="specialists"]');
-    expect(section).not.toBeNull();
-    expect(section?.getAttribute("data-open")).toBe("false");
-    // Browser stand-in guard: zero /api/v1/specialists/list requests on initial collapsed render!
+    expect(section).toBeNull();
+    // Standalone Resident Specialists sidebar entry is retired; zero /api/v1/specialists/list requests on WorkList render.
     expect(specialistListBodies).toHaveLength(0);
-
-    // Expand section -> lazy fetches specialists with strict Wave 2 closed=True payload
-    const toggleBtn = section!.querySelector<HTMLButtonElement>("button")!;
-    await act(async () => {
-      toggleBtn.click();
-    });
-    await settle();
-
-    expect(specialistListBodies).toEqual([{ scope: "all", status: "active" }]);
-    expect(specialistListBodies[0]).not.toHaveProperty("include_global");
-    expect(specialistListBodies[0]).not.toHaveProperty("include_archived");
-    expect(section?.textContent).toContain("常驻专岗 · 2");
-    expect(host.querySelector('[data-work-specialist-item="security-reviewer"]')?.textContent).toContain("全局");
-    expect(host.querySelector('[data-work-specialist-item="web-workbench"]')?.textContent).toContain("项目");
-
-    await act(async () => {
-      host.querySelector<HTMLAnchorElement>('[data-work-specialist-item="web-workbench"]')!.click();
-    });
-    expect(onOpenSpecialist).toHaveBeenCalledWith(expect.objectContaining({ id: "spec-proj-web" }));
-
-    // CommandPalette immediately sees the warmed specialists without waiting for HTTP
-    const onNavigateWork = vi.fn();
-    await act(async () => {
-      root.render(
-        <CommandPalette
-          open={true}
-          onClose={vi.fn()}
-          onNavigatePage={vi.fn()}
-          onNavigateWork={onNavigateWork}
-          onOpenSettings={vi.fn()}
-        />,
-      );
-    });
-    expect(host.textContent).toContain("Security Reviewer");
-    expect(host.textContent).toContain("Web Workbench Specialist");
   });
 
   it("enforces Wave 2 closed=True payloads for ProjectSpecialistsPanel memory update/approve/rollback, modal inline errors, and Escape close", async () => {

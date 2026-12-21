@@ -305,7 +305,7 @@ describe("Work conversation full screen", () => {
 
     const fullCol = host.querySelector<HTMLElement>('[data-work-fullscreen="api"]')!;
     expect(fullCol).not.toBeNull();
-    expect(fullCol.querySelector("h1")?.textContent).toBe("前台秘书");
+    expect(fullCol.querySelector("h1")?.textContent).toBe("秘书");
     expect(fullCol.querySelector('[aria-label="对话历史"]')).not.toBeNull();
     expect(fullCol.querySelector('textarea[aria-label="消息"]')).not.toBeNull();
     expect(attention.closest("[hidden]")).not.toBeNull();

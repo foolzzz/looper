@@ -165,9 +165,9 @@ export const SETTINGS_PAGES = [
     labelZh: "外部渠道",
     descriptionEn:
       "Connect external messaging platforms. Each channel's card says where its credential comes from; saved " +
-      "bot connection, credential and allowlist changes take effect after the server restarts. Chat bindings and Only bound chats apply immediately. Channels admit listed senders by default; a Lark chat binding can admit everyone in that chat. Each Manager can have its own bots; a bot's Manager is set when it is added.",
+      "connector, credential and allowlist changes take effect after the server restarts. Chat bindings and Only bound chats apply immediately. Channels admit listed senders by default; a Lark chat binding can admit everyone in that chat. Each Bot can have its own connectors; a connector's Bot is set when it is added.",
     descriptionZh:
-      "接入外部消息平台。各渠道卡片会标明凭据来源；机器人连接、凭据与白名单改动在服务重启后生效，会话绑定与「仅绑定会话」立即生效。默认仅准入白名单发送者，飞书会话绑定可放行群内全员；每位管家均可配置独立机器人。",
+      "接入外部消息平台。各渠道卡片会标明凭据来源；连接器配置、凭据与白名单改动在服务重启后生效，会话绑定与「仅绑定会话」立即生效。默认仅准入白名单发送者，飞书会话绑定可放行群内全员；每个 Bot 均可配置独立连接器。",
     icon: MessageCircle,
   },
   {

@@ -216,8 +216,8 @@ function described(
   if (isEmployee && steps.length === 0) {
     return {
       state: workerCounts
-        ? (en ? `Digital employees collaborating: ${workerCounts}` : `数字员工协作中：${workerCounts}`)
-        : (en ? "Digital employee coordinating" : "数字员工协作进行中"),
+        ? (en ? `Bot coordinating: ${workerCounts}` : `Bot 协调中：${workerCounts}`)
+        : (en ? "Bot coordinating" : "Bot 协调进行中"),
       errorDetail: "",
     };
   }

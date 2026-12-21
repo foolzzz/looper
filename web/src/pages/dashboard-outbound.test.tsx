@@ -69,7 +69,7 @@ describe("Dashboard outbound figures", () => {
     expect(outbound.textContent).toContain("since ");
     expect(outbound.textContent).toContain("Backoffs & breaker");
     expect(outbound.querySelector("time")?.dateTime).toBe(base.outbound_started_at);
-    const group = container.querySelector('section[aria-label="Manager"]')!;
+    const group = container.querySelector('section[aria-label="Bot"]')!;
     expect(group.innerHTML.indexOf("Proactive messages</p>")).toBeLessThan(group.innerHTML.indexOf('aria-label="Outbound"'));
     expect(group.innerHTML.indexOf('aria-label="Outbound"')).toBeLessThan(group.innerHTML.indexOf("<table"));
   });
@@ -83,7 +83,7 @@ describe("Dashboard outbound figures", () => {
     }
     expect(outbound.textContent).toContain("自 ");
     expect(outbound.textContent).toContain("退避、熔断");
-    const group = container.querySelector('section[aria-label="数字员工"]')!;
+    const group = container.querySelector('section[aria-label="Bot"]')!;
     expect(group.innerHTML.indexOf("主动消息</p>")).toBeLessThan(group.innerHTML.indexOf('aria-label="出站"'));
     expect(group.innerHTML.indexOf('aria-label="出站"')).toBeLessThan(group.innerHTML.indexOf("<table"));
   });

@@ -211,9 +211,9 @@ describe("Chat settings", () => {
   it("names the metrics switch the way the dashboard's off line points to it", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const box = container.querySelector("input[id$='-metrics']") as HTMLInputElement;
-    expect(box.closest("label")!.textContent).toBe("Record Manager experience metrics");
+    expect(box.closest("label")!.textContent).toBe("Record Bot experience metrics");
     await act(async () => { applyLocale("zh"); });
-    expect(box.closest("label")!.textContent).toBe("记录管家体验指标");
+    expect(box.closest("label")!.textContent).toBe("记录 Bot 体验指标");
   });
 
   it("keeps the metrics value when a change is cancelled or fails", async () => {
@@ -623,7 +623,7 @@ describe("Chat settings", () => {
     expect(zh).toContain("最近 24 小时：");
     expect(zh).toContain("账本：登记等你确认的事、决定和谁在做什么");
     expect(zh).toContain("分会话：群和其他人的私聊各用一个会话");
-    expect(zh).toContain("记录管家体验指标");
+    expect(zh).toContain("记录 Bot 体验指标");
     expect(zh).toContain("每轮上下文");
     expect(zh).toContain("时区");
     expect(zh).toContain("回复语言");

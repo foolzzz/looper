@@ -256,8 +256,8 @@ export function SettingsPage({ sub }: { sub: string }) {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
             <span>
               {tx(
-                "角色与编排（角色与模型、工作流模板、数字员工、技能与 MCP）已整合至「数字员工」主页面。",
-                "Roles & Workflows (Roles, Workflows, Digital Employees, and Skills & MCP) now live inside the Digital Employees page.",
+                "角色与编排（角色与模型、工作流模板、Bots、技能与 MCP）已整合至「Bots」主页面。",
+                "Roles & Workflows (Roles, Workflows, Bots, and Skills & MCP) now live inside the Bots page.",
               )}
             </span>
             <a
@@ -272,7 +272,7 @@ export function SettingsPage({ sub }: { sub: string }) {
               }
               className="shrink-0 font-medium text-primary underline underline-offset-2"
             >
-              {tx("前往数字员工中心 →", "Open in Digital Employees →")}
+              {tx("前往 Bots 中心 →", "Open in Bots →")}
             </a>
           </div>
         )}

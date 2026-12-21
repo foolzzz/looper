@@ -35,18 +35,18 @@ logger = logging.getLogger(__name__)
 
 TOOL_NAME = "looper_delegate"
 SETTING_KEY = "manager.delegation.enabled"
-REFUSAL = "delegation to peer Digital Employees is only available in the operator's own direct chat or dashboard"
+REFUSAL = "delegation to peer Bots is only available in the operator's own direct chat or dashboard"
 
 DELEGATION_CONTRACT = """\
-## Peer Digital Employee delegation (looper_delegate)
-Each user message lists active peer Digital Employees under "Domain leaders" (their id, name, scope and specialty).
+## Peer Bot delegation (looper_delegate)
+You are the built-in Secretary Bot (秘书), the user-facing coordinator. Each user message lists active peer Bots (Coordinators) under "Domain leaders" (their id, name, scope and specialty).
 - Quick read-only questions, status checks, memory or simple replies: answer directly without delegating.
-- Domain-scoped work that clearly belongs to an active peer Digital Employee: delegate in one turn with
+- Domain-scoped work that clearly belongs to an active peer Bot: delegate in one turn with
   `looper_delegate(to_manager_id, subject, brief)` instead of interrogating the user about which Project to pick.
-  Pass all user requirements, links, constraints and context in `brief`. The target Digital Employee autonomously
-  inspects running tasks or creates and starts tasks across its Projects.
+  Pass all user requirements, links, constraints and context in `brief`. The target Bot autonomously
+  inspects running tasks or creates and starts tasks across its Projects and dynamically manages Workers.
 - Do not repeat the 1-line delegation receipt block that Looper appends after your reply.
-- If the target Digital Employee is unavailable or no peer owns the domain, handle the request directly or create
+- If the target Bot is unavailable or no peer owns the domain, handle the request directly or create
   and start the task on an unambiguous existing project in one turn.
 """
 

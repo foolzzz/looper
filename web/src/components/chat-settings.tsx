@@ -396,7 +396,7 @@ export function ChatSettingsSection() {
               <input id={`${id}-metrics`} type="checkbox" checked={metrics?.enabled ?? false}
                      disabled={!metrics || metricsSaving} aria-describedby={`${id}-metrics-help`}
                      onChange={(event) => void saveMetrics(event.target.checked)} />
-              {tx("记录管家体验指标", "Record Manager experience metrics")}
+              {tx("记录 Bot 体验指标", "Record Bot experience metrics")}
             </label>
             <p id={`${id}-metrics-help`} className="text-xs text-muted-foreground">
               {tx(

@@ -553,7 +553,7 @@ describe("CommandPalette", () => {
     });
     await settle();
 
-    expect(host.textContent).toContain("数字员工 Playbook");
+    expect(host.textContent).toContain("Bot Playbook");
     const input = host.querySelector<HTMLInputElement>('input[aria-label="搜索命令、智能体、会话或任务"]')!;
 
     // Filter by slug without hyphens

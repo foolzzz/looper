@@ -161,7 +161,7 @@ describe("StatusCard", () => {
     await show();
     const t = text();
     expect(container.querySelector('section[aria-label="实时状态"]')).not.toBeNull();
-    for (const part of ["实时状态", "更新于", "数字员工", "空闲", "2 条排队", "待你处理", "3 项门禁", "下次提醒", "任务", "4 个运行中", "定时任务", "1 个运行中"]) {
+    for (const part of ["实时状态", "更新于", "Bots", "空闲", "2 条排队", "待你处理", "3 项门禁", "下次提醒", "任务", "4 个运行中", "定时任务", "1 个运行中"]) {
       expect(t).toContain(part);
     }
     expect(t).not.toContain("Waiting for you");

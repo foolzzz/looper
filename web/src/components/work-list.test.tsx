@@ -327,9 +327,9 @@ describe("Work list V3", () => {
     // Recent completed filters are not rendered while collapsed.
     expect(endedSection.querySelector("select")).toBeNull();
 
-    // Primary link defaults to 前台秘书.
+    // Primary link defaults to 秘书.
     const managerLink = sessionsSection.querySelector<HTMLAnchorElement>('a[href="#work/manager"]')!;
-    expect(managerLink.textContent?.trim()).toBe("前台秘书");
+    expect(managerLink.textContent?.trim()).toBe("秘书");
 
     // Header actions are icon-only.
     expect(sessionsSection.querySelector('button[aria-label="新建会话"]')).not.toBeNull();

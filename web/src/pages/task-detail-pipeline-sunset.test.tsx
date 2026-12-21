@@ -285,7 +285,7 @@ describe("TaskDetailPage Pipeline UI hiding & historical preservation", () => {
 
     const summary = host.querySelector("[data-employee-execution-summary]");
     expect(summary).not.toBeNull();
-    expect(summary?.textContent).toContain("Employee Coordinator is actively working");
+    expect(summary?.textContent).toContain("Bot Coordinator is actively working");
   });
 
   it("refreshes RunTree when live_worker.state or task.activity fires on an employee task even if cost.runs is unchanged", async () => {

@@ -62,7 +62,7 @@ import type { Binding } from "@/lib/chat-bindings-api";
 
 const PERSONA_TOTAL = 600;
 const PERSONA_FIELDS = [
-  { key: "name", labelZh: "名字", labelEn: "Name", placeholderZh: "前台秘书", placeholderEn: "Front-Desk Secretary", limit: 20 },
+  { key: "name", labelZh: "名字", labelEn: "Name", placeholderZh: "秘书", placeholderEn: "Secretary", limit: 20 },
   { key: "address", labelZh: "对你的称呼", labelEn: "How to address you", placeholderZh: "你", placeholderEn: "you", limit: 20 },
   { key: "tone", labelZh: "语气风格", labelEn: "Tone", placeholderZh: "简洁、直接、结论先行", placeholderEn: "Concise, direct", limit: 200 },
   { key: "notes", labelZh: "补充人设说明", labelEn: "Additional notes", placeholderZh: "工作习惯、输出风格等补充说明…", placeholderEn: "Working habits, formatting notes…", limit: 400 },
@@ -166,8 +166,8 @@ function DefaultPersonaCard({
       </div>
       <p className="text-xs text-muted-foreground">
         {tx(
-          "控制该数字员工对你的称呼、回复语气与补充人设；在共享群聊中自动仅保留名称并隔离私密字段。",
-          "Configures how this digital employee addresses you and communicates; private fields are automatically omitted in shared group chats.",
+          "控制该 Bot 对你的称呼、回复语气与补充人设；在共享群聊中自动仅保留名称并隔离私密字段。",
+          "Configures how this Bot addresses you and communicates; private fields are automatically omitted in shared group chats.",
         )}
       </p>
 
@@ -406,7 +406,7 @@ function DefaultRoleProfileAndPromptCard({
           >
             <div className="flex items-center justify-between gap-2">
               <label htmlFor={`${id}-role-profile`} className="text-xs font-medium text-foreground">
-                {tx("数字员工 Agent Profile", "Digital Employee Agent Profile")}
+                {tx("Bot Agent Profile", "Bot Agent Profile")}
               </label>
               {savingProfile && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
             </div>
@@ -537,8 +537,8 @@ function DefaultRoleProfileAndPromptCard({
           <div className="space-y-3 text-xs">
             <p className="text-muted-foreground">
               {tx(
-                "将覆盖当前自定义的数字员工系统提示词并恢复为 Looper 推荐默认版本。",
-                "This replaces your customized system prompt with Looper's recommended default.",
+                "将覆盖当前自定义的 Bot 系统提示词并恢复为 Looper 推荐默认版本。",
+                "This replaces your customized Bot system prompt with Looper's recommended default.",
               )}
             </p>
             <div className="flex gap-2">
@@ -582,7 +582,7 @@ function SplitToBackofficeCard({
   const [targetKey, setTargetKey] = useState("");
   const [targetName, setTargetName] = useState(initialCustomName);
   const [secretaryName, setSecretaryName] = useState(
-    locale === "en" ? "Front-Desk Secretary" : DEFAULT_SECRETARY_NAME,
+    locale === "en" ? "Secretary" : DEFAULT_SECRETARY_NAME,
   );
   const [moveTemplates, setMoveTemplates] = useState(true);
   const [movePlaybooks, setMovePlaybooks] = useState(true);
@@ -622,7 +622,7 @@ function SplitToBackofficeCard({
   const handlePreview = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!targetKey.trim()) {
-      setError(tx("请先填写目标后台数字员工 Key（例如 domain-ops）。", "Please enter a target employee key (e.g. domain-ops)."));
+      setError(tx("请先填写目标 Bot Key（例如 domain-ops）。", "Please enter a target Bot key (e.g. domain-ops)."));
       return;
     }
     setBusyMode("preview");
@@ -650,8 +650,8 @@ function SplitToBackofficeCard({
       setTargetKey("");
       setNotice(
         tx(
-          `已完成拆分：后台数字员工「${res.target_name}」(${res.target_manager_id}) 已就绪，前台秘书已恢复为「${res.secretary_name}」。`,
-          `Split complete: back-office employee "${res.target_name}" (${res.target_manager_id}) is ready, and front-desk secretary is "${res.secretary_name}".`,
+          `已完成拆分：独立 Bot「${res.target_name}」(${res.target_manager_id}) 已就绪，内置秘书已恢复为「${res.secretary_name}」。`,
+          `Split complete: dedicated Bot "${res.target_name}" (${res.target_manager_id}) is ready, and default Secretary is "${res.secretary_name}".`,
         ),
       );
       await reloadManagers();
@@ -675,7 +675,7 @@ function SplitToBackofficeCard({
         <span className="inline-flex min-w-0 items-center gap-2">
           <GitFork className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
           <span className="truncate font-semibold text-foreground">
-            {tx("拆分为后台数字员工（恢复内置前台秘书）", "Split Domain Work to Back-Office Employee")}
+            {tx("拆分为独立领域 Bot（恢复内置秘书）", "Split Domain Work to Dedicated Bot")}
           </span>
         </span>
         {open ? (
@@ -692,8 +692,8 @@ function SplitToBackofficeCard({
         >
           <p className="text-xs text-muted-foreground">
             {tx(
-              "将当前内置实例中积累的垂直领域模板、职责手册、群聊绑定、路由规则、触发器、盯防与账本迁移至独立的后台数字员工，并恢复轻量、通用的内置前台秘书身份。",
-              "Migrate domain-specific templates, playbooks, chat bindings, routing rules, triggers, watches, and ledger items into a dedicated back-office Digital Employee while restoring the built-in Front-Desk Secretary.",
+              "将当前内置实例中积累的垂直领域模板、职责手册、群聊绑定、路由规则、触发器、盯防与账本迁移至独立的领域 Bot，并恢复轻量、通用的内置秘书身份。",
+              "Migrate domain-specific templates, playbooks, chat bindings, routing rules, triggers, watches, and ledger items into a dedicated domain Bot while restoring the built-in Secretary.",
             )}
           </p>
 
@@ -701,7 +701,7 @@ function SplitToBackofficeCard({
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="space-y-1">
                 <label htmlFor={`${id}-target-key`} className="text-xs font-medium text-muted-foreground">
-                  {tx("目标员工 Key", "Target Key")}
+                  {tx("目标 Bot Key", "Target Bot Key")}
                 </label>
                 <Input
                   id={`${id}-target-key`}
@@ -733,14 +733,14 @@ function SplitToBackofficeCard({
               </div>
               <div className="space-y-1">
                 <label htmlFor={`${id}-secretary-name`} className="text-xs font-medium text-muted-foreground">
-                  {tx("前台秘书名称", "Secretary Name")}
+                  {tx("内置秘书名称", "Secretary Name")}
                 </label>
                 <Input
                   id={`${id}-secretary-name`}
                   data-split-secretary-name=""
                   value={secretaryName}
                   disabled={busyMode !== null}
-                  placeholder={tx(DEFAULT_SECRETARY_NAME, "Front-Desk Secretary")}
+                  placeholder={tx(DEFAULT_SECRETARY_NAME, "Secretary")}
                   onChange={(e) => {
                     setSecretaryName(e.target.value);
                     invalidatePreview();
@@ -800,7 +800,7 @@ function SplitToBackofficeCard({
                   }}
                   className="h-3.5 w-3.5 rounded border-input accent-primary"
                 />
-                <span>{tx("启用前台委派 (looper_delegate)", "Enable delegation (looper_delegate)")}</span>
+                <span>{tx("启用委派 (looper_delegate)", "Enable delegation (looper_delegate)")}</span>
               </label>
             </div>
 
@@ -846,8 +846,8 @@ function SplitToBackofficeCard({
                 </div>
                 <p className="text-muted-foreground">
                   {tx(
-                    `目标员工：「${preview.target_name}」 · 前台秘书：「${preview.secretary_name}」 · 委派：${preview.delegation_enabled ? "开启" : "保持原状"}`,
-                    `Target: "${preview.target_name}" · Secretary: "${preview.secretary_name}" · Delegation: ${preview.delegation_enabled ? "Enabled" : "Unchanged"}`,
+                    `目标 Bot：「${preview.target_name}」 · 秘书：「${preview.secretary_name}」 · 委派：${preview.delegation_enabled ? "开启" : "保持原状"}`,
+                    `Target Bot: "${preview.target_name}" · Secretary: "${preview.secretary_name}" · Delegation: ${preview.delegation_enabled ? "Enabled" : "Unchanged"}`,
                   )}
                 </p>
                 <div className="grid grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-4">
@@ -1024,7 +1024,7 @@ export function DigitalEmployeeConfigPanel({
                   ) : (
                     <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  {manager.archived ? tx("恢复员工", "Restore") : tx("归档员工", "Archive")}
+                  {manager.archived ? tx("恢复 Bot", "Restore") : tx("归档 Bot", "Archive")}
                 </Button>
               )}
               <Button
@@ -1035,7 +1035,7 @@ export function DigitalEmployeeConfigPanel({
                 className="h-7 gap-1 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                {tx("删除员工", "Delete")}
+                {tx("删除 Bot", "Delete")}
               </Button>
             </div>
           )}
@@ -1100,7 +1100,7 @@ export function DigitalEmployeeConfigPanel({
           </div>
           <RegistryList
             title={tx("模板列表", "Templates")}
-            hint={tx("该场景数字员工创建任务时可复用的结构化参数模板。", "Structured task templates used by this scenario employee.")}
+            hint={tx("该 Bot 创建任务时可复用的结构化参数模板。", "Structured task templates used by this Bot.")}
             addLabel={tx("新增模板", "Add template")}
             form={(close) => (
               <TemplateForm
@@ -1131,7 +1131,7 @@ export function DigitalEmployeeConfigPanel({
 
       {confirmDelete && (
         <ConfirmDialog
-          title={tx(`确认删除数字员工「${manager.name}」`, `Delete Digital Employee "${manager.name}"`)}
+          title={tx(`确认删除 Bot「${manager.name}」`, `Delete Bot "${manager.name}"`)}
           onClose={() => {
             if (!deleting) setConfirmDelete(false);
           }}
@@ -1140,12 +1140,12 @@ export function DigitalEmployeeConfigPanel({
             <p className="text-muted-foreground">
               {manager.enabled
                 ? tx(
-                    "删除后该员工不再出现在数字员工列表中，历史会话数据会保留且其 Key 不可复用。",
-                    "Its conversations remain stored but it will no longer appear in the roster, and its key cannot be reused.",
+                    "删除后该 Bot 不再出现在 Bots 列表中，历史会话数据会保留且其 Key 不可复用。",
+                    "Its conversations remain stored but it will no longer appear in the Bots roster, and its key cannot be reused.",
                   )
                 : tx(
-                    "该停用员工的历史任务与定时计划（置为停用）将安全转挂至数字员工名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
-                    "Historical tasks and disabled schedules will be safely reassigned to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
+                    "该停用 Bot 的历史任务与定时计划（置为停用）将安全转挂至默认秘书名下保存，残留群聊绑定会被清理，其 Key 不可复用。",
+                    "Historical tasks and disabled schedules will be safely reassigned to the default Secretary to preserve history, leftover chat bindings will be cleared, and its key cannot be reused.",
                   )}
             </p>
             {deleteError && (
@@ -1276,11 +1276,11 @@ export function DigitalEmployeeBindingsPanel({
         />
       </Card>
 
-      {/* Scenario Employee Sessions */}
+      {/* Scenario Bot Sessions */}
       {!manager.builtin && (
         <Card className="space-y-3 p-4 sm:p-5">
           <h3 className="text-sm font-semibold text-foreground">
-            {tx("独立会话管理", "Employee Sessions")}
+            {tx("独立会话管理", "Bot Sessions")}
           </h3>
           <ManagerSessions managerId={manager.id} />
         </Card>
@@ -1294,7 +1294,7 @@ export function DigitalEmployeeBindingsPanel({
           aria-expanded={cleanupOpen}
           className="flex w-full items-center justify-between text-left text-xs font-medium text-muted-foreground hover:text-foreground"
         >
-          <span>{tx("低频维护：已停用员工与历史会话清理", "Maintenance: Inactive Employees & Session Cleanup")}</span>
+          <span>{tx("低频维护：已停用 Bot 与历史会话清理", "Maintenance: Inactive Bots & Session Cleanup")}</span>
           {cleanupOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </button>
         {cleanupOpen && (

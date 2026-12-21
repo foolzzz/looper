@@ -986,15 +986,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         </select>
         {showManagerFilter && (
           <select
-            aria-label={tx("管家", "Manager")}
+            aria-label={tx("Bot", "Bot")}
             value={managerFilter}
             onChange={(e) => setManagerFilter(e.target.value)}
             className="h-8 max-w-[14rem] rounded-md border border-input bg-transparent px-2 text-xs font-medium text-foreground pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <option value="">{tx("全部管家", "All Managers")}</option>
+            <option value="">{tx("全部 Bots", "All Bots")}</option>
             {managers?.map((manager) => (
               <option key={manager.id} value={manager.id}>
-                {manager.builtin ? tx("默认管家", "Default Manager") : manager.name}
+                {manager.builtin ? tx("秘书（默认）", "Secretary (default)") : manager.name}
                 {!manager.enabled ? tx("（已禁用）", " (disabled)") : ""}
               </option>
             ))}
@@ -1144,11 +1144,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-card px-5 py-4 text-sm text-muted-foreground">
           <span>
             {isZh
-              ? `${managerMissing ? `管家 ${managerFilter} 不可用。` : `无法加载管家列表：${managerError}`} 管家筛选仍处于生效状态。`
-              : `${managerMissing ? `Manager ${managerFilter} is unavailable.` : `Managers could not be loaded: ${managerError}`} The Manager filter is still applied.`}
+              ? `${managerMissing ? `Bot ${managerFilter} 不可用。` : `无法加载 Bots 列表：${managerError}`} Bot 筛选仍处于生效状态。`
+              : `${managerMissing ? `Bot ${managerFilter} is unavailable.` : `Bots could not be loaded: ${managerError}`} The Bot filter is still applied.`}
           </span>
           <Button type="button" variant="outline" size="sm" onClick={() => setManagerFilter("")}>
-            {tx("移除管家筛选", "Remove Manager filter")}
+            {tx("移除 Bot 筛选", "Remove Bot filter")}
           </Button>
         </div>
       )}
@@ -1575,7 +1575,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   className="rounded-md border border-border/70 bg-muted/20 px-3 py-2"
                 >
                   <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
-                    {tx("历史工作流配置（已下线，默认使用数字员工自治模式）", "Legacy workflow preset (deprecated; employee mode is default)")}
+                    {tx("历史工作流配置（已下线，默认使用 Bot 协调与动态 Worker 模式）", "Legacy workflow preset (deprecated; Bot Coordinator mode is default)")}
                   </summary>
                   <div className="mt-2">
                     <WorkflowField rows={workflows.rows} value={workflowKey} onChange={setNewWorkflow}

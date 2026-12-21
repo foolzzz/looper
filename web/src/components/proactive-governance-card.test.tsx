@@ -55,7 +55,7 @@ describe("ProactiveGovernanceCard", () => {
     const findBtn = (label: string) =>
       [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(label)) as HTMLButtonElement;
 
-    const primary = findBtn("启用数字员工主动治理预设（22:00–08:00 免打扰 · 每日 ≤5 条 · 工作日晨报）");
+    const primary = findBtn("启用 Bot 主动治理预设（22:00–08:00 免打扰 · 每日 ≤5 条 · 工作日晨报）");
     expect(primary).toBeDefined();
 
     // Dry-run preview first
@@ -203,7 +203,7 @@ describe("ProactiveGovernanceCard", () => {
 
   it("translates all labels, quick profiles, and horizon buttons live when switching locale to EN and back to ZH", async () => {
     await act(async () => root.render(<ProactiveGovernanceCard />));
-    expect(container.textContent).toContain("数字员工主动治理预设");
+    expect(container.textContent).toContain("Bot 主动治理预设");
     expect(container.textContent).toContain("安静托管");
     expect(container.textContent).toContain("标准办公");
     expect(container.textContent).toContain("高敏值守");
@@ -211,7 +211,7 @@ describe("ProactiveGovernanceCard", () => {
     await act(async () => {
       applyLocale("en");
     });
-    expect(container.textContent).toContain("Digital Employee Proactive Governance Presets");
+    expect(container.textContent).toContain("Bot Proactive Governance Presets");
     expect(container.textContent).toContain("Quiet");
     expect(container.textContent).toContain("Balanced");
     expect(container.textContent).toContain("High-Alert");
@@ -221,7 +221,7 @@ describe("ProactiveGovernanceCard", () => {
     await act(async () => {
       applyLocale("zh");
     });
-    expect(container.textContent).toContain("数字员工主动治理预设");
+    expect(container.textContent).toContain("Bot 主动治理预设");
     expect(container.textContent).toContain("1h+ 全部积压");
   });
 });

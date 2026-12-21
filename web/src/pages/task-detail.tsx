@@ -267,9 +267,9 @@ export function employeePhaseBadge(
   } else if (stopping > 0) {
     label = tx(`${stopping} 位停止中`, `${stopping} stopping`);
   } else if (task.phase === "coordinating" || task.phase === "working" || idle > 0) {
-    label = tx("数字员工协同中", "Coordinating");
+    label = tx("Bot 协调中", "Coordinating");
   } else {
-    label = tx("等待数字员工响应", "Waking coordinator");
+    label = tx("等待 Bot 响应", "Waking coordinator");
   }
   return (
     <div className="flex items-center gap-1.5">
@@ -793,7 +793,7 @@ function EmployeeExecutionSummary({
         <div className="flex flex-wrap items-center gap-2">
           <Bot className="h-4 w-4 text-primary" aria-hidden="true" />
           <h3 id="task-employee-execution-title" className="text-sm font-semibold">
-            {tx("数字员工执行进展", "Employee Execution Progress")}
+            {tx("Bot 协调与 Worker 进展", "Bot Coordinator & Worker Progress")}
           </h3>
           <Badge variant={isActive ? "default" : task.status === "completed" ? "success" : task.status === "failed" ? "destructive" : "outline"}>
             {employeeStatusLabel(task.status, isActive, tx)}
@@ -937,15 +937,15 @@ function EmployeeExecutionSummary({
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin text-primary" aria-hidden="true" />
           {tx(
-            "数字员工协调器正在分析任务并调度执行，当前尚未派生独立 Live Worker 席位。",
-            "Employee Coordinator is actively working; no separate Live Worker seats spawned yet.",
+            "Bot 协调器正在分析任务并调度执行，当前尚未派生独立 Live Worker 席位。",
+            "Bot Coordinator is actively working; no separate Live Worker seats spawned yet.",
           )}
         </p>
       ) : (
         <p className="text-xs text-muted-foreground">
           {tx(
-            "本次任务由数字员工协调器直接处理，未派生独立 Live Worker 席位。",
-            "Handled directly by the Employee Coordinator (no separate Live Worker seats spawned).",
+            "本次任务由 Bot 协调器直接处理，未派生独立 Live Worker 席位。",
+            "Handled directly by the Bot Coordinator (no separate Live Worker seats spawned).",
           )}
         </p>
       )}
@@ -1309,7 +1309,7 @@ function TaskProgress({ task }: { task: TaskDetail }) {
           <div className="rounded-lg border border-border bg-card px-4 py-3">
             <p className="mb-2 text-xs text-muted-foreground">
               {task.coordinator_mode === "employee"
-                ? tx("数字员工协调器最新进展", "Latest note from the Coordinator")
+                ? tx("Bot 协调器最新进展", "Latest note from the Coordinator")
                 : "Latest note from the Planner"}{" "}
               · {formatTime(latest.at)}
             </p>
@@ -1860,7 +1860,7 @@ function EmployeeLegacyFallbackConversation({ taskId }: { taskId: string }) {
             href={`#work/task/${encodeURIComponent(taskId)}`}
             className="inline-flex items-center rounded-md px-2 py-1 text-xs text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
           >
-            {tx("前往工作台与数字员工对话", "Open in Work to talk with the coordinator")}
+            {tx("前往工作台与 Bot 对话", "Open in Work to talk with the Bot")}
           </a>
         </div>
       )}

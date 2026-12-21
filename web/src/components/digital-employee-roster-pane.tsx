@@ -55,7 +55,7 @@ export function formatEmployeeDisplayName(
   const normalized =
     item.id === "manager" ? digitalEmployeeDisplayName(item.name) : item.name.trim() || item.id;
   if (item.id === "manager" && normalized === DEFAULT_DIGITAL_EMPLOYEE_NAME) {
-    return locale === "en" ? "Front-Desk Secretary" : DEFAULT_DIGITAL_EMPLOYEE_NAME;
+    return locale === "en" ? "Secretary" : DEFAULT_DIGITAL_EMPLOYEE_NAME;
   }
   return normalized;
 }
@@ -69,7 +69,7 @@ function statusDotClass(manager: ManagerInfo): string {
 
 function initialsOf(label: string): string {
   const clean = label.trim();
-  if (!clean) return "DE";
+  if (!clean) return "BT";
   return clean.slice(0, 2).toUpperCase();
 }
 
@@ -221,7 +221,7 @@ export function DigitalEmployeeRosterPane({
       })()
     : selectedManager
       ? formatEmployeeDisplayName(selectedManager, locale)
-      : tx(DEFAULT_DIGITAL_EMPLOYEE_NAME, "Front-Desk Secretary");
+      : tx(DEFAULT_DIGITAL_EMPLOYEE_NAME, "Secretary");
 
   const handleSelect = (id: string) => {
     onSelect(id);
@@ -491,7 +491,7 @@ export function DigitalEmployeeRosterPane({
   const renderRosterItems = (compact: boolean, scrollable: boolean) => (
     <div
       role="listbox"
-      aria-label={tx("数字员工列表", "Digital Employees")}
+      aria-label={tx("Bots 列表", "Bots")}
       className={cn(
         "space-y-1 p-2",
         scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain",
@@ -499,7 +499,7 @@ export function DigitalEmployeeRosterPane({
     >
       {visibleEmployees.length === 0 && archivedEmployees.length === 0 ? (
         <div className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
-          {tx("没有匹配的数字员工", "No matching digital employees")}
+          {tx("没有匹配的 Bot", "No matching Bots")}
         </div>
       ) : (
         <>
@@ -510,7 +510,7 @@ export function DigitalEmployeeRosterPane({
               {frontDeskEmployees.length > 0 && (
                 <div data-roster-partition="frontdesk" className="space-y-1">
                   <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    {tx("前台接待", "Front-Desk")}
+                    {tx("默认协调者", "Default Coordinator")}
                   </div>
                   {frontDeskEmployees.map((m) => renderEmployeeRow(m, false))}
                 </div>
@@ -524,7 +524,7 @@ export function DigitalEmployeeRosterPane({
                   )}
                 >
                   <div className="px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    {tx("后台数字员工", "Digital Employees")}
+                    {tx("Bots", "Bots")}
                   </div>
                   {backOfficeEmployees.map((m) => renderEmployeeRow(m, false))}
                 </div>
@@ -657,7 +657,7 @@ export function DigitalEmployeeRosterPane({
                 setMobileOpen(false);
                 onToggleConsolidate();
               }}
-              aria-label={tx("归并场景员工", "Consolidate scenario employees")}
+              aria-label={tx("归并 Bot 配置", "Consolidate Bots")}
               className="h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 p-0"
             >
               <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
@@ -671,7 +671,7 @@ export function DigitalEmployeeRosterPane({
               setMobileOpen(false);
               onToggleCreate();
             }}
-            aria-label={tx("新建数字员工", "New Digital Employee")}
+            aria-label={tx("新建 Bot", "New Bot")}
             className="h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 p-0"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -699,7 +699,7 @@ export function DigitalEmployeeRosterPane({
       <aside
         data-employee-roster=""
         data-collapsed={collapsed ? "true" : "false"}
-        aria-label={tx("数字员工目录", "Digital Employee Directory")}
+        aria-label={tx("Bots 目录", "Bots Directory")}
         className={cn(
           "hidden shrink-0 flex-col border-r border-border bg-card/30 transition-[width] duration-150 md:flex",
           collapsed ? "w-14" : "w-64 lg:w-72",
@@ -716,7 +716,7 @@ export function DigitalEmployeeRosterPane({
             <div className="flex min-w-0 items-center gap-1.5">
               <Bot className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
               <span className="truncate text-xs font-semibold tracking-tight text-foreground">
-                {tx("数字员工", "Digital Employees")}
+                {tx("Bots", "Bots")}
               </span>
               <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px] leading-none tabular-nums">
                 {visibleCount}
@@ -732,8 +732,8 @@ export function DigitalEmployeeRosterPane({
                   size="sm"
                   variant={creatingNew ? "default" : "ghost"}
                   data-employee-create-btn=""
-                  aria-label={tx("新建数字员工", "New Digital Employee")}
-                  title={tx("新建数字员工", "New Digital Employee")}
+                  aria-label={tx("新建 Bot", "New Bot")}
+                  title={tx("新建 Bot", "New Bot")}
                   onClick={onToggleCreate}
                   className="h-7 w-7 p-0"
                 >
@@ -745,8 +745,8 @@ export function DigitalEmployeeRosterPane({
                     size="sm"
                     variant={consolidating ? "outline" : "ghost"}
                     data-employee-consolidate-btn=""
-                    aria-label={tx("归并员工配置", "Consolidate employees")}
-                    title={tx("归并停用或冗余员工配置", "Consolidate employees")}
+                    aria-label={tx("归并 Bot 配置", "Consolidate Bots")}
+                    title={tx("归并停用或冗余 Bot 配置", "Consolidate Bots")}
                     onClick={onToggleConsolidate}
                     className="h-7 w-7 p-0"
                   >
@@ -760,8 +760,8 @@ export function DigitalEmployeeRosterPane({
               size="sm"
               variant="ghost"
               data-employee-roster-collapse=""
-              aria-label={collapsed ? tx("展开员工列表", "Expand roster") : tx("收起员工列表", "Collapse roster")}
-              title={collapsed ? tx("展开员工列表", "Expand roster") : tx("收起员工列表", "Collapse roster")}
+              aria-label={collapsed ? tx("展开 Bots 列表", "Expand roster") : tx("收起 Bots 列表", "Collapse roster")}
+              title={collapsed ? tx("展开 Bots 列表", "Expand roster") : tx("收起 Bots 列表", "Collapse roster")}
               onClick={() => setCollapsed((v) => !v)}
               className="h-7 w-7 p-0 text-muted-foreground"
             >
@@ -787,7 +787,7 @@ export function DigitalEmployeeRosterPane({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={tx("筛选名称、ID 或 #别名…", "Filter by name, ID or #alias…")}
-                aria-label={tx("筛选数字员工", "Filter digital employees")}
+                aria-label={tx("筛选 Bot", "Filter Bots")}
                 className="h-7 pl-8 pr-7 text-xs"
               />
               {query && (
@@ -817,8 +817,8 @@ export function DigitalEmployeeRosterPane({
               type="button"
               size="sm"
               variant={creatingNew ? "default" : "ghost"}
-              aria-label={tx("新建数字员工", "New Digital Employee")}
-              title={tx("新建数字员工", "New Digital Employee")}
+              aria-label={tx("新建 Bot", "New Bot")}
+              title={tx("新建 Bot", "New Bot")}
               onClick={onToggleCreate}
               className="h-8 w-8 p-0"
             >

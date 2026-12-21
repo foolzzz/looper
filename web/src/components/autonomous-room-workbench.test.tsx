@@ -263,44 +263,18 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
     expect(details?.textContent).toContain("Missing 409 conflict details when worktree is dirty");
   });
 
-  it("promotes a live worker to a Resident Specialist via 1-click modal in LiveWorkerPanel", async () => {
-    const promoteCalls: Record<string, unknown>[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+  it("renders consensus badge in LiveWorkerPanel and omits the retired Resident Specialist promote entry", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      const body = init?.body ? JSON.parse(String(init.body)) : {};
       if (url.endsWith("/api/v1/live_workers/read")) {
         return new Response(JSON.stringify({
           status: "ok",
           result: { worker: makeWorker(), events: [], room_messages: [] },
         }), { status: 200 });
       }
-      if (url.endsWith("/api/v1/specialists/promote_from_dispatch")) {
-        promoteCalls.push(body);
-        return new Response(JSON.stringify({
-          status: "ok",
-          result: {
-            specialist: {
-              id: "spec-backend-1",
-              scope: body.scope,
-              project_id: body.project_id ?? null,
-              slug: body.slug,
-              display_name: body.display_name,
-              role_kind: "work",
-              role_key: "backend",
-              charter: body.charter ?? "",
-              owned_paths: body.owned_paths ?? [],
-              worktree_mode: "worktree",
-              max_concurrency: 2,
-              direct_chat_enabled: true,
-              memory_distill_mode: body.memory_distill_mode ?? "auto",
-            },
-          },
-        }), { status: 200 });
-      }
       return new Response(JSON.stringify({ status: "ok", result: {} }), { status: 200 });
     }));
 
-    const onPromoted = vi.fn();
     await act(async () => {
       root.render(
         <LiveWorkerPanel
@@ -313,51 +287,15 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
             working_seats: [],
             open_concerns: [],
           }}
-          onPromoted={onPromoted}
         />,
       );
     });
     await settle();
 
-    // Consensus badge renders in header and exactly ONE promote button exists
+    // Consensus badge renders in header and the retired standalone specialist promote button is absent
     expect(host.querySelector("[data-consensus-badge]")).not.toBeNull();
-    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(1);
-
-    // Open Promote modal & verify Escape closes it cleanly
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>("[data-live-worker-promote]")!.click();
-    });
-    expect(document.body.querySelector("[data-promote-specialist-modal]")).not.toBeNull();
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-    });
+    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(0);
     expect(document.body.querySelector("[data-promote-specialist-modal]")).toBeNull();
-
-    // Re-open Promote modal, switch scope to Global, and submit
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>("[data-live-worker-promote]")!.click();
-    });
-    const modal = document.body.querySelector("[data-promote-specialist-modal]");
-    expect(modal).not.toBeNull();
-
-    // Switch scope to Global and submit
-    await act(async () => {
-      modal!.querySelector<HTMLButtonElement>('[data-promote-scope="global"]')!.click();
-    });
-    await act(async () => {
-      modal!.querySelector<HTMLButtonElement>("[data-promote-submit]")!.click();
-    });
-    await settle();
-
-    expect(promoteCalls).toHaveLength(1);
-    expect(promoteCalls[0]).toMatchObject({
-      dispatch_id: "disp-backend-1",
-      scope: "global",
-      slug: "backend",
-      memory_distill_mode: "auto",
-    });
-    expect(onPromoted).toHaveBeenCalledTimes(1);
-    expect(host.querySelector("[data-live-worker-notice]")?.textContent).toContain("@backend");
   });
 
   it("omits broadcast to=['all'] when @mention targets a specific seat and keeps single promote button on error", async () => {
@@ -404,7 +342,7 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
     expect(sentPayloads[0]).not.toHaveProperty("to");
     expect(sentPayloads[0]).toMatchObject({ task_id: "task-mention-route", body: "请 @backend 先跑一遍单测" });
 
-    // Even when LiveWorkerPanel renders an error alert, only ONE promote button exists
+    // Even when LiveWorkerPanel renders an error alert, the retired promote button stays absent
     await act(async () => {
       root.render(
         <LiveWorkerPanel
@@ -415,6 +353,6 @@ describe("Autonomous Room @mention, Circuit-Break, Consensus & Promote", () => {
       );
     });
     await settle();
-    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-live-worker-promote]")).toHaveLength(0);
   });
 });

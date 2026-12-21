@@ -71,7 +71,7 @@ function sourceLabel(source: string): string {
 
 function blockReason(choice: TaskManagerChoice): string | null {
   if (typeof choice.problem === "string" && choice.problem) return choice.problem;
-  if (choice.compatible === false) return "此配置与数字员工不兼容";
+  if (choice.compatible === false) return "此配置与 Bot 不兼容";
   return null;
 }
 
@@ -191,12 +191,12 @@ export function WorkTaskManagerModel(props: Props) {
   if (!snapshot) return null;
 
   return (
-    <section aria-label="数字员工模型" className="space-y-3 border-b border-border p-4">
-      <h2 className="text-sm font-semibold">数字员工模型</h2>
-      {snapshot && snapshot.choices.length === 0 && <p className="text-sm">没有可用的数字员工模型</p>}
+    <section aria-label="Bot 模型" className="space-y-3 border-b border-border p-4">
+      <h2 className="text-sm font-semibold">Bot 模型</h2>
+      {snapshot && snapshot.choices.length === 0 && <p className="text-sm">没有可用的 Bot 模型</p>}
       {snapshot && snapshot.choices.length > 0 && (
         <fieldset disabled={writesLocked} className="min-w-0 space-y-2 border-0 p-0">
-          <legend className="sr-only">数字员工配置</legend>
+          <legend className="sr-only">Bot 配置</legend>
           {snapshot.inherit && (
             <label data-choice="inherit" className="block rounded-md border border-border p-3 text-sm pointer-coarse:min-h-11 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring">
               <span className="flex items-center gap-2">
