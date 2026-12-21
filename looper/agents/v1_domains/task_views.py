@@ -205,7 +205,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/tasks/search",
         "Search across tasks, live worker summaries, room messages and PR/branch references.",
-        "Search across PR/watch/branch references, tasks, live worker dispatches and task room messages. "
+        "Search across tasks, live worker summaries, room messages and PR/branch references. "
         "Normalizes GitHub PR URLs to owner/repo#number for direct task lookup.",
         _object(
             {

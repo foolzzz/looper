@@ -76,13 +76,14 @@ OPERATIONS = (
               _object({"workspace": STEP_WORKSPACE}), risk="high", confirms=True),
     Operation("workspaces.cleanup_preview", "POST", "/api/v1/workspaces/cleanup_preview",
               "Preview stale worktrees, orphan directories, stale attention tasks and orphaned manager references.",
-              "Preview stale task worktrees, orphan checkouts, stale failed/stopped tasks and orphaned manager "
-              "attributions eligible for cleanup without modifying disk or database state.",
+              "Preview stale worktrees, orphan directories, stale attention tasks and orphaned manager references. "
+              "Inspects disk and database state without modifying either.",
               _CLEANUP_REQ, _CLEANUP_RES, risk="read", operator_only=True, level=ActionLevel.INSIDE),
     Operation("workspaces.cleanup_run", "POST", "/api/v1/workspaces/cleanup_run",
               "Clean stale task worktrees, verifiable orphan directories, stale tasks and orphaned manager links.",
-              "Safely commit and remove stale non-running task worktrees and verifiable orphan directories, "
-              "archive stale failed/stopped tasks, and re-attribute tasks pointing at removed managers to default.",
+              "Clean stale task worktrees, verifiable orphan directories, stale tasks and orphaned manager links. "
+              "Safely commits and removes stale non-running worktrees, archives stale failed/stopped tasks, "
+              "and re-attributes orphaned manager links.",
               _CLEANUP_REQ, _CLEANUP_RES, risk="write", operator_only=True, level=ActionLevel.MACHINE),
 )
 

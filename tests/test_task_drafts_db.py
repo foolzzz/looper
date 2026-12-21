@@ -496,7 +496,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "specialists.archive", "specialists.create", "specialists.direct_chat.close",
         "specialists.get", "specialists.list",
         "specialists.memory.approve_draft", "specialists.memory.rollback", "specialists.memory.update",
-        "specialists.promote_from_dispatch", "specialists.update"}
+        "specialists.promote_from_dispatch", "specialists.update",
+        # Operator-only cross-task search and workspace hygiene; no Manager tool.
+        "tasks.search", "workspaces.cleanup_preview", "workspaces.cleanup_run"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

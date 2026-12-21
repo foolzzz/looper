@@ -572,10 +572,16 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
                                         engine_failure=failures.Failure(failures.FailureCause.USAGE_LIMIT) if frozen else
                                         failures.TIMED_OUT)
                 deadline = min(deadline, max(0, _prepared.deadline - time.monotonic()))
-            prompt_file = system_prompt.write_file(runtime_root)
+            prompt_file = await asyncio.to_thread(system_prompt.write_file, runtime_root)
             try:
-                command = launch.runtime.run_command(launch.executable(claude_bin), cwd=directory, prompt_file=prompt_file,
-                                                     launch=launch, max_turns=config.max_turns)
+                command = await asyncio.to_thread(
+                    launch.runtime.run_command,
+                    launch.executable(claude_bin),
+                    cwd=directory,
+                    prompt_file=prompt_file,
+                    launch=launch,
+                    max_turns=config.max_turns,
+                )
             except RuntimeUnsupported as exc:
                 return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc),
                                     engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)

@@ -1160,43 +1160,18 @@ def _login_modules() -> dict[str, Any]:
             "coco": coco_login, "agy": agy_login}
 
 
-_LOGIN_CACHE_TTL_SECONDS = 10.0
-_login_view_cache: dict[tuple[str, Any], tuple[float, dict[str, str | bool]]] = {}
-
-
-def clear_login_cache() -> None:
-    """Clear the short-lived in-process OAuth ``login_view`` cache."""
-    _login_view_cache.clear()
-
-
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """Read the login state for each listed OAuth provider from its runtime's ``login_view`` concurrently with a short TTL cache."""
+    """Read the login state for each listed OAuth provider concurrently from its runtime's ``login_view``."""
     import asyncio
-    import time
 
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
     if not types:
         return {}
-    modules = _login_modules()
-    now = time.monotonic()
-    result: dict[str, dict[str, str | bool]] = {}
-    pending: list[tuple[str, Any]] = []
-    for kind, module in modules.items():
-        if kind not in types:
-            continue
-        fn = module.login_view
-        cached = _login_view_cache.get((kind, fn))
-        if cached is not None and (now - cached[0]) < _LOGIN_CACHE_TTL_SECONDS:
-            result[kind] = dict(cached[1])
-        else:
-            pending.append((kind, fn))
-    if pending:
-        fetched = await asyncio.gather(*(fn() for _, fn in pending))
-        ts = time.monotonic()
-        for (kind, fn), value in zip(pending, fetched):
-            _login_view_cache[(kind, fn)] = (ts, dict(value))
-            result[kind] = dict(value)
-    return result
+    modules = [(kind, module) for kind, module in _login_modules().items() if kind in types]
+    if not modules:
+        return {}
+    views = await asyncio.gather(*(module.login_view() for _, module in modules))
+    return {kind: dict(view) for (kind, _), view in zip(modules, views)}
 
 
 def unset_price_defaults(provider: ProviderSpec, name: str) -> dict[str, float | None]:

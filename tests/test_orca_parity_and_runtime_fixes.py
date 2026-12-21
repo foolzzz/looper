@@ -83,8 +83,7 @@ def test_agent_profiles_list_skips_oauth_login_probes(monkeypatch) -> None:
     assert calls == [False]
 
 
-def test_logins_runs_concurrently_and_caches_by_function_identity(monkeypatch) -> None:
-    profile_registry.clear_login_cache()
+def test_logins_runs_oauth_login_views_concurrently(monkeypatch) -> None:
     started = 0
     release = asyncio.Event()
 
@@ -113,18 +112,65 @@ def test_logins_runs_concurrently_and_caches_by_function_identity(monkeypatch) -
         {"auth": AuthKind.OAUTH.value, "oauth_runtime_type": "grok"},
     ]
 
-    async def _run() -> tuple[dict, dict, dict]:
+    async def _run() -> tuple[dict, dict, int]:
         first = await profile_registry._logins(providers)
-        second = await profile_registry._logins(providers)
-        # Replacing login_view with a new function (like pytest monkeypatch) bypasses old cache entry.
+        after_first = started
         mod_a.login_view = AsyncMock(return_value={"signed_in": False, "kind": "a2"})
-        third = await profile_registry._logins(providers)
-        return first, second, third
+        second = await profile_registry._logins(providers)
+        return first, second, after_first
 
-    first, second, third = asyncio.run(_run())
-    assert started == 2  # both ran concurrently and second call hit TTL cache
-    assert first["codex"]["signed_in"] is True and second["grok"]["signed_in"] is True
-    assert third["codex"]["signed_in"] is False
+    first, second, after_first = asyncio.run(_run())
+    assert after_first == 2 and started == 3
+    assert first["codex"]["signed_in"] is True and first["grok"]["signed_in"] is True
+    assert second["codex"]["signed_in"] is False
+
+
+def test_agy_remove_idle_homes_short_circuits_fresh_homes_and_preserves_nested_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+    from looper.agents.runtimes import agy
+
+    runs = tmp_path / "agy" / "runs"
+    runs.mkdir(parents=True)
+
+    fresh_home = runs / ("a" * 32)
+    (fresh_home / "nested" / "deep").mkdir(parents=True)
+    (fresh_home / "nested" / "deep" / "file.txt").write_text("fresh", encoding="utf-8")
+
+    stale_home = runs / ("b" * 32)
+    (stale_home / "nested").mkdir(parents=True)
+    (stale_home / "nested" / "old.txt").write_text("stale", encoding="utf-8")
+
+    mixed_home = runs / ("c" * 32)
+    (mixed_home / "nested").mkdir(parents=True)
+    fresh_leaf = mixed_home / "nested" / "active.log"
+    fresh_leaf.write_text("still active", encoding="utf-8")
+
+    now = time.time()
+    stale_ts = now - agy.RUN_HOME_IDLE_SEC - 120
+    for target in (stale_home / "nested" / "old.txt", stale_home / "nested", stale_home):
+        os.utime(target, (stale_ts, stale_ts), follow_symlinks=False)
+    for target in (mixed_home / "nested", mixed_home):
+        os.utime(target, (stale_ts, stale_ts), follow_symlinks=False)
+    os.utime(fresh_leaf, (now, now), follow_symlinks=False)
+
+    scanned_dirs: list[str] = []
+    real_scandir = os.scandir
+
+    def _spy_scandir(path="."):
+        scanned_dirs.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _spy_scandir)
+    agy._remove_idle_homes(runs, now)
+
+    assert fresh_home.is_dir()
+    assert not stale_home.exists()
+    assert mixed_home.is_dir()
+    # Fresh home must short-circuit on its own lstat without ever calling scandir inside it.
+    assert not any(str(fresh_home) in d for d in scanned_dirs)
 
 
 # ---------------------------------------------------------------------------
