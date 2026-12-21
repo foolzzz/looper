@@ -1,7 +1,8 @@
 """Full task pages and details for both API clients and the dashboard."""
 
 from ...db import tasks
-from .. import projects
+from .. import projects, task_search
+from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ
 from ..ops.config import answered
 from ..ops.service import _plain
@@ -199,10 +200,61 @@ OPERATIONS = (
     Operation("tasks.detail", "POST", "/api/v1/tasks/detail", "Read a task's full detail.",
         "Read a task's full detail. Includes configuration, history, workspaces and cost.",
         _object({"task_id": {"type": "string", "minLength": 1}}, closed=True), TASK_DETAIL, risk="read"),
+    Operation(
+        "tasks.search",
+        "POST",
+        "/api/v1/tasks/search",
+        "Search across tasks, live worker summaries, room messages and PR/branch references.",
+        "Search across PR/watch/branch references, tasks, live worker dispatches and task room messages. "
+        "Normalizes GitHub PR URLs to owner/repo#number for direct task lookup.",
+        _object(
+            {
+                "query": {"type": "string", "minLength": 1, "maxLength": 500},
+                "project_id": {"type": "string", "minLength": 1, "maxLength": 96},
+                "include_archived": _BOOL,
+                "limit": {"type": "integer", "minimum": 1, "maximum": task_search.MAX_LIMIT},
+            },
+            ["query"],
+            closed=True,
+        ),
+        _object(
+            {
+                "query": _STR,
+                "count": _INT,
+                "hits": _array(
+                    _object(
+                        {
+                            "kind": {"type": "string", "enum": ["reference", "task", "live_worker", "room_message"]},
+                            "task_id": _STR,
+                            "task_title": _STR,
+                            "task_status": _STR,
+                            "project_id": _NULL_STR,
+                            "seat_key": _NULL_STR,
+                            "matched_ref": _NULL_STR,
+                            "snippet": _STR,
+                            "updated_at": _NULL_STR,
+                        },
+                        closed=True,
+                    )
+                ),
+            },
+            closed=True,
+        ),
+        risk="read",
+        operator_only=True,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
 async def run(server, operation, arguments, principal, headers):
+    if operation.operation_id == "tasks.search":
+        return await task_search.search_tasks_and_references(
+            query=str(arguments["query"]),
+            project_id=arguments.get("project_id"),
+            include_archived=bool(arguments.get("include_archived", True)),
+            limit=int(arguments.get("limit", task_search.DEFAULT_LIMIT)),
+        )
     if operation.operation_id == "tasks.detail":
         detail = _plain(await answered(projects.task_detail(arguments["task_id"])))
         if principal.kind != "operator":  # channel sender ids (chat user ids) are the operator's to see

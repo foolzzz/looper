@@ -1160,10 +1160,43 @@ def _login_modules() -> dict[str, Any]:
             "coco": coco_login, "agy": agy_login}
 
 
+_LOGIN_CACHE_TTL_SECONDS = 10.0
+_login_view_cache: dict[tuple[str, Any], tuple[float, dict[str, str | bool]]] = {}
+
+
+def clear_login_cache() -> None:
+    """Clear the short-lived in-process OAuth ``login_view`` cache."""
+    _login_view_cache.clear()
+
+
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """Read the login state for each listed OAuth provider from its runtime's ``login_view``."""
+    """Read the login state for each listed OAuth provider from its runtime's ``login_view`` concurrently with a short TTL cache."""
+    import asyncio
+    import time
+
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
-    return {kind: await module.login_view() for kind, module in _login_modules().items() if kind in types}
+    if not types:
+        return {}
+    modules = _login_modules()
+    now = time.monotonic()
+    result: dict[str, dict[str, str | bool]] = {}
+    pending: list[tuple[str, Any]] = []
+    for kind, module in modules.items():
+        if kind not in types:
+            continue
+        fn = module.login_view
+        cached = _login_view_cache.get((kind, fn))
+        if cached is not None and (now - cached[0]) < _LOGIN_CACHE_TTL_SECONDS:
+            result[kind] = dict(cached[1])
+        else:
+            pending.append((kind, fn))
+    if pending:
+        fetched = await asyncio.gather(*(fn() for _, fn in pending))
+        ts = time.monotonic()
+        for (kind, fn), value in zip(pending, fetched):
+            _login_view_cache[(kind, fn)] = (ts, dict(value))
+            result[kind] = dict(value)
+    return result
 
 
 def unset_price_defaults(provider: ProviderSpec, name: str) -> dict[str, float | None]:
@@ -1328,7 +1361,12 @@ def _limits() -> dict[str, Any]:
     }
 
 
-async def registry_view(*, server_claude: str = "claude", manager_id: str | None = None) -> dict[str, Any]:
+async def _registry_view(
+    *,
+    server_claude: str = "claude",
+    manager_id: str | None = None,
+    include_logins: bool = True,
+) -> dict[str, Any]:
     """Runtime/vendor types and saved runtimes, accounts, models and profiles, with usage counts; with
     ``manager_id``, the usage only of that Manager's own tasks, session, profile and templates."""
     from ..db import profile_registry as db
@@ -1341,7 +1379,7 @@ async def registry_view(*, server_claude: str = "claude", manager_id: str | None
     await acp_reviewer_settings.ensure_registered(acp)
     uses = await db.profile_usage(manager_id=manager_id)
     providers = await db.list_providers()
-    logins = await _logins(providers)
+    logins = await _logins(providers) if include_logins else {}
     models = await db.list_models()
     runtime_rows = [row for row in await db.list_runtimes() if row["type"] != "acp" or acp.ready]
     runtime_types = [type_view(a) for a in runtimes.ADAPTERS.values() if a.type != "acp" or acp.ready]
@@ -1368,6 +1406,15 @@ async def registry_view(*, server_claude: str = "claude", manager_id: str | None
                    "models": {name: price.view() for name, price in BUILTIN_PRICES.items()}},
         "limits": _limits(),
     }
+
+
+async def registry_view(*, server_claude: str = "claude", manager_id: str | None = None) -> dict[str, Any]:
+    """Runtime/vendor types and saved runtimes, accounts, models and profiles, with usage counts; with
+    ``manager_id``, the usage only of that Manager's own tasks, session, profile and templates."""
+    return await _registry_view(server_claude=server_claude, manager_id=manager_id, include_logins=True)
+
+
+_DEFAULT_REGISTRY_VIEW = registry_view
 
 
 # --- Runtimes ---

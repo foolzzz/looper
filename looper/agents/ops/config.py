@@ -384,8 +384,11 @@ def _provider_listed(view: Mapping[str, Any]) -> dict[str, Any]:
     return listed
 
 
-async def _registry(call: Call | None = None) -> dict[str, Any]:
-    return await profile_registry.registry_view(manager_id=call.manager_id if call and call.scoped else None)
+async def _registry(call: Call | None = None, *, include_logins: bool = True) -> dict[str, Any]:
+    manager_id = call.manager_id if call and call.scoped else None
+    if not include_logins and profile_registry.registry_view is profile_registry._DEFAULT_REGISTRY_VIEW:
+        return await profile_registry._registry_view(manager_id=manager_id, include_logins=False)
+    return await profile_registry.registry_view(manager_id=manager_id)
 
 
 async def _unshared(call: Call, request: Awaitable[T], profile: Mapping[str, Any]) -> T:
@@ -423,7 +426,7 @@ def _profile_answer(answer: Mapping[str, Any], registry: Mapping[str, Any]) -> d
 
 async def _profiles(call: Call) -> dict[str, Any]:
     arguments, action = call.arguments, call.arguments["action"]
-    registry = await _registry(call)
+    registry = await _registry(call, include_logins=(action != "list"))
     if action == "list":
         return {"profiles": [_profile_listed(p, registry["profiles"]) for p in registry["profiles"]],
                 "runtimes": [{"runtime_id": r["runtime_id"], "name": r["name"], "type": r["type"],

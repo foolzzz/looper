@@ -2543,6 +2543,35 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
                     print(f"{event}: {json.dumps(data, ensure_ascii=False)}", flush=True)
         return EXIT_OK
     status, answer = ctx.api().call(operation.method, operation.path, body)
+    # API clients cannot pass start=true on task_create directly (client_policy ALLOW_OWN allows
+    # task_create without start followed by task_control.start on their own task). Keep the first
+    # request unchanged for operators and direct callers, then transparently fall back on 403.
+    if (
+        status == 403
+        and not ctx.operator
+        and operation.path in (f"{API_PREFIX}/ops/task_create", f"{API_PREFIX}/tools/task_create")
+        and isinstance(body, Mapping)
+        and body.get("start") is True
+        and isinstance(answer.get("error"), Mapping)
+        and answer["error"].get("code") == "forbidden"
+        and (set(body) - {"start"}) <= {"requirement", "title", "project"}
+    ):
+        start_op: Generated | None = getattr(args, "_start_operation", None)
+        if start_op is not None:
+            create_body = {key: value for key, value in body.items() if key != "start"}
+            status2, created = ctx.api().call(operation.method, operation.path, create_body)
+            if created.get("status") != "ok":
+                return finish(status2, created, ctx.as_json, ctx.session)
+            result2 = created.get("result")
+            task_id = result2.get("task_id") if isinstance(result2, Mapping) else None
+            if not isinstance(task_id, str) or not task_id.strip():
+                return finish(status2, created, ctx.as_json, ctx.session)
+            status3, started = ctx.api().call(start_op.method, start_op.path, {"task_id": task_id})
+            if started.get("status") == "ok":
+                started_res = started.get("result") if isinstance(started.get("result"), Mapping) else {}
+                merged = {"status": "ok", "result": {**dict(result2), **dict(started_res), "task_id": task_id}}
+                return finish(status3, merged, ctx.as_json, ctx.session)
+            return finish(status3, {**started, "create": created} if ctx.as_json else started, ctx.as_json, ctx.session)
     return finish(status, answer, ctx.as_json, ctx.session)
 
 
@@ -2767,6 +2796,7 @@ def build_parser(document: Mapping[str, Any] | None) -> Parser:
         sub.set_defaults(_run=hand.run)
     parents: dict[str, Any] = {}
     found: dict[tuple[str, str], Generated] = {}
+    task_create_sub: Parser | None = None
     for head, tail, summary, description, operation in generated_operations(document or {"paths": {}}):
         if head in HAND_COMMANDS:
             children = hand_groups.get(head)
@@ -2782,6 +2812,8 @@ def build_parser(document: Mapping[str, Any] | None) -> Parser:
             sub = commands.add_parser(head, help=_escape(summary), description=description)
             _add_operation(sub, operation)
             sub.set_defaults(_run=_run_generated)
+            if head == "task-create":
+                task_create_sub = sub
             continue
         if head not in parents:
             group = commands.add_parser(head, help=f"{head} operations (see: loopercli {head} --help)")
@@ -2789,6 +2821,8 @@ def build_parser(document: Mapping[str, Any] | None) -> Parser:
         sub = parents[head].add_parser(tail, help=_escape(summary), description=description)
         _add_operation(sub, operation)
         sub.set_defaults(_run=_run_generated)
+    if task_create_sub is not None:
+        task_create_sub.set_defaults(_start_operation=found.get(("task-control", "start")))
     _add_aliases(commands, found, set(HAND_COMMANDS) | set(commands.choices))
     return parser
 
