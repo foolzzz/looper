@@ -1075,7 +1075,7 @@ class LiveWorkerPool:
         if handle.specialist_id:
             meta["specialist_id"] = handle.specialist_id
         settings = handle.launch_settings
-        launch = handle.launch
+        launch = getattr(handle, "launch", None)
         if launch is not None and callable(getattr(launch, "record", None)):
             with contextlib.suppress(Exception):
                 launch_rec = launch.record()
@@ -3459,7 +3459,7 @@ class LiveWorkerPool:
             out_tok_delta = max(0, int(result.output_tokens or 0))
             from .run_usage import Usage as _RunUsage
 
-            launch = handle.launch
+            launch = getattr(handle, "launch", None)
             actual_model = result.model or (getattr(launch, "model", None) if launch is not None else None)
             has_tokens = bool(raw_in_delta or out_tok_delta or cache_read_delta or cache_create_delta)
             turn_usage = (

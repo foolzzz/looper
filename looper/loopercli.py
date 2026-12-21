@@ -2548,7 +2548,7 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
     # request unchanged for operators and direct callers, then transparently fall back on 403.
     if (
         status == 403
-        and not ctx.operator
+        and not getattr(ctx, "operator", False)
         and operation.path in (f"{API_PREFIX}/ops/task_create", f"{API_PREFIX}/tools/task_create")
         and isinstance(body, Mapping)
         and body.get("start") is True
