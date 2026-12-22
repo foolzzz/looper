@@ -32,10 +32,10 @@ from . import RuntimeUnsupported, dsh
 
 log = logging.getLogger(__name__)
 
-SUPPORTED_VERSION = "0.2.2-rc.5"
+SUPPORTED_VERSION = "0.3.0-rc.4"
 PLUGIN_DIR = Path(__file__).resolve().parent / "dsh_plugins"
 
-# The plugins today's default runner turns off (runners/dsh/src/sdk.ts), minus the two headless-only ids that do not
+# The plugins today's default runner turns off (runners/dsh/src/sdk.ts), minus the headless-only ids that do not
 # exist in the sdk profile and minus ``llm-deepseek``, which here is the model adapter that points at the endpoint.
 RUNNER_DISABLED = (
     "hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-manager", "credentials", "authorization",
@@ -46,20 +46,23 @@ RUNNER_DISABLED = (
     "agent-team", "tool-agent-team", "tool-subagent-fork", "ptc-runtime", "workflow-ptc", "tool-workflow",
     "web", "web-search-deepseek", "web-deepseek-api", "web-fetch-http", "tool-web",
     "skill", "skill-filesystem", "tool-skill", "goal", "goal-round-driver", "command-goal", "tool-goal",
+    "upstream-skills", "cli-account",
 )
 # Plugins only the sdk profile ships (the installed sdk dump minus the headless dump) that must stay off. The kept
 # ones are ``sdk-app-startup`` and ``sdk-jsonrpc-server`` (the entry itself) and ``time-context`` (a read-only clock).
 SDK_ONLY_DISABLED = (
-    "connection", "deliverable-file-references", "file-reference-local", "file-upload", "office-kit", "present",
-    "schedule", "skill-office", "tool-ask-user", "tool-office", "tool-schedule", "workspace", "workspace-dependencies",
+    "action-cards", "connection", "cordis-host-runner", "creation-recommendations", "deliverable-file-references",
+    "file-reference-local", "file-upload", "mcp-manager", "office-kit", "plugin-recommendations", "present",
+    "schedule", "skill-office", "tool-ask-user", "tool-cordis", "tool-document", "tool-schedule", "workspace",
+    "workspace-dependencies",
 )
 # Plugins that open a listener or a channel from outside to the session.
 REVERSE_CHANNEL_DISABLED = ("remote-access", "typert", "typert-loader", "typert-gateway")
 REVERSE_CHANNEL_PREFIX = "typert"
 # Tool plugins whose tools the model must not see: the shell is Looper's own (see ``dsh_plugins/bash``), and the
-# working-directory, todo, plan-mode and MCP-resource tools are not part of the runner's tool set either.
+# todo, plan-mode and MCP-resource tools are not part of the runner's tool set either.
 TOOL_PLUGINS_DISABLED = (
-    "bash-sandbox", "pwsh-sandbox", "tool-todo", "tool-working-directory", "plan-mode", "mcp-resources",
+    "bash-sandbox", "pwsh-sandbox", "tool-todo", "plan-mode", "mcp-resources",
 )
 # The permission presets wait for a confining shell service that Looper's shell is not, so the entry could never
 # activate. Off, a healthy launch has no inactive entry and any "did not activate" warning is a hard signal.
@@ -198,7 +201,7 @@ def plugin_fingerprint(directory: Path = PLUGIN_DIR) -> str:
 
 # The digest of the tree that ships. A change to any plugin file must change this line in the same commit; the
 # launch recomputes the digest and refuses to start on a difference (a tampered or half-upgraded installation).
-LOOPER_PLUGINS_FINGERPRINT = "8500c09e5cb61041249f9bb2a62a7c47f5aca47c0db7aeae4f8acd7c78a5b99c"
+LOOPER_PLUGINS_FINGERPRINT = "8c2f2effa6721cec6ff69e17017037ea9f583ae87061ffee92bfabccdadd88d2"
 
 
 def require_plugin_integrity(directory: Path = PLUGIN_DIR, expected: str | None = None) -> str:

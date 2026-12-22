@@ -1143,7 +1143,7 @@ const {apply} = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-ski
 let provider;
 const control = {signal: new AbortController().signal, invalidate() {}};
 const ctx = {skills: {registerProvider(make) {provider = make(control);}},
-             get() {}, on() {}, effect() {}, logger: {warn() {}}};
+             get() {}, on() {}, effect() {}, inject() {}, logger: {warn() {}}};
 apply(ctx, {...JSON.parse(process.argv[3]), dshHome: process.argv[4], agentsHome: process.argv[4]});
 try {console.log(JSON.stringify(await provider.list({cwd: process.cwd()})));}
 finally {await provider.dispose();}
@@ -1887,9 +1887,9 @@ def test_dsh_channel_timeout_or_cancel_reaps_process(tmp_path, cancel):
     asyncio.run(asyncio.wait_for(run(), 15))
 
 
-@pytest.mark.parametrize("version,code,help_code", [("0.2.2-rc.5", 0, 0), ("0.2.1-rc.3", 0, 0),
-                                                  ("unreadable", 0, 0), ("0.2.2-rc.5", 3, 0),
-                                                  ("0.2.2-rc.5", 0, 2)])
+@pytest.mark.parametrize("version,code,help_code", [("0.3.0-rc.4", 0, 0), ("0.2.2-rc.5", 0, 0),
+                                                  ("unreadable", 0, 0), ("0.3.0-rc.4", 3, 0),
+                                                  ("0.3.0-rc.4", 0, 2)])
 def test_dsh_probe_is_isolated_and_pins_the_verified_version(tmp_path, monkeypatch, version, code, help_code):
     from fake_claude import fake_claude
 
@@ -1911,7 +1911,7 @@ print('--profile --patch --json --session-id')
 sys.exit({help_code})
 ''')
     probe = runtimes.adapter("dsh").probe(executable)
-    supported = version == "0.2.2-rc.5" and code == 0 and help_code == 0
+    supported = version == "0.3.0-rc.4" and code == 0 and help_code == 0
     assert (probe.error is None) is supported
     assert bool(probe.capabilities) is supported
     if supported:
@@ -1939,7 +1939,7 @@ for name in ('HOME', 'DSH_HOME', 'DSH_AGENTS_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA
     assert pathlib.Path(os.environ[name]) == root / name.lower()
 with open({str(seen)!r}, 'a') as f:
     f.write(json.dumps({{'argv': sys.argv[1:], 'root': str(root)}}) + '\\n')
-print('dsh 0.2.2-rc.5' if sys.argv[1:] == ['--version'] else 'dsh --profile headless --json')
+print('dsh 0.3.0-rc.4' if sys.argv[1:] == ['--version'] else 'dsh --profile headless --json')
 ''')
     # Reproduce /var -> /private/var even on hosts without that system alias.
     monkeypatch.setattr(dsh.tempfile, "tempdir", str(alias))
@@ -1979,8 +1979,8 @@ def test_installed_dsh_probe_and_patch_composition_without_boot(tmp_path):
         pytest.skip("Installed DSH is required for composition validation")
     runtime = runtimes.adapter("dsh")
     probe = runtime.probe(executable)
-    if probe.version != "0.2.2-rc.5":
-        pytest.skip("Composition is verified only against DSH 0.2.2-rc.5")
+    if probe.version != "0.3.0-rc.4":
+        pytest.skip("Composition is verified only against DSH 0.3.0-rc.4")
     assert probe.error is None
     launch = _run_launch(tmp_path)
     command = runtime.run_command(executable, cwd=tmp_path, prompt_file=_run_prompt_file(tmp_path), launch=launch)
@@ -2038,7 +2038,7 @@ assert.deepEqual(replacement.config, {
   json: {__jsExpr: 'ctx.headlessStartup.json'},
 });
 const warnings = [];
-const rowsComposed = applyEntryPatches([source], [patch], (...args) => warnings.push(args));
+const {data: rowsComposed} = applyEntryPatches([source], [patch], (...args) => warnings.push(args));
 assert.deepEqual(warnings, []);
 // Replace the two modules with local counting plugins; all id selection, dependency and config evaluation
 // still run through the actual installed loader, without starting MCP or an LLM.
@@ -2513,12 +2513,13 @@ const ctx = new Context();
 let effects = 0;
 const canary = () => { effects++; writeFileSync('escaped.txt', 'mutation'); throw Error('canary executed'); };
 const provide = (name, value) => ctx.reflect.provide(name, value);
-await ctx.plugin((await load('dsh-session')).default).await();
+await ctx.plugin((await load('dsh-session-store')).default).await();
+await ctx.plugin((await load('dsh-session-data-persisted')).default).await();
 await ctx.plugin((await load('dsh-session-projection')).default).await();
 provide('workingDirectory', {get() {return process.cwd();}, async ensure() {return process.cwd();}});
 await ctx.plugin((await load('dsh-system-prompt')).default, {}).await();
 await ctx.plugin((await load('dsh-tools')).default, {}).await();
-await ctx.plugin(await load('dsh-tool-executor-native'), {}).await();
+await ctx.plugin(await load('dsh-tool-registry-native'), {}).await();
 await ctx.plugin((await load('dsh-sandbox-policy')).default,
   {mode: 'danger-full-access', workspaceRoot: process.cwd()}).await();
 await ctx.plugin((await load('dsh-fs-sandbox')).default, {}).await();
@@ -2544,8 +2545,16 @@ for (const name of ['mcp__looper__read', 'mcp__catalog__read', 'mcp__looper__une
     output: {schema: {type: 'string'}}, async execute() {canary(); return '';} }));
 }
 let agent;
+let writableData;
+let restoredData;
+let detachWritable;
 if (options.consult) {
-  const session = ctx.sessions.create('writable-worker', {meta: {cwd: process.cwd()}});
+  await ctx.plugin(await load('dsh-session-persistence-jsonl'), {root: process.cwd() + '/native-worker'}).await();
+  writableData = await ctx.sessionData.create('writable-worker', {cwd: process.cwd()});
+  const session = ctx.sessions.prepare(writableData, {mode: 'create'});
+  await writableData.flush();
+  detachWritable = ctx.sessions.enter(session);
+  ctx.sessions.announce(session);
   (await load('dsh-sandbox-policy')).setSandboxMode(session, 'danger-full-access');
   agent = {id: session.id, session, ctx};
 }
@@ -2560,16 +2569,13 @@ try {
   unlinkSync('control.txt');
   if (options.consult) {
     // Persist and restore with the official backend/reader. The saved writable mode must not win.
-    await ctx.plugin(await load('dsh-session-persistence-jsonl'), {root: process.cwd() + '/native-worker'}).await();
-    const handle = await ctx.sessionPersistence.create(agent.session.header);
-    await handle.append(Array.from({length: agent.session.seq}, (_, seq) => agent.session.eventAt(seq)));
-    await handle.close();
-    const reader = await ctx.sessionPersistence.open(agent.id, 'read');
-    const stored = await reader.read();
-    const {Session} = await load('dsh-session');
-    agent.session = Session.fromRestore(agent.id, stored.events, reader.header,
-      reader.inheritedEventCount, stored.eventState);
-    await reader.close();
+    await ctx.sessionPersistence.flush?.();
+    detachWritable();
+    await writableData.close();
+    restoredData = await ctx.sessionData.open(agent.id, {mode: 'write'});
+    const {Session} = await load('dsh-session-store');
+    agent.session = Session.fromData(restoredData, {mode: 'restore'});
+    await restoredData.flush();
     assert.equal(ctx.sandboxPolicy.resolve({session: agent.session}).mode, 'danger-full-access');
   }
   writeFileSync('source.txt', 'needle\n');
@@ -2617,6 +2623,7 @@ try {
   assert.ok(plugin.diagnostics.some(row => row.serverName === 'catalog' && row.status === 'omitted'));
   console.log(JSON.stringify(denied));
 } finally {
+  await restoredData?.close();
   await ctx.fiber.dispose();
 }
 '''
@@ -2778,7 +2785,7 @@ def test_dsh_disposable_serve_reads_back_all_four_roles_and_resident_owners(tmp_
             assert channels and all(not channel["enabled"] for channel in channels)
             registry = api.post("/api/v1/registry/view", {})["result"]
             detected = [row for row in registry["runtimes"] if row["type"] == "dsh"]
-            assert len(detected) == 1 and detected[0]["version"] == "0.2.2-rc.5"
+            assert len(detected) == 1 and detected[0]["version"] == "0.3.0-rc.4"
             api.post("/api/v1/runtimes/probe", {"runtime_id": "rt-dsh"})["result"]
             provider = api.post("/api/v1/provider_accounts/create", {
                 "name": "disposable-messages", "vendor_type": "custom",
@@ -2912,7 +2919,7 @@ def test_dsh_profile_create_and_update_reject_xhigh_with_effort_field(monkeypatc
                 "name": "dsh-effort-test",
                 "type": "dsh",
                 "executable": "",
-                "version": "0.2.2-rc.5",
+                "version": "0.3.0-rc.4",
                 "capabilities": sorted(c.value for c in dsh_runtime.capabilities),
                 "probe_error": None,
                 "launcher": "native",
@@ -2959,3 +2966,11 @@ def test_dsh_profile_create_and_update_reject_xhigh_with_effort_field(monkeypatc
         assert "max is the highest tier; medium and xhigh are not supported" in str(update_exc.value)
 
     run_db(exercise, monkeypatch, timeout=30)
+
+
+def test_dsh_tool_summary_formats_apply_patch() -> None:
+    runtime = runtimes.adapter("dsh")
+    patch = "*** Begin Patch\n*** Update File: looper/agents/runtimes/dsh.py\n@@\n-a\n+b\n*** End Patch\n"
+    assert runtime.tool_summary("apply_patch", {"input": patch}) == "apply_patch: looper/agents/runtimes/dsh.py"
+    assert runtime.tool_summary("apply_patch", {"path": "src/app.ts"}) == "apply_patch: src/app.ts"
+    assert runtime.tool_summary("apply_patch", {"input": ""}) == "Tool: apply_patch"

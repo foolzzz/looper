@@ -41,11 +41,15 @@ def installation(tmp_path, monkeypatch):
     executable, node = shutil.which("dsh"), shutil.which("node")
     if not executable or not node or not shutil.which("pnpm"):
         pytest.skip("GAP: installed dsh, pnpm and Node are required; no replacement/download")
-    engine = plugins.DshEngine()
+    engine = plugins.DshEngine(executable=executable)
     if engine.version() != plugins.SUPPORTED_DSH:
         pytest.skip(f"GAP: exact dsh {plugins.SUPPORTED_DSH} unavailable; no substitution")
     # The sdk transport resolves node from the service PATH only.
-    monkeypatch.setenv("PATH", os.pathsep.join((str(Path(node).parent), os.defpath)))
+    monkeypatch.setenv("PATH", os.pathsep.join(dict.fromkeys((
+        str(Path(node).parent),
+        str(Path(shutil.which("pnpm") or "").parent),
+        os.defpath,
+    ))))
     previous = set_capability(SdkCapability(composition_ready=True))
     manager = SessionManager(tmp_path / "runtime", ceiling=1, executable=executable)
     yield SimpleNamespace(executable=executable, engine=engine, manager=manager, root=tmp_path / "runtime")

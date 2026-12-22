@@ -55,7 +55,7 @@ PROFILE = "looper-plugin"  # the one shared DSH profile a stored plugin version 
 PLUGIN_DIR = "plugin"  # the copied source, inside the plugin tree
 TREE_DIR = "tree"  # the plugin tree, inside a staging directory
 LAUNCH_ENTRIES = (PLUGIN_DIR, "node_modules")  # what a launch's DSH profile needs from the stored tree
-SUPPORTED_DSH = "0.2.2-rc.5"
+SUPPORTED_DSH = "0.3.0-rc.4"
 
 SANDBOX_WARNING = "插件工具不受 DSH 沙箱约束，在进程内以操作者身份执行。"
 KEY_WARNING = "在准入网关上线之前，插件还能读到这个 Profile 的模型 API key。"
@@ -1077,7 +1077,9 @@ _DISABLED = ("hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-
              "deepseek-account", "llm-deepseek-account", "llm-pi-ai", "otel", "session-log-deepseek",
              "plugin-package-inventory-deepseek", "session-title-llm", "agent-instructions", "remote-access", "typert",
              "typert-loader", "typert-gateway", "connection", "file-upload", "session-telemetry-otel",
-             "web-search-deepseek", "web-deepseek-api")
+             "web-search-deepseek", "web-deepseek-api",
+             "action-cards", "creation-recommendations", "plugin-recommendations", "mcp-manager",
+             "cordis-host-runner", "tool-cordis", "upstream-skills", "cli-account")
 _KEY_ENV = "DEEPSEEK_API_KEY"
 _PROBE_SCRIPT = """\
 const [, , name] = process.argv
