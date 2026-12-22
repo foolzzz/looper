@@ -758,7 +758,7 @@ struct WorkbenchView: View {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 18, height: 22)
+                            .frame(minWidth: 32, minHeight: 32)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1124,7 +1124,7 @@ struct WorkbenchView: View {
             Text(error)
                 .font(.footnote)
                 .foregroundStyle(LooperTheme.danger)
-            Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             Button(store.tx("重试", "Retry")) {
                 Task {
                     await store.refreshBootstrap()
@@ -1134,6 +1134,14 @@ struct WorkbenchView: View {
             .font(.caption.weight(.semibold))
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            Button {
+                store.lastErrorMessage = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.tx("关闭错误提示", "Dismiss error"))
         }
     }
 

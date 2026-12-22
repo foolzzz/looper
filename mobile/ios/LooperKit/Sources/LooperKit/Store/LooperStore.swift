@@ -416,6 +416,10 @@ public final class LooperStore {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "running", "in_progress", "executing", "planning":
             return tx("进行中", "Running")
+        case "working":
+            return tx("运行中", "Working")
+        case "idle":
+            return tx("待命", "Idle")
         case "waiting_user", "waiting", "needs_you", "awaiting_user":
             return tx("待你处理", "Needs You")
         case "cost_hold", "awaiting_budget":
@@ -2301,6 +2305,10 @@ public final class LooperStore {
     @discardableResult
     public func createSession(name: String, profileId: String? = nil) async -> ManagerSessionInfo? {
         guard let server = activeServer else { return nil }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return nil
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -2327,6 +2335,10 @@ public final class LooperStore {
 
     public func renameSession(sessionId: String, name: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -2347,6 +2359,10 @@ public final class LooperStore {
 
     public func archiveSession(sessionId: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -2366,6 +2382,10 @@ public final class LooperStore {
 
     public func restoreSession(sessionId: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {

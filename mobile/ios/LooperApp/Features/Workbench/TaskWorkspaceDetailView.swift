@@ -2820,10 +2820,15 @@ struct LiveWorkerDetailSheet: View {
             } else {
                 VStack(spacing: 8) {
                     TextField(
-                        store.tx(
-                            "向 \(displaySeatKey) 发送追改或打断指令...",
-                            "Send steer or interrupt instruction to \(displaySeatKey)..."
-                        ),
+                        worker.taskId.isEmpty
+                            ? store.tx(
+                                "向 \(displaySeatKey) 发送追改指令...",
+                                "Send steer instruction to \(displaySeatKey)..."
+                            )
+                            : store.tx(
+                                "向 \(displaySeatKey) 发送追改或打断指令...",
+                                "Send steer or interrupt instruction to \(displaySeatKey)..."
+                            ),
                         text: $messageDraft,
                         axis: .vertical
                     )
@@ -2848,20 +2853,20 @@ struct LiveWorkerDetailSheet: View {
                         .controlSize(.small)
                         .disabled(!canSendMessage)
 
-                        Button {
-                            Task { await sendInstruction(interrupt: true) }
-                        } label: {
-                            Text(store.tx("⚡ 打断并转向", "⚡ Interrupt"))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LooperTheme.warning)
-                        .controlSize(.small)
-                        .disabled(!canSendMessage)
-
                         if !worker.taskId.isEmpty {
+                            Button {
+                                Task { await sendInstruction(interrupt: true) }
+                            } label: {
+                                Text(store.tx("⚡ 打断并转向", "⚡ Interrupt"))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LooperTheme.warning)
+                            .controlSize(.small)
+                            .disabled(!canSendMessage)
+
                             Button(role: .destructive) {
                                 Task { await releaseWorker() }
                             } label: {

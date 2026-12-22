@@ -660,6 +660,45 @@ struct FleetPulseAndSessionRoutingTests {
         #expect(fullStore.fleetPulse == nil)
         #expect(fullStore.lastErrorMessage == nil)
     }
+
+    @Test("LooperStore localizes working/idle status labels and guards read_only session mutations")
+    @MainActor
+    func storeWorkingIdleLocalizationAndReadOnlySessionMutations() async throws {
+        let (roProfile, roTokens) = try makeProfileAndStore(deviceId: "dev-fp-ro-sess", scope: .readOnly)
+        let roStub = FleetPulseStubClient(initialPulse: FleetPulseSnapshot())
+        let store = LooperStore(
+            tokenStore: roTokens,
+            profileStore: InMemoryServerProfileStore(profiles: [roProfile], activeId: roProfile.id),
+            clientFactory: { _, _ in roStub }
+        )
+
+        store.languagePreference = .zh
+        #expect(store.localizedStatusLabel("working") == "运行中")
+        #expect(store.localizedStatusLabel("idle") == "待命")
+        store.languagePreference = .en
+        #expect(store.localizedStatusLabel("working") == "Working")
+        #expect(store.localizedStatusLabel("idle") == "Idle")
+
+        let created = await store.createSession(name: "Should Not Create")
+        #expect(created == nil)
+        #expect(roStub.sessionMutationCallCount == 0)
+        #expect(store.lastErrorMessage?.contains("read-only") == true)
+
+        store.lastErrorMessage = nil
+        await store.renameSession(sessionId: "op-1", name: "Blocked")
+        #expect(roStub.sessionMutationCallCount == 0)
+        #expect(store.lastErrorMessage?.contains("read-only") == true)
+
+        store.lastErrorMessage = nil
+        await store.archiveSession(sessionId: "op-1")
+        #expect(roStub.sessionMutationCallCount == 0)
+        #expect(store.lastErrorMessage?.contains("read-only") == true)
+
+        store.lastErrorMessage = nil
+        await store.restoreSession(sessionId: "op-1")
+        #expect(roStub.sessionMutationCallCount == 0)
+        #expect(store.lastErrorMessage?.contains("read-only") == true)
+    }
 }
 
 private final class FleetPulseStubClient: LooperClientProtocol, @unchecked Sendable {
@@ -669,6 +708,7 @@ private final class FleetPulseStubClient: LooperClientProtocol, @unchecked Senda
     private(set) var fleetPulseCallCount = 0
     private(set) var reassignCallCount = 0
     private(set) var rerouteCallCount = 0
+    private(set) var sessionMutationCallCount = 0
 
     init(initialPulse: FleetPulseSnapshot) {
         self.initialPulse = initialPulse
@@ -725,6 +765,26 @@ private final class FleetPulseStubClient: LooperClientProtocol, @unchecked Senda
     func disconnect() async throws {}
     func streamServerEvents(lastEventId: String?) -> AsyncThrowingStream<SSEStreamOutput, any Error> {
         AsyncThrowingStream { $0.finish() }
+    }
+
+    func createManagerSession(name: String, profileId: String?, managerId: String?) async throws -> ManagerSessionInfo {
+        lock.withLock { sessionMutationCallCount += 1 }
+        return ManagerSessionInfo(key: "operator:web:op-created", kind: "operator", name: name, sessionId: "op-created")
+    }
+
+    func renameManagerSession(sessionId: String, name: String, managerId: String?) async throws -> ManagerSessionInfo {
+        lock.withLock { sessionMutationCallCount += 1 }
+        return ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: name, sessionId: sessionId)
+    }
+
+    func archiveManagerSession(sessionId: String, managerId: String?) async throws -> ManagerSessionInfo {
+        lock.withLock { sessionMutationCallCount += 1 }
+        return ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: sessionId, sessionId: sessionId, state: "archived")
+    }
+
+    func restoreManagerSession(sessionId: String, managerId: String?) async throws -> ManagerSessionInfo {
+        lock.withLock { sessionMutationCallCount += 1 }
+        return ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: sessionId, sessionId: sessionId, state: "active")
     }
 
     func fetchFleetPulse(limit: Int?, botId: String?, projectId: String?) async throws -> FleetPulseSnapshot {

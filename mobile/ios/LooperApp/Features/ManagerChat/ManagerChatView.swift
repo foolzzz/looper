@@ -2144,16 +2144,29 @@ private struct SessionRouteCorrectionSheet: View {
             Form {
                 if let errorMessage {
                     Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(LooperTheme.danger)
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(LooperTheme.danger)
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(LooperTheme.danger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                self.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(store.tx("关闭错误提示", "Dismiss error"))
+                        }
                     }
                 }
 
                 Section(store.tx("当前会话", "Current Session")) {
                     LabeledContent(store.tx("归属 Bot", "Current Bot"), value: target.fromBotName)
                     LabeledContent(store.tx("会话", "Session"), value: target.sessionTitle)
-                    LabeledContent("Session Key") {
+                    LabeledContent(store.tx("会话 Key", "Session Key")) {
                         Text(target.sessionKey)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
@@ -2163,15 +2176,16 @@ private struct SessionRouteCorrectionSheet: View {
                 if !reroutableEvents.isEmpty {
                     Section(store.tx("纠偏方式", "Correction Mode")) {
                         Picker(store.tx("模式", "Mode"), selection: $actionMode) {
-                            Text(store.tx("转派整个会话 (Reassign)", "Reassign Bot")).tag(CorrectionAction.reassignBot)
-                            Text(store.tx("重路由派单 (Reroute)", "Reroute Event")).tag(CorrectionAction.rerouteEvent)
+                            Text(store.tx("转派会话", "Reassign Bot")).tag(CorrectionAction.reassignBot)
+                            Text(store.tx("重路由派单", "Reroute Event")).tag(CorrectionAction.rerouteEvent)
                         }
                         .pickerStyle(.segmented)
 
                         if actionMode == .rerouteEvent {
                             Picker(store.tx("路由事件", "Route Event"), selection: $selectedEventId) {
                                 ForEach(reroutableEvents) { ev in
-                                    Text(ev.subject.isEmpty ? ev.id : "\(ev.subject) (\(ev.state))")
+                                    let stateLabel = localizedRouteEventState(ev.state)
+                                    Text(ev.subject.isEmpty ? "\(ev.id) (\(stateLabel))" : "\(ev.subject) (\(stateLabel))")
                                         .tag(ev.id)
                                 }
                             }
@@ -2280,6 +2294,17 @@ private struct SessionRouteCorrectionSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func localizedRouteEventState(_ state: String) -> String {
+        switch state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "routed": return store.tx("已路由", "Routed")
+        case "proposed": return store.tx("待确认", "Proposed")
+        case "needs_you": return store.tx("待你处理", "Needs You")
+        case "rerouted": return store.tx("已重路由", "Rerouted")
+        case "recalled": return store.tx("已撤回", "Recalled")
+        default: return store.localizedStatusLabel(state)
+        }
     }
 
     private func submitCorrection() async {
