@@ -110,7 +110,10 @@ import {
 import {
   type WorktreeAppId,
   detectInstalledApps,
+  isWorktreeAppId,
   openWorktreeInApp,
+  pickPreferredIdeApp,
+  pickPreferredTerminalApp,
 } from "../core/worktree-opener";
 import { DesktopTerminalManager } from "../core/terminal-manager";
 import { DesktopServiceManager } from "../core/desktop-service-manager";
@@ -148,12 +151,23 @@ import {
 import {
   type FleetPulseSnapshot,
   FleetPulseStore,
+  buildFleetSessionTree,
   buildSessionRouteHash,
   buildWorkerRouteHash,
   createWorkspaceSessionRoute,
   fetchFleetPulseSnapshot,
+  flattenWorkerTree,
+  formatBotDisplayName,
   formatFleetElapsed,
+  formatWorkerSeatLabel,
 } from "../core/fleet-pulse";
+import {
+  createQuickAskManagerSession,
+  fetchBotSessionsForQuickAsk,
+  fetchSessionRoutingEvents,
+  reassignSessionBot,
+  rerouteSessionEvent,
+} from "../core/session-routing";
 import { StandaloneEngineManager } from "../core/standalone-engine";
 import {
   isRunningFromReadOnlyVolume,
@@ -173,6 +187,8 @@ const QUICK_ASK_MIN_HEIGHT = 180;
 const QUICK_ASK_MAX_HEIGHT = 480;
 const SHORTCUTS_POPOVER_WIDTH = 360;
 const SHORTCUTS_POPOVER_HEIGHT = 432;
+const FLEET_POPOVER_WIDTH = 468;
+const FLEET_POPOVER_HEIGHT = 504;
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 const IS_STANDALONE_SMOKE_TEST = process.argv.includes("--standalone-smoke-test");
 const SCREENSHOT_DIR_INDEX = process.argv.indexOf("--capture-screenshots");
@@ -189,6 +205,7 @@ const SHELL_BG_LIGHT = "#f1f0ec";
 let themePreference: ThemePreference = "light";
 let currentLocale: DesktopLocale = "en";
 let persistedLocale: DesktopLocale | undefined;
+let preferredIdeApp: WorktreeAppId | undefined;
 
 function tx(zh: string, en: string): string {
   return currentLocale === "zh" ? zh : en;
@@ -221,6 +238,9 @@ let quickAskOpenSeq = 0;
 let pairWindow: BrowserWindow | null = null;
 let shortcutsWindow: BrowserWindow | null = null;
 let lastShortcutsWindowClosedAt = 0;
+let fleetPopoverWindow: BrowserWindow | null = null;
+let lastFleetPopoverClosedAt = 0;
+let sharedTerminalManager: DesktopTerminalManager | null = null;
 let tray: Tray | null = null;
 let serverStore: ServerStore | null = null;
 let shortcutManager: GlobalShortcutManager | null = null;
@@ -289,10 +309,15 @@ interface QuickAskIpcTargetItem {
   id: string;
   taskId?: string;
   sessionId?: string;
-  sessionKind?: "operator" | "task";
+  sessionKey?: string;
+  sessionKind?: "operator" | "task" | "workspace" | "main";
   managerId?: string;
   specialistId?: string;
   projectId?: string | null;
+  projectName?: string | null;
+  runtimeState?: "working" | "needs_you" | "idle";
+  primaryWorkDir?: string | null;
+  worktreePath?: string | null;
   scope?: "global" | "project";
   roleKind?: "work" | "review";
   charter?: string;
@@ -451,39 +476,51 @@ async function fetchQuickAskSessionTargets(
     uniqueManagerIds.push("manager");
   }
 
-  const perManagerResults = await Promise.all(
-    uniqueManagerIds.map(async (managerId) => {
-      const isDefault = managerId === "manager";
-      const [chatRes, runtimeRes] = await Promise.allSettled([
-        directHttpRequest({
-          url: `${origin}/api/v1/operator_chat/sessions`,
-          method: "POST",
-          headers,
-          body: isDefault ? "{}" : JSON.stringify({ manager: managerId }),
-          timeoutMs,
-          pinnedSha256: auth.pinnedSha256,
-        }),
-        directHttpRequest({
-          url: `${origin}/api/v1/manager_sessions/list`,
-          method: "POST",
-          headers,
-          body: isDefault ? "{}" : JSON.stringify({ manager_id: managerId }),
-          timeoutMs,
-          pinnedSha256: auth.pinnedSha256,
-        }),
-      ]);
-      return { managerId, chatRes, runtimeRes };
-    }),
-  );
+  const [botSessionsRes, perManagerResults] = await Promise.all([
+    fetchBotSessionsForQuickAsk({ ...auth, limit: 30 }).catch(() => ({
+      supported: false,
+      items: [],
+    })),
+    Promise.all(
+      uniqueManagerIds.map(async (managerId) => {
+        const isDefault = managerId === "manager";
+        const [chatRes, runtimeRes] = await Promise.allSettled([
+          directHttpRequest({
+            url: `${origin}/api/v1/operator_chat/sessions`,
+            method: "POST",
+            headers,
+            body: isDefault ? "{}" : JSON.stringify({ manager: managerId }),
+            timeoutMs,
+            pinnedSha256: auth.pinnedSha256,
+          }),
+          directHttpRequest({
+            url: `${origin}/api/v1/manager_sessions/list`,
+            method: "POST",
+            headers,
+            body: isDefault ? "{}" : JSON.stringify({ manager_id: managerId }),
+            timeoutMs,
+            pinnedSha256: auth.pinnedSha256,
+          }),
+        ]);
+        return { managerId, chatRes, runtimeRes };
+      }),
+    ),
+  ]);
 
   const merged = new Map<
     string,
     {
       managerId: string;
       sessionId: string;
-      sessionKind: "operator" | "task";
+      sessionKey?: string;
+      sessionKind: "operator" | "task" | "workspace" | "main";
       taskId?: string;
       status?: string;
+      projectId?: string | null;
+      projectName?: string | null;
+      runtimeState?: "working" | "needs_you" | "idle";
+      primaryWorkDir?: string | null;
+      worktreePath?: string | null;
       coordinatorMode?: string | null;
       activeWorkerCount?: number;
       totalWorkerCount?: number;
@@ -493,6 +530,39 @@ async function fetchQuickAskSessionTargets(
       state: "active" | "archived";
     }
   >();
+
+  for (const s of botSessionsRes.items) {
+    if (s.status === "archived" || s.sessionKey === "main") continue;
+    const chatId = s.chatSessionId || s.sessionKey;
+    const mapKey = `${s.botId}::${chatId}`;
+    const skind: "operator" | "task" | "workspace" | "main" =
+      s.kind === "task" || Boolean(s.legacyTaskId)
+        ? "task"
+        : s.kind === "workspace"
+          ? "workspace"
+          : s.kind === "main"
+            ? "main"
+            : "operator";
+    merged.set(mapKey, {
+      managerId: s.botId,
+      sessionId: chatId,
+      sessionKey: s.sessionKey,
+      sessionKind: skind,
+      taskId: s.legacyTaskId ?? undefined,
+      status: s.taskStatus ?? s.runtimeState,
+      projectId: s.projectId,
+      projectName: s.projectName,
+      runtimeState: s.runtimeState,
+      primaryWorkDir: s.primaryWorkDir,
+      worktreePath: s.worktreePath,
+      activeWorkerCount: s.activeWorkerCount,
+      totalWorkerCount: s.totalWorkerCount,
+      name: s.title,
+      channel: s.channel || "web",
+      lastActivityAt: s.lastActiveAt ? Date.parse(s.lastActiveAt) || 0 : 0,
+      state: "active",
+    });
+  }
 
   for (const { managerId, chatRes, runtimeRes } of perManagerResults) {
     const runtimeMeta = new Map<string, ReturnType<typeof parseManagerSessionRows>[number]>();
@@ -536,28 +606,33 @@ async function fetchQuickAskSessionTargets(
           const meta = runtimeMeta.get(sid);
           const ownerId = meta?.managerId || managerId;
           const mapKey = `${ownerId}::${sid}`;
+          const existing = merged.get(mapKey);
           const state: "active" | "archived" =
             meta?.state ?? (row.state === "archived" ? "archived" : "active");
           const activityRaw =
             row.last_message_at || meta?.lastActiveAt || row.first_message_at || "";
           const activityMs = activityRaw ? Date.parse(activityRaw) || 0 : 0;
           merged.set(mapKey, {
+            ...existing,
             managerId: ownerId,
             sessionId: sid,
-            sessionKind: meta?.sessionKind ?? "operator",
-            taskId: meta?.taskId,
-            status: meta?.taskStatus ?? undefined,
-            coordinatorMode: meta?.coordinatorMode,
-            activeWorkerCount: meta?.activeWorkerCount,
-            totalWorkerCount: meta?.totalWorkerCount,
-            name: summarizeQuickAskSessionTitle(
-              meta?.taskId || sid,
-              meta?.name,
-              row.title,
-              row.last_content,
-            ),
-            channel: typeof row.channel === "string" && row.channel ? row.channel : "web",
-            lastActivityAt: activityMs,
+            sessionKey: existing?.sessionKey ?? meta?.key,
+            sessionKind: existing?.sessionKind ?? meta?.sessionKind ?? "operator",
+            taskId: existing?.taskId ?? meta?.taskId,
+            status: existing?.status ?? meta?.taskStatus ?? undefined,
+            coordinatorMode: meta?.coordinatorMode ?? existing?.coordinatorMode,
+            activeWorkerCount: existing?.activeWorkerCount ?? meta?.activeWorkerCount,
+            totalWorkerCount: existing?.totalWorkerCount ?? meta?.totalWorkerCount,
+            name:
+              existing?.name ||
+              summarizeQuickAskSessionTitle(
+                meta?.taskId || sid,
+                meta?.name,
+                row.title,
+                row.last_content,
+              ),
+            channel: typeof row.channel === "string" && row.channel ? row.channel : existing?.channel || "web",
+            lastActivityAt: Math.max(existing?.lastActivityAt ?? 0, activityMs),
             state,
           });
         }
@@ -572,6 +647,7 @@ async function fetchQuickAskSessionTargets(
       merged.set(mapKey, {
         managerId: meta.managerId,
         sessionId: sid,
+        sessionKey: meta.key,
         sessionKind: meta.sessionKind,
         taskId: meta.taskId,
         status: meta.taskStatus ?? undefined,
@@ -599,9 +675,15 @@ async function fetchQuickAskSessionTargets(
       id: item.managerId,
       managerId: item.managerId,
       sessionId: item.sessionId,
+      ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
       sessionKind: item.sessionKind,
       ...(item.taskId ? { taskId: item.taskId } : {}),
       ...(item.status ? { status: item.status } : {}),
+      ...(item.projectId !== undefined ? { projectId: item.projectId } : {}),
+      ...(item.projectName !== undefined ? { projectName: item.projectName } : {}),
+      ...(item.runtimeState ? { runtimeState: item.runtimeState } : {}),
+      ...(item.primaryWorkDir !== undefined ? { primaryWorkDir: item.primaryWorkDir } : {}),
+      ...(item.worktreePath !== undefined ? { worktreePath: item.worktreePath } : {}),
       ...(item.coordinatorMode !== undefined ? { coordinatorMode: item.coordinatorMode } : {}),
       ...(item.activeWorkerCount !== undefined ? { activeWorkerCount: item.activeWorkerCount } : {}),
       ...(item.totalWorkerCount !== undefined ? { totalWorkerCount: item.totalWorkerCount } : {}),
@@ -939,6 +1021,7 @@ function saveAppearanceSafely(filePath: string): void {
     saveAppearanceConfig(filePath, {
       themePreference,
       ...(persistedLocale ? { locale: persistedLocale } : {}),
+      ...(preferredIdeApp ? { preferredIdeApp } : {}),
     });
   } catch {
     // Non-fatal in ephemeral smoke runs.
@@ -960,6 +1043,9 @@ function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
   }
   if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
     shortcutsWindow.setBackgroundColor(bg);
+  }
+  if (fleetPopoverWindow && !fleetPopoverWindow.isDestroyed()) {
+    fleetPopoverWindow.setBackgroundColor(bg);
   }
   for (const win of popOutWindows) {
     if (!win.isDestroyed()) {
@@ -1068,6 +1154,7 @@ function buildShellState() {
     needsYouCount: getCurrentNeedsYouCount(),
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    preferredIdeApp: preferredIdeApp ?? null,
     shortcuts: shortcutManager?.getState(),
     standaloneEngine: standaloneEngine?.getSnapshot() ?? null,
   };
@@ -1103,6 +1190,14 @@ function isTrustedShellSender(sender: Electron.WebContents): boolean {
     return true;
   }
   if (
+    fleetPopoverWindow &&
+    !fleetPopoverWindow.isDestroyed() &&
+    !fleetPopoverWindow.webContents.isDestroyed() &&
+    fleetPopoverWindow.webContents === sender
+  ) {
+    return true;
+  }
+  if (
     quickAskWindow &&
     !quickAskWindow.isDestroyed() &&
     !quickAskWindow.webContents.isDestroyed() &&
@@ -1131,6 +1226,13 @@ function isTrustedShellSender(sender: Electron.WebContents): boolean {
 function broadcastFleetPulse(snapshot: FleetPulseSnapshot): void {
   if (chromeView && !chromeView.webContents.isDestroyed()) {
     chromeView.webContents.send("shell:fleet-pulse", snapshot);
+  }
+  if (
+    fleetPopoverWindow &&
+    !fleetPopoverWindow.isDestroyed() &&
+    !fleetPopoverWindow.webContents.isDestroyed()
+  ) {
+    fleetPopoverWindow.webContents.send("shell:fleet-pulse", snapshot);
   }
   if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
     quickAskWindow.webContents.send("shell:fleet-pulse", snapshot);
@@ -1175,6 +1277,9 @@ function broadcastShellState(): void {
   }
   if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
     shortcutsWindow.webContents.send("looper-shell:state", payload);
+  }
+  if (fleetPopoverWindow && !fleetPopoverWindow.isDestroyed()) {
+    fleetPopoverWindow.webContents.send("looper-shell:state", payload);
   }
   updateTrayMenu();
 }
@@ -2383,6 +2488,152 @@ function openShortcutsPopover(anchor?: { x: number; y: number }): void {
   void shortcutsWindow.loadFile(path.join(SHELL_DIR, "shortcuts.html"));
 }
 
+function closeFleetPopover(): void {
+  if (fleetPopoverWindow && !fleetPopoverWindow.isDestroyed()) {
+    lastFleetPopoverClosedAt = Date.now();
+    fleetPopoverWindow.close();
+  }
+}
+
+function openFleetPopover(anchor?: { x: number; y: number }): void {
+  if (fleetPopoverWindow && !fleetPopoverWindow.isDestroyed()) {
+    closeFleetPopover();
+    return;
+  }
+  if (anchor && Date.now() - lastFleetPopoverClosedAt < 220) {
+    return;
+  }
+
+  let targetX: number | undefined;
+  let targetY: number | undefined;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const winBounds = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(winBounds);
+    const workArea = display.workArea;
+    const rawX =
+      anchor && Number.isFinite(anchor.x)
+        ? winBounds.x + Math.round(anchor.x)
+        : winBounds.x + 120;
+    const rawY =
+      anchor && Number.isFinite(anchor.y)
+        ? winBounds.y + Math.round(anchor.y)
+        : winBounds.y + CHROME_HEIGHT + 8;
+
+    const minX = workArea.x + 8;
+    const maxX = Math.max(minX, workArea.x + workArea.width - FLEET_POPOVER_WIDTH - 8);
+    const minY = workArea.y + 8;
+    const maxY = Math.max(minY, workArea.y + workArea.height - FLEET_POPOVER_HEIGHT - 8);
+    targetX = Math.min(Math.max(rawX, minX), maxX);
+    targetY = Math.min(Math.max(rawY, minY), maxY);
+  }
+
+  fleetPopoverWindow = new BrowserWindow({
+    x: targetX,
+    y: targetY,
+    width: FLEET_POPOVER_WIDTH,
+    height: FLEET_POPOVER_HEIGHT,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    backgroundColor: getShellBgColor(),
+    title: tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers"),
+    webPreferences: {
+      preload: PRELOAD_SHELL,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  fleetPopoverWindow.on("blur", () => {
+    closeFleetPopover();
+  });
+  fleetPopoverWindow.on("closed", () => {
+    fleetPopoverWindow = null;
+  });
+  void fleetPopoverWindow.loadFile(path.join(SHELL_DIR, "fleet-popover.html"));
+}
+
+async function openWorktreeIdeForLocalServer(
+  dirPath: string,
+  appId?: WorktreeAppId,
+): Promise<{ ok: boolean; error?: string }> {
+  const active = getActiveServer();
+  if (active.kind !== "local") {
+    return {
+      ok: false,
+      error: tx(
+        "仅本地 Looper 服务器支持打开本地 IDE 目录",
+        "Opening local directories is only available on the Local Looper server",
+      ),
+    };
+  }
+  try {
+    const installed = detectInstalledApps();
+    const chosen = pickPreferredIdeApp(installed, appId ?? preferredIdeApp);
+    await openWorktreeInApp(dirPath, chosen?.id ?? "finder");
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function openWorktreeTerminalForLocalServer(input: {
+  dirPath: string;
+  appId?: WorktreeAppId;
+  key?: string;
+  mode?: "external" | "builtin";
+  routeHash?: string;
+}): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+  const active = getActiveServer();
+  if (active.kind !== "local") {
+    return {
+      ok: false,
+      error: tx(
+        "仅本地 Looper 服务器支持打开本地终端",
+        "Opening local terminals is only available on the Local Looper server",
+      ),
+    };
+  }
+  try {
+    if (input.mode === "builtin" && sharedTerminalManager) {
+      const info = sharedTerminalManager.open(input.dirPath, {
+        key: input.key || `cwd:${input.dirPath}`,
+        reuse: true,
+      });
+      if (input.routeHash) {
+        navigateMainWindowToHash(input.routeHash);
+      }
+      return { ok: true, sessionId: info.sessionId };
+    }
+    const installed = detectInstalledApps();
+    const chosen = pickPreferredTerminalApp(installed, input.appId);
+    if (chosen) {
+      await openWorktreeInApp(input.dirPath, chosen.id);
+      return { ok: true };
+    }
+    if (sharedTerminalManager) {
+      const info = sharedTerminalManager.open(input.dirPath, {
+        key: input.key || `cwd:${input.dirPath}`,
+        reuse: true,
+      });
+      if (input.routeHash) {
+        navigateMainWindowToHash(input.routeHash);
+      }
+      return { ok: true, sessionId: info.sessionId };
+    }
+    return {
+      ok: false,
+      error: tx("未检测到可用的本地终端应用", "No local terminal application detected"),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function handlePairingUri(uri: string): Promise<{ ok: boolean; error?: string }> {
   try {
     const parsed = parsePairingUri(uri);
@@ -2492,6 +2743,17 @@ function executeTrayAction(action: TrayMenuAction): void {
         key: derivePopoutKeyFromHash(action.hash),
         routeHash: action.hash,
         title: action.title,
+      });
+      return;
+    case "open-worktree-ide":
+      void openWorktreeIdeForLocalServer(action.dirPath, action.appId);
+      return;
+    case "open-worktree-terminal":
+      void openWorktreeTerminalForLocalServer({
+        dirPath: action.dirPath,
+        appId: action.appId,
+        key: action.key,
+        routeHash: action.routeHash,
       });
       return;
     case "open-quick-ask":
@@ -2637,6 +2899,12 @@ function updateTrayMenu(): void {
     totalOpenConsensusConcerns += count;
   }
 
+  const fleetSnap = fleetPulseStore.getSnapshot();
+  const isLocalServer = active.kind === "local";
+  const installedApps = isLocalServer ? detectInstalledApps() : [];
+  const chosenIde = isLocalServer ? pickPreferredIdeApp(installedApps, preferredIdeApp) : null;
+  const chosenTerminal = isLocalServer ? pickPreferredTerminalApp(installedApps) : null;
+
   const presentation = buildTrayPresentation({
     activeServer: {
       id: active.id,
@@ -2660,7 +2928,13 @@ function updateTrayMenu(): void {
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
     runningTasks: runningTasksWithConsensus,
-    activeWorkers: fleetPulseStore.getSnapshot().activeWorkers,
+    activeSessions: fleetSnap.activeSessions,
+    activeWorkers: fleetSnap.activeWorkers,
+    isLocalServer,
+    preferredIdeApp: chosenIde ? { id: chosenIde.id, label: chosenIde.label } : null,
+    preferredTerminalApp: chosenTerminal
+      ? { id: chosenTerminal.id, label: chosenTerminal.label }
+      : null,
     openConsensusConcernsCount: totalOpenConsensusConcerns,
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
@@ -3298,10 +3572,157 @@ function registerIpcHandlers(): void {
     scheduleFleetPulseResync();
     return res;
   });
+  ipcMain.handle("looper-shell:open-fleet-popover", (event, anchor?: { x: number; y: number }) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:open-fleet-popover");
+    }
+    openFleetPopover(anchor);
+  });
+  ipcMain.handle("looper-shell:close-fleet-popover", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:close-fleet-popover");
+    }
+    closeFleetPopover();
+  });
+  ipcMain.handle(
+    "looper-shell:open-fleet-item-menu",
+    (
+      event,
+      input: {
+        x: number;
+        y: number;
+        routeHash: string;
+        title: string;
+        dirPath?: string | null;
+        terminalKey?: string | null;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender) || !mainWindow) return;
+      const routeHash =
+        typeof input?.routeHash === "string" && input.routeHash.trim()
+          ? input.routeHash.trim()
+          : "#work";
+      const title =
+        typeof input?.title === "string" && input.title.trim() ? input.title.trim() : "Looper";
+      const dirPath =
+        typeof input?.dirPath === "string" && input.dirPath.trim() ? input.dirPath.trim() : null;
+      const isLocal = getActiveServer().kind === "local";
+      const installed = isLocal ? detectInstalledApps() : [];
+      const ideApp = isLocal ? pickPreferredIdeApp(installed, preferredIdeApp) : null;
+      const termApp = isLocal ? pickPreferredTerminalApp(installed) : null;
+
+      const items: Electron.MenuItemConstructorOptions[] = [
+        {
+          label: tx("在当前窗口打开", "Open in Active Window"),
+          click: () => navigateMainWindowToHash(routeHash),
+        },
+        {
+          label: tx("在独立窗口打开", "Open in Popout Window"),
+          click: () => {
+            void openRegisteredPopoutWindow({
+              key: derivePopoutKeyFromHash(routeHash),
+              routeHash,
+              title,
+            });
+          },
+        },
+      ];
+      if (isLocal && dirPath) {
+        items.push(
+          { type: "separator" },
+          {
+            label: tx(
+              `在 ${ideApp?.label || "IDE"} 中打开目录`,
+              `Open Folder in ${ideApp?.label || "IDE"}`,
+            ),
+            click: () => void openWorktreeIdeForLocalServer(dirPath, ideApp?.id),
+          },
+          {
+            label: tx(
+              `在 ${termApp?.label || "终端"} 中打开终端`,
+              `Open Terminal (${termApp?.label || "Terminal"})`,
+            ),
+            click: () =>
+              void openWorktreeTerminalForLocalServer({
+                dirPath,
+                appId: termApp?.id,
+                key: input.terminalKey || undefined,
+                routeHash,
+              }),
+          },
+        );
+      }
+      Menu.buildFromTemplate(items).popup({
+        window: mainWindow,
+        x: Math.round(input.x),
+        y: Math.round(input.y),
+      });
+    },
+  );
+  ipcMain.handle("looper-shell:list-worktree-apps", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:list-worktree-apps");
+    }
+    const isLocal = getActiveServer().kind === "local";
+    const apps = isLocal ? detectInstalledApps() : [];
+    const chosenIde = isLocal ? pickPreferredIdeApp(apps, preferredIdeApp) : null;
+    const chosenTerm = isLocal ? pickPreferredTerminalApp(apps) : null;
+    return {
+      isLocal,
+      apps: apps.map(({ id, label }) => ({ id, label })),
+      preferredIdeApp: chosenIde?.id ?? null,
+      preferredTerminalApp: chosenTerm?.id ?? null,
+    };
+  });
+  ipcMain.handle("looper-shell:set-preferred-ide-app", (event, appId: WorktreeAppId) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:set-preferred-ide-app");
+    }
+    if (!isWorktreeAppId(appId)) {
+      return { ok: false, preferredIdeApp: preferredIdeApp ?? null };
+    }
+    preferredIdeApp = appId;
+    if (!IS_HEADLESS_MODE) {
+      saveAppearanceSafely(getAppearanceFilePath());
+    }
+    broadcastShellState();
+    return { ok: true, preferredIdeApp };
+  });
+  ipcMain.handle(
+    "looper-shell:open-worktree-ide",
+    async (event, dirPath: string, appId?: WorktreeAppId) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:open-worktree-ide");
+      }
+      return openWorktreeIdeForLocalServer(dirPath, appId);
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:open-worktree-terminal",
+    async (
+      event,
+      input: {
+        dirPath: string;
+        appId?: WorktreeAppId;
+        key?: string;
+        mode?: "external" | "builtin";
+        routeHash?: string;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:open-worktree-terminal");
+      }
+      return openWorktreeTerminalForLocalServer(input);
+    },
+  );
   ipcMain.handle("looper-shell:open-fleet-menu", (event, x: number, y: number) => {
     if (!isTrustedShellSender(event.sender) || !mainWindow) return;
     const snap = fleetPulseStore.getSnapshot();
     const nowMs = Date.now();
+    const isLocal = getActiveServer().kind === "local";
+    const installed = isLocal ? detectInstalledApps() : [];
+    const ideApp = isLocal ? pickPreferredIdeApp(installed, preferredIdeApp) : null;
+    const termApp = isLocal ? pickPreferredTerminalApp(installed) : null;
     const items: Electron.MenuItemConstructorOptions[] = [];
 
     if (!snap.reachable) {
@@ -3310,72 +3731,135 @@ function registerIpcHandlers(): void {
       const workingCount = snap.activeWorkers.filter(
         (w) => w.state === "working" || w.state === "starting",
       ).length;
+      const groups = buildFleetSessionTree(snap);
       items.push({
         label: tx(
-          `实时多 Agent (${workingCount} 运行中 / ${snap.activeWorkers.length} 活跃)`,
-          `Live Fleet (${workingCount} running / ${snap.activeWorkers.length} active)`,
+          `Bot 会话与 Worker (${snap.activeSessions.length} 会话 · ${workingCount}/${snap.activeWorkers.length} 活跃)`,
+          `Bot Sessions & Workers (${snap.activeSessions.length} sessions · ${workingCount}/${snap.activeWorkers.length} live)`,
         ),
         enabled: false,
       });
 
-      if (snap.activeWorkers.length > 0) {
+      if (groups.length > 0) {
         items.push({ type: "separator" });
-        for (const worker of snap.activeWorkers.slice(0, 12)) {
-          const hash = buildWorkerRouteHash(worker);
-          const isWorking = worker.state === "working" || worker.state === "starting";
-          const elapsed = isWorking ? formatFleetElapsed(worker.currentActivityStartedAt, nowMs) : "";
-          const act = worker.currentActivity || (isWorking ? tx("执行中", "working") : tx("待命", "idle"));
-          const label = `⚡ ${worker.botName} › ${worker.seatKey}: ${act}${elapsed ? ` (${elapsed})` : ""}`;
-          items.push({
-            label: label.length > 72 ? `${label.slice(0, 71)}…` : label,
-            submenu: [
+        for (const group of groups.slice(0, 10)) {
+          const botLabel = formatBotDisplayName(group.botId, group.botName, currentLocale);
+          const icon =
+            group.runtimeState === "needs_you"
+              ? "▲"
+              : group.runtimeState === "working"
+                ? "●"
+                : "○";
+          const projSuffix = group.projectName ? ` [${group.projectName}]` : "";
+          const workerSuffix =
+            group.totalWorkers > 0 ? ` · ⚡${group.workingWorkers}/${group.totalWorkers}` : "";
+          const groupTitle = `${icon} ${botLabel} · ${group.title}${projSuffix}${workerSuffix}`;
+          const submenu: Electron.MenuItemConstructorOptions[] = [
+            {
+              label: tx("打开会话", "Open Session"),
+              click: () => navigateMainWindowToHash(group.routeHash),
+            },
+            {
+              label: tx("独立窗口", "Popout Window"),
+              click: () => {
+                void openRegisteredPopoutWindow({
+                  key: derivePopoutKeyFromHash(group.routeHash),
+                  routeHash: group.routeHash,
+                  title: `${botLabel} · ${group.title}`,
+                });
+              },
+            },
+          ];
+          if (isLocal && group.resolvedWorkDir) {
+            const dir = group.resolvedWorkDir;
+            submenu.push(
+              { type: "separator" },
               {
-                label: tx("打开", "Open"),
-                click: () => navigateMainWindowToHash(hash),
+                label: tx(`在 ${ideApp?.label || "IDE"} 中打开`, `Open in ${ideApp?.label || "IDE"}`),
+                click: () => void openWorktreeIdeForLocalServer(dir, ideApp?.id),
               },
               {
-                label: tx("独立窗口", "Popout Window"),
-                click: () => {
-                  void openRegisteredPopoutWindow({
-                    key: derivePopoutKeyFromHash(hash),
-                    routeHash: hash,
-                    title: `${worker.botName} › ${worker.seatKey}`,
-                  });
+                label: tx(
+                  `在 ${termApp?.label || "终端"} 中打开终端`,
+                  `Open Terminal (${termApp?.label || "Terminal"})`,
+                ),
+                click: () =>
+                  void openWorktreeTerminalForLocalServer({
+                    dirPath: dir,
+                    appId: termApp?.id,
+                    key: `session:${group.groupKey}`,
+                    routeHash: group.routeHash,
+                  }),
+              },
+            );
+          }
+          const flatWorkers = flattenWorkerTree(group.workers).slice(0, 8);
+          if (flatWorkers.length > 0) {
+            submenu.push({ type: "separator" });
+            for (const { node, depth } of flatWorkers) {
+              const worker = node.worker;
+              const hash = buildWorkerRouteHash(worker);
+              const isWorking = worker.state === "working" || worker.state === "starting";
+              const elapsed = isWorking
+                ? formatFleetElapsed(worker.currentActivityStartedAt, nowMs)
+                : "";
+              const act =
+                worker.currentActivity ||
+                (isWorking ? tx("执行中", "working") : tx("待命", "idle"));
+              const seatLabel = formatWorkerSeatLabel(worker.seatKey);
+              const indent = depth > 1 ? `${"  ".repeat(Math.min(3, depth - 1))}└─ ` : "↳ ";
+              const workerLine = `${indent}${seatLabel}: ${act}${elapsed ? ` (${elapsed})` : ""}`;
+              const workerSub: Electron.MenuItemConstructorOptions[] = [
+                {
+                  label: tx("打开 Worker 对话", "Open Worker"),
+                  click: () => navigateMainWindowToHash(hash),
                 },
-              },
-            ],
-          });
-        }
-      }
-
-      if (snap.activeSessions.length > 0) {
-        items.push({ type: "separator" });
-        items.push({
-          label: tx("活跃工作区会话", "Active Workspace Sessions"),
-          enabled: false,
-        });
-        for (const sess of snap.activeSessions.slice(0, 8)) {
-          const hash = buildSessionRouteHash(sess);
-          const icon = sess.runtimeState === "working" ? "●" : sess.runtimeState === "needs_you" ? "▲" : "○";
-          const title = `${icon} ${sess.botName} · ${sess.title}`;
-          items.push({
-            label: title.length > 64 ? `${title.slice(0, 63)}…` : title,
-            submenu: [
-              {
-                label: tx("打开", "Open"),
-                click: () => navigateMainWindowToHash(hash),
-              },
-              {
-                label: tx("独立窗口", "Popout Window"),
-                click: () => {
-                  void openRegisteredPopoutWindow({
-                    key: derivePopoutKeyFromHash(hash),
-                    routeHash: hash,
-                    title: sess.title,
-                  });
+                {
+                  label: tx("独立窗口", "Popout Window"),
+                  click: () => {
+                    void openRegisteredPopoutWindow({
+                      key: derivePopoutKeyFromHash(hash),
+                      routeHash: hash,
+                      title: `${botLabel} › ${seatLabel}`,
+                    });
+                  },
                 },
-              },
-            ],
+              ];
+              if (isLocal && node.resolvedWorkDir) {
+                const wdir = node.resolvedWorkDir;
+                workerSub.push(
+                  { type: "separator" },
+                  {
+                    label: tx(
+                      `在 ${ideApp?.label || "IDE"} 中打开`,
+                      `Open in ${ideApp?.label || "IDE"}`,
+                    ),
+                    click: () => void openWorktreeIdeForLocalServer(wdir, ideApp?.id),
+                  },
+                  {
+                    label: tx(
+                      `在 ${termApp?.label || "终端"} 中打开终端`,
+                      `Open Terminal (${termApp?.label || "Terminal"})`,
+                    ),
+                    click: () =>
+                      void openWorktreeTerminalForLocalServer({
+                        dirPath: wdir,
+                        appId: termApp?.id,
+                        key: `worker:${worker.dispatchId}`,
+                        routeHash: hash,
+                      }),
+                  },
+                );
+              }
+              submenu.push({
+                label: workerLine.length > 72 ? `${workerLine.slice(0, 71)}…` : workerLine,
+                submenu: workerSub,
+              });
+            }
+          }
+          items.push({
+            label: groupTitle.length > 72 ? `${groupTitle.slice(0, 71)}…` : groupTitle,
+            submenu,
           });
         }
       }
@@ -3383,7 +3867,7 @@ function registerIpcHandlers(): void {
       items.push(
         { type: "separator" },
         {
-          label: tx("+ 新建工作区", "+ New Workspace"),
+          label: tx("+ 新建工作区会话", "+ New Workspace Session"),
           click: () => {
             void (async () => {
               const auth = await getActiveServerAuthParams();
@@ -3412,26 +3896,31 @@ function registerIpcHandlers(): void {
       kind: "new-session",
       id: "new-session",
       managerId: "manager",
-      name: tx("+ 新建数字员工会话", "+ New Session"),
+      name: tx("+ 新建会话", "+ New Session"),
       canSend: true,
     };
     const defaultManagerItem: QuickAskIpcTargetItem = {
       kind: "manager",
       id: "manager",
-      name: "Manager",
+      name: tx("秘书", "Secretary"),
       canSend: true,
     };
     try {
       const auth = await getActiveServerAuthParams();
       const baseTargets = await fetchOperatorChatTargets(auth).catch(() => []);
-      const managers = baseTargets.filter((t) => t.kind === "manager");
+      const managers = baseTargets
+        .filter((t) => t.kind === "manager")
+        .map((m) => ({
+          ...m,
+          name: formatBotDisplayName(m.id, m.name, currentLocale),
+        }));
       const planners = baseTargets.filter((t) => t.kind === "planner");
       const effectiveManagers: QuickAskIpcTargetItem[] =
         managers.length > 0 ? managers : [defaultManagerItem];
       const [sessionTargets, specialistsRes] = await Promise.all([
         fetchQuickAskSessionTargets(
           auth,
-          12,
+          24,
           effectiveManagers.map((m) => m.id),
         ).catch(() => []),
         fetchResidentSpecialists({ ...auth, scope: "all", status: "active" }).catch(() => ({
@@ -3484,6 +3973,123 @@ function registerIpcHandlers(): void {
       };
     }
   });
+  ipcMain.handle(
+    "looper-shell:quick-ask-create-session",
+    async (
+      event,
+      input: { name?: string; managerId?: string; profileId?: string | null },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-create-session");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const managerId = input?.managerId?.trim() || "manager";
+        const baseName = input?.name?.trim() || "";
+        const resolvedName = buildQuickAskSessionName(baseName, currentLocale, !baseName);
+        const session = await createQuickAskManagerSession({
+          ...auth,
+          name: resolvedName,
+          managerId,
+          profileId: input?.profileId ?? null,
+        });
+        scheduleFleetPulseResync();
+        return { ok: true, session };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:quick-ask-route-events",
+    async (
+      event,
+      input: { botId?: string; sessionKey?: string; limit?: number },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-route-events");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await fetchSessionRoutingEvents({
+          ...auth,
+          botId: input?.botId,
+          sessionKey: input?.sessionKey,
+          limit: input?.limit ?? 10,
+        });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: false,
+          events: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:quick-ask-reassign-bot",
+    async (
+      event,
+      input: {
+        fromBotId: string;
+        sessionKey: string;
+        toBotId: string;
+        handoffSummary?: string;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-reassign-bot");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const result = await reassignSessionBot({
+          ...auth,
+          fromBotId: input.fromBotId,
+          sessionKey: input.sessionKey,
+          toBotId: input.toBotId,
+          handoffSummary: input.handoffSummary,
+        });
+        scheduleFleetPulseResync();
+        return { ok: true, result };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:quick-ask-reroute",
+    async (
+      event,
+      input: {
+        eventId: string;
+        toBotId: string;
+        targetSessionKey?: string;
+        projectId?: string | null;
+        handoffSummary?: string;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:quick-ask-reroute");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const result = await rerouteSessionEvent({
+          ...auth,
+          eventId: input.eventId,
+          toBotId: input.toBotId,
+          targetSessionKey: input.targetSessionKey,
+          projectId: input.projectId,
+          handoffSummary: input.handoffSummary,
+        });
+        scheduleFleetPulseResync();
+        return { ok: true, result };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
   ipcMain.handle("looper-shell:quick-ask-messages", async (_event, target: QuickAskIpcTargetRef) => {
     try {
       if (target?.kind === "new-session") {
@@ -4055,6 +4661,7 @@ function registerIpcHandlers(): void {
       }
     },
   });
+  sharedTerminalManager = terminalManager;
 
   app.on("before-quit", () => {
     terminalManager.closeAll();
@@ -4635,6 +5242,7 @@ app.whenReady().then(async () => {
     themePreference = appearance.themePreference;
     nativeTheme.themeSource = themePreference;
     persistedLocale = appearance.locale;
+    preferredIdeApp = appearance.preferredIdeApp;
     currentLocale = appearance.locale ?? resolveDefaultDesktopLocale(app.getLocale());
   } else {
     currentLocale = resolveDefaultDesktopLocale(app.getLocale());

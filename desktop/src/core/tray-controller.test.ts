@@ -413,15 +413,16 @@ describe("tray-controller", () => {
     expect(zhRunning?.submenu?.[1].label).toContain("⚠ 协作告警");
   });
 
-  it("renders live worker micro-status lines with Open Workspace and Popout Window actions in zh and en", () => {
+  it("renders live worker micro-status lines with @seat_key, Open Worker, Popout, and IDE/Terminal actions", () => {
     const activeWorkers = [
       {
         dispatchId: "lw-10",
         taskId: "task-9",
-        managerId: "manager",
+        managerId: "devbot",
         botName: "DevBot",
         seatKey: "backend",
         state: "working",
+        workDir: "/tmp/wt-backend",
         currentActivity: "pytest tests/test_fleet.py",
         currentActivityKind: "tool",
         currentActivityStartedAt: "2026-12-22T00:00:00Z",
@@ -441,15 +442,18 @@ describe("tray-controller", () => {
       waitingUserGates: [],
       waitingUserGatesTotal: 0,
       activeWorkers,
+      isLocalServer: true,
+      preferredIdeApp: { id: "cursor", label: "Cursor" },
+      preferredTerminalApp: { id: "ghostty", label: "Ghostty" },
       nowMs,
       locale: "zh",
     });
 
-    const zhWorker = zh.items.find((i) => i.label?.startsWith("⚡ DevBot › backend:"));
-    expect(zhWorker?.label).toBe("⚡ DevBot › backend: pytest tests/test_fleet.py (14s)");
+    const zhWorker = zh.items.find((i) => i.label?.startsWith("⚡ DevBot › @backend:"));
+    expect(zhWorker?.label).toBe("⚡ DevBot › @backend: ⚙ pytest tests/test_fleet.py (14s)");
     expect(zhWorker?.submenu).toEqual([
       {
-        label: "打开工作区",
+        label: "打开 Worker 对话",
         action: { type: "open-workbench", hash: "#work/task/task-9/agent/live-lw-10" },
       },
       {
@@ -457,12 +461,123 @@ describe("tray-controller", () => {
         action: {
           type: "open-popout",
           hash: "#work/task/task-9/agent/live-lw-10",
-          title: "DevBot › backend",
+          title: "DevBot › @backend",
+        },
+      },
+      { type: "separator" },
+      {
+        label: "在 Cursor 中打开",
+        action: { type: "open-worktree-ide", dirPath: "/tmp/wt-backend", appId: "cursor" },
+      },
+      {
+        label: "在 Ghostty 中打开终端",
+        action: {
+          type: "open-worktree-terminal",
+          dirPath: "/tmp/wt-backend",
+          appId: "ghostty",
+          key: "worker:lw-10",
+          routeHash: "#work/task/task-9/agent/live-lw-10",
         },
       },
     ]);
 
-    const en = buildTrayPresentation({
+    // Remote server hides local IDE & terminal actions
+    const enRemote = buildTrayPresentation({
+      activeServer: remoteServer,
+      servers: [localServer, remoteServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      activeWorkers,
+      isLocalServer: false,
+      preferredIdeApp: { id: "cursor", label: "Cursor" },
+      preferredTerminalApp: { id: "terminal", label: "Terminal" },
+      nowMs,
+      locale: "en",
+    });
+
+    const enWorker = enRemote.items.find((i) => i.label?.startsWith("⚡ DevBot › @backend:"));
+    expect(enWorker?.submenu).toEqual([
+      {
+        label: "Open Worker",
+        action: { type: "open-workbench", hash: "#work/task/task-9/agent/live-lw-10" },
+      },
+      {
+        label: "Open Popout Window",
+        action: {
+          type: "open-popout",
+          hash: "#work/task/task-9/agent/live-lw-10",
+          title: "DevBot › @backend",
+        },
+      },
+    ]);
+  });
+
+  it("groups Bot Sessions with recursive child Workers and 1-click IDE/Terminal actions", () => {
+    const nowMs = Date.parse("2026-12-22T00:01:00Z");
+    const activeSessions = [
+      {
+        botId: "manager",
+        botName: "Manager",
+        sessionKey: "workspace:web:ws-1",
+        chatSessionId: "ws-1",
+        kind: "workspace",
+        title: "Desktop IDE Refactor",
+        projectId: "proj-1",
+        projectName: "Looper",
+        runtimeState: "working" as const,
+        status: "working" as const,
+        legacyTaskId: null,
+        taskStatus: null,
+        primaryWorkDir: "/tmp/looper",
+        worktreePath: "/tmp/looper-wt",
+        waitingGates: 0,
+        activeWorkerCount: 2,
+        totalWorkerCount: 2,
+        lastActiveAt: "2026-12-22T00:00:55Z",
+      },
+    ];
+    const activeWorkers = [
+      {
+        dispatchId: "lw-parent",
+        taskId: null,
+        managerId: "manager",
+        botName: "Manager",
+        coordinatorSessionKey: "workspace:web:ws-1",
+        chatSessionId: "ws-1",
+        seatKey: "desktop",
+        state: "working",
+        workDir: "/tmp/looper-wt",
+        parentDispatchId: null,
+        treeDepth: 1,
+        currentActivity: "Running vitest",
+        currentActivityKind: "tool",
+        currentActivityStartedAt: "2026-12-22T00:00:40Z",
+      },
+      {
+        dispatchId: "lw-sub",
+        taskId: null,
+        managerId: "manager",
+        botName: "Manager",
+        coordinatorSessionKey: "workspace:web:ws-1",
+        chatSessionId: "ws-1",
+        seatKey: "packager",
+        state: "working",
+        workDir: "/tmp/looper-wt-sub",
+        parentDispatchId: "lw-parent",
+        treeDepth: 2,
+        currentActivity: "Inspecting bundle",
+        currentActivityKind: "thinking",
+        currentActivityStartedAt: "2026-12-22T00:00:50Z",
+      },
+    ];
+
+    const zh = buildTrayPresentation({
       activeServer: localServer,
       servers: [localServer],
       reachable: true,
@@ -473,23 +588,22 @@ describe("tray-controller", () => {
       attentionTotal: 0,
       waitingUserGates: [],
       waitingUserGatesTotal: 0,
+      activeSessions,
       activeWorkers,
+      isLocalServer: true,
+      preferredIdeApp: { id: "vscode", label: "VS Code" },
+      preferredTerminalApp: { id: "iterm", label: "iTerm" },
       nowMs,
-      locale: "en",
+      locale: "zh",
     });
 
-    const enWorker = en.items.find((i) => i.label?.startsWith("⚡ DevBot › backend:"));
-    expect(enWorker?.submenu?.[0]).toEqual({
-      label: "Open Workspace",
-      action: { type: "open-workbench", hash: "#work/task/task-9/agent/live-lw-10" },
-    });
-    expect(enWorker?.submenu?.[1]).toEqual({
-      label: "Open Popout Window",
-      action: {
-        type: "open-popout",
-        hash: "#work/task/task-9/agent/live-lw-10",
-        title: "DevBot › backend",
-      },
-    });
+    expect(zh.items.some((i) => i.label === "Bot 会话与 Worker (1 会话 · 2/2 活跃)")).toBe(true);
+    const sessNode = zh.items.find((i) => i.label?.includes("秘书 · Desktop IDE Refactor [Looper]"));
+    expect(sessNode).toBeDefined();
+    expect(sessNode?.submenu?.some((s) => s.action?.type === "open-worktree-ide" && s.action.dirPath === "/tmp/looper-wt")).toBe(true);
+    expect(sessNode?.submenu?.some((s) => s.action?.type === "open-worktree-terminal" && s.action.appId === "iterm")).toBe(true);
+    // Recursive child worker rows inside session submenu
+    expect(sessNode?.submenu?.some((s) => s.label?.includes("↳ @desktop: ⚙ Running vitest (20s)"))).toBe(true);
+    expect(sessNode?.submenu?.some((s) => s.label?.includes("└─ @packager: ◌ Inspecting bundle (10s)"))).toBe(true);
   });
 });

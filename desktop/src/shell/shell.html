@@ -187,6 +187,19 @@
         color: var(--muted);
         flex-shrink: 0;
       }
+      .fleet-capsule-proj {
+        font-size: 10px;
+        padding: 0 5px;
+        height: 15px;
+        line-height: 15px;
+        border-radius: 999px;
+        background: var(--btn-hover);
+        color: var(--muted);
+        flex-shrink: 0;
+        max-width: 72px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
       .fleet-popover-btn {
         height: 22px;
         padding: 0 7px;
@@ -279,7 +292,7 @@
       </div>
       <div class="group right-controls">
         <div id="quick-ask-group" class="split-group">
-          <button id="btn-quick-ask" class="split-main" title="Quick Ask Manager (Option+Space)">
+          <button id="btn-quick-ask" class="split-main" title="Quick Ask Secretary / Bot (Option+Space)">
             <span id="quick-ask-label">Quick Ask</span>
             <span id="quick-ask-kbd" class="kbd">⌥Space</span>
           </button>
@@ -320,9 +333,48 @@
       let elapsedTimer = null;
       let creatingWorkspace = false;
 
+      const DEFAULT_SECRETARY_ALIASES = new Set([
+        "manager", "管家", "数字员工", "digital employee", "secretary", "秘书",
+      ]);
+
       function localizeServerName(rawName, isZh) {
         if (isZh && rawName === "Local Looper") return "本地服务";
         return rawName;
+      }
+
+      function formatBotName(botId, botName, isZh) {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        const name = typeof botName === "string" ? botName.trim() : "";
+        if (id === "manager" && (!name || DEFAULT_SECRETARY_ALIASES.has(name.toLowerCase()))) {
+          return isZh ? "秘书" : "Secretary";
+        }
+        return name || (id === "manager" ? (isZh ? "秘书" : "Secretary") : id || (isZh ? "秘书" : "Secretary"));
+      }
+
+      function formatSeat(seatKey) {
+        const clean = typeof seatKey === "string" ? seatKey.trim().replace(/^@+/, "") : "";
+        return clean ? `@${clean}` : "@worker";
+      }
+
+      function activityGlyph(kind) {
+        switch (kind) {
+          case "tool": return "⚙ ";
+          case "thinking": return "◌ ";
+          case "assistant": return "✎ ";
+          case "room": return "⇄ ";
+          default: return "";
+        }
+      }
+
+      function sessionRouteHash(sess) {
+        if (sess.legacyTaskId) {
+          return `#work/task/${encodeURIComponent(sess.legacyTaskId)}`;
+        }
+        const bot = encodeURIComponent(sess.botId || "manager");
+        if (sess.chatSessionId) {
+          return `#work/manager/${bot}/${encodeURIComponent(sess.chatSessionId)}`;
+        }
+        return `#work/manager/${bot}`;
       }
 
       function formatElapsed(iso) {
@@ -347,10 +399,29 @@
         return `#work/manager/${bot}`;
       }
 
+      function updateFleetStripElapsedInPlace() {
+        const nodes = fleetStripEl.querySelectorAll("[data-started-at]");
+        if (nodes.length === 0) {
+          if (elapsedTimer) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = null;
+          }
+          return;
+        }
+        for (const el of nodes) {
+          const iso = el.getAttribute("data-started-at");
+          const next = formatElapsed(iso);
+          if (el.textContent !== next) {
+            el.textContent = next;
+          }
+        }
+      }
+
       function ensureElapsedTicker(active) {
-        if (active && !elapsedTimer) {
-          elapsedTimer = setInterval(() => renderFleetStrip(), 1000);
-        } else if (!active && elapsedTimer) {
+        const hasTimedDom = active && fleetStripEl.querySelector("[data-started-at]") !== null;
+        if (hasTimedDom && !elapsedTimer) {
+          elapsedTimer = setInterval(updateFleetStripElapsedInPlace, 1000);
+        } else if (!hasTimedDom && elapsedTimer) {
           clearInterval(elapsedTimer);
           elapsedTimer = null;
         }
@@ -359,7 +430,7 @@
       function renderFleetStrip() {
         fleetStripEl.textContent = "";
         const isZh = currentIsZh;
-        fleetStripEl.setAttribute("aria-label", isZh ? "多 Agent 实时脉搏" : "Live Multi-Agent Fleet");
+        fleetStripEl.setAttribute("aria-label", isZh ? "Bot 会话与 Worker 实时脉搏" : "Bot Sessions & Live Workers");
         const pulse = latestFleetPulse;
         const reachable = Boolean(latestState?.summary?.reachable ?? pulse?.reachable);
         if (!reachable || !pulse) {
@@ -372,49 +443,136 @@
         const sessions = Array.isArray(pulse.activeSessions) ? pulse.activeSessions : [];
         const workingWorkers = workers.filter((w) => w.state === "working" || w.state === "starting");
         const hasTimed = workingWorkers.some((w) => Boolean(w.currentActivityStartedAt));
-        ensureElapsedTicker(hasTimed);
+
+        const sessionByBotKey = new Map();
+        const sessionByTask = new Map();
+        for (const s of sessions) {
+          sessionByBotKey.set(`${s.botId}::${s.sessionKey}`, s);
+          if (s.legacyTaskId) sessionByTask.set(s.legacyTaskId, s);
+        }
 
         // Adapt inline capsule count to available window width so high-priority pills never clip.
         const maxCapsules = window.innerWidth >= 1320 ? 2 : window.innerWidth >= 960 ? 1 : 0;
-        const shown = workers.slice(0, maxCapsules);
+        const shownWorkers = workers.slice(0, maxCapsules);
 
-        for (const worker of shown) {
+        for (const worker of shownWorkers) {
           const btn = document.createElement("button");
           btn.type = "button";
           const isWorking = worker.state === "working" || worker.state === "starting";
           btn.className = "fleet-capsule" + (isWorking ? " working" : "");
           const act = worker.currentActivity || (isWorking ? (isZh ? "执行中" : "working") : (isZh ? "待命" : "idle"));
+          const glyph = isWorking ? activityGlyph(worker.currentActivityKind) : "";
           const age = isWorking ? formatElapsed(worker.currentActivityStartedAt) : "";
-          const botName = worker.botName || worker.managerId;
+          const botName = formatBotName(worker.managerId, worker.botName, isZh);
+          const seatLabel = formatSeat(worker.seatKey);
+          const owningSess =
+            (worker.coordinatorSessionKey && sessionByBotKey.get(`${worker.managerId}::${worker.coordinatorSessionKey}`)) ||
+            (worker.taskId && sessionByTask.get(worker.taskId)) ||
+            null;
+          const projName = owningSess?.projectName || null;
+          const dirPath = worker.workDir || owningSess?.worktreePath || owningSess?.primaryWorkDir || null;
+
           btn.title = isZh
-            ? `${botName} › ${worker.seatKey}: ${act}（点击打开 · Shift+点击独立窗口）`
-            : `${botName} › ${worker.seatKey}: ${act} (Click to open · Shift+Click for Popout)`;
+            ? `${botName} › ${seatLabel}: ${act}（左键跳转 · Shift+点击独立窗口 · 右键打开 IDE/终端）`
+            : `${botName} › ${seatLabel}: ${act} (Click to open · Shift+Click Popout · Right-click IDE/Terminal)`;
 
           const dot = document.createElement("span");
           dot.className = "dot " + (isWorking ? "ok pulse" : "");
           dot.setAttribute("aria-hidden", "true");
           btn.appendChild(dot);
 
+          if (projName) {
+            const pSpan = document.createElement("span");
+            pSpan.className = "fleet-capsule-proj";
+            pSpan.textContent = projName;
+            btn.appendChild(pSpan);
+          }
+
           const textSpan = document.createElement("span");
           textSpan.className = "fleet-capsule-text";
-          textSpan.textContent = `${botName} › ${worker.seatKey}: ${act}`;
+          textSpan.textContent = `${botName} › ${seatLabel}: ${glyph}${act}`;
           btn.appendChild(textSpan);
 
-          if (age) {
+          if (isWorking && worker.currentActivityStartedAt && age) {
             const ageSpan = document.createElement("span");
             ageSpan.className = "fleet-capsule-age";
+            ageSpan.dataset.startedAt = worker.currentActivityStartedAt;
             ageSpan.textContent = age;
             btn.appendChild(ageSpan);
           }
 
+          const hash = workerRouteHash(worker);
           btn.addEventListener("click", (e) => {
-            const hash = workerRouteHash(worker);
             void api.openWorkspaceHash(hash, {
               popout: Boolean(e.shiftKey),
-              title: `${botName} › ${worker.seatKey}`,
+              title: `${botName} › ${seatLabel}`,
+            });
+          });
+          btn.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            void api.openFleetItemMenu({
+              x: Math.round(e.clientX),
+              y: Math.round(e.clientY),
+              routeHash: hash,
+              title: `${botName} › ${seatLabel}`,
+              dirPath,
+              terminalKey: `worker:${worker.dispatchId}`,
             });
           });
           fleetStripEl.appendChild(btn);
+        }
+
+        // If no live workers are shown yet, surface active Bot Sessions directly in the strip.
+        if (shownWorkers.length < maxCapsules && sessions.length > 0) {
+          const remaining = maxCapsules - shownWorkers.length;
+          for (const sess of sessions.slice(0, remaining)) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const isWorking = sess.runtimeState === "working";
+            btn.className = "fleet-capsule" + (isWorking ? " working" : "");
+            const botName = formatBotName(sess.botId, sess.botName, isZh);
+            const hash = sessionRouteHash(sess);
+            const dirPath = sess.worktreePath || sess.primaryWorkDir || null;
+            btn.title = isZh
+              ? `${botName} · ${sess.title}（左键跳转 · Shift+点击独立窗口 · 右键打开 IDE/终端）`
+              : `${botName} · ${sess.title} (Click to open · Shift+Click Popout · Right-click IDE/Terminal)`;
+
+            const dot = document.createElement("span");
+            dot.className = "dot " + (isWorking ? "ok pulse" : "");
+            dot.setAttribute("aria-hidden", "true");
+            btn.appendChild(dot);
+
+            if (sess.projectName) {
+              const pSpan = document.createElement("span");
+              pSpan.className = "fleet-capsule-proj";
+              pSpan.textContent = sess.projectName;
+              btn.appendChild(pSpan);
+            }
+
+            const textSpan = document.createElement("span");
+            textSpan.className = "fleet-capsule-text";
+            textSpan.textContent = `${botName} · ${sess.title}`;
+            btn.appendChild(textSpan);
+
+            btn.addEventListener("click", (e) => {
+              void api.openWorkspaceHash(hash, {
+                popout: Boolean(e.shiftKey),
+                title: `${botName} · ${sess.title}`,
+              });
+            });
+            btn.addEventListener("contextmenu", (e) => {
+              e.preventDefault();
+              void api.openFleetItemMenu({
+                x: Math.round(e.clientX),
+                y: Math.round(e.clientY),
+                routeHash: hash,
+                title: `${botName} · ${sess.title}`,
+                dirPath,
+                terminalKey: `session:${sess.botId}::${sess.sessionKey}`,
+              });
+            });
+            fleetStripEl.appendChild(btn);
+          }
         }
 
         if (workers.length > 0 || sessions.length > 0) {
@@ -425,8 +583,8 @@
               ? `⚡ ${workingWorkers.length}/${workers.length}`
               : (isZh ? `会话 ${sessions.length}` : `Sessions ${sessions.length}`);
           btnFleetMenu.title = isZh
-            ? "展开多 Agent 实时状态（支持打开主窗或独立窗口）"
-            : "Expand Live Fleet & Active Sessions (Open or Popout)";
+            ? "展开多工作区 Bot 会话与 Worker 树（支持独立窗、IDE 与终端）"
+            : "Expand Workspaces Bot Session & Worker tree (Popout, IDE & Terminal)";
           btnFleetMenu.setAttribute("aria-label", btnFleetMenu.title);
           if (workers.length > 0) {
             runningEl.style.display = "none";
@@ -434,6 +592,7 @@
         } else {
           btnFleetMenu.style.display = "none";
         }
+        ensureElapsedTicker(hasTimed);
       }
 
       function renderShortcuts() {
@@ -445,7 +604,7 @@
           quickAskKbdEl.style.display = "inline";
           quickAskKbdEl.className = "kbd";
           quickAskKbdEl.textContent = "⌥Space";
-          btnQuickAsk.title = isZh ? "快速提问管家 (Option+Space)" : "Quick Ask Manager (Option+Space)";
+          btnQuickAsk.title = isZh ? "快速提问秘书 / Bot (Option+Space)" : "Quick Ask Secretary / Bot (Option+Space)";
           btnQuickAskShortcut.className = "split-trigger";
           btnQuickAskShortcut.title = isZh ? "自定义全局快捷键" : "Customize Global Shortcut";
           btnQuickAskShortcut.setAttribute("aria-label", btnQuickAskShortcut.title);
@@ -457,8 +616,8 @@
           quickAskKbdEl.textContent = "";
           quickAskKbdEl.className = "kbd";
           btnQuickAsk.title = isZh
-            ? "快速提问管家（全局快捷键已禁用，右键或点击右侧配置）"
-            : "Quick Ask Manager (Global shortcut disabled — right-click or use chevron to configure)";
+            ? "快速提问秘书 / Bot（全局快捷键已禁用，右键或点击右侧配置）"
+            : "Quick Ask Secretary / Bot (Global shortcut disabled — right-click or use chevron to configure)";
           btnQuickAskShortcut.className = "split-trigger disabled-hint";
           btnQuickAskShortcut.title = isZh
             ? "全局快捷键已禁用 · 点击配置"
@@ -473,8 +632,8 @@
           quickAskKbdEl.className = "kbd conflict";
           quickAskKbdEl.textContent = `! ${s.displayLabel}`;
           btnQuickAsk.title = isZh
-            ? `快速提问管家（快捷键 ${label} 与其他应用冲突，点击右侧修改）`
-            : `Quick Ask Manager (Shortcut ${label} conflicts with another app — click chevron to change)`;
+            ? `快速提问秘书 / Bot（快捷键 ${label} 与其他应用冲突，点击右侧修改）`
+            : `Quick Ask Secretary / Bot (Shortcut ${label} conflicts with another app — click chevron to change)`;
           btnQuickAskShortcut.className = "split-trigger conflict-hint";
           btnQuickAskShortcut.title = isZh
             ? `快捷键 ${label} 冲突 · 点击修改`
@@ -486,8 +645,8 @@
         quickAskKbdEl.className = "kbd";
         quickAskKbdEl.textContent = s.displayLabel;
         btnQuickAsk.title = isZh
-          ? `快速提问管家 (${label})`
-          : `Quick Ask Manager (${label})`;
+          ? `快速提问秘书 / Bot (${label})`
+          : `Quick Ask Secretary / Bot (${label})`;
         btnQuickAskShortcut.className = "split-trigger";
         btnQuickAskShortcut.title = isZh
           ? `自定义全局快捷键（当前：${label}）`
@@ -575,6 +734,15 @@
         api.openServerMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
       });
       btnFleetMenu.addEventListener("click", (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (typeof api.openFleetPopover === "function") {
+          void api.openFleetPopover({ x: Math.round(rect.left), y: Math.round(rect.bottom + 6) });
+        } else {
+          api.openFleetMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
+        }
+      });
+      btnFleetMenu.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
         const rect = e.currentTarget.getBoundingClientRect();
         api.openFleetMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
       });

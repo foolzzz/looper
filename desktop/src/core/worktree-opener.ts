@@ -77,6 +77,54 @@ const ALLOWED_APP_IDS = new Set<WorktreeAppId>([
   "finder",
 ]);
 
+export const IDE_APP_PRIORITY: readonly WorktreeAppId[] = [
+  "cursor",
+  "vscode",
+  "zed",
+  "xcode",
+  "finder",
+];
+
+export const TERMINAL_APP_PRIORITY: readonly WorktreeAppId[] = [
+  "ghostty",
+  "iterm",
+  "terminal",
+];
+
+export function isWorktreeAppId(value: unknown): value is WorktreeAppId {
+  return typeof value === "string" && ALLOWED_APP_IDS.has(value as WorktreeAppId);
+}
+
+export function pickPreferredIdeApp(
+  installedApps: readonly WorktreeApp[],
+  preferredId?: WorktreeAppId | null,
+): WorktreeApp | null {
+  if (preferredId && isWorktreeAppId(preferredId)) {
+    const preferred = installedApps.find((app) => app.id === preferredId);
+    if (preferred) return preferred;
+  }
+  for (const id of IDE_APP_PRIORITY) {
+    const found = installedApps.find((app) => app.id === id);
+    if (found) return found;
+  }
+  return installedApps[0] ?? null;
+}
+
+export function pickPreferredTerminalApp(
+  installedApps: readonly WorktreeApp[],
+  preferredId?: WorktreeAppId | null,
+): WorktreeApp | null {
+  if (preferredId && TERMINAL_APP_PRIORITY.includes(preferredId)) {
+    const preferred = installedApps.find((app) => app.id === preferredId);
+    if (preferred) return preferred;
+  }
+  for (const id of TERMINAL_APP_PRIORITY) {
+    const found = installedApps.find((app) => app.id === id);
+    if (found) return found;
+  }
+  return null;
+}
+
 /**
  * Strictly validate that `dirPath` is an existing local absolute directory.
  * Rejects empty strings, NUL bytes, URI schemes, relative paths, and non-directories.

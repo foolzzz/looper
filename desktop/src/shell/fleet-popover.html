@@ -1,0 +1,1126 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>Workspaces · Bot Sessions &amp; Workers</title>
+    <style>
+      :root, :root[data-theme="dark"] {
+        --bg: #17171b;
+        --card: #1f1f25;
+        --card-hover: #26262e;
+        --row-hover: rgba(255, 255, 255, 0.055);
+        --btn-bg: rgba(255, 255, 255, 0.06);
+        --btn-hover: rgba(255, 255, 255, 0.12);
+        --border: rgba(255, 255, 255, 0.09);
+        --tree-line: rgba(255, 255, 255, 0.14);
+        --fg: #ececf1;
+        --muted: #9898a3;
+        --accent: #7c85e6;
+        --accent-solid: #555ec9;
+        --accent-solid-hover: #4952bc;
+        --accent-soft: rgba(124, 133, 230, 0.15);
+        --accent-border: rgba(124, 133, 230, 0.35);
+        --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.12);
+        --warn: #f5b942;
+        --warn-bg: rgba(245, 185, 66, 0.13);
+        --err: #f27474;
+        --err-bg: rgba(242, 116, 116, 0.13);
+      }
+      :root[data-theme="light"] {
+        --bg: #f6f5f2;
+        --card: #ffffff;
+        --card-hover: #f9f8f5;
+        --row-hover: rgba(28, 28, 32, 0.045);
+        --btn-bg: rgba(28, 28, 32, 0.05);
+        --btn-hover: rgba(28, 28, 32, 0.1);
+        --border: rgba(28, 28, 32, 0.1);
+        --tree-line: rgba(28, 28, 32, 0.15);
+        --fg: #1f1f24;
+        --muted: #6c6c75;
+        --accent: #4f58c8;
+        --accent-solid: #4f58c8;
+        --accent-solid-hover: #424ab4;
+        --accent-soft: rgba(79, 88, 200, 0.1);
+        --accent-border: rgba(79, 88, 200, 0.3);
+        --ok: #15803d;
+        --ok-bg: rgba(21, 128, 61, 0.1);
+        --warn: #a16207;
+        --warn-bg: rgba(161, 98, 7, 0.11);
+        --err: #c92a2a;
+        --err-bg: rgba(201, 42, 42, 0.1);
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 12px;
+        user-select: none;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      .panel {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px 9px;
+        border-bottom: 1px solid var(--border);
+        background: var(--card);
+        flex-shrink: 0;
+      }
+      .header-left {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .title {
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .subtitle {
+        font-size: 10.5px;
+        color: var(--muted);
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+      }
+      .header-controls {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+      .ide-cycle-btn {
+        height: 24px;
+        max-width: 124px;
+        padding: 0 7px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        font-size: 11px;
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      button {
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--fg);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        white-space: nowrap;
+      }
+      button:focus-visible,
+      .session-row:focus-visible,
+      .worker-row:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      button:hover:not(:disabled) {
+        background: var(--btn-hover);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button.primary {
+        background: var(--accent-solid);
+        border-color: var(--accent-solid);
+        color: #fff;
+      }
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-solid-hover);
+        border-color: var(--accent-solid-hover);
+      }
+      button.icon-btn {
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        font-size: 11px;
+        border-radius: 5px;
+        border-color: transparent;
+        background: transparent;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      button.icon-btn:hover:not(:disabled) {
+        background: var(--btn-hover);
+        border-color: var(--border);
+        color: var(--fg);
+      }
+      .tree-scroll {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .empty {
+        padding: 28px 16px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .session-card {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--card);
+        overflow: hidden;
+      }
+      .session-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 8px;
+        cursor: pointer;
+        transition: background-color 110ms ease;
+      }
+      .session-row:hover {
+        background: var(--row-hover);
+      }
+      .chevron-btn {
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        font-size: 10px;
+        flex-shrink: 0;
+      }
+      .chevron-btn:hover {
+        background: var(--btn-bg);
+        color: var(--fg);
+      }
+      .chevron-spacer {
+        width: 18px;
+        flex-shrink: 0;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--muted);
+        flex-shrink: 0;
+      }
+      .dot.working { background: var(--ok); }
+      .dot.needs_you { background: var(--warn); }
+      .dot.starting, .dot.stopping { background: var(--warn); }
+      .dot.failed { background: var(--err); }
+      @keyframes pulseDot {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.4; }
+      }
+      .dot.pulse {
+        animation: pulseDot 1.5s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dot.pulse { animation: none; }
+      }
+      .row-main {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .row-top {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+      .bot-tag {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        border: 1px solid var(--accent-border);
+        flex-shrink: 0;
+        max-width: 96px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row-title {
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .pill {
+        font-size: 10px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--muted);
+        flex-shrink: 0;
+        max-width: 105px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .pill.project {
+        color: var(--fg);
+      }
+      .pill.gate {
+        color: var(--warn);
+        background: var(--warn-bg);
+        border-color: transparent;
+      }
+      .pill.workers {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        color: var(--ok);
+        background: var(--ok-bg);
+        border-color: transparent;
+      }
+      .row-actions {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .workers-list {
+        border-top: 1px solid var(--border);
+        padding: 4px 6px 6px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        background: rgba(128, 128, 128, 0.03);
+      }
+      .worker-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        cursor: pointer;
+        position: relative;
+      }
+      .worker-row:hover {
+        background: var(--row-hover);
+      }
+      .worker-seat {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--fg);
+        flex-shrink: 0;
+      }
+      .kind-badge {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+        padding: 0 4px;
+        height: 15px;
+        line-height: 15px;
+        border-radius: 4px;
+        background: var(--btn-bg);
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .kind-badge.tool {
+        color: var(--ok);
+        background: var(--ok-bg);
+      }
+      .kind-badge.thinking {
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .kind-badge.assistant {
+        color: var(--fg);
+      }
+      .worker-activity {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .worker-activity-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .worker-elapsed {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 10px;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 12px;
+        border-top: 1px solid var(--border);
+        background: var(--card);
+        font-size: 10.5px;
+        color: var(--muted);
+        min-height: 28px;
+        flex-shrink: 0;
+      }
+      .footer-status {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .footer-status.error {
+        color: var(--err);
+      }
+      .footer-status.ok {
+        color: var(--ok);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <div class="header">
+        <div class="header-left">
+          <div id="title-text" class="title">Workspaces · Bot Sessions &amp; Workers</div>
+          <div id="subtitle-text" class="subtitle">0 sessions · 0 workers</div>
+        </div>
+        <div class="header-controls">
+          <button id="btn-ide-cycle" class="ide-cycle-btn" type="button" style="display:none" aria-label="Preferred IDE"></button>
+          <button id="btn-new-session" class="primary" type="button">+ New</button>
+        </div>
+      </div>
+
+      <div id="tree-scroll" class="tree-scroll" role="tree" aria-label="Bot sessions and workers"></div>
+
+      <div class="footer">
+        <span id="footer-status" class="footer-status"></span>
+        <span id="footer-hint">Esc</span>
+      </div>
+    </div>
+
+    <script>
+      const api = window.looperShell;
+      const titleEl = document.getElementById("title-text");
+      const subtitleEl = document.getElementById("subtitle-text");
+      const btnIdeCycle = document.getElementById("btn-ide-cycle");
+      const btnNewSession = document.getElementById("btn-new-session");
+      const treeScrollEl = document.getElementById("tree-scroll");
+      const footerStatusEl = document.getElementById("footer-status");
+      const footerHintEl = document.getElementById("footer-hint");
+
+      const DEFAULT_SECRETARY_ALIASES = new Set([
+        "manager", "管家", "数字员工", "digital employee", "secretary", "秘书",
+      ]);
+
+      let locale = "en";
+      let latestPulse = null;
+      let isLocalServer = false;
+      let installedApps = [];
+      let preferredIdeApp = null;
+      let preferredTerminalApp = null;
+      const collapsedGroups = new Set();
+      let elapsedTimer = null;
+
+      function tx(zh, en) {
+        return locale === "zh" ? zh : en;
+      }
+
+      function setFooterStatus(msg, kind) {
+        footerStatusEl.className = "footer-status" + (kind ? " " + kind : "");
+        footerStatusEl.textContent = msg || "";
+      }
+
+      function formatBotName(botId, botName) {
+        const id = typeof botId === "string" ? botId.trim() : "";
+        const name = typeof botName === "string" ? botName.trim() : "";
+        if (id === "manager" && (!name || DEFAULT_SECRETARY_ALIASES.has(name.toLowerCase()))) {
+          return tx("秘书", "Secretary");
+        }
+        return name || (id === "manager" ? tx("秘书", "Secretary") : id || tx("秘书", "Secretary"));
+      }
+
+      function formatSeat(seatKey) {
+        const clean = typeof seatKey === "string" ? seatKey.trim().replace(/^@+/, "") : "";
+        return clean ? `@${clean}` : "@worker";
+      }
+
+      function formatElapsed(iso) {
+        if (!iso) return "";
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return "";
+        const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+        if (sec < 60) return `${sec}s`;
+        const min = Math.floor(sec / 60);
+        if (min < 60) return `${min}m`;
+        return `${Math.floor(min / 60)}h`;
+      }
+
+      function sessionHash(s) {
+        if (s.legacyTaskId) return `#work/task/${encodeURIComponent(s.legacyTaskId)}`;
+        const b = encodeURIComponent(s.botId || "manager");
+        return s.chatSessionId ? `#work/manager/${b}/${encodeURIComponent(s.chatSessionId)}` : `#work/manager/${b}`;
+      }
+
+      function workerHash(w) {
+        if (w.taskId) {
+          return `#work/task/${encodeURIComponent(w.taskId)}/agent/${encodeURIComponent("live-" + w.dispatchId)}`;
+        }
+        const b = encodeURIComponent(w.managerId || "manager");
+        return w.chatSessionId ? `#work/manager/${b}/${encodeURIComponent(w.chatSessionId)}` : `#work/manager/${b}`;
+      }
+
+      function activityKindLabel(kind) {
+        switch (kind) {
+          case "tool": return tx("工具", "tool");
+          case "thinking": return tx("思考", "thinking");
+          case "assistant": return tx("输出", "assistant");
+          case "room": return tx("协作", "room");
+          default: return "";
+        }
+      }
+
+      function buildTree(pulse) {
+        const sessions = Array.isArray(pulse.activeSessions) ? pulse.activeSessions : [];
+        const workers = Array.isArray(pulse.activeWorkers) ? pulse.activeWorkers : [];
+        const sessionByBotKey = new Map();
+        const sessionByTask = new Map();
+        const sessionByChat = new Map();
+        for (const s of sessions) {
+          sessionByBotKey.set(`${s.botId}::${s.sessionKey}`, s);
+          if (s.legacyTaskId) sessionByTask.set(s.legacyTaskId, s);
+          if (s.chatSessionId) sessionByChat.set(s.chatSessionId, s);
+        }
+        const workerById = new Map();
+        for (const w of workers) workerById.set(w.dispatchId, w);
+
+        const findRoot = (w) => {
+          let cur = w;
+          const seen = new Set([cur.dispatchId]);
+          while (cur.parentDispatchId) {
+            const p = workerById.get(cur.parentDispatchId);
+            if (!p || seen.has(p.dispatchId)) break;
+            seen.add(p.dispatchId);
+            cur = p;
+          }
+          return cur;
+        };
+
+        const matchSession = (w) => {
+          const root = findRoot(w);
+          for (const c of [w, root]) {
+            if (c.coordinatorSessionKey) {
+              const hit = sessionByBotKey.get(`${c.managerId}::${c.coordinatorSessionKey}`);
+              if (hit) return hit;
+            }
+            if (c.taskId) {
+              const hit = sessionByTask.get(c.taskId) || sessionByBotKey.get(`${c.managerId}::task:web:${c.taskId}`);
+              if (hit) return hit;
+            }
+            if (c.chatSessionId) {
+              const hit = sessionByChat.get(c.chatSessionId);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+
+        const groupMap = new Map();
+        for (const s of sessions) {
+          const key = `${s.botId}::${s.sessionKey}`;
+          groupMap.set(key, { session: s, groupKey: key, workers: [] });
+        }
+        for (const w of workers) {
+          const matched = matchSession(w);
+          if (matched) {
+            const key = `${matched.botId}::${matched.sessionKey}`;
+            groupMap.get(key).workers.push(w);
+          } else {
+            const root = findRoot(w);
+            const scope = root.coordinatorSessionKey || root.taskId || root.chatSessionId || "direct";
+            const key = `orphan::${root.managerId}::${scope}`;
+            if (!groupMap.has(key)) {
+              groupMap.set(key, { session: null, groupKey: key, rootWorker: root, workers: [] });
+            }
+            groupMap.get(key).workers.push(w);
+          }
+        }
+
+        const groups = [];
+        for (const entry of groupMap.values()) {
+          const s = entry.session;
+          const bucket = entry.workers;
+          const localIds = new Set(bucket.map((w) => w.dispatchId));
+          const childrenByParent = new Map();
+          const roots = [];
+          for (const w of bucket) {
+            if (w.parentDispatchId && w.parentDispatchId !== w.dispatchId && localIds.has(w.parentDispatchId)) {
+              const arr = childrenByParent.get(w.parentDispatchId) || [];
+              arr.push(w);
+              childrenByParent.set(w.parentDispatchId, arr);
+            } else {
+              roots.push(w);
+            }
+          }
+          const visited = new Set();
+          const flatNodes = [];
+          const visit = (w, depth) => {
+            if (visited.has(w.dispatchId)) return;
+            visited.add(w.dispatchId);
+            const d = Math.min(4, Math.max(1, depth));
+            const dir = w.workDir || (s && (s.worktreePath || s.primaryWorkDir)) || null;
+            flatNodes.push({ worker: w, depth: d, resolvedWorkDir: dir });
+            const kids = childrenByParent.get(w.dispatchId) || [];
+            for (const k of kids) visit(k, d + 1);
+          };
+          for (const r of roots) visit(r, Math.max(1, r.treeDepth || 1));
+          for (const w of bucket) visit(w, Math.max(1, w.treeDepth || 1));
+
+          const workingWorkers = bucket.filter((w) => w.state === "working" || w.state === "starting").length;
+          const firstChildDir = bucket.find((w) => w.workDir)?.workDir || null;
+          if (s) {
+            groups.push({
+              groupKey: entry.groupKey,
+              botId: s.botId,
+              botName: s.botName,
+              title: s.title,
+              projectName: s.projectName,
+              runtimeState: s.runtimeState === "needs_you" ? "needs_you" : (workingWorkers > 0 || s.runtimeState === "working" ? "working" : "idle"),
+              waitingGates: s.waitingGates || 0,
+              routeHash: sessionHash(s),
+              resolvedWorkDir: s.worktreePath || s.primaryWorkDir || firstChildDir || null,
+              lastActiveAt: s.lastActiveAt || "",
+              flatWorkers: flatNodes,
+              totalWorkers: Math.max(bucket.length, s.activeWorkerCount || 0),
+              workingWorkers,
+            });
+          } else {
+            const rw = entry.rootWorker;
+            groups.push({
+              groupKey: entry.groupKey,
+              botId: rw.managerId,
+              botName: rw.botName,
+              title: rw.taskId || rw.coordinatorSessionKey || rw.title || rw.seatKey,
+              projectName: null,
+              runtimeState: workingWorkers > 0 ? "working" : "idle",
+              waitingGates: 0,
+              routeHash: workerHash(rw),
+              resolvedWorkDir: firstChildDir,
+              lastActiveAt: bucket[0]?.updatedAt || "",
+              flatWorkers: flatNodes,
+              totalWorkers: bucket.length,
+              workingWorkers,
+            });
+          }
+        }
+        groups.sort((a, b) => {
+          const pa = a.runtimeState === "needs_you" || a.waitingGates > 0 ? 0 : (a.workingWorkers > 0 || a.runtimeState === "working" ? 1 : 2);
+          const pb = b.runtimeState === "needs_you" || b.waitingGates > 0 ? 0 : (b.workingWorkers > 0 || b.runtimeState === "working" ? 1 : 2);
+          if (pa !== pb) return pa - pb;
+          return (b.lastActiveAt || "").localeCompare(a.lastActiveAt || "");
+        });
+        return groups;
+      }
+
+      function getIdeCandidates() {
+        return installedApps.filter((a) =>
+          ["cursor", "vscode", "zed", "xcode", "finder"].includes(a.id),
+        );
+      }
+
+      function renderIdeSelector() {
+        const ideCandidates = getIdeCandidates();
+        if (!isLocalServer || ideCandidates.length === 0) {
+          btnIdeCycle.style.display = "none";
+          return;
+        }
+        if (!preferredIdeApp || !ideCandidates.some((a) => a.id === preferredIdeApp)) {
+          preferredIdeApp = ideCandidates[0].id;
+        }
+        const current = ideCandidates.find((a) => a.id === preferredIdeApp) || ideCandidates[0];
+        btnIdeCycle.style.display = "inline-flex";
+        btnIdeCycle.textContent =
+          ideCandidates.length > 1 ? `IDE: ${current.label} ↻` : `IDE: ${current.label}`;
+        btnIdeCycle.disabled = ideCandidates.length <= 1;
+        btnIdeCycle.setAttribute(
+          "aria-label",
+          tx(`默认外部 IDE：${current.label}（点击切换）`, `Preferred IDE: ${current.label} (click to switch)`),
+        );
+        btnIdeCycle.title =
+          ideCandidates.length > 1
+            ? tx(
+                `当前外部 IDE：${current.label}（点击切换下一个已安装 IDE）`,
+                `Current external IDE: ${current.label} (click to cycle installed IDEs)`,
+              )
+            : tx(`当前外部 IDE：${current.label}`, `Current external IDE: ${current.label}`);
+      }
+
+      function getCurrentIdeLabel() {
+        const hit = installedApps.find((a) => a.id === preferredIdeApp);
+        return hit ? hit.label : "IDE";
+      }
+
+      function getCurrentTerminalLabel() {
+        const hit = installedApps.find((a) => a.id === preferredTerminalApp);
+        return hit ? hit.label : tx("终端", "Terminal");
+      }
+
+      function makeActionButtons(opts) {
+        const wrap = document.createElement("div");
+        wrap.className = "row-actions";
+
+        const popBtn = document.createElement("button");
+        popBtn.type = "button";
+        popBtn.className = "icon-btn";
+        popBtn.textContent = "⧉";
+        popBtn.title = tx("独立窗口打开", "Open in Popout Window");
+        popBtn.setAttribute("aria-label", popBtn.title);
+        popBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void api.openWorkspaceHash(opts.routeHash, { popout: true, title: opts.title });
+          void api.closeFleetPopover();
+        });
+        wrap.appendChild(popBtn);
+
+        if (isLocalServer && opts.dirPath) {
+          const ideLabel = getCurrentIdeLabel();
+          const ideBtn = document.createElement("button");
+          ideBtn.type = "button";
+          ideBtn.className = "icon-btn";
+          ideBtn.textContent = "</>";
+          ideBtn.title = tx(`在 ${ideLabel} 中打开目录：${opts.dirPath}`, `Open in ${ideLabel}: ${opts.dirPath}`);
+          ideBtn.setAttribute("aria-label", ideBtn.title);
+          ideBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const res = await api.openWorktreeInIde(opts.dirPath, preferredIdeApp || undefined);
+            if (res && res.ok) {
+              setFooterStatus(tx(`已在 ${ideLabel} 中打开`, `Opened in ${ideLabel}`), "ok");
+            } else {
+              setFooterStatus((res && res.error) || tx("打开 IDE 失败", "Failed to open IDE"), "error");
+            }
+          });
+          wrap.appendChild(ideBtn);
+
+          const termLabel = getCurrentTerminalLabel();
+          const termBtn = document.createElement("button");
+          termBtn.type = "button";
+          termBtn.className = "icon-btn";
+          termBtn.textContent = ">_";
+          termBtn.title = tx(`在 ${termLabel} 中打开终端：${opts.dirPath}`, `Open Terminal (${termLabel}): ${opts.dirPath}`);
+          termBtn.setAttribute("aria-label", termBtn.title);
+          termBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const res = await api.openWorktreeInTerminal({
+              dirPath: opts.dirPath,
+              appId: preferredTerminalApp || undefined,
+              key: opts.terminalKey,
+              routeHash: opts.routeHash,
+            });
+            if (res && res.ok) {
+              setFooterStatus(tx(`已在 ${termLabel} 中打开终端`, `Opened terminal in ${termLabel}`), "ok");
+            } else {
+              setFooterStatus((res && res.error) || tx("打开终端失败", "Failed to open terminal"), "error");
+            }
+          });
+          wrap.appendChild(termBtn);
+        }
+
+        return wrap;
+      }
+
+      function renderTree() {
+        document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+        const heading = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
+        document.title = heading;
+        titleEl.textContent = heading;
+        btnNewSession.textContent = tx("+ 新建会话", "+ New Session");
+        footerHintEl.textContent = tx("点击或回车跳转 · ⧉ 独立窗 · Esc 关闭", "Click/Enter jump · ⧉ Popout · Esc");
+
+        treeScrollEl.textContent = "";
+        if (!latestPulse || !latestPulse.reachable) {
+          subtitleEl.textContent = tx("服务器离线", "Server offline");
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = tx("无法获取多工作区状态，请检查服务器连接。", "Unable to load workspace fleet while offline.");
+          treeScrollEl.appendChild(empty);
+          syncElapsedTicker();
+          return;
+        }
+
+        const groups = buildTree(latestPulse);
+        const totalWorkers = Array.isArray(latestPulse.activeWorkers) ? latestPulse.activeWorkers.length : 0;
+        const workingWorkers = Array.isArray(latestPulse.activeWorkers)
+          ? latestPulse.activeWorkers.filter((w) => w.state === "working" || w.state === "starting").length
+          : 0;
+        const sessionsUnit = groups.length === 1 ? "session" : "sessions";
+        const workersUnit = totalWorkers === 1 ? "worker" : "workers";
+        subtitleEl.textContent = tx(
+          `${groups.length} 会话 · ${workingWorkers}/${totalWorkers} Worker 运行中`,
+          `${groups.length} ${sessionsUnit} · ${workingWorkers}/${totalWorkers} ${workersUnit} active`,
+        );
+
+        if (groups.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = tx("暂无活跃的 Bot 会话或 Worker。点击右上角「+ 新建会话」开始。", "No active Bot sessions or workers. Click + New Session to begin.");
+          treeScrollEl.appendChild(empty);
+          syncElapsedTicker();
+          return;
+        }
+
+        for (const group of groups) {
+          const card = document.createElement("div");
+          card.className = "session-card";
+          card.setAttribute("role", "treeitem");
+
+          const hasChildren = group.flatWorkers.length > 0;
+          const isCollapsed = collapsedGroups.has(group.groupKey);
+          const botLabel = formatBotName(group.botId, group.botName);
+
+          const row = document.createElement("div");
+          row.className = "session-row";
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+          row.title = group.resolvedWorkDir
+            ? `${botLabel} · ${group.title}\n${group.resolvedWorkDir}`
+            : `${botLabel} · ${group.title}`;
+          const openGroup = () => {
+            void api.openWorkspaceHash(group.routeHash, { popout: false });
+            void api.closeFleetPopover();
+          };
+          row.addEventListener("click", openGroup);
+          row.addEventListener("keydown", (e) => {
+            if (e.target !== row) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openGroup();
+            }
+          });
+
+          if (hasChildren) {
+            const chev = document.createElement("button");
+            chev.type = "button";
+            chev.className = "chevron-btn";
+            chev.textContent = isCollapsed ? "▸" : "▾";
+            chev.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+            chev.setAttribute("aria-label", isCollapsed ? tx("展开子 Worker", "Expand workers") : tx("折叠子 Worker", "Collapse workers"));
+            chev.addEventListener("click", (e) => {
+              e.stopPropagation();
+              if (collapsedGroups.has(group.groupKey)) collapsedGroups.delete(group.groupKey);
+              else collapsedGroups.add(group.groupKey);
+              renderTree();
+            });
+            row.appendChild(chev);
+          } else {
+            const sp = document.createElement("span");
+            sp.className = "chevron-spacer";
+            row.appendChild(sp);
+          }
+
+          const dot = document.createElement("span");
+          dot.className =
+            "dot " + group.runtimeState + (group.runtimeState === "working" ? " pulse" : "");
+          row.appendChild(dot);
+
+          const main = document.createElement("div");
+          main.className = "row-main";
+          const top = document.createElement("div");
+          top.className = "row-top";
+
+          const botTag = document.createElement("span");
+          botTag.className = "bot-tag";
+          botTag.textContent = botLabel;
+          top.appendChild(botTag);
+
+          const titleSpan = document.createElement("span");
+          titleSpan.className = "row-title";
+          titleSpan.textContent = group.title;
+          top.appendChild(titleSpan);
+
+          if (group.projectName) {
+            const proj = document.createElement("span");
+            proj.className = "pill project";
+            proj.textContent = group.projectName;
+            top.appendChild(proj);
+          }
+          if (group.waitingGates > 0) {
+            const gate = document.createElement("span");
+            gate.className = "pill gate";
+            const gateUnit = group.waitingGates === 1 ? "gate" : "gates";
+            gate.textContent = tx(`${group.waitingGates} 门禁`, `${group.waitingGates} ${gateUnit}`);
+            top.appendChild(gate);
+          }
+          if (group.totalWorkers > 0) {
+            const wc = document.createElement("span");
+            wc.className = "pill workers";
+            wc.textContent = `⚡${group.workingWorkers}/${group.totalWorkers}`;
+            top.appendChild(wc);
+          }
+
+          main.appendChild(top);
+          row.appendChild(main);
+          row.appendChild(
+            makeActionButtons({
+              routeHash: group.routeHash,
+              title: `${botLabel} · ${group.title}`,
+              dirPath: group.resolvedWorkDir,
+              terminalKey: `session:${group.groupKey}`,
+            }),
+          );
+          card.appendChild(row);
+
+          if (hasChildren && !isCollapsed) {
+            const list = document.createElement("div");
+            list.className = "workers-list";
+            list.setAttribute("role", "group");
+
+            for (const { worker, depth, resolvedWorkDir } of group.flatWorkers) {
+              const wRow = document.createElement("div");
+              wRow.className = "worker-row";
+              wRow.tabIndex = 0;
+              wRow.setAttribute("role", "button");
+              const indentPx = Math.max(0, (depth - 1) * 14);
+              wRow.style.paddingLeft = `${6 + indentPx}px`;
+              const wHash = workerHash(worker);
+              const seatLabel = formatSeat(worker.seatKey);
+              const isWorking = worker.state === "working" || worker.state === "starting";
+              const age = isWorking ? formatElapsed(worker.currentActivityStartedAt) : "";
+              const actText =
+                worker.currentActivity ||
+                (isWorking ? tx("执行中", "working") : tx("待命", "idle"));
+
+              wRow.title = resolvedWorkDir
+                ? `${botLabel} › ${seatLabel}: ${actText}\n${resolvedWorkDir}`
+                : `${botLabel} › ${seatLabel}: ${actText}`;
+              const openWorker = () => {
+                void api.openWorkspaceHash(wHash, { popout: false });
+                void api.closeFleetPopover();
+              };
+              wRow.addEventListener("click", openWorker);
+              wRow.addEventListener("keydown", (e) => {
+                if (e.target !== wRow) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  openWorker();
+                }
+              });
+
+              const wDot = document.createElement("span");
+              wDot.className = "dot " + worker.state + (isWorking ? " pulse" : "");
+              wRow.appendChild(wDot);
+
+              const wMain = document.createElement("div");
+              wMain.className = "row-main";
+
+              const wTop = document.createElement("div");
+              wTop.className = "row-top";
+
+              const seatEl = document.createElement("span");
+              seatEl.className = "worker-seat";
+              seatEl.textContent = depth > 1 ? `└ ${seatLabel}` : seatLabel;
+              wTop.appendChild(seatEl);
+
+              if (worker.roleKind === "review") {
+                const rev = document.createElement("span");
+                rev.className = "kind-badge";
+                rev.textContent = tx("质询", "review");
+                wTop.appendChild(rev);
+              }
+              if (worker.worktreeMode === "worktree") {
+                const wt = document.createElement("span");
+                wt.className = "kind-badge";
+                wt.textContent = "wt";
+                wTop.appendChild(wt);
+              }
+
+              const actRow = document.createElement("div");
+              actRow.className = "worker-activity";
+
+              const kindLbl = activityKindLabel(worker.currentActivityKind);
+              if (isWorking && kindLbl) {
+                const kb = document.createElement("span");
+                kb.className = "kind-badge " + worker.currentActivityKind;
+                kb.textContent = kindLbl;
+                actRow.appendChild(kb);
+              }
+              const at = document.createElement("span");
+              at.className = "worker-activity-text";
+              at.textContent = actText;
+              actRow.appendChild(at);
+
+              if (isWorking && worker.currentActivityStartedAt && age) {
+                const el = document.createElement("span");
+                el.className = "worker-elapsed";
+                el.dataset.startedAt = worker.currentActivityStartedAt;
+                el.textContent = age;
+                actRow.appendChild(el);
+              }
+
+              wMain.appendChild(wTop);
+              wMain.appendChild(actRow);
+              wRow.appendChild(wMain);
+
+              wRow.appendChild(
+                makeActionButtons({
+                  routeHash: wHash,
+                  title: `${botLabel} › ${seatLabel}`,
+                  dirPath: resolvedWorkDir,
+                  terminalKey: `worker:${worker.dispatchId}`,
+                }),
+              );
+              list.appendChild(wRow);
+            }
+            card.appendChild(list);
+          }
+
+          treeScrollEl.appendChild(card);
+        }
+        syncElapsedTicker();
+      }
+
+      function updateElapsedLabelsInPlace() {
+        const nodes = treeScrollEl.querySelectorAll("[data-started-at]");
+        if (nodes.length === 0) {
+          if (elapsedTimer) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = null;
+          }
+          return;
+        }
+        for (const el of nodes) {
+          const iso = el.getAttribute("data-started-at");
+          const next = formatElapsed(iso);
+          if (el.textContent !== next) {
+            el.textContent = next;
+          }
+        }
+      }
+
+      function syncElapsedTicker() {
+        const hasTimers = treeScrollEl.querySelector("[data-started-at]") !== null;
+        if (hasTimers && !elapsedTimer) {
+          elapsedTimer = setInterval(updateElapsedLabelsInPlace, 1000);
+        } else if (!hasTimers && elapsedTimer) {
+          clearInterval(elapsedTimer);
+          elapsedTimer = null;
+        }
+      }
+
+      function refreshWorktreeApps() {
+        api.listWorktreeApps().then((res) => {
+          if (!res) return;
+          isLocalServer = Boolean(res.isLocal);
+          installedApps = Array.isArray(res.apps) ? res.apps : [];
+          if (res.preferredIdeApp) preferredIdeApp = res.preferredIdeApp;
+          if (res.preferredTerminalApp) preferredTerminalApp = res.preferredTerminalApp;
+          renderIdeSelector();
+          renderTree();
+        }).catch(() => {});
+      }
+
+      btnIdeCycle.addEventListener("click", () => {
+        const candidates = getIdeCandidates();
+        if (candidates.length <= 1) return;
+        const curIdx = Math.max(0, candidates.findIndex((a) => a.id === preferredIdeApp));
+        const nextApp = candidates[(curIdx + 1) % candidates.length];
+        preferredIdeApp = nextApp.id;
+        renderIdeSelector();
+        renderTree();
+        setFooterStatus(
+          tx(`默认 IDE 已切换为 ${nextApp.label}`, `Preferred IDE set to ${nextApp.label}`),
+          "ok",
+        );
+        void api.setPreferredIdeApp(nextApp.id);
+      });
+
+      btnNewSession.addEventListener("click", () => {
+        btnNewSession.disabled = true;
+        void api
+          .createWorkspaceSession("manager")
+          .then(() => api.closeFleetPopover())
+          .finally(() => {
+            btnNewSession.disabled = false;
+          });
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          void api.closeFleetPopover();
+        }
+      });
+
+      function applyState(s) {
+        if (!s) return;
+        if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
+          document.documentElement.dataset.theme = s.resolvedTheme;
+        }
+        if (s.locale === "zh" || s.locale === "en") {
+          locale = s.locale;
+        }
+        if (s.preferredIdeApp) {
+          preferredIdeApp = s.preferredIdeApp;
+        }
+        if (s.activeServer) {
+          const nextLocal = s.activeServer.kind === "local";
+          if (nextLocal !== isLocalServer) {
+            isLocalServer = nextLocal;
+            if (nextLocal) {
+              refreshWorktreeApps();
+            } else {
+              installedApps = [];
+            }
+          }
+        }
+        document.title = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
+        renderIdeSelector();
+        renderTree();
+      }
+
+      api.getState().then(applyState).catch(() => {});
+      refreshWorktreeApps();
+      api.getFleetPulse().then((pulse) => {
+        if (pulse) {
+          latestPulse = pulse;
+          renderTree();
+        }
+      }).catch(() => {});
+      api.onStateChanged(applyState);
+      api.onFleetPulse((pulse) => {
+        latestPulse = pulse;
+        renderTree();
+      });
+    </script>
+  </body>
+</html>
