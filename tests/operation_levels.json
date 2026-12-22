@@ -152,6 +152,7 @@
  "eval_flywheel.capture": "inside",
  "eval_flywheel.list": "inside",
  "eval_flywheel.run_smoke": "inside",
+ "fleet.pulse": "inside",
  "gate_settings.get": "inside",
  "gate_settings.update": "inside",
  "gates.end": "inside",

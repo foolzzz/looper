@@ -101,6 +101,7 @@ OPERATIONS = (
                 "cursor": {"type": "string", "maxLength": 512},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             },
+            [],
             closed=True,
         ),
         _object(
@@ -127,6 +128,7 @@ OPERATIONS = (
                 "legacy_task_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "chat_session_id": {"type": "string", "minLength": 1, "maxLength": 160},
             },
+            [],
             closed=True,
         ),
         _object({"session": _SESSION_VIEW}, ["session"]),
@@ -152,6 +154,7 @@ OPERATIONS = (
                 "language": {"type": "string", "enum": ["zh", "en"]},
                 "message_id": {"type": "string", "minLength": 1, "maxLength": 128},
             },
+            [],
             closed=True,
         ),
         _object(

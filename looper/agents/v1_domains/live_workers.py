@@ -59,6 +59,12 @@ _WORKER_FIELDS: dict[str, Any] = {
     "total_fast_fix_rounds": _INT,
     "review_rejections": _INT,
     "first_pass_approved": _NULL_BOOL,
+    "current_activity": _NULL_STR,
+    "current_activity_kind": {
+        "type": ["string", "null"],
+        "enum": ["tool", "thinking", "assistant", "room", "idle", None],
+    },
+    "current_activity_started_at": _NULL_STR,
 }
 _WORKER = _object(_WORKER_FIELDS, list(_WORKER_FIELDS))
 _WORKER_DETAIL = _object({**_WORKER_FIELDS, "system_prompt": _NULL_STR}, [*_WORKER_FIELDS, "system_prompt"])
