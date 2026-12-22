@@ -1896,10 +1896,11 @@
         let nextBadge = "";
         let nextText = "";
         if (selectedLiveWorkerSeat && liveWorkersTaskId && liveWorkersSupported) {
-          nextBadge = `@${selectedLiveWorkerSeat}`;
+          const cleanSeat = String(selectedLiveWorkerSeat).replace(/^@+/, "");
+          nextBadge = `@${cleanSeat}`;
           nextText = tx(
-            `直连活 Worker 席位 ${selectedLiveWorkerSeat}（柔顺转向 / 打断）`,
-            `Direct to live worker seat ${selectedLiveWorkerSeat} (steer / interrupt)`,
+            `直连活 Worker 席位 @${cleanSeat}（柔顺转向 / 打断）`,
+            `Direct to live worker seat @${cleanSeat} (steer / interrupt)`,
           );
         } else if (target && target.kind === "manager" && target.id === "manager") {
           if (mentionMatch) {
@@ -3963,6 +3964,12 @@
         }
         if (e.key === "Escape") {
           e.preventDefault();
+          if (routeCorrectionOpen) {
+            routeCorrectionOpen = false;
+            renderRouteCorrectionUI();
+            inputEl.focus();
+            return;
+          }
           if (gateReplyRow.classList.contains("visible")) {
             gateReplyRow.classList.remove("visible");
             gateReplyMode = "reply";
@@ -4018,6 +4025,9 @@
       api.onStateChanged(applyState);
       api.onQuickAskShown(() => {
         stopWatchReply(false);
+        routeCorrectionOpen = false;
+        routeCorrectNoteInput.value = "";
+        renderRouteCorrectionUI();
         resetContextSnapState();
         setStatus("");
         void refreshContext();
@@ -4026,6 +4036,9 @@
       if (typeof api.onQuickAskHidden === "function") {
         api.onQuickAskHidden(() => {
           stopWatchReply(false);
+          routeCorrectionOpen = false;
+          routeCorrectNoteInput.value = "";
+          renderRouteCorrectionUI();
           resetContextSnapState();
           resetLiveWorkersState();
         });

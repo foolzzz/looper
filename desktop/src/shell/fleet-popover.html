@@ -20,6 +20,8 @@
         --fg: #ececf1;
         --muted: #9898a3;
         --accent: #7c85e6;
+        --accent-solid: #555ec9;
+        --accent-solid-hover: #4952bc;
         --accent-soft: rgba(124, 133, 230, 0.15);
         --accent-border: rgba(124, 133, 230, 0.35);
         --ok: #34d399;
@@ -41,6 +43,8 @@
         --fg: #1f1f24;
         --muted: #6c6c75;
         --accent: #4f58c8;
+        --accent-solid: #4f58c8;
+        --accent-solid-hover: #424ab4;
         --accent-soft: rgba(79, 88, 200, 0.1);
         --accent-border: rgba(79, 88, 200, 0.3);
         --ok: #15803d;
@@ -105,19 +109,18 @@
         gap: 5px;
         flex-shrink: 0;
       }
-      select.ide-select {
+      .ide-cycle-btn {
         height: 24px;
-        max-width: 112px;
+        max-width: 124px;
+        padding: 0 7px;
         border-radius: 6px;
         border: 1px solid var(--border);
         background: var(--bg);
         color: var(--fg);
         font-size: 11px;
-        padding: 0 6px;
-        outline: none;
-      }
-      select.ide-select:focus {
-        border-color: var(--accent);
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       button {
         height: 24px;
@@ -135,6 +138,12 @@
         gap: 4px;
         white-space: nowrap;
       }
+      button:focus-visible,
+      .session-row:focus-visible,
+      .worker-row:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
       button:hover:not(:disabled) {
         background: var(--btn-hover);
       }
@@ -143,9 +152,13 @@
         cursor: default;
       }
       button.primary {
-        background: var(--accent);
-        border-color: var(--accent);
+        background: var(--accent-solid);
+        border-color: var(--accent-solid);
         color: #fff;
+      }
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-solid-hover);
+        border-color: var(--accent-solid-hover);
       }
       button.icon-btn {
         width: 22px;
@@ -404,7 +417,7 @@
           <div id="subtitle-text" class="subtitle">0 sessions · 0 workers</div>
         </div>
         <div class="header-controls">
-          <select id="ide-select" class="ide-select" style="display:none" aria-label="Preferred IDE"></select>
+          <button id="btn-ide-cycle" class="ide-cycle-btn" type="button" style="display:none" aria-label="Preferred IDE"></button>
           <button id="btn-new-session" class="primary" type="button">+ New</button>
         </div>
       </div>
@@ -421,7 +434,7 @@
       const api = window.looperShell;
       const titleEl = document.getElementById("title-text");
       const subtitleEl = document.getElementById("subtitle-text");
-      const ideSelectEl = document.getElementById("ide-select");
+      const btnIdeCycle = document.getElementById("btn-ide-cycle");
       const btnNewSession = document.getElementById("btn-new-session");
       const treeScrollEl = document.getElementById("tree-scroll");
       const footerStatusEl = document.getElementById("footer-status");
@@ -640,30 +653,37 @@
         return groups;
       }
 
-      function renderIdeSelector() {
-        const ideCandidates = installedApps.filter((a) =>
+      function getIdeCandidates() {
+        return installedApps.filter((a) =>
           ["cursor", "vscode", "zed", "xcode", "finder"].includes(a.id),
         );
+      }
+
+      function renderIdeSelector() {
+        const ideCandidates = getIdeCandidates();
         if (!isLocalServer || ideCandidates.length === 0) {
-          ideSelectEl.style.display = "none";
+          btnIdeCycle.style.display = "none";
           return;
         }
-        ideSelectEl.style.display = "inline-block";
-        ideSelectEl.textContent = "";
-        ideSelectEl.setAttribute("aria-label", tx("默认外部 IDE", "Preferred IDE"));
-        ideSelectEl.title = tx("点击目录打开按钮时使用的默认 IDE", "Default external IDE for 1-click open");
-        for (const app of ideCandidates) {
-          const opt = document.createElement("option");
-          opt.value = app.id;
-          opt.textContent = app.label;
-          ideSelectEl.appendChild(opt);
-        }
-        if (preferredIdeApp && ideCandidates.some((a) => a.id === preferredIdeApp)) {
-          ideSelectEl.value = preferredIdeApp;
-        } else {
+        if (!preferredIdeApp || !ideCandidates.some((a) => a.id === preferredIdeApp)) {
           preferredIdeApp = ideCandidates[0].id;
-          ideSelectEl.value = preferredIdeApp;
         }
+        const current = ideCandidates.find((a) => a.id === preferredIdeApp) || ideCandidates[0];
+        btnIdeCycle.style.display = "inline-flex";
+        btnIdeCycle.textContent =
+          ideCandidates.length > 1 ? `IDE: ${current.label} ↻` : `IDE: ${current.label}`;
+        btnIdeCycle.disabled = ideCandidates.length <= 1;
+        btnIdeCycle.setAttribute(
+          "aria-label",
+          tx(`默认外部 IDE：${current.label}（点击切换）`, `Preferred IDE: ${current.label} (click to switch)`),
+        );
+        btnIdeCycle.title =
+          ideCandidates.length > 1
+            ? tx(
+                `当前外部 IDE：${current.label}（点击切换下一个已安装 IDE）`,
+                `Current external IDE: ${current.label} (click to cycle installed IDEs)`,
+              )
+            : tx(`当前外部 IDE：${current.label}`, `Current external IDE: ${current.label}`);
       }
 
       function getCurrentIdeLabel() {
@@ -741,9 +761,11 @@
 
       function renderTree() {
         document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
-        titleEl.textContent = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
+        const heading = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
+        document.title = heading;
+        titleEl.textContent = heading;
         btnNewSession.textContent = tx("+ 新建会话", "+ New Session");
-        footerHintEl.textContent = tx("点击跳转 · ⧉ 独立窗 · Esc 关闭", "Click jump · ⧉ Popout · Esc");
+        footerHintEl.textContent = tx("点击或回车跳转 · ⧉ 独立窗 · Esc 关闭", "Click/Enter jump · ⧉ Popout · Esc");
 
         treeScrollEl.textContent = "";
         if (!latestPulse || !latestPulse.reachable) {
@@ -752,6 +774,7 @@
           empty.className = "empty";
           empty.textContent = tx("无法获取多工作区状态，请检查服务器连接。", "Unable to load workspace fleet while offline.");
           treeScrollEl.appendChild(empty);
+          syncElapsedTicker();
           return;
         }
 
@@ -760,9 +783,11 @@
         const workingWorkers = Array.isArray(latestPulse.activeWorkers)
           ? latestPulse.activeWorkers.filter((w) => w.state === "working" || w.state === "starting").length
           : 0;
+        const sessionsUnit = groups.length === 1 ? "session" : "sessions";
+        const workersUnit = totalWorkers === 1 ? "worker" : "workers";
         subtitleEl.textContent = tx(
           `${groups.length} 会话 · ${workingWorkers}/${totalWorkers} Worker 运行中`,
-          `${groups.length} sessions · ${workingWorkers}/${totalWorkers} workers active`,
+          `${groups.length} ${sessionsUnit} · ${workingWorkers}/${totalWorkers} ${workersUnit} active`,
         );
 
         if (groups.length === 0) {
@@ -770,6 +795,7 @@
           empty.className = "empty";
           empty.textContent = tx("暂无活跃的 Bot 会话或 Worker。点击右上角「+ 新建会话」开始。", "No active Bot sessions or workers. Click + New Session to begin.");
           treeScrollEl.appendChild(empty);
+          syncElapsedTicker();
           return;
         }
 
@@ -784,12 +810,22 @@
 
           const row = document.createElement("div");
           row.className = "session-row";
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
           row.title = group.resolvedWorkDir
             ? `${botLabel} · ${group.title}\n${group.resolvedWorkDir}`
             : `${botLabel} · ${group.title}`;
-          row.addEventListener("click", () => {
+          const openGroup = () => {
             void api.openWorkspaceHash(group.routeHash, { popout: false });
             void api.closeFleetPopover();
+          };
+          row.addEventListener("click", openGroup);
+          row.addEventListener("keydown", (e) => {
+            if (e.target !== row) return;
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openGroup();
+            }
           });
 
           if (hasChildren) {
@@ -841,7 +877,8 @@
           if (group.waitingGates > 0) {
             const gate = document.createElement("span");
             gate.className = "pill gate";
-            gate.textContent = tx(`${group.waitingGates} 门禁`, `${group.waitingGates} gate`);
+            const gateUnit = group.waitingGates === 1 ? "gate" : "gates";
+            gate.textContent = tx(`${group.waitingGates} 门禁`, `${group.waitingGates} ${gateUnit}`);
             top.appendChild(gate);
           }
           if (group.totalWorkers > 0) {
@@ -871,6 +908,8 @@
             for (const { worker, depth, resolvedWorkDir } of group.flatWorkers) {
               const wRow = document.createElement("div");
               wRow.className = "worker-row";
+              wRow.tabIndex = 0;
+              wRow.setAttribute("role", "button");
               const indentPx = Math.max(0, (depth - 1) * 14);
               wRow.style.paddingLeft = `${6 + indentPx}px`;
               const wHash = workerHash(worker);
@@ -884,9 +923,17 @@
               wRow.title = resolvedWorkDir
                 ? `${botLabel} › ${seatLabel}: ${actText}\n${resolvedWorkDir}`
                 : `${botLabel} › ${seatLabel}: ${actText}`;
-              wRow.addEventListener("click", () => {
+              const openWorker = () => {
                 void api.openWorkspaceHash(wHash, { popout: false });
                 void api.closeFleetPopover();
+              };
+              wRow.addEventListener("click", openWorker);
+              wRow.addEventListener("keydown", (e) => {
+                if (e.target !== wRow) return;
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  openWorker();
+                }
               });
 
               const wDot = document.createElement("span");
@@ -932,9 +979,10 @@
               at.textContent = actText;
               actRow.appendChild(at);
 
-              if (age) {
+              if (isWorking && worker.currentActivityStartedAt && age) {
                 const el = document.createElement("span");
                 el.className = "worker-elapsed";
+                el.dataset.startedAt = worker.currentActivityStartedAt;
                 el.textContent = age;
                 actRow.appendChild(el);
               }
@@ -958,22 +1006,62 @@
 
           treeScrollEl.appendChild(card);
         }
+        syncElapsedTicker();
       }
 
-      function ensureTicker() {
-        if (!elapsedTimer) {
-          elapsedTimer = setInterval(() => {
-            if (latestPulse && latestPulse.activeWorkers && latestPulse.activeWorkers.length > 0) {
-              renderTree();
-            }
-          }, 1000);
+      function updateElapsedLabelsInPlace() {
+        const nodes = treeScrollEl.querySelectorAll("[data-started-at]");
+        if (nodes.length === 0) {
+          if (elapsedTimer) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = null;
+          }
+          return;
+        }
+        for (const el of nodes) {
+          const iso = el.getAttribute("data-started-at");
+          const next = formatElapsed(iso);
+          if (el.textContent !== next) {
+            el.textContent = next;
+          }
         }
       }
 
-      ideSelectEl.addEventListener("change", () => {
-        const next = ideSelectEl.value;
-        preferredIdeApp = next;
-        void api.setPreferredIdeApp(next).then(() => renderTree());
+      function syncElapsedTicker() {
+        const hasTimers = treeScrollEl.querySelector("[data-started-at]") !== null;
+        if (hasTimers && !elapsedTimer) {
+          elapsedTimer = setInterval(updateElapsedLabelsInPlace, 1000);
+        } else if (!hasTimers && elapsedTimer) {
+          clearInterval(elapsedTimer);
+          elapsedTimer = null;
+        }
+      }
+
+      function refreshWorktreeApps() {
+        api.listWorktreeApps().then((res) => {
+          if (!res) return;
+          isLocalServer = Boolean(res.isLocal);
+          installedApps = Array.isArray(res.apps) ? res.apps : [];
+          if (res.preferredIdeApp) preferredIdeApp = res.preferredIdeApp;
+          if (res.preferredTerminalApp) preferredTerminalApp = res.preferredTerminalApp;
+          renderIdeSelector();
+          renderTree();
+        }).catch(() => {});
+      }
+
+      btnIdeCycle.addEventListener("click", () => {
+        const candidates = getIdeCandidates();
+        if (candidates.length <= 1) return;
+        const curIdx = Math.max(0, candidates.findIndex((a) => a.id === preferredIdeApp));
+        const nextApp = candidates[(curIdx + 1) % candidates.length];
+        preferredIdeApp = nextApp.id;
+        renderIdeSelector();
+        renderTree();
+        setFooterStatus(
+          tx(`默认 IDE 已切换为 ${nextApp.label}`, `Preferred IDE set to ${nextApp.label}`),
+          "ok",
+        );
+        void api.setPreferredIdeApp(nextApp.id);
       });
 
       btnNewSession.addEventListener("click", () => {
@@ -1004,32 +1092,34 @@
         if (s.preferredIdeApp) {
           preferredIdeApp = s.preferredIdeApp;
         }
+        if (s.activeServer) {
+          const nextLocal = s.activeServer.kind === "local";
+          if (nextLocal !== isLocalServer) {
+            isLocalServer = nextLocal;
+            if (nextLocal) {
+              refreshWorktreeApps();
+            } else {
+              installedApps = [];
+            }
+          }
+        }
+        document.title = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
         renderIdeSelector();
         renderTree();
       }
 
       api.getState().then(applyState).catch(() => {});
-      api.listWorktreeApps().then((res) => {
-        if (!res) return;
-        isLocalServer = Boolean(res.isLocal);
-        installedApps = Array.isArray(res.apps) ? res.apps : [];
-        if (res.preferredIdeApp) preferredIdeApp = res.preferredIdeApp;
-        if (res.preferredTerminalApp) preferredTerminalApp = res.preferredTerminalApp;
-        renderIdeSelector();
-        renderTree();
-      }).catch(() => {});
+      refreshWorktreeApps();
       api.getFleetPulse().then((pulse) => {
         if (pulse) {
           latestPulse = pulse;
           renderTree();
-          ensureTicker();
         }
       }).catch(() => {});
       api.onStateChanged(applyState);
       api.onFleetPulse((pulse) => {
         latestPulse = pulse;
         renderTree();
-        ensureTicker();
       });
     </script>
   </body>

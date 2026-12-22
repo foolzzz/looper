@@ -399,10 +399,29 @@
         return `#work/manager/${bot}`;
       }
 
+      function updateFleetStripElapsedInPlace() {
+        const nodes = fleetStripEl.querySelectorAll("[data-started-at]");
+        if (nodes.length === 0) {
+          if (elapsedTimer) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = null;
+          }
+          return;
+        }
+        for (const el of nodes) {
+          const iso = el.getAttribute("data-started-at");
+          const next = formatElapsed(iso);
+          if (el.textContent !== next) {
+            el.textContent = next;
+          }
+        }
+      }
+
       function ensureElapsedTicker(active) {
-        if (active && !elapsedTimer) {
-          elapsedTimer = setInterval(() => renderFleetStrip(), 1000);
-        } else if (!active && elapsedTimer) {
+        const hasTimedDom = active && fleetStripEl.querySelector("[data-started-at]") !== null;
+        if (hasTimedDom && !elapsedTimer) {
+          elapsedTimer = setInterval(updateFleetStripElapsedInPlace, 1000);
+        } else if (!hasTimedDom && elapsedTimer) {
           clearInterval(elapsedTimer);
           elapsedTimer = null;
         }
@@ -424,7 +443,6 @@
         const sessions = Array.isArray(pulse.activeSessions) ? pulse.activeSessions : [];
         const workingWorkers = workers.filter((w) => w.state === "working" || w.state === "starting");
         const hasTimed = workingWorkers.some((w) => Boolean(w.currentActivityStartedAt));
-        ensureElapsedTicker(hasTimed);
 
         const sessionByBotKey = new Map();
         const sessionByTask = new Map();
@@ -475,9 +493,10 @@
           textSpan.textContent = `${botName} › ${seatLabel}: ${glyph}${act}`;
           btn.appendChild(textSpan);
 
-          if (age) {
+          if (isWorking && worker.currentActivityStartedAt && age) {
             const ageSpan = document.createElement("span");
             ageSpan.className = "fleet-capsule-age";
+            ageSpan.dataset.startedAt = worker.currentActivityStartedAt;
             ageSpan.textContent = age;
             btn.appendChild(ageSpan);
           }
@@ -573,6 +592,7 @@
         } else {
           btnFleetMenu.style.display = "none";
         }
+        ensureElapsedTicker(hasTimed);
       }
 
       function renderShortcuts() {
