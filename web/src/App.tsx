@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Component, Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
 import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Loader2, Menu, MessageSquare, Radio, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWorkLocale } from "@/lib/i18n";
@@ -44,10 +44,62 @@ function PageLoadingFallback() {
       data-page-loading=""
       className="flex h-full w-full items-center justify-center gap-2 text-xs text-muted-foreground"
     >
-      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+      <Loader2 className="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
       <span>{tx("加载视图中…", "Loading view…")}</span>
     </div>
   );
+}
+
+interface RouteErrorBoundaryProps {
+  resetKey: string;
+  title: string;
+  detail: string;
+  reloadLabel: string;
+  onReload?: () => void;
+  children: ReactNode;
+}
+
+interface RouteErrorBoundaryState {
+  hasError: boolean;
+}
+
+export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, RouteErrorBoundaryState> {
+  override state: RouteErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): RouteErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  override componentDidUpdate(prevProps: RouteErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  override render() {
+    if (this.state.hasError) {
+      const handleReload = this.props.onReload ?? (() => window.location.reload());
+      return (
+        <div className="flex h-full w-full items-center justify-center p-6">
+          <div
+            role="alert"
+            className="flex max-w-md flex-col items-center gap-3 rounded-xl border border-border bg-card p-6 text-center shadow-sm"
+          >
+            <p className="text-sm font-medium text-foreground">{this.props.title}</p>
+            <p className="text-xs leading-relaxed text-muted-foreground">{this.props.detail}</p>
+            <button
+              type="button"
+              onClick={handleReload}
+              className="mt-1 inline-flex h-8 items-center justify-center rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              {this.props.reloadLabel}
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 const PAGES = new Set<Page>(["dashboard", "work", "employee", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
@@ -413,6 +465,15 @@ function App() {
           />
         )}
         <main className="relative min-h-0 flex-1 overflow-hidden">
+          <RouteErrorBoundary
+            resetKey={route.page}
+            title={tx("页面加载失败", "Failed to load view")}
+            detail={tx(
+              "可能是服务刚刚更新或网络波动，请重新加载页面。",
+              "The service may have just updated or the network dropped. Reload to get the latest view.",
+            )}
+            reloadLabel={tx("重新加载", "Reload")}
+          >
           <Suspense fallback={<PageLoadingFallback />}>
           {route.page === "dashboard" && (
             <div className="relative h-full overflow-y-auto overscroll-contain p-6"><DashboardPage /></div>
@@ -498,6 +559,7 @@ function App() {
             </div>
           )}
           </Suspense>
+          </RouteErrorBoundary>
         </main>
         {!(route.page === "work" && workFullScreen) && <WorkStatusBar />}
       </div>
