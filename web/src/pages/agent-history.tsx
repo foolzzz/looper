@@ -26,6 +26,7 @@ import { Button } from "@/components/ui/button";
 import { ContextUsagePanel } from "@/components/context-usage";
 import { LlmRequestExport } from "@/components/llm-request-export";
 import { cacheHit, formatHit, cacheHitTitle, CACHE_HIT_TITLE } from "@/lib/cache-hit";
+import { HISTORY_ROLES, historyHref, isHistoryRole, type HistoryRole } from "@/lib/history-routes";
 import { resolveLocale, useLocale, type Locale } from "@/lib/i18n";
 import { startRealtimeTopic } from "@/lib/polling";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
@@ -109,12 +110,7 @@ function shellQuote(arg: string) {
 }
 
 /** Roles `runs.list` can filter by. A task role the Planner defined is not one of these. */
-export const HISTORY_ROLES = ["manager", "planner", "worker", "reviewer", "processor"] as const;
-export type HistoryRole = (typeof HISTORY_ROLES)[number];
-
-export function isHistoryRole(role: string): role is HistoryRole {
-  return (HISTORY_ROLES as readonly string[]).includes(role);
-}
+export { HISTORY_ROLES, historyHref, isHistoryRole, type HistoryRole };
 
 const HISTORY_ROLE_LABELS: Record<Locale, Record<HistoryRole, string>> = {
   en: {
@@ -167,15 +163,6 @@ export function parseHistoryRoute(sub: string, pageQuery = ""): {
 export function activityBelongsTo(ev: ActivityEvent, agentId: string) {
   const worker = ev.worker || "system";
   return worker === agentId || (agentId.startsWith("planner") && worker === "planner");
-}
-
-/** One agent's history, or, with no agent id, History filtered to a role (`#history?role=<role>`). */
-export function historyHref(agentId: string, taskId?: string | null, role?: HistoryRole | null) {
-  const params: string[] = [];
-  if (taskId) params.push(`task=${encodeURIComponent(taskId)}`);
-  if (role) params.push(`role=${encodeURIComponent(role)}`);
-  const query = params.join("&");
-  return `#history${agentId ? `/${encodeURIComponent(agentId)}` : ""}${query ? `?${query}` : ""}`;
 }
 
 /** How a run as a role its task's Planner defined is named wherever runs are listed: e.g. "fe_rd · work". */

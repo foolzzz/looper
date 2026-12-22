@@ -750,8 +750,16 @@ class TaskRouter:
             return manager_address(task.manager_id)
         if task.manager_id != MANAGER_ADDRESS.agent_id and task.task_id not in self._fallback_warned:
             self._fallback_warned.add(task.task_id)
-            logger.warning("task %s: Manager %s is not running; its report goes to the default Manager",
-                           task.task_id, task.manager_id)
+            if task.status in _TERMINAL_STATUSES:
+                logger.info(
+                    "task %s (%s): Manager %s is not running; its report goes to the default Manager",
+                    task.task_id, task.status, task.manager_id,
+                )
+            else:
+                logger.warning(
+                    "task %s: Manager %s is not running; its report goes to the default Manager",
+                    task.task_id, task.manager_id,
+                )
         return MANAGER_ADDRESS
 
     @staticmethod

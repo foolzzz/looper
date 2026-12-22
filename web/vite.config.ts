@@ -29,6 +29,41 @@ export default defineConfig({
     },
   },
   base: "./",
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-vendor",
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: "xterm-vendor",
+              test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+              priority: 25,
+            },
+            {
+              name: "xyflow-vendor",
+              test: /[\\/]node_modules[\\/]@xyflow[\\/]/,
+              priority: 25,
+            },
+            {
+              name: "markdown-vendor",
+              test: /[\\/]node_modules[\\/](react-markdown|remark-.*|rehype-.*|unified|mdast-.*|hast-.*|micromark.*|unist-.*|vfile.*|property-information)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: "lucide-icons",
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              priority: 15,
+            },
+          ],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       "/api": "http://localhost:8767",

@@ -321,7 +321,9 @@ class Harness:
         )
 
     async def until(self, condition: Callable[[], Any], timeout: float = 15.0) -> None:
-        deadline = asyncio.get_event_loop().time() + timeout
+        from tests.time_scale_support import time_scale
+
+        deadline = asyncio.get_event_loop().time() + timeout * time_scale()
         while not condition():
             if asyncio.get_event_loop().time() > deadline:
                 raise AssertionError("timed out waiting for the Planner")
@@ -359,10 +361,12 @@ def drive(
         await h.finished()
 
     async def _run() -> Harness:
+        from tests.time_scale_support import time_scale
+
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), claude, outcome)
             try:
-                await asyncio.wait_for((scenario or _default)(h), timeout)
+                await asyncio.wait_for((scenario or _default)(h), timeout * time_scale())
             finally:
                 await h.planner.stop()
                 await h.bus.shutdown()
@@ -2063,7 +2067,9 @@ class TestTaskEnd:
             ):
                 await bus.publish(MessageEnvelope.create(source=MANAGER_ADDRESS, target=TASK_ROUTER_ADDRESS,
                                                          message_type=message_type, payload=payload))
-        deadline = asyncio.get_running_loop().time() + 90
+        from tests.time_scale_support import time_scale
+
+        deadline = asyncio.get_running_loop().time() + 90 * time_scale()
         while sum(1 for wp in pool._active.values() if wp.process and wp.process.returncode is None) < steps * tasks:
             assert asyncio.get_running_loop().time() < deadline, "the Workers did not start"
             await asyncio.sleep(0.05)
@@ -2144,11 +2150,14 @@ class TestTaskEnd:
                 await bus.publish(MessageEnvelope.create(source=MANAGER_ADDRESS, target=TASK_ROUTER_ADDRESS,
                                                          message_type=MessageType.TASK_STOP,
                                                          payload={"task_id": "task-0"}))
-                deadline = asyncio.get_running_loop().time() + 15
+                from tests.time_scale_support import time_scale
+
+                scale = time_scale()
+                deadline = asyncio.get_running_loop().time() + 15 * scale
                 while not stopping:
                     assert asyncio.get_running_loop().time() < deadline, "the step was not killed"
                     await asyncio.sleep(0.01)
-                stopped = bool((await asyncio.wait(stopping, timeout=10))[0])
+                stopped = bool((await asyncio.wait(stopping, timeout=10 * scale))[0])
                 if not stopped and router._loop_task is not None:
                     router._loop_task.cancel()  # unstick it, so the test can end
                     await asyncio.wait(stopping)
@@ -2190,13 +2199,16 @@ class TestTaskEnd:
                 ))
                 # Completion is recorded while the Planner stays registered until its cleanup ends.
                 # Cancel once resident cleanup has started; an earlier cancel takes the immediate-kill path.
+                from tests.time_scale_support import time_scale
+
+                scale = time_scale()
                 await h.until(lambda: h.final() is not None and router._planners and claude.pids())
-                await asyncio.wait_for(cleanup_started.wait(), 5)
+                await asyncio.wait_for(cleanup_started.wait(), 5 * scale)
                 assert router._tasks["task-calc"].status == "completed"
                 assert router._planners
                 assert _alive(claude.pids()[0])
                 started = asyncio.get_event_loop().time()
-                await asyncio.wait_for(router.stop(), 4)
+                await asyncio.wait_for(router.stop(), 4 * scale)
                 took = asyncio.get_event_loop().time() - started
                 (pid,) = claude.pids()
                 alive = _alive(pid)  # checked before the event loop closes, which would kill it anyway

@@ -509,7 +509,8 @@ def test_v1_reroute_recall_confirm_proposal_and_reassign_bot_end_to_end(monkeypa
         assert rerouted["new_event"]["to_bot_id"] == "manager-beta"
         assert rerouted["learning_tag"] == "routing_correction:manager-alpha->manager-beta"
         proposals = await db_inbound.list_learning_proposals("manager", target_kind="routing_rule", pool=pool)
-        assert any(p["target_ref"] == "routing_correction:manager-alpha->manager-beta" for p in proposals)
+        expected_ref = f"routing_correction:manager-alpha->manager-beta:project:{proj['id']}"
+        assert any(p["target_ref"] == expected_ref for p in proposals)
 
         # 3. recall stops manager-beta and marks new_event recalled; second recall raises CONFLICT.
         recalled = await session_routing_ops.run(

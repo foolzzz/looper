@@ -1975,6 +1975,142 @@ def test_acp_resident_turn_parses_json_string_tool_input():
     assert block["input"] == {"task_id": "task-1"}
 
 
+@pytest.mark.parametrize("mode", ["available_models_missing", "set_model_error", "cold_also_fails"])
+def test_warm_process_unknown_model_self_heals_with_single_cold_retry(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    """An adopted warm process rejecting a model triggers one cold retry without leaking stale session state."""
+    from looper.agents.runtimes.warm_pool import WarmAcpPool, WarmProcessKey
+
+    trace = tmp_path / f"heal-{mode}.trace.jsonl"
+    counter = tmp_path / f"heal-{mode}.count"
+    server = tmp_path / f"heal-{mode}.py"
+    server.write_text(
+        f"""\
+import json, os, sys
+from pathlib import Path
+
+trace_path = Path({str(trace)!r})
+counter_path = Path({str(counter)!r})
+mode = {mode!r}
+
+def next_spawn_no():
+    n = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
+    counter_path.write_text(str(n))
+    return n
+
+spawn_no = next_spawn_no()
+
+def log(entry):
+    with trace_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"spawn": spawn_no, "pid": os.getpid(), **entry}}) + "\\n")
+
+def send(**msg):
+    print(json.dumps({{"jsonrpc": "2.0", **msg}}), flush=True)
+
+log({{"event": "start"}})
+session_id = f"sess-{{spawn_no}}"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    log({{"method": msg.get("method"), "params": msg.get("params")}})
+    method = msg.get("method")
+    if method == "initialize":
+        send(id=msg["id"], result={{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}})
+    elif method == "session/new":
+        result = {{"sessionId": session_id}}
+        if mode == "available_models_missing":
+            models = [{{"modelId": "old-model"}}] if spawn_no == 1 else [{{"modelId": "new-model"}}]
+            result["models"] = {{"availableModels": models}}
+        send(id=msg["id"], result=result)
+    elif method == "session/set_model":
+        model_id = (msg.get("params") or {{}}).get("modelId")
+        if mode == "cold_also_fails" or (mode == "set_model_error" and spawn_no == 1):
+            send(id=msg["id"], error={{"code": -32602, "message": f"Unknown model ID: {{model_id}}"}})
+        else:
+            send(id=msg["id"], result={{}})
+    elif method == "session/prompt":
+        send(
+            method="session/update",
+            params={{
+                "sessionId": session_id,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"ok-from-spawn-{{spawn_no}}"}},
+                }},
+            }},
+        )
+        send(id=msg["id"], result={{"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / f"heal-{mode}"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -u "{server}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    executable = str(wrapper)
+    gdir = tmp_path / f"gdir-{mode}"
+    gdir.mkdir()
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    key = WarmProcessKey(
+        runtime_name="agy",
+        executable=executable,
+        base_argv=("acp", "--gemini-dir", str(gdir)),
+        account_key="default",
+        permission_mode="full",
+        gemini_dir=str(gdir),
+    )
+
+    def parse(command: list[str], *, label: str, cwd: str, env: Mapping[str, str] | None) -> AcpResidentSpec:
+        del command, label, env
+        return AcpResidentSpec(
+            runtime_name="agy",
+            argv=(executable, "acp", "--gemini-dir", str(gdir)),
+            cwd=cwd,
+            model="new-model",
+            set_model=True,
+            warm_key=key,
+        )
+
+    async def run() -> Any:
+        try:
+            await pool.prime_initialized(key, command=[executable, "acp", "--gemini-dir", str(gdir)], cwd=str(tmp_path))
+            assert pool.initialized_size == 1
+            session = AcpResidentSession(label="manager", runtime_label="Agy", parse_resident=parse, warm_pool=pool)
+            await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+            turn = await session.run_turn("hello", Events())
+            await session.stop()
+            return turn
+        finally:
+            await pool.shutdown()
+
+    with caplog.at_level("WARNING", logger="looper.agents.runtimes.acp_resident"):
+        turn = _go(run())
+
+    traced = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    session_new_spawns = [entry["spawn"] for entry in traced if entry.get("method") == "session/new"]
+    # Strictly two session/new attempts: spawn 1 (adopted warm) + one cold retry.
+    # (Background pool replenishment runs initialize only and never sends session/new.)
+    assert len(session_new_spawns) == 2
+    warm_spawn, cold_spawn = session_new_spawns
+    assert warm_spawn == 1 and cold_spawn != warm_spawn
+    assert "warm/cached process rejected model new-model; retrying once with a fresh cold process" in caplog.text
+    # Cold retry must run session/new (not session/load with the stale warm session id).
+    cold_methods = [e.get("method") for e in traced if e["spawn"] == cold_spawn and e.get("method")]
+    assert "session/new" in cold_methods
+    assert "session/load" not in cold_methods
+    if mode == "cold_also_fails":
+        assert turn.result_event["is_error"] is True
+        assert not turn.session_started
+    else:
+        assert turn.result_event["is_error"] is False
+        assert turn.result_event["result"] == f"ok-from-spawn-{cold_spawn}"
+        if mode == "available_models_missing":
+            # Warm process was discarded before even sending session/set_model.
+            warm_methods = [e.get("method") for e in traced if e["spawn"] == warm_spawn and e.get("method")]
+            assert "session/set_model" not in warm_methods
+
+
 
 
 

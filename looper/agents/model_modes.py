@@ -40,8 +40,16 @@ _CLAUDE_BY_ROLE = {
 CLAUDE = MappingProxyType({key: _CLAUDE_BY_ROLE.get(use.role.value, _OPUS) for key, use in SETTABLE.items()})
 DEEPSEEK_PROFILE_NAME = "dsh/deepseek-flash"
 DEEPSEEK = MappingProxyType({key: DEEPSEEK_PROFILE_NAME for key in SETTABLE})
-_DEEPSEEK_FLASH_NAMES = frozenset({"deepseek-flash[1m]", "deepseek-flash"})
-_DEEPSEEK_BACKGROUND_NAMES = frozenset({None, "deepseek-flash", "deepseek-flash[1m]"})
+_DEEPSEEK_FLASH_NAMES = frozenset({
+    "deepseek-flash[1m]", "deepseek-flash",
+    "deepseek-v4.1-flash", "deepseek-v4.1-flash[1m]",
+    "deepseek-v4-flash", "deepseek-v4-flash[1m]",
+})
+_DEEPSEEK_BACKGROUND_NAMES = frozenset({
+    None, "deepseek-flash", "deepseek-flash[1m]",
+    "deepseek-v4.1-flash", "deepseek-v4.1-flash[1m]",
+    "deepseek-v4-flash", "deepseek-v4-flash[1m]",
+})
 _DEEPSEEK_ENDPOINT = "https://api.deepseek.com/anthropic"
 
 GEMINI_NEON_MODEL = "gemini-4-neon-high"

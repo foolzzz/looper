@@ -32,6 +32,7 @@ from looper.agents.channels.lark_cli import (
 from looper.agents.channels.lark_inbox import LarkInbox
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 from looper.agents.supervisor import RECANCEL_SEC
+from tests.time_scale_support import time_scale
 
 
 def _calls(log: Path) -> list[list[str]]:
@@ -657,25 +658,26 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_it_once(
         adapter._bus, adapter._running = bus, True
         adapter._outbound_task = outbound = asyncio.create_task(adapter._outbound_loop())
         stopping = None
+        scale = time_scale()
         try:
             if overtaken:
                 fired = _cancel_with_next_result(monkeypatch, outbound,
                                                  lambda: threading.get_ident() in send_readers)
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(10 * scale):
                     while not fired:
                         await asyncio.sleep(0.01)
             else:
-                await asyncio.wait_for(sent.wait(), 10)
+                await asyncio.wait_for(sent.wait(), 10 * scale)
                 # The call finishes and stop() cancels the outbound loop in the same turn of the event loop.
                 release.set()
             stopping = asyncio.create_task(adapter.stop())
-            done, _ = await asyncio.wait({stopping}, timeout=RECANCEL_SEC + 2)
+            done, _ = await asyncio.wait({stopping}, timeout=(RECANCEL_SEC + 2) * scale)
             assert done, "stop() is still waiting for the outbound loop"
             stopping.result()
             assert outbound.done()
             sends = [call for call in _calls(lark_cli_stand_in) if "+messages-send" in call]
             assert len(sends) == 1 and "--idempotency-key" not in sends[0]
-            await bus.journal.run_exclusive(lambda: None)  # the queued delivered mark lands first
+            await bus.wait_for_delivered()  # drain any in-flight settle_soon write-through batch
             delivered_log = tmp_path / ".local" / "agent-bus" / "delivered.txt"
             delivered = delivered_log.read_text().splitlines() if delivered_log.exists() else []
             assert recorded == [True]
@@ -746,15 +748,18 @@ def test_a_send_that_succeeded_as_the_stop_cancelled_it_is_not_replayed(
         outbound = adapter._outbound_task
         fired = _cancel_with_next_result(monkeypatch, outbound, lambda: threading.get_ident() in send_readers,
                                          result_ready=result_ready)
+        scale = time_scale()
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(10 * scale):
                 while not fired:
                     await asyncio.sleep(0.01)
             stopping = asyncio.create_task(adapter.stop())
-            done, _ = await asyncio.wait({stopping}, timeout=RECANCEL_SEC + 2)
+            done, _ = await asyncio.wait({stopping}, timeout=(RECANCEL_SEC + 2) * scale)
             assert done, "stop() is still waiting for the outbound loop"
             stopping.result()
             assert outbound.done()
+            # Drain any in-flight settle_soon write-through batch before inspecting delivered state.
+            await bus.wait_for_delivered()
             assert [child.returncode for child in send_children] == [0]  # reaped
             assert recorded == [True]
             assert bus.journal.undelivered() == []
@@ -769,8 +774,11 @@ def test_a_send_that_succeeded_as_the_stop_cancelled_it_is_not_replayed(
         try:
             await again.start()
             await again.publish(reply("next synthetic reply"))
-            async with asyncio.timeout(10):
-                while not recorded or again.journal.undelivered():
+            async with asyncio.timeout(10 * scale):
+                while not recorded:
+                    await asyncio.sleep(0.01)
+                await again.wait_for_delivered()
+                while again.journal.undelivered():
                     await asyncio.sleep(0.01)
         finally:
             await second.stop()
