@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
-import App from "./App";
+import App, { RouteErrorBoundary } from "./App";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
@@ -339,6 +339,59 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
       expect(container.querySelector("[data-work-shell]")).toBeNull();
       expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
     } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("RouteErrorBoundary catches chunk load failures, offers Reload, and clears when resetKey changes", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onReload = vi.fn();
+    function Boom(): ReactNode {
+      throw new Error("Failed to fetch dynamically imported module");
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <RouteErrorBoundary
+            resetKey="tasks"
+            title="页面加载失败"
+            detail="可能是服务刚刚更新或网络波动，请重新加载页面。"
+            reloadLabel="重新加载"
+            onReload={onReload}
+          >
+            <Boom />
+          </RouteErrorBoundary>,
+        );
+      });
+      const alert = container.querySelector('[role="alert"]')!;
+      expect(alert).not.toBeNull();
+      expect(alert.textContent).toContain("页面加载失败");
+      expect(alert.textContent).toContain("可能是服务刚刚更新或网络波动");
+      const reloadBtn = alert.querySelector<HTMLButtonElement>("button")!;
+      expect(reloadBtn.textContent).toBe("重新加载");
+      await act(async () => { reloadBtn.click(); });
+      expect(onReload).toHaveBeenCalledTimes(1);
+
+      // Navigating to another route (resetKey changes) recovers cleanly without full reload.
+      await act(async () => {
+        root.render(
+          <RouteErrorBoundary
+            resetKey="dashboard"
+            title="页面加载失败"
+            detail="可能是服务刚刚更新或网络波动，请重新加载页面。"
+            reloadLabel="重新加载"
+            onReload={onReload}
+          >
+            <div>Recovered route view</div>
+          </RouteErrorBoundary>,
+        );
+      });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Recovered route view");
+    } finally {
+      consoleError.mockRestore();
       act(() => root.unmount());
     }
   });

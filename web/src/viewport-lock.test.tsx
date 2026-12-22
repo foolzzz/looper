@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 
 function mockFetchResponse(url: string): unknown {
   if (url === "/api/v1/tasks/page") return { status: "ok", result: { tasks: [], counts: {}, next_before: null } };
@@ -41,9 +42,15 @@ describe("viewport scroll lock", () => {
   });
 
   const settle = async () => {
+    const deadline = Date.now() + 10_000;
+    while (container.querySelector("[data-page-loading]") && Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => realSetTimeout(resolve, 10));
+      });
+    }
     for (let i = 0; i < 4; i++) {
       await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => realSetTimeout(resolve, 0));
       });
     }
   };
