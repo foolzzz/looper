@@ -1,12 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus, RotateCcw } from "lucide-react";
+import { Archive, Bot, ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
 import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { deleteTask, fetchTasks, isActiveTask, isTaskGroup, stopTask, type Project, type TaskInfo } from "@/lib/api";
 import type { LiveWorkerSummary } from "@/lib/api-live-workers";
+import {
+  botSessionHref,
+  fetchBotSessionTree,
+  listBotSessions,
+  type BotSessionItem,
+} from "@/lib/api-sessions";
 import type { WorkerSpecialist } from "@/lib/specialists-api";
 import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
@@ -16,6 +23,7 @@ import { useWorkConversationStore } from "@/lib/use-work-conversation-state";
 import { HOVER_PREFETCH_DELAY_MS, NEIGHBOR_PREFETCH_DELAY_MS, prefetchWorkTask } from "@/lib/work-prefetch";
 import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
+import { fromServerWorkerNodes, WorkSessionTree, type SessionWorkerTreeItem } from "@/components/work-session-tree";
 import {
   TaskAgentsToggleButton,
   TaskAgentsTree,
@@ -49,6 +57,25 @@ const FILTER = `h-8 w-full pointer-coarse:h-11 rounded-md border border-input bg
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 const BG_RECENT_3_DAYS_KEY = "looper.work.bgRecent3Days";
 const BG_RECENT_DAYS = 3;
+const WORK_LENS_KEY = "looper.work.lens";
+
+export type WorkListLens = "bots" | "projects";
+
+function readWorkLens(): WorkListLens {
+  try {
+    return window.localStorage.getItem(WORK_LENS_KEY) === "projects" ? "projects" : "bots";
+  } catch {
+    return "bots";
+  }
+}
+
+function writeWorkLens(lens: WorkListLens): void {
+  try {
+    window.localStorage.setItem(WORK_LENS_KEY, lens);
+  } catch {
+    // Private mode / disabled storage keeps in-memory state working.
+  }
+}
 
 function readBgRecent3Days(): boolean {
   try {
@@ -98,6 +125,7 @@ export function WorkList({
   onSelectStepAgent,
   onOpenSpecialist: _onOpenSpecialist,
   onOpenProject,
+  onCreateProjectSession,
   onOpenGates,
   onCollapseLeft,
   onFinder,
@@ -120,6 +148,7 @@ export function WorkList({
   onSelectStepAgent?: (taskId: string, agentId: string) => void;
   onOpenSpecialist?: (specialist: WorkerSpecialist) => void;
   onOpenProject?: (projectId: string) => void;
+  onCreateProjectSession?: (projectId: string) => void | Promise<void>;
   onOpenGates?: () => void;
   onCollapseLeft?: () => void;
   onFinder: (available: boolean) => void;
@@ -142,10 +171,13 @@ export function WorkList({
   const [finder, setFinder] = useState<boolean | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => workStorage.expandedProjects());
+  const [workLens, setWorkLens] = useState<WorkListLens>(() => readWorkLens());
   const [bgRecentOnly, setBgRecentOnly] = useState<boolean>(() => readBgRecent3Days());
   const [projectTreeCounts, setProjectTreeCounts] = useState<Record<string, number>>({});
   const scroller = useRef<HTMLDivElement>(null);
   const newSessionBtnRef = useRef<HTMLButtonElement>(null);
+  const botsTabRef = useRef<HTMLButtonElement>(null);
+  const projectsTabRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
   const lastTaskRefreshRef = useRef(taskRefreshToken);
@@ -418,6 +450,26 @@ export function WorkList({
   const selectedInArchived = Boolean(selectedTaskId && archivedTasks.some((task) => task.task_id === selectedTaskId));
   const openDefaultExpanded = open.items.length > 0 || Boolean(open.error) || open.missing;
 
+  const selectLens = (next: WorkListLens) => {
+    setWorkLens(next);
+    writeWorkLens(next);
+  };
+
+  const handleLensKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let target: WorkListLens | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      target = workLens === "bots" ? "projects" : "bots";
+    } else if (event.key === "Home") {
+      target = "bots";
+    } else if (event.key === "End") {
+      target = "projects";
+    }
+    if (!target) return;
+    event.preventDefault();
+    selectLens(target);
+    (target === "bots" ? botsTabRef : projectsTabRef).current?.focus();
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       {onCollapseLeft && (
@@ -434,69 +486,251 @@ export function WorkList({
           </button>
         </div>
       )}
-      <div ref={scroller} aria-label={tx("工作台任务", "Work tasks")} onScroll={saveScroll} className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
-        <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("前台协同", "Collaboration")}</div>
-        <WorkAgentSessions
-          selection={selection}
-          activeManagerSessionId={activeManagerSessionId}
-          preferredProjectId={selectedProjectId || preferredProjectId}
-          refreshToken={sessionRefreshToken}
-          finderAvailable={finder !== false}
-          newSessionButtonRef={newSessionBtnRef}
-          selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
-          selectedTaskManagerId={selectedTaskManagerId}
-          onFind={onFind}
-          onOpenManager={onOpenManager}
-          onOpenTask={openTaskById}
-          onSelectSession={onSelectSession}
-          onSelectLiveWorker={onSelectLiveWorker}
-          onBeforeNavigate={saveScroll}
-        />
-
-        <WorkUserGates
-          selection={selection}
-          onOpenTask={openTaskById}
-          onOpenGates={onOpenGates}
-        />
-
-        <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/60 px-3 pt-2 pb-0.5">
-          <span className="text-[10px] font-semibold tracking-wider text-muted-foreground/65">
-            {tx("后台执行", "Background")}
-          </span>
-          <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2">
-            <input
-              type="checkbox"
-              data-bg-recent-3d=""
-              checked={bgRecentOnly}
-              onChange={(event) => {
-                const next = event.target.checked;
-                setBgRecentOnly(next);
-                writeBgRecent3Days(next);
-              }}
-              className={cn("h-3 w-3 cursor-pointer rounded border-border accent-primary", FOCUS)}
-            />
-            <span>{tx("仅近 3 天", "Last 3 days")}</span>
-          </label>
-        </div>
-        <WorkCollapsibleSection
-          id="projects"
-          title={tx("项目", "Projects")}
-          count={projects && projects.length > 0 ? projects.length : undefined}
-          defaultOpen={true}
-          forceOpen={selection.kind === "project"}
-          bodyClassName="px-2 pb-2"
-          actions={
-            <button
-              type="button"
-              onClick={() => setCreatingProject(true)}
-              aria-label={tx("新建项目", "New project")}
-              title={tx("新建项目", "New project")}
-              className={HEADER_ICON_BTN}
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          }
+      <div
+        role="tablist"
+        aria-label={tx("工作台视角切换", "Workspace lens")}
+        data-work-lens-switcher=""
+        className="flex shrink-0 items-center gap-1 border-b border-border/60 px-2.5 py-1.5"
+      >
+        <button
+          ref={botsTabRef}
+          id="work-lens-tab-bots"
+          type="button"
+          role="tab"
+          aria-selected={workLens === "bots"}
+          aria-controls="work-lens-panel-bots"
+          tabIndex={workLens === "bots" ? 0 : -1}
+          data-work-lens="bots"
+          onClick={() => selectLens("bots")}
+          onKeyDown={handleLensKeyDown}
+          className={cn(
+            "inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors pointer-coarse:min-h-11",
+            FOCUS,
+            workLens === "bots"
+              ? "bg-muted text-foreground shadow-xs"
+              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+          )}
         >
+          <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>{tx("Bots", "Bots")}</span>
+        </button>
+        <button
+          ref={projectsTabRef}
+          id="work-lens-tab-projects"
+          type="button"
+          role="tab"
+          aria-selected={workLens === "projects"}
+          aria-controls="work-lens-panel-projects"
+          tabIndex={workLens === "projects" ? 0 : -1}
+          data-work-lens="projects"
+          onClick={() => selectLens("projects")}
+          onKeyDown={handleLensKeyDown}
+          className={cn(
+            "inline-flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors pointer-coarse:min-h-11",
+            FOCUS,
+            workLens === "projects"
+              ? "bg-muted text-foreground shadow-xs"
+              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+          )}
+        >
+          <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>{tx("项目", "Projects")}</span>
+        </button>
+      </div>
+      <div ref={scroller} aria-label={tx("工作台任务", "Work tasks")} onScroll={saveScroll} className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+        {workLens === "projects" ? (
+          <div
+            id="work-lens-panel-projects"
+            role="tabpanel"
+            aria-labelledby="work-lens-tab-projects"
+          >
+            <WorkUserGates
+              selection={selection}
+              onOpenTask={openTaskById}
+              onOpenGates={onOpenGates}
+            />
+            <div data-projects-lens-panel="" className="pb-2">
+              <div className="flex items-center justify-between gap-2 px-3 pt-2 pb-1">
+                <span className="text-[10px] font-semibold tracking-wider text-muted-foreground/65">
+                  {tx("按项目查看跨 Bot 会话", "Cross-Bot Sessions by Project")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCreatingProject(true)}
+                  aria-label={tx("新建项目", "New project")}
+                  title={tx("新建项目", "New project")}
+                  className={HEADER_ICON_BTN}
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              {projects === null ? (
+                projectsError && <p role="alert" className="px-3 py-1 text-xs text-destructive">{projectsError}</p>
+              ) : projects.length === 0 ? (
+                <p className="px-3 py-1 text-xs text-muted-foreground">{tx("暂无项目", "No projects")}</p>
+              ) : (
+                <div className="space-y-0.5 px-2">
+                  {projects.map((p) => {
+                    const expanded = expandedProjects.has(p.project_id);
+                    const isCurrentProject = selectedProjectId === p.project_id;
+                    const href = `#work/${workProjectSub(p.project_id)}`;
+                    return (
+                      <div key={p.project_id} data-projects-lens-item={p.project_id}>
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleProjectExpanded(p.project_id)}
+                            aria-label={expanded ? tx("收起项目会话", "Collapse project sessions") : tx("展开项目会话", "Expand project sessions")}
+                            aria-expanded={expanded}
+                            className={cn(
+                              "flex h-6 w-5 shrink-0 pointer-coarse:h-11 pointer-coarse:w-8 items-center justify-center rounded-md text-muted-foreground/80 transition-colors hover:bg-accent/75 hover:text-foreground",
+                              FOCUS,
+                            )}
+                          >
+                            {expanded
+                              ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                              : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                          </button>
+                          <a
+                            href={href}
+                            aria-current={isCurrentProject ? "page" : undefined}
+                            onClick={(event) => {
+                              if (!isPlainClick(event)) return;
+                              event.preventDefault();
+                              expandProject(p.project_id);
+                              navigateProject(p.project_id);
+                            }}
+                            className={cn(
+                              "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-[12.5px] leading-[1.35] transition-colors",
+                              isCurrentProject
+                                ? "bg-muted/85 font-medium text-foreground"
+                                : "text-foreground/85 hover:bg-accent/75 hover:text-foreground",
+                              FOCUS,
+                            )}
+                          >
+                            {expanded || isCurrentProject
+                              ? <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+                              : <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                            <span className="min-w-0 flex-1 truncate text-left font-medium">{p.name}</span>
+                          </a>
+                          {onCreateProjectSession && (
+                            <button
+                              type="button"
+                              onClick={() => void onCreateProjectSession(p.project_id)}
+                              aria-label={tx(`在 ${p.name} 新建会话`, `New session in ${p.name}`)}
+                              title={tx("在此项目新建会话", "New session in this project")}
+                              className={HEADER_ICON_BTN}
+                            >
+                              <Plus className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                        {expanded && (
+                          <ProjectCrossBotSessionsList
+                            project={p}
+                            selectedTaskId={selectedTaskId}
+                            activeManagerSessionId={activeManagerSessionId}
+                            selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+                            refreshToken={sessionRefreshToken + projectTreeRefreshToken}
+                            onOpenTask={(tid) => {
+                              saveScroll();
+                              workStorage.setLastProject(p.project_id);
+                              onOpenTask(tid);
+                            }}
+                            onSelectSession={(bid, sid) => {
+                              saveScroll();
+                              workStorage.setLastProject(p.project_id);
+                              if (onSelectSession) onSelectSession(bid, sid);
+                              else onOpenManager(bid);
+                            }}
+                            onSelectTaskWorker={(tid, node) => {
+                              saveScroll();
+                              workStorage.setLastProject(p.project_id);
+                              if (node.rawWorker && onSelectLiveWorker) {
+                                onSelectLiveWorker(tid, node.rawWorker);
+                              } else if (onSelectStepAgent) {
+                                onSelectStepAgent(tid, `live-${node.dispatch_id}`);
+                              } else {
+                                onOpenTask(tid);
+                              }
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            id="work-lens-panel-bots"
+            role="tabpanel"
+            aria-labelledby="work-lens-tab-bots"
+          >
+            <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("前台协同", "Collaboration")}</div>
+            <WorkAgentSessions
+              selection={selection}
+              activeManagerSessionId={activeManagerSessionId}
+              preferredProjectId={selectedProjectId || preferredProjectId}
+              refreshToken={sessionRefreshToken}
+              finderAvailable={finder !== false}
+              newSessionButtonRef={newSessionBtnRef}
+              selectedLiveWorkerDispatchId={selectedLiveWorkerDispatchId}
+              selectedTaskManagerId={selectedTaskManagerId}
+              onFind={onFind}
+              onOpenManager={onOpenManager}
+              onOpenTask={openTaskById}
+              onSelectSession={onSelectSession}
+              onSelectLiveWorker={onSelectLiveWorker}
+              onBeforeNavigate={saveScroll}
+            />
+
+            <WorkUserGates
+              selection={selection}
+              onOpenTask={openTaskById}
+              onOpenGates={onOpenGates}
+            />
+
+            <div className="mt-1 flex items-center justify-between gap-2 border-t border-border/60 px-3 pt-2 pb-0.5">
+              <span className="text-[10px] font-semibold tracking-wider text-muted-foreground/65">
+                {tx("后台执行", "Background")}
+              </span>
+              <label className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2">
+                <input
+                  type="checkbox"
+                  data-bg-recent-3d=""
+                  checked={bgRecentOnly}
+                  onChange={(event) => {
+                    const next = event.target.checked;
+                    setBgRecentOnly(next);
+                    writeBgRecent3Days(next);
+                  }}
+                  className={cn("h-3 w-3 cursor-pointer rounded border-border accent-primary", FOCUS)}
+                />
+                <span>{tx("仅近 3 天", "Last 3 days")}</span>
+              </label>
+            </div>
+            <WorkCollapsibleSection
+              id="projects"
+              title={tx("项目", "Projects")}
+              count={projects && projects.length > 0 ? projects.length : undefined}
+              defaultOpen={true}
+              forceOpen={selection.kind === "project"}
+              bodyClassName="px-2 pb-2"
+              actions={
+                <button
+                  type="button"
+                  onClick={() => setCreatingProject(true)}
+                  aria-label={tx("新建项目", "New project")}
+                  title={tx("新建项目", "New project")}
+                  className={HEADER_ICON_BTN}
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              }
+            >
           {projects === null ? (
             projectsError && <p className="px-2 py-1 text-xs text-destructive">{projectsError}</p>
           ) : projects.length === 0 ? (
@@ -804,6 +1038,8 @@ export function WorkList({
               })}
             </div>
           </WorkCollapsibleSection>
+        )}
+          </div>
         )}
       </div>
 
@@ -1309,6 +1545,262 @@ function ProjectTaskTree({
           )}
         </>
       )}
+    </div>
+  );
+}
+
+function ProjectCrossBotSessionsList({
+  project,
+  selectedTaskId,
+  activeManagerSessionId,
+  selectedLiveWorkerDispatchId,
+  refreshToken,
+  onOpenTask,
+  onSelectSession,
+  onSelectTaskWorker,
+}: {
+  project: Project;
+  selectedTaskId: string;
+  activeManagerSessionId?: string;
+  selectedLiveWorkerDispatchId?: string | null;
+  refreshToken: number;
+  onOpenTask: (taskId: string) => void;
+  onSelectSession: (botId: string, sessionId: string) => void;
+  onSelectTaskWorker?: (taskId: string, node: SessionWorkerTreeItem) => void;
+}) {
+  const { locale, tx } = useWorkLocale();
+  const [items, setItems] = useState<BotSessionItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [unsupported, setUnsupported] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [expandedTrees, setExpandedTrees] = useState<Record<string, SessionWorkerTreeItem[]>>({});
+  const [loadingTreeKey, setLoadingTreeKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let live = true;
+    setLoading(true);
+    setError(null);
+    listBotSessions(
+      { project_id: project.project_id, include_worker_projects: true, lifecycle_state: "active", limit: 30 },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (res.unsupported) {
+          setUnsupported(true);
+          setItems([]);
+        } else {
+          setUnsupported(false);
+          setItems(res.items);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!live || ctrl.signal.aborted) return;
+        setUnsupported(false);
+        setError(errorText(err));
+      })
+      .finally(() => {
+        if (live && !ctrl.signal.aborted) setLoading(false);
+      });
+    return () => {
+      live = false;
+      ctrl.abort();
+    };
+  }, [project.project_id, refreshToken, reloadToken]);
+
+  const toggleWorkersTree = async (sess: BotSessionItem) => {
+    const k = `${sess.bot_id}:${sess.session_key}`;
+    if (k in expandedTrees) {
+      setExpandedTrees((prev) => {
+        const next = { ...prev };
+        delete next[k];
+        return next;
+      });
+      return;
+    }
+    setLoadingTreeKey(k);
+    setTreeError(null);
+    try {
+      const tree = await fetchBotSessionTree(sess.bot_id, sess.session_key);
+      setExpandedTrees((prev) => ({
+        ...prev,
+        [k]: tree ? fromServerWorkerNodes(tree.root.children) : [],
+      }));
+    } catch (err) {
+      setTreeError(errorText(err));
+    } finally {
+      setLoadingTreeKey((cur) => (cur === k ? null : cur));
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="ml-5 flex items-center gap-1.5 py-1 text-[11px] text-muted-foreground">
+        <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+        <span>{tx("加载跨 Bot 会话…", "Loading cross-Bot sessions…")}</span>
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div
+        role="alert"
+        data-project-cross-bot-error={project.project_id}
+        className="ml-4 mt-0.5 flex items-center justify-between gap-1.5 rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive"
+      >
+        <span className="min-w-0 truncate" title={error}>{error}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setReloadToken((n) => n + 1)}
+            className={cn("inline-flex items-center rounded px-1 py-0.5 font-medium underline-offset-2 hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2", FOCUS)}
+          >
+            {tx("重试", "Retry")}
+          </button>
+          <button
+            type="button"
+            aria-label={tx("关闭错误", "Dismiss error")}
+            onClick={() => setError(null)}
+            className={cn("inline-flex items-center justify-center rounded p-0.5 hover:bg-accent pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS)}
+          >
+            <X className="h-3 w-3" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (unsupported || items.length === 0) {
+    return (
+      <p className="ml-5 py-1 text-[11px] text-muted-foreground">
+        {tx("暂无活跃的跨 Bot 会话", "No active cross-Bot sessions")}
+      </p>
+    );
+  }
+
+  return (
+    <div data-project-cross-bot-sessions={project.project_id} className="ml-4 mt-0.5 space-y-0.5 border-l border-border/60 pl-2">
+      {treeError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-1 rounded px-1.5 py-1 text-[11px] text-destructive"
+        >
+          <span className="min-w-0 truncate" title={treeError}>{treeError}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭错误", "Dismiss error")}
+            onClick={() => setTreeError(null)}
+            className={cn("inline-flex shrink-0 items-center justify-center rounded p-0.5 hover:bg-accent pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS)}
+          >
+            <X className="h-3 w-3" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+      {items.map((sess) => {
+        const k = `${sess.bot_id}:${sess.session_key}`;
+        const botLabel = formatEmployeeDisplayName({ id: sess.bot_id, name: sess.bot_name }, locale);
+        const isCurrent = Boolean(
+          (sess.legacy_task_id && sess.legacy_task_id === selectedTaskId)
+          || (!sess.legacy_task_id && sess.chat_session_id === activeManagerSessionId),
+        );
+        const hasWorkers = sess.total_worker_count > 0;
+        const treeNodes = expandedTrees[k];
+        const treeOpen = k in expandedTrees;
+
+        return (
+          <div key={k} className="space-y-0.5">
+            <div className="flex min-w-0 items-center gap-0.5">
+              {hasWorkers ? (
+                <button
+                  type="button"
+                  aria-expanded={treeOpen}
+                  aria-label={
+                    treeOpen
+                      ? tx("收起子 Worker 会话", "Collapse worker sessions")
+                      : tx("展开子 Worker 会话", "Expand worker sessions")
+                  }
+                  onClick={() => void toggleWorkersTree(sess)}
+                  className={cn(
+                    "flex h-5 w-4 shrink-0 pointer-coarse:h-11 pointer-coarse:w-8 items-center justify-center rounded text-muted-foreground/80 hover:bg-accent hover:text-foreground",
+                    FOCUS,
+                  )}
+                >
+                  {loadingTreeKey === k ? (
+                    <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                  ) : treeOpen ? (
+                    <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                  )}
+                </button>
+              ) : (
+                <span className="h-5 w-1.5 shrink-0" aria-hidden="true" />
+              )}
+              <a
+                href={botSessionHref(sess)}
+                aria-current={isCurrent ? "page" : undefined}
+                onClick={(event) => {
+                  if (!isPlainClick(event)) return;
+                  event.preventDefault();
+                  if (sess.legacy_task_id) onOpenTask(sess.legacy_task_id);
+                  else onSelectSession(sess.bot_id, sess.chat_session_id);
+                }}
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-[11.5px] transition-colors pointer-coarse:min-h-11",
+                  FOCUS,
+                  isCurrent
+                    ? "bg-muted/85 font-medium text-foreground"
+                    : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
+                )}
+              >
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    sess.runtime_state === "needs_you"
+                      ? "bg-warning"
+                      : sess.runtime_state === "working"
+                        ? "bg-success"
+                        : "bg-muted-foreground/55",
+                  )}
+                  aria-hidden="true"
+                />
+                <span className="min-w-0 flex-1 truncate">{sess.title}</span>
+                <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
+                  {botLabel}
+                </span>
+                {sess.match_kind === "worker" && (
+                  <span className="shrink-0 rounded bg-primary/10 px-1 py-0 text-[10px] text-primary">
+                    {tx("跨仓", "Cross")}
+                  </span>
+                )}
+              </a>
+            </div>
+            {treeOpen && treeNodes && treeNodes.length > 0 && (
+              <div className="ml-3 border-l border-border/60 pl-1.5">
+                <WorkSessionTree
+                  nodes={treeNodes}
+                  taskId={sess.legacy_task_id}
+                  botId={sess.bot_id}
+                  chatSessionId={sess.chat_session_id}
+                  rootProjectId={sess.project_id}
+                  isCurrentTask={isCurrent}
+                  selectedDispatchId={selectedLiveWorkerDispatchId ?? null}
+                  onSelectWorker={(node) => {
+                    if (sess.legacy_task_id) {
+                      if (onSelectTaskWorker) onSelectTaskWorker(sess.legacy_task_id, node);
+                      else onOpenTask(sess.legacy_task_id);
+                    } else {
+                      onSelectSession(sess.bot_id, sess.chat_session_id);
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }

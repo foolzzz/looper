@@ -5,6 +5,7 @@ import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { Button } from "@/components/ui/button";
 import { ClampedText } from "@/components/clamped-text";
 import { ProjectAgentSettingsSection } from "@/components/project-agent-settings";
+import { ProjectBotSessionsCard } from "@/components/project-bot-sessions-card";
 import { ProjectKnowledgeSection } from "@/components/project-knowledge";
 import { ProjectRoleTemplates } from "@/components/role-editor";
 import { ProjectRoleSummary } from "@/components/role-stats";
@@ -29,7 +30,7 @@ import {
   type ProjectKnowledge,
   type TaskInfo,
 } from "@/lib/api";
-import { useLocale, useWorkLocale, type Locale } from "@/lib/i18n";
+import { useLocale, type Locale } from "@/lib/i18n";
 import { ADVISOR_LIMITS, ROOM_LIMITS, type AdvisorLimitField, type RoomLimitField } from "@/lib/room";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { useProjects } from "@/lib/use-projects";
@@ -698,7 +699,7 @@ function ExecutionCard({ project, onOpen }: { project: Project; onOpen: () => vo
 }
 
 function ProjectWorkspaceFilesCard({ project }: { project: Project }) {
-  const { tx } = useWorkLocale();
+  const { tx } = useLocale();
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -741,6 +742,7 @@ function Overview({ project, onTab }: { project: Project; onTab: (tab: Tab) => v
   return (
     // One column below lg that the cards cannot widen: an implicit column grows to their widest unwrapped row.
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-2">
+      <ProjectBotSessionsCard project={project} />
       <TasksCard project={project} />
       <OverviewCard
         title={tx("项目背景", "Background")}

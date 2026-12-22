@@ -64,7 +64,9 @@ export interface LiveWorkerSummary {
   ended_at: string | null;
   specialist_id?: string | null;
   project_id?: string | null;
-  dispatch_kind?: "task" | "direct_chat";
+  parent_dispatch_id?: string | null;
+  tree_depth?: number;
+  dispatch_kind?: "task" | "direct_chat" | "session";
   chat_session_id?: string | null;
   memory_version_used?: number | null;
 }

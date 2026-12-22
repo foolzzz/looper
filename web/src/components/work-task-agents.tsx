@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Bot, ChevronDown, ChevronRight, Cpu, Loader2, ShieldCheck, X } from "lucide-react";
 import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
-import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import { taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { isPlainClick } from "@/components/work-row";
+import { buildWorkerHierarchy, WorkSessionTree } from "@/components/work-session-tree";
 import {
   fetchChatTargets,
   fetchTaskDetail,
@@ -14,6 +14,7 @@ import { listLiveWorkers, type LiveWorkerSummary } from "@/lib/api-live-workers"
 import { useWorkLocale } from "@/lib/i18n";
 import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
+import { useProjects } from "@/lib/use-projects";
 import { cn } from "@/lib/utils";
 import { isUnstartedTask, workTaskSub } from "@/lib/work";
 
@@ -51,6 +52,7 @@ export function filterTaskStepAgents(
 
 export interface ActiveTaskAgentsSnapshot {
   taskId: string;
+  projectId?: string | null;
   status: string;
   isEmployeeMode: boolean;
   coordinatorLabel: string;
@@ -63,6 +65,7 @@ interface TaskAgentsRosterState {
   loaded: boolean;
   error: string | null;
   workersError: string | null;
+  projectId: string | null;
   status: string;
   isEmployeeMode: boolean;
   managerId: string;
@@ -106,6 +109,7 @@ function emptyState(statusHint = "", coordinatorModeHint?: string | null): TaskA
     loaded: false,
     error: null,
     workersError: null,
+    projectId: null,
     status: statusHint,
     isEmployeeMode: coordinatorModeHint === "employee",
     managerId: "manager",
@@ -190,6 +194,7 @@ function useTaskAgentsRoster({
       loaded: true,
       error: null,
       workersError,
+      projectId: detail?.project_id ?? null,
       status,
       isEmployeeMode,
       managerId,
@@ -322,6 +327,11 @@ export function TaskAgentsTree({
   className?: string;
 }) {
   const { locale, tx } = useWorkLocale();
+  const { projects } = useProjects();
+  const projectNames = useMemo(
+    () => new Map((projects ?? []).map((p) => [p.project_id, p.name])),
+    [projects],
+  );
   const { state, load, dismissError, usingActiveSnapshot } = useTaskAgentsRoster({
     taskId,
     expanded,
@@ -333,6 +343,8 @@ export function TaskAgentsTree({
   if (!expanded) return null;
 
   const status = usingActiveSnapshot && activeSnapshot ? activeSnapshot.status : state.status;
+  const rootProjectId =
+    (usingActiveSnapshot && activeSnapshot ? activeSnapshot.projectId : state.projectId) ?? null;
   const isEmployeeMode = usingActiveSnapshot && activeSnapshot
     ? activeSnapshot.isEmployeeMode
     : state.isEmployeeMode;
@@ -469,54 +481,18 @@ export function TaskAgentsTree({
             </div>
           )}
 
-          {liveWorkers.map((worker) => {
-            const isSelectedWorker =
-              isCurrentTask && selectedLiveWorkerDispatchId === worker.dispatch_id;
-            const stateText = liveWorkerStateLabel(worker.state, locale);
-            const roleHint =
-              worker.role_kind === "review" && worker.review_mode === "async"
-                ? `${tx("跟审", "Shadow")} · ${stateText}`
-                : stateText;
-            return (
-              <a
-                key={worker.dispatch_id}
-                href={workTaskAgentHref(taskId, { kind: "live_worker", dispatchId: worker.dispatch_id })}
-                data-task-agent-kind="live_worker"
-                data-live-worker-seat={worker.seat_key}
-                data-live-worker-dispatch={worker.dispatch_id}
-                aria-current={isSelectedWorker ? "true" : undefined}
-                onClick={(event) => {
-                  if (!onSelectLiveWorker || !isPlainClick(event)) return;
-                  event.preventDefault();
-                  onSelectLiveWorker(taskId, worker);
-                }}
-                className={cn(
-                  "flex w-full min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] transition-colors pointer-coarse:min-h-11",
-                  FOCUS,
-                  isSelectedWorker
-                    ? "bg-primary/12 font-medium text-primary"
-                    : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
-                )}
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    liveWorkerStateDotClass(worker.state),
-                  )}
-                />
-                {worker.role_kind === "review" ? (
-                  <ShieldCheck className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
-                ) : (
-                  <Cpu className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
-                )}
-                <span className="min-w-0 flex-1 truncate font-mono">{worker.seat_key}</span>
-                <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
-                  {roleHint}
-                </span>
-              </a>
-            );
-          })}
+          <WorkSessionTree
+            nodes={buildWorkerHierarchy(liveWorkers, projectNames)}
+            taskId={taskId}
+            rootProjectId={rootProjectId}
+            isCurrentTask={isCurrentTask}
+            selectedDispatchId={selectedLiveWorkerDispatchId}
+            onSelectWorker={onSelectLiveWorker ? (node) => {
+              if (node.rawWorker) {
+                onSelectLiveWorker(taskId, node.rawWorker);
+              }
+            } : undefined}
+          />
 
           {stepAgents.map((agent) => {
             const isSelectedStep =
