@@ -1,6 +1,0 @@
-### Changed
-
-- **Routing correction Rule-of-Three learning synthesis**: Deduplicate pending `routing_rule` learning proposals per `(from_bot_id, to_bot_id, project_id)`, aggregate up to 50 recent `session_route_events` into `occurrence_count`, `sample_subjects`, and `suggested_routing_hint`, and highlight mature patterns (`>= 3` occurrences) with `[Rule of 3 · Nx]` and `rule_of_three_ready`.
-- **Archived-Bot orphan re-homing and startup log hygiene**: Re-home non-colliding `manager_sessions` (clearing stale provider runtime state) and `live_worker_dispatches` alongside orphaned tasks in `workspace_cleanup.cleanup_workspaces`, and log `TaskRouter._manager_for` fallback for terminal tasks at `INFO` instead of `WARNING`.
-- **Web route-level code-splitting**: Lazy-load all 13 top-level dashboard pages with `React.lazy` and `Suspense`, extract pure history route helpers into `web/src/lib/history-routes.ts`, and split shared vendor chunks in `web/vite.config.ts` so the initial entry JS chunk drops below 1 MB with zero extra startup API requests.
-- **CI timing race deflakes**: Replace wall-clock races with deterministic synchronization barriers (`asyncio.Event`, `_wait_for_state`, `bus.wait_for_delivered()`) and `time_scale()` across `test_worker_input_delivery.py`, `test_live_employee_coordinator_db.py`, `test_planner_agent.py`, and `test_lark_cli_commands.py`.
