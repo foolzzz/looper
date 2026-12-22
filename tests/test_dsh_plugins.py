@@ -154,7 +154,7 @@ def test_incompatible_engine_range_is_refused_before_anything_is_copied(tmp_path
     source = tmp_path / "src" / "badengine"
     shutil.copytree(FIXTURES / "badengine", source)
     error = refused("engine_mismatch", stage, source, runtime_root)
-    assert "插件要求 DSH >=9.0.0，当前 0.2.2-rc.5" in str(error)
+    assert "插件要求 DSH >=9.0.0，当前 0.3.0-rc.4" in str(error)
     assert not (runtime_root / "dsh-plugins" / "staging").exists()
 
 
@@ -190,7 +190,7 @@ def _dependency_plugin(tmp_path: Path, spec: str | None = None, scripts=True) ->
     source = tmp_path / "src" / "dep"
     source.mkdir(parents=True, exist_ok=True)
     manifest = {"name": "@synthetic/dep", "version": "0.0.1", "type": "module", "main": "index.js",
-                "engines": {"dsh": "0.2.2-rc.5"}, "dependencies": {"@synthetic/lib": spec or f"file:{tarball}"}}
+                "engines": {"dsh": "0.3.0-rc.4"}, "dependencies": {"@synthetic/lib": spec or f"file:{tarball}"}}
     if scripts:
         manifest["scripts"] = {"postinstall": f"node -e \"require('fs').writeFileSync('{tmp_path}/MARK','ran')\""}
     (source / "package.json").write_text(json.dumps(manifest))

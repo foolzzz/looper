@@ -1,4 +1,4 @@
-"""Opt-in, offline verification of exactly dsh 0.2.2-rc.5; no real model eval.
+"""Opt-in, offline verification of exactly dsh 0.3.0-rc.4; no real model eval.
 
 Run: LOOPER_TEST_INSTALLED_DSH=1 uv run --extra test python -m pytest tests/test_dsh_installed.py
 Missing/mismatched installations are explicit gaps (skips), never substituted versions.
@@ -34,7 +34,7 @@ from tests.launch_test_support import launch_use_id
 
 pytestmark = [pytest.mark.installed, pytest.mark.skipif(os.environ.get("LOOPER_TEST_INSTALLED_DSH") != "1",
                                 reason="Installed dsh verification requires LOOPER_TEST_INSTALLED_DSH=1")]
-VERSION = "0.2.2-rc.5"
+VERSION = "0.3.0-rc.4"
 KEY = "synthetic-offline-key"
 LITERAL = 'Looper literal {{unknown}} / {{ secrets }} 中文 ${value}'
 
@@ -476,15 +476,15 @@ def _stream_result(launch, rows, code):
 
 
 REQUEST_KEYS = {"model", "max_tokens", "stream", "messages", "system", "thinking", "output_config"}
-# Every plugin rc.5 leaves enabled under the tool-less configuration: infrastructure and commands, which headless
+# Every plugin 0.3.0-rc.4 leaves enabled under the tool-less configuration: infrastructure and commands, which headless
 # mode never interprets. None registers a model-facing tool, and no name starts with tool- except the registry.
 TOOL_LESS_ENABLED = {
     "agent", "agent-default-model", "agent-loop", "approval", "attachment-local", "command-feedback",
-    "commands", "deepseek-llm-api-extensions", "fs-sandbox", "headless-runner", "headless-startup",
-    "image-offload", "jobs", "llm", "llm-deepseek", "permission", "remote-access", "sandbox", "sandbox-policy",
-    "session", "session-projection", "session-query-sqlite", "shell-env", "spill-local", "spill-policy",
-    "storage", "storage-domain", "storage-json", "subprocess", "system-prompt", "timeout-policy", "timer",
-    "token-meter", "tool-executor-native", "tool-result-pruner", "tools", "typert", "typert-gateway",
+    "commands", "deepseek-auth", "deepseek-llm-api-extensions", "fs-sandbox", "headless-runner", "headless-startup",
+    "image-offload", "jobs", "llm", "llm-deepseek", "remote-access", "sandbox", "sandbox-policy",
+    "session", "session-data-persisted", "session-projection", "session-query-sqlite", "shell-env", "spill-local",
+    "spill-policy", "storage", "storage-domain", "storage-json", "subprocess", "system-prompt", "timeout-policy",
+    "timer", "token-meter", "tool-registry-native", "tool-result-pruner", "tools", "typert", "typert-gateway",
     "typert-loader", "user-questions",
 }
 
@@ -592,7 +592,7 @@ def test_installed_dsh_tool_less_configuration_enables_only_the_pinned_entries(t
         assert by_id[name]["disabled"] is True, by_id.get(name)
     assert by_id["system-prompt"]["config"] == {"includeHarnessIdentity": False, "includeRuntimeContext": False,
                                                  "personaPrefix": "", "personaSuffix": ""}
-    assert {name for name in enabled if name.startswith(("tool-", "mcp"))} == {"tool-executor-native", "tool-result-pruner"}
+    assert {name for name in enabled if name.startswith(("tool-", "mcp"))} == {"tool-registry-native", "tool-result-pruner"}
     assert read_records(Path(installation[2]["LOCAL_NETWORK_LOG"])) == []
 
 

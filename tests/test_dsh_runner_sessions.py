@@ -317,7 +317,7 @@ def test_agent_scope_prompt_tools_and_routes(tmp_path, monkeypatch):
 rpc.method('test/inspect', async p => {{
   const r = sessions.get(p.session_id);
   const assembly = await r.agentCtx.systemPrompt.assemble({{scope: r.agent}});
-  return {{sections: assembly.sections, tools: r.agentCtx.tools.schemas(r.agent).map(t => t.name).sort(),
+  return {{sections: assembly.sections, tools: r.agentCtx.tools.getAll(r.agent).map(t => t.name).sort(),
     model: r.model, wireModel: r.wireModel, route: r.route,
     models: await sdk.ctx.llm.listModels(r.route), routes: sdk.ctx.llm.listProviders().map(p => p.id).sort()}};
 }});
@@ -345,7 +345,7 @@ rpc.method('test/tool', async p => {{
                     (second_id, second, ["glob", "grep", "read"])):
                 result = await client.call("test/inspect", {"session_id": sid})
                 sections = [section for section in result["sections"] if section["name"] == "looper"]
-                assert sections == [{"name": "looper", "text": params["system_prompt"]["text"], "interpolate": False}]
+                assert sections == [{"name": "looper", "order": 20000, "text": params["system_prompt"]["text"], "interpolate": False}]
                 assert result["tools"] == names
                 assert result["routes"] == ["looper-reader", "looper-writer"]
                 assert result["route"] == "looper-" + params["session_key"]

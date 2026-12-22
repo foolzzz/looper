@@ -1853,3 +1853,80 @@ def test_no_health_monitor_without_published_generation(runners):
                 await owner.acquire("fake")
             assert len(processes) == before and not live_health(owner) and not owner._tasks
     run(exercise())
+
+
+def test_warm_prewarms_single_member_and_is_idempotent_and_safe_under_concurrent_acquire(runners):
+    async def exercise():
+        async with runners(initialize_gate=True) as (owner, processes):
+            with pytest.raises(ValueError, match="not configured"):
+                await owner.warm("unknown")
+
+            warming = asyncio.create_task(owner.warm("fake"))
+            await until(lambda: list(owner.root.glob("fake-1/initialize-held")), timeout=5)
+            # Concurrent acquire serializes on state.lock and reuses the warming member.
+            acquiring = asyncio.create_task(owner.acquire("fake"))
+            await asyncio.sleep(0.05)
+            assert not acquiring.done()
+            (owner.root / "fake-1" / "initialize-go").write_text("1")
+
+            assert await warming is True
+            lease = await acquiring
+            assert len(processes) == 1
+            assert lease.runner_id == "fake-1"
+            # Already warm: second warm returns False without spawning a second member.
+            assert await owner.warm("fake") is False
+            assert len(processes) == 1
+            await lease.release()
+            assert await owner.warm("fake") is False
+            assert len(processes) == 1
+    run(exercise())
+
+
+def test_warm_returns_false_when_stopped_fatal_or_backoff_exhausted(runners):
+    async def exercise():
+        async with runners() as (owner, processes):
+            await owner.stop()
+            assert await owner.warm("fake") is False
+            assert not processes
+
+        async with runners(version="9.9") as (owner, _):
+            # Fatal protocol mismatch during warm returns False and records fatal state.
+            assert await owner.warm("fake") is False
+            assert owner._kinds["fake"].fatal is not None
+            assert owner._kinds["fake"].number == 1
+            # Subsequent warm skips immediately without respawning.
+            assert await owner.warm("fake") is False
+            assert owner._kinds["fake"].number == 1
+
+        async with runners() as (owner, _):
+            state = owner._kinds["fake"]
+            now = time.monotonic()
+            state.failures.extend([now] * s.MAX_FAILURES)
+            assert await owner.warm("fake") is False
+            assert state.number == 0
+
+        async with runners() as (owner, _):
+            state = owner._kinds["fake"]
+            gate = asyncio.Event()
+            state.restart = asyncio.create_task(gate.wait())
+            try:
+                assert await owner.warm("fake") is False
+                assert state.number == 0
+            finally:
+                gate.set()
+                await state.restart
+    run(exercise())
+
+
+def test_warm_cancellation_disposes_in_flight_start_cleanly(runners):
+    async def exercise():
+        async with runners(initialize_gate=True) as (owner, processes):
+            warming = asyncio.create_task(owner.warm("fake"))
+            await until(lambda: list(owner.root.glob("fake-1/initialize-held")), timeout=5)
+            warming.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warming
+            assert not owner._kinds["fake"].members
+            assert not owner._starts
+            assert len(processes) == 1 and processes[0].returncode is not None
+    run(exercise())

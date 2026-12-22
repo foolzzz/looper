@@ -203,8 +203,8 @@ globalThis[Symbol.for('looper.dsh.providerKey')] = 'DUMMY-DSH-KEY-bootstrap';
 const plugin = await import(process.argv[2]);
 assert.deepEqual(plugin.inject, ['agents', 'systemPrompt', 'tools']);
 const guards = [], handlers = {}, sections = [];
-const visible = new Map();
-const ctx = {started: 0, reflect: {provide() {}}, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
+const visible = [];
+const ctx = {started: 0, reflect: {provide() {}}, tools: {guard: fn => guards.push(fn), getAll: () => visible}, on: (event, fn) => { handlers[event] = fn; },
              systemPrompt: {section: section => sections.push(section)}};
 assert.equal(plugin.apply(ctx, {}), 'delegated');
 assert.equal(ctx.started, 1);
@@ -222,7 +222,7 @@ assert.equal(await handlers['agent/pre-step']({step: 1}, next), 'next');
 assert.deepEqual(await handlers['agent/pre-step']({step: 2}, next), {kind: 'reject'});
 assert.equal(proceeded, 1);
 // A registered tool, whatever its name, stops the run before its request.
-visible.set('anything', {});
+visible.push({name: 'anything'});
 assert.deepEqual(await handlers['agent/pre-step']({step: 1}, next), {kind: 'reject'});
 assert.equal(proceeded, 1);
 ''', dsh.bootstrap_entry(home)["name"], json.dumps(LOOPER_TEXT))
@@ -284,7 +284,7 @@ def test_g4_a_tool_less_run_keeps_no_session_directory(tmp_path):
 def test_g6_an_unsupported_or_unidentifiable_installation_is_refused_before_any_request(tmp_path, version):
     launch = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR)
     executable = _installation(tmp_path, version)
-    with pytest.raises(RuntimeUnsupported, match="0.2.2-rc.5"):
+    with pytest.raises(RuntimeUnsupported, match="0.3.0-rc.4"):
         dsh.DshRuntime().run_command(executable, cwd=tmp_path / "cwd", prompt_file=_prompt(tmp_path), launch=launch)
     assert not (tmp_path / "cwd").exists()  # nothing was materialized for a launch that cannot be tool-less
 

@@ -35,7 +35,7 @@ async def _setup(pool):
         INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) VALUES
           ('prov-test', 'anthropic-messages', 'https://messages.example.invalid');
         INSERT INTO agent_runtimes (id, name, type, capabilities, version, builtin)
-          VALUES ('rt-dsh', 'dsh', 'dsh', {DSH_CAPABILITIES}, '0.2.2-rc.5', true);
+          VALUES ('rt-dsh', 'dsh', 'dsh', {DSH_CAPABILITIES}, '0.3.0-rc.4', true);
     """)
 
 
