@@ -2409,10 +2409,18 @@ class LarkChannelAdapter(ChannelAdapter):
                 stats["chats_scanned"] += 1
                 failures = stats["failures"] + stats["chat_failures"]
                 terminal = None
+                last_created_at: float | None = None
                 try:
                     async for page in self._history_pages(
                         self._transport.list_messages, chat_id, start=start, end=end,  # type: ignore[attr-defined]
                     ):
+                        for message in _history_messages(page["messages"][:50]):
+                            try:
+                                created_at = _history_created(message).at
+                            except Exception:
+                                continue
+                            if created_at <= end and (last_created_at is None or created_at > last_created_at):
+                                last_created_at = created_at
                         await self._catchup_messages(page, chat_id, start=start, end=end, stats=stats,
                                                      unhandled=unhandled)
                     await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen_threads,
@@ -2422,6 +2430,21 @@ class LarkChannelAdapter(ChannelAdapter):
                         continue
                 except Exception as exc:
                     terminal = _terminal_history_failure(exc)
+                    if terminal is CatchupDropReason.PAGE_CAP and last_created_at is not None:
+                        next_start = float(int(last_created_at))
+                        if int(next_start) > int(start) and next_start < end:
+                            if failures == stats["failures"] + stats["chat_failures"]:
+                                try:
+                                    await self._catchup_threads(chat_id, start=start, end=next_start, stats=stats,
+                                                                seen=seen_threads, unhandled=unhandled)
+                                except Exception:
+                                    stats["chat_failures"] += 1
+                                    logger.warning("%s: catch-up threads failed after page cap chat=%s",
+                                                   self.channel_id, chat_id, exc_info=True)
+                            await self._inbox.advance_debt(chat_id, next_start, end)
+                            logger.info("%s: catch-up page cap progressed chat=%s next_start=%s end=%s",
+                                        self.channel_id, chat_id, next_start, end)
+                            continue
                     stats["chat_failures"] += 1
                     logger.warning("%s: catch-up chat failed chat=%s", self.channel_id, chat_id, exc_info=True)
                 await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS, terminal)

@@ -254,6 +254,41 @@ class _PromptFileError(Exception):
         self.cause = cause
 
 
+_UNKNOWN_MODEL_MARKERS = ("unknown model", "model not found", "invalid model")
+
+
+def _is_unknown_model_error(error: Any) -> bool:
+    """Whether a ``session/set_model`` error indicates an unknown or unsupported model id."""
+    parts: list[str] = []
+    if isinstance(error, Mapping):
+        for key in ("message", "data"):
+            val = error.get(key)
+            if isinstance(val, str):
+                parts.append(val)
+            elif isinstance(val, (Mapping, list)):
+                parts.append(json.dumps(val, ensure_ascii=False))
+    elif isinstance(error, str):
+        parts.append(error)
+    haystack = " ".join(parts).lower()
+    return any(marker in haystack for marker in _UNKNOWN_MODEL_MARKERS)
+
+
+def _extract_available_model_ids(created: Any) -> set[str] | None:
+    """Extract non-empty ``modelId`` strings from ``session/new`` ``models.availableModels``."""
+    if not isinstance(created, Mapping):
+        return None
+    models = created.get("models")
+    raw_available = models.get("availableModels") if isinstance(models, Mapping) else None
+    if not isinstance(raw_available, list) or not raw_available:
+        return None
+    ids = {
+        mid
+        for item in raw_available
+        if isinstance(item, Mapping) and isinstance((mid := item.get("modelId")), str) and mid
+    }
+    return ids or None
+
+
 def _is_missing_session(error: Any, spec: AcpResidentSpec) -> bool:
     """Whether a ``session/load`` error means the session does not exist."""
     if spec.is_missing_session is not None and spec.is_missing_session(error):
@@ -1396,18 +1431,20 @@ class AcpResidentSession:
             return dict(self._spec.on_error_hook(response, method) or {})
         return {}
 
-    async def _ensure(self) -> None:
+    async def _ensure(self, *, allow_warm: bool = True) -> None:
         """Ensure a running, initialized ACP process holding the session."""
         assert self._spec is not None
         spec = self._spec
         if self._process is None or self._process.returncode is not None or not self._active:
+            initial_session = self._session
             already_initialized = False
-            pool = self._effective_warm_pool()
+            reused_or_warm = self._process is not None and self._process.returncode is None
+            pool = self._effective_warm_pool() if allow_warm else None
             blank_warm_key: WarmProcessKey | None = None
             cold_missed_blank_pool = False
             if self._process is None or self._process.returncode is not None:
                 await self._end_process()
-                if self._can_use_warm_pool() and pool is not None:
+                if allow_warm and self._can_use_warm_pool() and pool is not None:
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
                     handle = await pool.acquire(spec, env=self._env, cwd=self._cwd, record_miss=False)
@@ -1418,7 +1455,7 @@ class AcpResidentSession:
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
                         return
-                if pool is not None:
+                if allow_warm and pool is not None:
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
                     blank_warm_key = self._warm_process_key(spec)
@@ -1426,6 +1463,7 @@ class AcpResidentSession:
                     if init_handle is not None:
                         await self._adopt_initialized_handle(init_handle)
                         already_initialized = True
+                        reused_or_warm = True
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
                     else:
@@ -1549,6 +1587,7 @@ class AcpResidentSession:
                 else:
                     raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
 
+            available_model_ids: set[str] | None = None
             if not resumed:
                 new_params: dict[str, Any] = {"cwd": effective_cwd, "mcpServers": mcp_servers}
                 if spec.directories and self._can_add_directories:
@@ -1574,10 +1613,28 @@ class AcpResidentSession:
                 created_id = created.get("sessionId") if isinstance(created, Mapping) else None
                 if not isinstance(created_id, str) or not created_id:
                     raise AcpUnavailable("session/new returned no session id")
+                available_model_ids = _extract_available_model_ids(created)
                 session = created_id
                 is_new = True
 
             if spec.set_model and spec.model:
+                if (
+                    allow_warm
+                    and reused_or_warm
+                    and available_model_ids is not None
+                    and spec.model not in available_model_ids
+                ):
+                    logger.warning(
+                        "%s: %s warm/cached process rejected model %s; retrying once with a fresh cold process",
+                        self._label,
+                        self.runtime_label,
+                        spec.model,
+                    )
+                    self._session = initial_session
+                    self._warm_adopted = False
+                    await self._end_process()
+                    await self._ensure(allow_warm=False)
+                    return
                 try:
                     await self._request(
                         "session/set_model",
@@ -1585,6 +1642,18 @@ class AcpResidentSession:
                         timeout=SETUP_TIMEOUT_SEC,
                     )
                 except AcpError as exc:
+                    if allow_warm and reused_or_warm and _is_unknown_model_error(exc.error):
+                        logger.warning(
+                            "%s: %s warm/cached process rejected model %s; retrying once with a fresh cold process",
+                            self._label,
+                            self.runtime_label,
+                            spec.model,
+                        )
+                        self._session = initial_session
+                        self._warm_adopted = False
+                        await self._end_process()
+                        await self._ensure(allow_warm=False)
+                        return
                     extra = self._classify_error({"error": exc.error}, "session/set_model")
                     raise _SetupFatalError("session/set_model", {"error": exc.error}, extra) from None
 

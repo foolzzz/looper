@@ -1204,7 +1204,7 @@ def test_serve_cleanup_cancels_warm_tasks_before_pool_close_and_guards_runner_wa
     cleanup_start = src.index("async def clean_up_failed_start")
     cleanup_end = src.index("if lease is not None:", cleanup_start)
     cleanup_block = src[cleanup_start:cleanup_end]
-    cancel_pos = cleanup_block.index("cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])")
+    cancel_pos = cleanup_block.index("cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, grok_warm, *lazy_starters])")
     close_pos = cleanup_block.index("default_warm_pool().close_all()")
     assert cancel_pos < close_pos
 
@@ -1281,3 +1281,23 @@ def test_acp_mcp_servers_resolves_relative_stdio_command_via_path(tmp_path: Path
     assert skipped == []
     assert len(servers) == 1
     assert servers[0]["command"] == str(script)
+
+
+@pytest.mark.parametrize(
+    ("catalog_model", "expected_wire"),
+    [
+        ("deepseek-v4.1-flash", "deepseek-flash"),
+        ("deepseek-v4.1-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4-flash", "deepseek-flash"),
+        ("deepseek-v4-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4.1-pro", "deepseek-v4-pro"),
+        ("deepseek-v4.1-pro[1m]", "deepseek-v4-pro"),
+    ],
+)
+def test_deepseek_v4_catalog_aliases_normalize_to_dsh_wire_ids(catalog_model: str, expected_wire: str) -> None:
+    assert dsh.DshRuntime().api_model(catalog_model) == expected_wire
+    assert DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh")).api_model(catalog_model) == expected_wire
+    assert format_model_config_option(catalog_model) == f'["deepseek-official","{expected_wire}"]'
+    normalized = dsh_acp._normalize_catalog_models([{"name": catalog_model, "context_window": 1_048_576}])
+    assert [m["id"] for m in normalized] == [expected_wire]
+    assert dsh_acp._uses_builtin_catalog(normalized) is True

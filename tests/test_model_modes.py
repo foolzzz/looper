@@ -60,9 +60,24 @@ def test_deepseek_requires_effective_prices_and_accepts_flash_variants(monkeypat
         return ResolvedAgentProfile("agent-ds", "dsh/deepseek-flash", runtime, model.id, effort="high",
                                     resolved_model=ResolvedModel(model, provider, endpoint))
 
-    for model_name in ("deepseek-flash[1m]", "deepseek-flash"):
-        for background in (None, "deepseek-flash", "deepseek-flash[1m]"):
-            # Built-in pricing covers deepseek-flash even with all raw DB price overrides NULL.
+    for model_name in (
+        "deepseek-flash[1m]",
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash[1m]",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash[1m]",
+    ):
+        for background in (
+            None,
+            "deepseek-flash",
+            "deepseek-flash[1m]",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash[1m]",
+            "deepseek-v4-flash",
+            "deepseek-v4-flash[1m]",
+        ):
+            # Built-in pricing covers deepseek-flash variants even with all raw DB price overrides NULL.
             assert model_modes._deepseek_reasons(make_profile(model_name, background), "dsh/deepseek-flash") == []
 
     assert "binding_invalid" in model_modes._deepseek_reasons(make_profile("deepseek-v4-pro[1m]"), "dsh/deepseek-flash")
