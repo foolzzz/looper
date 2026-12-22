@@ -175,7 +175,7 @@ POLICY: Mapping[str, Rule] = MappingProxyType({
     # ALLOW_OWN: a task of its own, created with a requirement and a title in an existing project; no project fields,
     # Agent Profile, directory or task configuration (those wait for the operator). ``start: false`` is normalized
     # away as a no-op (``_without_noop_start``); ``start: true`` stays outside the allowed fields.
-    "task_create": _own("create its own task", {"requirement", "title", "project"}, Target.NEW_TASK),
+    "task_create": _own("create its own task", {"requirement", "title", "project", "manager_id"}, Target.NEW_TASK),
     "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK,
                          _paths("project.", _PROJECT)),
     "task_instruct": _own("its own task's supplement", {"task_id", "text"}),

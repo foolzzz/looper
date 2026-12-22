@@ -352,12 +352,12 @@ function outputKindOf(value: string | undefined): OutputKind {
   return value === "push" || value === "leads" || value === "intents" || value === "triage" ? value : "";
 }
 
-function draftOf(schedule: ScheduleInfo | null, limits: ScheduleLimits): Draft {
+function draftOf(schedule: ScheduleInfo | null, limits: ScheduleLimits, defaultManagerId = "manager"): Draft {
   if (!schedule)
     return {
       kind: "agent", command: "", envText: "", envFile: "", deadline: "",
       failuresAfter: "", staleAfterMinutes: "", overlapAfter: "",
-      managerId: "manager",
+      managerId: defaultManagerId || "manager",
       templateKey: "",
       templateInputs: {},
       name: "",
@@ -520,11 +520,14 @@ const sameProfiles = (a: Partial<Record<TaskRole, string>>, b: Partial<Record<Ta
 
 /** What the fields change, as a PUT takes it; `profile_overrides` and `task_limits` are sent whole, and a cleared
  * field as null. */
-function changesOf(fields: FormFields, schedule: ScheduleInfo): ScheduleUpdate {
+function changesOf(fields: FormFields, schedule: ScheduleInfo, managerId?: string, kind?: ScheduleKind): ScheduleUpdate {
   const changes: ScheduleUpdate = {};
   const policyKeys = {
     alert_failures_after: "failures_after", alert_stale_after_seconds: "stale_after_seconds", alert_overlap_after: "overlap_after",
   } as const;
+  if (kind !== "command" && managerId && managerId !== schedule.manager_id) {
+    changes.manager_id = managerId;
+  }
   for (const [key, value] of Object.entries(fields)) {
     if (key === "max_parallel_runs" && fields.overlap !== "parallel") continue;
     if (key === "profile_overrides") {
@@ -947,7 +950,8 @@ function TaskScheduleForm({
   /** A new schedule's choice of the subscription type, whose form is another. */
   onSubscription?: () => void;
 }) {
-  const [draft, setDraft] = useState(() => draftOf(schedule, limits));
+  const { tx, isZh } = useLocale();
+  const [draft, setDraft] = useState(() => draftOf(schedule, limits, project.default_manager_id ?? "manager"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -983,7 +987,7 @@ function TaskScheduleForm({
   const isCommand = draft.kind === "command";
   const env = environmentOf(draft.envText);
   const fields = fieldsOf(draft, limits, schedule);
-  const changes = schedule ? changesOf(fields, schedule) : {};
+  const changes = schedule ? changesOf(fields, schedule, draft.managerId, draft.kind) : {};
   const dirty = Object.keys(changes).length > 0;
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
 
@@ -1047,7 +1051,7 @@ function TaskScheduleForm({
         ? await updateSchedule(schedule.schedule_id, changes)
         : await createSchedule(project.project_id, createFields(fields, draft.managerId, draft.kind));
       if (schedule) {
-        setDraft(draftOf(next, limits));
+        setDraft(draftOf(next, limits, project.default_manager_id ?? "manager"));
         setSaved(true);
       }
       onSaved(next);
@@ -1072,23 +1076,42 @@ function TaskScheduleForm({
             ...(onSubscription ? [SUBSCRIPTION_CHOICE] : []),
           ]} />
       )}
-      {schedule ? !isCommand && (
-        <p className="text-sm text-muted-foreground">
-          Owner: {schedule.manager_name || schedule.manager_id}. Ownership cannot be changed.
-        </p>
-      ) : !isCommand && managers?.some((manager) => manager.id !== "manager") ? (
+      {!isCommand && (managers?.some((manager) => manager.id !== "manager") || (schedule && schedule.manager_id !== "manager") || draft.managerId !== "manager") ? (
         <div className="space-y-1">
-          <label htmlFor={id("manager")} className={LABEL}>Owner</label>
-          <select id={id("manager")} className={SELECT} value={draft.managerId}
-            onChange={(e) => selectOwner(e.target.value)}>
-            {managers.map((manager) => (
+          <label htmlFor={id("manager")} className={LABEL}>{tx("派发 Bot", "Owner")}</label>
+          <select
+            id={id("manager")}
+            className={SELECT}
+            value={draft.managerId}
+            disabled={!managers || Boolean(managerError)}
+            aria-describedby={id("manager-hint")}
+            onChange={(e) => selectOwner(e.target.value)}
+          >
+            {(managers ?? []).map((manager) => (
               <option key={manager.id} value={manager.id}>
-                {manager.name}{manager.enabled ? "" : " (disabled)"}
+                {manager.name}{manager.enabled ? "" : isZh ? "（已停用）" : " (disabled)"}
               </option>
             ))}
+            {draft.managerId && !managers?.some((manager) => manager.id === draft.managerId) && (
+              <option value={draft.managerId}>
+                {schedule?.manager_name
+                  || (draft.managerId === project.default_manager_id ? project.default_manager_name : "")
+                  || draft.managerId}
+                {managers ? tx("（不可用）", " (unavailable)") : ""}
+              </option>
+            )}
           </select>
-          <p className="text-xs text-muted-foreground">The owner stays with this schedule and its runs.</p>
+          <p id={id("manager-hint")} className="text-xs text-muted-foreground">
+            {tx(
+              "每次触发创建的任务将由该 Bot 负责派发与执行。",
+              "Tasks created by each firing are dispatched to this Bot.",
+            )}
+          </p>
         </div>
+      ) : schedule && !isCommand ? (
+        <p className="text-sm text-muted-foreground">
+          {tx("派发 Bot：", "Owner: ")}{schedule.manager_name || schedule.manager_id}
+        </p>
       ) : null}
       {managerError && (
         <div className="space-y-1">
@@ -1505,7 +1528,7 @@ function TaskScheduleForm({
             size="sm"
             disabled={!dirty || busy}
             onClick={() => {
-              setDraft(draftOf(schedule, limits));
+              setDraft(draftOf(schedule, limits, project.default_manager_id ?? "manager"));
               setError("");
             }}
           >

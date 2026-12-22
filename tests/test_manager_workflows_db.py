@@ -18,8 +18,8 @@ from tests.db_support import DSN, run_db
 
 
 @pytest.mark.parametrize("templates,sha", [
-    ((), "d238629ce156cfee0c091a6d0b3a1b51d644848e40a88e83c61639d48bf02db6"),
-    (("review",), "0081d0136a5824f3598b099397286006cf681d11b1804d46aaac713a64df934f"),
+    ((), "47c5d986820b1d16f9dfcc2ef781cc21a68f70a2d174b935db5e5cec5d753602"),
+    (("review",), "c6e88423799e95b6b73842b04fbe9e9b93bfc47e66b35a624d3a83518149cc35"),
 ])
 def test_manager_without_workflows_keeps_legacy_creation_schema(templates, sha):
     # This pins the legacy Manager schema, including its template variant.

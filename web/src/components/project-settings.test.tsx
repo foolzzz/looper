@@ -3,11 +3,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectSettingsForm } from "@/components/project-settings";
-import { PROJECTS_CHANGED_EVENT, fetchWorkflows, previewProjectDelete, type Workflow, type Project } from "@/lib/api";
+import { PROJECTS_CHANGED_EVENT, fetchManagers, fetchWorkflows, previewProjectDelete, type ManagerInfo, type Workflow, type Project } from "@/lib/api";
 import { resetSessionGuard } from "@/lib/session";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(), fetchWorkflows: vi.fn(async () => []),
+  fetchManagers: vi.fn(async () => []),
   previewProjectDelete: vi.fn(async () => ({ impact: "Delete Example? This cannot be undone." })),
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,6 +73,62 @@ describe("project deletion", () => {
     expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/v1/project_admin/update", expect.objectContaining({
       body: JSON.stringify({ project_id: "project-example", fields: { default_workflow: saved } }),
     }));
+  });
+
+  it.each([
+    { before: null, choice: "manager-triage", saved: "manager-triage" },
+    { before: "manager-triage", choice: "", saved: null },
+  ])("saves the project default dispatch Bot ($before → $saved)", async ({ before, choice, saved }) => {
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+      { id: "manager-triage", name: "Triage", enabled: true } as ManagerInfo,
+      { id: "manager-disabled", name: "Paused", enabled: false } as ManagerInfo,
+    ]);
+    const fetcher = vi.fn(async () => Response.json({ status: "ok", result: { project: project({ default_manager_id: saved }) } }));
+    vi.stubGlobal("fetch", fetcher);
+    await act(async () => root.render(<ProjectSettingsForm project={project({ default_manager_id: before })} onDeleted={() => {}} />));
+    const select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.value).toBe(before ?? "");
+    expect([...select.options].map((o) => o.value)).toEqual(["", "manager-triage"]);
+    await act(async () => { select.value = choice; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/v1/project_admin/update", expect.objectContaining({
+      body: JSON.stringify({ project_id: "project-example", fields: { default_manager_id: saved } }),
+    }));
+  });
+
+  it("shows disabled/unavailable status warnings and normalizes 'manager' without duplicate option", async () => {
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+      { id: "manager-disabled", name: "Paused", enabled: false } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm project={project({ default_manager_id: "manager-disabled" })} onDeleted={() => {}} />,
+    ));
+    let select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.value).toBe("manager-disabled");
+    expect(select.options[1]?.textContent).toContain("Paused (manager-disabled) (disabled)");
+    expect(container.textContent).toContain("configured Bot is disabled");
+
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm key="deleted" project={project({ default_manager_id: "manager-gone", default_manager_name: "Old Bot" })} onDeleted={() => {}} />,
+    ));
+    select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.options[1]?.textContent).toBe("Old Bot (unavailable)");
+    expect(container.textContent).toContain("unavailable or deleted");
+
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm key="explicit-manager" project={project({ default_manager_id: "manager" })} onDeleted={() => {}} />,
+    ));
+    select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.value).toBe("");
+    expect([...select.options].map((o) => o.value)).toEqual([""]);
   });
 
   it("requires local confirmation before an authenticated operator can delete, and cancels without deleting", async () => {

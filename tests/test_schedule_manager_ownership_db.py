@@ -137,14 +137,18 @@ def test_templates_only_policy_refuses_free_form_edits_but_allows_disabling(monk
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_owner_patch_is_refused_even_for_disabled_schedules(monkeypatch: pytest.MonkeyPatch,
-                                                           tmp_path: Path, enabled: bool) -> None:
+def test_owner_patch_transfers_to_valid_enabled_manager_and_refuses_invalid(monkeypatch: pytest.MonkeyPatch,
+                                                                            tmp_path: Path, enabled: bool) -> None:
     async def test(env: ScheduleEnv) -> None:
         await env.pool.execute("INSERT INTO managers (id, name, system_prompt) VALUES ('manager-review', 'Review', 'Review alerts')")
+        await env.pool.execute("INSERT INTO managers (id, name, system_prompt, enabled) VALUES ('manager-disabled', 'Disabled', 'Off', false)")
         schedule = await (env.enabled() if enabled else env.schedule())
-        with pytest.raises(RequestError, match="owner cannot change"):
-            await schedules.update_schedule(schedule["schedule_id"], {"manager_id": "manager-review"})
+        with pytest.raises(RequestError, match="disabled"):
+            await schedules.update_schedule(schedule["schedule_id"], {"manager_id": "manager-disabled"})
         assert await env.pool.fetchval("SELECT manager_id FROM schedules WHERE id = $1", schedule["schedule_id"]) == "manager"
+        updated = (await schedules.update_schedule(schedule["schedule_id"], {"manager_id": "manager-review"}))["schedule"]
+        assert updated["manager_id"] == "manager-review" and updated["manager_name"] == "Review"
+        assert await env.pool.fetchval("SELECT manager_id FROM schedules WHERE id = $1", schedule["schedule_id"]) == "manager-review"
 
     run_scheduled(test, monkeypatch, tmp_path)
 
@@ -347,8 +351,8 @@ def test_native_notifications_keep_builtin_target_and_use_sender_fake(monkeypatc
 
 
 @pytest.mark.parametrize("owner", ["manager", "manager-review"])
-def test_manager_schedule_tool_assigns_call_owner_without_changing_compact_results(monkeypatch: pytest.MonkeyPatch,
-                                                                                  tmp_path: Path, owner: str) -> None:
+def test_manager_schedule_tool_assigns_call_owner_and_exposes_dispatch_manager(monkeypatch: pytest.MonkeyPatch,
+                                                                               tmp_path: Path, owner: str) -> None:
     from looper.agents.ops.service import DEFAULT_SCOPE
     from tests.test_ops_tasks_db import _Chat
 
@@ -362,10 +366,11 @@ def test_manager_schedule_tool_assigns_call_owner_without_changing_compact_resul
         assert answer["status"] == "ok", answer
         sid = answer["result"]["schedule"]["schedule_id"]
         assert await env.pool.fetchval("SELECT manager_id FROM schedules WHERE id = $1", sid) == owner
-        assert "manager_id" not in answer["result"]["schedule"]
+        assert answer["result"]["schedule"]["manager_id"] == owner
         (got,) = await chat.say("Read schedule", ("looper_schedules", {"action": "get", "schedule": sid}))
         assert got["status"] == "ok", got
-        assert not {"manager_id", "manager_name"} & got["result"]["schedule"].keys()
+        assert got["result"]["schedule"]["manager_id"] == owner
+        assert "manager_name" in got["result"]["schedule"]
 
     run_scheduled(test, monkeypatch, tmp_path)
 

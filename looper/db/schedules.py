@@ -197,22 +197,29 @@ async def _set_task_limits(conn: asyncpg.Connection, schedule_id: str, limits: M
 
 
 async def owner_error(conn: asyncpg.Connection, manager_id: str, *, enabled: bool = True, template_key: str | None = None,
-                      creates_tasks: bool = True) -> str | None:
+                      creates_tasks: bool = True, project_id: str | None = None) -> str | None:
     """Lock the owner after the schedule row, excluding deletion until this write commits.
 
-    Disabled owners may save schedules; free-form schedules always require the owner's task policy to allow them.
+    Disabled owners may save schedules; free-form schedules always require the owner's task policy to allow them,
+    and project-scoped owners may only own schedules in their scoped projects.
     """
     # A firing must also exclude disabling or changing policy until its task is inserted. Creation only needs
     # KEY SHARE to exclude deletion; a disabled owner can still save a schedule.
     lock = "SHARE" if enabled else "KEY SHARE"
-    row = await conn.fetchrow(f"SELECT enabled, deleted_at, task_policy FROM managers WHERE id = $1 FOR {lock}",
-                              manager_id)
+    row = await conn.fetchrow(
+        f"SELECT enabled, deleted_at, task_policy, task_scope, scope_project_ids FROM managers WHERE id = $1 FOR {lock}",
+        manager_id,
+    )
     if row is None or row["deleted_at"] is not None:
         return f"schedule owner {manager_id!r} does not exist or was deleted"
     if enabled and not row["enabled"]:
         return f"schedule owner {manager_id!r} is disabled; enable the Manager first"
     if creates_tasks and row["task_policy"] == "templates_only" and not template_key:
         return f"schedule owner {manager_id!r} requires a template; free-form schedules are not allowed"
+    info = dict(row)
+    if (project_id is not None and info.get("task_scope") == "projects"
+            and project_id not in (info.get("scope_project_ids") or ())):
+        return f"schedule owner {manager_id!r} is scoped to other projects and cannot own a schedule in this project"
     return None
 
 
@@ -222,7 +229,7 @@ async def create_schedule(conn: asyncpg.Connection, *, project_id: str, fields: 
                           profile_chosen_by: str | None = None) -> str:
     """A new schedule, disabled; its id."""
     if error := await owner_error(conn, manager_id, enabled=False, template_key=fields.get("template_key"),
-                                  creates_tasks=fields.get("kind") != "subscription"):
+                                  creates_tasks=fields.get("kind") != "subscription", project_id=project_id):
         raise ValueError(error)
     schedule_id = f"sched-{uuid.uuid4().hex[:12]}"
     columns = [name for name in FIELDS if name in fields]
@@ -247,11 +254,9 @@ async def update_schedule(conn: asyncpg.Connection, schedule_id: str, fields: Ma
 
     Enabling clears a pause. An unanswered pause also snoozes further questions for ``snooze_days``.
     """
-    if "manager_id" in fields:
-        raise ValueError("a schedule's owner cannot change")
     if "kind" in fields:
         raise ValueError("a schedule's kind cannot change")
-    columns = [name for name in (*FIELDS, "enabled", "enabled_at", "rule_changed_at", "next_fire_at") if name in fields]
+    columns = [name for name in (*FIELDS, "manager_id", "enabled", "enabled_at", "rule_changed_at", "next_fire_at") if name in fields]
     sets = [f"{name} = ${i}" for i, name in enumerate(columns, start=2)]
     values = [json.dumps(fields[name]) if name in _JSON_FIELDS else fields[name] for name in columns]
     if fields.get("enabled") is True:
