@@ -474,9 +474,31 @@ def test_fallback_switches_on_parse_unavailable_and_updates_can_interrupt(tmp_pa
     assert turn.result_event["result"] == "per-turn:hello fallback"
 
 
+def _no_load_or_resume_executable(tmp_path: Path) -> str:
+    server = tmp_path / "fake-no-load-or-resume.py"
+    server.write_text(
+        "import json, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {\n"
+        "            'protocolVersion': 1,\n"
+        "            'agentCapabilities': {'loadSession': False, 'sessionCapabilities': {'close': {}, 'list': {}}},\n"
+        "        }}), flush=True)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "fake-no-load-or-resume"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -u "{server}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    return str(wrapper)
+
+
 @pytest.mark.parametrize("scenario", ["v2", "early_exit", "no_load_session"])
 def test_fallback_switches_mid_turn_on_acp_unavailable_and_emits_transport_event(tmp_path: Path, scenario: str) -> None:
-    executable, _ = _executable(tmp_path, scenario)
+    if scenario == "no_load_session":
+        executable = _no_load_or_resume_executable(tmp_path)
+    else:
+        executable, _ = _executable(tmp_path, scenario)
     gemini_dir = tmp_path / "session-dir"
     acp = AcpResidentSession(
         label="manager", runtime_label="Stub", parse_resident=_spec_parser(executable, gemini_dir)
