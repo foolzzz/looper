@@ -786,6 +786,12 @@ async def increment_human_interventions(
     )
 
 
+_TASK_COORDINATOR_COLUMNS = (
+    "id, manager_id, status, title, requirement, project_id, work_dir, "
+    "coordinator_mode, coordinator_session_key, review_enabled, created_at, updated_at"
+)
+
+
 async def get_task_coordinator(
     task_id: str,
     *,
@@ -793,12 +799,30 @@ async def get_task_coordinator(
 ) -> dict[str, Any] | None:
     conn = pool or get_pool()
     record = await conn.fetchrow(
-        "SELECT id, manager_id, status, title, requirement, project_id, work_dir, "
-        "coordinator_mode, coordinator_session_key, review_enabled, created_at, updated_at "
-        "FROM tasks WHERE id = $1",
+        f"SELECT {_TASK_COORDINATOR_COLUMNS} FROM tasks WHERE id = $1",
         task_id,
     )
     return None if record is None else dict(record)
+
+
+async def get_task_coordinators(
+    task_ids: Collection[str],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Batch-load task coordinator metadata keyed by ``task_id``.
+
+    Returns ``{}`` with zero DB queries when ``task_ids`` contains no non-empty IDs.
+    """
+    ids = list(dict.fromkeys(str(tid) for tid in task_ids if tid))
+    if not ids:
+        return {}
+    conn = pool or get_pool()
+    records = await conn.fetch(
+        f"SELECT {_TASK_COORDINATOR_COLUMNS} FROM tasks WHERE id = ANY($1::text[])",
+        ids,
+    )
+    return {str(record["id"]): dict(record) for record in records}
 
 
 async def list_employee_tasks_for_manager(
