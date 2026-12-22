@@ -2214,3 +2214,69 @@ def test_the_sweep_removes_only_stale_temp_files(runtime_root: Path) -> None:
     asyncio.run(proc_tree.sweep(runtime_root))
     assert not stale.exists()
     assert fresh.exists()  # a live writer's temp file
+
+
+def test_offloaded_track_runs_off_loop_and_preserves_return_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents import acceptance_sandbox
+
+    real_track = proc_tree.track
+
+    async def run_probe_offload() -> None:
+        loop_thread = threading.get_ident()
+        track_threads: list[int] = []
+
+        def tracked(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            track_threads.append(threading.get_ident())
+            return real_track(process, label=label)
+
+        monkeypatch.setattr(proc_tree, "track", tracked)
+        result = await acceptance_sandbox._run_probe(
+            (sys.executable, "-c", "print('probe-ok')"), tmp_path, os.environ,
+        )
+        assert result == (0, b"probe-ok\n")
+        assert len(track_threads) == 1
+        assert track_threads[0] != loop_thread
+
+    async def run_cancel_during_track() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        spawned: list[asyncio.subprocess.Process] = []
+        real_spawn = proc_tree.spawn
+
+        async def remember_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            process = await real_spawn(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        def blocking_track(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5.0)
+            return real_track(process, label=label)
+
+        monkeypatch.setattr(proc_tree, "spawn", remember_spawn)
+        monkeypatch.setattr(proc_tree, "track", blocking_track)
+        resident = ResidentClaude(label="cancel-track-test")
+        task = asyncio.create_task(
+            resident.start(["/bin/sleep", "30"], cwd=str(tmp_path), signature=("sig",)),
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert len(spawned) == 1
+            assert spawned[0].returncode is not None
+            assert resident._process is None
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            for process in spawned:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+
+    asyncio.run(run_probe_offload())
+    asyncio.run(run_cancel_during_track())

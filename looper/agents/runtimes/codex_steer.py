@@ -21,9 +21,22 @@ logger = logging.getLogger(__name__)
 _DEFAULT_REQUEST_TIMEOUT_SEC = 4.0
 _REQUEST_TIMEOUT_SEC = _DEFAULT_REQUEST_TIMEOUT_SEC  # CodexChannel.send_timeout (must stay <= WORKER_INPUT_DELIVERY_TIMEOUT)
 _APP_SERVER_REQUEST_TIMEOUT_SEC = 15.0  # CodexAppServerSession / CodexSharedServerPool RPC timeout
-_START_RPC_TIMEOUT_MULTIPLIER = 2.0  # 30s default for cold initialize / thread/start / thread/resume
+_START_RPC_TIMEOUT_MULTIPLIER = 4.0  # 60s default for cold initialize / thread/start / thread/resume
 SHARED_SERVER_IDLE_TIMEOUT_SEC = 60.0
 SHARED_SERVER_MAX_PROCESSES = 16
+_TIMEOUT_STDERR_TAIL_MAX_CHARS = 400
+
+
+def _format_stderr_suffix(stderr_tail: bytearray | bytes, *, max_chars: int = _TIMEOUT_STDERR_TAIL_MAX_CHARS) -> str:
+    """Return a bounded single-line stderr diagnostic suffix for RPC timeout errors."""
+    if not stderr_tail:
+        return ""
+    text = " ".join(stderr_tail.decode("utf-8", "replace").split())
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+    return f" (stderr: {text})"
 
 
 def _default_app_server_request_timeout() -> float:
@@ -570,6 +583,7 @@ class _SharedAppServer:
     async def rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         if self._dead:
             raise ConnectionResetError("shared Codex app-server is closed")
+        resolved_timeout = timeout if timeout is not None else self._effective_request_timeout()
         async with self._write_lock:
             self._next_id += 1
             request_id = self._next_id
@@ -582,8 +596,13 @@ class _SharedAppServer:
                 future.cancel()
                 raise
         try:
-            async with asyncio.timeout(timeout if timeout is not None else self._effective_request_timeout()):
+            async with asyncio.timeout(resolved_timeout):
                 return await future
+        except TimeoutError as exc:
+            stderr_suffix = _format_stderr_suffix(self._stderr_tail)
+            raise TimeoutError(
+                f"Codex app-server {method!r} timed out after {resolved_timeout:g}s{stderr_suffix}"
+            ) from exc
         finally:
             self._pending.pop(request_id, None)
 
@@ -1137,6 +1156,11 @@ class CodexAppServerSession:
         try:
             async with asyncio.timeout(resolved_timeout):
                 return await future
+        except TimeoutError as exc:
+            stderr_suffix = _format_stderr_suffix(self._stderr_tail)
+            raise TimeoutError(
+                f"Codex app-server {method!r} timed out after {resolved_timeout:g}s{stderr_suffix}"
+            ) from exc
         finally:
             self._pending.pop(request_id, None)
 
