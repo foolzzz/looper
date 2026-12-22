@@ -61,6 +61,8 @@ class _FakeConn:
         if normalized.startswith("INSERT INTO system_settings"):
             self.settings[args[0]] = args[1]
             return "INSERT 0 1"
+        if normalized.startswith("UPDATE manager_sessions SET lifecycle_state"):
+            return "UPDATE 0"
         raise AssertionError(f"unexpected execute SQL: {sql}")
 
     async def fetch(self, sql: str, *args):
