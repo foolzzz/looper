@@ -22,6 +22,14 @@ export const RENDERER_FORWARD_TOPICS = new Set<string>([
   "resync_required",
 ]);
 
+export const FLEET_PULSE_TOPICS = new Set<string>([
+  "live_worker.state",
+  "live_worker.delta",
+  "gate.changed",
+  "task.changed",
+  "resync_required",
+]);
+
 export interface SseFrame {
   id: string | null;
   event: string;
@@ -246,6 +254,10 @@ export function shouldRefreshTrayForEvent(eventType: string): boolean {
 
 export function shouldForwardEventToRenderers(eventType: string): boolean {
   return RENDERER_FORWARD_TOPICS.has(eventType);
+}
+
+export function isFleetPulseTopic(eventType: string): boolean {
+  return FLEET_PULSE_TOPICS.has(eventType);
 }
 
 export function buildSseStreamUrl(baseUrl: string, topics?: string[]): string {

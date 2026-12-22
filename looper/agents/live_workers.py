@@ -161,12 +161,98 @@ def _stamp(value: Any) -> str | None:
     return str(value)
 
 
-def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> dict[str, Any]:
+MAX_CURRENT_ACTIVITY_CHARS = 80
+_ACTIVITY_KINDS = frozenset({"tool", "thinking", "assistant", "room", "idle"})
+
+
+def _condense_activity_text(text: Any, *, max_chars: int = MAX_CURRENT_ACTIVITY_CHARS) -> str | None:
+    """Collapse whitespace and trim to a clean 1-line summary (<= ``max_chars``)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    first_nonempty = ""
+    for line in raw.splitlines():
+        cleaned = " ".join(line.split())
+        if cleaned:
+            first_nonempty = cleaned
+            break
+    if not first_nonempty:
+        return None
+    if len(first_nonempty) <= max_chars:
+        return first_nonempty
+    return first_nonempty[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _extract_activity_update(
+    kind: str,
+    text: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Return ``(should_update, activity_summary, activity_kind)`` for a worker event or delta."""
+    norm = str(kind or "").strip().lower()
+    meta = metadata or {}
+    if norm in ("done", "error", "idle", "standby"):
+        return True, None, "idle"
+    if norm in ("tool", "tool_start", "tool_end"):
+        if norm == "tool_end" and meta.get("raw_type") == "tool_result":
+            # Avoid overwriting a concise tool invocation label with raw stdout result blobs.
+            tool_name = _condense_activity_text(meta.get("name"))
+            if tool_name:
+                return True, tool_name, "tool"
+            return False, None, None
+        label = (
+            _condense_activity_text(meta.get("label"))
+            or _condense_activity_text(text)
+            or _condense_activity_text(meta.get("name"))
+        )
+        if not label:
+            return False, None, None
+        return True, label, "tool"
+    if norm == "thinking":
+        summary = _condense_activity_text(text) or "Thinking…"
+        return True, summary, "thinking"
+    if norm == "assistant":
+        summary = _condense_activity_text(text)
+        if not summary:
+            return False, None, None
+        return True, summary, "assistant"
+    if norm == "room":
+        summary = _condense_activity_text(text) or "Room sync"
+        return True, summary, "room"
+    return False, None, None
+
+
+def serialize_worker(
+    row: Mapping[str, Any],
+    *,
+    reused: bool | None = None,
+    live_handle: Any = None,
+) -> dict[str, Any]:
     """Serialize a ``live_worker_dispatches`` row to the wire shape (supports nullable ``task_id``)."""
     cached = int(row.get("cached_input_tokens") or 0)
     total = int(row.get("total_input_tokens") or 0)
     ratio = round(cached / total, 4) if total > 0 else 0.0
     raw_task_id = row.get("task_id")
+    state_str = str(row["state"])
+    current_activity: str | None = None
+    current_activity_kind: str | None = None
+    current_activity_started_at: str | None = None
+    if state_str not in ("released", "failed"):
+        if live_handle is not None:
+            raw_act = getattr(live_handle, "current_activity", None)
+            raw_kind = getattr(live_handle, "current_activity_kind", None)
+            raw_started = getattr(live_handle, "current_activity_started_at", None)
+            current_activity = _condense_activity_text(raw_act) if raw_act else None
+            current_activity_kind = raw_kind if raw_kind in _ACTIVITY_KINDS else None
+            current_activity_started_at = _stamp(raw_started)
+        else:
+            raw_act = row.get("current_activity")
+            raw_kind = row.get("current_activity_kind")
+            current_activity = _condense_activity_text(raw_act) if raw_act else None
+            current_activity_kind = raw_kind if raw_kind in _ACTIVITY_KINDS else None
+            current_activity_started_at = _stamp(row.get("current_activity_started_at"))
+        if state_str == "idle" and current_activity is None and current_activity_kind is None:
+            current_activity_kind = "idle"
     out: dict[str, Any] = {
         "dispatch_id": str(row["id"]),
         "task_id": str(raw_task_id) if raw_task_id is not None else None,
@@ -177,7 +263,7 @@ def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> d
         "role_charter": str(row.get("role_charter") or ""),
         "title": str(row.get("title") or ""),
         "spec": str(row.get("spec") or ""),
-        "state": str(row["state"]),
+        "state": state_str,
         "transport_mode": str(row.get("transport_mode") or "duplex_chat"),
         "worktree_mode": str(row.get("worktree_mode") or "shared"),
         "work_dir": str(row["work_dir"]),
@@ -213,6 +299,9 @@ def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> d
         "total_fast_fix_rounds": int(row.get("total_fast_fix_rounds") or 0),
         "review_rejections": int(row.get("review_rejections") or 0),
         "first_pass_approved": row.get("first_pass_approved"),
+        "current_activity": current_activity,
+        "current_activity_kind": current_activity_kind,
+        "current_activity_started_at": current_activity_started_at,
     }
     if reused is not None:
         out["reused"] = bool(reused)
@@ -570,6 +659,36 @@ class _LiveHandle:
     launch_settings: Any = None
     launch: Any = None
     fenced: bool = False
+    current_activity: str | None = None
+    current_activity_kind: str | None = None
+    current_activity_started_at: str | None = None
+
+    def record_activity(
+        self,
+        kind: str,
+        text: str,
+        metadata: Mapping[str, Any] | None = None,
+        *,
+        ts: str | None = None,
+    ) -> None:
+        """Update in-memory micro-status fields from a live event or delta."""
+        should_update, activity, activity_kind = _extract_activity_update(kind, text, metadata)
+        if not should_update:
+            return
+        if activity_kind == "idle":
+            self.current_activity = None
+            self.current_activity_kind = "idle"
+            self.current_activity_started_at = None
+            return
+        changed = (
+            self.current_activity_kind != activity_kind
+            or (activity_kind in ("tool", "room") and self.current_activity != activity)
+            or self.current_activity_started_at is None
+        )
+        self.current_activity = activity
+        self.current_activity_kind = activity_kind
+        if changed:
+            self.current_activity_started_at = ts or datetime.now(timezone.utc).isoformat()
 
     def append_event(
         self,
@@ -585,14 +704,16 @@ class _LiveHandle:
         meta = dict(metadata or {})
         if canonical != kind:
             meta.setdefault("stage", kind)
+        now_iso = datetime.now(timezone.utc).isoformat()
         entry = {
             "seq": self.event_seq,
             "kind": canonical,
             "text": text,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now_iso,
             "metadata": meta,
         }
         self.events.append(entry)
+        self.record_activity(kind, text, meta, ts=now_iso)
         if persist and self.persist_event_cb is not None and canonical in _CANONICAL_EVENT_KINDS:
             self.persist_event_cb(self.dispatch_id, self.event_seq, canonical, text, actor, meta)
         return entry
@@ -1222,6 +1343,31 @@ class LiveWorkerPool:
             if key in self._delta_buffers or key in self._delta_timers:
                 self._flush_delta_key(key)
 
+    def live_handle_for(self, dispatch_id: str) -> _LiveHandle | None:
+        return self._handles.get(dispatch_id)
+
+    def live_activity_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return a lightweight snapshot of live in-memory micro-activity keyed by ``dispatch_id``."""
+        snap: dict[str, dict[str, Any]] = {}
+        for dispatch_id, handle in list(self._handles.items()):
+            snap[dispatch_id] = {
+                "dispatch_id": handle.dispatch_id,
+                "task_id": handle.task_id,
+                "manager_id": handle.manager_id,
+                "seat_key": handle.seat_key,
+                "role_kind": handle.role_kind,
+                "role_key": handle.role_key,
+                "state": handle.state,
+                "work_dir": handle.work_dir,
+                "worktree_mode": handle.worktree_mode,
+                "project_id": handle.project_id,
+                "chat_session_id": handle.chat_session_id,
+                "current_activity": handle.current_activity,
+                "current_activity_kind": handle.current_activity_kind,
+                "current_activity_started_at": handle.current_activity_started_at,
+            }
+        return snap
+
     def _publish_delta(
         self,
         *,
@@ -1232,6 +1378,9 @@ class LiveWorkerPool:
         text: str,
         meta: Mapping[str, Any] | None = None,
     ) -> None:
+        handle = self._handles.get(dispatch_id)
+        if handle is not None:
+            handle.record_activity(kind, text, meta)
         if self._broadcaster is None:
             return
         if kind not in _COALESCED_DELTA_KINDS:
@@ -1296,6 +1445,9 @@ class LiveWorkerPool:
         eff_verdict = review_verdict if review_verdict is not None else (
             row.get("review_verdict") if row is not None else None
         )
+        handle = self._handles.get(did) if did else None
+        if handle is not None and eff_state in ("idle", "released", "failed"):
+            handle.record_activity("idle", "")
         payload = {
             "type": "live_worker.state",
             "task_id": tid,
@@ -1304,7 +1456,7 @@ class LiveWorkerPool:
             "state": eff_state,
             "review_enabled": review_enabled,
             "review_verdict": eff_verdict,
-            "worker": serialize_worker(row, reused=reused) if row is not None else None,
+            "worker": serialize_worker(row, reused=reused, live_handle=handle) if row is not None else None,
             "ts": datetime.now(timezone.utc).isoformat(),
         }
         self._broadcaster.publish_topic("live_worker.state", payload, task_id=tid)
@@ -2232,7 +2384,7 @@ class LiveWorkerPool:
                 summary=f"Worker @{seat_label} dispatched: {title_label}"[:500],
                 metadata={"dispatch_id": str(row["id"]), "seat_key": seat_label, "reused": reused},
             )
-            results.append(serialize_worker(row, reused=reused))
+            results.append(serialize_worker(row, reused=reused, live_handle=self._handles.get(str(row["id"]))))
 
         if results:
             await self._advance_task_phase(tid, "working", only_from=("pending", "coordinating"))
@@ -2250,7 +2402,7 @@ class LiveWorkerPool:
                 coordinator_session_key=coord_key,
                 work_dir=task_work_dir,
             )
-            results.append(serialize_worker(rev_row, reused=False))
+            results.append(serialize_worker(rev_row, reused=False, live_handle=self._handles.get(str(rev_row["id"]))))
 
         return {
             "task_id": tid,
@@ -4052,7 +4204,7 @@ class LiveWorkerPool:
             "task_review_override": task_override,
             "consensus": consensus,
             "recent_room_messages": recent_room_messages,
-            "workers": [serialize_worker(row) for row in rows],
+            "workers": [serialize_worker(row, live_handle=self._handles.get(str(row["id"]))) for row in rows],
         }
 
     async def read_worker(self, dispatch_id: str, *, limit: int = 50) -> dict[str, Any]:
@@ -4098,7 +4250,7 @@ class LiveWorkerPool:
             except Exception:
                 logger.debug("could not read room messages for live worker %s", dispatch_id, exc_info=True)
         system_prompt = await asyncio.to_thread(self._read_system_prompt_for_row, row)
-        worker_payload = serialize_worker(row)
+        worker_payload = serialize_worker(row, live_handle=handle)
         worker_payload["system_prompt"] = system_prompt
         return {
             "worker": worker_payload,
@@ -4755,7 +4907,7 @@ class LiveWorkerPool:
             "dispatch_id": did,
             "seat_key": seat_key,
             "recorded": True,
-            "worker": serialize_worker(updated or row),
+            "worker": serialize_worker(updated or row, live_handle=self._handles.get(str((updated or row)["id"]))),
             **result_extra,
         }
 
@@ -5984,7 +6136,7 @@ class LiveWorkerPool:
             self._publish_state(row, reused=False)
             async with new_handle.lock:
                 self._launch_turn_locked(new_handle, spec_text)
-            started.append(serialize_worker(row, reused=False))
+            started.append(serialize_worker(row, reused=False, live_handle=new_handle))
 
         return {
             "bot_id": manager_id,

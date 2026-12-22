@@ -47,6 +47,19 @@ export interface TrayRunningTaskItem {
   hasCollaborationAlert?: boolean;
 }
 
+export interface TrayLiveWorkerItem {
+  dispatchId: string;
+  taskId: string | null;
+  managerId: string;
+  botName: string;
+  seatKey: string;
+  state: string;
+  currentActivity: string | null;
+  currentActivityKind?: string | null;
+  currentActivityStartedAt?: string | null;
+  chatSessionId?: string | null;
+}
+
 export interface TrayServerOption {
   id: string;
   kind: "local" | "remote";
@@ -76,6 +89,10 @@ export interface TrayStatusInput {
   waitingUserGates: TrayGateItem[];
   waitingUserGatesTotal: number;
   runningTasks?: TrayRunningTaskItem[];
+  /** Live active workers with real-time micro-status for the macOS Menu Bar. */
+  activeWorkers?: TrayLiveWorkerItem[];
+  /** Reference clock for elapsed durations (defaults to Date.now()). */
+  nowMs?: number;
   /** Total open Peer Critic / consensus concerns across running tasks (optional). */
   openConsensusConcernsCount?: number;
   poolProviders?: TrayPoolProviderSummary[];
@@ -89,6 +106,7 @@ export interface TrayStatusInput {
 
 export type TrayMenuAction =
   | { type: "open-workbench"; hash?: string }
+  | { type: "open-popout"; hash: string; title?: string }
   | { type: "open-quick-ask" }
   | {
       type: "approve-gate";
@@ -145,6 +163,29 @@ const SIMPLE_REJECT_PATTERN =
   /^(reject|rejected|decline|declined|deny|denied|no|cancel|cancelled|hold|stop|abort|驳回|拒绝|不同意|取消|中止|暂缓)\b/i;
 
 const MAX_TRAY_RUNNING_TASKS = 8;
+const MAX_TRAY_LIVE_WORKERS = 6;
+
+function formatElapsedShort(startedAtIso: string | null | undefined, nowMs: number): string {
+  if (!startedAtIso) return "";
+  const parsed = Date.parse(startedAtIso);
+  if (!Number.isFinite(parsed)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  return `${Math.floor(min / 60)}h`;
+}
+
+function workerHashForTray(worker: TrayLiveWorkerItem): string {
+  if (worker.taskId) {
+    return `#work/task/${encodeURIComponent(worker.taskId)}/agent/${encodeURIComponent(`live-${worker.dispatchId}`)}`;
+  }
+  const bot = encodeURIComponent(worker.managerId || "manager");
+  if (worker.chatSessionId) {
+    return `#work/manager/${bot}/${encodeURIComponent(worker.chatSessionId)}`;
+  }
+  return `#work/manager/${bot}`;
+}
 
 function truncateLabel(text: string, maxLength: number): string {
   const compact = text.replace(/\s+/g, " ").trim();
@@ -392,6 +433,59 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
         : tx("待确认门禁: 不可用", "Pending Gates: unavailable"),
       enabled: false,
     });
+  }
+
+  // Active Live Workers micro-status section (if any active workers reported by Fleet Pulse)
+  const liveWorkers =
+    input.reachable && Array.isArray(input.activeWorkers)
+      ? input.activeWorkers.slice(0, MAX_TRAY_LIVE_WORKERS)
+      : [];
+  if (liveWorkers.length > 0) {
+    const nowMs = typeof input.nowMs === "number" ? input.nowMs : Date.now();
+    const workingWorkersCount = liveWorkers.filter(
+      (w) => w.state === "working" || w.state === "starting",
+    ).length;
+    items.push({ type: "separator" });
+    items.push({
+      label: tx(
+        `实时 Agent (${workingWorkersCount}/${input.activeWorkers!.length})`,
+        `Live Agents (${workingWorkersCount}/${input.activeWorkers!.length})`,
+      ),
+      enabled: false,
+    });
+    for (const worker of liveWorkers) {
+      const workerHash = workerHashForTray(worker);
+      const isWorking = worker.state === "working" || worker.state === "starting";
+      const elapsed = isWorking ? formatElapsedShort(worker.currentActivityStartedAt, nowMs) : "";
+      const activityText = worker.currentActivity?.trim()
+        ? worker.currentActivity.trim()
+        : isWorking
+          ? tx("执行中", "working")
+          : tx("待命", "idle");
+      const elapsedPart = elapsed ? ` (${elapsed})` : "";
+      const botLabel = worker.botName?.trim() || worker.managerId;
+      const lineLabel = truncateLabel(
+        `⚡ ${botLabel} › ${worker.seatKey}: ${activityText}${elapsedPart}`,
+        64,
+      );
+      items.push({
+        label: lineLabel,
+        submenu: [
+          {
+            label: tx("打开工作区", "Open Workspace"),
+            action: { type: "open-workbench", hash: workerHash },
+          },
+          {
+            label: tx("独立窗口", "Open Popout Window"),
+            action: {
+              type: "open-popout",
+              hash: workerHash,
+              title: `${botLabel} › ${worker.seatKey}`,
+            },
+          },
+        ],
+      });
+    }
   }
 
   // Active Running Tasks submenu (up to 8 tasks) or flat count indicator when empty

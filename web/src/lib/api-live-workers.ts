@@ -69,6 +69,9 @@ export interface LiveWorkerSummary {
   dispatch_kind?: "task" | "direct_chat" | "session";
   chat_session_id?: string | null;
   memory_version_used?: number | null;
+  current_activity?: string | null;
+  current_activity_kind?: "tool" | "thinking" | "assistant" | "room" | "idle" | null;
+  current_activity_started_at?: string | null;
 }
 
 export interface LiveWorkerDetail extends LiveWorkerSummary {
@@ -376,4 +379,92 @@ export async function setLiveWorkerReview(
       { signal },
     ),
   );
+}
+
+export type LiveWorkerActivityKind = "tool" | "thinking" | "assistant" | "room" | "idle" | null;
+
+export interface FleetPulseSummary {
+  working_sessions: number;
+  active_workers: number;
+  needs_you_sessions: number;
+  waiting_gates: number;
+}
+
+export interface FleetPulseSession {
+  bot_id: string;
+  bot_name: string;
+  session_key: string;
+  chat_session_id: string;
+  kind: string;
+  title: string;
+  project_id: string | null;
+  project_name: string | null;
+  runtime_state: "working" | "needs_you" | "idle";
+  status: "working" | "needs_you" | "idle" | "archived";
+  legacy_task_id: string | null;
+  task_status: string | null;
+  primary_work_dir: string | null;
+  worktree_path: string | null;
+  waiting_gates: number;
+  active_worker_count: number;
+  total_worker_count: number;
+  last_active_at: string | null;
+}
+
+export interface FleetPulseWorker {
+  dispatch_id: string;
+  task_id: string | null;
+  manager_id: string;
+  bot_name: string;
+  coordinator_session_key: string | null;
+  chat_session_id: string | null;
+  seat_key: string;
+  role_kind: LiveWorkerRoleKind;
+  role_key: string;
+  title: string;
+  state: LiveWorkerState;
+  work_dir: string;
+  worktree_mode: LiveWorkerWorktreeMode;
+  project_id: string | null;
+  parent_dispatch_id: string | null;
+  tree_depth: number;
+  current_activity: string | null;
+  current_activity_kind: LiveWorkerActivityKind;
+  current_activity_started_at: string | null;
+  updated_at: string | null;
+}
+
+export interface FleetPulseResponse {
+  server_time: string;
+  summary: FleetPulseSummary;
+  active_sessions: FleetPulseSession[];
+  active_workers: FleetPulseWorker[];
+}
+
+export async function fetchFleetPulse(
+  params: { limit?: number; bot_id?: string; project_id?: string } = {},
+  signal?: AbortSignal,
+): Promise<FleetPulseResponse | null> {
+  try {
+    const res = unwrap(
+      await callV1<FleetPulseResponse>("/api/v1/fleet/pulse", params, { signal }),
+    );
+    if (!res || typeof res !== "object" || !res.summary) return null;
+    return {
+      server_time: typeof res.server_time === "string" ? res.server_time : new Date().toISOString(),
+      summary: {
+        working_sessions: Number(res.summary.working_sessions) || 0,
+        active_workers: Number(res.summary.active_workers) || 0,
+        needs_you_sessions: Number(res.summary.needs_you_sessions) || 0,
+        waiting_gates: Number(res.summary.waiting_gates) || 0,
+      },
+      active_sessions: Array.isArray(res.active_sessions) ? res.active_sessions : [],
+      active_workers: Array.isArray(res.active_workers) ? res.active_workers : [],
+    };
+  } catch (err) {
+    if (isMissingOperation(err) || (err instanceof V1Error && err.status === 404)) {
+      return null;
+    }
+    return null;
+  }
 }

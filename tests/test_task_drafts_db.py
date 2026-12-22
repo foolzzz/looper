@@ -502,7 +502,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Session-first Bot sessions, recursive Worker session trees & Project cross-Bot work summary; no Manager tool.
         "sessions.list", "sessions.get", "sessions.create", "sessions.update",
         "sessions.tree", "sessions.send", "sessions.archive", "sessions.restore",
-        "sessions.spawn_workers", "projects.work_summary"}
+        "sessions.spawn_workers", "projects.work_summary",
+        # Real-time Multi-Agent Fleet Pulse snapshot for Web IDE & Mac App; operator-only, no Manager tool.
+        "fleet.pulse"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

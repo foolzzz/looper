@@ -12,7 +12,10 @@
         --border: rgba(255, 255, 255, 0.075);
         --fg: #e8e8ed;
         --muted: #9a9aa4;
+        --accent: #7c85e6;
         --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.11);
+        --ok-border: rgba(52, 211, 153, 0.28);
         --warn: #d4a348;
         --warn-bg: rgba(212, 163, 72, 0.08);
         --warn-border: rgba(212, 163, 72, 0.2);
@@ -25,7 +28,10 @@
         --border: rgba(28, 28, 32, 0.075);
         --fg: #222226;
         --muted: #6c6c75;
+        --accent: #4f58c8;
         --ok: #16a34a;
+        --ok-bg: rgba(22, 163, 74, 0.1);
+        --ok-border: rgba(22, 163, 74, 0.25);
         --warn: #a16207;
         --warn-bg: rgba(161, 98, 7, 0.08);
         --warn-border: rgba(161, 98, 7, 0.18);
@@ -63,6 +69,14 @@
         -webkit-app-region: no-drag;
         min-width: 0;
       }
+      .group.fleet-center {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .group.right-controls {
+        flex-shrink: 0;
+      }
       button {
         height: 24px;
         border-radius: 7px;
@@ -83,6 +97,13 @@
         background: var(--btn-hover);
         border-color: var(--border);
       }
+      button:focus-visible {
+        outline: 1.5px solid var(--accent);
+        outline-offset: 1px;
+      }
+      #btn-server {
+        flex-shrink: 0;
+      }
       .dot {
         width: 7px;
         height: 7px;
@@ -92,6 +113,16 @@
       }
       .dot.ok { background: var(--ok); }
       .dot.err { background: var(--err); }
+      @keyframes pulseDot {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.45; }
+      }
+      .dot.pulse {
+        animation: pulseDot 1.6s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dot.pulse { animation: none; }
+      }
       .pill {
         height: 22px;
         padding: 0 8px;
@@ -103,11 +134,77 @@
         gap: 4px;
         font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
         font-size: 11px;
+        flex-shrink: 0;
       }
       .pill.attention {
         color: var(--warn);
         border: 1px solid var(--warn-border);
         background: var(--warn-bg);
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      @media (max-width: 1260px) {
+        #pill-quota {
+          display: none !important;
+        }
+      }
+      .fleet-strip {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex: 0 1 auto;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .fleet-capsule {
+        height: 22px;
+        max-width: 210px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--fg);
+        font-size: 11px;
+        font-weight: 500;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        overflow: hidden;
+        flex-shrink: 1;
+      }
+      .fleet-capsule.working {
+        border-color: var(--ok-border);
+        background: var(--ok-bg);
+      }
+      .fleet-capsule-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .fleet-capsule-age {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 10px;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .fleet-popover-btn {
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .fleet-popover-btn.active {
+        color: var(--ok);
+        border-color: var(--ok-border);
+        background: var(--ok-bg);
+      }
+      .btn-icon {
+        width: 24px;
+        padding: 0;
+        justify-content: center;
+        flex-shrink: 0;
       }
       .kbd {
         color: var(--muted);
@@ -156,7 +253,7 @@
         color: var(--warn);
       }
       .title-text {
-        max-width: 190px;
+        max-width: 140px;
         overflow: hidden;
         text-overflow: ellipsis;
       }
@@ -164,33 +261,45 @@
   </head>
   <body>
     <div class="bar">
-      <div class="group">
-        <button id="btn-server" title="Switch Looper server">
-          <span id="status-dot" class="dot"></span>
+      <div class="group fleet-center">
+        <button id="btn-server" aria-haspopup="menu" title="Switch Looper server">
+          <span id="status-dot" class="dot" aria-hidden="true"></span>
           <span id="server-name" class="title-text">Local Looper</span>
-          <span style="color: var(--muted)">▾</span>
+          <span style="color: var(--muted)" aria-hidden="true">▾</span>
         </button>
+        <button id="pill-attention" class="pill attention" style="display:none" title="Open Pending Gates"></button>
+        <button id="btn-fleet-menu" class="fleet-popover-btn" aria-haspopup="menu" style="display:none" title="Live Fleet & Active Sessions">
+          <span id="fleet-menu-label">⚡ 0</span>
+          <span style="opacity:0.7" aria-hidden="true">▾</span>
+        </button>
+        <button id="btn-new-workspace" class="btn-icon" title="New Workspace Session" aria-label="New Workspace Session">+</button>
+        <div id="fleet-strip" class="fleet-strip" aria-label="Live Multi-Agent Fleet"></div>
         <span id="pill-running" class="pill" style="display:none"></span>
-        <span id="pill-attention" class="pill attention" style="display:none"></span>
         <span id="pill-quota" class="pill" style="display:none"></span>
       </div>
-      <div class="group">
+      <div class="group right-controls">
         <div id="quick-ask-group" class="split-group">
           <button id="btn-quick-ask" class="split-main" title="Quick Ask Manager (Option+Space)">
             <span id="quick-ask-label">Quick Ask</span>
             <span id="quick-ask-kbd" class="kbd">⌥Space</span>
           </button>
-          <button id="btn-quick-ask-shortcut" class="split-trigger" title="Customize Global Shortcut" aria-label="Customize Global Shortcut">▾</button>
+          <button id="btn-quick-ask-shortcut" class="split-trigger" title="Customize Global Shortcut" aria-label="Customize Global Shortcut">
+            <span aria-hidden="true">▾</span>
+          </button>
         </div>
         <button id="btn-pair" title="Add or Pair Remote Looper Server">+ Server</button>
-        <button id="btn-reload" title="Reload Workbench">↻</button>
-        <button id="btn-service" title="Service & Diagnostics">⋯</button>
+        <button id="btn-reload" title="Reload Workbench" aria-label="Reload Workbench">↻</button>
+        <button id="btn-service" aria-haspopup="menu" title="Service & Diagnostics" aria-label="Service & Diagnostics">⋯</button>
       </div>
     </div>
     <script>
       const api = window.looperShell;
       const dotEl = document.getElementById("status-dot");
       const nameEl = document.getElementById("server-name");
+      const fleetStripEl = document.getElementById("fleet-strip");
+      const btnFleetMenu = document.getElementById("btn-fleet-menu");
+      const fleetMenuLabelEl = document.getElementById("fleet-menu-label");
+      const btnNewWorkspace = document.getElementById("btn-new-workspace");
       const runningEl = document.getElementById("pill-running");
       const attentionEl = document.getElementById("pill-attention");
       const quotaEl = document.getElementById("pill-quota");
@@ -206,10 +315,125 @@
 
       let currentIsZh = false;
       let latestShortcuts = null;
+      let latestFleetPulse = null;
+      let latestState = null;
+      let elapsedTimer = null;
+      let creatingWorkspace = false;
 
       function localizeServerName(rawName, isZh) {
         if (isZh && rawName === "Local Looper") return "本地服务";
         return rawName;
+      }
+
+      function formatElapsed(iso) {
+        if (!iso) return "";
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return "";
+        const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+        if (sec < 60) return `${sec}s`;
+        const min = Math.floor(sec / 60);
+        if (min < 60) return `${min}m`;
+        return `${Math.floor(min / 60)}h`;
+      }
+
+      function workerRouteHash(worker) {
+        if (worker.taskId) {
+          return `#work/task/${encodeURIComponent(worker.taskId)}/agent/${encodeURIComponent("live-" + worker.dispatchId)}`;
+        }
+        const bot = encodeURIComponent(worker.managerId || "manager");
+        if (worker.chatSessionId) {
+          return `#work/manager/${bot}/${encodeURIComponent(worker.chatSessionId)}`;
+        }
+        return `#work/manager/${bot}`;
+      }
+
+      function ensureElapsedTicker(active) {
+        if (active && !elapsedTimer) {
+          elapsedTimer = setInterval(() => renderFleetStrip(), 1000);
+        } else if (!active && elapsedTimer) {
+          clearInterval(elapsedTimer);
+          elapsedTimer = null;
+        }
+      }
+
+      function renderFleetStrip() {
+        fleetStripEl.textContent = "";
+        const isZh = currentIsZh;
+        fleetStripEl.setAttribute("aria-label", isZh ? "多 Agent 实时脉搏" : "Live Multi-Agent Fleet");
+        const pulse = latestFleetPulse;
+        const reachable = Boolean(latestState?.summary?.reachable ?? pulse?.reachable);
+        if (!reachable || !pulse) {
+          btnFleetMenu.style.display = "none";
+          ensureElapsedTicker(false);
+          return;
+        }
+
+        const workers = Array.isArray(pulse.activeWorkers) ? pulse.activeWorkers : [];
+        const sessions = Array.isArray(pulse.activeSessions) ? pulse.activeSessions : [];
+        const workingWorkers = workers.filter((w) => w.state === "working" || w.state === "starting");
+        const hasTimed = workingWorkers.some((w) => Boolean(w.currentActivityStartedAt));
+        ensureElapsedTicker(hasTimed);
+
+        // Adapt inline capsule count to available window width so high-priority pills never clip.
+        const maxCapsules = window.innerWidth >= 1320 ? 2 : window.innerWidth >= 960 ? 1 : 0;
+        const shown = workers.slice(0, maxCapsules);
+
+        for (const worker of shown) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          const isWorking = worker.state === "working" || worker.state === "starting";
+          btn.className = "fleet-capsule" + (isWorking ? " working" : "");
+          const act = worker.currentActivity || (isWorking ? (isZh ? "执行中" : "working") : (isZh ? "待命" : "idle"));
+          const age = isWorking ? formatElapsed(worker.currentActivityStartedAt) : "";
+          const botName = worker.botName || worker.managerId;
+          btn.title = isZh
+            ? `${botName} › ${worker.seatKey}: ${act}（点击打开 · Shift+点击独立窗口）`
+            : `${botName} › ${worker.seatKey}: ${act} (Click to open · Shift+Click for Popout)`;
+
+          const dot = document.createElement("span");
+          dot.className = "dot " + (isWorking ? "ok pulse" : "");
+          dot.setAttribute("aria-hidden", "true");
+          btn.appendChild(dot);
+
+          const textSpan = document.createElement("span");
+          textSpan.className = "fleet-capsule-text";
+          textSpan.textContent = `${botName} › ${worker.seatKey}: ${act}`;
+          btn.appendChild(textSpan);
+
+          if (age) {
+            const ageSpan = document.createElement("span");
+            ageSpan.className = "fleet-capsule-age";
+            ageSpan.textContent = age;
+            btn.appendChild(ageSpan);
+          }
+
+          btn.addEventListener("click", (e) => {
+            const hash = workerRouteHash(worker);
+            void api.openWorkspaceHash(hash, {
+              popout: Boolean(e.shiftKey),
+              title: `${botName} › ${worker.seatKey}`,
+            });
+          });
+          fleetStripEl.appendChild(btn);
+        }
+
+        if (workers.length > 0 || sessions.length > 0) {
+          btnFleetMenu.style.display = "inline-flex";
+          btnFleetMenu.className = "fleet-popover-btn" + (workingWorkers.length > 0 ? " active" : "");
+          fleetMenuLabelEl.textContent =
+            workers.length > 0
+              ? `⚡ ${workingWorkers.length}/${workers.length}`
+              : (isZh ? `会话 ${sessions.length}` : `Sessions ${sessions.length}`);
+          btnFleetMenu.title = isZh
+            ? "展开多 Agent 实时状态（支持打开主窗或独立窗口）"
+            : "Expand Live Fleet & Active Sessions (Open or Popout)";
+          btnFleetMenu.setAttribute("aria-label", btnFleetMenu.title);
+          if (workers.length > 0) {
+            runningEl.style.display = "none";
+          }
+        } else {
+          btnFleetMenu.style.display = "none";
+        }
       }
 
       function renderShortcuts() {
@@ -224,6 +448,7 @@
           btnQuickAsk.title = isZh ? "快速提问管家 (Option+Space)" : "Quick Ask Manager (Option+Space)";
           btnQuickAskShortcut.className = "split-trigger";
           btnQuickAskShortcut.title = isZh ? "自定义全局快捷键" : "Customize Global Shortcut";
+          btnQuickAskShortcut.setAttribute("aria-label", btnQuickAskShortcut.title);
           return;
         }
 
@@ -238,6 +463,7 @@
           btnQuickAskShortcut.title = isZh
             ? "全局快捷键已禁用 · 点击配置"
             : "Global shortcut disabled · Click to configure";
+          btnQuickAskShortcut.setAttribute("aria-label", btnQuickAskShortcut.title);
           return;
         }
 
@@ -253,6 +479,7 @@
           btnQuickAskShortcut.title = isZh
             ? `快捷键 ${label} 冲突 · 点击修改`
             : `Shortcut ${label} conflict · Click to change`;
+          btnQuickAskShortcut.setAttribute("aria-label", btnQuickAskShortcut.title);
           return;
         }
 
@@ -265,6 +492,7 @@
         btnQuickAskShortcut.title = isZh
           ? `自定义全局快捷键（当前：${label}）`
           : `Customize Global Shortcut (Current: ${label})`;
+        btnQuickAskShortcut.setAttribute("aria-label", btnQuickAskShortcut.title);
       }
 
       function openShortcutsFromGroup() {
@@ -274,6 +502,7 @@
 
       function render(state) {
         if (!state) return;
+        latestState = state;
         const isZh = state.locale === "zh";
         currentIsZh = isZh;
         if (state.shortcuts) {
@@ -285,18 +514,23 @@
         }
 
         btnServer.title = isZh ? "切换 Looper 服务器" : "Switch Looper server";
+        btnNewWorkspace.title = isZh ? "新建工作区会话" : "New Workspace Session";
+        btnNewWorkspace.setAttribute("aria-label", btnNewWorkspace.title);
         renderShortcuts();
         btnPair.textContent = isZh ? "+ 服务器" : "+ Server";
         btnPair.title = isZh ? "添加或配对远程 Looper 服务器" : "Add or Pair Remote Looper Server";
         btnReload.title = isZh ? "重新加载工作台" : "Reload Workbench";
+        btnReload.setAttribute("aria-label", btnReload.title);
         btnService.title = isZh ? "服务与诊断" : "Service & Diagnostics";
+        btnService.setAttribute("aria-label", btnService.title);
 
         const rawName = state.activeServer.name || state.activeServer.url;
         nameEl.textContent = localizeServerName(rawName, isZh);
         dotEl.className = "dot " + (state.summary.reachable ? "ok" : "err");
 
         if (state.summary.reachable) {
-          if (state.summary.runningTasks > 0) {
+          const hasLiveWorkers = Boolean(latestFleetPulse?.activeWorkers?.length);
+          if (state.summary.runningTasks > 0 && !hasLiveWorkers) {
             runningEl.style.display = "inline-flex";
             runningEl.textContent = isZh
               ? `运行中 ${state.summary.runningTasks}`
@@ -308,13 +542,14 @@
           if (waitingGates > 0) {
             attentionEl.style.display = "inline-flex";
             attentionEl.textContent = isZh
-              ? `${waitingGates} 个待确认门禁`
+              ? `${waitingGates} 门禁`
               : waitingGates === 1
                 ? "1 Gate"
                 : `${waitingGates} Gates`;
             attentionEl.title = isZh
-              ? `${waitingGates} 个待确认门禁`
-              : `${waitingGates} waiting user gate${waitingGates === 1 ? "" : "s"}`;
+              ? `${waitingGates} 个待确认门禁（点击查看）`
+              : `${waitingGates} waiting user gate${waitingGates === 1 ? "" : "s"} (click to view)`;
+            attentionEl.setAttribute("aria-label", attentionEl.title);
           } else {
             attentionEl.style.display = "none";
           }
@@ -332,11 +567,28 @@
           attentionEl.style.display = "none";
           quotaEl.style.display = "none";
         }
+        renderFleetStrip();
       }
 
       btnServer.addEventListener("click", (e) => {
         const rect = e.currentTarget.getBoundingClientRect();
         api.openServerMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
+      });
+      btnFleetMenu.addEventListener("click", (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        api.openFleetMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
+      });
+      btnNewWorkspace.addEventListener("click", () => {
+        if (creatingWorkspace) return;
+        creatingWorkspace = true;
+        btnNewWorkspace.disabled = true;
+        void api.createWorkspaceSession("manager").finally(() => {
+          creatingWorkspace = false;
+          btnNewWorkspace.disabled = false;
+        });
+      });
+      attentionEl.addEventListener("click", () => {
+        void api.openWorkspaceHash("#gates");
       });
       btnService.addEventListener("click", (e) => {
         const rect = e.currentTarget.getBoundingClientRect();
@@ -350,8 +602,15 @@
       });
       btnQuickAskShortcut.addEventListener("click", () => openShortcutsFromGroup());
       btnReload.addEventListener("click", () => api.reloadWorkspace());
+      window.addEventListener("resize", () => renderFleetStrip());
 
       api.getState().then(render).catch(() => {});
+      api.getFleetPulse().then((pulse) => {
+        if (pulse) {
+          latestFleetPulse = pulse;
+          renderFleetStrip();
+        }
+      }).catch(() => {});
       api.getShortcuts().then((s) => {
         if (s) {
           latestShortcuts = s;
@@ -359,6 +618,10 @@
         }
       }).catch(() => {});
       api.onStateChanged(render);
+      api.onFleetPulse((pulse) => {
+        latestFleetPulse = pulse;
+        renderFleetStrip();
+      });
       api.onShortcutsChanged((s) => {
         latestShortcuts = s;
         renderShortcuts();

@@ -43,6 +43,8 @@ import {
   type WorkSplitInspectorTab,
 } from "@/components/work-split-pane";
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import { WorkIdeTabBar } from "@/components/work-ide-tab-bar";
+import { WorkFleetPulseBar } from "@/components/work-fleet-pulse-bar";
 import { WorkChatFindBar, WorkShortcutsHelpDialog } from "@/components/work-chat-find-bar";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
@@ -60,7 +62,8 @@ import { WorkControls, type WorkControlResult } from "@/components/work-controls
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
 import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
-import { listLiveWorkers, stopLiveWorker, type LiveWorkerConsensus, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
+import { listLiveWorkers, readLiveWorker, stopLiveWorker, type FleetPulseResponse, type FleetPulseWorker, type LiveWorkerConsensus, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
+import { useWorkspaceTabsStore, visiblePaneCapacity, type WorkspaceTabItem, type WorkspaceTabRuntimeState } from "@/lib/workspace-tabs-store";
 import { createBotSession } from "@/lib/api-sessions";
 import { startRealtimeTopic } from "@/lib/polling";
 import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
@@ -294,6 +297,167 @@ function ColumnHandle({ label, edge, value, min, max, onChange }: {
       }}
       className="w-1.5 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/25 focus-visible:bg-primary/35 focus-visible:outline-none"
     />
+  );
+}
+
+function WorkSecondaryPane({
+  tab,
+  globalMode,
+  onFocusTab,
+  onCloseTab,
+}: {
+  tab: WorkspaceTabItem;
+  globalMode: "task" | "planner" | null;
+  onFocusTab: (tab: WorkspaceTabItem) => void;
+  onCloseTab: (tabId: string) => void;
+}) {
+  const { tx } = useWorkLocale();
+  const parsed = workSelection(tab.sub) ?? { kind: "manager" as const };
+  const secTaskId = parsed.kind === "task" ? parsed.taskId : "";
+  const secAgentId = parsed.kind === "task" ? parsed.agentId : undefined;
+  const secLiveDispatchId =
+    secAgentId && secAgentId.startsWith("live-") && secAgentId.length > "live-".length
+      ? secAgentId.slice("live-".length)
+      : null;
+
+  const [secTask, setSecTask] = useState<TaskDetail | null>(null);
+  const [secWorker, setSecWorker] = useState<LiveWorkerSummary | null>(null);
+  const [secLoading, setSecLoading] = useState(false);
+  const [secError, setSecError] = useState<string | null>(null);
+  const [secRetry, setSecRetry] = useState(0);
+
+  useEffect(() => {
+    if (!secTaskId) {
+      setSecTask(null);
+      setSecWorker(null);
+      setSecError(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    let alive = true;
+    setSecLoading(true);
+    setSecError(null);
+    Promise.allSettled([
+      fetchTaskDetail(secTaskId, ctrl.signal),
+      secLiveDispatchId
+        ? readLiveWorker(secLiveDispatchId, { limit: 30, signal: ctrl.signal })
+            .then((r) => r?.worker ?? null)
+        : Promise.resolve(null),
+    ])
+      .then(([taskRes, workerRes]) => {
+        if (!alive || ctrl.signal.aborted) return;
+        const resolvedTask = taskRes.status === "fulfilled" ? taskRes.value : null;
+        const resolvedWorker = workerRes.status === "fulfilled" ? workerRes.value : null;
+        setSecTask(resolvedTask);
+        setSecWorker(resolvedWorker);
+        if (secLiveDispatchId && workerRes.status === "rejected") {
+          setSecError(errorText(workerRes.reason));
+        } else if (!resolvedTask && taskRes.status === "rejected") {
+          setSecError(errorText(taskRes.reason));
+        }
+      })
+      .finally(() => {
+        if (alive && !ctrl.signal.aborted) setSecLoading(false);
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [secTaskId, secLiveDispatchId, secRetry]);
+
+  return (
+    <section
+      data-work-ide-pane={tab.id}
+      aria-label={tab.title}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-2.5 py-0.5 pointer-coarse:min-h-12">
+        <button
+          type="button"
+          onClick={() => onFocusTab(tab)}
+          title={tx("聚焦到主窗格", "Focus in primary pane")}
+          className="flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              "h-1.5 w-1.5 shrink-0 rounded-full",
+              tab.runtimeState === "working"
+                ? "bg-success motion-safe:animate-pulse"
+                : tab.runtimeState === "needs_you"
+                  ? "bg-warning"
+                  : "bg-muted-foreground/45",
+            )}
+          />
+          <span className="truncate">{tab.title}</span>
+        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-ide-pane-focus={tab.id}
+            onClick={() => onFocusTab(tab)}
+            className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11"
+          >
+            {tx("主窗", "Focus")}
+          </button>
+          <button
+            type="button"
+            data-ide-pane-close={tab.id}
+            aria-label={tx(`关闭标签 ${tab.title}`, `Close tab ${tab.title}`)}
+            title={tx("关闭标签", "Close tab")}
+            onClick={() => onCloseTab(tab.id)}
+            className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {parsed.kind === "manager" ? (
+          <ManagerWorkConversation
+            managerId={parsed.managerId || "manager"}
+            sessionId={parsed.sessionId}
+          />
+        ) : parsed.kind === "task" && secLiveDispatchId && secWorker ? (
+          <LiveWorkerPanel
+            taskId={secTaskId}
+            worker={secWorker}
+            projectId={secTask?.project_id ?? tab.projectId ?? null}
+            onWorkerUpdated={setSecWorker}
+          />
+        ) : parsed.kind === "task" && secTask ? (
+          secTask.coordinator_mode === "employee" || globalMode === "task" ? (
+            <TaskWorkConversation taskId={secTaskId} detail={secTask} task={secTask} />
+          ) : (
+            <PlannerWorkConversation taskId={secTaskId} detail={secTask} task={secTask} />
+          )
+        ) : secLoading ? (
+          <div className="flex flex-1 items-center justify-center p-4 text-xs text-muted-foreground">
+            {tx("正在加载窗格…", "Loading pane…")}
+          </div>
+        ) : secError ? (
+          <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center text-xs text-destructive">
+            <span className="max-w-sm [overflow-wrap:anywhere]">{secError}</span>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setSecRetry((n) => n + 1)}>
+                {tx("重试", "Retry")}
+              </Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => onFocusTab(tab)}>
+                {tx("在主窗格打开", "Open in primary pane")}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">{tab.title}</span>
+            <span>{tx("此视图仅支持在主窗格完整显示", "This view opens in the primary pane")}</span>
+            <Button type="button" variant="outline" size="sm" onClick={() => onFocusTab(tab)}>
+              {tx("在主窗格打开", "Open in primary pane")}
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -1072,13 +1236,39 @@ function WorkPageContent({
   }, [switcher, topDrawer]);
 
   const showAttention = selection.kind === "manager" && !attentionCollapsed;
+  const workspaceTabs = useWorkspaceTabsStore();
   const taskTerminalCwd =
     (selected?.task_workspace?.worktree?.state === "active" ? selected.task_workspace.worktree.path : "")
     || selected?.task_workspace?.workspace_dir
     || selected?.work_dir
     || "";
+  const activeSelectedLiveWorker = selectedLiveWorkerId
+    ? liveWorkers.find((w) => w.dispatch_id === selectedLiveWorkerId) ?? null
+    : null;
+  const activeWorkspaceTabId = selection.kind === "manager"
+    ? workManagerSub(activeManagerId, selection.sessionId)
+    : selection.kind === "task"
+      ? (activeSelectedLiveWorker
+        ? workTaskSub(taskId, `live-${activeSelectedLiveWorker.dispatch_id}`)
+        : workTaskSub(taskId, selectedTaskAgentId))
+      : selection.kind === "project"
+        ? `project/${selection.projectSub}`
+        : selection.kind === "specialist"
+          ? workSpecialistSub(selection.specialistId, selection.projectId)
+          : selection.kind === "view"
+            ? workViewSub(selection.page, selection.sub, selection.query)
+            : "manager";
+  const activeTabItem = workspaceTabs.tabs.find((t) => t.id === activeWorkspaceTabId) ?? null;
+  const effectiveTerminalCwd =
+    activeSelectedLiveWorker?.work_dir
+    || taskTerminalCwd
+    || activeTabItem?.workDir
+    || (selection.kind === "project"
+      ? projects?.find((p) => p.project_id === selection.projectId)?.work_dir ?? ""
+      : "")
+    || "";
   useEffect(() => {
-    if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) {
+    if (!hasDesktopTerminal || !taskId || !effectiveTerminalCwd) {
       setTaskResumeCommand(null);
       return;
     }
@@ -1106,10 +1296,10 @@ function WorkPageContent({
       if (alive) setTaskResumeCommand(null);
     });
     return () => { alive = false; };
-  }, [hasDesktopTerminal, taskId, taskTerminalCwd, selectedTaskAgentId, selected?.status]);
+  }, [hasDesktopTerminal, taskId, effectiveTerminalCwd, selectedTaskAgentId, selected?.status]);
 
   useEffect(() => {
-    if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) return;
+    if (!hasDesktopTerminal || !effectiveTerminalCwd) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.key.toLowerCase() !== "j") return;
       event.preventDefault();
@@ -1117,7 +1307,7 @@ function WorkPageContent({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hasDesktopTerminal, taskId, taskTerminalCwd]);
+  }, [hasDesktopTerminal, effectiveTerminalCwd]);
   const collapseLeft = useCallback((collapsed: boolean) => {
     setLeftCollapsed(collapsed);
     workStorage.setLeftCollapsed(collapsed);
@@ -1538,6 +1728,171 @@ function WorkPageContent({
     return index === visible.length - 1 ? 50 : 40;
   };
   const heading = selected ? taskTitle(selected.title, selected.created_at, selected.task_id, locale) : "";
+  const activeTabTitle = selection.kind === "manager"
+    ? (currentSessionMeta?.title || activeManagerLabel)
+    : selection.kind === "task"
+      ? (selectedLiveWorker
+        ? `${heading || taskId} › ${selectedLiveWorker.seat_key}`
+        : (heading || taskId))
+      : selection.kind === "project"
+        ? (projects?.find((p) => p.project_id === selection.projectId)?.name ?? selection.projectId)
+        : selection.kind === "specialist"
+          ? selection.specialistId
+          : selection.kind === "view"
+            ? tx(EMBEDDED_VIEW_LABELS[selection.page].zh, EMBEDDED_VIEW_LABELS[selection.page].en)
+            : activeManagerLabel;
+  const activeTabRuntimeState: WorkspaceTabRuntimeState = selection.kind === "task"
+    ? (selected?.gates?.some((g) => g.state === "open" || g.state === "discussing")
+      ? "needs_you"
+      : (selectedLiveWorker?.state === "working"
+        || selectedLiveWorker?.state === "starting"
+        || (selected && isActiveTask(selected)))
+        ? "working"
+        : "idle")
+    : "idle";
+
+  const { openTab: openIdeTab, closeTab: closeIdeTab, syncFleet: syncIdeFleet } = workspaceTabs;
+  useEffect(() => {
+    if (!activeWorkspaceTabId) return;
+    openIdeTab(
+      {
+        id: activeWorkspaceTabId,
+        sub: activeWorkspaceTabId,
+        title: activeTabTitle,
+        botId: selection.kind === "manager" ? activeManagerId : (selected?.manager_id ?? null),
+        botName: selection.kind === "manager" ? activeManagerLabel : taskCoordinatorLabel,
+        projectId: selection.kind === "project" ? selection.projectId : (selected?.project_id ?? null),
+        workDir: effectiveTerminalCwd || null,
+        runtimeState: activeTabRuntimeState,
+      },
+      { focus: true },
+    );
+  }, [
+    openIdeTab,
+    activeWorkspaceTabId,
+    activeTabTitle,
+    selection.kind,
+    activeManagerId,
+    activeManagerLabel,
+    selected?.manager_id,
+    selected?.project_id,
+    selection.kind === "project" ? selection.projectId : "",
+    taskCoordinatorLabel,
+    effectiveTerminalCwd,
+    activeTabRuntimeState,
+  ]);
+
+  const handleSelectIdeTab = useCallback(
+    (tab: WorkspaceTabItem, options?: { openInSidePane?: boolean }) => {
+      if (options?.openInSidePane) {
+        openIdeTab(tab, { openInSidePane: true, focus: false });
+        return;
+      }
+      openIdeTab(tab, { focus: true });
+      if (tab.sub !== activeWorkspaceTabId) {
+        onNavigate(tab.sub);
+      }
+    },
+    [openIdeTab, activeWorkspaceTabId, onNavigate],
+  );
+
+  const handleCloseIdeTab = useCallback(
+    (tabId: string) => {
+      const remaining = workspaceTabs.tabs.filter((t) => t.id !== tabId);
+      closeIdeTab(tabId);
+      if (tabId === activeWorkspaceTabId) {
+        const nextTab = [...remaining].sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)[0];
+        if (nextTab) {
+          onNavigate(nextTab.sub);
+        } else {
+          openManager("manager");
+        }
+      }
+    },
+    [workspaceTabs.tabs, closeIdeTab, activeWorkspaceTabId, onNavigate, openManager],
+  );
+
+  const handleSelectFleetWorker = useCallback(
+    (worker: FleetPulseWorker, options: { openInSidePane: boolean }) => {
+      const targetSub = worker.task_id
+        ? workTaskSub(worker.task_id, `live-${worker.dispatch_id}`)
+        : workManagerSub(worker.manager_id, worker.chat_session_id || undefined);
+      const tabPayload = {
+        id: targetSub,
+        sub: targetSub,
+        title: `${worker.bot_name || worker.manager_id} › ${worker.seat_key}`,
+        botId: worker.manager_id,
+        botName: worker.bot_name || worker.manager_id,
+        projectId: worker.project_id ?? null,
+        workDir: worker.work_dir || null,
+        runtimeState: (worker.state === "working" || worker.state === "starting"
+          ? "working"
+          : "idle") as WorkspaceTabRuntimeState,
+      };
+      if (options.openInSidePane) {
+        openIdeTab(tabPayload, { openInSidePane: true, focus: false });
+        return;
+      }
+      openIdeTab(tabPayload, { focus: true });
+      onNavigate(targetSub);
+    },
+    [openIdeTab, onNavigate],
+  );
+
+  const handleFleetSnapshot = useCallback(
+    (snap: FleetPulseResponse) => {
+      const runtimeMap = new Map<string, WorkspaceTabRuntimeState>();
+      for (const s of snap.active_sessions) {
+        if (s.legacy_task_id) {
+          runtimeMap.set(workTaskSub(s.legacy_task_id), s.runtime_state);
+        }
+        if (s.chat_session_id) {
+          runtimeMap.set(workManagerSub(s.bot_id, s.chat_session_id), s.runtime_state);
+        }
+      }
+      for (const w of snap.active_workers) {
+        const state: WorkspaceTabRuntimeState =
+          w.state === "working" || w.state === "starting" ? "working" : "idle";
+        if (w.task_id) {
+          runtimeMap.set(workTaskSub(w.task_id, `live-${w.dispatch_id}`), state);
+        }
+      }
+      syncIdeFleet(runtimeMap);
+    },
+    [syncIdeFleet],
+  );
+
+  const isDesktopMainWindow =
+    typeof window !== "undefined"
+    && Boolean(window.looperDesktop)
+    && !window.location.hash.includes("popout=1")
+    && window.opener == null;
+
+  const secondaryIdePanes =
+    !isFull && viewportPx >= 1024 && workspaceTabs.layout !== "single"
+      ? workspaceTabs.visibleTabs
+          .filter((t) => t.id !== activeWorkspaceTabId)
+          .slice(0, Math.max(0, visiblePaneCapacity(workspaceTabs.layout) - 1))
+      : [];
+
+  useEffect(() => {
+    if (isFull) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || event.defaultPrevented || event.isComposing || event.keyCode === 229 || isEditableOrTerminal(event.target)) return;
+      if (
+        event.altKey
+        && !event.metaKey
+        && !event.ctrlKey
+        && !event.shiftKey
+        && (event.code === "KeyT" || event.key.toLowerCase() === "t")
+      ) {
+        event.preventDefault();
+        void handleCreateHeaderSession();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isFull, handleCreateHeaderSession]);
   const listButton = !isFull ? (
     !listInFlow ? (
       <button
@@ -1896,6 +2251,28 @@ function WorkPageContent({
               : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}
         >
           <DesktopApprovalBanner />
+          {!isFull && workspaceTabs.tabs.length > 0 && (
+            <WorkIdeTabBar
+              tabs={workspaceTabs.tabs}
+              activeTabId={activeWorkspaceTabId}
+              visiblePaneIds={workspaceTabs.paneIds}
+              layout={workspaceTabs.layout}
+              activeWorkDir={effectiveTerminalCwd || null}
+              creatingTab={creatingSession}
+              onSelectTab={handleSelectIdeTab}
+              onCloseTab={handleCloseIdeTab}
+              onNewTab={() => void handleCreateHeaderSession()}
+              onChangeLayout={workspaceTabs.setLayout}
+            />
+          )}
+          {!isFull && (
+            <WorkFleetPulseBar
+              hideVisual={isDesktopMainWindow}
+              onSelectWorker={handleSelectFleetWorker}
+              onOpenGates={openGatesInWork}
+              onFleetSnapshot={handleFleetSnapshot}
+            />
+          )}
           {sessionActionError && (
             <div
               role="alert"
@@ -1913,7 +2290,10 @@ function WorkPageContent({
               </button>
             </div>
           )}
-          {selection.kind === "manager" ? (
+          {(() => {
+            const primaryWorkspaceContent = (
+              <>
+                {selection.kind === "manager" ? (
             <>
               <header aria-label={tx("当前任务", "Current work")} className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
                 {listButton}
@@ -2835,17 +3215,47 @@ function WorkPageContent({
               </div>
             </>
           )}
+              </>
+            );
+            if (secondaryIdePanes.length === 0) {
+              return primaryWorkspaceContent;
+            }
+            return (
+              <div
+                data-work-ide-grid={workspaceTabs.layout}
+                className={
+                  workspaceTabs.layout === "grid-4"
+                    ? "grid min-h-0 flex-1 grid-cols-1 auto-rows-fr gap-px overflow-hidden bg-border/70 lg:grid-cols-2"
+                    : "grid min-h-0 flex-1 grid-cols-1 auto-rows-fr divide-y divide-border/70 overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0"
+                }
+              >
+                <div
+                  data-work-ide-primary-pane=""
+                  className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background ring-1 ring-inset ring-primary/30"
+                >
+                  {primaryWorkspaceContent}
+                </div>
+                {secondaryIdePanes.map((secTab) => (
+                  <WorkSecondaryPane
+                    key={secTab.id}
+                    tab={secTab}
+                    globalMode={globalMode}
+                    onFocusTab={(tab) => handleSelectIdeTab(tab)}
+                    onCloseTab={handleCloseIdeTab}
+                  />
+                ))}
+              </div>
+            );
+          })()}
           {hasDesktopTerminal && (
             <WorkTerminalDrawer
-              cwd={taskTerminalCwd}
+              cwd={effectiveTerminalCwd}
               taskId={taskId}
               open={Boolean(
                 terminalOpen
-                && selection.kind === "task"
-                && selected
-                && !isUnstartedTask(selected.status)
-                && !awaitingTaskWorkspace(selected.status)
-                && taskTerminalCwd,
+                && effectiveTerminalCwd
+                && (selection.kind !== "task"
+                  || (selected && !isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status))),
               )}
               onClose={() => setTerminalOpen(false)}
               resumeCommand={taskResumeCommand || buildCliResumeCommand(profileSnapshot?.effective?.runtime, null)}
