@@ -57,7 +57,7 @@ How the agent system works today is described in
 - **Background employee task wakes dropped as `resident_busy`**: gave automated `SessionKind.TASK` wakes a dedicated 600 s resident-slot wait budget (`TASK_RESIDENT_WAIT_SECONDS`) while preserving the 60 s `RESIDENT_WAIT_SECONDS` refusal for interactive human chats.
 
 - Fixed `/api/v1/sessions/list`, `/api/v1/sessions/get`, and `/api/v1/sessions/create` request schemas to declare optional parameters (`required=[]`) so callers do not need to pass every filter or creation field.
-- Aligned `.github/workflows/installed-tests.yml` DSH installation pin to `@deepseek-ai/dsh@0.3.0-rc.4` to match the upgraded DSH runtime.
+- Aligned `.github/workflows/installed-tests.yml` DSH installation pin to `@deepseek-ai/dsh@0.3.0-rc.4` to match the upgraded DSH runtime, awaited root tool-registry readiness in `dsh_bootstrap.mjs` to prevent Cordis startup activation races against `tool-registry-native`, and preserved named consult system-prompt sections in `runners/dsh` for prompt-cache parity with CLI consults.
 
 ## [2.15.96] - 2026-12-21
 

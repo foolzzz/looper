@@ -127,7 +127,7 @@ const disabled = ['hmr', 'settings', 'config-editor', 'plugin-manager', 'tool-pl
 // headless-startup is disabled, so sandbox-policy must drop its headlessStartup
 // injection or it waits for that service forever (and the tools with it).
 const policyInject = { inject: [] as string[] };
-type ConsultDefaults = { text: string; tools: any[] };
+type ConsultDefaults = { sections: any[]; tools: any[] };
 let defaults: Promise<any> | undefined;
 /** Copy model-visible CLI defaults, never its executors or live services. */
 async function captureConsultDefaults(): Promise<any> {
@@ -182,11 +182,10 @@ async function captureConsultDefaults(): Promise<any> {
     await template?.fiber.dispose();
   }
 }
-export async function consultDefaults(model: string, provider: string): Promise<ConsultDefaults> {
+export async function consultDefaults(_model: string, _provider: string): Promise<ConsultDefaults> {
   try {
     const assembly = await (defaults ??= captureConsultDefaults());
-    return { text: dsh.systemPrompt.renderPrompt({ ...assembly,
-      variables: { ...assembly.variables, model, provider } }), tools: structuredClone(assembly.tools) };
+    return { sections: structuredClone(assembly.sections), tools: structuredClone(assembly.tools) };
   } catch {
     throw new RpcError(-32603, 'DSH consult defaults failed to load');
   }
