@@ -21,7 +21,8 @@ _COLUMNS = (
     "specialist_id, project_id, dispatch_kind, chat_session_id, memory_version_used, "
     "knowledge_sha256, lease_owner, active_ms, cold_start_ms, wasted_active_ms, "
     "output_tokens, cache_creation_tokens, cost_usd, wasted_turns, wasted_cost_usd, "
-    "total_fast_fix_rounds, review_rejections, first_pass_approved"
+    "total_fast_fix_rounds, review_rejections, first_pass_approved, "
+    "parent_dispatch_id, tree_depth"
 )
 
 _ACTIVE_STATES = ("starting", "working", "idle", "stopping")
@@ -274,6 +275,122 @@ async def upsert_direct_chat_dispatch(
     return _row(record)
 
 
+async def upsert_session_dispatch(
+    row: Mapping[str, Any],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any]:
+    """Insert or update a Bot-session-owned live worker dispatch (``dispatch_kind = 'session'``)."""
+    conn = pool or get_pool()
+    owned_paths = json.dumps(list(row.get("owned_paths") or ()))
+    files_modified = json.dumps(list(row.get("files_modified") or ()))
+    record = await conn.fetchrow(
+        f"""
+        INSERT INTO live_worker_dispatches (
+            id, task_id, manager_id, coordinator_session_key, seat_key, role_kind, role_key,
+            role_charter, title, spec, profile_id, worktree_mode, work_dir, workspace_id,
+            owned_paths, state, keep_open, transport_mode, prompt_signature, provider_session_id,
+            runtime_type, turn_count, cached_input_tokens, total_input_tokens, last_outcome,
+            last_summary, files_modified, review_mode, review_verdict, last_reviewed_sha,
+            fast_fix_rounds, idle_expires_at, ended_at,
+            specialist_id, project_id, dispatch_kind, chat_session_id, memory_version_used,
+            knowledge_sha256, lease_owner, parent_dispatch_id, tree_depth
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12, $13, $14,
+            $15::jsonb, $16, $17, $18, $19, $20,
+            $21, $22, $23, $24, $25,
+            $26, $27::jsonb, $28, $29, $30,
+            $31, $32, $33,
+            $34, $35, 'session', $36, $37,
+            $38, $39, $40, $41
+        )
+        ON CONFLICT (id) DO UPDATE SET
+            task_id = COALESCE(EXCLUDED.task_id, live_worker_dispatches.task_id),
+            manager_id = EXCLUDED.manager_id,
+            coordinator_session_key = EXCLUDED.coordinator_session_key,
+            role_kind = EXCLUDED.role_kind,
+            role_key = EXCLUDED.role_key,
+            role_charter = EXCLUDED.role_charter,
+            title = EXCLUDED.title,
+            spec = EXCLUDED.spec,
+            profile_id = COALESCE(EXCLUDED.profile_id, live_worker_dispatches.profile_id),
+            worktree_mode = EXCLUDED.worktree_mode,
+            work_dir = EXCLUDED.work_dir,
+            workspace_id = COALESCE(EXCLUDED.workspace_id, live_worker_dispatches.workspace_id),
+            owned_paths = EXCLUDED.owned_paths,
+            state = EXCLUDED.state,
+            keep_open = EXCLUDED.keep_open,
+            transport_mode = EXCLUDED.transport_mode,
+            prompt_signature = COALESCE(EXCLUDED.prompt_signature, live_worker_dispatches.prompt_signature),
+            provider_session_id = COALESCE(EXCLUDED.provider_session_id, live_worker_dispatches.provider_session_id),
+            runtime_type = COALESCE(EXCLUDED.runtime_type, live_worker_dispatches.runtime_type),
+            turn_count = EXCLUDED.turn_count,
+            cached_input_tokens = EXCLUDED.cached_input_tokens,
+            total_input_tokens = EXCLUDED.total_input_tokens,
+            last_outcome = EXCLUDED.last_outcome,
+            last_summary = EXCLUDED.last_summary,
+            files_modified = EXCLUDED.files_modified,
+            idle_expires_at = EXCLUDED.idle_expires_at,
+            ended_at = EXCLUDED.ended_at,
+            specialist_id = COALESCE(EXCLUDED.specialist_id, live_worker_dispatches.specialist_id),
+            project_id = COALESCE(EXCLUDED.project_id, live_worker_dispatches.project_id),
+            chat_session_id = COALESCE(EXCLUDED.chat_session_id, live_worker_dispatches.chat_session_id),
+            memory_version_used = COALESCE(EXCLUDED.memory_version_used, live_worker_dispatches.memory_version_used),
+            knowledge_sha256 = COALESCE(EXCLUDED.knowledge_sha256, live_worker_dispatches.knowledge_sha256),
+            lease_owner = COALESCE(EXCLUDED.lease_owner, live_worker_dispatches.lease_owner),
+            parent_dispatch_id = COALESCE(EXCLUDED.parent_dispatch_id, live_worker_dispatches.parent_dispatch_id),
+            tree_depth = EXCLUDED.tree_depth,
+            updated_at = now()
+        RETURNING {_COLUMNS}
+        """,
+        row["id"],
+        row.get("task_id"),
+        row["manager_id"],
+        row["coordinator_session_key"],
+        row["seat_key"],
+        row["role_kind"],
+        row.get("role_key") or "worker",
+        row.get("role_charter") or "",
+        row.get("title") or "",
+        row.get("spec") or "",
+        row.get("profile_id"),
+        row.get("worktree_mode") or "shared",
+        row["work_dir"],
+        row.get("workspace_id"),
+        owned_paths,
+        row.get("state") or "starting",
+        bool(row.get("keep_open", False)),
+        row.get("transport_mode") or "duplex_chat",
+        row.get("prompt_signature"),
+        row.get("provider_session_id"),
+        row.get("runtime_type"),
+        int(row.get("turn_count") or 0),
+        int(row.get("cached_input_tokens") or 0),
+        int(row.get("total_input_tokens") or 0),
+        row.get("last_outcome"),
+        row.get("last_summary"),
+        files_modified,
+        row.get("review_mode") or "on_demand",
+        row.get("review_verdict"),
+        row.get("last_reviewed_sha"),
+        int(row.get("fast_fix_rounds") or 0),
+        row.get("idle_expires_at"),
+        row.get("ended_at"),
+        row.get("specialist_id"),
+        row.get("project_id"),
+        row.get("chat_session_id"),
+        row.get("memory_version_used"),
+        row.get("knowledge_sha256"),
+        row.get("lease_owner"),
+        row.get("parent_dispatch_id"),
+        int(row.get("tree_depth") or 1),
+    )
+    assert record is not None
+    return _row(record)
+
+
 async def get_dispatch(
     dispatch_id: str,
     *,
@@ -306,6 +423,7 @@ async def list_dispatches(
     task_id: str | None = None,
     *,
     manager_id: str | None = None,
+    coordinator_session_key: str | None = None,
     states: Sequence[str] | None = None,
     role_kind: str | None = None,
     dispatch_kind: str | None = None,
@@ -322,6 +440,9 @@ async def list_dispatches(
     if manager_id is not None:
         args.append(manager_id)
         clauses.append(f"manager_id = ${len(args)}")
+    if coordinator_session_key is not None:
+        args.append(coordinator_session_key)
+        clauses.append(f"coordinator_session_key = ${len(args)}")
     if states:
         args.append(list(states))
         clauses.append(f"state = ANY(${len(args)}::text[])")
@@ -520,6 +641,8 @@ _UPDATABLE_FIELDS = frozenset({
     "total_fast_fix_rounds",
     "review_rejections",
     "first_pass_approved",
+    "parent_dispatch_id",
+    "tree_depth",
 })
 _JSON_LIST_FIELDS = frozenset({"owned_paths", "files_modified"})
 

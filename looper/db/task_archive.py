@@ -99,6 +99,16 @@ async def archive_task(
                     KEY,
                     json.dumps(mapping, ensure_ascii=False, sort_keys=True),
                 )
+                try:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "UPDATE manager_sessions "
+                            "SET lifecycle_state = 'archived', archived_at = COALESCE(archived_at, now()) "
+                            "WHERE legacy_task_id = $1",
+                            task_id,
+                        )
+                except asyncpg.UndefinedColumnError:
+                    pass
                 return dict(record)
 
 
@@ -127,6 +137,16 @@ async def unarchive_task(
                     KEY,
                     json.dumps(mapping, ensure_ascii=False, sort_keys=True),
                 )
+                try:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "UPDATE manager_sessions "
+                            "SET lifecycle_state = 'active', archived_at = NULL "
+                            "WHERE legacy_task_id = $1",
+                            task_id,
+                        )
+                except asyncpg.UndefinedColumnError:
+                    pass
                 return True
 
 

@@ -1,0 +1,6 @@
+### Added
+
+- **Session-first workspace model, mutable `session.project_id`, and recursive Bot-owned Worker Sessions:**
+  - Added online migration `session_first_bot_workers` extending `manager_sessions` with first-class session attributes (`title`, nullable/updatable `project_id`, `lifecycle_state`, `archived_at`, `auto_archive_idle_seconds`, `primary_work_dir`, `worktree_path`, `worktree_branch`, `last_error`, `legacy_task_id`, and `workspace` kind) and extending `live_worker_dispatches` with recursive `parent_dispatch_id`, `tree_depth` (`1..4`), and `dispatch_kind='session'` decoupled from `task_id` and single-project confinement.
+  - Added `/api/v1/sessions/*` (`list`, `get`, `create`, `update`, `tree`, `send`, `archive`, `restore`, `spawn_workers`) and `/api/v1/projects/work_summary` endpoints with idempotent primary-key-paginated backfill of legacy tasks, Always-Resumable follow-up delivery (including automatic restore of archived sessions and Planner-to-Bot context handoff for finished legacy tasks), dirty-worktree archive guard (`409`), and bottom-up cascade stopping of nested child workers.
+  - Added `Bots ⇄ Projects` dual-lens left rail, recursive `SessionTree` (depth `1..4`) expansion and direct click-to-chat, inline session `Project` attribute picker, Always-Resumable follow-up composer, and cross-Bot Project work summary in the dashboard.

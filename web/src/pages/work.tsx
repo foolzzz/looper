@@ -19,6 +19,7 @@ import {
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
+import { SessionProjectPicker, resolveSessionKeyForPicker } from "@/components/session-project-picker";
 import { ConsensusStatusBadge } from "@/components/consensus-badge";
 import { DirectWorkerChatView } from "@/components/direct-worker-chat-view";
 import { RunTree } from "@/components/run-tree";
@@ -60,6 +61,7 @@ import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
 import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { listLiveWorkers, stopLiveWorker, type LiveWorkerConsensus, type LiveWorkerSummary, type SetLiveWorkerReviewResponse } from "@/lib/api-live-workers";
+import { createBotSession } from "@/lib/api-sessions";
 import { startRealtimeTopic } from "@/lib/polling";
 import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { callV1, V1Error } from "@/lib/v1";
@@ -1496,6 +1498,7 @@ function WorkPageContent({
   const activeTaskAgentsSnapshot: ActiveTaskAgentsSnapshot | null = selected
     ? {
       taskId,
+      projectId: selected.project_id ?? null,
       status: selected.status,
       isEmployeeMode,
       coordinatorLabel: isEmployeeMode ? taskCoordinatorLabel : tx("规划者", "Planner"),
@@ -1860,6 +1863,19 @@ function WorkPageContent({
             closeDrawer("list");
             onNavigate(workSpecialistSub(spec.id, spec.project_id ?? undefined));
           }}
+          onCreateProjectSession={async (projectId) => {
+            try {
+              const created = await createBotSession({
+                bot_id: activeManagerId || "manager",
+                project_id: projectId,
+              });
+              closeDrawer("list");
+              bumpSessions();
+              openManagerSession(created.session.bot_id, created.session.chat_session_id);
+            } catch (err) {
+              setSessionActionError(errorText(err));
+            }
+          }}
           onOpenProject={openProject}
           onOpenGates={openGatesInWork}
           onCollapseLeft={listInFlow ? () => collapseLeft(true) : undefined}
@@ -1880,6 +1896,23 @@ function WorkPageContent({
               : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}
         >
           <DesktopApprovalBanner />
+          {sessionActionError && (
+            <div
+              role="alert"
+              data-session-action-error=""
+              className="flex items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+            >
+              <span className="[overflow-wrap:anywhere]">{sessionActionError}</span>
+              <button
+                type="button"
+                aria-label={tx("关闭错误", "Dismiss error")}
+                onClick={() => setSessionActionError(null)}
+                className="flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded text-destructive/80 transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {selection.kind === "manager" ? (
             <>
               <header aria-label={tx("当前任务", "Current work")} className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
@@ -1943,6 +1976,12 @@ function WorkPageContent({
                       <span className="shrink-0 text-[10px] opacity-75">{channelBadgeLabel(currentSessionMeta.channel, locale)}</span>
                     </span>
                   )}
+                  <SessionProjectPicker
+                    botId={activeManagerId}
+                    sessionKey={resolveSessionKeyForPicker(currentManagerSessionId)}
+                    projects={projects}
+                    onUpdated={bumpSessions}
+                  />
                   {currentSessionMeta?.state === "archived" && (
                     <Button
                       type="button"
@@ -2030,9 +2069,6 @@ function WorkPageContent({
                   <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                 </div>
               </header>
-              {sessionActionError && (
-                <p role="alert" className="border-b border-border/70 px-3 py-1 text-xs text-destructive [overflow-wrap:anywhere]">{sessionActionError}</p>
-              )}
               <WorkChatFindBar
                 open={chatFindOpen && selection.kind === "manager"}
                 containerRef={conversationColumn}
@@ -2258,11 +2294,21 @@ function WorkPageContent({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    {selected.project_name && (
+                    {selected.project_name && !(projects && projects.length > 0) && (
                       <p className="max-w-[14rem] truncate text-xs text-muted-foreground" title={selected.project_name}>
                         {selected.project_name}
                       </p>
                     )}
+                    <SessionProjectPicker
+                      botId={selected.manager_id || "manager"}
+                      sessionKey={resolveSessionKeyForPicker(null, taskId)}
+                      initialProjectId={selected.project_id}
+                      projects={projects}
+                      onUpdated={() => {
+                        refreshDetail();
+                        bumpSessions();
+                      }}
+                    />
                     <a
                       className={`${LINK} block max-w-full truncate`}
                       title={`#tasks/${taskId}`}
@@ -2630,7 +2676,7 @@ function WorkPageContent({
                           onClick={() => openTaskAgent(taskId, agent.id)}
                           className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${activeTab ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                         >
-                          {taskAgentShortLabel(agent)}
+                          {taskAgentShortLabel(agent, locale)}
                         </button>
                       );
                     })}
@@ -2668,6 +2714,7 @@ function WorkPageContent({
                   ) : selectedStepAgent ? (
                     <WorkAgentTranscript
                       taskId={taskId}
+                      botId={selected.manager_id || "manager"}
                       agent={selectedStepAgent}
                       canSendToPlanner={Boolean(plannerAgent?.can_send)}
                       onSentToPlanner={() => openTaskAgent(taskId)}
