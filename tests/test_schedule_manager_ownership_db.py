@@ -351,8 +351,8 @@ def test_native_notifications_keep_builtin_target_and_use_sender_fake(monkeypatc
 
 
 @pytest.mark.parametrize("owner", ["manager", "manager-review"])
-def test_manager_schedule_tool_assigns_call_owner_without_changing_compact_results(monkeypatch: pytest.MonkeyPatch,
-                                                                                  tmp_path: Path, owner: str) -> None:
+def test_manager_schedule_tool_assigns_call_owner_and_exposes_dispatch_manager(monkeypatch: pytest.MonkeyPatch,
+                                                                               tmp_path: Path, owner: str) -> None:
     from looper.agents.ops.service import DEFAULT_SCOPE
     from tests.test_ops_tasks_db import _Chat
 
@@ -366,10 +366,11 @@ def test_manager_schedule_tool_assigns_call_owner_without_changing_compact_resul
         assert answer["status"] == "ok", answer
         sid = answer["result"]["schedule"]["schedule_id"]
         assert await env.pool.fetchval("SELECT manager_id FROM schedules WHERE id = $1", sid) == owner
-        assert "manager_id" not in answer["result"]["schedule"]
+        assert answer["result"]["schedule"]["manager_id"] == owner
         (got,) = await chat.say("Read schedule", ("looper_schedules", {"action": "get", "schedule": sid}))
         assert got["status"] == "ok", got
-        assert not {"manager_id", "manager_name"} & got["result"]["schedule"].keys()
+        assert got["result"]["schedule"]["manager_id"] == owner
+        assert "manager_name" in got["result"]["schedule"]
 
     run_scheduled(test, monkeypatch, tmp_path)
 
