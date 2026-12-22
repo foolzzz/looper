@@ -24,6 +24,46 @@ export function takeProviderKey(env = process.env) {
   return value.trim();
 }
 
+// Wait for a sibling root tool registry (e.g. tool-registry-native) if Cordis
+// enters headless-runner.apply in the same microtask before setRoot() runs.
+async function visibleToolNames(ctx) {
+  try {
+    return new Set(ctx.tools.getAll().map(tool => tool.name));
+  } catch (error) {
+    if (error?.code !== 'TOOL_REGISTRY_UNAVAILABLE') throw error;
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      let dispose = () => {};
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        dispose();
+        fn(arg);
+      };
+      const timer = setTimeout(() => finish(reject, error), 5000);
+      dispose = ctx.on('tools/change', () => {
+        try {
+          ctx.tools.getAll();
+          finish(resolve);
+        } catch (retryError) {
+          if (retryError?.code !== 'TOOL_REGISTRY_UNAVAILABLE') finish(reject, retryError);
+        }
+      });
+      Promise.resolve().then(() => {
+        if (settled) return;
+        try {
+          ctx.tools.getAll();
+          finish(resolve);
+        } catch (retryError) {
+          if (retryError?.code !== 'TOOL_REGISTRY_UNAVAILABLE') finish(reject, retryError);
+        }
+      });
+    });
+    return new Set(ctx.tools.getAll().map(tool => tool.name));
+  }
+}
+
 // The required runner is the single startup boundary for Looper's contributions.
 export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null }) {
   // Before the headless packages load. A tool-less run has no key in its environment.
@@ -135,9 +175,6 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
   if (client && (!client.Config || !Array.isArray(client.inject) || typeof client.apply !== 'function')) {
     throw new Error('Unsupported DSH MCP exports: expected Config, inject and apply');
   }
-  const listTools = (tools, scope) => (
-    typeof tools.registrations?.getAll === 'function' ? tools.registrations.getAll(scope) : tools.getAll(scope)
-  );
   // Export the registration difference, never a prefix-based permission. The guard consumes this exact set.
   const platformTools = new Set();
   const diagnostics = [];
@@ -178,7 +215,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
           continue;
         }
         try {
-          const before = new Set(listTools(ctx.tools).map(tool => tool.name));
+          const before = await visibleToolNames(ctx);
           const registered = new Set();
           const clientCtx = own ? new Proxy(ctx, {
             get(target, prop) {
@@ -206,7 +243,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
           // Do not mount an optional Cordis entry: its rejected activation would not fail the required runner.
           await client.apply(clientCtx, resolved);
           if (own) {
-            const visibleNow = new Set(listTools(ctx.tools).map(tool => tool.name));
+            const visibleNow = await visibleToolNames(ctx);
             const added = [...registered].filter(name => visibleNow.has(name) && !before.has(name)).sort();
             // Shared resource tools arrive with the first server. They are outside the
             // bridge contract and must not widen the read-only guard.

@@ -585,8 +585,6 @@ for (const dep of [...official.inject, ...runner.inject, 'systemPrompt']) {
 }
 if (new Set(plugin.inject).size !== plugin.inject.length) throw new Error('duplicate dependency');
 const entries = [
-  {id:'session-data', name:pathToFileURL(require.resolve('@deepseek-ai/dsh-session-data-persisted')).href},
-  {id:'session-projection', name:pathToFileURL(require.resolve('@deepseek-ai/dsh-session-projection')).href},
   {id:'system-prompt', name:pathToFileURL(require.resolve('@deepseek-ai/dsh-system-prompt')).href},
   {id:'tools', name:pathToFileURL(require.resolve('@deepseek-ai/dsh-tools')).href},
   {id:'tool-registry-native', name:pathToFileURL(require.resolve('@deepseek-ai/dsh-tool-registry-native')).href},
@@ -600,19 +598,11 @@ try {
     ctx.provide('appExit', code => finish(code));
     ctx.provide('agentDefaultModel', {currentSelection: () => ({provider:'fake',model:'fake'})});
     ctx.provide('sessions', {flush: async () => {}});
+    ctx.provide('sessionProjections', {register: async () => ({dispose() {}})});
     ctx.provide('agents', {async create() {
       const events = [];
-      const listeners = [];
       let pending = Promise.resolve();
-      const emit = event => {
-        const record = {seq: events.length, ...event};
-        events.push(record);
-        for (const fn of [...listeners]) fn(agent.session, record);
-      };
-      const agent = {ctx: {on(name, fn) {
-          if (name === 'session/event') listeners.push(fn);
-          return () => {const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1);};
-        }}, status:'idle', session:{get seq() {return events.length;}, eventAt:i=>events[i]},
+      const agent = {ctx, status:'idle', session:{get seq() {return events.length;}, eventAt:i=>events[i]},
         whenIdle:()=>pending, followup() {
           pending = (async () => {
             const model = spawnSync(process.env.DSH_TEST_PYTHON, ['-c',
@@ -623,8 +613,10 @@ try {
             if (!tool) throw new Error('platform tools missing before fake model request');
             const answer = await tool.execute({}, {signal:new AbortController().signal});
             if (!answer.content) throw new Error('MCP call did not return content');
-            emit({type:'turn/start',data:{}});
-            emit({type:'turn/end',data:{reason:{kind:'completed'}}});
+            for (const ev of [{seq:0, type:'turn/start', data:{}}, {seq:1, type:'turn/end', data:{reason:{kind:'completed'}}}]) {
+              events.push(ev);
+              ctx.emit('session/event', agent.session, ev);
+            }
           })();
         }};
       return {agent};

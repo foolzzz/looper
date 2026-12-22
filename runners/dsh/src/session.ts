@@ -166,9 +166,19 @@ export async function compose(params: Record<string, any>, resumed: boolean): Pr
       // A fork has the CLI consult's default guidance and declarations. Keeping
       // a declaration does not grant execution: non-read tools are inert and
       // the same session admission guard still checks every call below.
+      for (const section of consult?.sections ?? []) {
+        if (!section?.name || section.name === 'looper') continue;
+        agentCtx.systemPrompt.section({
+          name: section.name,
+          order: section.order,
+          text: section.text,
+          ...(section.interpolate !== undefined ? { interpolate: section.interpolate } : {}),
+          ...(section.replacement !== undefined ? { replacement: section.replacement } : {}),
+          ...(section.retirement !== undefined ? { retirement: section.retirement } : {}),
+        });
+      }
       agentCtx.systemPrompt.section({ name: 'looper', order: 20000,
-        text: consult ? consult.text + '\n\n' + params.system_prompt.text : params.system_prompt.text,
-        ...(consult ? { complete: true } : {}), interpolate: false });
+        text: params.system_prompt.text, interpolate: false });
       for (const tool of consult?.tools ?? []) {
         if (record.builtin.includes(tool.name)) continue;
         agentCtx.tools.register({ ...tool,
