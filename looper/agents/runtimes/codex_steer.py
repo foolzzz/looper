@@ -14,6 +14,7 @@ from time import monotonic
 from typing import Any
 
 from ..claude_cli import iter_lines
+from ..log_redaction import redact, redact_diagnostic, strip_ansi
 from .channel import DeliveryAttempt, DeliveryResult, RoomSteerWindow, delivery_attempt
 from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call
 
@@ -28,10 +29,11 @@ _TIMEOUT_STDERR_TAIL_MAX_CHARS = 400
 
 
 def _format_stderr_suffix(stderr_tail: bytearray | bytes, *, max_chars: int = _TIMEOUT_STDERR_TAIL_MAX_CHARS) -> str:
-    """Return a bounded single-line stderr diagnostic suffix for RPC timeout errors."""
+    """Return a bounded, redacted single-line stderr diagnostic suffix for RPC timeout errors."""
     if not stderr_tail:
         return ""
-    text = " ".join(stderr_tail.decode("utf-8", "replace").split())
+    cleaned = redact(redact_diagnostic(strip_ansi(stderr_tail.decode("utf-8", "replace"))))
+    text = " ".join(cleaned.split())
     if not text:
         return ""
     if len(text) > max_chars:

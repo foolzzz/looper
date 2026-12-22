@@ -285,11 +285,16 @@ class PerTurnSession(ABC):
         )
         self._process = process
         try:
-            self._tree = tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
         except BaseException:
             await proc_tree.end(process, label=self._label)
-            self._process, self._ended = None, True
+            if self._process is process:
+                self._process, self._ended = None, True
             raise
+        if self._process is not process:
+            await tree.end()
+            return self._stopped_turn(session_started=False, usage=Usage(), complete=True, sent=False)
+        self._tree = tree
         if cancel.requested:  # the stop came while the process was being spawned: end it with the turn
             self._on_stop()
         else:

@@ -2263,7 +2263,8 @@ def test_offloaded_track_runs_off_loop_and_preserves_return_and_cancellation(
             resident.start(["/bin/sleep", "30"], cwd=str(tmp_path), signature=("sig",)),
         )
         try:
-            await asyncio.wait_for(entered.wait(), 5.0)
+            async with asyncio.timeout(5.0):
+                await entered.wait()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -2280,3 +2281,227 @@ def test_offloaded_track_runs_off_loop_and_preserves_return_and_cancellation(
 
     asyncio.run(run_probe_offload())
     asyncio.run(run_cancel_during_track())
+
+
+def _tick_tasks() -> list[asyncio.Task[Any]]:
+    return [
+        task for task in asyncio.all_tasks()
+        if not task.done() and task.get_coro().cr_code.co_name == "_tick"
+    ]
+
+
+def test_concurrent_stop_during_offloaded_track_does_not_leak_ticker_for_resident_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_track = proc_tree.track
+    real_spawn = proc_tree.spawn
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        spawned: list[asyncio.subprocess.Process] = []
+        created_trees: list[proc_tree.TurnTree] = []
+
+        async def remember_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            process = await real_spawn(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        def blocking_track(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5.0)
+            tree = real_track(process, label=label)
+            created_trees.append(tree)
+            return tree
+
+        monkeypatch.setattr(proc_tree, "spawn", remember_spawn)
+        monkeypatch.setattr(proc_tree, "track", blocking_track)
+        resident = ResidentClaude(label="concurrent-stop-claude")
+        start_task = asyncio.create_task(
+            resident.start(["/bin/sleep", "30"], cwd=str(tmp_path), signature=("sig",)),
+        )
+        try:
+            async with asyncio.timeout(5.0):
+                await entered.wait()
+            await resident.stop(kill=True)
+            release.set()
+            with pytest.raises(RuntimeError, match="stopped while starting"):
+                await start_task
+            assert resident._process is None
+            assert resident._tree is None
+            assert len(spawned) == 1 and spawned[0].returncode is not None
+            assert len(created_trees) == 1 and created_trees[0]._ticker is None
+            assert _tick_tasks() == []
+
+            # Also verify stop() stops an orphaned tree ticker even when _process is already None.
+            orphan_proc = await real_spawn("/bin/sleep", "30")
+            spawned.append(orphan_proc)
+            orphan_tree = real_track(orphan_proc, label="orphan-tree")
+            orphan_tree.start_ticker()
+            resident._tree = orphan_tree
+            resident._process = None
+            await resident.stop(kill=True)
+            assert resident._tree is None
+            assert orphan_tree._ticker is None
+            assert orphan_proc.returncode is not None
+            assert _tick_tasks() == []
+        finally:
+            release.set()
+            await asyncio.gather(start_task, return_exceptions=True)
+            for process in spawned:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+
+    asyncio.run(run())
+
+
+def test_concurrent_stop_during_offloaded_track_does_not_leak_ticker_for_grok_acp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes import grok_acp
+
+    real_track = proc_tree.track
+    real_spawn = proc_tree.spawn
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        spawned: list[asyncio.subprocess.Process] = []
+        created_trees: list[proc_tree.TurnTree] = []
+
+        async def remember_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            process = await real_spawn(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        def blocking_track(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5.0)
+            tree = real_track(process, label=label)
+            created_trees.append(tree)
+            return tree
+
+        monkeypatch.setattr(proc_tree, "spawn", remember_spawn)
+        monkeypatch.setattr(proc_tree, "track", blocking_track)
+        monkeypatch.setattr(grok_acp, "acp_argv", lambda launch, home, profile: ["/bin/sleep", "30"])
+        session = grok_acp.AcpGrok(label="concurrent-stop-grok")
+        session._launch = SimpleNamespace(tools=(), agent=None)  # type: ignore[assignment]
+        session._cwd = str(tmp_path)
+        monkeypatch.setattr(session, "_home", lambda: tmp_path)
+        monkeypatch.setattr(session, "_prepare_home", lambda home: None)
+
+        spawn_task = asyncio.create_task(session._spawn())
+        try:
+            async with asyncio.timeout(5.0):
+                await entered.wait()
+            await session.stop()
+            release.set()
+            with pytest.raises(ConnectionError, match="ended while starting"):
+                await spawn_task
+            assert session._process is None
+            assert session._tree is None
+            assert len(spawned) == 1 and spawned[0].returncode is not None
+            assert len(created_trees) == 1 and created_trees[0]._ticker is None
+            assert _tick_tasks() == []
+
+            # Also verify _end_process() stops an orphaned tree ticker even when _process is already None.
+            orphan_proc = await real_spawn("/bin/sleep", "30")
+            spawned.append(orphan_proc)
+            orphan_tree = real_track(orphan_proc, label="orphan-grok-tree")
+            orphan_tree.start_ticker()
+            session._tree = orphan_tree
+            session._process = None
+            await session._end_process()
+            assert session._tree is None
+            assert orphan_tree._ticker is None
+            assert orphan_proc.returncode is not None
+            assert _tick_tasks() == []
+        finally:
+            release.set()
+            await asyncio.gather(spawn_task, return_exceptions=True)
+            for process in spawned:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+
+    asyncio.run(run())
+
+
+def test_concurrent_stop_during_offloaded_track_does_not_leak_ticker_for_per_turn_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.claude_cli import Usage
+    from looper.agents.runtimes import StopMethod
+    from looper.agents.runtimes.per_turn import PerTurnSession
+
+    class _StubPerTurnSession(PerTurnSession):
+        runtime_label = "Stub"
+
+        def _split(self, command: list[str]) -> tuple[list[str], str | None, str]:
+            return list(command), None, "/bin/sleep"
+
+        def _turn_argv(self) -> list[str]:
+            return ["/bin/sleep", "30"]
+
+        def _stream(self) -> Any:
+            return SimpleNamespace(translate=lambda _line: [])
+
+        def turn_usage(self, result_event: dict[str, Any] | None) -> Usage:
+            return Usage()
+
+    real_track = proc_tree.track
+    real_spawn = proc_tree.spawn
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        spawned: list[asyncio.subprocess.Process] = []
+        created_trees: list[proc_tree.TurnTree] = []
+
+        async def remember_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            process = await real_spawn(*args, **kwargs)
+            spawned.append(process)
+            return process
+
+        def blocking_track(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=5.0)
+            tree = real_track(process, label=label)
+            created_trees.append(tree)
+            return tree
+
+        monkeypatch.setattr(proc_tree, "spawn", remember_spawn)
+        monkeypatch.setattr(proc_tree, "track", blocking_track)
+        session = _StubPerTurnSession(label="concurrent-stop-per-turn")
+        await session.start(["/bin/sleep", "30"], cwd=str(tmp_path), signature=("sig",))
+
+        async def on_event(_event: dict[str, Any]) -> None:
+            pass
+
+        turn_task = asyncio.create_task(session.run_turn("hello", on_event))
+        try:
+            async with asyncio.timeout(5.0):
+                await entered.wait()
+            await session.stop()
+            release.set()
+            turn = await turn_task
+            assert turn.stopped is StopMethod.KILL
+            assert turn.prompt_sent is False
+            assert session._process is None
+            assert session._tree is None
+            assert len(spawned) == 1 and spawned[0].returncode is not None
+            assert len(created_trees) == 1 and created_trees[0]._ticker is None
+            assert _tick_tasks() == []
+        finally:
+            release.set()
+            await asyncio.gather(turn_task, return_exceptions=True)
+            for process in spawned:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+
+    asyncio.run(run())

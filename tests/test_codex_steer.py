@@ -1319,7 +1319,7 @@ def test_codex_app_server_rpc_timeout_includes_method_deadline_and_stderr_tail(
     elif stderr_case == "multiline":
         stderr_bytes = b"line one\n  line two\twith spaces  \nfinal error\n"
     else:
-        stderr_bytes = (b"HEAD_DROPPED " + b"x" * 600 + b" TAIL_KEPT").replace(b" ", b"\n")
+        stderr_bytes = b"HEAD_DROPPED\n" + b"err " * 150 + b"\nTAIL_KEPT"
 
     class _StallThreadStartProc:
         def __init__(self) -> None:
@@ -1402,3 +1402,99 @@ def test_codex_app_server_rpc_timeout_includes_method_deadline_and_stderr_tail(
         assert "HEAD_DROPPED" not in message
         _, stderr_part = message.split("(stderr: ", 1)
         assert len(stderr_part.removesuffix(")")) <= 400
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+def test_codex_app_server_rpc_timeout_redacts_secrets_and_ansi_in_stderr(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool,
+) -> None:
+    from looper.agents import log_redaction
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+    registered_secret = "registered-secret-value-99"
+    monkeypatch.setattr(log_redaction, "_secrets", (*log_redaction._secrets, registered_secret))
+    raw_stderr = (
+        "\x1b[31mauth failed\x1b[0m: Authorization: Bearer top-secret-bearer-token-1234 "
+        "api_key=sk-live_1234567890abcdef "
+        f"registered={registered_secret} "
+        "url=https://api.telegram.org/bot12345678:AAsecretTokenXYZ/getUpdates"
+    ).encode("utf-8")
+
+    class _SecretStderrStallProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(raw_stderr)
+            self.stderr.feed_eof()
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    if msg.get("method") == "initialize" and "id" in msg:
+                        reply = {"id": msg["id"], "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> str:
+        proc = _SecretStderrStallProc()
+        if use_shared_pool:
+            async def _spawn(*args: Any, **kwargs: Any) -> Any:
+                return proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                with pytest.raises(TimeoutError) as exc_info:
+                    await session.start()
+                return str(exc_info.value)
+            finally:
+                await pool.close()
+        else:
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=proc,  # type: ignore[arg-type]
+            )
+            with pytest.raises(TimeoutError) as exc_info:
+                await session.start()
+            return str(exc_info.value)
+
+    message = asyncio.run(run())
+    assert "Codex app-server 'thread/start' timed out after 0.2s (stderr:" in message
+    assert "auth failed" in message
+    assert "\x1b" not in message
+    assert "top-secret-bearer-token-1234" not in message
+    assert "sk-live_1234567890abcdef" not in message
+    assert registered_secret not in message
+    assert "12345678:AAsecretTokenXYZ" not in message
+    assert "[redacted]" in message
+    assert "***" in message
