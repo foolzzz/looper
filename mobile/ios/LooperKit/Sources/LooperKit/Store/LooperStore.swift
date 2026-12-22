@@ -196,6 +196,10 @@ public final class LooperStore {
     public private(set) var liveWorkerBuffers: [String: LiveWorkerStreamBuffer] = [:]
     public private(set) var liveWorkersByTaskId: [String: LiveWorkersListResponse] = [:]
     public private(set) var liveWorkerStatesByDispatchId: [String: LiveWorkerStateEvent] = [:]
+    public private(set) var fleetPulse: FleetPulseSnapshot?
+    public private(set) var fleetPulseSupported: Bool = true
+    public private(set) var botSessions: [FleetPulseSessionItem] = []
+    public private(set) var activeSessionRouteEvents: [SessionRouteEvent] = []
     public private(set) var specialists: [WorkerSpecialist] = []
     public private(set) var specialistsSupported: Bool = true
     public private(set) var taskCollaborationByTaskId: [String: TaskCollaborationScorecard] = [:]
@@ -216,6 +220,7 @@ public final class LooperStore {
     private var networkMonitorTask: Task<Void, Never>?
     private var directPromotionTask: Task<Void, Never>?
     private var activityRefreshTask: Task<Void, Never>?
+    private var fleetPulseRefreshTask: Task<Void, Never>?
     private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
@@ -334,8 +339,28 @@ public final class LooperStore {
         managers.filter { $0.isBackOfficeEmployee && $0.isActiveForSelection }
     }
 
+    public var activeBots: [ManagerInfo] {
+        activeBackOfficeEmployees
+    }
+
     public var archivedOrDisabledEmployees: [ManagerInfo] {
         managers.filter { $0.isBackOfficeEmployee && !$0.isActiveForSelection }
+    }
+
+    public var archivedOrDisabledBots: [ManagerInfo] {
+        archivedOrDisabledEmployees
+    }
+
+    /// All active selectable targets (Secretary + active Bots).
+    public var allActiveBotTargets: [ManagerInfo] {
+        var result: [ManagerInfo] = []
+        if !frontDeskManagers.isEmpty {
+            result.append(contentsOf: frontDeskManagers)
+        } else {
+            result.append(ManagerInfo(id: "manager", name: tx("秘书", "Secretary"), enabled: true, builtin: true, routingMode: "global"))
+        }
+        result.append(contentsOf: activeBots)
+        return result
     }
 
     public func displayName(for manager: ManagerInfo) -> String {
@@ -344,15 +369,16 @@ public final class LooperStore {
         let isGenericDefault = trimmed.isEmpty
             || trimmed == "管家"
             || trimmed == "数字员工"
+            || trimmed == "前台秘书"
+            || trimmed == "秘书"
             || folded == "manager"
             || folded == "manager (管家)"
             || folded == "manager(管家)"
             || folded == "digital employee"
+            || folded == "front-desk secretary"
+            || folded == "secretary"
         if manager.id == "manager" && isGenericDefault {
-            return tx("前台秘书", "Front-Desk Secretary")
-        }
-        if manager.id == "manager" && trimmed == "前台秘书" && !isChineseLocale {
-            return "Front-Desk Secretary"
+            return tx("秘书", "Secretary")
         }
         return trimmed
     }
@@ -362,7 +388,7 @@ public final class LooperStore {
             return displayName(for: found)
         }
         if selectedManagerId == "manager" {
-            return tx("前台秘书", "Front-Desk Secretary")
+            return tx("秘书", "Secretary")
         }
         return selectedManagerId
     }
@@ -390,6 +416,10 @@ public final class LooperStore {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "running", "in_progress", "executing", "planning":
             return tx("进行中", "Running")
+        case "working":
+            return tx("运行中", "Working")
+        case "idle":
+            return tx("待命", "Idle")
         case "waiting_user", "waiting", "needs_you", "awaiting_user":
             return tx("待你处理", "Needs You")
         case "cost_hold", "awaiting_budget":
@@ -411,8 +441,45 @@ public final class LooperStore {
 
     public var activeRoleBadgeText: String {
         isCurrentTargetFrontDeskSecretary
-            ? tx("前台秘书", "Front-Desk Secretary")
-            : tx("后台数字员工", "Digital Employee")
+            ? tx("秘书", "Secretary")
+            : tx("Bot", "Bot")
+    }
+
+    /// Resolves the canonical `session_key` for the currently active chat session.
+    public var activeSessionKey: String {
+        if let found = managerSessions.first(where: { $0.sessionId == chatSessionId || $0.key == chatSessionId }) {
+            return found.key
+        }
+        if let found = botSessions.first(where: {
+            $0.botId == selectedManagerId && ($0.chatSessionId == chatSessionId || $0.sessionKey == chatSessionId || $0.effectiveChatSessionId == chatSessionId)
+        }) {
+            return found.sessionKey
+        }
+        if let found = fleetPulse?.activeSessions.first(where: {
+            $0.botId == selectedManagerId && ($0.chatSessionId == chatSessionId || $0.sessionKey == chatSessionId || $0.effectiveChatSessionId == chatSessionId)
+        }) {
+            return found.sessionKey
+        }
+        if chatSessionId.hasPrefix("op-") {
+            return "operator:web:\(chatSessionId)"
+        }
+        if chatSessionId == "mobile-main" {
+            return "main"
+        }
+        return chatSessionId
+    }
+
+    /// Returns enriched Session metadata (`project_name`, `runtime_state`, `active_worker_count`)
+    /// for a `ManagerSessionInfo` row from `/api/v1/sessions/list` or `/api/v1/fleet/pulse`.
+    public func enrichedSessionMetadata(for session: ManagerSessionInfo) -> FleetPulseSessionItem? {
+        let candidates = botSessions + (fleetPulse?.activeSessions ?? [])
+        return candidates.first { item in
+            item.botId == selectedManagerId && (
+                item.sessionKey == session.key
+                    || (session.sessionId != nil && (item.chatSessionId == session.sessionId || item.effectiveChatSessionId == session.sessionId))
+                    || (session.taskId != nil && item.legacyTaskId == session.taskId)
+            )
+        }
     }
 
     public func activeTaskCount(forManagerId managerId: String) -> Int {
@@ -1142,7 +1209,12 @@ public final class LooperStore {
                             self.sseResyncRevision &+= 1
                             self.activityRefreshTask?.cancel()
                             self.activityRefreshTask = nil
+                            self.fleetPulseRefreshTask?.cancel()
+                            self.fleetPulseRefreshTask = nil
                             await self.refreshBootstrap()
+                            if self.fleetPulseSupported {
+                                await self.refreshFleetPulse()
+                            }
                         case .event(let event):
                             didReceiveEvent = true
                             consecutiveStaleResyncs = 0
@@ -1214,6 +1286,25 @@ public final class LooperStore {
         eventStreamTask = nil
         activityRefreshTask?.cancel()
         activityRefreshTask = nil
+        fleetPulseRefreshTask?.cancel()
+        fleetPulseRefreshTask = nil
+    }
+
+    private func scheduleFleetPulseRefresh(for serverId: UUID) {
+        guard fleetPulseSupported else { return }
+        fleetPulseRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        fleetPulseRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshFleetPulse()
+        }
     }
 
     private func scheduleActivityRefresh(for serverId: UUID) {
@@ -1251,10 +1342,16 @@ public final class LooperStore {
             taskChangedRevision &+= 1
             if let resolvedServerId {
                 scheduleActivityRefresh(for: resolvedServerId)
+                scheduleFleetPulseRefresh(for: resolvedServerId)
+            }
+        case .sessionChanged:
+            if let resolvedServerId {
+                scheduleFleetPulseRefresh(for: resolvedServerId)
             }
         case .gateChanged, .attentionChanged, .systemChanged, .scheduleChanged, .activity:
             if let resolvedServerId {
                 scheduleActivityRefresh(for: resolvedServerId)
+                scheduleFleetPulseRefresh(for: resolvedServerId)
             }
         case .desktopApprovalChanged:
             if let resolvedServerId {
@@ -1280,6 +1377,86 @@ public final class LooperStore {
         )
         buffer.apply(delta)
         liveWorkerBuffers[key] = buffer
+        patchFleetPulseWorkerInPlace(with: delta)
+    }
+
+    /// Patches the live `fleetPulse` snapshot in place when a `live_worker.delta` arrives (zero HTTP refetch).
+    private func patchFleetPulseWorkerInPlace(with delta: LiveWorkerDeltaEvent) {
+        guard let current = fleetPulse else { return }
+        let dispatchKey = delta.dispatchId.isEmpty ? delta.seatKey : delta.dispatchId
+        guard let idx = current.activeWorkers.firstIndex(where: {
+            $0.dispatchId == dispatchKey || (!delta.seatKey.isEmpty && $0.seatKey == delta.seatKey)
+        }) else {
+            return
+        }
+
+        var workers = current.activeWorkers
+        let existing = workers[idx]
+        let loweredKind = delta.kind.lowercased()
+        let nextState: String
+        let nextActivity: String?
+        let nextActivityKind: String?
+
+        switch loweredKind {
+        case "tool_start":
+            nextState = "working"
+            nextActivityKind = "tool"
+            let label = delta.meta["label"]?.stringValue
+                ?? delta.meta["name"]?.stringValue
+                ?? (delta.text.isEmpty ? nil : delta.text)
+            nextActivity = label ?? existing.currentActivity
+        case "tool_end":
+            nextState = existing.state == "idle" ? "working" : existing.state
+            nextActivityKind = "tool"
+            let name = delta.meta["name"]?.stringValue ?? (delta.text.isEmpty ? nil : delta.text)
+            nextActivity = name ?? existing.currentActivity
+        case "thinking":
+            nextState = "working"
+            nextActivityKind = "thinking"
+            let snippet = delta.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            nextActivity = snippet.isEmpty ? existing.currentActivity : String(snippet.prefix(120))
+        case "assistant":
+            nextState = "working"
+            nextActivityKind = "assistant"
+            let snippet = delta.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            nextActivity = snippet.isEmpty ? existing.currentActivity : String(snippet.prefix(120))
+        case "room":
+            nextState = existing.state
+            nextActivityKind = "room"
+            let snippet = delta.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            nextActivity = snippet.isEmpty ? existing.currentActivity : String(snippet.prefix(120))
+        case "done":
+            nextState = "idle"
+            nextActivityKind = "idle"
+            nextActivity = nil
+        case "error":
+            nextState = "failed"
+            nextActivityKind = "idle"
+            nextActivity = delta.text.isEmpty ? existing.currentActivity : String(delta.text.prefix(120))
+        default:
+            return
+        }
+
+        workers[idx] = existing.updating(
+            state: nextState,
+            currentActivity: .some(nextActivity),
+            currentActivityKind: .some(nextActivityKind),
+            currentActivityStartedAt: delta.ts.isEmpty ? nil : .some(delta.ts),
+            updatedAt: delta.ts.isEmpty ? existing.updatedAt : delta.ts
+        )
+
+        let activeCount = workers.filter(\.isActive).count
+        fleetPulse = FleetPulseSnapshot(
+            serverTime: delta.ts.isEmpty ? current.serverTime : delta.ts,
+            summary: FleetPulseSummary(
+                workingSessions: current.summary.workingSessions,
+                activeWorkers: activeCount,
+                needsYouSessions: current.summary.needsYouSessions,
+                waitingGates: current.summary.waitingGates
+            ),
+            activeSessions: current.activeSessions,
+            activeWorkers: workers
+        )
     }
 
     /// Applies a `live_worker.state` event in place to cached live worker state, scheduling a single
@@ -1289,6 +1466,7 @@ public final class LooperStore {
         if !dispatchKey.isEmpty {
             liveWorkerStatesByDispatchId[dispatchKey] = stateEvent
         }
+        patchFleetPulseWorkerStateInPlace(stateEvent, for: serverId ?? activeServerId)
 
         let taskId = stateEvent.taskId
         guard !taskId.isEmpty else { return }
@@ -1334,6 +1512,50 @@ public final class LooperStore {
                 reviewEnabled: stateEvent.reviewEnabled ?? false,
                 workers: [embeddedWorker]
             )
+        }
+    }
+
+    private func patchFleetPulseWorkerStateInPlace(
+        _ stateEvent: LiveWorkerStateEvent,
+        for serverId: UUID?
+    ) {
+        guard let current = fleetPulse else { return }
+        let dispatchKey = stateEvent.dispatchId.isEmpty ? stateEvent.seatKey : stateEvent.dispatchId
+        let loweredState = stateEvent.state.lowercased()
+        let isTerminal = loweredState == "released" || loweredState == "failed"
+
+        if let idx = current.activeWorkers.firstIndex(where: {
+            (!dispatchKey.isEmpty && $0.dispatchId == dispatchKey)
+                || (!stateEvent.seatKey.isEmpty && $0.seatKey == stateEvent.seatKey)
+        }) {
+            var workers = current.activeWorkers
+            if isTerminal {
+                workers.remove(at: idx)
+            } else {
+                workers[idx] = workers[idx].updating(
+                    state: stateEvent.state,
+                    currentActivity: loweredState == "idle" ? .some(nil) : nil,
+                    currentActivityKind: loweredState == "idle" ? .some("idle") : nil,
+                    updatedAt: stateEvent.ts.isEmpty ? workers[idx].updatedAt : stateEvent.ts
+                )
+            }
+            fleetPulse = FleetPulseSnapshot(
+                serverTime: stateEvent.ts.isEmpty ? current.serverTime : stateEvent.ts,
+                summary: FleetPulseSummary(
+                    workingSessions: current.summary.workingSessions,
+                    activeWorkers: workers.filter(\.isActive).count,
+                    needsYouSessions: current.summary.needsYouSessions,
+                    waitingGates: current.summary.waitingGates
+                ),
+                activeSessions: current.activeSessions,
+                activeWorkers: workers
+            )
+            if isTerminal, let serverId {
+                scheduleFleetPulseRefresh(for: serverId)
+            }
+        } else if !isTerminal, let serverId {
+            // An unseen active worker appeared: coalesce a single debounced Fleet Pulse refresh.
+            scheduleFleetPulseRefresh(for: serverId)
         }
     }
 
@@ -1838,6 +2060,217 @@ public final class LooperStore {
         } catch {
             // Non-fatal session refresh error.
         }
+        await refreshBotSessions(botId: selectedManagerId)
+    }
+
+    // MARK: - Live Fleet Pulse, Bot Sessions & Session Route Correction
+
+    /// Fetches a real-time snapshot of active Bot sessions and live Workers via `POST /api/v1/fleet/pulse`.
+    public func refreshFleetPulse(
+        limit: Int? = 50,
+        botId: String? = nil,
+        projectId: String? = nil
+    ) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let snap = try await client.fetchFleetPulse(limit: limit, botId: botId, projectId: projectId)
+            guard activeServerId == serverId else { return }
+            fleetPulseSupported = true
+            fleetPulse = snap
+        } catch let apiError as LooperAPIError where Self.isUnsupportedEndpointError(apiError) {
+            guard activeServerId == serverId else { return }
+            fleetPulseSupported = false
+            fleetPulse = nil
+        } catch let apiError as LooperAPIError where apiError.isFatalAuthError {
+            if case .forbidden = apiError {
+                return
+            }
+            if activeServerId == serverId {
+                handleAPIError(apiError)
+            }
+        } catch {
+            // Non-fatal: keep last known snapshot visible.
+        }
+    }
+
+    /// Fetches enriched Bot Session rows (`project_name`, `runtime_state`, `active_worker_count`)
+    /// from `POST /api/v1/sessions/list`.
+    public func refreshBotSessions(botId: String? = nil) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let response = try await client.listBotSessions(
+                botId: botId,
+                projectId: nil,
+                lifecycleState: "active",
+                limit: 50
+            )
+            guard activeServerId == serverId else { return }
+            botSessions = response.items
+        } catch let apiError as LooperAPIError where Self.isUnsupportedEndpointError(apiError) {
+            guard activeServerId == serverId else { return }
+            botSessions = []
+        } catch {
+            // Non-fatal enrichment fetch.
+        }
+    }
+
+    /// Lists routing events associated with a Bot Session via `POST /api/v1/session_routing/events_list`.
+    @discardableResult
+    public func loadSessionRouteEvents(
+        botId: String,
+        sessionKey: String,
+        limit: Int = 10
+    ) async -> [SessionRouteEvent] {
+        guard let server = activeServer else { return [] }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let events = try await client.listSessionRouteEvents(
+                botId: botId,
+                sessionKey: sessionKey,
+                state: nil,
+                limit: limit
+            )
+            guard activeServerId == serverId else { return [] }
+            activeSessionRouteEvents = events
+            return events
+        } catch let apiError as LooperAPIError where apiError.isFatalAuthError {
+            if case .forbidden = apiError {
+                return []
+            }
+            if activeServerId == serverId {
+                handleAPIError(apiError)
+            }
+            return []
+        } catch {
+            return []
+        }
+    }
+
+    /// Transfers a live Bot Session to another Bot via `POST /api/v1/session_routing/reassign_bot`.
+    /// Enforces `read_only` device pairing guard before sending any network call.
+    @discardableResult
+    public func reassignSessionBot(
+        fromBotId: String,
+        sessionKey: String,
+        toBotId: String,
+        handoffSummary: String? = nil
+    ) async -> SessionReassignBotResponse? {
+        guard let server = activeServer else { return nil }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return nil
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let response = try await client.reassignSessionBot(
+                SessionReassignBotRequest(
+                    fromBotId: fromBotId,
+                    sessionKey: sessionKey,
+                    toBotId: toBotId,
+                    handoffSummary: handoffSummary
+                )
+            )
+            guard activeServerId == serverId else { return nil }
+            lastErrorMessage = nil
+            if selectedManagerId == fromBotId && activeSessionKey == sessionKey {
+                selectedManagerId = toBotId
+                if !response.chatSessionId.isEmpty {
+                    chatSessionId = response.chatSessionId
+                }
+                loadedHistorySessionKey = nil
+            }
+            await loadManagersAndSessions()
+            await refreshFleetPulse()
+            if selectedManagerId == toBotId {
+                await loadChatHistoryIfNeeded(force: true)
+            }
+            return response
+        } catch let error as LooperAPIError {
+            if activeServerId == serverId {
+                handleAPIError(error)
+            }
+            return nil
+        } catch {
+            if activeServerId == serverId {
+                lastErrorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    /// Reroutes an existing routing event to a different Bot via `POST /api/v1/session_routing/reroute`.
+    /// Enforces `read_only` device pairing guard before sending any network call.
+    @discardableResult
+    public func rerouteSessionEvent(
+        eventId: String,
+        toBotId: String,
+        targetSessionKey: String? = nil,
+        projectId: String? = nil,
+        handoffSummary: String? = nil
+    ) async -> SessionRerouteResponse? {
+        guard let server = activeServer else { return nil }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return nil
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let response = try await client.rerouteSessionEvent(
+                SessionRerouteRequest(
+                    eventId: eventId,
+                    toBotId: toBotId,
+                    targetSessionKey: targetSessionKey,
+                    projectId: projectId,
+                    handoffSummary: handoffSummary
+                )
+            )
+            guard activeServerId == serverId else { return nil }
+            lastErrorMessage = nil
+            if let targetSession = response.targetSession {
+                selectedManagerId = targetSession.botId
+                chatSessionId = targetSession.effectiveChatSessionId
+                loadedHistorySessionKey = nil
+            } else {
+                selectedManagerId = toBotId
+            }
+            await loadManagersAndSessions()
+            await refreshFleetPulse()
+            await loadChatHistoryIfNeeded(force: true)
+            return response
+        } catch let error as LooperAPIError {
+            if activeServerId == serverId {
+                handleAPIError(error)
+            }
+            return nil
+        } catch {
+            if activeServerId == serverId {
+                lastErrorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    /// Switches directly to a Bot Session from Fleet Pulse or Workbench.
+    public func openBotSession(_ session: FleetPulseSessionItem) async {
+        selectedTab = .managerChat
+        selectedManagerId = session.botId
+        sendMessageTask?.cancel()
+        sendMessageTask = nil
+        isSendingMessage = false
+        canSteerActiveTurn = false
+        activeTurnMessageId = nil
+        chatSessionId = session.effectiveChatSessionId
+        messages.removeAll()
+        loadedHistorySessionKey = nil
+        await loadManagersAndSessions()
+        await loadChatHistoryIfNeeded(force: true)
     }
 
     public func selectManager(_ managerId: String) async {
@@ -1872,6 +2305,10 @@ public final class LooperStore {
     @discardableResult
     public func createSession(name: String, profileId: String? = nil) async -> ManagerSessionInfo? {
         guard let server = activeServer else { return nil }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return nil
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -1898,6 +2335,10 @@ public final class LooperStore {
 
     public func renameSession(sessionId: String, name: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -1918,6 +2359,10 @@ public final class LooperStore {
 
     public func archiveSession(sessionId: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -1937,6 +2382,10 @@ public final class LooperStore {
 
     public func restoreSession(sessionId: String) async {
         guard let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let managerId = selectedManagerId == "manager" ? nil : selectedManagerId
         do {
@@ -2302,8 +2751,12 @@ public final class LooperStore {
             do { return .success(try await client.listEmployeeCollabRequests(managerId: nil, collabKind: "handoff", limit: 30)) }
             catch { return .failure(error) }
         }()
+        async let pulseResult: Result<FleetPulseSnapshot, any Error> = {
+            do { return .success(try await client.fetchFleetPulse(limit: 50, botId: nil, projectId: nil)) }
+            catch { return .failure(error) }
+        }()
 
-        let (mRes, tRes, aRes, cRes) = await (managersResult, tasksPageResult, archivedResult, collabResult)
+        let (mRes, tRes, aRes, cRes, pRes) = await (managersResult, tasksPageResult, archivedResult, collabResult, pulseResult)
         guard activeServerId == serverId else { return }
 
         let allErrors: [any Error] = [
@@ -2311,6 +2764,7 @@ public final class LooperStore {
             extractError(tRes),
             extractError(aRes),
             extractError(cRes),
+            extractError(pRes),
         ].compactMap { $0 }
 
         for err in allErrors {
@@ -2337,6 +2791,16 @@ public final class LooperStore {
             activeHandoffs = handoffs
             for req in handoffs {
                 collabRequestsById[req.collabId] = req
+            }
+        }
+        switch pRes {
+        case .success(let snap):
+            fleetPulseSupported = true
+            fleetPulse = snap
+        case .failure(let error):
+            if let apiError = error as? LooperAPIError, Self.isUnsupportedEndpointError(apiError) {
+                fleetPulseSupported = false
+                fleetPulse = nil
             }
         }
         rebuildWorkbenchTasks()
@@ -2446,7 +2910,7 @@ public final class LooperStore {
         }
     }
 
-    /// Opens a direct chat with a back-office digital employee in the Manager Chat tab.
+    /// Opens a direct chat with a Bot in the Chat tab.
     public func openBackOfficeEmployeeChat(_ managerId: String) async {
         selectedTab = .managerChat
         await selectManager(managerId)
@@ -2887,6 +3351,10 @@ public final class LooperStore {
         liveWorkerBuffers = [:]
         liveWorkersByTaskId = [:]
         liveWorkerStatesByDispatchId = [:]
+        fleetPulse = nil
+        fleetPulseSupported = true
+        botSessions = []
+        activeSessionRouteEvents = []
         liveRoomMessagesByTaskId = [:]
         specialists = []
         specialistsSupported = true

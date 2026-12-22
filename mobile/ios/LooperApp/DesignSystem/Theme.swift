@@ -53,7 +53,7 @@ public enum LooperTheme {
 
     public static func statusColor(for status: String) -> Color {
         switch status.lowercased() {
-        case "running", "in_progress", "active", "connected", "ok":
+        case "running", "in_progress", "working", "active", "connected", "ok":
             return info
         case "completed", "accepted", "applied", "done":
             return success

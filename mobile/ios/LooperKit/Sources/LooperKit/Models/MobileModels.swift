@@ -1344,7 +1344,7 @@ public struct ManagerSessionInfo: Identifiable, Codable, Sendable, Equatable {
         state == "archived" || retired
     }
 
-    /// True when this session represents a Digital Employee per-task session (`kind == "task"`).
+    /// True when this session represents a Bot per-task session (`kind == "task"`).
     public var isTaskSession: Bool {
         kind == "task" || key.hasPrefix("task:")
     }

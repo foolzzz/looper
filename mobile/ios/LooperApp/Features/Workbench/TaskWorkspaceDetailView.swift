@@ -1459,7 +1459,7 @@ struct TaskWorkspaceDetailView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(worker.seatKey)
+                    Text(worker.seatKey.hasPrefix("@") ? worker.seatKey : "@\(worker.seatKey)")
                         .font(.subheadline.monospaced().weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -2307,9 +2307,9 @@ private struct TaskFilePreviewSheet: View {
     }
 }
 
-/// Native detail sheet for inspecting a single live worker seat, its stream events,
+/// Native detail sheet for inspecting a single live Worker seat, its stream events,
 /// modified files, room messages, collapsed technical metadata, and direct steer/interrupt/release controls.
-private struct LiveWorkerDetailSheet: View {
+struct LiveWorkerDetailSheet: View {
     let initialWorker: LiveWorkerSummary
     let isReadOnly: Bool
     @Bindable var store: LooperStore
@@ -2414,6 +2414,12 @@ private struct LiveWorkerDetailSheet: View {
         return merged
     }
 
+    private var displaySeatKey: String {
+        let trimmed = worker.seatKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "@\(worker.dispatchId)" }
+        return trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
+    }
+
     private var isReleased: Bool {
         worker.state.lowercased() == "released"
     }
@@ -2485,7 +2491,7 @@ private struct LiveWorkerDetailSheet: View {
                             HStack(spacing: 8) {
                                 Image(systemName: worker.isReviewer ? "magnifyingglass.circle.fill" : "cpu.fill")
                                     .foregroundStyle(worker.isReviewer ? Color.indigo : LooperTheme.accent)
-                                Text(worker.seatKey)
+                                Text(displaySeatKey)
                                     .font(.headline.monospaced())
                                 Spacer()
                                 StatusPill(localizedState, color: stateColor)
@@ -2760,7 +2766,7 @@ private struct LiveWorkerDetailSheet: View {
                 // Bottom direct steer / interrupt / release intervention bar
                 interventionBar
             }
-            .navigationTitle(worker.seatKey)
+            .navigationTitle(displaySeatKey)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -2814,10 +2820,15 @@ private struct LiveWorkerDetailSheet: View {
             } else {
                 VStack(spacing: 8) {
                     TextField(
-                        store.tx(
-                            "向 \(worker.seatKey) 发送追改或打断指令...",
-                            "Send steer or interrupt instruction to \(worker.seatKey)..."
-                        ),
+                        worker.taskId.isEmpty
+                            ? store.tx(
+                                "向 \(displaySeatKey) 发送追改指令...",
+                                "Send steer instruction to \(displaySeatKey)..."
+                            )
+                            : store.tx(
+                                "向 \(displaySeatKey) 发送追改或打断指令...",
+                                "Send steer or interrupt instruction to \(displaySeatKey)..."
+                            ),
                         text: $messageDraft,
                         axis: .vertical
                     )
@@ -2842,28 +2853,30 @@ private struct LiveWorkerDetailSheet: View {
                         .controlSize(.small)
                         .disabled(!canSendMessage)
 
-                        Button {
-                            Task { await sendInstruction(interrupt: true) }
-                        } label: {
-                            Text(store.tx("⚡ 打断并转向", "⚡ Interrupt"))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LooperTheme.warning)
-                        .controlSize(.small)
-                        .disabled(!canSendMessage)
+                        if !worker.taskId.isEmpty {
+                            Button {
+                                Task { await sendInstruction(interrupt: true) }
+                            } label: {
+                                Text(store.tx("⚡ 打断并转向", "⚡ Interrupt"))
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LooperTheme.warning)
+                            .controlSize(.small)
+                            .disabled(!canSendMessage)
 
-                        Button(role: .destructive) {
-                            Task { await releaseWorker() }
-                        } label: {
-                            Text(store.tx("释放", "Release"))
-                                .font(.caption.weight(.semibold))
+                            Button(role: .destructive) {
+                                Task { await releaseWorker() }
+                            } label: {
+                                Text(store.tx("释放", "Release"))
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isSubmittingAction)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isSubmittingAction)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -3034,26 +3047,41 @@ private struct LiveWorkerDetailSheet: View {
         isDraftFocused = false
         defer { isSubmittingAction = false }
         do {
-            let response = try await store.sendToLiveWorker(
-                taskId: worker.taskId,
-                to: worker.seatKey,
-                body: trimmed,
-                kind: nil,
-                delivery: interrupt ? "interrupt" : "steer",
-                interrupt: interrupt,
-                keepOpen: nil
-            )
-            messageDraft = ""
-            LooperHaptics.success()
-            actionNotice = interrupt
-                ? store.tx(
-                    "已打断并转向（\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus)）",
-                    "Interrupted & redirected (\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus))"
+            if worker.taskId.isEmpty {
+                _ = try await store.sendOperatorChat(
+                    text: trimmed,
+                    target: .liveWorker(dispatchId: worker.dispatchId),
+                    sessionId: nil,
+                    delivery: .steer
                 )
-                : store.tx(
-                    "已发送追改指令（\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode)）",
-                    "Sent steer instruction (\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode))"
+                messageDraft = ""
+                LooperHaptics.success()
+                actionNotice = store.tx(
+                    "已发送追改指令给 \(displaySeatKey)",
+                    "Sent steer instruction to \(displaySeatKey)"
                 )
+            } else {
+                let response = try await store.sendToLiveWorker(
+                    taskId: worker.taskId,
+                    to: worker.seatKey,
+                    body: trimmed,
+                    kind: nil,
+                    delivery: interrupt ? "interrupt" : "steer",
+                    interrupt: interrupt,
+                    keepOpen: nil
+                )
+                messageDraft = ""
+                LooperHaptics.success()
+                actionNotice = interrupt
+                    ? store.tx(
+                        "已打断并转向（\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus)）",
+                        "Interrupted & redirected (\(response.interruptStatus.isEmpty ? "interrupt" : response.interruptStatus))"
+                    )
+                    : store.tx(
+                        "已发送追改指令（\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode)）",
+                        "Sent steer instruction (\(response.deliveryMode.isEmpty ? "steer" : response.deliveryMode))"
+                    )
+            }
             await loadDetail()
             onMutated()
         } catch {
@@ -3063,7 +3091,7 @@ private struct LiveWorkerDetailSheet: View {
     }
 
     private func releaseWorker() async {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !worker.taskId.isEmpty else { return }
         isSubmittingAction = true
         errorMessage = nil
         actionNotice = nil

@@ -275,6 +275,25 @@ public protocol LooperClientProtocol: Sendable {
     func getSpecialist(specialistId: String, revisionsLimit: Int?) async throws -> SpecialistDetailResponse
     func closeDirectChat(dispatchId: String, force: Bool) async throws -> DirectChatCloseResponse
     func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard
+    func fetchFleetPulse(
+        limit: Int?,
+        botId: String?,
+        projectId: String?
+    ) async throws -> FleetPulseSnapshot
+    func listBotSessions(
+        botId: String?,
+        projectId: String?,
+        lifecycleState: String?,
+        limit: Int?
+    ) async throws -> BotSessionsListResponse
+    func listSessionRouteEvents(
+        botId: String?,
+        sessionKey: String?,
+        state: String?,
+        limit: Int?
+    ) async throws -> [SessionRouteEvent]
+    func reassignSessionBot(_ request: SessionReassignBotRequest) async throws -> SessionReassignBotResponse
+    func rerouteSessionEvent(_ request: SessionRerouteRequest) async throws -> SessionRerouteResponse
     func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -539,6 +558,40 @@ public extension LooperClientProtocol {
     }
 
     func fetchTaskCollaboration(taskId: String) async throws -> TaskCollaborationScorecard {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func fetchFleetPulse(
+        limit: Int? = nil,
+        botId: String? = nil,
+        projectId: String? = nil
+    ) async throws -> FleetPulseSnapshot {
+        FleetPulseSnapshot()
+    }
+
+    func listBotSessions(
+        botId: String? = nil,
+        projectId: String? = nil,
+        lifecycleState: String? = "active",
+        limit: Int? = 50
+    ) async throws -> BotSessionsListResponse {
+        BotSessionsListResponse()
+    }
+
+    func listSessionRouteEvents(
+        botId: String? = nil,
+        sessionKey: String? = nil,
+        state: String? = nil,
+        limit: Int? = 20
+    ) async throws -> [SessionRouteEvent] {
+        []
+    }
+
+    func reassignSessionBot(_ request: SessionReassignBotRequest) async throws -> SessionReassignBotResponse {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func rerouteSessionEvent(_ request: SessionRerouteRequest) async throws -> SessionRerouteResponse {
         throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
     }
 
@@ -1555,6 +1608,110 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             body: Payload(task_id: taskId)
         )
         return try await execute(request, expecting: TaskCollaborationScorecard.self)
+    }
+
+    // MARK: - Live Multi-Agent Fleet Pulse, Bot Sessions & Session Routing
+
+    public func fetchFleetPulse(
+        limit: Int? = nil,
+        botId: String? = nil,
+        projectId: String? = nil
+    ) async throws -> FleetPulseSnapshot {
+        struct Payload: Encodable {
+            let limit: Int?
+            let bot_id: String?
+            let project_id: String?
+        }
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { max(1, min($0, 50)) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/fleet/pulse",
+            body: Payload(
+                limit: clampedLimit,
+                bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil,
+                project_id: (cleanedProject?.isEmpty == false) ? cleanedProject : nil
+            )
+        )
+        return try await execute(request, expecting: FleetPulseSnapshot.self)
+    }
+
+    public func listBotSessions(
+        botId: String? = nil,
+        projectId: String? = nil,
+        lifecycleState: String? = "active",
+        limit: Int? = 50
+    ) async throws -> BotSessionsListResponse {
+        struct Payload: Encodable {
+            let bot_id: String?
+            let project_id: String?
+            let lifecycle_state: String?
+            let limit: Int?
+        }
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedLifecycle = lifecycleState?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { max(1, min($0, 100)) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/sessions/list",
+            body: Payload(
+                bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil,
+                project_id: (cleanedProject?.isEmpty == false) ? cleanedProject : nil,
+                lifecycle_state: (cleanedLifecycle?.isEmpty == false) ? cleanedLifecycle : nil,
+                limit: clampedLimit
+            )
+        )
+        return try await execute(request, expecting: BotSessionsListResponse.self)
+    }
+
+    public func listSessionRouteEvents(
+        botId: String? = nil,
+        sessionKey: String? = nil,
+        state: String? = nil,
+        limit: Int? = 20
+    ) async throws -> [SessionRouteEvent] {
+        struct Payload: Encodable {
+            let bot_id: String?
+            let session_key: String?
+            let state: String?
+            let limit: Int?
+        }
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSession = sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedState = state?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { max(1, min($0, 100)) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/session_routing/events_list",
+            body: Payload(
+                bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil,
+                session_key: (cleanedSession?.isEmpty == false) ? cleanedSession : nil,
+                state: (cleanedState?.isEmpty == false) ? cleanedState : nil,
+                limit: clampedLimit
+            )
+        )
+        let response = try await execute(request, expecting: SessionRouteEventsListResponse.self)
+        return response.events
+    }
+
+    public func reassignSessionBot(_ payload: SessionReassignBotRequest) async throws -> SessionReassignBotResponse {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/session_routing/reassign_bot",
+            body: payload
+        )
+        return try await execute(request, expecting: SessionReassignBotResponse.self)
+    }
+
+    public func rerouteSessionEvent(_ payload: SessionRerouteRequest) async throws -> SessionRerouteResponse {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/session_routing/reroute",
+            body: payload
+        )
+        return try await execute(request, expecting: SessionRerouteResponse.self)
     }
 
     public func sendOperatorChat(
