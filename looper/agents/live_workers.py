@@ -1694,7 +1694,8 @@ class LiveWorkerPool:
                 session_path = self._safe_direct_chat_path(spec.dispatch_id, "session")
                 label = f"live-direct-{spec.dispatch_id}"
             session_dir = await asyncio.to_thread(_ensure_dir, session_path)
-            session = build_live_session(
+            session = await asyncio.to_thread(
+                build_live_session,
                 launch=launch,
                 work_dir=spec.work_dir,
                 prompt_file=spec.prompt_file,

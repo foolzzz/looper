@@ -1130,3 +1130,173 @@ def test_limit_switch_cache_refreshes_and_stops_collection(monkeypatch, last_set
         assert settings.await_count == 2
 
     asyncio.run(run())
+
+
+def test_codex_app_server_startup_rpc_timeout_defaults_and_live_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    # Default production budgets: CodexChannel steer stays within WORKER_INPUT_DELIVERY_TIMEOUT (4.5s),
+    # while app-server session RPCs default to 15s and cold startup RPCs (initialize/thread/start) get >= 20s (30s).
+    assert codex_steer._REQUEST_TIMEOUT_SEC <= 4.0
+    assert codex_steer._APP_SERVER_REQUEST_TIMEOUT_SEC >= 15.0
+    default_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+    assert default_session._request_timeout >= 15.0
+    assert default_session._start_rpc_timeout() >= 20.0
+
+    # Pools created BEFORE monkeypatching (including _DEFAULT_SHARED_POOL) must resolve live _REQUEST_TIMEOUT_SEC.
+    default_pool = CodexSharedServerPool()
+    explicit_pool = CodexSharedServerPool(request_timeout_sec=1.5)
+    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._start_rpc_timeout() >= 20.0
+
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+    patched_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+    assert patched_session._request_timeout == pytest.approx(0.05)
+    assert patched_session._start_rpc_timeout() == pytest.approx(0.05 * codex_steer._START_RPC_TIMEOUT_MULTIPLIER)
+    assert default_session._request_timeout == pytest.approx(0.05)
+    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._request_timeout == pytest.approx(0.05)
+
+    # Explicit overrides stay intact even when module default is monkeypatched.
+    assert explicit_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._request_timeout == pytest.approx(1.5)
+    explicit_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m", request_timeout=2.5)
+    assert explicit_session._request_timeout == pytest.approx(2.5)
+    assert explicit_session._start_rpc_timeout() == pytest.approx(2.5 * codex_steer._START_RPC_TIMEOUT_MULTIPLIER)
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+def test_codex_app_server_startup_rpcs_use_multiplier_and_respect_monkeypatch(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool,
+) -> None:
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    # Base timeout is 0.10s, startup RPC timeout is 2x = 0.20s.
+    # A 0.13s delay on initialize / thread/resume / thread/start exceeds base timeout
+    # but succeeds under the startup multiplier; a stalled startup times out quickly (< 1.0s).
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.10)
+
+    class _FakeAppServerProc:
+        def __init__(self, *, delay_sec: float, stall: bool = False) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._delay_sec = delay_sec
+            self._stall = stall
+            self._tasks: list[asyncio.Task[None]] = []
+            self.methods: list[str] = []
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    method = msg.get("method")
+                    if isinstance(method, str):
+                        proc.methods.append(method)
+                    if "id" not in msg or proc._stall:
+                        return
+                    req_id = msg["id"]
+
+                    async def _respond() -> None:
+                        await asyncio.sleep(proc._delay_sec)
+                        if method == "initialize":
+                            reply = {"id": req_id, "result": {}}
+                        elif method == "thread/resume":
+                            reply = {"id": req_id, "error": {"code": -1, "message": "missing"}}
+                        elif method == "thread/start":
+                            reply = {"id": req_id, "result": {"thread": {"id": "th-slow-start"}}}
+                        else:
+                            reply = {"id": req_id, "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+
+                    proc._tasks.append(asyncio.create_task(_respond()))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+            for task in self._tasks:
+                task.cancel()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> None:
+        if use_shared_pool:
+            slow_proc = _FakeAppServerProc(delay_sec=0.13)
+
+            async def _spawn_slow(*args: Any, **kwargs: Any) -> Any:
+                return slow_proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn_slow)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", resume_session_id="th-old",
+                    fallback_to_dedicated=False,
+                )
+                tid = await session.start()
+                assert tid == "th-slow-start"
+                assert slow_proc.methods[:3] == ["initialize", "initialized", "thread/resume"]
+                assert "thread/start" in slow_proc.methods
+                await session.stop()
+            finally:
+                await pool.close()
+
+            stalled_proc = _FakeAppServerProc(delay_sec=0.0, stall=True)
+
+            async def _spawn_stalled(*args: Any, **kwargs: Any) -> Any:
+                return stalled_proc
+
+            stalled_pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn_stalled)
+            try:
+                stalled_session = stalled_pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                t0 = asyncio.get_running_loop().time()
+                with pytest.raises(TimeoutError):
+                    await stalled_session.start()
+                assert asyncio.get_running_loop().time() - t0 < 1.0
+            finally:
+                await stalled_pool.close()
+        else:
+            slow_proc = _FakeAppServerProc(delay_sec=0.13)
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m",
+                resume_session_id="th-old", process=slow_proc,  # type: ignore[arg-type]
+            )
+            try:
+                tid = await session.start()
+                assert tid == "th-slow-start"
+                assert slow_proc.methods[:3] == ["initialize", "initialized", "thread/resume"]
+                assert "thread/start" in slow_proc.methods
+            finally:
+                await session.stop()
+
+            stalled_proc = _FakeAppServerProc(delay_sec=0.0, stall=True)
+            stalled_session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=stalled_proc,  # type: ignore[arg-type]
+            )
+            t0 = asyncio.get_running_loop().time()
+            with pytest.raises(TimeoutError):
+                await stalled_session.start()
+            assert asyncio.get_running_loop().time() - t0 < 1.0
+
+    asyncio.run(run())

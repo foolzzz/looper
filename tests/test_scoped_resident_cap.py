@@ -431,3 +431,97 @@ def test_refuses_evicting_busy_acp_session_and_non_acp_refusal(fleet):
 
     asyncio.run(check())
 
+
+def _task_wake_envelope(agent, task_id: str) -> MessageEnvelope:
+    return MessageEnvelope.create(
+        source=channel_address("web", "channel-web"),
+        target=manager_address(agent.agent_id),
+        message_type=MessageType.USER_MESSAGE,
+        payload={"text": f"[LIVE WORKER WAKE] task {task_id}"},
+        metadata={
+            "origin_channel_id": "channel-web",
+            "task_id": task_id,
+            "target_session_key": f"task:web:{task_id}",
+            "live_worker_wake": {"task_id": task_id, "reason": "worker_completed"},
+        },
+    )
+
+
+@pytest.mark.parametrize("name,mode", [("manager", "off"), ("scoped-a", "scoped")])
+def test_interactive_session_still_fails_with_resident_busy_after_resident_wait(
+    fleet, monkeypatch, name, mode,
+):
+    from looper.agents.tiers.manager import TurnFailed
+
+    monkeypatch.setattr(manager_routing, "RESIDENT_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(manager_routing, "TASK_RESIDENT_WAIT_SECONDS", 0.4)
+
+    async def check():
+        agent = fleet(name, mode)
+        session_routing.set_max_resident(2)
+        session_routing.set_max_resident_total(2)
+        busy = group(agent, "busy-interactive", started=True, stops=True)
+        await busy.turn_lock.acquire()
+        try:
+            waiting_group = group(agent, "interactive-wait", started=False)
+            with pytest.raises(TurnFailed) as exc_info:
+                await agent._router.admit(waiting_group, message(agent))
+            assert exc_info.value.error == "resident_busy"
+
+            # Direct interactive human message to a SessionKind.TASK thread (no wake metadata) also uses RESIDENT_WAIT_SECONDS.
+            human_task = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-human"))
+            human_task.claude = Resident(started=False)
+            with pytest.raises(TurnFailed) as human_exc:
+                await agent._router.admit(human_task, message(agent))
+            assert human_exc.value.error == "resident_busy"
+        finally:
+            busy.turn_lock.release()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("name,mode", [("manager", "off"), ("scoped-a", "scoped")])
+def test_task_background_wake_waits_past_resident_wait_and_admits_when_slot_frees(
+    fleet, monkeypatch, caplog, name, mode,
+):
+    monkeypatch.setattr(manager_routing, "RESIDENT_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(manager_routing, "TASK_RESIDENT_WAIT_SECONDS", 0.5)
+
+    async def check():
+        agent = fleet(name, mode)
+        session_routing.set_max_resident(2)
+        session_routing.set_max_resident_total(2)
+        busy = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-busy-1"))
+        busy.claude = Resident(started=True, stops=True)
+        busy.last_activity = 10
+        await busy.turn_lock.acquire()
+
+        waiting_task = agent._router.session(SessionKey(SessionKind.TASK, "web", "task-wake-2"))
+        waiting_task.claude = Resident(started=False)
+        waiting_task.last_activity = 20
+        wake = _task_wake_envelope(agent, "task-wake-2")
+
+        admit_task = asyncio.create_task(agent._router.admit(waiting_task, wake))
+        try:
+            # Wait well past RESIDENT_WAIT_SECONDS (0.05s); the background task wake must NOT fail with resident_busy.
+            await asyncio.sleep(0.12)
+            assert not admit_task.done()
+
+            # Once the busy task finishes its turn, it becomes idle immediately and _turn_ended wakes the waiter.
+            busy.turn_lock.release()
+            assert agent._router.idle(busy) is True
+            await agent._router._turn_ended(busy)
+
+            await asyncio.wait_for(admit_task, 1.0)
+            assert not busy.claude.started
+            await agent._router.release(waiting_task)
+        finally:
+            if busy.turn_lock.locked():
+                busy.turn_lock.release()
+            admit_task.cancel()
+            await asyncio.gather(admit_task, return_exceptions=True)
+
+    with caplog.at_level("INFO"):
+        asyncio.run(check())
+    assert "task wake task:web:task-wake-2 waiting for a free resident slot" in caplog.text
+

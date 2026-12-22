@@ -121,7 +121,6 @@ looper/agents/tiers/decisions.py	Dispatch.save	0	plain-timeout
 looper/agents/tiers/decisions.py	step_decision	0	plain-timeout
 looper/agents/tiers/manager.py	ManagerAgent._converse.handled	0	stop-or-cancel-path
 looper/agents/tiers/manager_budget.py	_compact	0	stop-or-cancel-path
-looper/agents/tiers/manager_routing.py	SessionRouter._wait_for_room	0	stop-or-cancel-path
 looper/agents/tiers/planner.py	PlannerAgent._run_consult	0	stop-or-cancel-path
 looper/agents/tiers/planner.py	PlannerAgent._exchange_once	0	stop-or-cancel-path
 looper/agents/tiers/task_manager_context.py	_compact	0	stop-or-cancel-path
