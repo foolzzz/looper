@@ -89,6 +89,8 @@ OPERATIONS = (
 
 
 async def impact(server, operation, arguments, principal, headers):
+    if operation.operation_id not in ("tasks.delete", "workspaces.discard"):
+        return None
     task_id = arguments["task_id"].strip() if operation.operation_id == "tasks.delete" else arguments["task_id"]
     task = await tasks.get_task(task_id)
     if task is None:
