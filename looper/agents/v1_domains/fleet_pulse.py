@@ -135,6 +135,7 @@ OPERATIONS = (
                 "bot_id": {"type": "string", "minLength": 1, "maxLength": 96},
                 "project_id": {"type": "string", "minLength": 1, "maxLength": 96},
             },
+            [],
             closed=True,
         ),
         _PULSE_RES,
