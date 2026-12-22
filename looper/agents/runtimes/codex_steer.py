@@ -1243,8 +1243,51 @@ class CodexAppServerSession:
             self._release_shared()
             raise
 
+    async def _teardown_dedicated(self) -> None:
+        """Tear down dedicated subprocess, tasks, and pending RPCs without permanently closing the session."""
+        self._started = False
+        self._turn_id = None
+        proc = self._process
+        reader_task = self._reader_task
+        stderr_task = self._stderr_task
+        try:
+            if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+            if reader_task is not None and not reader_task.done():
+                reader_task.cancel()
+                await asyncio.gather(reader_task, return_exceptions=True)
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.terminate()
+                    async with asyncio.timeout(2.0):
+                        await proc.wait()
+                except (TimeoutError, ProcessLookupError, OSError):
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
+        finally:
+            self._reader_task = None
+            self._stderr_task = None
+            self._process = None
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionResetError("Codex app-server closed"))
+            self._pending.clear()
+
     async def _start_dedicated(self) -> str:
+        if self._process is not None and (
+            self._process.returncode is not None
+            or self._process.stdin is None
+            or self._process.stdin.is_closing()
+        ):
+            await self._teardown_dedicated()
         if self._process is None:
+            self._stderr_tail.clear()
             self._process = await asyncio.create_subprocess_exec(
                 *self._command,
                 cwd=self._cwd,
@@ -1273,7 +1316,7 @@ class CodexAppServerSession:
             self._started = True
             return thread_id
         except BaseException:
-            await self.stop()
+            await self._teardown_dedicated()
             raise
 
     async def start(self) -> str:
@@ -1296,11 +1339,12 @@ class CodexAppServerSession:
         return await self._start_dedicated()
 
     async def _drain_stderr(self) -> None:
-        if self._process is None or self._process.stderr is None:
+        stderr = self._process.stderr if self._process is not None else None
+        if stderr is None:
             return
         max_bytes = 16384
         try:
-            while chunk := await self._process.stderr.read(4096):
+            while chunk := await stderr.read(4096):
                 self._stderr_tail.extend(chunk)
                 if len(self._stderr_tail) > max_bytes:
                     del self._stderr_tail[:-max_bytes]
@@ -1502,33 +1546,10 @@ class CodexAppServerSession:
     async def stop(self) -> None:
         """Detach from a shared server or terminate the dedicated persistent app-server process."""
         self._closed = True
+        self._started = False
         self._turn_id = None
         if self._shared_server is not None:
             self._release_shared()
             return
-        proc = self._process
-        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        if self._reader_task is not None and not self._reader_task.done():
-            self._reader_task.cancel()
-            await asyncio.gather(self._reader_task, return_exceptions=True)
-        self._reader_task = None
-        if self._stderr_task is not None and not self._stderr_task.done():
-            self._stderr_task.cancel()
-            await asyncio.gather(self._stderr_task, return_exceptions=True)
-        self._stderr_task = None
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-                async with asyncio.timeout(2.0):
-                    await proc.wait()
-            except (TimeoutError, ProcessLookupError, OSError):
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await proc.wait()
-        self._process = None
+        await self._teardown_dedicated()
 
