@@ -1137,17 +1137,18 @@ def test_codex_app_server_startup_rpc_timeout_defaults_and_live_monkeypatch(monk
     from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
 
     # Default production budgets: CodexChannel steer stays within WORKER_INPUT_DELIVERY_TIMEOUT (4.5s),
-    # while app-server session RPCs default to 15s and cold startup RPCs (initialize/thread/start) get >= 20s (30s).
-    assert codex_steer._REQUEST_TIMEOUT_SEC <= 4.0
-    assert codex_steer._APP_SERVER_REQUEST_TIMEOUT_SEC >= 15.0
+    # while app-server session RPCs default to 15s and cold startup RPCs (initialize/thread/start) get 60s (4x).
+    assert codex_steer._REQUEST_TIMEOUT_SEC == pytest.approx(4.0)
+    assert codex_steer._APP_SERVER_REQUEST_TIMEOUT_SEC == pytest.approx(15.0)
+    assert codex_steer._START_RPC_TIMEOUT_MULTIPLIER == pytest.approx(4.0)
     default_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
-    assert default_session._request_timeout >= 15.0
-    assert default_session._start_rpc_timeout() >= 20.0
+    assert default_session._request_timeout == pytest.approx(15.0)
+    assert default_session._start_rpc_timeout() == pytest.approx(60.0)
 
     # Pools created BEFORE monkeypatching (including _DEFAULT_SHARED_POOL) must resolve live _REQUEST_TIMEOUT_SEC.
     default_pool = CodexSharedServerPool()
     explicit_pool = CodexSharedServerPool(request_timeout_sec=1.5)
-    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._start_rpc_timeout() >= 20.0
+    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._start_rpc_timeout() == pytest.approx(60.0)
 
     monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
     patched_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
@@ -1170,7 +1171,7 @@ def test_codex_app_server_startup_rpcs_use_multiplier_and_respect_monkeypatch(
     from looper.agents.runtimes import codex_steer
     from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
 
-    # Base timeout is 0.10s, startup RPC timeout is 2x = 0.20s.
+    # Base timeout is 0.10s, startup RPC timeout is 4x = 0.40s.
     # A 0.13s delay on initialize / thread/resume / thread/start exceeds base timeout
     # but succeeds under the startup multiplier; a stalled startup times out quickly (< 1.0s).
     monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.10)
@@ -1300,3 +1301,200 @@ def test_codex_app_server_startup_rpcs_use_multiplier_and_respect_monkeypatch(
             assert asyncio.get_running_loop().time() - t0 < 1.0
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+@pytest.mark.parametrize("stderr_case", ["empty", "multiline", "long"])
+def test_codex_app_server_rpc_timeout_includes_method_deadline_and_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool, stderr_case: str,
+) -> None:
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    # Base timeout 0.05s -> startup multiplier 4x = 0.2s for thread/start.
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+
+    if stderr_case == "empty":
+        stderr_bytes = b""
+    elif stderr_case == "multiline":
+        stderr_bytes = b"line one\n  line two\twith spaces  \nfinal error\n"
+    else:
+        stderr_bytes = b"HEAD_DROPPED\n" + b"err " * 150 + b"\nTAIL_KEPT"
+
+    class _StallThreadStartProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            if stderr_bytes:
+                self.stderr.feed_data(stderr_bytes)
+            self.stderr.feed_eof()
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    method = msg.get("method")
+                    if method == "initialize" and "id" in msg:
+                        reply = {"id": msg["id"], "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+                    # Stall thread/start intentionally without replying.
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> str:
+        proc = _StallThreadStartProc()
+        if use_shared_pool:
+            async def _spawn(*args: Any, **kwargs: Any) -> Any:
+                return proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                with pytest.raises(TimeoutError) as exc_info:
+                    await session.start()
+                return str(exc_info.value)
+            finally:
+                await pool.close()
+        else:
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=proc,  # type: ignore[arg-type]
+            )
+            with pytest.raises(TimeoutError) as exc_info:
+                await session.start()
+            return str(exc_info.value)
+
+    message = asyncio.run(run())
+    assert message.startswith("Codex app-server 'thread/start' timed out after 0.2s")
+    assert "\n" not in message
+    if stderr_case == "empty":
+        assert message == "Codex app-server 'thread/start' timed out after 0.2s"
+    elif stderr_case == "multiline":
+        assert "(stderr: line one line two with spaces final error)" in message
+    else:
+        assert "TAIL_KEPT" in message
+        assert "HEAD_DROPPED" not in message
+        _, stderr_part = message.split("(stderr: ", 1)
+        assert len(stderr_part.removesuffix(")")) <= 400
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+def test_codex_app_server_rpc_timeout_redacts_secrets_and_ansi_in_stderr(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool,
+) -> None:
+    from looper.agents import log_redaction
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+    registered_secret = "registered-secret-value-99"
+    monkeypatch.setattr(log_redaction, "_secrets", (*log_redaction._secrets, registered_secret))
+    raw_stderr = (
+        "\x1b[31mauth failed\x1b[0m: Authorization: Bearer top-secret-bearer-token-1234 "
+        "api_key=sk-live_1234567890abcdef "
+        f"registered={registered_secret} "
+        "url=https://api.telegram.org/bot12345678:AAsecretTokenXYZ/getUpdates"
+    ).encode("utf-8")
+
+    class _SecretStderrStallProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(raw_stderr)
+            self.stderr.feed_eof()
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    if msg.get("method") == "initialize" and "id" in msg:
+                        reply = {"id": msg["id"], "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> str:
+        proc = _SecretStderrStallProc()
+        if use_shared_pool:
+            async def _spawn(*args: Any, **kwargs: Any) -> Any:
+                return proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                with pytest.raises(TimeoutError) as exc_info:
+                    await session.start()
+                return str(exc_info.value)
+            finally:
+                await pool.close()
+        else:
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=proc,  # type: ignore[arg-type]
+            )
+            with pytest.raises(TimeoutError) as exc_info:
+                await session.start()
+            return str(exc_info.value)
+
+    message = asyncio.run(run())
+    assert "Codex app-server 'thread/start' timed out after 0.2s (stderr:" in message
+    assert "auth failed" in message
+    assert "\x1b" not in message
+    assert "top-secret-bearer-token-1234" not in message
+    assert "sk-live_1234567890abcdef" not in message
+    assert registered_secret not in message
+    assert "12345678:AAsecretTokenXYZ" not in message
+    assert "[redacted]" in message
+    assert "***" in message
