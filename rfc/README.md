@@ -15,3 +15,4 @@ Adding a new standard or changing an existing one requires a pull request. When 
 | RFC | Title | Status | Date |
 | --- | --- | --- | --- |
 | [0001](0001-model-uses-are-configurable.md) | Model Uses Are Configurable | Accepted | 2026-12-05 |
+| [0002](0002-acp-first-and-warm-pool.md) | ACP-First Runtime Transport and Option-A Warm Pool | Accepted | 2026-12-21 |
