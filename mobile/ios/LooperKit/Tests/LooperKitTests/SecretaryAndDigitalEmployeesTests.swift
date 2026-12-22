@@ -533,9 +533,9 @@ struct SecretaryAndDigitalEmployeesTests {
         store.languagePreference = .en
         #expect(store.effectiveLanguageCode == "en")
         #expect(store.isChineseLocale == false)
-        #expect(store.tx("前台秘书", "Front-Desk Secretary") == "Front-Desk Secretary")
-        #expect(store.activeManagerDisplayName == "Front-Desk Secretary")
-        #expect(store.activeRoleBadgeText == "Front-Desk Secretary")
+        #expect(store.tx("秘书", "Secretary") == "Secretary")
+        #expect(store.activeManagerDisplayName == "Secretary")
+        #expect(store.activeRoleBadgeText == "Secretary")
 
         let reloadedStore = LooperStore(
             tokenStore: tokenStore,
@@ -577,7 +577,7 @@ struct SecretaryAndDigitalEmployeesTests {
         #expect(store.selectedManagerId == "ios-lead")
         #expect(store.isCurrentTargetFrontDeskSecretary == false)
         #expect(store.activeManagerDisplayName == "iOS 专家")
-        #expect(store.activeRoleBadgeText == "Digital Employee")
+        #expect(store.activeRoleBadgeText == "Bot")
 
         await store.returnToFrontDeskSecretary()
         #expect(store.selectedManagerId == "manager")

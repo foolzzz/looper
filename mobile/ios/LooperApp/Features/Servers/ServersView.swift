@@ -198,7 +198,7 @@ struct ServersView: View {
                         if let snapshot = store.snapshot {
                             let version = snapshot.serverVersion.isEmpty ? (resolvedHealth?.version ?? "") : snapshot.serverVersion
                             LabeledContent(store.tx("服务版本", "Server Version"), value: version.isEmpty ? store.tx("未知", "Unknown") : version)
-                            LabeledContent(store.tx("数字员工数量", "Digital Employees"), value: "\(snapshot.managersCount)")
+                            LabeledContent(store.tx("Bot 数量", "Bots"), value: "\(snapshot.managersCount)")
                             LabeledContent(store.tx("路由模式", "Routing Mode"), value: snapshot.routingMode.capitalized)
                         } else if let health = resolvedHealth, !health.version.isEmpty {
                             LabeledContent(store.tx("服务版本", "Server Version"), value: health.version)

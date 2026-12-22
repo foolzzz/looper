@@ -16,6 +16,7 @@ struct ManagerChatView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isShowingFileImporter: Bool = false
     @State private var isShowingSessionSwitcher: Bool = false
+    @State private var activeRouteCorrectionTarget: SessionRouteCorrectionTarget?
     @State private var isSteerModeActive: Bool = false
     @State private var forkStatusNotice: String?
     @State private var attachmentError: String?
@@ -108,7 +109,7 @@ struct ManagerChatView: View {
                         } label: {
                             Image(systemName: "line.3.horizontal")
                         }
-                        .accessibilityLabel(store.tx("切换角色或会话", "Switch Role or Session"))
+                        .accessibilityLabel(store.tx("切换 Bot 或会话", "Switch Bot or Session"))
                     }
                 }
                 ToolbarItem(placement: .principal) {
@@ -120,8 +121,8 @@ struct ManagerChatView: View {
                             HStack(spacing: 4) {
                                 Text(
                                     store.isCurrentTargetFrontDeskSecretary
-                                        ? store.tx("前台秘书", "Secretary")
-                                        : store.tx("后台员工", "Employee")
+                                        ? store.tx("秘书", "Secretary")
+                                        : "Bot"
                                 )
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(
@@ -137,8 +138,8 @@ struct ManagerChatView: View {
                                     .fixedSize(horizontal: true, vertical: false)
 
                                 if !store.isCurrentTargetFrontDeskSecretary
-                                    || (store.activeManagerDisplayName != store.tx("前台秘书", "Front-Desk Secretary")
-                                        && store.activeManagerDisplayName != "Front-Desk Secretary") {
+                                    || (store.activeManagerDisplayName != store.tx("秘书", "Secretary")
+                                        && store.activeManagerDisplayName != "Secretary") {
                                     Text(store.activeManagerDisplayName)
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.primary)
@@ -165,6 +166,20 @@ struct ManagerChatView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.activeServer != nil && store.activeServer?.scope.allowsWrites != false && store.allActiveBotTargets.count > 1 {
+                        Button {
+                            LooperHaptics.impactLight()
+                            activeRouteCorrectionTarget = SessionRouteCorrectionTarget(
+                                fromBotId: store.selectedManagerId,
+                                fromBotName: store.activeManagerDisplayName,
+                                sessionKey: store.activeSessionKey,
+                                sessionTitle: localizedActiveSessionTitle
+                            )
+                        } label: {
+                            Image(systemName: "arrow.triangle.swap")
+                        }
+                        .accessibilityLabel(store.tx("转派 Bot / 重路由", "Reassign Bot / Reroute"))
+                    }
                     if store.activeServer != nil && !store.messages.isEmpty {
                         Button {
                             LooperHaptics.impactLight()
@@ -196,6 +211,11 @@ struct ManagerChatView: View {
             .sheet(isPresented: $isShowingSessionSwitcher) {
                 ManagerSessionSwitcherSheet(store: store)
             }
+            .sheet(item: $activeRouteCorrectionTarget) { target in
+                SessionRouteCorrectionSheet(target: target, store: store) { notice in
+                    forkStatusNotice = notice
+                }
+            }
             .fileImporter(
                 isPresented: $isShowingFileImporter,
                 allowedContentTypes: [.data, .text, .pdf, .image],
@@ -220,13 +240,13 @@ struct ManagerChatView: View {
 
     private var directEmployeeReturnBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "person.badge.shield.checkmark")
+            Image(systemName: "cpu.fill")
                 .font(.caption)
                 .foregroundStyle(Color.indigo)
             Text(
                 store.tx(
-                    "当前直连后台数字员工「\(store.activeManagerDisplayName)」",
-                    "Direct chat with \(store.activeManagerDisplayName)"
+                    "当前 Bot「\(store.activeManagerDisplayName)」",
+                    "Chatting with Bot \(store.activeManagerDisplayName)"
                 )
             )
             .font(.caption.weight(.medium))
@@ -237,7 +257,7 @@ struct ManagerChatView: View {
                 LooperHaptics.impactLight()
                 Task { await store.returnToFrontDeskSecretary() }
             } label: {
-                Text(store.tx("返回前台秘书", "Back to Secretary"))
+                Text(store.tx("返回秘书", "Back to Secretary"))
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
@@ -454,7 +474,7 @@ struct ManagerChatView: View {
                     isSteerModeActive
                         ? store.tx("输入中段纠偏指令...", "Enter mid-turn steer...")
                         : (store.isCurrentTargetFrontDeskSecretary
-                            ? store.tx("给前台秘书发消息...", "Ask Front-Desk Secretary...")
+                            ? store.tx("给秘书发消息...", "Ask Secretary...")
                             : store.tx("发消息给 \(store.activeManagerDisplayName)...", "Message \(store.activeManagerDisplayName)...")),
                     text: $draftText,
                     axis: .vertical
@@ -871,7 +891,7 @@ private struct ToolActivityChipStrip: View {
 }
 
 /// Collapsed-by-default delegation receipt capsule with lazy handoff status fetch
-/// (`POST /api/v1/employee_collab/list`) and one-tap jumps to the Digital Employee or Workbench task.
+/// (`POST /api/v1/employee_collab/list`) and one-tap jumps to the Bot Session or Workbench task.
 private struct DelegationCapsuleCard: View {
     let capsule: DelegationReceiptCapsule
     let store: LooperStore
@@ -1061,8 +1081,8 @@ private struct DelegationCapsuleCard: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(
                             store.tx(
-                                "暂未获取到协作单实时状态，可直接进入该数字员工会话查看。",
-                                "Live handoff details are unavailable. Open the Digital Employee thread directly."
+                                "暂未获取到协作单实时状态，可直接进入该 Bot 会话查看。",
+                                "Live handoff details are unavailable. Open the Bot session directly."
                             )
                         )
                         .font(.caption)
@@ -1091,7 +1111,7 @@ private struct DelegationCapsuleCard: View {
             Task { await store.openBackOfficeEmployeeChat(capsule.managerId) }
         } label: {
             Label(
-                store.tx("直达员工会话", "Open Employee Chat"),
+                store.tx("打开 \(capsule.targetName) 会话", "Open \(capsule.targetName) Session"),
                 systemImage: "bubble.left.and.bubble.right.fill"
             )
             .font(.caption.weight(.semibold))
@@ -1377,13 +1397,13 @@ private struct ManagerEmptyStateView: View {
     private var suggestions: [String] {
         if isFrontDeskSecretary {
             return [
-                store.tx("汇总当前运行中的任务和阻塞项", "Summarize running tasks and blockers"),
+                store.tx("汇总当前运行中的会话与阻塞项", "Summarize running sessions and blockers"),
                 store.tx("查看是否有需要我审批的事项或 PR", "Check if any approvals or PR reviews need me"),
-                store.tx("展示今日各数字员工开销与系统健康状态", "Show today's Digital Employee spend and health"),
+                store.tx("展示今日各 Bot 开销与系统健康状态", "Show today's Bot spend and system health"),
             ]
         }
         return [
-            store.tx("汇报你当前负责任务的最新进展", "Report latest progress on your active tasks"),
+            store.tx("汇报你当前负责会话与 Worker 的最新进展", "Report latest progress on your active sessions and Workers"),
             store.tx("列出当前待解决的风险与阻塞点", "List current risks and blockers in your domain"),
             store.tx("梳理接下来优先推进的工作计划", "Outline the next priority plan for this domain"),
         ]
@@ -1392,7 +1412,7 @@ private struct ManagerEmptyStateView: View {
     private var displayTitle: String {
         if isFrontDeskSecretary {
             let trimmed = managerName.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? store.tx("前台秘书", "Front-Desk Secretary") : trimmed
+            return trimmed.isEmpty ? store.tx("秘书", "Secretary") : trimmed
         }
         return managerName
     }
@@ -1400,8 +1420,8 @@ private struct ManagerEmptyStateView: View {
     private var displaySubtitle: String {
         if isFrontDeskSecretary {
             return store.tx(
-                "统一接待你的日常需求，可直接回复或委派给对应领域的后台数字员工跟进。",
-                "Your unified front desk — answers directly or delegates domain work to back-office Digital Employees."
+                "统一接待你的日常需求，可直接回复或路由给对应领域的 Bot 与 Worker 跟进。",
+                "Your unified Secretary — answers directly or routes domain work to specialized Bots and Workers."
             )
         }
         let trimmed = managerDescription.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1409,14 +1429,14 @@ private struct ManagerEmptyStateView: View {
             return trimmed
         }
         return store.tx(
-            "正在与该领域数字员工直接对话（后台直连会话）。",
-            "Direct domain conversation with this Digital Employee."
+            "正在与 Bot「\(managerName)」进行 Session 对话。",
+            "Session conversation with Bot \(managerName)."
         )
     }
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: isFrontDeskSecretary ? "sparkles" : "person.badge.shield.checkmark")
+            Image(systemName: isFrontDeskSecretary ? "sparkles" : "cpu.fill")
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(isFrontDeskSecretary ? LooperTheme.accent : Color.indigo)
 
@@ -1426,8 +1446,8 @@ private struct ManagerEmptyStateView: View {
 
                 StatusPill(
                     isFrontDeskSecretary
-                        ? store.tx("统一入口", "Reception")
-                        : store.tx("后台数字员工", "Digital Employee"),
+                        ? store.tx("秘书", "Secretary")
+                        : "Bot",
                     color: isFrontDeskSecretary ? LooperTheme.accent : Color.indigo
                 )
             }
@@ -1493,8 +1513,19 @@ struct UnpairedPromptView: View {
     }
 }
 
-/// Partitioned Roles & Sessions Switcher sheet distinguishing Front-Desk Secretary,
-/// active back-office Digital Employees, collapsed archived/disabled employees, and sessions.
+/// Target payload identifying a Bot Session eligible for Reassign Bot / Reroute correction.
+private struct SessionRouteCorrectionTarget: Identifiable, Equatable {
+    let fromBotId: String
+    let fromBotName: String
+    let sessionKey: String
+    let sessionTitle: String
+
+    var id: String { "\(fromBotId):\(sessionKey)" }
+}
+
+/// Session-First Bot -> Session switcher distinguishing Secretary, active Bots,
+/// per-Bot Sessions (with project badge, runtime status, active Worker count, and + New Session),
+/// and 1-tap Reassign Bot / Reroute correction guarded for read-only devices.
 private struct ManagerSessionSwitcherSheet: View {
     @Bindable var store: LooperStore
     @Environment(\.dismiss) private var dismiss
@@ -1503,10 +1534,16 @@ private struct ManagerSessionSwitcherSheet: View {
     @State private var renamingSession: ManagerSessionInfo?
     @State private var renameDraft: String = ""
     @State private var isCreating: Bool = false
-    @State private var isShowingArchivedEmployees: Bool = false
+    @State private var isShowingArchivedBots: Bool = false
+    @State private var routeCorrectionTarget: SessionRouteCorrectionTarget?
+    @State private var routingNotice: String?
 
     private var isReadOnly: Bool {
         store.activeServer?.scope.allowsWrites == false
+    }
+
+    private var canRouteCorrect: Bool {
+        !isReadOnly && store.allActiveBotTargets.count > 1
     }
 
     private var selectableSessions: [ManagerSessionInfo] {
@@ -1521,6 +1558,19 @@ private struct ManagerSessionSwitcherSheet: View {
         selectableSessions.filter { !$0.isTaskSession }
     }
 
+    /// Extra workspace sessions from `/api/v1/sessions/list` not already listed in `managerSessions`.
+    private var extraWorkspaceSessions: [FleetPulseSessionItem] {
+        let existingKeys = Set(selectableSessions.map(\.key))
+        let existingIds = Set(selectableSessions.compactMap(\.sessionId))
+        return store.botSessions.filter { item in
+            item.botId == store.selectedManagerId
+                && !item.isArchived
+                && !existingKeys.contains(item.sessionKey)
+                && !existingIds.contains(item.effectiveChatSessionId)
+                && item.sessionKey != "main"
+        }
+    }
+
     private var hasExplicitMainSession: Bool {
         operatorSessions.contains { ($0.sessionId ?? $0.key) == "main" }
     }
@@ -1528,358 +1578,248 @@ private struct ManagerSessionSwitcherSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // Section 1: Front-Desk Secretary
-                Section(store.tx("前台接待", "Front-Desk Secretary")) {
-                    if store.frontDeskManagers.isEmpty {
-                        Button {
-                            LooperHaptics.impactLight()
-                            Task {
-                                await store.returnToFrontDeskSecretary()
-                                dismiss()
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(store.tx("前台秘书", "Front-Desk Secretary"))
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        StatusPill(store.tx("统一入口", "Reception"), color: LooperTheme.accent)
-                                    }
-                                }
-                                Spacer()
-                                if store.isCurrentTargetFrontDeskSecretary {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(LooperTheme.accent)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        ForEach(store.frontDeskManagers) { manager in
+                if let routingNotice {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(LooperTheme.success)
+                            Text(routingNotice)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                            Spacer()
                             Button {
-                                LooperHaptics.impactLight()
-                                Task {
-                                    await store.selectManager(manager.id)
-                                    dismiss()
-                                }
+                                self.routingNotice = nil
                             } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(store.displayName(for: manager))
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(Color.primary)
-                                            StatusPill(store.tx("统一入口", "Reception"), color: LooperTheme.accent)
-                                            if manager.state?.busy == true {
-                                                StatusPill(store.tx("忙碌", "busy"), color: LooperTheme.warning)
-                                            }
-                                        }
-                                        if !manager.description.isEmpty {
-                                            Text(manager.description)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if store.selectedManagerId == manager.id {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(LooperTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                // Section 2: Back-Office Digital Employees (Domain Leaders)
-                Section(store.tx("后台数字员工（领域负责人）", "Digital Employees (Domain Leaders)")) {
-                    if store.activeBackOfficeEmployees.isEmpty && store.archivedOrDisabledEmployees.isEmpty {
-                        Text(store.tx("暂未配置后台数字员工", "No back-office Digital Employees configured"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.activeBackOfficeEmployees) { manager in
-                            let activeCount = store.activeTaskCount(forManagerId: manager.id)
-                            Button {
-                                LooperHaptics.impactLight()
-                                Task {
-                                    await store.openBackOfficeEmployeeChat(manager.id)
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(manager.name)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(Color.primary)
-                                            if manager.state?.busy == true {
-                                                StatusPill(store.tx("忙碌", "busy"), color: LooperTheme.warning)
-                                            }
-                                            if activeCount > 0 {
-                                                Text(store.tx("\(activeCount) 进行中", "\(activeCount) active"))
-                                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                                    .foregroundStyle(Color.indigo)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.indigo.opacity(0.12), in: Capsule())
-                                            }
-                                        }
-                                        if !manager.description.isEmpty {
-                                            Text(manager.description)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer()
-                                    if store.selectedManagerId == manager.id {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(LooperTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if !store.archivedOrDisabledEmployees.isEmpty {
-                            DisclosureGroup(
-                                store.tx(
-                                    "已停用 / 已归档 (\(store.archivedOrDisabledEmployees.count))",
-                                    "Disabled / Archived (\(store.archivedOrDisabledEmployees.count))"
-                                ),
-                                isExpanded: $isShowingArchivedEmployees
-                            ) {
-                                ForEach(store.archivedOrDisabledEmployees) { manager in
-                                    HStack(spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 6) {
-                                                Text(manager.name)
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(.secondary)
-                                                StatusPill(
-                                                    manager.archived
-                                                        ? store.tx("已归档", "archived")
-                                                        : store.tx("已停用", "disabled"),
-                                                    color: .secondary
-                                                )
-                                            }
-                                            if !manager.description.isEmpty {
-                                                Text(manager.description)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.tertiary)
-                                                    .lineLimit(1)
-                                            }
-                                        }
-                                        Spacer()
-                                    }
-                                    .opacity(0.7)
-                                }
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                // Section 3: Per-Task Sessions (Digital Employee task:web:<task_id> threads)
-                if !taskSessions.isEmpty {
-                    Section(store.tx("任务会话", "Task Sessions")) {
-                        ForEach(taskSessions) { session in
-                            let targetId = session.sessionId ?? session.key
-                            let activeWorkers = session.activeWorkerCount ?? 0
-                            Button {
-                                LooperHaptics.impactLight()
-                                Task {
-                                    await store.selectSession(targetId)
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "hammer.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(Color.indigo)
-                                            Text(session.name)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(session.isArchived ? Color.secondary : Color.primary)
-                                                .lineLimit(1)
-                                            if activeWorkers > 0 {
-                                                Text(store.tx("\(activeWorkers) 席位", "\(activeWorkers) active"))
-                                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                                    .foregroundStyle(Color.indigo)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.indigo.opacity(0.14), in: Capsule())
-                                            }
-                                            if let status = session.taskStatus, !status.isEmpty {
-                                                StatusPill(
-                                                    store.localizedStatusLabel(status),
-                                                    color: LooperTheme.statusColor(for: status)
-                                                )
-                                            }
-                                            if session.resident {
-                                                StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
-                                            }
-                                        }
-                                        HStack(spacing: 6) {
-                                            if let taskId = session.taskId, !taskId.isEmpty {
-                                                Text("#\(taskId.count > 12 ? String(taskId.prefix(12)) : taskId)")
-                                                    .font(.caption2.monospaced())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            if let total = session.totalWorkerCount, total > 0 {
-                                                Text(store.tx("共 \(total) 席位", "\(total) workers"))
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            if let cost = session.costUsd {
-                                                Text(String(format: "$%.2f", cost))
-                                                    .font(.caption2.monospacedDigit())
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                    Spacer()
-                                    if store.chatSessionId == targetId {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(LooperTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing) {
-                                if let taskId = session.taskId, !taskId.isEmpty {
-                                    Button {
-                                        LooperHaptics.impactLight()
-                                        dismiss()
-                                        store.jumpToWorkbenchTask(taskId)
-                                    } label: {
-                                        Label(store.tx("打开任务", "Open Task"), systemImage: "arrow.up.right.square")
-                                    }
-                                    .tint(LooperTheme.accent)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Section 4: Sessions
-                Section(store.tx("会话", "Sessions")) {
-                    if store.isCurrentTargetFrontDeskSecretary {
-                        if !isReadOnly {
-                            HStack(spacing: 8) {
-                                TextField(store.tx("新会话名称...", "New session name..."), text: $newSessionName)
-                                    .textFieldStyle(.plain)
-                                Button {
-                                    let name = newSessionName.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !name.isEmpty else { return }
-                                    isCreating = true
-                                    Task {
-                                        defer { isCreating = false }
-                                        if await store.createSession(name: name) != nil {
-                                            newSessionName = ""
-                                            LooperHaptics.success()
-                                            dismiss()
-                                        }
-                                    }
-                                } label: {
-                                    if isCreating {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Text(store.tx("新建", "Create"))
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(newSessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
-                            }
-                        }
-
-                        if !hasExplicitMainSession {
-                            Button {
-                                LooperHaptics.impactLight()
-                                Task {
-                                    await store.selectSession("main")
-                                    dismiss()
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(store.tx("桌面主会话", "Desktop Main"))
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                            StatusPill(store.tx("主会话", "main"), color: LooperTheme.info)
-                                        }
-                                        Text(store.tx("主控制台默认对话线程", "Primary desktop operator thread"))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if store.chatSessionId == "main" {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(LooperTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(operatorSessions) { session in
-                            operatorSessionRow(session)
-                        }
-                    } else if !operatorSessions.isEmpty {
-                        ForEach(operatorSessions) { session in
-                            operatorSessionRow(session)
-                        }
-                    } else {
-                        if taskSessions.isEmpty {
-                            Label(
-                                store.tx(
-                                    "后台数字员工通过直连领域会话接收委派与指令；多会话管理请切换回前台秘书。",
-                                    "Digital Employees use a direct domain thread for handoffs and instructions. Switch to Front-Desk Secretary for multi-session management."
-                                ),
-                                systemImage: "info.circle"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(store.activeManagerDisplayName)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    StatusPill(store.tx("直连会话", "Direct"), color: Color.indigo)
-                                }
-                                Text(store.activeSessionTitle)
+                                Image(systemName: "xmark")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            Spacer()
-                            Image(systemName: "checkmark.circle.fill")
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Section 1: Secretary & Active Bots (Bot -> Session-First Step 1)
+                Section(store.tx("秘书与 Bot", "Secretary & Bots")) {
+                    if store.frontDeskManagers.isEmpty {
+                        botTargetRow(
+                            botId: "manager",
+                            name: store.tx("秘书", "Secretary"),
+                            description: store.tx("统一接待与任务路由", "Unified reception and routing"),
+                            isSecretary: true,
+                            isBusy: false,
+                            activeCount: store.activeTaskCount(forManagerId: "manager")
+                        )
+                    } else {
+                        ForEach(store.frontDeskManagers) { manager in
+                            botTargetRow(
+                                botId: manager.id,
+                                name: store.displayName(for: manager),
+                                description: manager.description,
+                                isSecretary: true,
+                                isBusy: manager.state?.busy == true,
+                                activeCount: store.activeTaskCount(forManagerId: manager.id)
+                            )
+                        }
+                    }
+
+                    ForEach(store.activeBots) { bot in
+                        botTargetRow(
+                            botId: bot.id,
+                            name: bot.name,
+                            description: bot.description,
+                            isSecretary: false,
+                            isBusy: bot.state?.busy == true,
+                            activeCount: store.activeTaskCount(forManagerId: bot.id)
+                        )
+                    }
+
+                    if !store.archivedOrDisabledBots.isEmpty {
+                        DisclosureGroup(
+                            store.tx(
+                                "已停用 / 已归档 Bot (\(store.archivedOrDisabledBots.count))",
+                                "Disabled / Archived Bots (\(store.archivedOrDisabledBots.count))"
+                            ),
+                            isExpanded: $isShowingArchivedBots
+                        ) {
+                            ForEach(store.archivedOrDisabledBots) { bot in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(bot.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                            StatusPill(
+                                                bot.archived
+                                                    ? store.tx("已归档", "archived")
+                                                    : store.tx("已停用", "disabled"),
+                                                color: .secondary
+                                            )
+                                        }
+                                        if !bot.description.isEmpty {
+                                            Text(bot.description)
+                                                .font(.caption)
+                                                .foregroundStyle(.tertiary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                .opacity(0.7)
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Section 2: Sessions for Selected Bot (Bot -> Session-First Step 2)
+                Section {
+                    if !isReadOnly {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle.fill")
                                 .foregroundStyle(LooperTheme.accent)
+                            TextField(
+                                store.tx(
+                                    "为 \(store.activeManagerDisplayName) 新建会话...",
+                                    "New Session for \(store.activeManagerDisplayName)..."
+                                ),
+                                text: $newSessionName
+                            )
+                            .textFieldStyle(.plain)
+                            Button {
+                                let name = newSessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !name.isEmpty else { return }
+                                isCreating = true
+                                Task {
+                                    defer { isCreating = false }
+                                    if await store.createSession(name: name) != nil {
+                                        newSessionName = ""
+                                        LooperHaptics.success()
+                                        dismiss()
+                                    }
+                                }
+                            } label: {
+                                if isCreating {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text(store.tx("+ 新建", "+ New"))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(newSessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                        }
+                    }
+
+                    if !hasExplicitMainSession {
+                        let mainMeta = store.botSessions.first(where: {
+                            $0.botId == store.selectedManagerId && $0.sessionKey == "main"
+                        })
+                        sessionSelectionRow(
+                            title: store.tx("主会话", "Main Session"),
+                            sessionKey: "main",
+                            targetChatId: "main",
+                            projectName: mainMeta?.projectName,
+                            runtimeStatus: mainMeta?.runtimeState,
+                            activeWorkers: mainMeta?.activeWorkerCount ?? 0,
+                            totalWorkers: mainMeta?.totalWorkerCount ?? 0,
+                            costUsd: nil,
+                            isResident: false,
+                            isArchived: false,
+                            isTaskSession: false,
+                            taskId: nil,
+                            operatorSession: nil
+                        )
+                    }
+
+                    ForEach(operatorSessions) { session in
+                        let meta = store.enrichedSessionMetadata(for: session)
+                        sessionSelectionRow(
+                            title: session.name,
+                            sessionKey: session.key,
+                            targetChatId: session.sessionId ?? session.key,
+                            projectName: meta?.projectName,
+                            runtimeStatus: meta?.runtimeState,
+                            activeWorkers: meta?.activeWorkerCount ?? session.activeWorkerCount ?? 0,
+                            totalWorkers: meta?.totalWorkerCount ?? session.totalWorkerCount ?? 0,
+                            costUsd: session.costUsd,
+                            isResident: session.resident,
+                            isArchived: session.isArchived,
+                            isTaskSession: false,
+                            taskId: session.taskId,
+                            operatorSession: session
+                        )
+                    }
+
+                    ForEach(extraWorkspaceSessions) { item in
+                        sessionSelectionRow(
+                            title: item.title,
+                            sessionKey: item.sessionKey,
+                            targetChatId: item.effectiveChatSessionId,
+                            projectName: item.projectName,
+                            runtimeStatus: item.runtimeState,
+                            activeWorkers: item.activeWorkerCount,
+                            totalWorkers: item.totalWorkerCount,
+                            costUsd: nil,
+                            isResident: item.isWorking,
+                            isArchived: item.isArchived,
+                            isTaskSession: item.legacyTaskId != nil,
+                            taskId: item.legacyTaskId,
+                            operatorSession: nil
+                        )
+                    }
+                } header: {
+                    Text(
+                        store.tx(
+                            "\(store.activeManagerDisplayName) · 会话",
+                            "\(store.activeManagerDisplayName) · Sessions"
+                        )
+                    )
+                } footer: {
+                    if canRouteCorrect {
+                        Text(
+                            store.tx(
+                                "左滑会话或点击切换图标可将 Session 转派给其他 Bot 或重新路由。",
+                                "Swipe a Session or tap the route button to reassign its Bot or reroute."
+                            )
+                        )
+                    }
+                }
+
+                // Section 3: Task-Bound Sessions (task:web:<task_id>)
+                if !taskSessions.isEmpty {
+                    Section(store.tx("任务关联会话", "Task Sessions")) {
+                        ForEach(taskSessions) { session in
+                            let meta = store.enrichedSessionMetadata(for: session)
+                            sessionSelectionRow(
+                                title: session.name,
+                                sessionKey: session.key,
+                                targetChatId: session.sessionId ?? session.key,
+                                projectName: meta?.projectName,
+                                runtimeStatus: meta?.runtimeState ?? session.taskStatus,
+                                activeWorkers: max(meta?.activeWorkerCount ?? 0, session.activeWorkerCount ?? 0),
+                                totalWorkers: max(meta?.totalWorkerCount ?? 0, session.totalWorkerCount ?? 0),
+                                costUsd: session.costUsd,
+                                isResident: session.resident,
+                                isArchived: session.isArchived,
+                                isTaskSession: true,
+                                taskId: session.taskId,
+                                operatorSession: session
+                            )
                         }
                     }
                 }
             }
-            .navigationTitle(store.tx("角色与会话", "Roles & Sessions"))
+            .navigationTitle(store.tx("Bot 与会话", "Bots & Sessions"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        Task { await store.loadManagersAndSessions() }
+                        Task {
+                            await store.loadManagersAndSessions()
+                            await store.refreshFleetPulse()
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -1887,6 +1827,11 @@ private struct ManagerSessionSwitcherSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(store.tx("完成", "Done")) { dismiss() }
+                }
+            }
+            .sheet(item: $routeCorrectionTarget) { target in
+                SessionRouteCorrectionSheet(target: target, store: store) { notice in
+                    routingNotice = notice
                 }
             }
             .alert(
@@ -1912,37 +1857,68 @@ private struct ManagerSessionSwitcherSheet: View {
         .presentationDetents([.medium, .large])
     }
 
-    @ViewBuilder
-    private func operatorSessionRow(_ session: ManagerSessionInfo) -> some View {
-        let targetId = session.sessionId ?? session.key
-        Button {
+    private func botTargetRow(
+        botId: String,
+        name: String,
+        description: String,
+        isSecretary: Bool,
+        isBusy: Bool,
+        activeCount: Int
+    ) -> some View {
+        let isSelected = store.selectedManagerId == botId
+        let liveWorkerCount = store.fleetPulse?.activeWorkers.filter { $0.managerId == botId && $0.isActive }.count ?? 0
+        return Button {
             LooperHaptics.impactLight()
-            Task {
-                await store.selectSession(targetId)
+            if isSelected {
                 dismiss()
+            } else {
+                Task { await store.selectManager(botId) }
             }
         } label: {
             HStack(spacing: 10) {
+                Image(systemName: isSecretary ? "sparkles" : "cpu.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(isSecretary ? LooperTheme.accent : Color.indigo)
+                    .frame(width: 20)
+
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(session.name)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(session.isArchived ? Color.secondary : Color.primary)
-                        if session.resident {
-                            StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
+                        Text(name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        StatusPill(
+                            isSecretary ? store.tx("秘书", "Secretary") : "Bot",
+                            color: isSecretary ? LooperTheme.accent : Color.indigo
+                        )
+                        if isBusy {
+                            StatusPill(store.tx("忙碌", "busy"), color: LooperTheme.warning)
                         }
-                        if session.isArchived {
-                            StatusPill(store.tx("已归档", "archived"), color: .secondary)
+                        if liveWorkerCount > 0 {
+                            Text("\(liveWorkerCount) W")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(LooperTheme.success)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(LooperTheme.success.opacity(0.14), in: Capsule())
+                        } else if activeCount > 0 {
+                            Text(store.tx("\(activeCount) 进行中", "\(activeCount) active"))
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12), in: Capsule())
                         }
                     }
-                    if let cost = session.costUsd {
-                        Text(String(format: "$%.2f", cost))
-                            .font(.caption2.monospacedDigit())
+                    if !description.isEmpty {
+                        Text(description)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 Spacer()
-                if store.chatSessionId == targetId {
+                if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(LooperTheme.accent)
                 }
@@ -1950,9 +1926,154 @@ private struct ManagerSessionSwitcherSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func sessionSelectionRow(
+        title: String,
+        sessionKey: String,
+        targetChatId: String,
+        projectName: String?,
+        runtimeStatus: String?,
+        activeWorkers: Int,
+        totalWorkers: Int,
+        costUsd: Double?,
+        isResident: Bool,
+        isArchived: Bool,
+        isTaskSession: Bool,
+        taskId: String?,
+        operatorSession: ManagerSessionInfo?
+    ) -> some View {
+        let isSelected = store.chatSessionId == targetChatId || store.activeSessionKey == sessionKey
+        HStack(spacing: 8) {
+            Button {
+                LooperHaptics.impactLight()
+                Task {
+                    await store.selectSession(targetChatId)
+                    dismiss()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if isTaskSession {
+                                Image(systemName: "hammer.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.indigo)
+                            }
+                            Text(title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(isArchived ? Color.secondary : Color.primary)
+                                .lineLimit(1)
+
+                            if let status = runtimeStatus, !status.isEmpty, status != "idle" {
+                                StatusPill(
+                                    store.localizedStatusLabel(status),
+                                    color: LooperTheme.statusColor(for: status)
+                                )
+                            } else if isResident {
+                                StatusPill(store.tx("活跃", "live"), color: LooperTheme.success)
+                            }
+
+                            if isArchived {
+                                StatusPill(store.tx("已归档", "archived"), color: .secondary)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            if let project = projectName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !project.isEmpty {
+                                Label(project, systemImage: "folder.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(LooperTheme.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(LooperTheme.accent.opacity(0.12), in: Capsule())
+                                    .lineLimit(1)
+                            }
+
+                            if activeWorkers > 0 {
+                                Label(
+                                    store.tx("\(activeWorkers) Worker", "\(activeWorkers) Workers"),
+                                    systemImage: "cpu"
+                                )
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.indigo.opacity(0.12), in: Capsule())
+                            } else if totalWorkers > 0 {
+                                Text(store.tx("共 \(totalWorkers) Worker", "\(totalWorkers) workers"))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if let cost = costUsd {
+                                Text(String(format: "$%.2f", cost))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(LooperTheme.accent)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if canRouteCorrect && !isArchived {
+                Button {
+                    LooperHaptics.impactLight()
+                    routeCorrectionTarget = SessionRouteCorrectionTarget(
+                        fromBotId: store.selectedManagerId,
+                        fromBotName: store.activeManagerDisplayName,
+                        sessionKey: sessionKey,
+                        sessionTitle: title
+                    )
+                } label: {
+                    Image(systemName: "arrow.triangle.swap")
+                        .font(.caption)
+                        .foregroundStyle(LooperTheme.accent)
+                        .padding(6)
+                        .background(LooperTheme.accent.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.tx("转派 Bot / 重路由", "Reassign Bot / Reroute"))
+            }
+        }
         .swipeActions(edge: .trailing) {
-            if !isReadOnly, let sid = session.sessionId {
-                if session.isArchived {
+            if canRouteCorrect && !isArchived {
+                Button {
+                    LooperHaptics.impactLight()
+                    routeCorrectionTarget = SessionRouteCorrectionTarget(
+                        fromBotId: store.selectedManagerId,
+                        fromBotName: store.activeManagerDisplayName,
+                        sessionKey: sessionKey,
+                        sessionTitle: title
+                    )
+                } label: {
+                    Label(store.tx("转派 Bot", "Reassign"), systemImage: "arrow.triangle.swap")
+                }
+                .tint(LooperTheme.accent)
+            }
+
+            if let taskId, !taskId.isEmpty {
+                Button {
+                    LooperHaptics.impactLight()
+                    dismiss()
+                    store.jumpToWorkbenchTask(taskId)
+                } label: {
+                    Label(store.tx("打开任务", "Open Task"), systemImage: "arrow.up.right.square")
+                }
+                .tint(Color.indigo)
+            }
+
+            if !isReadOnly, let opSession = operatorSession, let sid = opSession.sessionId {
+                if opSession.isArchived {
                     Button {
                         Task { await store.restoreSession(sessionId: sid) }
                     } label: {
@@ -1966,13 +2087,253 @@ private struct ManagerSessionSwitcherSheet: View {
                         Label(store.tx("归档", "Archive"), systemImage: "archivebox")
                     }
                     Button {
-                        renamingSession = session
-                        renameDraft = session.name
+                        renamingSession = opSession
+                        renameDraft = opSession.name
                     } label: {
                         Label(store.tx("重命名", "Rename"), systemImage: "pencil")
                     }
                     .tint(LooperTheme.info)
                 }
+            }
+        }
+    }
+}
+
+/// 1-tap Reassign Bot (`POST /api/v1/session_routing/reassign_bot`) & Reroute Event
+/// (`POST /api/v1/session_routing/reroute`) correction sheet, hidden on `read_only` devices.
+private struct SessionRouteCorrectionSheet: View {
+    enum CorrectionAction: String, CaseIterable, Identifiable {
+        case reassignBot
+        case rerouteEvent
+
+        var id: String { rawValue }
+    }
+
+    let target: SessionRouteCorrectionTarget
+    @Bindable var store: LooperStore
+    let onCompleted: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedBotId: String = ""
+    @State private var handoffSummary: String = ""
+    @State private var actionMode: CorrectionAction = .reassignBot
+    @State private var reroutableEvents: [SessionRouteEvent] = []
+    @State private var selectedEventId: String = ""
+    @State private var isLoadingEvents = false
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    private var candidateBots: [ManagerInfo] {
+        store.allActiveBotTargets.filter { $0.id != target.fromBotId }
+    }
+
+    private var isReadOnly: Bool {
+        store.activeServer?.scope.allowsWrites == false
+    }
+
+    private var canSubmit: Bool {
+        guard !isReadOnly, !isSubmitting, !selectedBotId.isEmpty else { return false }
+        if actionMode == .rerouteEvent {
+            return !selectedEventId.isEmpty
+        }
+        return true
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(LooperTheme.danger)
+                    }
+                }
+
+                Section(store.tx("当前会话", "Current Session")) {
+                    LabeledContent(store.tx("归属 Bot", "Current Bot"), value: target.fromBotName)
+                    LabeledContent(store.tx("会话", "Session"), value: target.sessionTitle)
+                    LabeledContent("Session Key") {
+                        Text(target.sessionKey)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !reroutableEvents.isEmpty {
+                    Section(store.tx("纠偏方式", "Correction Mode")) {
+                        Picker(store.tx("模式", "Mode"), selection: $actionMode) {
+                            Text(store.tx("转派整个会话 (Reassign)", "Reassign Bot")).tag(CorrectionAction.reassignBot)
+                            Text(store.tx("重路由派单 (Reroute)", "Reroute Event")).tag(CorrectionAction.rerouteEvent)
+                        }
+                        .pickerStyle(.segmented)
+
+                        if actionMode == .rerouteEvent {
+                            Picker(store.tx("路由事件", "Route Event"), selection: $selectedEventId) {
+                                ForEach(reroutableEvents) { ev in
+                                    Text(ev.subject.isEmpty ? ev.id : "\(ev.subject) (\(ev.state))")
+                                        .tag(ev.id)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section(store.tx("目标 Bot", "Destination Bot")) {
+                    if candidateBots.isEmpty {
+                        Text(store.tx("暂无其他可用 Bot。", "No other active Bots available."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(candidateBots) { bot in
+                            let isChosen = selectedBotId == bot.id
+                            Button {
+                                LooperHaptics.impactLight()
+                                selectedBotId = bot.id
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: bot.isFrontDeskSecretary ? "sparkles" : "cpu.fill")
+                                        .foregroundStyle(bot.isFrontDeskSecretary ? LooperTheme.accent : Color.indigo)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(store.displayName(for: bot))
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if !bot.description.isEmpty {
+                                            Text(bot.description)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isChosen {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(LooperTheme.accent)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section(store.tx("交接备注（可选）", "Handoff Note (Optional)")) {
+                    TextField(
+                        store.tx("说明转派原因或交接上下文...", "Explain why this session is moving..."),
+                        text: $handoffSummary,
+                        axis: .vertical
+                    )
+                    .lineLimit(2 ... 4)
+                }
+
+                Section {
+                    Button {
+                        Task { await submitCorrection() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSubmitting {
+                                ProgressView()
+                            } else {
+                                Label(
+                                    actionMode == .rerouteEvent
+                                        ? store.tx("确认重路由", "Confirm Reroute")
+                                        : store.tx("确认转派 Bot", "Confirm Reassign Bot"),
+                                    systemImage: "arrow.triangle.swap"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(!canSubmit)
+                }
+            }
+            .navigationTitle(store.tx("转派 Bot / 重路由", "Reassign Bot / Reroute"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.tx("取消", "Cancel")) { dismiss() }
+                }
+                if isLoadingEvents {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            }
+            .task {
+                if selectedBotId.isEmpty, let first = candidateBots.first {
+                    selectedBotId = first.id
+                }
+                isLoadingEvents = true
+                let loaded = await store.loadSessionRouteEvents(
+                    botId: target.fromBotId,
+                    sessionKey: target.sessionKey,
+                    limit: 10
+                )
+                isLoadingEvents = false
+                reroutableEvents = loaded.filter(\.isReroutable)
+                if let firstEv = reroutableEvents.first {
+                    selectedEventId = firstEv.id
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func submitCorrection() async {
+        guard canSubmit else { return }
+        isSubmitting = true
+        errorMessage = nil
+        defer { isSubmitting = false }
+
+        let targetBotName = candidateBots
+            .first(where: { $0.id == selectedBotId })
+            .map { store.displayName(for: $0) } ?? selectedBotId
+
+        switch actionMode {
+        case .reassignBot:
+            if let _ = await store.reassignSessionBot(
+                fromBotId: target.fromBotId,
+                sessionKey: target.sessionKey,
+                toBotId: selectedBotId,
+                handoffSummary: handoffSummary
+            ) {
+                LooperHaptics.success()
+                onCompleted(
+                    store.tx(
+                        "已将会话「\(target.sessionTitle)」转派给 \(targetBotName)",
+                        "Reassigned \"\(target.sessionTitle)\" to \(targetBotName)"
+                    )
+                )
+                dismiss()
+            } else {
+                LooperHaptics.error()
+                errorMessage = store.lastErrorMessage
+                    ?? store.tx("转派失败，请重试。", "Reassign failed. Please try again.")
+            }
+
+        case .rerouteEvent:
+            if let _ = await store.rerouteSessionEvent(
+                eventId: selectedEventId,
+                toBotId: selectedBotId,
+                targetSessionKey: nil,
+                projectId: nil,
+                handoffSummary: handoffSummary
+            ) {
+                LooperHaptics.success()
+                onCompleted(
+                    store.tx(
+                        "已重路由给 \(targetBotName)",
+                        "Rerouted to \(targetBotName)"
+                    )
+                )
+                dismiss()
+            } else {
+                LooperHaptics.error()
+                errorMessage = store.lastErrorMessage
+                    ?? store.tx("重路由失败，请重试。", "Reroute failed. Please try again.")
             }
         }
     }

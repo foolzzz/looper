@@ -520,6 +520,7 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
     case liveWorkerState(LiveWorkerStateEvent)
     case roomMessage(RoomMessageEvent)
     case taskChanged
+    case sessionChanged
     case gateChanged
     case attentionChanged
     case desktopApprovalChanged
@@ -564,6 +565,8 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
             return .unknown(topic)
         case "task.changed":
             return .taskChanged
+        case "session.changed", "session_routing.changed", "fleet.changed":
+            return .sessionChanged
         case "gate.changed":
             return .gateChanged
         case "attention.changed":

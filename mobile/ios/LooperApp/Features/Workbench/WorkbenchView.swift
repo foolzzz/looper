@@ -4,19 +4,37 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Primary Tab 2: Back-office Workbench with Digital Employee status filter strip,
-/// By-Status / By-Project grouping, live progress indicators, and swipe-to-archive.
+/// Primary Tab 2: Live Multi-Agent Workbench with Fleet Pulse summary strip,
+/// expandable Bot Session -> Worker recursive tree, Bot filter chips,
+/// By-Status / By-Project / By-Bot grouping, and swipe-to-archive.
 struct WorkbenchView: View {
     @Bindable var store: LooperStore
     @State private var selectedTask: TaskSummary?
     @State private var selectedSpecialist: WorkerSpecialist?
+    @State private var selectedFleetWorker: LiveWorkerSummary?
     @State private var isSpecialistsExpanded = false
+    @State private var collapsedPulseSessionIds: Set<String> = []
 
     private struct ProjectTaskGroup: Identifiable {
         let name: String
         let tasks: [TaskSummary]
         let activeCount: Int
         var id: String { name }
+    }
+
+    private struct BotTaskGroup: Identifiable {
+        let botId: String
+        let botName: String
+        let tasks: [TaskSummary]
+        let activeCount: Int
+        var id: String { botId }
+    }
+
+    private struct PulseTreeGroup: Identifiable {
+        let id: String
+        let title: String
+        let icon: String
+        let nodes: [FleetSessionTreeNode]
     }
 
     private var activeErrorMessage: String? {
@@ -65,18 +83,139 @@ struct WorkbenchView: View {
 
     private var selectedEmployeeName: String? {
         guard let empId = store.selectedWorkbenchManagerFilter else { return nil }
-        if let match = store.activeBackOfficeEmployees.first(where: { $0.id == empId }) {
+        if let match = store.activeBots.first(where: { $0.id == empId }) {
             return match.name
         }
         if let match = store.managers.first(where: { $0.id == empId }) {
-            return match.name
+            return store.displayName(for: match)
         }
-        return empId
+        return empId == "manager" ? store.tx("秘书", "Secretary") : empId
+    }
+
+    private var botTaskGroups: [BotTaskGroup] {
+        var grouped: [String: [TaskSummary]] = [:]
+        for task in filteredTasks {
+            let botId = (task.managerId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? task.managerId!
+                : "manager"
+            grouped[botId, default: []].append(task)
+        }
+        return grouped.map { botId, items in
+            let activeCount = items.filter {
+                $0.group == "needs_you" || $0.group == "in_progress" || $0.hasCostHold
+            }.count
+            let name: String
+            if let matched = store.managers.first(where: { $0.id == botId }) {
+                name = store.displayName(for: matched)
+            } else if botId == "manager" {
+                name = store.tx("秘书", "Secretary")
+            } else if let explicit = items.compactMap(\.managerName).first(where: { !$0.isEmpty }) {
+                name = explicit
+            } else {
+                name = botId
+            }
+            return BotTaskGroup(botId: botId, botName: name, tasks: items, activeCount: activeCount)
+        }
+        .sorted { lhs, rhs in
+            if lhs.activeCount != rhs.activeCount { return lhs.activeCount > rhs.activeCount }
+            return lhs.botName.localizedStandardCompare(rhs.botName) == .orderedAscending
+        }
+    }
+
+    private var fleetPulseSessionTrees: [FleetSessionTreeNode] {
+        guard store.fleetPulseSupported, let pulse = store.fleetPulse else { return [] }
+        return pulse.sessionTrees(botIdFilter: store.selectedWorkbenchManagerFilter)
+    }
+
+    private var groupedFleetPulseTrees: [PulseTreeGroup] {
+        let trees = fleetPulseSessionTrees
+        guard !trees.isEmpty else { return [] }
+        switch store.workbenchGroupingMode {
+        case .status:
+            let needsYou = trees.filter { $0.session.needsYou }
+            let working = trees.filter { !$0.session.needsYou && ($0.session.isWorking || $0.totalNestedWorkers > 0) }
+            let idle = trees.filter { !$0.session.needsYou && !$0.session.isWorking && $0.totalNestedWorkers == 0 }
+            var groups: [PulseTreeGroup] = []
+            if !needsYou.isEmpty {
+                groups.append(PulseTreeGroup(
+                    id: "pulse-needs-you",
+                    title: store.tx("待你处理 · 会话", "Needs You · Sessions"),
+                    icon: "exclamationmark.circle.fill",
+                    nodes: needsYou
+                ))
+            }
+            if !working.isEmpty {
+                groups.append(PulseTreeGroup(
+                    id: "pulse-working",
+                    title: store.tx("实时执行 · Bot 会话与 Worker", "Live · Bot Sessions & Workers"),
+                    icon: "waveform.path.ecg",
+                    nodes: working
+                ))
+            }
+            if !idle.isEmpty {
+                groups.append(PulseTreeGroup(
+                    id: "pulse-idle",
+                    title: store.tx("待命会话", "Idle Sessions"),
+                    icon: "moon.zzz.fill",
+                    nodes: idle
+                ))
+            }
+            return groups
+
+        case .project:
+            let unassigned = store.tx("未归属项目", "Unassigned")
+            var byProject: [String: [FleetSessionTreeNode]] = [:]
+            for node in trees {
+                let raw = node.session.projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let key = raw.isEmpty ? unassigned : raw
+                byProject[key, default: []].append(node)
+            }
+            return byProject.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.map { name in
+                PulseTreeGroup(
+                    id: "pulse-proj-\(name)",
+                    title: name,
+                    icon: "folder.fill",
+                    nodes: byProject[name] ?? []
+                )
+            }
+
+        case .bot:
+            var byBot: [String: [FleetSessionTreeNode]] = [:]
+            for node in trees {
+                byBot[node.session.botId, default: []].append(node)
+            }
+            return byBot.map { botId, nodes in
+                let display = resolvedBotDisplayName(botId: botId, fallbackName: nodes.first?.session.botName)
+                return PulseTreeGroup(
+                    id: "pulse-bot-\(botId)",
+                    title: display,
+                    icon: botId == "manager" ? "sparkles" : "cpu.fill",
+                    nodes: nodes
+                )
+            }
+            .sorted { lhs, rhs in
+                let lhsWorkers = lhs.nodes.reduce(0) { $0 + $1.totalNestedWorkers }
+                let rhsWorkers = rhs.nodes.reduce(0) { $0 + $1.totalNestedWorkers }
+                if lhsWorkers != rhsWorkers { return lhsWorkers > rhsWorkers }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+        }
+    }
+
+    private func resolvedBotDisplayName(botId: String, fallbackName: String?) -> String {
+        if let matched = store.managers.first(where: { $0.id == botId }) {
+            return store.displayName(for: matched)
+        }
+        if botId == "manager" {
+            return store.tx("秘书", "Secretary")
+        }
+        let cleaned = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return cleaned.isEmpty ? botId : cleaned
     }
 
     private var isConnectedOrLoaded: Bool {
         if store.activeServer == nil { return false }
-        if !store.workbenchTasks.isEmpty || !store.activeBackOfficeEmployees.isEmpty {
+        if !store.workbenchTasks.isEmpty || !store.activeBots.isEmpty || store.fleetPulse != nil {
             return true
         }
         return store.connectionState == .connected || store.snapshot != nil
@@ -189,6 +328,16 @@ struct WorkbenchView: View {
             .sheet(item: $selectedSpecialist) { specialist in
                 SpecialistDirectChatSheet(initialSpecialist: specialist, store: store)
             }
+            .sheet(item: $selectedFleetWorker) { worker in
+                LiveWorkerDetailSheet(
+                    initialWorker: worker,
+                    isReadOnly: store.activeServer?.scope.allowsWrites == false,
+                    store: store,
+                    onMutated: {
+                        Task { await store.refreshFleetPulse() }
+                    }
+                )
+            }
             .task(id: store.activeServerId) {
                 if store.activeServer != nil {
                     async let wbLoad: Void = store.refreshWorkbenchData()
@@ -207,7 +356,11 @@ struct WorkbenchView: View {
 
     private var workbenchTopControls: some View {
         VStack(spacing: 8) {
-            if !store.activeBackOfficeEmployees.isEmpty {
+            if store.fleetPulseSupported, let pulse = store.fleetPulse {
+                fleetPulseSummaryStrip(pulse.summary)
+            }
+
+            if !store.activeBots.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         employeeFilterChip(
@@ -220,18 +373,22 @@ struct WorkbenchView: View {
                             store.selectedWorkbenchManagerFilter = nil
                         }
 
-                        ForEach(store.activeBackOfficeEmployees) { employee in
+                        ForEach(store.activeBots) { bot in
+                            let pulseWorkers = store.fleetPulse?.activeWorkers.filter {
+                                $0.managerId == bot.id && $0.isActive
+                            }.count ?? 0
+                            let badgeCount = max(pulseWorkers, store.activeTaskCount(forManagerId: bot.id))
                             employeeFilterChip(
-                                title: employee.name,
-                                isSelected: store.selectedWorkbenchManagerFilter == employee.id,
-                                isBusy: employee.state?.busy == true,
-                                activeCount: store.activeTaskCount(forManagerId: employee.id)
+                                title: bot.name,
+                                isSelected: store.selectedWorkbenchManagerFilter == bot.id,
+                                isBusy: bot.state?.busy == true || pulseWorkers > 0,
+                                activeCount: badgeCount
                             ) {
                                 LooperHaptics.impactLight()
-                                if store.selectedWorkbenchManagerFilter == employee.id {
+                                if store.selectedWorkbenchManagerFilter == bot.id {
                                     store.selectedWorkbenchManagerFilter = nil
                                 } else {
-                                    store.selectedWorkbenchManagerFilter = employee.id
+                                    store.selectedWorkbenchManagerFilter = bot.id
                                 }
                             }
                         }
@@ -241,7 +398,7 @@ struct WorkbenchView: View {
 
                 if let empId = store.selectedWorkbenchManagerFilter, let empName = selectedEmployeeName {
                     HStack(spacing: 8) {
-                        Text(store.tx("正在筛选：\(empName)", "Filtered: \(empName)"))
+                        Text(store.tx("当前筛选 Bot：\(empName)", "Filtered Bot: \(empName)"))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -250,7 +407,7 @@ struct WorkbenchView: View {
                             LooperHaptics.impactLight()
                             Task { await store.openBackOfficeEmployeeChat(empId) }
                         } label: {
-                            Label(store.tx("直达对话", "Chat"), systemImage: "bubble.left.fill")
+                            Label(store.tx("打开会话", "Open Chat"), systemImage: "bubble.left.fill")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -272,6 +429,7 @@ struct WorkbenchView: View {
             Picker(store.tx("分组方式", "Grouping"), selection: $store.workbenchGroupingMode) {
                 Text(store.tx("按状态", "By Status")).tag(WorkbenchGroupingMode.status)
                 Text(store.tx("按项目", "By Project")).tag(WorkbenchGroupingMode.project)
+                Text(store.tx("按 Bot", "By Bot")).tag(WorkbenchGroupingMode.bot)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
@@ -325,7 +483,7 @@ struct WorkbenchView: View {
 
     @ViewBuilder
     private var workbenchTaskListContent: some View {
-        if filteredTasks.isEmpty {
+        if filteredTasks.isEmpty && fleetPulseSessionTrees.isEmpty {
             ScrollView {
                 VStack(spacing: 16) {
                     if let error = activeErrorMessage {
@@ -341,18 +499,18 @@ struct WorkbenchView: View {
                     if let empName = selectedEmployeeName {
                         ContentUnavailableView {
                             Label(
-                                store.tx("「\(empName)」暂无任务", "No Tasks for \(empName)"),
+                                store.tx("Bot「\(empName)」暂无活跃会话或任务", "No Sessions or Tasks for \(empName)"),
                                 systemImage: "tray"
                             )
                         } description: {
                             Text(
                                 store.tx(
-                                    "当前筛选条件下没有未归档任务，可清除筛选或直接发起对话。",
-                                    "No unarchived tasks match this Digital Employee filter."
+                                    "当前筛选条件下没有活跃会话或未归档任务，可清除筛选或直接打开会话。",
+                                    "No active sessions or unarchived tasks match this Bot filter."
                                 )
                             )
                         } actions: {
-                            Button(store.tx("显示全部任务", "Show All Tasks")) {
+                            Button(store.tx("显示全部", "Show All")) {
                                 store.selectedWorkbenchManagerFilter = nil
                             }
                             .buttonStyle(.borderedProminent)
@@ -360,12 +518,12 @@ struct WorkbenchView: View {
                         .padding(.top, 48)
                     } else {
                         ContentUnavailableView(
-                            store.tx("暂无任务", "No Active Tasks"),
+                            store.tx("暂无活跃会话与任务", "No Active Sessions or Tasks"),
                             systemImage: "checkmark.circle",
                             description: Text(
                                 store.tx(
-                                    "由前台秘书、后台数字员工或定时计划启动的任务会实时出现在这里。",
-                                    "Tasks started by the Front-Desk Secretary, Digital Employees, or schedules will appear here in real time."
+                                    "由秘书、Bot、Worker 或定时计划启动的会话与任务会实时出现在这里。",
+                                    "Sessions and tasks started by the Secretary, Bots, Workers, or schedules will appear here in real time."
                                 )
                             )
                         )
@@ -386,6 +544,31 @@ struct WorkbenchView: View {
                     }
                 }
 
+                // Live Fleet Pulse Recursive Bot Session -> Worker Tree
+                ForEach(groupedFleetPulseTrees) { group in
+                    Section {
+                        ForEach(group.nodes) { node in
+                            fleetPulseSessionTreeRow(node)
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Image(systemName: group.icon)
+                                .font(.caption2)
+                                .foregroundStyle(LooperTheme.accent)
+                            Text(group.title)
+                            Spacer()
+                            let workerTotal = group.nodes.reduce(0) { $0 + $1.totalNestedWorkers }
+                            Text(
+                                workerTotal > 0
+                                    ? store.tx("\(group.nodes.count) 会话 · \(workerTotal) Worker", "\(group.nodes.count) sess · \(workerTotal) W")
+                                    : "\(group.nodes.count)"
+                            )
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(workerTotal > 0 ? LooperTheme.info : .secondary)
+                        }
+                    }
+                }
+
                 if store.specialistsSupported && !store.specialists.isEmpty {
                     Section {
                         DisclosureGroup(isExpanded: $isSpecialistsExpanded) {
@@ -398,64 +581,90 @@ struct WorkbenchView: View {
                     }
                 }
 
-                switch store.workbenchGroupingMode {
-                case .status:
-                    let attentionTasks = filteredTasks.filter { $0.group == "needs_you" || $0.hasCostHold }
-                    let runningTasks = filteredTasks.filter { $0.group == "in_progress" && !$0.hasCostHold }
-                    let otherTasks = filteredTasks.filter {
-                        $0.group != "needs_you" && $0.group != "in_progress" && !$0.hasCostHold
-                    }
+                if !filteredTasks.isEmpty {
+                    switch store.workbenchGroupingMode {
+                    case .status:
+                        let attentionTasks = filteredTasks.filter { $0.group == "needs_you" || $0.hasCostHold }
+                        let runningTasks = filteredTasks.filter { $0.group == "in_progress" && !$0.hasCostHold }
+                        let otherTasks = filteredTasks.filter {
+                            $0.group != "needs_you" && $0.group != "in_progress" && !$0.hasCostHold
+                        }
 
-                    if !attentionTasks.isEmpty {
-                        Section(store.tx("待你关注", "Needs Attention")) {
-                            ForEach(attentionTasks) { task in
-                                taskRow(for: task)
+                        if !attentionTasks.isEmpty {
+                            Section(store.tx("待你关注", "Needs Attention")) {
+                                ForEach(attentionTasks) { task in
+                                    taskRow(for: task)
+                                }
                             }
                         }
-                    }
 
-                    if !runningTasks.isEmpty {
-                        Section(store.tx("进行中", "In Progress")) {
-                            ForEach(runningTasks) { task in
-                                taskRow(for: task)
+                        if !runningTasks.isEmpty {
+                            Section(store.tx("进行中", "In Progress")) {
+                                ForEach(runningTasks) { task in
+                                    taskRow(for: task)
+                                }
                             }
                         }
-                    }
 
-                    if !otherTasks.isEmpty {
-                        Section {
-                            ForEach(otherTasks) { task in
-                                taskRow(for: task)
-                            }
-                        } header: {
-                            Text(store.tx("近期与已结束", "Recent & Completed"))
-                        } footer: {
-                            if store.activeServer?.scope.allowsWrites != false {
-                                Text(store.tx("左滑或长按可归档已结束任务", "Swipe left or long-press to archive finished tasks"))
+                        if !otherTasks.isEmpty {
+                            Section {
+                                ForEach(otherTasks) { task in
+                                    taskRow(for: task)
+                                }
+                            } header: {
+                                Text(store.tx("近期与已结束", "Recent & Completed"))
+                            } footer: {
+                                if store.activeServer?.scope.allowsWrites != false {
+                                    Text(store.tx("左滑或长按可归档已结束任务", "Swipe left or long-press to archive finished tasks"))
+                                }
                             }
                         }
-                    }
 
-                case .project:
-                    ForEach(projectGroups) { group in
-                        Section {
-                            ForEach(group.tasks) { task in
-                                taskRow(for: task)
+                    case .project:
+                        ForEach(projectGroups) { group in
+                            Section {
+                                ForEach(group.tasks) { task in
+                                    taskRow(for: task)
+                                }
+                            } header: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(LooperTheme.accent)
+                                    Text(group.name)
+                                    Spacer()
+                                    Text(
+                                        group.activeCount > 0
+                                            ? "\(group.activeCount)/\(group.tasks.count)"
+                                            : "\(group.tasks.count)"
+                                    )
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(group.activeCount > 0 ? LooperTheme.info : .secondary)
+                                }
                             }
-                        } header: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(LooperTheme.accent)
-                                Text(group.name)
-                                Spacer()
-                                Text(
-                                    group.activeCount > 0
-                                        ? "\(group.activeCount)/\(group.tasks.count)"
-                                        : "\(group.tasks.count)"
-                                )
-                                .font(.caption2.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(group.activeCount > 0 ? LooperTheme.info : .secondary)
+                        }
+
+                    case .bot:
+                        ForEach(botTaskGroups) { group in
+                            Section {
+                                ForEach(group.tasks) { task in
+                                    taskRow(for: task)
+                                }
+                            } header: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: group.botId == "manager" ? "sparkles" : "cpu.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(group.botId == "manager" ? LooperTheme.accent : Color.indigo)
+                                    Text(group.botName)
+                                    Spacer()
+                                    Text(
+                                        group.activeCount > 0
+                                            ? "\(group.activeCount)/\(group.tasks.count)"
+                                            : "\(group.tasks.count)"
+                                    )
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(group.activeCount > 0 ? LooperTheme.info : .secondary)
+                                }
                             }
                         }
                     }
@@ -467,6 +676,302 @@ struct WorkbenchView: View {
                 await store.refreshWorkbenchData()
                 await store.refreshSpecialists()
             }
+        }
+    }
+
+    // MARK: - Live Fleet Pulse Summary Strip & Recursive Session -> Worker Tree
+
+    private func fleetPulseSummaryStrip(_ summary: FleetPulseSummary) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                pulseMetricPill(
+                    icon: "bolt.horizontal.circle.fill",
+                    value: summary.workingSessions,
+                    label: store.tx("运行会话", "Working"),
+                    tint: summary.workingSessions > 0 ? LooperTheme.info : .secondary
+                )
+                pulseMetricPill(
+                    icon: "cpu.fill",
+                    value: summary.activeWorkers,
+                    label: store.tx("活跃 Worker", "Workers"),
+                    tint: summary.activeWorkers > 0 ? LooperTheme.accent : .secondary
+                )
+                pulseMetricPill(
+                    icon: "hand.raised.fill",
+                    value: summary.needsYouSessions,
+                    label: store.tx("待你处理", "Needs You"),
+                    tint: summary.needsYouSessions > 0 ? LooperTheme.warning : .secondary
+                )
+                pulseMetricPill(
+                    icon: "checkmark.shield.fill",
+                    value: summary.waitingGates,
+                    label: store.tx("门禁等待", "Gates"),
+                    tint: summary.waitingGates > 0 ? LooperTheme.danger : .secondary
+                )
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private func pulseMetricPill(icon: String, value: Int, label: String, tint: Color) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption2)
+                .foregroundStyle(tint)
+            Text("\(value)")
+                .font(.caption.monospacedDigit().weight(.bold))
+                .foregroundStyle(.primary)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(LooperTheme.cardBackground, in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(value > 0 ? tint.opacity(0.35) : LooperTheme.separator.opacity(0.3), lineWidth: 0.7)
+        )
+    }
+
+    @ViewBuilder
+    private func fleetPulseSessionTreeRow(_ node: FleetSessionTreeNode) -> some View {
+        let session = node.session
+        let workers = node.flattenedWorkers
+        let isExpanded = !collapsedPulseSessionIds.contains(session.id)
+        let botLabel = resolvedBotDisplayName(botId: session.botId, fallbackName: session.botName)
+
+        VStack(alignment: .leading, spacing: 8) {
+            // Bot Session header
+            HStack(alignment: .top, spacing: 8) {
+                if !workers.isEmpty {
+                    Button {
+                        LooperHaptics.impactLight()
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            if isExpanded {
+                                collapsedPulseSessionIds.insert(session.id)
+                            } else {
+                                collapsedPulseSessionIds.remove(session.id)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? store.tx("收起 Worker", "Collapse Workers") : store.tx("展开 Worker", "Expand Workers"))
+                } else {
+                    Image(systemName: session.botId == "manager" ? "sparkles" : "cpu.fill")
+                        .font(.caption)
+                        .foregroundStyle(session.botId == "manager" ? LooperTheme.accent : Color.indigo)
+                        .frame(width: 18, height: 22)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(session.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        StatusPill(
+                            store.localizedStatusLabel(session.runtimeState),
+                            color: LooperTheme.statusColor(for: session.runtimeState)
+                        )
+                    }
+
+                    HStack(spacing: 6) {
+                        if store.workbenchGroupingMode != .bot {
+                            Label(botLabel, systemImage: session.botId == "manager" ? "sparkles" : "cpu")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(session.botId == "manager" ? LooperTheme.accent : Color.indigo)
+                                .lineLimit(1)
+                        }
+
+                        if store.workbenchGroupingMode != .project,
+                           let project = session.projectName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !project.isEmpty {
+                            Label(project, systemImage: "folder")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        if session.activeWorkerCount > 0 || !workers.isEmpty {
+                            let count = max(session.activeWorkerCount, workers.count)
+                            Text("\(count) W")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(LooperTheme.accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(LooperTheme.accent.opacity(0.12), in: Capsule())
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            LooperHaptics.impactLight()
+                            Task { await store.openBotSession(session) }
+                        } label: {
+                            Label(store.tx("会话", "Chat"), systemImage: "bubble.left.fill")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
+            // Recursive Worker Seats (depth 1...4)
+            if isExpanded && !workers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(workers, id: \.worker.dispatchId) { entry in
+                        fleetPulseWorkerRow(entry.worker, depth: entry.depth)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func fleetPulseWorkerRow(_ worker: FleetPulseWorkerItem, depth: Int) -> some View {
+        let indent = CGFloat(max(0, min(depth - 1, 3))) * 14.0
+        let liveActivity = resolvedWorkerLiveActivity(for: worker)
+
+        return Button {
+            LooperHaptics.impactLight()
+            selectedFleetWorker = worker.toLiveWorkerSummary()
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(worker.isReviewer ? Color.indigo.opacity(0.5) : LooperTheme.accent.opacity(0.45))
+                    .frame(width: 2.5)
+                    .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(worker.displaySeatName)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        Text(worker.isReviewer ? store.tx("审阅", "Reviewer") : "Worker")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(worker.isReviewer ? Color.indigo : .secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (worker.isReviewer ? Color.indigo : Color.secondary).opacity(0.12),
+                                in: Capsule()
+                            )
+
+                        Spacer(minLength: 4)
+
+                        StatusPill(
+                            localizedPulseWorkerState(worker),
+                            color: colorForPulseWorkerState(worker)
+                        )
+                    }
+
+                    if let activity = liveActivity {
+                        HStack(spacing: 5) {
+                            Image(systemName: iconForActivityKind(activity.kind))
+                                .font(.caption2)
+                                .foregroundStyle(colorForActivityKind(activity.kind))
+                            Text(activity.text)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(colorForActivityKind(activity.kind))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(colorForActivityKind(activity.kind).opacity(0.1), in: Capsule())
+                    } else if !worker.title.isEmpty && worker.title != worker.seatKey {
+                        Text(worker.title)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.leading, 14 + indent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func resolvedWorkerLiveActivity(for worker: FleetPulseWorkerItem) -> (text: String, kind: String)? {
+        if let buffer = store.liveWorkerBuffers[worker.dispatchId] {
+            if let runningTool = buffer.activeTools.last(where: { $0.isRunning }) {
+                return (runningTool.label, "tool")
+            }
+            let thinking = buffer.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !thinking.isEmpty && !buffer.isDone && buffer.assistantText.isEmpty {
+                let tail = thinking.split(separator: "\n").last.map(String.init) ?? thinking
+                return (tail, "thinking")
+            }
+            let assistant = buffer.assistantText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !assistant.isEmpty && !buffer.isDone {
+                let tail = assistant.split(separator: "\n").last.map(String.init) ?? assistant
+                return (tail, "assistant")
+            }
+        }
+        if let raw = worker.currentActivity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return (raw, worker.currentActivityKind ?? "assistant")
+        }
+        return nil
+    }
+
+    private func iconForActivityKind(_ kind: String) -> String {
+        switch kind.lowercased() {
+        case "tool": return "wrench.and.screwdriver.fill"
+        case "thinking": return "sparkles"
+        case "room": return "bubble.left.and.bubble.right.fill"
+        default: return "text.bubble.fill"
+        }
+    }
+
+    private func colorForActivityKind(_ kind: String) -> Color {
+        switch kind.lowercased() {
+        case "tool": return LooperTheme.info
+        case "thinking": return Color.indigo
+        case "room": return LooperTheme.warning
+        default: return LooperTheme.accent
+        }
+    }
+
+    private func localizedPulseWorkerState(_ worker: FleetPulseWorkerItem) -> String {
+        switch worker.state.lowercased() {
+        case "starting": return store.tx("启动中", "Starting")
+        case "working": return worker.isReviewer ? store.tx("审阅中", "Reviewing") : store.tx("执行中", "Working")
+        case "idle": return store.tx("待命", "Idle")
+        case "stopping": return store.tx("停止中", "Stopping")
+        case "failed": return store.tx("失败", "Failed")
+        case "released": return store.tx("已释放", "Released")
+        default: return worker.state
+        }
+    }
+
+    private func colorForPulseWorkerState(_ worker: FleetPulseWorkerItem) -> Color {
+        switch worker.state.lowercased() {
+        case "starting": return LooperTheme.info
+        case "working": return worker.isReviewer ? Color.indigo : LooperTheme.info
+        case "idle": return LooperTheme.success
+        case "stopping": return LooperTheme.warning
+        case "failed": return LooperTheme.danger
+        default: return .secondary
         }
     }
 

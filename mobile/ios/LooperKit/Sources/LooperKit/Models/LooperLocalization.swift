@@ -24,8 +24,9 @@ public enum LooperLanguagePreference: String, Codable, CaseIterable, Sendable, E
     }
 }
 
-/// Grouping strategy for the mobile Workbench task list.
+/// Grouping strategy for the mobile Workbench task & Fleet Pulse list.
 public enum WorkbenchGroupingMode: String, Codable, CaseIterable, Sendable, Equatable {
     case status
     case project
+    case bot
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Parsed receipt for a front-desk handoff to a back-office digital employee.
+/// Parsed receipt for a Secretary handoff to a domain Bot.
 public struct DelegationReceiptCapsule: Identifiable, Sendable, Equatable {
     public var id: String { "\(collabId):\(managerId)" }
 
