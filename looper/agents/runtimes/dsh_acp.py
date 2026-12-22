@@ -189,8 +189,23 @@ READ_ONLY_TOOL_FS_CONFIG: dict[str, Any] = {
     "applyPatch": False,
 }
 
-_LOCAL_DIRNAME = "dsh-acp"
+_LOCAL_DIRNAME = Path("dsh") / "acp"
 _MCP_TRANSPORT_ENV = "LOOPER_MCP_TRANSPORT"
+CONSULT_META_FILE = ".looper-consult.json"
+
+
+def _canonical_executable(executable: str) -> str:
+    """Resolve an executable name or path consistently so WarmProcessKey matches across startup and sessions."""
+    raw = str(executable).strip()
+    if not raw:
+        return raw
+    found = shutil.which(raw)
+    if found:
+        try:
+            return str(Path(found).resolve())
+        except OSError:
+            return found
+    return raw
 
 
 def _opt_out(cause: str) -> str:
@@ -511,10 +526,16 @@ def acp_mcp_servers(
                 )
             else:
                 merged_env = {**restored, **{str(k): str(v) for k, v in server_env.items()}}
+                raw_cmd = server["command"]
+                resolved_cmd = (
+                    raw_cmd
+                    if os.path.isabs(raw_cmd)
+                    else (shutil.which(raw_cmd, path=env_map.get("PATH")) or raw_cmd)
+                )
                 passed.append(
                     {
                         "name": name,
-                        "command": server["command"],
+                        "command": resolved_cmd,
                         "args": [str(a) for a in (server.get("args") or ())],
                         "env": [{"name": k, "value": v} for k, v in merged_env.items()],
                     }
@@ -567,49 +588,80 @@ class DshJsonlUsageTracker:
     def __init__(self, dsh_home: Path) -> None:
         self._dsh_home = Path(dsh_home)
         self._offsets: dict[Path, int] = {}
+        self.last_reasoning_tokens: int = 0
+
+    @staticmethod
+    def _sort_key(path: Path) -> tuple[int, str]:
+        try:
+            return (path.stat().st_mtime_ns, path.name)
+        except OSError:
+            return (-1, path.name)
 
     def _find_session_jsonl(self, session_id: str | None) -> Path | None:
+        if not session_id:
+            return None
         sessions_root = self._dsh_home / "sessions"
         if not sessions_root.is_dir():
             return None
 
-        if session_id:
-            # Flat layout: $DSH_HOME/sessions/<session_id>.jsonl
-            flat = sessions_root / f"{session_id}.jsonl"
-            if flat.is_file() and not flat.is_symlink():
-                return flat
-            # DSH 0.3.x nested layout: $DSH_HOME/sessions/<project-slug>/<session_id>/session*.jsonl
-            candidates: list[Path] = []
-            try:
-                for project_entry in os.scandir(sessions_root):
-                    if not project_entry.is_dir(follow_symlinks=False):
-                        continue
-                    session_dir = Path(project_entry.path) / session_id
-                    if session_dir.is_dir() and not session_dir.is_symlink():
-                        for log_entry in os.scandir(session_dir):
-                            if log_entry.is_file(follow_symlinks=False) and log_entry.name.endswith(".jsonl"):
-                                candidates.append(Path(log_entry.path))
-            except OSError:
-                pass
-            if candidates:
-                candidates.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
-                return candidates[0]
+        # Flat layout: $DSH_HOME/sessions/<session_id>.jsonl
+        flat = sessions_root / f"{session_id}.jsonl"
+        if flat.is_file() and not flat.is_symlink():
+            return flat
+        # DSH 0.3.x nested layout: $DSH_HOME/sessions/<project-slug>/<session_id>/session*.jsonl
+        candidates: list[Path] = []
+        try:
+            for project_entry in os.scandir(sessions_root):
+                if not project_entry.is_dir(follow_symlinks=False):
+                    continue
+                session_dir = Path(project_entry.path) / session_id
+                if session_dir.is_dir() and not session_dir.is_symlink():
+                    for log_entry in os.scandir(session_dir):
+                        if log_entry.is_file(follow_symlinks=False) and log_entry.name.endswith(".jsonl"):
+                            candidates.append(Path(log_entry.path))
+        except OSError:
+            pass
+        if candidates:
+            candidates.sort(key=self._sort_key, reverse=True)
+            return candidates[0]
 
-        # Fallback: scan for any matching jsonl if session_id is None or nested differently.
+        # Fallback: scan for a matching jsonl under sessions_root carrying session_id in its path.
         fallback: list[Path] = []
         for root_str, _, filenames in os.walk(sessions_root, followlinks=False):
             for fname in filenames:
                 if not fname.endswith(".jsonl"):
                     continue
                 candidate = Path(root_str) / fname
-                if session_id and session_id not in str(candidate):
+                if session_id not in str(candidate):
                     continue
                 if not candidate.is_symlink():
                     fallback.append(candidate)
         if not fallback:
             return None
-        fallback.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+        fallback.sort(key=self._sort_key, reverse=True)
         return fallback[0]
+
+    def prime_offset_sync(self, session_id: str | None) -> int:
+        """Advance the byte offset for ``session_id`` to the end of its last complete line.
+
+        Called before a resumed turn executes so historical turns already persisted
+        in the session's JSONL log are never double-counted.
+        """
+        path = self._find_session_jsonl(session_id)
+        if path is None:
+            return 0
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return 0
+        last_nl = data.rfind(b"\n")
+        offset = (last_nl + 1) if last_nl >= 0 else 0
+        self._offsets[path] = offset
+        return offset
+
+    async def prime_offset(self, session_id: str | None) -> int:
+        """Async wrapper around ``prime_offset_sync`` (never blocks the event loop)."""
+        return await asyncio.to_thread(self.prime_offset_sync, session_id)
 
     def _read_sync(self, session_id: str | None) -> dict[str, int]:
         path = self._find_session_jsonl(session_id)
@@ -642,13 +694,16 @@ class DshJsonlUsageTracker:
         complete = chunk[: last_nl + 1]
         self._offsets[path] = offset + last_nl + 1
 
+        # DSH TokenUsage.outputTokens already includes reasoningTokens (see dsh.py);
+        # track reasoning_tokens only as informational metadata so AcpResidentSession
+        # never adds thoughtTokens on top of outputTokens.
         totals = {
             "input_tokens": 0,
             "output_tokens": 0,
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
-            "reasoning_tokens": 0,
         }
+        reasoning_total = 0
         found_any = False
 
         for raw_line in complete.splitlines():
@@ -703,8 +758,9 @@ class DshJsonlUsageTracker:
                 totals["output_tokens"] += out_tok
                 totals["cache_read_input_tokens"] += cache_read
                 totals["cache_creation_input_tokens"] += cache_write
-                totals["reasoning_tokens"] += reasoning
+                reasoning_total += reasoning
 
+        self.last_reasoning_tokens = reasoning_total
         return totals if found_any else {}
 
     async def read_turn_usage(self, session_id: str | None) -> dict[str, int]:
@@ -795,6 +851,7 @@ def parse_resident_command(
         raise AcpUnavailable(f"unsupported DSH ACP permission mode: {permission_mode!r}")
 
     dsh_home = state_root / "dsh"
+    canonical_exe = _canonical_executable(executable)
     visible = {**child_env.inherited(), **dict(env or {})}
     servers, _ = acp_mcp_servers(mcp_config, visible, read_only=(permission_mode == PERM_READ_ONLY))
 
@@ -805,19 +862,23 @@ def parse_resident_command(
         config_options.append(("reasoning_effort", effort))
 
     key = warm_process_key(
-        executable=executable,
+        executable=canonical_exe,
         patch_path=patch_path,
         provider_id=provider_id,
         permission_mode=permission_mode,
         dsh_home=dsh_home,
     )
-    resolved_argv = _acp_env_argv(executable, patch_path, state_root)
+    resolved_argv = _acp_env_argv(canonical_exe, patch_path, state_root)
     tracker = DshJsonlUsageTracker(dsh_home)
+    if session_id:
+        # parse_resident_command runs off-loop inside AcpResidentSession.start(); priming here
+        # ensures resumed sessions never double-count historical turns even on warm-pool adoption.
+        tracker.prime_offset_sync(session_id)
 
     return AcpResidentSpec(
         argv=resolved_argv,
         runtime_name="dsh",
-        executable=executable,
+        executable=canonical_exe,
         session_id=session_id,
         model=model,
         set_model=False,
@@ -864,6 +925,10 @@ class DshAcpChannel:
         dsh_home: Path,
         permission_mode: str = PERM_FULL,
         resume_session_id: str | None = None,
+        consult_meta: Path | None = None,
+        mcp_config: str | Path | None = None,
+        visible_env: Mapping[str, str] | None = None,
+        launch: Launch | None = None,
     ) -> None:
         self._process = process
         self._cwd = cwd
@@ -872,9 +937,13 @@ class DshAcpChannel:
         self._api_model = api_model or model
         self._effort = effort
         self._mcp_servers = [dict(server) for server in mcp_servers]
+        self._mcp_config = mcp_config
+        self._visible_env = dict(visible_env) if visible_env is not None else None
+        self._launch = launch
         self._tracker = DshJsonlUsageTracker(dsh_home)
         self._permission_mode = permission_mode
         self._resume_session_id = resume_session_id
+        self._consult_meta = consult_meta
         self._session: str | None = None
         self._prompt: list[dict[str, str]] = []
         self._startup_error: str | None = None
@@ -916,17 +985,47 @@ class DshAcpChannel:
                     ).encode("utf-8")
                 )
 
+    def _read_consult_meta_sync(self) -> Mapping[str, Any] | None:
+        if self._consult_meta is None:
+            return None
+        try:
+            if self._consult_meta.is_symlink() or not self._consult_meta.is_file():
+                return None
+            raw = json.loads(self._consult_meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return raw if isinstance(raw, Mapping) else None
+
     async def start(self, prompt: str) -> None:
         if self._started:
             raise RuntimeError("DSH ACP run accepts one prompt")
         self._started = True
         try:
+            meta = await asyncio.to_thread(self._read_consult_meta_sync)
+            if meta is not None:
+                if self._resume_session_id is None and isinstance(meta.get("session_id"), str) and meta["session_id"]:
+                    self._resume_session_id = meta["session_id"]
+                if self._prompt_file is None and isinstance(meta.get("prompt_file"), str) and meta["prompt_file"]:
+                    self._prompt_file = Path(meta["prompt_file"])
+            if self._mcp_config and not self._mcp_servers:
+                servers, _ = await asyncio.to_thread(
+                    acp_mcp_servers,
+                    self._mcp_config,
+                    self._visible_env,
+                    read_only=(self._permission_mode == PERM_READ_ONLY),
+                )
+                self._mcp_servers = servers
             if self._prompt_file is not None and self._resume_session_id is None:
-                contract = (await file_io.read_bytes(self._prompt_file)).decode("utf-8")
+                raw_contract = (await file_io.read_bytes(self._prompt_file)).decode("utf-8")
+                contract = (
+                    await asyncio.to_thread(_prompt_text, raw_contract, self._launch, cwd=self._cwd)
+                    if self._launch is not None
+                    else raw_contract
+                )
                 self._prompt = [{"type": "text", "text": contract}, {"type": "text", "text": prompt}]
             else:
                 self._prompt = [{"type": "text", "text": prompt}]
-        except (OSError, UnicodeError) as exc:
+        except (OSError, UnicodeError, ValueError) as exc:
             self._startup_error = f"DSH ACP prompt_file is unreadable: {exc}"
             return
         try:
@@ -1041,7 +1140,8 @@ class DshAcpChannel:
             "cost_basis": "observed",
         }
         if usage:
-            out_total = usage.get("output_tokens", 0) + usage.get("reasoning_tokens", 0)
+            # DSH outputTokens already includes reasoningTokens; do not add reasoning on top.
+            out_total = usage.get("output_tokens", 0)
             event["usage"] = {
                 "input_tokens": usage.get("input_tokens", 0),
                 "output_tokens": out_total,
@@ -1127,6 +1227,7 @@ class DshAcpChannel:
                 )
                 await _read_response(req, SESSION_TIMEOUT_SEC)
                 self._session = self._resume_session_id
+                await self._tracker.prime_offset(self._session)
             else:
                 req = await self._request("session/new", {"cwd": self._cwd, "mcpServers": self._mcp_servers})
                 created = await _read_response(req, SESSION_TIMEOUT_SEC)
@@ -1412,6 +1513,58 @@ class DshAcpRuntime(dsh.DshRuntime):
         ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else local)
         return _acp_env_argv(executable, patch_path, state_root)
 
+    def consult_command(
+        self,
+        executable: str,
+        *,
+        cwd: str | Path,
+        prompt_file: Path,
+        launch: Launch,
+        session_id: str,
+        session_dir: Path | None,
+        fork_dir: Path,
+        max_turns: int = 0,
+    ) -> list[str]:
+        """Copy the kept DSH snapshot into ``fork_dir`` and launch a read-only ACP consult session.
+
+        Writes ``CONSULT_META_FILE`` inside ``fork_dir`` so ``DshAcpChannel`` issues
+        JSON-RPC ``session/resume`` without passing ``--resume`` on the CLI argv.
+        """
+        del cwd, max_turns
+        self._require_available()
+        if launch.no_tools or not launch.consult or not launch.read_only:
+            raise RuntimeUnsupported("DSH ACP session consult requires a read-only consult launch")
+        if not session_id or session_dir is None:
+            raise RuntimeUnsupported("the run kept no DSH snapshot to resume")
+        dsh.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        source, fork = Path(session_dir).absolute(), Path(fork_dir).absolute()
+        dsh._snapshot_tree(source)
+        if not (source / "dsh").is_dir() or not any((source / "dsh").iterdir()):
+            raise RuntimeUnsupported("the run kept no DSH snapshot to resume")
+        if source == fork or source in fork.parents or fork in source.parents:
+            raise RuntimeUnsupported("DSH consult fork must be separate from its source")
+        dsh._snapshot_parent(fork.parent)
+        fork.mkdir(mode=0o700)
+        try:
+            shutil.copytree(source / "dsh", fork / "dsh", symlinks=True)
+            dsh._snapshot_tree(fork / "dsh")
+            ensure_state_dirs(fork)
+            local = Path(prompt_file).absolute().parent.parent
+            patch_path = self._patch_for_launch(launch, local, PERM_READ_ONLY)
+            meta = fork / CONSULT_META_FILE
+            if meta.is_symlink():
+                raise RuntimeUnsupported("DSH consult metadata cannot be a symlink")
+            dsh._write_private(
+                meta,
+                json.dumps({"session_id": session_id, "prompt_file": str(prompt_file)}, ensure_ascii=False) + "\n",
+            )
+            return _acp_env_argv(executable, patch_path, fork)
+        except BaseException as exc:
+            shutil.rmtree(fork, ignore_errors=True)
+            if isinstance(exc, OSError):
+                raise RuntimeUnsupported("cannot copy or prepare the DSH snapshot") from None
+            raise
+
     def run_channel(
         self,
         process: asyncio.subprocess.Process,
@@ -1421,6 +1574,7 @@ class DshAcpRuntime(dsh.DshRuntime):
         session_dir: Path | None = None,
         prompt_file: Path | None = None,
         max_turns: int = 0,
+        resume_session_id: str | None = None,
     ) -> RunChannel:
         del max_turns
         if launch.no_tools:
@@ -1434,26 +1588,31 @@ class DshAcpRuntime(dsh.DshRuntime):
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
         perm_mode = permission_mode_for_launch(launch)
-        prepared_prompt: Path | None = None
         if prompt_file is not None:
             local = Path(prompt_file).absolute().parent.parent
-            prepared_prompt = _write_acp_prompt(local, prompt_file, launch, cwd)
         else:
             local = (self.runtime_root or instructions.runtime_root()).absolute() / ".local"
         state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, provider.id, perm_mode)
         visible = {**child_env.inherited(), **dict(launch.env)}
         mcp_config = getattr(launch.library, "mcp_config", None)
-        servers, _ = acp_mcp_servers(mcp_config, visible, read_only=(perm_mode == PERM_READ_ONLY))
+        consult_meta = (state_root / CONSULT_META_FILE) if (launch.consult and session_dir is not None) else None
+        # Zero sync disk I/O here: DshAcpChannel.start() resolves consult_meta, MCP config,
+        # and prompt text off the event loop via file_io / asyncio.to_thread.
         return DshAcpChannel(
             process,
             cwd=str(cwd),
-            prompt_file=prepared_prompt,
+            prompt_file=prompt_file,
             model=launch.model,
             api_model=policy.model,
             effort=policy.effort,
-            mcp_servers=servers,
+            mcp_servers=(),
+            mcp_config=mcp_config,
+            visible_env=visible,
+            launch=launch,
             dsh_home=state_root / "dsh",
             permission_mode=perm_mode,
+            resume_session_id=resume_session_id,
+            consult_meta=consult_meta,
         )
 
     def kept_session_dir(self, command: Sequence[str]) -> Path | None:
@@ -1557,6 +1716,7 @@ def _prepare_startup_target(
     fallback_model: str,
     permission_mode: str,
 ) -> tuple[WarmProcessKey, list[str], Path]:
+    canonical_exe = _canonical_executable(executable)
     models = _normalize_catalog_models(catalog, extra_model=fallback_model)
     rows = build_acp_patch(
         base_url=base_url,
@@ -1567,13 +1727,13 @@ def _prepare_startup_target(
     state_root = acp_state_root(local_dir, provider_id, permission_mode)
     ensure_state_dirs(state_root, boundary=local_dir)
     key = warm_process_key(
-        executable=executable,
+        executable=canonical_exe,
         patch_path=patch_path,
         provider_id=provider_id,
         permission_mode=permission_mode,
         dsh_home=state_root / "dsh",
     )
-    command = _acp_env_argv(executable, patch_path, state_root)
+    command = _acp_env_argv(canonical_exe, patch_path, state_root)
     return key, command, state_root
 
 
@@ -1594,8 +1754,9 @@ async def prime_startup_warm_pool(
     if isinstance(adapter, DshAcpRuntime) and adapter.unavailable:
         return []
 
+    db_profiles: Any = None
     if profiles is None:
-        from ..db import profile_registry as db_profiles
+        from ...db import profile_registry as db_profiles
 
         try:
             profiles = await db_profiles.list_profiles()
@@ -1607,42 +1768,100 @@ async def prime_startup_warm_pool(
     scheduled: list[asyncio.Task[None]] = []
     seen: set[tuple[str, str, str]] = set()
     inherited_ext = dsh._external_environment(child_env.inherited())
+    api_key_cache: dict[str, str | None] = {}
+    models_cache: dict[str, list[dict[str, Any]]] = {}
 
     for profile in profiles:
         if not isinstance(profile, Mapping):
             continue
-        runtime = profile.get("runtime")
         provider = profile.get("provider")
-        if not isinstance(runtime, Mapping) or not isinstance(provider, Mapping):
+        if not isinstance(provider, Mapping):
             continue
-        if runtime.get("type") != "dsh":
+
+        # Support both the real DB PROFILE_JSON shape (flat runtime_type / runtime_executable /
+        # provider_id / endpoint / model dict) and nested test dicts (runtime={type, executable}).
+        runtime_obj = profile.get("runtime") if isinstance(profile.get("runtime"), Mapping) else {}
+        runtime_type = profile.get("runtime_type") or runtime_obj.get("type")
+        if runtime_type != "dsh":
+            continue
+        if provider.get("enabled", True) is False:
             continue
         if provider.get("auth") != AuthKind.API_KEY.value:
             continue
-        api_key = provider.get("api_key")
-        if not isinstance(api_key, str) or not api_key.strip():
-            continue
-        protocols = provider.get("protocols") or ()
-        if ApiProtocol.ANTHROPIC_MESSAGES.value not in protocols:
-            continue
 
-        executable = str(runtime.get("executable") or "").strip() or DEFAULT_EXECUTABLE
-        resolved_bin = await asyncio.to_thread(shutil.which, executable)
-        if not resolved_bin:
-            continue
+        endpoint = profile.get("endpoint") if isinstance(profile.get("endpoint"), Mapping) else None
+        if endpoint is not None:
+            if endpoint.get("protocol") != ApiProtocol.ANTHROPIC_MESSAGES.value:
+                continue
+        else:
+            protocols = provider.get("protocols") or ()
+            if ApiProtocol.ANTHROPIC_MESSAGES.value not in protocols:
+                continue
 
-        provider_id = str(provider.get("id") or "").strip()
+        provider_id = str(profile.get("provider_id") or provider.get("id") or "").strip()
         if not provider_id:
             continue
-        base_url = str(provider.get("base_url") or "").strip() or dsh.DEFAULT_BASE_URL
-        catalog = provider.get("catalog") or provider.get("models") or ()
-        profile_model = str(profile.get("model") or "").strip()
-        if isinstance(catalog, Sequence) and catalog and isinstance(catalog[0], str):
-            catalog_entries: list[dict[str, Any]] = [{"id": m} for m in catalog if isinstance(m, str) and m.strip()]
-        elif isinstance(catalog, Sequence):
-            catalog_entries = list(catalog)
+
+        api_key = provider.get("api_key")
+        if (not isinstance(api_key, str) or not api_key.strip()) and db_profiles is not None:
+            if provider_id not in api_key_cache:
+                try:
+                    api_key_cache[provider_id] = await db_profiles.get_api_key(provider_id)
+                except Exception as exc:
+                    logger.debug("DSH ACP startup warm skipped key lookup for %s: %s", provider_id, exc)
+                    api_key_cache[provider_id] = None
+            api_key = api_key_cache[provider_id]
+        if not isinstance(api_key, str) or not api_key.strip():
+            continue
+
+        raw_executable = str(
+            profile.get("runtime_executable") or runtime_obj.get("executable") or ""
+        ).strip() or DEFAULT_EXECUTABLE
+        which_hit = await asyncio.to_thread(shutil.which, raw_executable)
+        if not which_hit:
+            continue
+        canonical_bin = await asyncio.to_thread(_canonical_executable, which_hit)
+
+        base_url = str(
+            (endpoint.get("base_url") if endpoint is not None else None)
+            or provider.get("base_url")
+            or ""
+        ).strip() or dsh.DEFAULT_BASE_URL
+
+        raw_model = profile.get("model")
+        if isinstance(raw_model, Mapping):
+            profile_model = str(raw_model.get("name") or raw_model.get("id") or "").strip()
+            profile_model_entry: list[dict[str, Any]] = [dict(raw_model)] if profile_model else []
         else:
-            catalog_entries = []
+            profile_model = str(raw_model or "").strip()
+            profile_model_entry = []
+
+        catalog = provider.get("catalog") or provider.get("models")
+        catalog_entries: list[dict[str, Any]] = []
+        if isinstance(catalog, Sequence) and not isinstance(catalog, (str, bytes)):
+            for item in catalog:
+                if isinstance(item, str) and item.strip():
+                    catalog_entries.append({"id": item.strip()})
+                elif isinstance(item, Mapping):
+                    catalog_entries.append(dict(item))
+        elif db_profiles is not None:
+            if provider_id not in models_cache:
+                try:
+                    rows = await db_profiles.list_models(provider_id=provider_id)
+                except Exception as exc:
+                    logger.debug("DSH ACP startup warm skipped model list for %s: %s", provider_id, exc)
+                    rows = []
+                models_cache[provider_id] = [
+                    {"name": r["name"], "context_window": r.get("context_window")}
+                    for r in rows
+                    if isinstance(r, Mapping)
+                    and r.get("protocol") == ApiProtocol.ANTHROPIC_MESSAGES.value
+                    and isinstance(r.get("name"), str)
+                    and r["name"].strip()
+                ]
+            catalog_entries = list(models_cache[provider_id])
+        if profile_model_entry:
+            catalog_entries.extend(profile_model_entry)
         if not catalog_entries and not profile_model:
             continue
 
@@ -1656,7 +1875,7 @@ async def prime_startup_warm_pool(
         for perm_mode in permission_modes:
             if perm_mode not in VALID_PERMISSION_MODES:
                 continue
-            dedup = (resolved_bin, provider_id, perm_mode)
+            dedup = (canonical_bin, provider_id, perm_mode)
             if dedup in seen:
                 continue
             seen.add(dedup)
@@ -1664,7 +1883,7 @@ async def prime_startup_warm_pool(
                 key, command, state_root = await asyncio.to_thread(
                     _prepare_startup_target,
                     local_dir,
-                    executable=resolved_bin,
+                    executable=canonical_bin,
                     provider_id=provider_id,
                     base_url=base_url,
                     catalog=catalog_entries,

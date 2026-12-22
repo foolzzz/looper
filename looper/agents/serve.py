@@ -1439,6 +1439,7 @@ async def _run_agent_system_watched(
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
+        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
         try:
             await default_warm_pool().close_all()
         except Exception:
@@ -1451,7 +1452,6 @@ async def _run_agent_system_watched(
                 await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
             except Exception:
                 logger.warning("request recording proxy shutdown failed", exc_info=True)
-        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
         if advisory_checks is not None:
             await stop_advisory_checks(advisory_checks)
         try:
@@ -2103,8 +2103,16 @@ async def _run_agent_system_watched(
                 None,
             )
             if dsh_sup is not None and callable(getattr(dsh_sup, "warm", None)):
+                async def _warm_dsh_runner(sup: Any) -> None:
+                    try:
+                        await sup.warm("dsh")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning("DSH runner startup prewarm failed", exc_info=True)
+
                 dsh_warm = asyncio.create_task(
-                    dsh_sup.warm("dsh"),
+                    _warm_dsh_runner(dsh_sup),
                     name="warm-dsh-runner",
                 )
         manager_config.http_ready.set()

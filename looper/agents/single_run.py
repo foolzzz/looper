@@ -163,8 +163,18 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
     drain_timed_out = False
     agy_dir = (Path(command[command.index("--gemini-dir") + 1])
                if runtime.type == "agy" and "--gemini-dir" in command else None)
-    channel = (runtime.run_channel(process, launch=launch, cwd=cwd, session_dir=agy_dir, prompt_file=prompt_file)
-               if runtime.type == "agy" else None)
+    use_dsh_acp = (
+        runtime.type == "dsh"
+        and getattr(runtime, "isolation_id", "") == "dsh-acp/v1"
+        and not launch.no_tools
+    )
+    if runtime.type == "agy":
+        channel = runtime.run_channel(process, launch=launch, cwd=cwd, session_dir=agy_dir, prompt_file=prompt_file)
+    elif use_dsh_acp:
+        dsh_dir = runtime.kept_session_dir(command)
+        channel = runtime.run_channel(process, launch=launch, cwd=cwd, session_dir=dsh_dir, prompt_file=prompt_file)
+    else:
+        channel = None
 
     async def read() -> None:
         nonlocal result, started, known, blocked, drain_deadline, drain_timed_out

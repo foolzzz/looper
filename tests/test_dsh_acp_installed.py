@@ -159,7 +159,7 @@ def test_installed_dsh_acp_warm_pool_lifecycle_and_http_mcp(tmp_path: Path) -> N
         permission_mode=PERM_FULL,
     )
     patch_path = write_acp_patch(local, rows)
-    state_root = (local / "dsh-acp" / "state" / "installed-test" / PERM_FULL).resolve()
+    state_root = (local / "dsh" / "acp" / "state" / "installed-test" / PERM_FULL).resolve()
     ensure_state_dirs(state_root)
     dsh_home = state_root / "dsh"
     key = warm_process_key(
@@ -321,7 +321,7 @@ def test_installed_dsh_acp_all_permission_patches_boot_cleanly(tmp_path: Path, p
         permission_mode=perm_mode,
     )
     patch_path = write_acp_patch(local, rows)
-    state_root = (local / "dsh-acp" / "state" / "perm-test" / perm_mode).resolve()
+    state_root = (local / "dsh" / "acp" / "state" / "perm-test" / perm_mode).resolve()
     ensure_state_dirs(state_root)
     key = warm_process_key(
         executable=dsh_bin,
