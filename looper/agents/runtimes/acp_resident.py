@@ -8,8 +8,10 @@ turns for a Manager or Planner:
   ``AcpResidentSpec`` naming the ACP process ``argv``, model, MCP servers,
   additional directories, permission policy, prompt file, and hooks.
 - **Session lifecycle**: ``initialize`` (``protocolVersion: 1``) ->
-  ``session/new`` or, for a saved session id, ``session/load`` -> optional
-  ``session/set_model``. On the first turn of a newly created session,
+  ``session/new`` or, for a saved session id, ``session/load`` /
+  ``session/resume`` (falling back cleanly to ``session/new`` when
+  ``session/resume`` fails) -> optional ``session/set_model`` and/or
+  ``session/set_config_option``. On the first turn of a newly created session,
   ``prompt_file`` is read verbatim off the event loop (``file_io.read_bytes``)
   and sent as the first text part ahead of the user prompt; subsequent turns
   and resumed sessions send only the user prompt.
@@ -55,6 +57,7 @@ from .warm_pool import (
     WarmAcpPool,
     WarmInitializedHandle,
     WarmProcessKey,
+    _parse_init_can_resume,
     async_spec_fingerprint,
     default_warm_pool,
     spawn_warm_handle,
@@ -139,6 +142,71 @@ def _combine_raw_usage(prior: Mapping[str, int], current: Mapping[str, int]) -> 
     }
 
 
+def _first_nonneg_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            val = mapping[key]
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+    return None
+
+
+def _normalize_hook_usage(raw: Mapping[str, Any] | None) -> dict[str, int]:
+    """Normalize billable token counters from ``turn_usage_hook`` into raw ACP usage keys."""
+    if not isinstance(raw, Mapping):
+        return {}
+    mapped: dict[str, int] = {}
+    candidates = (
+        ("inputTokens", ("inputTokens", "input_tokens")),
+        ("outputTokens", ("outputTokens", "output_tokens")),
+        ("thoughtTokens", ("thoughtTokens", "thought_tokens", "reasoning_tokens")),
+        (
+            "cachedReadTokens",
+            ("cachedReadTokens", "cacheReadInputTokens", "cache_read_input_tokens", "cache_read_tokens"),
+        ),
+        (
+            "cachedWriteTokens",
+            (
+                "cachedWriteTokens",
+                "cacheCreationTokens",
+                "cacheCreationInputTokens",
+                "cache_creation_input_tokens",
+                "cache_creation_tokens",
+            ),
+        ),
+    )
+    for target, keys in candidates:
+        val = _first_nonneg_int(raw, *keys)
+        if val is not None:
+            mapped[target] = val
+    return mapped if any(mapped.values()) else {}
+
+
+def _apply_raw_usage(event: dict[str, Any], usage: Mapping[str, int], *, model_key: str) -> None:
+    """Populate ``usage_complete``, ``usage``, and ``modelUsage`` on a result event from raw ACP counters."""
+    cached_write = (
+        _count(usage.get("cachedWriteTokens"))
+        if "cachedWriteTokens" in usage
+        else _count(usage.get("cacheCreationTokens"))
+    )
+    tokens = {
+        "inputTokens": _count(usage.get("inputTokens")),
+        "outputTokens": _count(usage.get("outputTokens")) + _count(usage.get("thoughtTokens")),
+        "cacheReadInputTokens": _count(usage.get("cachedReadTokens")),
+        "cacheCreationInputTokens": cached_write,
+    }
+    has_tokens = bool(usage) and any(tokens.values())
+    event["usage_complete"] = has_tokens
+    if has_tokens:
+        event["usage"] = {
+            "input_tokens": tokens["inputTokens"],
+            "output_tokens": tokens["outputTokens"],
+            "cache_read_input_tokens": tokens["cacheReadInputTokens"],
+            "cache_creation_input_tokens": tokens["cacheCreationInputTokens"],
+        }
+        event["modelUsage"] = {model_key: tokens}
+
+
 def _cancelled(result: dict[str, Any]) -> dict[str, Any]:
     """Mark ``result`` as ended by user cancellation, preserving spent usage."""
     return {
@@ -220,6 +288,7 @@ class AcpResidentSpec:
     session_id: str | None = None
     model: str | None = None
     set_model: bool = False
+    config_options: tuple[tuple[str, str], ...] = ()
     prompt_file: Path | None = None
     mcp_servers: tuple[Mapping[str, Any], ...] = ()
     pass_mcp_on_load: bool = True
@@ -238,6 +307,7 @@ class AcpResidentSpec:
     on_error_hook: Callable[[Mapping[str, Any], str], dict[str, Any]] | None = None
     on_success_hook: Callable[[], None] | None = None
     on_new_session: Callable[[str], None] | None = None
+    turn_usage_hook: Callable[[str | None], Awaitable[Mapping[str, Any] | None]] | None = None
     prompt_steers: bool = False
     warm_key: WarmProcessKey | None = None
     auto_prime_blank: bool = False
@@ -697,27 +767,7 @@ class AcpResidentTurn:
             if extra_error_fields:
                 event.update(extra_error_fields)
 
-        cached_write = (
-            _count(usage.get("cachedWriteTokens"))
-            if "cachedWriteTokens" in usage
-            else _count(usage.get("cacheCreationTokens"))
-        )
-        tokens = {
-            "inputTokens": _count(usage.get("inputTokens")),
-            "outputTokens": _count(usage.get("outputTokens")) + _count(usage.get("thoughtTokens")),
-            "cacheReadInputTokens": _count(usage.get("cachedReadTokens")),
-            "cacheCreationInputTokens": cached_write,
-        }
-        has_tokens = bool(usage) and any(tokens.values())
-        event["usage_complete"] = has_tokens
-        if has_tokens:
-            event["usage"] = {
-                "input_tokens": tokens["inputTokens"],
-                "output_tokens": tokens["outputTokens"],
-                "cache_read_input_tokens": tokens["cacheReadInputTokens"],
-                "cache_creation_input_tokens": tokens["cacheCreationInputTokens"],
-            }
-            event["modelUsage"] = {self.model or self.runtime_name: tokens}
+        _apply_raw_usage(event, usage, model_key=self.model or self.runtime_name)
         if self._runtime_usd is not None:
             event["runtime_reported_usd"] = self._runtime_usd
         if denials:
@@ -777,6 +827,7 @@ class AcpResidentSession:
         self._active = False
         self._new_session = False
         self._can_load = False
+        self._can_resume = False
         self._can_add_directories = False
         self._can_append_system_prompt = False
         self._native_system_prompt_sent = False
@@ -865,6 +916,9 @@ class AcpResidentSession:
         self._ended = False
         self._active = False
         self._new_session = False
+        self._can_load = False
+        self._can_resume = False
+        self._can_add_directories = False
         self._can_append_system_prompt = False
         self._native_system_prompt_sent = False
         self._capabilities = {}
@@ -887,6 +941,9 @@ class AcpResidentSession:
         self._signature = None
         self._session = None
         self._ended = False
+        self._can_load = False
+        self._can_resume = False
+        self._can_add_directories = False
         self._can_append_system_prompt = False
         self._native_system_prompt_sent = False
         self._capabilities = {}
@@ -1010,7 +1067,10 @@ class AcpResidentSession:
         process = handle.process
         self._inbox = asyncio.Queue()
         self._process = process
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
         self._can_load = handle.can_load
+        self._can_resume = handle.can_resume
         self._can_add_directories = handle.can_add_directories
         self._can_append_system_prompt = handle.can_append_system_prompt
         self._capabilities = dict(handle.capabilities)
@@ -1018,7 +1078,16 @@ class AcpResidentSession:
         self._requests = handle.requests_sent
         self._active = False
         self._warm_adopted = True
-        self._tree = proc_tree.track(process, label=self._label)
+        if handle.tree is not None:
+            handle.tree.label = self._label
+            tree = handle.tree
+        else:
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         stdout = handle.reader if handle.reader is not None else process.stdout
         assert stdout is not None
@@ -1027,9 +1096,7 @@ class AcpResidentSession:
             asyncio.create_task(self._read(stdout)),
             asyncio.create_task(self._watch(process, inbox)),
         ]
-        if handle.stderr_task is not None:
-            self._stderr = handle.stderr_task
-        elif process.stderr is not None:
+        if self._stderr is None and process.stderr is not None:
             self._stderr = asyncio.create_task(stderr_tail(process.stderr))
         logger.info(
             "%s adopted blank-initialized %s ACP process (pid=%s)",
@@ -1042,9 +1109,12 @@ class AcpResidentSession:
         process = handle.process
         self._inbox = asyncio.Queue()
         self._process = process
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
         self._session = handle.session_id
         self._new_session = True
         self._can_load = handle.can_load
+        self._can_resume = handle.can_resume
         self._can_add_directories = handle.can_add_directories
         self._can_append_system_prompt = handle.can_append_system_prompt
         self._native_system_prompt_sent = handle.native_system_prompt_sent
@@ -1052,7 +1122,16 @@ class AcpResidentSession:
         self._requests = handle.requests_sent
         self._active = True
         self._warm_adopted = True
-        self._tree = proc_tree.track(process, label=self._label)
+        if handle.tree is not None:
+            handle.tree.label = self._label
+            tree = handle.tree
+        else:
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         assert process.stdout is not None
         inbox = self._inbox
@@ -1060,9 +1139,7 @@ class AcpResidentSession:
             asyncio.create_task(self._read(process.stdout)),
             asyncio.create_task(self._watch(process, inbox)),
         ]
-        if handle.stderr_task is not None:
-            self._stderr = handle.stderr_task
-        elif process.stderr is not None:
+        if self._stderr is None and process.stderr is not None:
             self._stderr = asyncio.create_task(stderr_tail(process.stderr))
         logger.info(
             "%s adopted warm %s ACP process (pid=%s, session=%s)",
@@ -1090,7 +1167,12 @@ class AcpResidentSession:
         )
         self._process = process
         self._active = False
-        self._tree = proc_tree.track(process, label=self._label)
+        tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         assert process.stdout is not None
         inbox = self._inbox
@@ -1111,6 +1193,8 @@ class AcpResidentSession:
                 await tree.end()
             else:
                 await proc_tree.end(process, label=self._label)
+        elif tree is not None:
+            await tree.stop_ticker()
         for task in (*tasks, *([stderr] if stderr is not None else [])):
             task.cancel()
         await asyncio.gather(*tasks, *([stderr] if stderr is not None else []), return_exceptions=True)
@@ -1385,6 +1469,7 @@ class AcpResidentSession:
                     isinstance(capabilities, Mapping)
                     and (capabilities.get("loadSession") or (isinstance(sessions, Mapping) and "load" in sessions))
                 )
+                self._can_resume = _parse_init_can_resume(init)
                 self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
                 self._can_append_system_prompt = supports_antigravity_system_prompt_append(capabilities)
 
@@ -1414,28 +1499,57 @@ class AcpResidentSession:
             effective_cwd = spec.cwd or self._cwd
             is_new = False
             native_system_prompt_sent = False
+            resumed = False
+            session = ""
             if self._session:
-                if not self._can_load:
+                if self._can_load:
+                    session = self._session
+                    load_params: dict[str, Any] = {
+                        "sessionId": session,
+                        "cwd": effective_cwd,
+                        "mcpServers": mcp_servers if spec.pass_mcp_on_load else [],
+                    }
+                    if spec.directories and self._can_add_directories:
+                        load_params["additionalDirectories"] = list(spec.directories)
+                    # IMPORTANT: never send antigravity.systemPrompt on session/load (only on session/new).
+                    try:
+                        await self._request("session/load", load_params, timeout=SETUP_TIMEOUT_SEC)
+                        resumed = True
+                    except AcpError as exc:
+                        if _is_missing_session(exc.error, spec):
+                            raise SessionGone(str(exc)) from None
+                        extra = self._classify_error({"error": exc.error}, "session/load")
+                        if extra.get("login_required") or extra.get("api_error_status") == 429:
+                            raise _SetupFatalError("session/load", {"error": exc.error}, extra) from None
+                        raise AcpUnavailable(f"session/load failed: {exc}") from None
+                elif self._can_resume:
+                    session = self._session
+                    resume_params: dict[str, Any] = {
+                        "sessionId": session,
+                        "cwd": effective_cwd,
+                        "mcpServers": mcp_servers,
+                    }
+                    if spec.directories and self._can_add_directories:
+                        resume_params["additionalDirectories"] = list(spec.directories)
+                    try:
+                        await self._request("session/resume", resume_params, timeout=SETUP_TIMEOUT_SEC)
+                        resumed = True
+                    except AcpError as exc:
+                        extra = self._classify_error({"error": exc.error}, "session/resume")
+                        if extra.get("login_required") or extra.get("api_error_status") == 429:
+                            raise _SetupFatalError("session/resume", {"error": exc.error}, extra) from None
+                        logger.warning(
+                            "%s: %s session/resume failed for %s (%s); falling back to session/new",
+                            self._label,
+                            self.runtime_label,
+                            session,
+                            exc,
+                        )
+                        self._session = None
+                else:
                     raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
-                session = self._session
-                load_params: dict[str, Any] = {
-                    "sessionId": session,
-                    "cwd": effective_cwd,
-                    "mcpServers": mcp_servers if spec.pass_mcp_on_load else [],
-                }
-                if spec.directories and self._can_add_directories:
-                    load_params["additionalDirectories"] = list(spec.directories)
-                # IMPORTANT: never send antigravity.systemPrompt on session/load (only on session/new).
-                try:
-                    await self._request("session/load", load_params, timeout=SETUP_TIMEOUT_SEC)
-                except AcpError as exc:
-                    if _is_missing_session(exc.error, spec):
-                        raise SessionGone(str(exc)) from None
-                    extra = self._classify_error({"error": exc.error}, "session/load")
-                    if extra.get("login_required") or extra.get("api_error_status") == 429:
-                        raise _SetupFatalError("session/load", {"error": exc.error}, extra) from None
-                    raise AcpUnavailable(f"session/load failed: {exc}") from None
-            else:
+
+            if not resumed:
                 new_params: dict[str, Any] = {"cwd": effective_cwd, "mcpServers": mcp_servers}
                 if spec.directories and self._can_add_directories:
                     new_params["additionalDirectories"] = list(spec.directories)
@@ -1473,6 +1587,17 @@ class AcpResidentSession:
                 except AcpError as exc:
                     extra = self._classify_error({"error": exc.error}, "session/set_model")
                     raise _SetupFatalError("session/set_model", {"error": exc.error}, extra) from None
+
+            for config_id, value in spec.config_options:
+                try:
+                    await self._request(
+                        "session/set_config_option",
+                        {"sessionId": session, "configId": config_id, "value": value},
+                        timeout=SETUP_TIMEOUT_SEC,
+                    )
+                except AcpError as exc:
+                    extra = self._classify_error({"error": exc.error}, "session/set_config_option")
+                    raise _SetupFatalError("session/set_config_option", {"error": exc.error}, extra) from None
 
             self._session = session
             self._new_session = is_new
@@ -1896,23 +2021,33 @@ class AcpResidentSession:
             if response is None:
                 code = await self._lost()
                 if user_stopped or cancel.requested:
+                    stop_result = user_stop_result()
+                    if spec.turn_usage_hook is not None and not prior_usage:
+                        hook_usage = await self._read_turn_usage_hook(spec, session)
+                        if hook_usage:
+                            _apply_raw_usage(stop_result, hook_usage, model_key=spec.model or spec.runtime_name)
                     return ResidentTurn(
-                        user_stop_result(),
+                        stop_result,
                         code,
                         session_started=True,
-                        usage=self._turn_usage(None),
+                        usage=self._turn_usage(stop_result if stop_result.get("usage_complete") else None),
                         stopped=StopMethod.KILL,
                         prompt_sent=sent,
                     )
                 if reason == "platform_tools_violation":
                     elapsed = int((time.monotonic() - started) * 1000)
                     denials, self._denials = self._denials, []
+                    effective_prior = prior_usage
+                    if spec.turn_usage_hook is not None and not effective_prior:
+                        hook_usage = await self._read_turn_usage_hook(spec, session)
+                        if hook_usage:
+                            effective_prior = hook_usage
                     events = turn.finish(
                         None,
                         duration_ms=elapsed,
                         stop="platform_tools_violation",
                         denials=denials,
-                        prior_usage=prior_usage,
+                        prior_usage=effective_prior,
                     )
                     for event in events:
                         await on_event(event)
@@ -1944,13 +2079,18 @@ class AcpResidentSession:
                 if answered
                 else (reason if reason in {"max_turns", "platform_tools_violation"} else None)
             )
+            effective_prior_usage = prior_usage
+            if spec.turn_usage_hook is not None and not _combine_raw_usage(prior_usage, _extract_raw_usage(response)):
+                hook_usage = await self._read_turn_usage_hook(spec, session)
+                if hook_usage:
+                    effective_prior_usage = hook_usage
             events = turn.finish(
                 response,
                 duration_ms=elapsed,
                 stop=stop_reason,
                 denials=denials,
                 extra_error_fields=extra_error,
-                prior_usage=prior_usage,
+                prior_usage=effective_prior_usage,
             )
             for event in events[:-1]:
                 if cancel.requested:
@@ -2037,6 +2177,26 @@ class AcpResidentSession:
             logger.warning("%s: the stopped %s turn did not end in time", self._label, self.runtime_label)
             return StopMethod.KILL
         return done.result()
+
+    async def _read_turn_usage_hook(
+        self,
+        spec: AcpResidentSpec,
+        session_id: str | None,
+    ) -> dict[str, int]:
+        if spec.turn_usage_hook is None:
+            return {}
+        try:
+            raw = await spec.turn_usage_hook(session_id)
+        except Exception as exc:
+            logger.warning(
+                "%s: %s turn_usage_hook failed for session %s: %s",
+                self._label,
+                self.runtime_label,
+                session_id,
+                exc,
+            )
+            return {}
+        return _normalize_hook_usage(raw)
 
     def _turn_usage(self, result_event: dict[str, Any] | None) -> Usage:
         own = run_usage(result_event, price=self._price)
