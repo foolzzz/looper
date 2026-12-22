@@ -12,7 +12,7 @@ import {
 } from "@/lib/api";
 import { listLiveWorkers, type LiveWorkerSummary } from "@/lib/api-live-workers";
 import { useWorkLocale } from "@/lib/i18n";
-import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
+import { realtimeHub, type LiveWorkerDeltaEvent, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
 import { cn } from "@/lib/utils";
@@ -217,11 +217,66 @@ function useTaskAgentsRoster({
 
   useEffect(() => {
     if (!expanded || usingActiveSnapshot) return;
-    return realtimeHub.subscribe(["live_worker.state", "task.changed"], (topic, data) => {
+    return realtimeHub.subscribe(["live_worker.state", "live_worker.delta", "task.changed"], (topic, data) => {
       if (topic === "task.changed") {
         if (data.task_id === taskId) {
           void load();
         }
+        return;
+      }
+      if (topic === "live_worker.delta") {
+        const ev = data as unknown as LiveWorkerDeltaEvent;
+        if (ev.task_id !== taskId || !ev.dispatch_id) return;
+        const actKind =
+          ev.kind === "tool_start" || ev.kind === "tool_end"
+            ? ("tool" as const)
+            : ev.kind === "thinking"
+              ? ("thinking" as const)
+              : ev.kind === "assistant"
+                ? ("assistant" as const)
+                : ev.kind === "done" || ev.kind === "error"
+                  ? ("idle" as const)
+                  : null;
+        if (!actKind) return;
+        const metaLabel =
+          ev.meta && typeof ev.meta.label === "string"
+            ? ev.meta.label
+            : ev.meta && typeof ev.meta.name === "string"
+              ? ev.meta.name
+              : "";
+        const rawSummary = String(metaLabel || ev.text || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        const ts = ev.ts || new Date().toISOString();
+        setState((prev) => {
+          let changed = false;
+          const nextWorkers = prev.liveWorkers.map((w) => {
+            if (w.dispatch_id !== ev.dispatch_id) return w;
+            changed = true;
+            if (actKind === "idle") {
+              return {
+                ...w,
+                current_activity: null,
+                current_activity_kind: "idle" as const,
+                current_activity_started_at: null,
+              };
+            }
+            const nextActivity = rawSummary || (actKind === "thinking" ? "Thinking…" : w.current_activity ?? null);
+            const keepStart =
+              w.current_activity_kind === actKind
+              && (actKind !== "tool" || w.current_activity === nextActivity)
+              && Boolean(w.current_activity_started_at);
+            return {
+              ...w,
+              state: w.state === "idle" ? ("working" as const) : w.state,
+              current_activity: nextActivity,
+              current_activity_kind: actKind,
+              current_activity_started_at: keepStart ? w.current_activity_started_at : ts,
+            };
+          });
+          if (!changed) return prev;
+          const updated: TaskAgentsRosterState = { ...prev, liveWorkers: nextWorkers };
+          taskRosterCache.set(taskId, updated);
+          return updated;
+        });
         return;
       }
       const ev = data as unknown as LiveWorkerStateEvent;
