@@ -18,6 +18,25 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.97] - 2026-12-22
+
+### Changed
+
+- **Unified two-tier `Bot` (Coordinator) + dynamic `Worker` + `Connector` model (`web/` and active coordinator prompts):**
+  - Converged persistent coordinator naming across the Dashboard, Workbench, Bots Hub, and active coordinator contracts (`LIVE_WORKERS_CONTRACT`, `DELEGATION_CONTRACT`) onto **`Bot` / `Bots`** (retiring "Digital Employee / 数字员工"), with the built-in default user-facing coordinator Bot named **`秘书`** (`Secretary`), and added `#bots` route alias support alongside `#employee`.
+  - Renamed external IM channel configuration labels in Settings → Channels (`Add a ... connector`, `Bot` selector) to clarify that Lark/Telegram channels are Connectors attached to a Bot rather than bots themselves.
+
+### Removed
+
+- **Retired standalone "Resident Specialists / 常驻专岗" UI entry points:**
+  - Removed the separate `Specialists / 常驻专岗` sidebar section in Work, the `Promote to Specialist / 沉淀为常驻专岗` button in `LiveWorkerPanel`, and the `Specialists` tab on Project pages so Workers stay scoped dynamically under their coordinating Bot and Task.
+
+### Fixed
+
+- **Codex app-server cold-start RPC timeouts**: raised the `CodexAppServerSession` / `CodexSharedServerPool` JSON-RPC request timeout to 15 s (keeping `CodexChannel` steer delivery within the 4.5 s worker input budget), resolved the default dynamically instead of binding at import time, and applied a 2x startup budget (30 s) to `initialize`, `thread/start`, and `thread/resume` in both dedicated and shared app-server sessions.
+- **Event-loop stalls during live worker and task manager launch**: offloaded `build_live_session` in `LiveWorkerPool._build_session` and `resident_command` construction in `task_manager` to worker threads via `asyncio.to_thread` so full `os.walk` workspace hook checks no longer block the asyncio event loop.
+- **Background employee task wakes dropped as `resident_busy`**: gave automated `SessionKind.TASK` wakes a dedicated 600 s resident-slot wait budget (`TASK_RESIDENT_WAIT_SECONDS`) while preserving the 60 s `RESIDENT_WAIT_SECONDS` refusal for interactive human chats.
+
 ## [2.15.96] - 2026-12-21
 
 ### Fixed
