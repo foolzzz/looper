@@ -1,4 +1,0 @@
-### Changed
-
-- **DSH runtime upgraded to `@deepseek-ai/dsh@0.3.0-rc.4`**: updated CLI, SDK runner, SDK composition, shipped plugin manifests, and plugin registration gates to `@deepseek-ai/dsh@0.3.0-rc.4` (`@deepseek-ai/cordis` `4.2.x`), migrated `dsh_bootstrap.mjs` from removed `ctx.tools.view()` to `ctx.tools.getAll()`, fixed `captureConsultDefaults()` for `dsh-system-prompt`'s non-cloneable `systemUpdates` field and made it lazy on first fork, updated plugin disable sets and `apply_patch` tool summaries, and refreshed the dashboard install hint.
-- **RFC 0002 & `RunnerSupervisor.warm(kind)`**: added binding standard `rfc/0002-acp-first-and-warm-pool.md` (ACP-first runtime transport and Option-A blank-initialized warm pool), implementation ERD `docs/architecture/rfcs/dsh-0.3-acp-and-warm-pool-v1.zh-CN.md`, and `RunnerSupervisor.warm(kind)` to prewarm a resident runner member safely alongside concurrent acquisitions.

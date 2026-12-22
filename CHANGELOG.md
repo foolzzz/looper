@@ -18,6 +18,58 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.97] - 2026-12-22
+
+### Added
+
+- **Generic ACP v1 `session/resume`, `session/set_config_option`, post-turn usage hook, and multi-runtime blank prewarming**: generalized `AcpResidentSession` and `WarmAcpPool` beyond `agy` to support runtimes advertising `sessionCapabilities.resume` (with clean fallback to `session/new`), typed `config_options` applied via `session/set_config_option`, optional `turn_usage_hook` billable usage readback, capability-gated `additionalDirectories`, and `schedule_initialized_prewarm(...)` / `WarmProcessKey(..., state_dir=...)` for any ACP v1 runtime. Also offloaded `proc_tree.track(...)` calls in `AcpResidentSession` to a worker thread so `ps` process-tree tracking never blocks the event loop.
+
+- **Configurable Bot dispatch routing (`manager_id` / `projects.default_manager_id`)**:
+  - Projects now support an optional `default_manager_id` (`projects.default_manager_id` column, validated against enabled non-deleted Managers), editable via `project_admin.update`, `projects.update` (`loopercli projects update --default-manager-id`), and the Project Settings UI.
+  - Task creation (`looper_task_create`, `loopercli task-create --manager-id`, and `tasks.create`) resolves the dispatch Bot in precedence order: explicit `manager_id` > project `default_manager_id` (for API clients, operators, and the default Manager) > caller's `manager_id`, and wakes the resolved target Bot directly on start.
+  - Existing schedules can now change their dispatch Bot (`manager_id`) via `schedule_admin.update`, `schedules.update` (`loopercli schedules update --fields '{"manager_id":"..."}'`), and the Schedule edit form, with owner policy/scope and `notify_target` compatibility validation. `schedules.list` and `schedules.get` now expose `manager_id` and `manager_name`.
+
+- Added Multi-Workspace IDE tabs, keep-alive split/grid panes (`single / split-2 / grid-4`), real-time Worker micro-activity badges (`POST /api/v1/fleet/pulse` + SSE), and Looper Mac App native Live Fleet Strip, enriched Menu Bar progress, and Quick Ask target routing preview.
+
+- **Session-first workspace model, mutable `session.project_id`, and recursive Bot-owned Worker Sessions:**
+  - Added online migration `session_first_bot_workers` extending `manager_sessions` with first-class session attributes (`title`, nullable/updatable `project_id`, `lifecycle_state`, `archived_at`, `auto_archive_idle_seconds`, `primary_work_dir`, `worktree_path`, `worktree_branch`, `last_error`, `legacy_task_id`, and `workspace` kind) and extending `live_worker_dispatches` with recursive `parent_dispatch_id`, `tree_depth` (`1..4`), and `dispatch_kind='session'` decoupled from `task_id` and single-project confinement.
+  - Added `/api/v1/sessions/*` (`list`, `get`, `create`, `update`, `tree`, `send`, `archive`, `restore`, `spawn_workers`) and `/api/v1/projects/work_summary` endpoints with idempotent primary-key-paginated backfill of legacy tasks, Always-Resumable follow-up delivery (including automatic restore of archived sessions and Planner-to-Bot context handoff for finished legacy tasks), dirty-worktree archive guard (`409`), and bottom-up cascade stopping of nested child workers.
+  - Added `Bots ⇄ Projects` dual-lens left rail, recursive `SessionTree` (depth `1..4`) expansion and direct click-to-chat, inline session `Project` attribute picker, Always-Resumable follow-up composer, and cross-Bot Project work summary in the dashboard.
+
+- **Session-level Bot routing & bounded re-routing**: added `looper_route_session` and `looper_session_consult` with Active Session Directory injection, bounded multi-hop re-routing (`max_hops = 2`) and cycle detection, interactive Route Capsules (`Open / Reroute / Recall`) and low-confidence disambiguation pills, plus 1-click Session Bot ownership transfer preserving visible chat history with structured handoff briefs.
+
+### Changed
+
+- **Unified two-tier `Bot` (Coordinator) + dynamic `Worker` + `Connector` model (`web/` and active coordinator prompts):**
+  - Converged persistent coordinator naming across the Dashboard, Workbench, Bots Hub, and active coordinator contracts (`LIVE_WORKERS_CONTRACT`, `DELEGATION_CONTRACT`) onto **`Bot` / `Bots`** (retiring "Digital Employee / 数字员工"), with the built-in default user-facing coordinator Bot named **`秘书`** (`Secretary`), and added `#bots` route alias support alongside `#employee`.
+  - Renamed external IM channel configuration labels in Settings → Channels (`Add a ... connector`, `Bot` selector) to clarify that Lark/Telegram channels are Connectors attached to a Bot rather than bots themselves.
+
+- **DSH runtime upgraded to `@deepseek-ai/dsh@0.3.0-rc.4`**: updated CLI, SDK runner, SDK composition, shipped plugin manifests, and plugin registration gates to `@deepseek-ai/dsh@0.3.0-rc.4` (`@deepseek-ai/cordis` `4.2.x`), migrated `dsh_bootstrap.mjs` from removed `ctx.tools.view()` to `ctx.tools.getAll()`, fixed `captureConsultDefaults()` for `dsh-system-prompt`'s non-cloneable `systemUpdates` field and made it lazy on first fork, updated plugin disable sets and `apply_patch` tool summaries, and refreshed the dashboard install hint.
+- **RFC 0002 & `RunnerSupervisor.warm(kind)`**: added binding standard `rfc/0002-acp-first-and-warm-pool.md` (ACP-first runtime transport and Option-A blank-initialized warm pool), implementation ERD `docs/architecture/rfcs/dsh-0.3-acp-and-warm-pool-v1.zh-CN.md`, and `RunnerSupervisor.warm(kind)` to prewarm a resident runner member safely alongside concurrent acquisitions.
+
+- **DSH native ACP transport (`dsh --profile acp`) as default**: added `DshAcpRuntime` (`looper/agents/runtimes/dsh_acp.py`) over `AcpResidentSession` with Option-A blank `WarmAcpPool` startup prewarm, in-process Streamable HTTP MCP attachment, deterministic permission-enforced `--patch` files (`full`, `read_only`, `platform_tools_only`), and incremental JSONL turn usage readback. `[runtimes] dsh` now defaults to `"acp"` while preserving explicit `"runner"` (with `RunnerSupervisor.warm("dsh")` startup prewarm parity), `"cli"`, and `"sdk"` modes, and keeping `Launch.no_tools` strictly on hardened `dsh --profile headless`.
+
+### Removed
+
+- **Retired standalone "Resident Specialists / 常驻专岗" UI entry points:**
+  - Removed the separate `Specialists / 常驻专岗` sidebar section in Work, the `Promote to Specialist / 沉淀为常驻专岗` button in `LiveWorkerPanel`, and the `Specialists` tab on Project pages so Workers stay scoped dynamically under their coordinating Bot and Task.
+
+### Fixed
+
+- **Codex app-server cold-start RPC budget & timeout diagnostics**: raised the cold startup RPC multiplier (`initialize`, `thread/start`, `thread/resume`) from `2.0` (30s) to `4.0` (60s) while keeping regular RPCs at 15s and steering at 4s, and enriched RPC `TimeoutError` messages with the timed-out method, deadline, and bounded single-line `stderr` tail.
+- **Non-blocking `proc_tree.track` in async runtime launchers**: offloaded initial synchronous `ps` process-tree tracking onto `asyncio.to_thread` in `ResidentClaude`, `GrokACP`, `PerTurn`, and acceptance sandbox preflight so spawning agents cannot block the event loop.
+
+- **Recoverable Codex app-server startup and crash respawn**: Keep `CodexAppServerSession` open for retries after a transient dedicated startup failure and respawn cleanly when a dedicated subprocess exits unexpectedly, while preserving permanent closure on explicit `stop()`.
+- **Non-blocking Manager system prompt file write**: Offload `system_prompt.write_file(...)` in `ManagerAgent._prepare_turn` to a worker thread via `token.step("system_prompt_file", asyncio.to_thread(...))` so filesystem stalls do not block the asyncio event loop.
+
+- **Codex app-server cold-start RPC timeouts**: raised the `CodexAppServerSession` / `CodexSharedServerPool` JSON-RPC request timeout to 15 s (keeping `CodexChannel` steer delivery within the 4.5 s worker input budget), resolved the default dynamically instead of binding at import time, and applied a 2x startup budget (30 s) to `initialize`, `thread/start`, and `thread/resume` in both dedicated and shared app-server sessions.
+- **Event-loop stalls during live worker and task manager launch**: offloaded `build_live_session` in `LiveWorkerPool._build_session` and `resident_command` construction in `task_manager` to worker threads via `asyncio.to_thread` so full `os.walk` workspace hook checks no longer block the asyncio event loop.
+- **Background employee task wakes dropped as `resident_busy`**: gave automated `SessionKind.TASK` wakes a dedicated 600 s resident-slot wait budget (`TASK_RESIDENT_WAIT_SECONDS`) while preserving the 60 s `RESIDENT_WAIT_SECONDS` refusal for interactive human chats.
+
+- **Batch-loaded task coordinator metadata in `manager_sessions.list`**: replaced the per-row `get_task_coordinator` lookup in `manager_sessions._rows()` with a single batched `get_task_coordinators(task_ids)` query (`WHERE id = ANY($1::text[])`), eliminating N+1 database queries when listing managers with many historical or archived task sessions.
+
+- Fixed `/api/v1/sessions/list`, `/api/v1/sessions/get`, and `/api/v1/sessions/create` request schemas to declare optional parameters (`required=[]`) so callers do not need to pass every filter or creation field.
+
 ## [2.15.96] - 2026-12-21
 
 ### Fixed
