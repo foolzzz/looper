@@ -188,6 +188,7 @@ TYPE_ONLY_LAUNCH_MODULES: dict[str, str] = {
     "looper/agents/runtimes/codex.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/cursor_agent.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/dsh.py": _RUNTIME_TYPE_ONLY_REASON,
+    "looper/agents/runtimes/dsh_acp.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/dsh_runner.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/dsh_sdk/worker.py": _RUNTIME_TYPE_ONLY_REASON,
     "looper/agents/runtimes/grok.py": _RUNTIME_TYPE_ONLY_REASON,

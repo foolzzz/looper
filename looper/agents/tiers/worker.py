@@ -291,10 +291,22 @@ def resolve_rework_resume_session(
     return session_id
 
 
+def _is_dsh_acp_command(command: Sequence[str]) -> bool:
+    """True when ``command`` launches ``dsh --profile acp`` (which rejects CLI ``--resume`` flags)."""
+    items = list(command)
+    for idx in range(len(items) - 1):
+        if items[idx] == "--profile" and items[idx + 1] == "acp":
+            return True
+    return False
+
+
 def _apply_resume_args(command: list[str], resume_args: Sequence[str], *, runtime_type: str) -> list[str]:
     """Attach ``resume_args`` to a one-off runtime command cleanly for ``runtime_type``."""
     args = list(resume_args)
     if not args:
+        return list(command)
+    if runtime_type == "dsh" and _is_dsh_acp_command(command):
+        # DSH ACP uses JSON-RPC ``session/resume`` inside ``DshAcpChannel``; its CLI rejects ``--resume``.
         return list(command)
     if runtime_type == "codex" and command and command[-1] == "-":
         base = [part for part in command[:-1] if part != "--ephemeral"]
@@ -842,7 +854,8 @@ class ProcessRun:
     def __init__(self, runtime: RuntimeAdapter, command: list[str], *, launch: Launch,
                  cwd: str | Path, session_dir: Path | None, label: str, prompt_file: Path | None = None,
                  max_turns: int = 0, runtime_root: Path | None = None, task_budget_usd: float | None = None,
-                 project_id: str | None = None, confinement_host: worker_confinement.Host | None = None) -> None:
+                 project_id: str | None = None, confinement_host: worker_confinement.Host | None = None,
+                 resume_session_id: str | None = None) -> None:
         self._runtime_root, self._task_budget_usd = runtime_root, task_budget_usd
         self._project_id = project_id
         self._confinement_host = confinement_host
@@ -850,6 +863,7 @@ class ProcessRun:
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
         self._agy_dir = Path(command[command.index("--gemini-dir") + 1]) if runtime.type == "agy" else None
         self._prompt_file, self._max_turns = prompt_file, max_turns
+        self._resume_session_id = resume_session_id
         self.process: asyncio.subprocess.Process | None = None
         self._channel: RunChannel | None = None
         self._ended = False
@@ -949,9 +963,16 @@ class ProcessRun:
                 raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, str(exc)) from exc
             raise RunStartError(str(exc)) from exc
         try:
-            self._channel = self._runtime.run_channel(self.process, launch=self._launch, cwd=self._cwd,
-                                                       session_dir=self._agy_dir or self._session_dir,
-                                                       prompt_file=self._prompt_file, max_turns=self._max_turns)
+            channel_kwargs: dict[str, Any] = {
+                "launch": self._launch,
+                "cwd": self._cwd,
+                "session_dir": self._agy_dir or self._session_dir,
+                "prompt_file": self._prompt_file,
+                "max_turns": self._max_turns,
+            }
+            if self._resume_session_id is not None and _is_dsh_acp_command(self._command):
+                channel_kwargs["resume_session_id"] = self._resume_session_id
+            self._channel = self._runtime.run_channel(self.process, **channel_kwargs)
         except BaseException:
             await self.end()
             raise
@@ -3112,7 +3133,8 @@ class WorkerPool:
                                         runtime_root=self._runtime_root, project_id=project_id,
                                         confinement_host=self._confinement_host,
                                         task_budget_usd=execution.task_budget_usd if parent_task_id else None,
-                                        label=f"worker {worker_id}")
+                                        label=f"worker {worker_id}",
+                                        resume_session_id=rework_resume_session_id)
                     if (wp := self._active.get(worker_id)) is not None:
                         wp.keepable = False
                         if isinstance(wp.handle, KeptRun):
@@ -4224,12 +4246,17 @@ class WorkerPool:
                     raise asyncio.TimeoutError
                 # Reuse the prepared inputs and this run's private directory. Only
                 # the process and its channel are fresh; this is still one run.
-                retry_command = command + (runtime.resume_args(resume_session_id) if resume_session_id else [])
+                retry_command = (
+                    _apply_resume_args(command, runtime.resume_args(resume_session_id), runtime_type=runtime.type)
+                    if resume_session_id
+                    else list(command)
+                )
                 handle = ProcessRun(runtime, retry_command, launch=launch, cwd=work_dir,
                                     session_dir=handle._session_dir, prompt_file=handle._prompt_file,
                                     max_turns=handle._max_turns, label=f"worker {worker_id}",
                                     runtime_root=handle._runtime_root, project_id=handle._project_id,
-                                    confinement_host=handle._confinement_host)
+                                    confinement_host=handle._confinement_host,
+                                    resume_session_id=resume_session_id)
                 waited, ended, input_ended = False, False, False
                 await handle.launch()
                 channel = handle.channel

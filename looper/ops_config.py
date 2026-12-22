@@ -14,10 +14,10 @@
     # loop_count_seconds = 0.25                 # a block this long is counted; one summary line a minute
 
     [runtimes]
-    # Pi and DSH profiles default to their SDK runners. Set "cli" to opt out.
+    # Pi defaults to its SDK runner; DSH defaults to ACP. Set "runner" or "cli" to opt out.
     # The setting is read once at startup; restart required.
     # pi = "runner"
-    # dsh = "runner"
+    # dsh = "acp"
 
     [agent_host]
     keeper = "off"                             # "on" requires one control plane per database
@@ -47,7 +47,7 @@ stops the command with a message that names the key and never shows the value. N
 no ``~``, no include.
 
 Environment and ``.env`` settings remain readable until the ops file names them. Only deployment settings are
-read from ``.env``; its contents are never added to the process environment. ``runtimes.pi`` and ``runtimes.dsh`` are file-only and default to ``runner`` (``cli`` is the opt-out). ``runtimes.dsh`` also accepts ``sdk``: one stdio process per session for a plain prompt, which does not run profiles on the runner or the CLI. ``runtimes.dsh_sdk_worker`` (experimental, file-only, default ``off``) matters only with ``dsh = "sdk"``: when ``on``, the Worker role runs on the sdk entry and every other role stays on the runner. ``agent_host.keeper`` is file-only and defaults to ``off``. The ``probe`` settings are file-only too.
+read from ``.env``; its contents are never added to the process environment. ``runtimes.pi`` is file-only and defaults to ``runner`` (``cli`` is the opt-out); ``runtimes.dsh`` is file-only and defaults to ``acp`` (``runner``, ``cli``, or ``sdk`` may be selected). ``runtimes.dsh_sdk_worker`` (experimental, file-only, default ``off``) matters only with ``dsh = "sdk"``: when ``on``, the Worker role runs on the sdk entry and every other role stays on the runner. ``agent_host.keeper`` is file-only and defaults to ``off``. The ``probe`` settings are file-only too.
 """
 
 from __future__ import annotations
@@ -147,7 +147,7 @@ class OpsConfig:
     projects_root: str = ""
     manager_work_dir: str = ""  # base directory of the Managers' own work directories; "" keeps the process cwd
     pi_runtime: str = "runner"
-    dsh_runtime: str = "runner"
+    dsh_runtime: str = "acp"
     dsh_sdk_worker: str = "off"  # "on": with dsh = "sdk", Worker steps run on the sdk entry (experimental)
     keeper_mode: KeeperMode = KeeperMode.OFF
     probe_notify_channel: str = ""
@@ -239,9 +239,9 @@ def _runtime_choice(value: Any, where: str) -> str:
 
 
 def _dsh_runtime_choice(value: Any, where: str) -> str:
-    """``runner`` (default), ``cli``, or ``sdk``. ``sdk`` is the stdio transport and is off unless set."""
-    if value not in ("cli", "runner", "sdk"):
-        raise OpsConfigError(f"{where} must be cli, runner or sdk")
+    """``acp`` (default), ``runner``, ``cli``, or ``sdk``."""
+    if value not in ("acp", "cli", "runner", "sdk"):
+        raise OpsConfigError(f"{where} must be acp, runner, cli or sdk")
     return value
 
 
@@ -633,12 +633,11 @@ def render(config: OpsConfig) -> str:
         (f"loop_count_seconds = {config.loop_count_seconds}"
          if config.loop_count_seconds != LoopWatchConfig.count_seconds else "# loop_count_seconds = 0.25"),
         "",
-        '# Pi and DSH profiles default to their SDK runners. Set "cli" to opt out. '
+        '# Pi defaults to its SDK runner; DSH defaults to ACP. Set "runner" or "cli" to opt out. '
         'The setting is read once at startup; restart required.',
         "[runtimes]",
         'pi = "cli"' if config.pi_runtime == "cli" else '# pi = "runner"',
-        ('dsh = "sdk"' if config.dsh_runtime == "sdk"
-         else 'dsh = "cli"' if config.dsh_runtime == "cli" else '# dsh = "runner"'),
+        (f'dsh = "{config.dsh_runtime}"' if config.dsh_runtime != "acp" else '# dsh = "acp"'),
         *(['dsh_sdk_worker = "on"'] if config.dsh_sdk_worker == "on" else []),  # off: the file stays as before
         *(["", "[agent_host]", 'keeper = "on"'] if config.keeper_mode is KeeperMode.ON else []),
         "",
