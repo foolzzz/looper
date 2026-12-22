@@ -192,6 +192,8 @@ def test_scenario_owner_create_reload_and_immutable_edit(dashboard, tmp_path, wi
     expect(owner.locator("option")).to_have_text(["Default", "Review", "Paused (disabled)"])
     owner.select_option("manager-review")
     page.get_by_role("button", name="Create", exact=True).click()
+    # The Create form already has the Owner select set to manager-review; wait for navigation to the created schedule.
+    expect(page).to_have_url(f"{base}/#projects/proj-example/schedules/sched-example")
     expect(page.get_by_label("Owner", exact=True)).to_have_value("manager-review")
     assert state["schedules"][0]["manager_id"] == "manager-review"
     page.reload()

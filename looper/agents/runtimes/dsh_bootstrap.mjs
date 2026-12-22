@@ -135,6 +135,9 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
   if (client && (!client.Config || !Array.isArray(client.inject) || typeof client.apply !== 'function')) {
     throw new Error('Unsupported DSH MCP exports: expected Config, inject and apply');
   }
+  const listTools = (tools, scope) => (
+    typeof tools.registrations?.getAll === 'function' ? tools.registrations.getAll(scope) : tools.getAll(scope)
+  );
   // Export the registration difference, never a prefix-based permission. The guard consumes this exact set.
   const platformTools = new Set();
   const diagnostics = [];
@@ -175,7 +178,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
           continue;
         }
         try {
-          const before = new Set(ctx.tools.getAll().map(tool => tool.name));
+          const before = new Set(listTools(ctx.tools).map(tool => tool.name));
           const registered = new Set();
           const clientCtx = own ? new Proxy(ctx, {
             get(target, prop) {
@@ -203,7 +206,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
           // Do not mount an optional Cordis entry: its rejected activation would not fail the required runner.
           await client.apply(clientCtx, resolved);
           if (own) {
-            const visibleNow = new Set(ctx.tools.getAll().map(tool => tool.name));
+            const visibleNow = new Set(listTools(ctx.tools).map(tool => tool.name));
             const added = [...registered].filter(name => visibleNow.has(name) && !before.has(name)).sort();
             // Shared resource tools arrive with the first server. They are outside the
             // bridge contract and must not widen the read-only guard.
