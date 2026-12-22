@@ -1067,6 +1067,8 @@ class AcpResidentSession:
         process = handle.process
         self._inbox = asyncio.Queue()
         self._process = process
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
         self._can_load = handle.can_load
         self._can_resume = handle.can_resume
         self._can_add_directories = handle.can_add_directories
@@ -1078,9 +1080,14 @@ class AcpResidentSession:
         self._warm_adopted = True
         if handle.tree is not None:
             handle.tree.label = self._label
-            self._tree = handle.tree
+            tree = handle.tree
         else:
-            self._tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         stdout = handle.reader if handle.reader is not None else process.stdout
         assert stdout is not None
@@ -1089,9 +1096,7 @@ class AcpResidentSession:
             asyncio.create_task(self._read(stdout)),
             asyncio.create_task(self._watch(process, inbox)),
         ]
-        if handle.stderr_task is not None:
-            self._stderr = handle.stderr_task
-        elif process.stderr is not None:
+        if self._stderr is None and process.stderr is not None:
             self._stderr = asyncio.create_task(stderr_tail(process.stderr))
         logger.info(
             "%s adopted blank-initialized %s ACP process (pid=%s)",
@@ -1104,6 +1109,8 @@ class AcpResidentSession:
         process = handle.process
         self._inbox = asyncio.Queue()
         self._process = process
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
         self._session = handle.session_id
         self._new_session = True
         self._can_load = handle.can_load
@@ -1117,9 +1124,14 @@ class AcpResidentSession:
         self._warm_adopted = True
         if handle.tree is not None:
             handle.tree.label = self._label
-            self._tree = handle.tree
+            tree = handle.tree
         else:
-            self._tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         assert process.stdout is not None
         inbox = self._inbox
@@ -1127,9 +1139,7 @@ class AcpResidentSession:
             asyncio.create_task(self._read(process.stdout)),
             asyncio.create_task(self._watch(process, inbox)),
         ]
-        if handle.stderr_task is not None:
-            self._stderr = handle.stderr_task
-        elif process.stderr is not None:
+        if self._stderr is None and process.stderr is not None:
             self._stderr = asyncio.create_task(stderr_tail(process.stderr))
         logger.info(
             "%s adopted warm %s ACP process (pid=%s, session=%s)",
@@ -1157,7 +1167,12 @@ class AcpResidentSession:
         )
         self._process = process
         self._active = False
-        self._tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            with contextlib.suppress(Exception):
+                await tree.stop_ticker()
+            raise ConnectionError(f"the {self.runtime_label} ACP process ended")
+        self._tree = tree
         self._tree.start_ticker()
         assert process.stdout is not None
         inbox = self._inbox
@@ -1178,6 +1193,8 @@ class AcpResidentSession:
                 await tree.end()
             else:
                 await proc_tree.end(process, label=self._label)
+        elif tree is not None:
+            await tree.stop_ticker()
         for task in (*tasks, *([stderr] if stderr is not None else [])):
             task.cancel()
         await asyncio.gather(*tasks, *([stderr] if stderr is not None else []), return_exceptions=True)

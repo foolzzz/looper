@@ -346,11 +346,16 @@ async def _terminate_resources(
     stderr_task: asyncio.Task[str] | None,
     *,
     label: str,
+    tree: proc_tree.TurnTree | None = None,
 ) -> None:
     """Terminate a warm subprocess tree and cancel its stderr reader cleanly."""
-    if process is not None:
+    if tree is not None:
         with contextlib.suppress(Exception):
-            await proc_tree.end(process, label=label)
+            await tree.stop_ticker()
+    if process is not None:
+        known = dict(tree._groups) if tree is not None else None
+        with contextlib.suppress(Exception):
+            await proc_tree.end(process, label=label, known=known)
     if stderr_task is not None:
         if not stderr_task.done():
             stderr_task.cancel()
@@ -359,7 +364,7 @@ async def _terminate_resources(
 
 
 async def _terminate_handle(handle: WarmAcpHandle | WarmInitializedHandle) -> None:
-    await _terminate_resources(handle.process, handle.stderr_task, label=handle.label)
+    await _terminate_resources(handle.process, handle.stderr_task, label=handle.label, tree=handle.tree)
 
 
 async def _readline_unbounded(stdout: asyncio.StreamReader) -> bytes:
@@ -465,6 +470,7 @@ async def spawn_initialized_handle(
         await asyncio.to_thread(prepare)
     process: asyncio.subprocess.Process | None = None
     stderr_task: asyncio.Task[str] | None = None
+    tree: proc_tree.TurnTree | None = None
     try:
         process = await proc_tree.spawn(
             *command,
@@ -514,9 +520,10 @@ async def spawn_initialized_handle(
         )
         process = None
         stderr_task = None
+        tree = None
         return handle
     except BaseException:
-        await _terminate_resources(process, stderr_task, label=label)
+        await _terminate_resources(process, stderr_task, label=label, tree=tree)
         raise
 
 
@@ -538,6 +545,7 @@ async def spawn_warm_handle(
     fp = fingerprint if fingerprint is not None else await async_spec_fingerprint(spec, env=env, cwd=cwd)
     process: asyncio.subprocess.Process | None = None
     stderr_task: asyncio.Task[str] | None = None
+    tree: proc_tree.TurnTree | None = None
     try:
         process = await proc_tree.spawn(
             *spec.argv,
@@ -636,9 +644,10 @@ async def spawn_warm_handle(
         )
         process = None
         stderr_task = None
+        tree = None
         return handle
     except BaseException:
-        await _terminate_resources(process, stderr_task, label=label)
+        await _terminate_resources(process, stderr_task, label=label, tree=tree)
         raise
 
 

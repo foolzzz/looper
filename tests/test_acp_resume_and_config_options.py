@@ -928,3 +928,276 @@ def test_generic_schedule_initialized_prewarm_for_dsh_atomic_adopt_replenish_and
     # Only initialize was ever called during blank prewarming & replenishment.
     methods = [r["method"] for r in _traced(trace)]
     assert methods and all(m == "initialize" for m in methods)
+
+
+# --- 8. Concurrency & resource-cleanup regressions ---
+
+
+def test_concurrent_stop_during_proc_tree_track_does_not_leak_ticker_or_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from looper.agents.runtimes.warm_pool import WarmAcpHandle, WarmInitializedHandle
+
+    executable, _ = _fake_executable(tmp_path, name="fake-dsh-stop-race")
+    entered = threading.Event()
+    release = threading.Event()
+    orig_track = proc_tree.track
+    tracked_trees: list[proc_tree.TurnTree] = []
+
+    def blocking_track(process: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+        entered.set()
+        release.wait(timeout=5.0)
+        tree = orig_track(process, label=label)
+        tracked_trees.append(tree)
+        return tree
+
+    monkeypatch.setattr(proc_tree, "track", blocking_track)
+
+    async def run() -> None:
+        # Case A: _spawn races with concurrent _end_process() while proc_tree.track is running.
+        session = AcpResidentSession(
+            label="race-spawn",
+            runtime_label="DSH",
+            parse_resident=lambda _cmd: AcpResidentSpec(
+                argv=[executable, "--profile", "acp"],
+                runtime_name="dsh",
+                executable=executable,
+                cwd=str(tmp_path),
+            ),
+            use_warm_pool=False,
+        )
+        await session.start([executable, "--profile", "acp"], cwd=str(tmp_path), signature="sig")
+        spawn_task = asyncio.create_task(session._spawn())
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        # Concurrent stop clears self._process and ends the subprocess before track() returns.
+        await session._end_process()
+        release.set()
+        with pytest.raises(ConnectionError, match="ACP process ended"):
+            await spawn_task
+        assert session._tree is None
+        assert session._tasks == []
+        assert session._stderr is None
+        assert tracked_trees and tracked_trees[-1]._ticker is None
+
+        # Case B: _adopt_initialized_handle (with tree=None) races with concurrent _end_process().
+        entered.clear()
+        release.clear()
+        proc = await proc_tree.spawn(
+            executable, "--profile", "acp",
+            cwd=str(tmp_path),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stderr_task = asyncio.create_task(asyncio.sleep(60, result=""))
+        key = WarmProcessKey("dsh", executable, ("--profile", "acp"), "acct", "bypassPermissions")
+        init_handle = WarmInitializedHandle(
+            key=key,
+            process=proc,
+            reader=proc.stdout,
+            writer=proc.stdin,
+            capabilities={},
+            created_at=0.0,
+            stderr_task=stderr_task,
+            tree=None,
+        )
+        adopt_task = asyncio.create_task(session._adopt_initialized_handle(init_handle))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        await session._end_process()
+        release.set()
+        with pytest.raises(ConnectionError, match="ACP process ended"):
+            await adopt_task
+        assert stderr_task.cancelled()
+        assert session._tree is None
+        assert session._tasks == []
+        assert tracked_trees[-1]._ticker is None
+
+        # Case C: _adopt_warm_handle (with tree=None) races with concurrent _end_process().
+        entered.clear()
+        release.clear()
+        proc2 = await proc_tree.spawn(
+            executable, "--profile", "acp",
+            cwd=str(tmp_path),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stderr_task2 = asyncio.create_task(asyncio.sleep(60, result=""))
+        warm_handle = WarmAcpHandle(
+            process=proc2,
+            session_id="sid-race",
+            fingerprint="fp",
+            created_at=0.0,
+            stderr_task=stderr_task2,
+            tree=None,
+        )
+        adopt_warm_task = asyncio.create_task(session._adopt_warm_handle(warm_handle))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        await session._end_process()
+        release.set()
+        with pytest.raises(ConnectionError, match="ACP process ended"):
+            await adopt_warm_task
+        assert stderr_task2.cancelled()
+        assert session._tree is None
+        assert session._tasks == []
+        assert tracked_trees[-1]._ticker is None
+
+        # Case D: _end_process() with self._process is None still stops an attached tree ticker.
+        orphan_tree = proc_tree.TurnTree(proc2, "orphan")
+        orphan_tree.start_ticker()
+        assert orphan_tree._ticker is not None
+        session._process = None
+        session._tree = orphan_tree
+        await session._end_process()
+        assert orphan_tree._ticker is None
+        assert session._tree is None
+
+    _go(run())
+
+
+def test_warm_adoption_failure_cancels_handle_stderr_task_via_end_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from looper.agents.runtimes.warm_pool import WarmAcpHandle, WarmInitializedHandle
+
+    executable, _ = _fake_executable(tmp_path, name="fake-dsh-stderr-cleanup")
+
+    def boom_track(*_a: Any, **_kw: Any) -> proc_tree.TurnTree:
+        raise RuntimeError("track exploded")
+
+    monkeypatch.setattr(proc_tree, "track", boom_track)
+
+    async def run() -> None:
+        session = AcpResidentSession(
+            label="adopt-fail",
+            runtime_label="DSH",
+            parse_resident=lambda _cmd: AcpResidentSpec(
+                argv=[executable, "--profile", "acp"],
+                runtime_name="dsh",
+                executable=executable,
+                cwd=str(tmp_path),
+            ),
+            use_warm_pool=False,
+        )
+        for kind in ("init", "warm"):
+            proc = await proc_tree.spawn(
+                executable, "--profile", "acp",
+                cwd=str(tmp_path),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stderr_task = asyncio.create_task(asyncio.sleep(60, result=""))
+            if kind == "init":
+                handle = WarmInitializedHandle(
+                    key=WarmProcessKey("dsh", executable, ("--profile", "acp"), "acct", "bypassPermissions"),
+                    process=proc,
+                    reader=proc.stdout,
+                    writer=proc.stdin,
+                    capabilities={},
+                    created_at=0.0,
+                    stderr_task=stderr_task,
+                    tree=None,
+                )
+                with pytest.raises(RuntimeError, match="track exploded"):
+                    await session._adopt_initialized_handle(handle)
+            else:
+                handle_w = WarmAcpHandle(
+                    process=proc,
+                    session_id="sid-err",
+                    fingerprint="fp",
+                    created_at=0.0,
+                    stderr_task=stderr_task,
+                    tree=None,
+                )
+                with pytest.raises(RuntimeError, match="track exploded"):
+                    await session._adopt_warm_handle(handle_w)
+            assert session._stderr is stderr_task
+            await session._end_process()
+            assert stderr_task.cancelled()
+            assert session._stderr is None
+
+    _go(run())
+
+
+def test_terminate_handle_and_spawn_error_stop_ticker_and_pass_known_tree_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from looper.agents.runtimes.warm_pool import (
+        WarmInitializedHandle,
+        _terminate_handle,
+        spawn_initialized_handle,
+    )
+
+    executable, _ = _fake_executable(tmp_path, name="fake-dsh-tree-cleanup")
+    recorded_end_calls: list[tuple[int, dict[int, int] | None]] = []
+    orig_end = proc_tree.end
+
+    async def spy_end(process: Any, *, label: str, known: Any = None) -> None:
+        recorded_end_calls.append((process.pid, dict(known) if known is not None else None))
+        await orig_end(process, label=label, known=known)
+
+    monkeypatch.setattr(proc_tree, "end", spy_end)
+
+    async def run() -> None:
+        # 1. _terminate_handle stops any active ticker and forwards tree._groups as known=.
+        proc = await proc_tree.spawn(
+            executable, "--profile", "acp",
+            cwd=str(tmp_path),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        tree = await asyncio.to_thread(proc_tree.track, proc, label="warm-test")
+        tree._groups[999999] = proc.pid
+        tree.start_ticker()
+        assert tree._ticker is not None
+        expected_known = dict(tree._groups)
+
+        handle = WarmInitializedHandle(
+            key=WarmProcessKey("dsh", executable, ("--profile", "acp"), "acct", "bypassPermissions"),
+            process=proc,
+            reader=proc.stdout,
+            writer=proc.stdin,
+            capabilities={},
+            created_at=0.0,
+            tree=tree,
+        )
+        await _terminate_handle(handle)
+        assert tree._ticker is None
+        assert recorded_end_calls[-1] == (proc.pid, expected_known)
+
+        # 2. spawn_initialized_handle exception after proc_tree.track cleans up tree + passes known=.
+        recorded_end_calls.clear()
+        created_trees: list[proc_tree.TurnTree] = []
+        orig_track = proc_tree.track
+
+        def spy_track(p: Any, *, label: str = "agent") -> proc_tree.TurnTree:
+            t = orig_track(p, label=label)
+            t._groups[888888] = p.pid
+            created_trees.append(t)
+            return t
+
+        monkeypatch.setattr(proc_tree, "track", spy_track)
+
+        def broken_clock() -> float:
+            raise RuntimeError("clock failed after track")
+
+        key = WarmProcessKey("dsh", executable, ("--profile", "acp"), "acct", "bypassPermissions")
+        with pytest.raises(RuntimeError, match="clock failed after track"):
+            await spawn_initialized_handle(
+                key,
+                command=[executable, "--profile", "acp"],
+                cwd=str(tmp_path),
+                clock=broken_clock,
+            )
+        assert len(created_trees) == 1
+        assert created_trees[0]._ticker is None
+        assert len(recorded_end_calls) == 1
+        assert recorded_end_calls[0][1] == dict(created_trees[0]._groups)
+
+    _go(run())
