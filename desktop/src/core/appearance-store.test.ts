@@ -54,5 +54,23 @@ describe("appearance-store", () => {
 
     fs.writeFileSync(filePath, JSON.stringify({ themePreference: "invalid", locale: "fr" }), "utf8");
     expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "light" });
+
+    saveAppearanceConfig(filePath, {
+      themePreference: "dark",
+      locale: "zh",
+      preferredIdeApp: "cursor",
+    });
+    expect(loadAppearanceConfig(filePath)).toEqual({
+      themePreference: "dark",
+      locale: "zh",
+      preferredIdeApp: "cursor",
+    });
+
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ themePreference: "dark", preferredIdeApp: "not-a-valid-app" }),
+      "utf8",
+    );
+    expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "dark" });
   });
 });

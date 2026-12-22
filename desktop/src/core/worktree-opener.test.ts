@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   detectInstalledApps,
+  isWorktreeAppId,
   openWorktreeInApp,
+  pickPreferredIdeApp,
+  pickPreferredTerminalApp,
   validateLocalDirectoryPath,
 } from "./worktree-opener";
 
@@ -75,5 +78,29 @@ describe("worktree-opener", () => {
     await expect(
       openWorktreeInApp(dir, "zed", { platform: "darwin", existsFn }),
     ).rejects.toThrow(/not installed/);
+  });
+
+  it("picks preferred IDE and terminal apps with deterministic fallback priority", () => {
+    expect(isWorktreeAppId("cursor")).toBe(true);
+    expect(isWorktreeAppId("ghostty")).toBe(true);
+    expect(isWorktreeAppId("unknown")).toBe(false);
+
+    const installed = detectInstalledApps(
+      "darwin",
+      (p) =>
+        p === "/Applications/Visual Studio Code.app" ||
+        p === "/Applications/Zed.app" ||
+        p === "/Applications/iTerm.app" ||
+        p === "/System/Applications/Utilities/Terminal.app",
+    );
+
+    expect(pickPreferredIdeApp(installed)?.id).toBe("vscode");
+    expect(pickPreferredIdeApp(installed, "zed")?.id).toBe("zed");
+    expect(pickPreferredIdeApp(installed, "cursor")?.id).toBe("vscode");
+
+    expect(pickPreferredTerminalApp(installed)?.id).toBe("iterm");
+    expect(pickPreferredTerminalApp(installed, "terminal")?.id).toBe("terminal");
+    expect(pickPreferredTerminalApp(installed, "ghostty")?.id).toBe("iterm");
+    expect(pickPreferredTerminalApp([{ id: "finder", label: "Finder" }])).toBeNull();
   });
 });
