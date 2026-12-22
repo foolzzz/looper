@@ -503,6 +503,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "sessions.list", "sessions.get", "sessions.create", "sessions.update",
         "sessions.tree", "sessions.send", "sessions.archive", "sessions.restore",
         "sessions.spawn_workers", "projects.work_summary",
+        # Session-level routing events, Route Capsule reroute/recall, proposal confirmation & Bot ownership transfer.
+        "session_routing.events_list", "session_routing.reroute", "session_routing.recall",
+        "session_routing.reassign_bot", "session_routing.confirm_proposal",
         # Real-time Multi-Agent Fleet Pulse snapshot for Web IDE & Mac App; operator-only, no Manager tool.
         "fleet.pulse"}
     assert old - ids == set()
