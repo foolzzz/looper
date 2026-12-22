@@ -38,16 +38,16 @@ def _load(tmp_path, **environ):
 def test_defaults_resolve_to_runner_and_ignore_environment(tmp_path):
     config = _load(tmp_path, LOOPER_PI_RUNTIME="cli", LOOPX_PI_RUNTIME="cli",
                    LOOPER_DSH_RUNTIME="cli", LOOPX_DSH_RUNTIME="cli")
-    assert config.pi_runtime == "runner" and config.dsh_runtime == "runner"
+    assert config.pi_runtime == "runner" and config.dsh_runtime == "acp"
     assert "pi_runtime" not in config.sources and "dsh_runtime" not in config.sources
     rendered = ops.render(config)
     assert "The setting is read once at startup" in rendered
-    assert 'Set "cli" to opt out' in rendered
-    assert '# pi = "runner"' in rendered and '# dsh = "runner"' in rendered
+    assert 'Set "runner" or "cli" to opt out' in rendered
+    assert '# pi = "runner"' in rendered and '# dsh = "acp"' in rendered
     assert 'pi = "cli"' not in rendered and 'dsh = "cli"' not in rendered
     ops.write_private(config.path, rendered)
     loaded = _load(tmp_path)
-    assert loaded.pi_runtime == "runner" and loaded.dsh_runtime == "runner"
+    assert loaded.pi_runtime == "runner" and loaded.dsh_runtime == "acp"
     assert type(ADAPTERS["pi"]) is PiRuntime
     assert type(ADAPTERS["dsh"]) is DshRuntime
 

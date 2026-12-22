@@ -139,7 +139,7 @@ Both PR authors and reviewers MUST verify every applicable item when adding or c
 
 1. **Async event-loop ratchets (`tests/test_async_file_io_ratchet.py`, `tests/test_asyncio_wait_for_ratchet.py`):**
    - Fail on any new synchronous file I/O inside `async def` or any new `asyncio.wait_for(...)` call under `looper/`.
-2. **Warm pool & ACP resident tests (`tests/test_warm_pool.py`, `tests/test_acp_resident.py`):**
+2. **Warm pool & ACP resident tests (`tests/test_warm_acp_pool.py`, `tests/test_acp_resident.py`, `tests/test_rfc0002_acp_warm_pool.py`):**
    - Verify blank-initialized `WarmProcessKey` isolation, atomic synchronous adoption, deduplicated background replenishment with backoff, LRU/TTL eviction, process-tree cleanup, `metrics()` counters, native `_meta` prompt injection (and non-resend on `session/load`/`session/resume`), HTTP MCP attachment, incremental streaming events, and `session/cancel`.
 3. **Runner prewarm tests (`tests/test_runner_supervisor.py`):**
    - Verify `RunnerSupervisor.warm(kind)` prewarms 1 resident member, deduplicates with concurrent `acquire()`, respects stopped/fatal/backoff-exhausted/already-warm states, and preserves single-member keep-alive.
@@ -152,5 +152,5 @@ When a gap below is resolved, update this table in the same pull request.
 
 | Gap | Impact | Tracking |
 | --- | --- | --- |
-| **`dsh` default cutover to ACP (`dsh --profile acp`) + `WarmAcpPool`** | `dsh` still defaults to the legacy runner/CLI adapter until the ACP transport adapter (`AcpDshRuntime`) and startup warm wiring land. | Open (planned for Wave 2 PR) |
+| **`dsh` default cutover to ACP (`dsh --profile acp`) + `WarmAcpPool`** | `DshAcpRuntime` (`looper/agents/runtimes/dsh_acp.py`), `[runtimes] dsh = "acp"` default, Option-A blank `WarmAcpPool` startup prewarm, and `RunnerSupervisor.warm("dsh")` parity for explicit `dsh = "runner"` are implemented and verified. | Resolved |
 | **`grok` (`AcpGrok`) migration onto `WarmAcpPool`** | `AcpGrok` still spawns per-session ACP processes without adopting from the shared Option-A blank-initialized warm pool. | Open (follow-up) |

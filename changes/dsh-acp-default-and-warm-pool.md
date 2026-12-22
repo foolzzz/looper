@@ -1,0 +1,3 @@
+### Changed
+
+- **DSH native ACP transport (`dsh --profile acp`) as default**: added `DshAcpRuntime` (`looper/agents/runtimes/dsh_acp.py`) over `AcpResidentSession` with Option-A blank `WarmAcpPool` startup prewarm, in-process Streamable HTTP MCP attachment, deterministic permission-enforced `--patch` files (`full`, `read_only`, `platform_tools_only`), and incremental JSONL turn usage readback. `[runtimes] dsh` now defaults to `"acp"` while preserving explicit `"runner"` (with `RunnerSupervisor.warm("dsh")` startup prewarm parity), `"cli"`, and `"sdk"` modes, and keeping `Launch.no_tools` strictly on hardened `dsh --profile headless`.

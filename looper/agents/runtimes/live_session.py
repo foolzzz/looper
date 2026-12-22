@@ -618,7 +618,7 @@ class CodexLiveSession:
 
 
 class AcpLiveSession:
-    """Live session over ``AcpResidentSession`` (native overlapping ``session/prompt`` steer for ``agy``)."""
+    """Live session over ``AcpResidentSession`` (``agy``, ``dsh``, and other ACP v1 runtimes)."""
 
     transport_mode = "duplex_chat"
 
@@ -720,6 +720,19 @@ class AcpLiveSession:
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
         _merge_usage(acc, _extract_usage_metrics(result_event))
+        turn_usage = getattr(turn, "usage", None)
+        if turn_usage is not None:
+            cached = int(getattr(turn_usage, "cache_read_input_tokens", 0) or getattr(turn_usage, "cache_read_tokens", 0) or 0)
+            in_tok = int(getattr(turn_usage, "input_tokens", 0) or 0)
+            out_tok = int(getattr(turn_usage, "output_tokens", 0) or 0)
+            cc_tok = int(getattr(turn_usage, "cache_creation_input_tokens", 0) or getattr(turn_usage, "cache_creation_tokens", 0) or 0)
+            cost_val = float(getattr(turn_usage, "cost_usd", 0.0) or 0.0)
+            acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
+            acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
+            acc["input_tokens"] = max(acc["input_tokens"], in_tok)
+            acc["output_tokens"] = max(acc["output_tokens"], out_tok)
+            acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
+            acc["cost_usd"] = max(acc["cost_usd"], cost_val)
         is_error = bool(result_event.get("is_error"))
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")

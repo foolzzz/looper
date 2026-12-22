@@ -153,7 +153,7 @@ def test_default_off_render_and_adapter_stay(tmp_path):
     config = ops.OpsConfig(runtime_root=tmp_path, path=tmp_path / ops.FILE)
     text = ops.render(config)
     block = text.split("[runtimes]\n", 1)[1].split("\n[backup]", 1)[0]
-    assert block == '# pi = "runner"\n# dsh = "runner"\n'
+    assert block == '# pi = "runner"\n# dsh = "acp"\n'
     assert 'dsh = "sdk"' not in text
     assert type(ADAPTERS["dsh"]) is dsh.DshRuntime
     assert current() is None
@@ -165,7 +165,7 @@ def test_sdk_setting_round_trip_and_pi_rejects_it(tmp_path):
     )
     text = ops.render(config)
     assert 'dsh = "sdk"' in text
-    assert '# dsh = "runner"' not in text
+    assert '# dsh = "acp"' not in text
     assert '# pi = "runner"' in text
     ops.write_private(config.path, text)
     loaded = ops.load(
