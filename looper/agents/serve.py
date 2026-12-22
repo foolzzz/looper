@@ -1292,6 +1292,7 @@ async def _run_agent_system_watched(
     manifest_prewarm: asyncio.Task[Any] | None = None
     runtime_warm: asyncio.Task[None] | None = None
     dsh_warm: asyncio.Task[Any] | None = None
+    grok_warm: asyncio.Task[Any] | None = None
     deferred_runtime_warms: list[Any] = []
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
@@ -1362,7 +1363,7 @@ async def _run_agent_system_watched(
         runner_turn.begin_service_shutdown()
         stop_run_session_sweep()
         await stop_component(task_managers, "shutdown")
-        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
+        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, grok_warm, *lazy_starters])
         await stop_advisory_checks(advisory_checks)
         if mode is ShutdownMode.DETACH_KEPT:
             await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
@@ -1439,7 +1440,7 @@ async def _run_agent_system_watched(
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
-        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
+        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, grok_warm, *lazy_starters])
         try:
             await default_warm_pool().close_all()
         except Exception:
@@ -2115,6 +2116,12 @@ async def _run_agent_system_watched(
                     _warm_dsh_runner(dsh_sup),
                     name="warm-dsh-runner",
                 )
+        from .runtimes import grok_acp
+
+        grok_warm = asyncio.create_task(
+            grok_acp.schedule_startup_grok_prewarm(runtime_root),
+            name="warm-grok-acp-pool",
+        )
         manager_config.http_ready.set()
         tools_ready.set()
 

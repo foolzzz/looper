@@ -153,4 +153,4 @@ When a gap below is resolved, update this table in the same pull request.
 | Gap | Impact | Tracking |
 | --- | --- | --- |
 | **`dsh` default cutover to ACP (`dsh --profile acp`) + `WarmAcpPool`** | `DshAcpRuntime` (`looper/agents/runtimes/dsh_acp.py`), `[runtimes] dsh = "acp"` default, Option-A blank `WarmAcpPool` startup prewarm, and `RunnerSupervisor.warm("dsh")` parity for explicit `dsh = "runner"` are implemented and verified. | Resolved |
-| **`grok` (`AcpGrok`) migration onto `WarmAcpPool`** | `AcpGrok` still spawns per-session ACP processes without adopting from the shared Option-A blank-initialized warm pool. | Open (follow-up) |
+| **`grok` (`AcpGrok`) migration onto `WarmAcpPool`** | `AcpGrok` (`looper/agents/runtimes/grok_acp.py`) adopts blank-initialized processes via `WarmAcpPool` (`acp_warm_argv`, `warm_process_key`, post-session `session/set_model` + `session/set_config_option` with cold fallback) and non-blocking startup prewarm (`schedule_startup_grok_prewarm`). | Resolved |

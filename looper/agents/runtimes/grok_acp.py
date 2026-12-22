@@ -36,17 +36,27 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ... import child_env
 from .. import proc_tree
 from ..run_usage import Usage, run_usage
-from . import grok
+from . import grok, grok_login
 from .per_turn import session_dir_name, stderr_tail
+from .warm_pool import (
+    WarmAcpPool,
+    WarmInitializedHandle,
+    WarmProcessKey,
+    default_warm_pool,
+    schedule_initialized_prewarm,
+    warm_pool_enabled,
+)
 
 if TYPE_CHECKING:
     from ..claude_cli import CapStop, ResidentTurn
@@ -164,6 +174,39 @@ def acp_argv(launch: AcpLaunch, home: Path, profile: Path | None) -> list[str]:
             *(["--agent-profile", str(profile)] if profile is not None else []),
             *(["-m", launch.model] if launch.model else []), *(["--effort", launch.effort] if launch.effort else []),
             "stdio"]
+
+
+def acp_warm_argv(launch: AcpLaunch, home: Path, profile: Path | None) -> list[str]:
+    """Option-A blank warm ACP command: omits per-session ``-m`` and ``--effort`` flags."""
+    return ["env", f"GROK_HOME={home}", f"HOME={home}", launch.executable,
+            *(["--trust"] if launch.trust else []), "--no-auto-update",
+            *(["--disable-web-search"] if not launch.web_search else []),
+            "agent", "--always-approve",
+            *(["--agent-profile", str(profile)] if profile is not None else []),
+            "stdio"]
+
+
+def warm_process_key(
+    launch: AcpLaunch,
+    home: Path,
+    profile: Path | None,
+    *,
+    account_key: str = "grok-default",
+) -> WarmProcessKey:
+    """Build an RFC 0002 Option-A ``WarmProcessKey`` for Grok ACP.
+
+    Explicitly excludes session-level fields (``cwd``, ``prompt_file``,
+    ``mcp_servers``, ``model``, and ``effort``).
+    """
+    warm_argv = acp_warm_argv(launch, home, profile)
+    return WarmProcessKey(
+        runtime_name="grok",
+        executable=launch.executable,
+        base_argv=tuple(warm_argv[3:]),
+        account_key=account_key,
+        permission_mode="always-approve" if launch.trust else "untrusted",
+        state_dir=str(home),
+    )
 
 
 def agent_profile(definition: str | None, tools: str) -> str:
@@ -362,8 +405,9 @@ class AcpGrok:
 
     runtime_label = "Grok"
 
-    def __init__(self, *, label: str) -> None:
+    def __init__(self, *, label: str, warm_pool: WarmAcpPool | None = None) -> None:
         self._label = label
+        self._warm_pool = warm_pool
         self._legacy = grok.ResidentGrok(label=label)  # the per-turn session, for what ACP cannot serve
         self._fallback = False
         self._command: list[str] = []
@@ -447,6 +491,20 @@ class AcpGrok:
         if source.parent.parent.name == "pool-runs":
             return source.parent.parent.parent / "pool-sessions" / session_dir_name(self._label) / source.parent.name
         return source.parent.parent / "sessions" / session_dir_name(self._label)
+
+    def _effective_warm_pool(self) -> WarmAcpPool | None:
+        if self._warm_pool is not None:
+            return self._warm_pool
+        if warm_pool_enabled():
+            return default_warm_pool()
+        return None
+
+    def _account_key(self) -> str:
+        if self._base:
+            source = Path(self._base[1].partition("=")[2])
+            if source.parent.parent.name == "pool-runs":
+                return f"grok-pool:{source.parent.name}"
+        return "grok-default"
 
     # --- The session ---
 
@@ -636,28 +694,104 @@ class AcpGrok:
         if method in (_UPDATE, _EXTENSION) and isinstance(params, dict) and params.get("sessionId") == self._session:
             self._inbox.put_nowait(message)
 
-    async def _ensure(self) -> None:
-        """A running process holding the session: spawned, ``initialize``d, then ``session/new`` or
-        ``session/load``. Raises ``AcpUnavailable`` (serve per turn) or ``SessionGone``."""
+    async def _adopt_initialized_handle(self, handle: WarmInitializedHandle) -> None:
+        process = handle.process
+        self._inbox = asyncio.Queue()
+        self._process = process
+        self._active = False
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
+        self._requests = handle.requests_sent
+        self._can_load = handle.can_load
+        if handle.tree is not None:
+            handle.tree.label = self._label
+            tree = handle.tree
+        else:
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        if self._process is not process:
+            await tree.end()
+            raise ConnectionError("the Grok process ended while adopting warm handle")
+        self._tree = tree
+        self._tree.start_ticker()
+        stdout = handle.reader if handle.reader is not None else process.stdout
+        assert stdout is not None
+        inbox = self._inbox
+        self._tasks = [
+            asyncio.create_task(self._read(stdout)),
+            asyncio.create_task(self._watch(process, inbox)),
+        ]
+        if self._stderr is None and process.stderr is not None:
+            self._stderr = asyncio.create_task(stderr_tail(process.stderr))
+        logger.info("%s adopted blank-initialized Grok ACP process (pid=%s)", self._label, process.pid)
+
+    async def _ensure(self, *, allow_warm: bool = True) -> None:
+        """A running process holding the session: adopted from WarmAcpPool or spawned, ``initialize``d, then
+        ``session/new`` or ``session/load``. Raises ``AcpUnavailable`` (serve per turn) or ``SessionGone``."""
+        assert self._launch is not None
         if self._process is None or self._process.returncode is not None or not self._active:
+            initial_session = self._session
+            initial_new_session = self._new_session
+            pool = self._effective_warm_pool()
+            adopted = False
+            home = self._home()
+            profile = home / PROFILE_FILE if self._launch.tools else (home / "agent.md" if self._launch.agent else None)
+            key = warm_process_key(self._launch, home, profile, account_key=self._account_key()) if pool is not None else None
+            warm_argv = acp_warm_argv(self._launch, home, profile) if pool is not None else None
+
             if self._process is None or self._process.returncode is not None:
                 await self._end_process()
-                await self._spawn()
-                if self._turn_cancel is not None and self._turn_cancel.requested:
-                    raise ConnectionError("the user stopped the turn")  # it came before there was a process to end
-            try:
-                init = await self._request("initialize", {"protocolVersion": PROTOCOL_VERSION,
-                                                          "clientCapabilities": {},
-                                                          "clientInfo": {"name": "looper", "version": "1"}},
-                                           timeout=INIT_TIMEOUT_SEC)
-            except (AcpError, ConnectionError, TimeoutError) as exc:
-                raise AcpUnavailable(f"initialize failed: {exc or type(exc).__name__}{await self._stderr_note()}") \
-                    from None
-            if not isinstance(init, Mapping) or type(init.get("protocolVersion")) is not int \
-                    or init.get("protocolVersion") != PROTOCOL_VERSION:
-                raise AcpUnavailable("Grok does not speak ACP protocol version " + str(PROTOCOL_VERSION))
-            capabilities = init.get("agentCapabilities") if isinstance(init, Mapping) else None
-            self._can_load = bool(isinstance(capabilities, Mapping) and capabilities.get("loadSession"))
+                if pool is not None and allow_warm and key is not None:
+                    await asyncio.to_thread(self._prepare_home, home)
+                    if self._turn_cancel is not None and self._turn_cancel.requested:
+                        raise ConnectionError("the user stopped the turn")
+                    handle = await pool.adopt_initialized(key)
+                    if handle is not None:
+                        await self._adopt_initialized_handle(handle)
+                        adopted = True
+                        if warm_argv is not None:
+                            schedule_initialized_prewarm(
+                                key,
+                                command=warm_argv,
+                                env=dict(self._env) if self._env is not None else None,
+                                cwd=self._cwd,
+                                prepare=lambda h=home: self._prepare_home(h),
+                                label=f"{self._label} (warm-init)",
+                                pool=pool,
+                                target_count=1,
+                            )
+                        if self._turn_cancel is not None and self._turn_cancel.requested:
+                            raise ConnectionError("the user stopped the turn")
+                if not adopted:
+                    await self._spawn()
+                    if self._turn_cancel is not None and self._turn_cancel.requested:
+                        raise ConnectionError("the user stopped the turn")  # it came before there was a process to end
+
+            if not adopted:
+                try:
+                    init = await self._request("initialize", {"protocolVersion": PROTOCOL_VERSION,
+                                                              "clientCapabilities": {},
+                                                              "clientInfo": {"name": "looper", "version": "1"}},
+                                               timeout=INIT_TIMEOUT_SEC)
+                except (AcpError, ConnectionError, TimeoutError) as exc:
+                    raise AcpUnavailable(f"initialize failed: {exc or type(exc).__name__}{await self._stderr_note()}") \
+                        from None
+                if not isinstance(init, Mapping) or type(init.get("protocolVersion")) is not int \
+                        or init.get("protocolVersion") != PROTOCOL_VERSION:
+                    raise AcpUnavailable("Grok does not speak ACP protocol version " + str(PROTOCOL_VERSION))
+                capabilities = init.get("agentCapabilities") if isinstance(init, Mapping) else None
+                self._can_load = bool(isinstance(capabilities, Mapping) and capabilities.get("loadSession"))
+                if pool is not None and key is not None and warm_argv is not None and allow_warm:
+                    schedule_initialized_prewarm(
+                        key,
+                        command=warm_argv,
+                        env=dict(self._env) if self._env is not None else None,
+                        cwd=self._cwd,
+                        prepare=lambda h=home: self._prepare_home(h),
+                        label=f"{self._label} (warm-init)",
+                        pool=pool,
+                        target_count=1,
+                    )
+
             if self._session:
                 if not self._can_load:
                     raise AcpUnavailable("Grok does not load sessions (loadSession)")
@@ -675,6 +809,34 @@ class AcpGrok:
                 if not isinstance(session, str) or not session:
                     raise AcpUnavailable("session/new returned no session id")
                 self._session, self._new_session = session, True
+
+            if adopted:
+                assert self._session is not None
+                try:
+                    if self._launch.model:
+                        await self._request(
+                            "session/set_model",
+                            {"sessionId": self._session, "modelId": self._launch.model},
+                            timeout=SETUP_TIMEOUT_SEC,
+                        )
+                    if self._launch.effort:
+                        await self._request(
+                            "session/set_config_option",
+                            {"sessionId": self._session, "configId": "reasoning_effort", "value": self._launch.effort},
+                            timeout=SETUP_TIMEOUT_SEC,
+                        )
+                except (AcpError, ConnectionError, TimeoutError) as exc:
+                    logger.warning(
+                        "%s: Grok warm ACP process failed model/effort configuration (%s); retrying with cold spawn",
+                        self._label,
+                        exc,
+                    )
+                    await self._end_process()
+                    if initial_session is None:
+                        self._session = None
+                        self._new_session = initial_new_session
+                    await self._ensure(allow_warm=False)
+                    return
             self._active = True
 
     async def _stderr_note(self) -> str:
@@ -974,3 +1136,112 @@ class AcpGrok:
         self._ended = True
         await self._end_process()
         return code
+
+
+# --- RFC 0001 + RFC 0002 non-blocking startup prewarm ---
+
+
+def _prepare_startup_grok_home(home: Path, grok_dir: Path, login: Path) -> None:
+    """Ensure a private Grok warm session home exists with shared dirs and login symlink."""
+    home.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    grok._link_shared(home, grok_dir)
+    if login.is_file():
+        grok_login.link_login(home, login)
+
+
+def _startup_grok_ready(executable: str) -> tuple[bool, Path]:
+    """Check binary availability and Grok login presence off the event loop."""
+    if not shutil.which(executable):
+        return False, grok_login.login_file()
+    login = grok_login.login_file()
+    status = grok_login.probe_login(login)
+    return status.state is grok_login.LoginState.LOGGED_IN, login
+
+
+async def schedule_startup_grok_prewarm(
+    runtime_root: Path,
+    *,
+    profiles: Sequence[Mapping[str, Any]] | None = None,
+    pool: WarmAcpPool | None = None,
+    labels: Sequence[str] = ("manager",),
+) -> list[asyncio.Task[None]]:
+    """Prewarm blank Grok ACP processes from configured ``AgentProfile`` records (RFC 0001 + RFC 0002).
+
+    Reads registered profiles dynamically (never hardcodes model or provider names)
+    and schedules non-blocking ``WarmAcpPool`` blank ``initialize`` tasks after the
+    HTTP server starts listening.
+    """
+    if profiles is None:
+        from ...db import profile_registry as db_profiles
+
+        try:
+            profiles = await db_profiles.list_profiles()
+        except Exception as exc:
+            logger.debug("Grok ACP startup warm skipped: could not read profiles: %s", exc)
+            return []
+
+    grok_dir = Path(runtime_root).absolute() / ".local" / "grok"
+    scheduled: list[asyncio.Task[None]] = []
+    seen: set[tuple[str, bool, str]] = set()
+    inherited_env = grok._grok_env(child_env.inherited())
+    ready_cache: dict[str, tuple[bool, Path]] = {}
+
+    for profile in profiles:
+        if not isinstance(profile, Mapping):
+            continue
+        provider = profile.get("provider")
+        if not isinstance(provider, Mapping):
+            continue
+        runtime_obj = profile.get("runtime") if isinstance(profile.get("runtime"), Mapping) else {}
+        runtime_type = profile.get("runtime_type") or runtime_obj.get("type")
+        if runtime_type != "grok":
+            continue
+        if provider.get("enabled", True) is False:
+            continue
+
+        raw_executable = str(
+            profile.get("runtime_executable") or runtime_obj.get("executable") or ""
+        ).strip() or grok.GrokRuntime.default_executable
+        if raw_executable not in ready_cache:
+            ready_cache[raw_executable] = await asyncio.to_thread(_startup_grok_ready, raw_executable)
+        is_ready, login = ready_cache[raw_executable]
+        if not is_ready:
+            continue
+
+        web_search = bool(profile.get("web_search", True))
+        provider_env = provider.get("env") if isinstance(provider.get("env"), Mapping) else {}
+        proc_env = {
+            **inherited_env,
+            **{str(k): str(v) for k, v in provider_env.items()},
+            **dict(grok.FIXED_ENV),
+        }
+        launch = AcpLaunch(executable=raw_executable, web_search=web_search, trust=True)
+
+        for label in labels:
+            dedup = (raw_executable, web_search, label)
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            home = grok_dir / "sessions" / session_dir_name(label)
+            try:
+                await asyncio.to_thread(_prepare_startup_grok_home, home, grok_dir, login)
+            except Exception as exc:
+                logger.warning("Grok ACP startup warm preparation failed for %s: %s", label, exc)
+                continue
+            key = warm_process_key(launch, home, None)
+            command = acp_warm_argv(launch, home, None)
+            task = schedule_initialized_prewarm(
+                key,
+                command=command,
+                env=proc_env,
+                cwd=str(runtime_root),
+                prepare=lambda h=home, g=grok_dir, lf=login: _prepare_startup_grok_home(h, g, lf),
+                label=f"grok-acp:{label}",
+                pool=pool,
+                target_count=1,
+            )
+            if task is not None:
+                scheduled.append(task)
+
+    return scheduled
