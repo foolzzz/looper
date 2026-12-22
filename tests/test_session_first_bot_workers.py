@@ -392,3 +392,30 @@ def test_sessions_archive_dirty_worktree_guard(monkeypatch, tmp_path: Path):
         assert archived["session"]["lifecycle_state"] == "archived"
 
     run_db(check, monkeypatch)
+
+
+def test_sessions_request_schemas_allow_optional_fields():
+    """Minimal/partial payloads for sessions.* and projects.work_summary must pass HTTP v1 schema validation."""
+    cases = [
+        ("/api/v1/sessions/list", {}),
+        ("/api/v1/sessions/list", {"limit": 10, "lifecycle_state": "active"}),
+        ("/api/v1/sessions/list", {"project_id": "proj-1", "include_worker_projects": True}),
+        ("/api/v1/sessions/get", {"legacy_task_id": "task-1"}),
+        ("/api/v1/sessions/get", {"bot_id": "manager", "session_key": "workspace:web:ws-1"}),
+        ("/api/v1/sessions/create", {}),
+        ("/api/v1/sessions/create", {"bot_id": "manager", "project_id": "proj-1"}),
+        ("/api/v1/sessions/update", {"bot_id": "manager", "session_key": "workspace:web:ws-1", "project_id": None}),
+        ("/api/v1/sessions/tree", {"bot_id": "manager", "session_key": "workspace:web:ws-1"}),
+        ("/api/v1/sessions/send", {"bot_id": "manager", "session_key": "workspace:web:ws-1", "text": "hello"}),
+        ("/api/v1/sessions/archive", {"bot_id": "manager", "session_key": "workspace:web:ws-1"}),
+        ("/api/v1/sessions/restore", {"bot_id": "manager", "session_key": "workspace:web:ws-1"}),
+        (
+            "/api/v1/sessions/spawn_workers",
+            {"bot_id": "manager", "session_key": "workspace:web:ws-1", "workers": [{"spec": "run tests"}]},
+        ),
+        ("/api/v1/projects/work_summary", {"project_id": "proj-1"}),
+    ]
+    for path, payload in cases:
+        op = api_v1.find("POST", path)
+        assert op is not None, f"missing operation {path}"
+        assert api_v1.validate_arguments(op.request, payload) == payload, f"{path} rejected valid payload {payload}"
