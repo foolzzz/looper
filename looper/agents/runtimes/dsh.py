@@ -56,6 +56,12 @@ EFFORT_LEVELS = ("off", "low", "high", "max")
 MODEL_MAP = {
     "deepseek-flash[1m]": "deepseek-flash",
     "deepseek-v4-pro[1m]": "deepseek-v4-pro",
+    "deepseek-v4.1-flash": "deepseek-flash",
+    "deepseek-v4.1-flash[1m]": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash[1m]": "deepseek-flash",
+    "deepseek-v4.1-pro": "deepseek-v4-pro",
+    "deepseek-v4.1-pro[1m]": "deepseek-v4-pro",
 }
 
 HOME_LAYOUT_ID = "dsh-home/v1"

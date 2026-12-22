@@ -900,3 +900,55 @@ def test_recorder_only_marks_unknown_cost_after_a_request(agent_db, tmp_path, re
     asyncio.run(run())
     saved = agent_db.finish_record.await_args.kwargs
     assert (saved.get("metadata", {}).get("cost_status") == "unknown") is requested
+
+
+def test_gpt_6_2_and_deepseek_alias_builtin_prices_keep_prices_as_of() -> None:
+    from looper.agents.runtimes import codex_login
+    from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICES_AS_OF, base_model
+
+    assert PRICES_AS_OF == "2026-10-14"
+    bare = _provider()
+    expected_openai = {
+        "gpt-6.2-sol": (2.00, 10.00, 0.10, 2.50),
+        "gpt-6.2-astra": (8.00, 40.00, 0.40, 10.00),
+        "gpt-6.1-terra": (1.00, 5.00, 0.05, 1.25),
+    }
+    for name, prices in expected_openai.items():
+        assert name in BUILTIN_PRICES
+        assert name in codex_login.SUGGESTED_MODELS
+        resolved = model_price(bare, name)
+        assert resolved.complete
+        assert (
+            resolved.input_usd_per_mtok,
+            resolved.output_usd_per_mtok,
+            resolved.cache_read_usd_per_mtok,
+            resolved.cache_write_usd_per_mtok,
+        ) == prices
+
+    for alias, target in (
+        ("deepseek-v4.1-flash", "deepseek-flash"),
+        ("deepseek-v4.1-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4-flash", "deepseek-flash"),
+        ("deepseek-v4-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4.1-pro", "deepseek-v4-pro"),
+        ("deepseek-v4.1-pro[1m]", "deepseek-v4-pro"),
+    ):
+        resolved = model_price(bare, alias)
+        assert resolved.complete
+        assert resolved == BUILTIN_PRICES[target]
+    assert base_model("deepseek-v4.1-flash[1m]") == "deepseek-v4.1-flash"
+
+    # Partial catalog override on an alias inherits remaining fields from the canonical DeepSeek built-in entry.
+    partial = _provider(CatalogModel("deepseek-v4.1-flash[1m]", output_usd_per_mtok=2.5))
+    partial_price = model_price(partial, "deepseek-v4.1-flash[1m]")
+    assert (
+        partial_price.input_usd_per_mtok,
+        partial_price.output_usd_per_mtok,
+        partial_price.cache_read_usd_per_mtok,
+        partial_price.cache_write_usd_per_mtok,
+    ) == (0.30, 2.5, 0.006, 0.30)
+
+    # Hosted OAuth accounts (coco/acp) still do not fall back to built-in prices for DeepSeek aliases.
+    hosted = LegacyProviderSpec("prov-coco", "coco", AuthKind.OAUTH, frozenset({ApiProtocol.OPENAI_RESPONSES}),
+                                oauth_runtime_type="coco")
+    assert not model_price(hosted, "deepseek-v4.1-flash").complete
