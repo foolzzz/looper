@@ -18,6 +18,45 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.99] - 2026-12-22
+
+### Added
+
+- **macOS Desktop IDE Multi-Workspace Shell & Session-First Quick Ask**:
+  - Unified Desktop terminology to **Secretary (`秘书`) / Bot / Session / Worker (`@seat_key`)** across the top chrome bar, Fleet Workspace Popover, Menu Bar Tray, and Quick Ask HUD (`zh`/`en`).
+  - Upgraded `FleetPulseStore`, the native Fleet Strip, a new expandable Fleet Workspace Popover, and the macOS Menu Bar Tray to parse full `POST /api/v1/fleet/pulse` workspace/tree fields (`primary_work_dir`, `worktree_path`, `parent_dispatch_id`, `tree_depth`, `coordinator_session_key`, `project_name`, and live `tool`/`thinking`/`assistant` activity with elapsed timers) and group active Bot Sessions with recursive child Worker Seats.
+  - Added 1-click IDE Multi-Workspace actions on Bot Session and Worker rows (Jump to conversation, dedicated Popout Window, Open in configured external IDE/editor, and Open in native Terminal, strictly gated to local Looper servers).
+  - Upgraded Quick Ask with a Session-First Bot + Session picker, instant `+ New Session` creation (`POST /api/v1/manager_sessions/create`), and 1-click inline Route Correction (`POST /api/v1/session_routing/reroute` / `POST /api/v1/session_routing/reassign_bot`).
+
+- **iOS Session-First Bot Switcher, Route Correction & Live Fleet Pulse**:
+  Unified iOS terminology around Secretary (`秘书`), Bot, Session, and `@seat_key`
+  Worker; upgraded the chat switcher to a Bot → Session-First flow with per-Bot
+  `+ New Session` creation (`POST /api/v1/manager_sessions/create`) and 1-tap
+  Reassign Bot / Reroute correction (`POST /api/v1/session_routing/reassign_bot`,
+  `POST /api/v1/session_routing/reroute`) guarded for `read_only` paired devices;
+  and added an SSE-driven Live Multi-Agent Fleet Pulse summary strip plus
+  expandable recursive Bot Session → Worker tree (`POST /api/v1/fleet/pulse`) in
+  Workbench with By-Status / By-Project / By-Bot grouping and 1-tap Worker
+  streaming inspection.
+
+- **Grok ACP Option-A `WarmAcpPool` integration**: add `acp_warm_argv`, `warm_process_key`, blank-initialized warm adoption with background replenishment and cold fallback in `AcpGrok`, plus non-blocking startup prewarm in `looper serve`, closing the remaining RFC 0002 known gap.
+
+### Fixed
+
+- Guarded `workspaces.impact()` to apply only to `tasks.delete` and `workspaces.discard` so operator calls to `/api/v1/workspaces/cleanup_run` no longer fail with `503 unavailable` due to a missing `task_id` lookup.
+
+- **DeepSeek v4.1/v4 wire normalization & model modes**: normalize `deepseek-v4.1-flash`, `deepseek-v4-flash`, and `deepseek-v4.1-pro` (with or without `[1m]`) to DSH wire IDs (`deepseek-flash` / `deepseek-v4-pro`) and accept them in DeepSeek built-in mode checks.
+- **Built-in pricing for GPT-6.2/6.1 and DeepSeek aliases**: add standard-tier built-in prices for `gpt-6.2-sol`, `gpt-6.2-astra`, and `gpt-6.1-terra` (also listed in `codex_login.SUGGESTED_MODELS`) and resolve `deepseek-v4.1-flash`, `deepseek-v4-flash`, and `deepseek-v4.1-pro` pricing aliases without altering `PRICES_AS_OF`.
+- **ACP warm-process unknown-model self-heal**: when an adopted warm or reused ACP process rejects `session/set_model` with an unknown/invalid model error (or omits the requested model from `session/new` `availableModels`), terminate it and retry once on a fresh cold process before failing.
+- **Lark catch-up `page_cap` progressive cursor advancement**: when chat history catch-up hits the per-pass page cap after advancing past the starting second, advance the durable debt cursor and drain the remaining window across subsequent retry passes instead of dropping the entire window immediately.
+
+### Changed
+
+- **Routing correction Rule-of-Three learning synthesis**: Deduplicate pending `routing_rule` learning proposals per `(from_bot_id, to_bot_id, project_id)`, aggregate up to 50 recent `session_route_events` into `occurrence_count`, `sample_subjects`, and `suggested_routing_hint`, and highlight mature patterns (`>= 3` occurrences) with `[Rule of 3 · Nx]` and `rule_of_three_ready`.
+- **Archived-Bot orphan re-homing and startup log hygiene**: Re-home non-colliding `manager_sessions` (clearing stale provider runtime state) and `live_worker_dispatches` alongside orphaned tasks in `workspace_cleanup.cleanup_workspaces`, and log `TaskRouter._manager_for` fallback for terminal tasks at `INFO` instead of `WARNING`.
+- **Web route-level code-splitting**: Lazy-load all 13 top-level dashboard pages with `React.lazy` and `Suspense`, extract pure history route helpers into `web/src/lib/history-routes.ts`, and split shared vendor chunks in `web/vite.config.ts` so the initial entry JS chunk drops below 1 MB with zero extra startup API requests.
+- **CI timing race deflakes**: Replace wall-clock races with deterministic synchronization barriers (`asyncio.Event`, `_wait_for_state`, `bus.wait_for_delivered()`) and `time_scale()` across `test_worker_input_delivery.py`, `test_live_employee_coordinator_db.py`, `test_planner_agent.py`, and `test_lark_cli_commands.py`.
+
 ## [2.15.98] - 2026-12-22
 
 ### Added
