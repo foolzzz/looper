@@ -354,3 +354,50 @@ def test_task_router_manager_for_logs_info_for_terminal_and_warning_for_active(
     active_records = [r for r in caplog.records if active_task.task_id in r.getMessage()]
     assert len(term_records) == 1 and term_records[0].levelno == logging.INFO
     assert len(active_records) == 1 and active_records[0].levelno == logging.WARNING
+
+
+def test_workspaces_cleanup_run_domain_tool_skips_task_id_impact(tmp_path: Path, monkeypatch) -> None:
+    """``workspaces.cleanup_run`` has no ``task_id`` argument and must not crash in ``workspaces.impact``."""
+    import asyncio
+    from looper.agents import api_v1, workspace_cleanup
+    from looper.agents.http_server import AgentHTTPServer
+    from looper.agents.ops import Call, Turn
+
+    called: list[dict[str, object]] = []
+
+    async def fake_cleanup(**kwargs):
+        called.append(kwargs)
+        return {
+            "dry_run": False,
+            "older_than_days": kwargs["older_than_days"],
+            "worktrees_matched": 0,
+            "orphan_dirs_matched": 0,
+            "stale_tasks_matched": 0,
+            "orphaned_manager_tasks_matched": 0,
+            "worktrees_cleaned": 0,
+            "orphan_dirs_cleaned": 0,
+            "tasks_archived": 0,
+            "tasks_reattributed": 0,
+            "skipped": [],
+            "items": [],
+        }
+
+    monkeypatch.setattr(workspace_cleanup, "cleanup_workspaces", fake_cleanup)
+
+    server = AgentHTTPServer.__new__(AgentHTTPServer)
+    server._runtime_root = tmp_path
+    server._task_router = None
+
+    op = next(o for o in api_v1.operations() if o.operation_id == "workspaces.cleanup_run")
+    principal = api_v1.Principal(kind="operator")
+    tool = server._domain_tool(op, {}, principal)
+
+    async def check() -> None:
+        call = Call(arguments={"older_than_days": 7}, turn=Turn(channel="http", chat="operator"), platform=None)
+        assert tool.escalate is not None
+        assert await tool.escalate(call) is None
+        result = await tool.run(call)
+        assert result["dry_run"] is False
+        assert len(called) == 1 and called[0]["dry_run"] is False
+
+    asyncio.run(check())
