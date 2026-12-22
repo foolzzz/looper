@@ -18,9 +18,19 @@ from .channel import DeliveryAttempt, DeliveryResult, RoomSteerWindow, delivery_
 from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call
 
 logger = logging.getLogger(__name__)
-_REQUEST_TIMEOUT_SEC = 4.0
+_DEFAULT_REQUEST_TIMEOUT_SEC = 4.0
+_REQUEST_TIMEOUT_SEC = _DEFAULT_REQUEST_TIMEOUT_SEC  # CodexChannel.send_timeout (must stay <= WORKER_INPUT_DELIVERY_TIMEOUT)
+_APP_SERVER_REQUEST_TIMEOUT_SEC = 15.0  # CodexAppServerSession / CodexSharedServerPool RPC timeout
+_START_RPC_TIMEOUT_MULTIPLIER = 2.0  # 30s default for cold initialize / thread/start / thread/resume
 SHARED_SERVER_IDLE_TIMEOUT_SEC = 60.0
 SHARED_SERVER_MAX_PROCESSES = 16
+
+
+def _default_app_server_request_timeout() -> float:
+    """Resolve the default Codex app-server RPC timeout, honoring test monkeypatches."""
+    if _REQUEST_TIMEOUT_SEC != _DEFAULT_REQUEST_TIMEOUT_SEC:
+        return _REQUEST_TIMEOUT_SEC
+    return _APP_SERVER_REQUEST_TIMEOUT_SEC
 
 
 def exec_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -497,7 +507,7 @@ class _SharedAppServer:
         *,
         cwd: str,
         env: dict[str, str] | None,
-        request_timeout: float,
+        request_timeout: float | None = None,
         loop: asyncio.AbstractEventLoop,
         on_exit: Callable[[str, _SharedAppServer], None],
         process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
@@ -551,6 +561,12 @@ class _SharedAppServer:
         self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
         await self.process.stdin.drain()
 
+    def _effective_request_timeout(self) -> float:
+        return _default_app_server_request_timeout() if self.request_timeout is None else self.request_timeout
+
+    def _start_rpc_timeout(self) -> float:
+        return self._effective_request_timeout() * _START_RPC_TIMEOUT_MULTIPLIER
+
     async def rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         if self._dead:
             raise ConnectionResetError("shared Codex app-server is closed")
@@ -566,7 +582,7 @@ class _SharedAppServer:
                 future.cancel()
                 raise
         try:
-            async with asyncio.timeout(timeout or self.request_timeout):
+            async with asyncio.timeout(timeout if timeout is not None else self._effective_request_timeout()):
                 return await future
         finally:
             self._pending.pop(request_id, None)
@@ -591,6 +607,7 @@ class _SharedAppServer:
             init_resp = await self.rpc(
                 "initialize",
                 {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
+                timeout=self._start_rpc_timeout(),
             )
             if "error" in init_resp:
                 raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")
@@ -789,7 +806,7 @@ class CodexSharedServerPool:
         self,
         *,
         idle_timeout_sec: float = SHARED_SERVER_IDLE_TIMEOUT_SEC,
-        request_timeout_sec: float = _REQUEST_TIMEOUT_SEC,
+        request_timeout_sec: float | None = None,
         max_servers: int = SHARED_SERVER_MAX_PROCESSES,
         process_factory: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
     ) -> None:
@@ -1026,7 +1043,7 @@ class CodexAppServerSession:
         env: Mapping[str, str] | None = None,
         resume_session_id: str | None = None,
         process: asyncio.subprocess.Process | None = None,
-        request_timeout: float = _REQUEST_TIMEOUT_SEC,
+        request_timeout: float | None = None,
         shared_pool: CodexSharedServerPool | None = None,
         launch_key: str | None = None,
         cwd_root: str | None = None,
@@ -1041,7 +1058,7 @@ class CodexAppServerSession:
         self._env = dict(env) if env is not None else None
         self._resume_session_id = resume_session_id
         self._process = process
-        self._request_timeout = request_timeout
+        self._request_timeout_override = request_timeout
         self._shared_pool = shared_pool if process is None else None
         self._launch_key = launch_key
         self._cwd_root = cwd_root if cwd_root is not None else cwd
@@ -1095,9 +1112,17 @@ class CodexAppServerSession:
         self._process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
         await self._process.stdin.drain()
 
+    @property
+    def _request_timeout(self) -> float:
+        return _default_app_server_request_timeout() if self._request_timeout_override is None else self._request_timeout_override
+
+    def _start_rpc_timeout(self) -> float:
+        return self._request_timeout * _START_RPC_TIMEOUT_MULTIPLIER
+
     async def _rpc(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        resolved_timeout = timeout if timeout is not None else self._request_timeout
         if self._shared_server is not None:
-            return await self._shared_server.rpc(method, params, timeout=timeout or self._request_timeout)
+            return await self._shared_server.rpc(method, params, timeout=resolved_timeout)
         async with self._lock:
             self._next_id += 1
             request_id = self._next_id
@@ -1110,7 +1135,7 @@ class CodexAppServerSession:
                 future.cancel()
                 raise
         try:
-            async with asyncio.timeout(timeout or self._request_timeout):
+            async with asyncio.timeout(resolved_timeout):
                 return await future
         finally:
             self._pending.pop(request_id, None)
@@ -1128,6 +1153,7 @@ class CodexAppServerSession:
 
     async def _start_thread_via_rpc(self, resume_id: str | None) -> str:
         thread_id: str | None = None
+        start_timeout = self._start_rpc_timeout()
         if resume_id:
             resume_resp = await self._rpc(
                 "thread/resume",
@@ -1138,6 +1164,7 @@ class CodexAppServerSession:
                     "approvalPolicy": "never",
                     "sandbox": "danger-full-access",
                 },
+                timeout=start_timeout,
             )
             if "error" not in resume_resp:
                 thread = (resume_resp.get("result") or {}).get("thread")
@@ -1158,6 +1185,7 @@ class CodexAppServerSession:
                     "sandbox": "danger-full-access",
                     "ephemeral": not self._keep_session,
                 },
+                timeout=start_timeout,
             )
             if "error" in start_resp:
                 raise RuntimeError(f"Codex app-server thread/start failed: {start_resp['error']}")
@@ -1208,6 +1236,7 @@ class CodexAppServerSession:
             init_resp = await self._rpc(
                 "initialize",
                 {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
+                timeout=self._start_rpc_timeout(),
             )
             if "error" in init_resp:
                 raise RuntimeError(f"Codex app-server initialize failed: {init_resp['error']}")

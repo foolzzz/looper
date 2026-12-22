@@ -771,7 +771,7 @@ class TaskManagerAgent:
                     if direct else launch.runtime.resident_command(executable, cwd=reopened.work_dir,
                                                                    prompt_file=prompt_file, launch=launch))
 
-        command = command_for(launch)
+        command = await asyncio.to_thread(command_for, launch)
         # Fails a bad edit directory before any running process is replaced.
         env = self._process_environment(launch, reopened.work_dir)
         # The file's name is the SHA-256 of its content, so the signature covers the pinned values, the network
@@ -802,7 +802,7 @@ class TaskManagerAgent:
                 if direct and not hosted:  # a fresh, empty start directory for the servers of the new process
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
-                command = command_for(launch)
+                command = await asyncio.to_thread(command_for, launch)
                 if direct and sandboxed_cli:  # kept: Looper's git stays denied what this session is, whatever the profile says later
                     await git_confinement.record_denies(reopened.work_dir, project["id"], self.read_deny)
                 if direct and sandboxed_cli:  # removed by ``_Owned.stop``, which every way a session ends goes through

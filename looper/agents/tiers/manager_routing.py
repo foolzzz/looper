@@ -29,7 +29,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 OPERATOR_ID_SECONDS = 30.0  # how long a bot's operator id is reused before it is read again
 WAITING_STATUS = "排队中：其他会话正忙"
 RESIDENT_WAIT_SECONDS = 60.0  # how long a start waits for a free resident slot before it is refused as busy
+TASK_RESIDENT_WAIT_SECONDS = 600.0  # longer wait budget for automated SessionKind.TASK wakes with no human to retry
 BUSY_REPLY = "现在同时运行的会话已满，这条消息没有处理，请稍后再发。"
 MAX_COALESCE_MESSAGES = 5
 MAX_COALESCE_WINDOW_MULTIPLIER = 3
@@ -1348,6 +1349,10 @@ class SessionRouter:
 
     # --- Resident processes ---
 
+    def wait_seconds(self, session: ManagerSession, envelope: MessageEnvelope | None) -> float:
+        """How long ``admit`` waits for a free resident slot for ``session`` / ``envelope``."""
+        return TASK_RESIDENT_WAIT_SECONDS if _is_task_background_wake(session, envelope) else RESIDENT_WAIT_SECONDS
+
     async def admit(self, session: ManagerSession, envelope: MessageEnvelope | None) -> None:
         """Before ``session`` starts its process: make room under the cap, or wait for it (module docstring)."""
         agent = self._agent
@@ -1357,7 +1362,9 @@ class SessionRouter:
             await self._admit_scoped(session, envelope)
             return
         told = False
-        deadline = time.monotonic() + RESIDENT_WAIT_SECONDS
+        is_task_wake = _is_task_background_wake(session, envelope)
+        wait_budget = self.wait_seconds(session, envelope)
+        deadline = time.monotonic() + wait_budget
         async with self._resident:
             while True:
                 others = [s for s in agent._sessions.values() if s is not session
@@ -1379,28 +1386,42 @@ class SessionRouter:
                 if session.key == MAIN_SESSION or (not any(s.key != MAIN_SESSION for s in others) and side_count == 0):
                     self._reservations.add(session.key)
                     return  # main never waits; nor does a session when only main holds a process
-                if not told and envelope is not None:
+                if not told:
                     told = True
-                    await agent._send_status(envelope, WAITING_STATUS, phase=True)
-                await self._wait_for_room(self._resident, deadline)
+                    if envelope is not None:
+                        await agent._send_status(envelope, WAITING_STATUS, phase=True)
+                    if is_task_wake:
+                        logger.info(
+                            "%s: task wake %s waiting for a free resident slot (budget=%.0fs)",
+                            agent._log,
+                            session.key,
+                            wait_budget,
+                        )
+                await self._wait_for_room(self._resident, deadline, wait_budget=wait_budget)
 
-    async def _wait_for_room(self, condition: asyncio.Condition, deadline: float) -> None:
+    async def _wait_for_room(
+        self, condition: asyncio.Condition, deadline: float, *, wait_budget: float | None = None,
+    ) -> None:
         """Wait for a turn to end or a process to stop, until ``deadline``; then the start is refused as busy, never
         waited on for ever and never made over the cap."""
         remaining = deadline - time.monotonic()
         try:
             if remaining <= 0:
                 raise TimeoutError
-            await asyncio.wait_for(condition.wait(), remaining)
+            async with asyncio.timeout(remaining):
+                await condition.wait()
         except TimeoutError:
             from .manager import TurnFailed
 
-            logger.warning("%s: no resident slot became free within %.0f s", self._agent._log, RESIDENT_WAIT_SECONDS)
+            budget = RESIDENT_WAIT_SECONDS if wait_budget is None else wait_budget
+            logger.warning("%s: no resident slot became free within %.0f s", self._agent._log, budget)
             raise TurnFailed(BUSY_REPLY, "resident_busy") from None
 
     async def _admit_scoped(self, session: ManagerSession, envelope: MessageEnvelope | None) -> None:
         waiting_since = None
-        deadline = time.monotonic() + RESIDENT_WAIT_SECONDS
+        is_task_wake = _is_task_background_wake(session, envelope)
+        wait_budget = self.wait_seconds(session, envelope)
+        deadline = time.monotonic() + wait_budget
         async with pool.condition:
             while True:
                 if pool.count(exclude=session) < session_routing.max_resident_total():
@@ -1421,7 +1442,14 @@ class SessionRouter:
                         waiting_since = time.monotonic()
                         if envelope is not None:
                             await self._agent._send_status(envelope, WAITING_STATUS, phase=True)
-                    await self._wait_for_room(pool.condition, deadline)
+                        if is_task_wake:
+                            logger.info(
+                                "%s: task wake %s waiting for a free resident slot (budget=%.0fs)",
+                                self._agent._log,
+                                session.key,
+                                wait_budget,
+                            )
+                    await self._wait_for_room(pool.condition, deadline, wait_budget=wait_budget)
             self._reservations.add(session.key)
             if waiting_since is not None:
                 pool.waits.append((self._agent.agent_id, time.monotonic() - waiting_since))
@@ -1495,6 +1523,16 @@ class SessionRouter:
 
     def resident_count(self) -> int:
         return sum(1 for session in self._agent._sessions.values() if session.claude.started)
+
+
+def _is_task_background_wake(session: ManagerSession, envelope: MessageEnvelope | None) -> bool:
+    """Whether ``session`` + ``envelope`` is an automated ``SessionKind.TASK`` wake with no human to retry ``BUSY_REPLY``."""
+    if session.route.kind is not SessionKind.TASK:
+        return False
+    if envelope is None:
+        return True
+    meta = envelope.metadata if isinstance(envelope.metadata, Mapping) else {}
+    return bool(meta.get("live_worker_wake") or meta.get("delegated_handoff") or meta.get("task_id"))
 
 
 def _can_evict_idle_acp(resident: Any) -> bool:

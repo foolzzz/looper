@@ -112,7 +112,7 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import RESIDENT_WAIT_SECONDS, OperatorRegistryUnavailable, RouteOutcome, SessionRouter
+from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from .. import mid_turn_input
@@ -3016,7 +3016,7 @@ class ManagerAgent:
                         token, session, envelope, command, resolved_sig, launch, seconds=10,
                         start_attempted=start_attempted,
                     ),
-                    10 + RESIDENT_WAIT_SECONDS + 30,
+                    10 + self._router.wait_seconds(session, envelope) + 30,
                     undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
                 )
             except TurnStopped:
@@ -3042,7 +3042,7 @@ class ManagerAgent:
                             token, session, envelope, command, resolved_sig, launch, seconds=seconds,
                             start_attempted=start_attempted,
                         ),
-                        seconds + RESIDENT_WAIT_SECONDS + 30,
+                        seconds + self._router.wait_seconds(session, envelope) + 30,
                         undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
                     )
             except TurnStopped:
