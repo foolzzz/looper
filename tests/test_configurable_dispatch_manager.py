@@ -216,7 +216,7 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
             scope=specialized_scope,
         )
         ans3 = await ops_tasks._create(call3)
-        assert ans3["manager_id"] == "manager-specialist"
+        assert "manager_id" not in ans3
         assert created_rows[-1]["manager_id"] == "manager-specialist"
 
         # Scoped Bot cannot target a different manager_id
@@ -271,7 +271,8 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
             platform,
         )
         ans_oos = await ops_tasks._create(call_out_of_scope_default)
-        assert ans_oos["manager_id"] == "manager"
+        assert "manager_id" not in ans_oos
+        assert created_rows[-1]["manager_id"] == "manager"
 
         # Precedence 3: Disabled project default_manager_id gracefully falls back to call.manager_id ("manager")
         project_row["default_manager_id"] = "manager-disabled"
@@ -281,7 +282,7 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
             platform,
         )
         ans_fb = await ops_tasks._create(call_fallback)
-        assert ans_fb["manager_id"] == "manager"
+        assert "manager_id" not in ans_fb
         assert created_rows[-1]["manager_id"] == "manager"
 
     asyncio.run(run())

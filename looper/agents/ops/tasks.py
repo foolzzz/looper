@@ -596,7 +596,9 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
             turn.created_task_blocks[task_id] = block
     answer = {"task_id": task_id, "name": shown, "status": "started" if started else "ready",
               "project": project["name"], "project_created": created, "work_dir": result["work_dir"],
-              "workspace_mode": result["workspace"]["mode"], "manager_id": target_manager_id}
+              "workspace_mode": result["workspace"]["mode"]}
+    if target_manager_id != call.manager_id or arguments.get("manager_id") is not None:
+        answer["manager_id"] = target_manager_id
     if asked:
         answer["started"] = started
         if held is not None:
