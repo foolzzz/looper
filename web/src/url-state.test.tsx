@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 
 const task = {
   task_id: "task-a", name: "task-a", requirement: "Build the A parser.", goal_id: "", status: "failed", group: "attention",
@@ -75,9 +76,15 @@ describe("the dashboard keeps its place in the URL", () => {
   });
 
   const settle = async () => {
+    const deadline = Date.now() + 10_000;
+    while (container.querySelector("[data-page-loading]") && Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => realSetTimeout(resolve, 10));
+      });
+    }
     for (let i = 0; i < 5; i++) await act(async () => {
       if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
-      else await new Promise((resolve) => setTimeout(resolve, 0));
+      else await new Promise((resolve) => realSetTimeout(resolve, 0));
     });
   };
   const open = async (hash: string) => {

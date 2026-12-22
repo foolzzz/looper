@@ -24,6 +24,7 @@ from looper.agents.tiers.planner import PlanStep, PlannerAgent, TaskPlan
 from looper.agents.tiers.planner_protocol import ChatAction, ChatReply
 from looper.agents.tiers.worker import WorkerConfig, WorkerPool
 from tests.runtime_model_helpers import resolved_profile
+from tests.time_scale_support import time_scale
 
 
 _DEFAULT_DELIVERY_TIMEOUT = worker_module.WORKER_INPUT_DELIVERY_TIMEOUT
@@ -460,12 +461,13 @@ def test_runtime_handshake_preserves_the_post_write_acceptance_budget(
 def test_missing_bus_ack_is_unknown_and_late_acceptance_is_not_replayed(
     tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch, caller: str, blocked_at: str,
 ) -> None:
-    monkeypatch.setattr(worker_module, "WORKER_INPUT_DELIVERY_TIMEOUT", .2)
-    monkeypatch.setattr(planner_module, "WORKER_INPUT_TIMEOUT", .01)
+    scale = time_scale()
+    monkeypatch.setattr(worker_module, "WORKER_INPUT_DELIVERY_TIMEOUT", 2.0 * scale)
+    monkeypatch.setattr(planner_module, "WORKER_INPUT_TIMEOUT", 0.02 * scale)
 
     async def run() -> None:
         async with delivery(tmp_path) as (pool, planner, plan, step, channel, ready, acks):
-            channel.send_timeout = .1
+            channel.send_timeout = 1.5 * scale
             ready.set()
             journaling, release_journal = asyncio.Event(), asyncio.Event()
             if blocked_at == "journal":
@@ -477,20 +479,35 @@ def test_missing_bus_ack_is_unknown_and_late_acceptance_is_not_replayed(
                         await release_journal.wait()
 
                 monkeypatch.setattr(planner._bus, "_journal_io", journal_io)
+
+            # Synchronize delivery startup so the planner's timeout window only begins once
+            # the worker/bus has deterministically reached the blocked stage (no wall-clock race).
+            blocked_stage = journaling if blocked_at == "journal" else channel.started
+            real_publish = planner._bus.publish
+
+            async def synchronized_publish(envelope: MessageEnvelope) -> None:
+                await real_publish(envelope)
+                if envelope.message_type == MessageType.WORKER_INPUT:
+                    await asyncio.wait_for(blocked_stage.wait(), timeout=2.0 * scale)
+
+            monkeypatch.setattr(planner._bus, "publish", synchronized_publish)
+
             await planner._save(plan, step)
             answer = await correct(planner, plan, step, caller)
             assert not acks and step.missed_messages == []
             if blocked_at == "journal":
                 assert journaling.is_set() and channel.sent == channel.written
+            else:
+                assert channel.started.is_set()
             if caller == "chat":
                 assert "未确认" in answer and "Passing it on" not in answer
             channel.release.set()
             release_journal.set()
-            await channel.settled.wait()
+            await asyncio.wait_for(channel.settled.wait(), timeout=2.0 * scale)
             # Channel settlement precedes the durable bus acknowledgement.
-            await asyncio.gather(*pool._input_deliveries)
+            await asyncio.wait_for(asyncio.gather(*pool._input_deliveries), timeout=2.0 * scale)
             assert [ack.payload for ack in acks] == [{"delivered": True}]
             assert len(channel.written) == 1 and channel.sent == channel.written
             assert agent_db.store.steps["t1"]["s1"]["missed_messages"] == []
 
-    asyncio.run(asyncio.wait_for(run(), 2))
+    asyncio.run(asyncio.wait_for(run(), 5.0 * scale))
