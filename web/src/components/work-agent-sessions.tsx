@@ -39,10 +39,11 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 const ROW_ACTION_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 
-export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "前台秘书";
+export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "秘书";
 export const DEFAULT_SECRETARY_NAME = DEFAULT_DIGITAL_EMPLOYEE_NAME;
+export const DEFAULT_BOT_NAME = DEFAULT_DIGITAL_EMPLOYEE_NAME;
 
-/** Resolves the built-in Front-Desk Secretary display name: respects custom names, normalizes generic defaults. */
+/** Resolves the built-in default Secretary Bot display name: respects custom names, normalizes generic defaults. */
 export function digitalEmployeeDisplayName(rawName?: string | null): string {
   const trimmed = rawName?.trim();
   const normalized = trimmed?.toLowerCase();
@@ -50,10 +51,14 @@ export function digitalEmployeeDisplayName(rawName?: string | null): string {
     !trimmed
     || trimmed === "管家"
     || trimmed === "数字员工"
+    || trimmed === "前台秘书"
+    || trimmed === "秘书"
     || normalized === "manager"
     || normalized === "manager (管家)"
     || normalized === "manager(管家)"
     || normalized === "digital employee"
+    || normalized === "front-desk secretary"
+    || normalized === "secretary"
   ) {
     return DEFAULT_DIGITAL_EMPLOYEE_NAME;
   }
@@ -673,7 +678,7 @@ export function WorkAgentSessions({
   const activeBackOfficeSessions = backOfficeSessions.filter((s) => s.state !== "archived");
   const displayEmployeeName =
     locale === "en" && employeeName === DEFAULT_DIGITAL_EMPLOYEE_NAME
-      ? "Front-Desk Secretary"
+      ? "Secretary"
       : employeeName;
 
   const refreshActiveBundles = useCallback(() => {
@@ -1362,7 +1367,7 @@ export function WorkAgentSessions({
         <div data-work-backoffice-employees="">
           <WorkCollapsibleSection
             id="backoffice-employees"
-            title={tx("后台数字员工", "Digital Employees")}
+            title={tx("Bots", "Bots")}
             count={backOfficeEmployees.length}
             defaultOpen={true}
             bodyClassName="px-2 pb-2"

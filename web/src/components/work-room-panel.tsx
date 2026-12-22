@@ -383,7 +383,7 @@ export function WorkRoomPanel({
     const options: { value: string; label: string }[] = [
       { value: "all", label: tx("@all（广播全体）", "@all (broadcast)") },
       isEmployeeMode
-        ? { value: "lead", label: tx("@lead（数字员工协调者）", "@lead (coordinator)") }
+        ? { value: "lead", label: tx("@lead（Bot 协调者）", "@lead (Bot Coordinator)") }
         : { value: "planner", label: tx("@planner（规划者）", "@planner (planner)") },
     ];
     const added = new Set<string>(options.map((o) => o.value));
@@ -413,7 +413,7 @@ export function WorkRoomPanel({
         id: "coord:lead",
         token: "lead",
         label: "@lead",
-        description: tx("任务协调数字员工", "Task coordinator lead"),
+        description: tx("任务协调 Bot", "Task Coordinator Bot"),
         kind: "coordinator",
         presence: active ? "online" : "offline",
       },

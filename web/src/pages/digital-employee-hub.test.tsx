@@ -340,15 +340,15 @@ describe("DigitalEmployeeHubPage", () => {
     const backOfficePartition = roster.querySelector('[data-roster-partition="backoffice"]')!;
     expect(frontDeskPartition).not.toBeNull();
     expect(backOfficePartition).not.toBeNull();
-    expect(frontDeskPartition.textContent).toContain("前台接待");
-    expect(backOfficePartition.textContent).toContain("后台数字员工");
+    expect(frontDeskPartition.textContent).toContain("默认协调者");
+    expect(backOfficePartition.textContent).toContain("Bots");
 
     const mgrBtn = frontDeskPartition.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager"]')!;
     const opsBtn = backOfficePartition.querySelector<HTMLButtonElement>('[data-employee-roster-item="manager-ops"]')!;
     expect(mgrBtn).not.toBeNull();
     expect(opsBtn).not.toBeNull();
     expect(mgrBtn.getAttribute("aria-selected")).toBe("true");
-    expect(mgrBtn.textContent).toContain("前台秘书");
+    expect(mgrBtn.textContent).toContain("秘书");
     expect(mgrBtn.querySelector("[data-employee-builtin-badge]")?.textContent).toBe("内置");
     expect(opsBtn.textContent).toContain("Ops Bot");
     expect(opsBtn.querySelector("[data-employee-builtin-badge]")).toBeNull();
@@ -374,7 +374,7 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector('[data-hub-stat="triage"]')).toBeNull();
     expect(host.querySelector('button[data-hub-tab="governance"]')).toBeNull();
     expect(host.querySelector('button[data-hub-tab="intents"]')).toBeNull();
-    const employeeTabList = host.querySelector('[role="tablist"][aria-label="数字员工中心分区"]')!;
+    const employeeTabList = host.querySelector('[role="tablist"][aria-label="Bot 中心分区"]')!;
     expect([...employeeTabList.querySelectorAll('button[role="tab"]')].map((b) => b.getAttribute("data-hub-tab"))).toEqual([
       "studio",
       "config",
@@ -384,7 +384,7 @@ describe("DigitalEmployeeHubPage", () => {
     // Default tab renders DigitalEmployeeStudio opened for selected manager.
     const studio = host.querySelector("[data-mock-studio]")!;
     expect(studio.getAttribute("data-manager-id")).toBe("manager");
-    expect(studio.getAttribute("data-manager-name")).toBe("前台秘书");
+    expect(studio.getAttribute("data-manager-name")).toBe("秘书");
     expect(studio.getAttribute("data-default-open")).toBe("true");
 
     // Click manager-ops in left roster -> reloads counts and passes new managerId to Studio.
@@ -468,7 +468,7 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector('[data-hub-stat="playbooks"]')).toBeNull();
     expect(host.querySelector('[data-hub-stat="dnd"]')?.textContent).toContain("已开启");
     expect(host.querySelector('[data-hub-stat="triage"]')?.textContent).toContain("已关闭");
-    expect(host.textContent).toContain("数字员工主动治理预设");
+    expect(host.textContent).toContain("Bot 主动治理预设");
     expect(host.querySelector("[data-event-triage-card]")).not.toBeNull();
 
     // Toggle Event Triage switch -> opens confirmation dialog -> confirm updates global governance summary strip.
@@ -528,7 +528,7 @@ describe("DigitalEmployeeHubPage", () => {
     });
     await settle();
 
-    expect(host.textContent).toContain("数字员工");
+    expect(host.textContent).toContain("Bots");
     expect(host.textContent).toContain("职责与自治");
     expect(host.textContent).toContain("基础与模型");
     expect(host.textContent).toContain("技能与渠道");
@@ -540,7 +540,7 @@ describe("DigitalEmployeeHubPage", () => {
     await act(async () => {
       applyLocale("en");
     });
-    expect(host.textContent).toContain("Digital Employees");
+    expect(host.textContent).toContain("Bots");
     expect(host.textContent).toContain("Active Playbooks");
     expect(host.textContent).toContain("Active Watches");
     expect(host.textContent).toContain("Pending Proposals");
@@ -552,9 +552,9 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Governance & Noise");
     expect(host.querySelector("[data-employee-orchestration-nav]")?.textContent).toContain("Intent Rules");
     const roster = host.querySelector("[data-employee-roster]")!;
-    expect(roster.querySelector('[data-roster-partition="frontdesk"]')?.textContent).toContain("Front-Desk Secretary");
-    expect(roster.querySelector('[data-roster-partition="backoffice"]')?.textContent).toContain("Digital Employees");
-    expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Front-Desk Secretary");
+    expect(roster.querySelector('[data-roster-partition="frontdesk"]')?.textContent).toContain("Default Coordinator");
+    expect(roster.querySelector('[data-roster-partition="backoffice"]')?.textContent).toContain("Bots");
+    expect(roster.querySelector('[data-employee-roster-item="manager"]')?.textContent).toContain("Secretary");
     expect(roster.querySelector('[data-employee-roster-item="manager"] [data-employee-builtin-badge]')?.textContent).toBe("Built-in");
 
     await act(async () => {

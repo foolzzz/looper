@@ -45,6 +45,12 @@ interface Route {
 
 /** Old settings aliases, legacy work-embedded L1 routes, and the removed Runs, Chat and Needs you pages land on a page that still exists. */
 function retiredHash(shown: string): string {
+  if (shown === "bots" || shown.startsWith("bots/") || shown.startsWith("bots?")) {
+    return `employee${shown.slice("bots".length)}`;
+  }
+  if (shown === "work/view/bots" || shown.startsWith("work/view/bots/") || shown.startsWith("work/view/bots?")) {
+    return `employee${shown.slice("work/view/bots".length)}`;
+  }
   if (shown === "work/view/employee" || shown.startsWith("work/view/employee/") || shown.startsWith("work/view/employee?")) {
     return shown.slice("work/view/".length);
   }

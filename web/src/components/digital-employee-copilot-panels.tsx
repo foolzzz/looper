@@ -792,7 +792,7 @@ export function PortableBlueprintPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xs font-semibold text-foreground">
-              {tx("导出可移植数字员工蓝图", "Export Portable Blueprint")}
+              {tx("导出可移植 Bot 蓝图", "Export Portable Bot Blueprint")}
             </h4>
             <p className="text-xs text-muted-foreground">
               {tx(
@@ -850,7 +850,7 @@ export function PortableBlueprintPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xs font-semibold text-foreground">
-              {tx("导入数字员工蓝图（先 Dry-Run 预览，再确认应用）", "Import Blueprint (Mandatory Dry-Run Preview)")}
+              {tx("导入 Bot 蓝图（先 Dry-Run 预览，再确认应用）", "Import Bot Blueprint (Mandatory Dry-Run Preview)")}
             </h4>
             <p className="text-xs text-muted-foreground">
               {tx(

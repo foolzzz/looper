@@ -56,14 +56,14 @@ function DraftTaskManager({ taskId }: { taskId: string }) {
   }, [taskId, nonce]);
   const reread = async () => {
     const view = await getTaskManagerProfile(taskId);
-    if (!view) throw new Error("数字员工模型读取失败");
+    if (!view) throw new Error("Bot 模型读取失败");
     const next = snapshotFrom(view);
     setSnapshot(next);
     return next;
   };
   if (error && !snapshot) {
-    return <section aria-label="数字员工模型" className="space-y-2 border-b border-border p-4">
-      <h2 className="text-sm font-semibold">数字员工模型</h2>
+    return <section aria-label="Bot 模型" className="space-y-2 border-b border-border p-4">
+      <h2 className="text-sm font-semibold">Bot 模型</h2>
       <p role="alert" className="break-words text-sm text-destructive">{error}</p>
       <Button type="button" variant="outline" onClick={() => setNonce(value => value + 1)}>重新读取</Button>
     </section>;

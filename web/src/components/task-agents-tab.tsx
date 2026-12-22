@@ -209,12 +209,12 @@ function EmployeeCoordinatorRuns({ task, records, error }: { task: TaskDetail; r
   return (
     <section aria-labelledby="task-coordinator-runs-title" data-employee-coordinator-runs="">
       <h3 id="task-coordinator-runs-title" className="mb-1 text-sm font-semibold">
-        {tx("数字员工协调器", "Employee Coordinator")}
+        {tx("Bot 协调器", "Bot Coordinator")}
       </h3>
       <p className="mb-2 text-xs text-muted-foreground">
         {tx(
-          "数字员工协调器的全部调度与决策轮次，点击即可查看完整思考、工具调用与费用轨迹。",
-          "Every Employee Coordinator run for this task, with direct links to its full Agent Trace.",
+          "Bot 协调器的全部调度与决策轮次，点击即可查看完整思考、工具调用与费用轨迹。",
+          "Every Bot Coordinator run for this task, with direct links to its full Agent Trace.",
         )}
       </p>
       {error && (
@@ -230,7 +230,7 @@ function EmployeeCoordinatorRuns({ task, records, error }: { task: TaskDetail; r
       )}
       {records && coordinatorRuns.length === 0 && (
         <p className="text-xs text-muted-foreground">
-          {tx("暂无数字员工协调器运行记录。", "No Employee Coordinator runs recorded yet.")}
+          {tx("暂无 Bot 协调器运行记录。", "No Bot Coordinator runs recorded yet.")}
         </p>
       )}
       {coordinatorRuns.length > 0 && (
@@ -239,7 +239,7 @@ function EmployeeCoordinatorRuns({ task, records, error }: { task: TaskDetail; r
             <li key={record.id} className="px-4 py-2.5">
               <RunLine
                 record={record}
-                label={tx("数字员工协调器", "Employee Coordinator")}
+                label={tx("Bot 协调器", "Bot Coordinator")}
                 taskId={task.task_id}
               />
             </li>
@@ -321,7 +321,7 @@ function RunLine({ record, label, taskId }: { record: LlmRecord; label: string; 
 function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | null }) {
   const { tx } = useLocale();
   const isEmployeeTask = task.coordinator_mode === "employee";
-  const coordinatorLabel = isEmployeeTask ? tx("数字员工协调器", "Employee Coordinator") : "Planner";
+  const coordinatorLabel = isEmployeeTask ? tx("Bot 协调器", "Bot Coordinator") : "Planner";
   const tree = records?.consults?.length ? consultRunTree(records.planner, records.consults) : [];
   if (!tree.length) return null;
   return (
@@ -332,8 +332,8 @@ function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | 
       <p className="mb-2 text-xs text-muted-foreground">
         {isEmployeeTask
           ? tx(
-              "按发起咨询的数字员工协调器运行分组，展示每轮顾问回答及请求校验（advice check）。",
-              "Each round of the advisor and each check of the Employee Coordinator's request (advice check), under the Employee Coordinator run that asked.",
+              "按发起咨询的 Bot 协调器运行分组，展示每轮顾问回答及请求校验（advice check）。",
+              "Each round of the advisor and each check of the Bot Coordinator's request (advice check), under the Bot Coordinator run that asked.",
             )
           : tx(
               "按发起咨询的规划者运行分组，展示每轮顾问回答及请求校验（advice check）。",
@@ -347,7 +347,7 @@ function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | 
               : (
                 <p className="text-xs text-muted-foreground">
                   {isEmployeeTask
-                    ? tx("由未列出的数字员工协调器运行发起", "Started by an Employee Coordinator run that is not listed")
+                    ? tx("由未列出的 Bot 协调器运行发起", "Started by a Bot Coordinator run that is not listed")
                     : tx("由未列出的规划者运行发起", "Started by a Planner run that is not listed")}
                 </p>
               )}
@@ -355,10 +355,10 @@ function ConsultRuns({ task, records }: { task: TaskDetail; records: TaskRuns | 
               aria-label={
                 parent
                   ? isEmployeeTask
-                    ? tx(`数字员工协调器运行 ${parent.id} 发起的子运行`, `Runs the Employee Coordinator run ${parent.id} started`)
+                    ? tx(`Bot 协调器运行 ${parent.id} 发起的子运行`, `Runs the Bot Coordinator run ${parent.id} started`)
                     : tx(`规划者运行 ${parent.id} 发起的子运行`, `Runs the Planner run ${parent.id} started`)
                   : isEmployeeTask
-                    ? tx("未关联数字员工协调器运行的子运行", "Runs without a listed Employee Coordinator run")
+                    ? tx("未关联 Bot 协调器运行的子运行", "Runs without a listed Bot Coordinator run")
                     : tx("未关联规划者运行的子运行", "Runs without a listed Planner run")
               }
               className="ml-1.5 space-y-1.5 border-l border-border pl-3"
@@ -381,7 +381,7 @@ function ExplorerRuns({ task, records }: { task: TaskDetail; records: TaskRuns |
   const { tx } = useLocale();
   const explorers = records?.explorers ?? [];
   if (!explorers.length) return null;
-  const coordinatorLabel = task.coordinator_mode === "employee" ? tx("数字员工协调器", "Employee Coordinator") : "Planner";
+  const coordinatorLabel = task.coordinator_mode === "employee" ? tx("Bot 协调器", "Bot Coordinator") : "Planner";
   const parents = [...records!.planner, ...records!.worker, ...records!.reviewer, ...(records!.consults ?? []).map((run) => run.record)];
   const parentIds = [...new Set(explorers.map((run) => run.parentId))];
   return <section aria-labelledby="task-explorer-runs-title">

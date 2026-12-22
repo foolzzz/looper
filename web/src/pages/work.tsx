@@ -1581,7 +1581,7 @@ function WorkPageContent({
   const profileSnapshot = loadTaskProfile && profileState?.taskId === taskId ? profileState.snapshot : null;
   const rereadTaskProfile = useCallback(async () => {
     const view = await getTaskManagerProfile(taskId);
-    if (!view) throw new Error(tx("数字员工模型读取失败", "Failed to load execution model"));
+    if (!view) throw new Error(tx("Bot 模型读取失败", "Failed to load execution model"));
     const next = profileSnapshotFrom(view);
     if (pageLive.current && selectionRef.current === taskId) {
       setProfileState({ taskId, snapshot: next });
@@ -1917,11 +1917,11 @@ function WorkPageContent({
                   )}
                   {activeManagerId === "manager" ? (
                     <Badge variant="secondary" data-work-manager-role="secretary" className="h-5 shrink-0 px-1.5 text-[10px]">
-                      {tx("前台", "Front-Desk")}
+                      {tx("协调者", "Coordinator")}
                     </Badge>
                   ) : (
                     <Badge variant="outline" data-work-manager-role="backoffice" className="h-5 shrink-0 px-1.5 text-[10px]">
-                      {tx("后台", "Back-Office")}
+                      {tx("Bot", "Bot")}
                     </Badge>
                   )}
                   {activeManagerId !== "manager" && (
@@ -1934,7 +1934,7 @@ function WorkPageContent({
                       className="h-7 shrink-0 gap-1 px-2 text-xs pointer-coarse:h-11"
                     >
                       <ArrowLeft className="h-3 w-3" aria-hidden="true" />
-                      <span>{tx("返回前台秘书", "Back to Secretary")}</span>
+                      <span>{tx("返回秘书", "Back to Secretary")}</span>
                     </Button>
                   )}
                   {currentSessionMeta && (
@@ -2280,7 +2280,7 @@ function WorkPageContent({
                       <a
                         className={cn(LINK, "inline-flex shrink-0 items-center gap-1 pointer-coarse:min-h-11")}
                         data-work-trace-link=""
-                        title={tx("查看数字员工运行树与执行轨迹", "Inspect employee run tree & Agent Traces")}
+                        title={tx("查看 Bot 运行树与执行轨迹", "Inspect Bot run tree & Agent Traces")}
                         href={`#tasks/${encodeURIComponent(taskId)}?tab=run-tree`}
                         data-work-nav-self=""
                         onClick={(event) => {

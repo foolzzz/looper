@@ -166,7 +166,7 @@ function AgentTask({ taskId, name, project }: { taskId: string; name: string; pr
 }
 
 const ROLE_LABEL: Record<AgentProcess["role"], [string, string]> = {
-  manager: ["数字员工", "Manager"],
+  manager: ["Bot", "Bot"],
   planner: ["规划器", "Planner"],
   worker: ["执行器", "Worker"],
   reviewer: ["评审器", "Reviewer"],
@@ -256,7 +256,7 @@ function Agents({ overview }: { overview: Overview }) {
   // A Manager without a row is named below: busy before its turn's run starts (its runtime starting, a session
   // switch) or idle between turns; a stopped one (or one suspended while idle) is left out, as before.
   const listed = new Set(processes.map((p) => p.agent_id));
-  const defaultManagerName = tx("数字员工", "Manager");
+  const defaultManagerName = tx("秘书", "Secretary");
   const resting = (agents.managers ?? (agents.manager ? [{ ...agents.manager, name: defaultManagerName }] : []))
     .filter((m) => !listed.has(m.agent_id));
   const restLine = (["busy", "idle"] as const).map((state) => {
@@ -362,7 +362,7 @@ const SKIPPED: { key: keyof OverviewSchedules["skipped_today"]; zh: string; en: 
   { key: "skipped_overlap", zh: "上一轮仍在运行", en: "previous run still going" },
   { key: "skipped_missed", zh: "已错过触发", en: "missed" },
   { key: "skipped_budget", zh: "达到每日预算", en: "daily budget" },
-  { key: "skipped_busy", zh: "数字员工忙碌", en: "Manager busy" },
+  { key: "skipped_busy", zh: "Bot 忙碌", en: "Bot busy" },
 ];
 
 const RUN_STATUS_ZH: Record<ScheduleRunStatus, string> = {
@@ -381,7 +381,7 @@ const RUN_STATUS_ZH: Record<ScheduleRunStatus, string> = {
   skipped_gate: "已跳过：无新内容",
   gate_failed: "门禁失败",
   skipped_budget: "已跳过：每日预算",
-  skipped_busy: "已跳过：数字员工忙碌",
+  skipped_busy: "已跳过：Bot 忙碌",
 };
 
 function LocalizedRunStatusBadge({ status }: { status: ScheduleRunStatus }) {
@@ -810,7 +810,7 @@ function ManagerMetricsSection() {
 
   return (
     <Section
-      title={tx("数字员工", "Manager")}
+      title={tx("Bot", "Bot")}
       meta={metrics?.enabled === false ? undefined : (
         <span role="group" aria-label={tx("指标时间窗口", "Metrics window")} className="inline-flex gap-1">
           {METRIC_WINDOWS.map((w) => (
@@ -826,8 +826,8 @@ function ManagerMetricsSection() {
       {error && (
         <p role="alert" className={cn("text-xs text-destructive", metrics && "mb-3")}>
           {tx(
-            `无法加载数字员工指标（${error}）${metrics ? "；以下为上次读取的数据。" : "。"}`,
-            `Cannot load the Manager's metrics (${error})${metrics ? "; these are the last numbers read." : "."}`,
+            `无法加载 Bot 指标（${error}）${metrics ? "；以下为上次读取的数据。" : "。"}`,
+            `Cannot load Bot metrics (${error})${metrics ? "; these are the last numbers read." : "."}`,
           )}
         </p>
       )}
@@ -839,11 +839,11 @@ function ManagerMetricsSection() {
             {locale === "zh" ? (
               <>
                 体验指标已关闭。在{" "}
-                <a href="#settings/chat" className={cn("text-primary", linkClass)}>设置 → 对话</a> 中开启“记录数字员工体验指标”即可开始统计。
+                <a href="#settings/chat" className={cn("text-primary", linkClass)}>设置 → 对话</a> 中开启“记录 Bot 体验指标”即可开始统计。
               </>
             ) : (
               <>
-                Metrics are off. Turn on “Record manager metrics” in{" "}
+                Metrics are off. Turn on “Record Bot experience metrics” in{" "}
                 <a href="#settings/chat" className={cn("text-primary", linkClass)}>Settings → Chat</a> to start recording.
               </>
             )}

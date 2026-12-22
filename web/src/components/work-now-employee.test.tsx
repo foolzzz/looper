@@ -69,7 +69,7 @@ describe("WorkNow employee mode UX", () => {
     ];
     const copy = nowCopy(task, [], workers);
     expect(copy.state).not.toContain("pending");
-    expect(copy.state).toContain("数字员工协作中");
+    expect(copy.state).toContain("Bot 协调中");
     expect(copy.state).toContain("1 位运行中");
     expect(copy.state).toContain("2 位失败");
   });
@@ -133,7 +133,7 @@ describe("WorkNow employee mode UX", () => {
       makeWorker({ dispatch_id: "lw-2", seat_key: "rev_2", state: "failed", last_outcome: "failed", last_summary: "401" }),
     ];
     const copyEn = nowCopy(empTask, [], empWorkers, "en");
-    expect(copyEn.state).toBe("Digital employees collaborating: 1 running · 1 failed");
+    expect(copyEn.state).toBe("Bot coordinating: 1 running · 1 failed");
     expect(copyEn.conclusion).toBe("@rev_2: 401");
   });
 

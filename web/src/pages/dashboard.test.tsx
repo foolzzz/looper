@@ -202,7 +202,7 @@ describe("Dashboard waiting gates", () => {
     expect(container.querySelector('nav[aria-label="Tasks by group"]')).not.toBeNull();
   });
 
-  const metricsSection = () => container.querySelector('section[aria-label="Manager"]')!;
+  const metricsSection = () => container.querySelector('section[aria-label="Bot"]')!;
   /** The browser-local date `back` days before now, as the group names days. */
   const day = (back: number) => {
     const now = new Date();
@@ -852,9 +852,9 @@ describe("Dashboard waiting gates", () => {
       "已连续重启 2 次。",
       "待你处理", "进行中", "就绪", "需关注", "已完成", "已取消",
       "运行中的智能体", "3 个运行中 · 1 个等待中",
-      "数字员工", "规划器", "执行器", "评审器", "等待中", "空闲：巡检助手",
+      "Bot", "规划器", "执行器", "评审器", "等待中", "空闲：巡检助手",
       "按项目运行负载", "另有 2 个空闲项目",
-      "定时任务", "已启用 2 / 3", "即将执行", "异常任务", "今日跳过", "连续失败 2 次", "已超时", "无新内容", "上一轮仍在运行", "数字员工忙碌",
+      "定时任务", "已启用 2 / 3", "即将执行", "异常任务", "今日跳过", "连续失败 2 次", "已超时", "无新内容", "上一轮仍在运行", "Bot 忙碌",
       "今日花费", "按量计费", "订阅折算", "未计价运行：1 次",
       "打开讨论", "发送",
     ]) {

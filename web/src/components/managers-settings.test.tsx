@@ -391,7 +391,7 @@ describe("Managers settings", () => {
 
     const panel = container.querySelector("[data-manager-consolidation]")!;
     expect(panel).not.toBeNull();
-    expect(panel.textContent).toContain("归并至唯一数字员工");
+    expect(panel.textContent).toContain("归并至默认 Bot（秘书）");
 
     const explicitCheckbox = panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(explicitCheckbox.checked).toBe(false);

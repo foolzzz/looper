@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { ChannelChatAdmissions } from "@/components/channel-chat-admissions";
 import { ChannelChatBindings } from "@/components/channel-chat-bindings";
+import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   createChannelBot,
@@ -451,11 +452,11 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
                 onChange={(e) => setRoutingMode(e.target.value as ChannelRoutingMode)}
                 className={SELECT}
               >
-                <option value="legacy_bot">Legacy bot (per-chat binding)</option>
-                <option value="global_router">Global router (digital employees)</option>
+                <option value="legacy_bot">Legacy connector (per-chat binding)</option>
+                <option value="global_router">Global router (Bots)</option>
               </select>
               <p className="text-[10px] text-muted-foreground">
-                Global router dispatches unbound chats dynamically across eligible digital employees.
+                Global router dispatches unbound chats dynamically across eligible Bots.
               </p>
             </div>
             <div className="space-y-1">
@@ -482,16 +483,16 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
                 onChange={(e) => setReplyAttribution(e.target.value as ReplyAttribution)}
                 className={SELECT}
               >
-                <option value="prefix">Prefix with 【Manager Name】</option>
+                <option value="prefix">Prefix with 【Bot Name】</option>
                 <option value="explicit_only">Explicit #alias / /as only</option>
                 <option value="hidden">Hidden (unified single-bot feel)</option>
               </select>
               <p className="text-[10px] text-muted-foreground">
-                Controls whether multi-manager replies prepend the responding Manager&apos;s name. Applies immediately.
+                Controls whether multi-Bot replies prepend the responding Bot&apos;s name. Applies immediately.
               </p>
             </div>
             <div className="space-y-1">
-              <label htmlFor={`${id}-handoff-turns`} className={LABEL}>Cross-Manager handoff turns</label>
+              <label htmlFor={`${id}-handoff-turns`} className={LABEL}>Cross-Bot handoff turns</label>
               <select
                 id={`${id}-handoff-turns`}
                 value={handoffContextTurns}
@@ -505,7 +506,7 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
                 <option value={4}>4 turns</option>
               </select>
               <p className="text-[10px] text-muted-foreground">
-                Bounded same-trust-boundary turns passed when routing switches Managers in the same chat.
+                Bounded same-trust-boundary turns passed when routing switches Bots in the same chat.
               </p>
             </div>
           </div>
@@ -903,7 +904,7 @@ function AddBotForm({
   return (
     <div className="rounded-lg border border-border bg-card overflow-hidden">
       <div className="px-5 py-4 border-b border-border">
-        <h3 className="text-sm font-semibold">Add a {noun} bot</h3>
+        <h3 className="text-sm font-semibold">Add a {noun} connector</h3>
       </div>
       <div className="px-5 py-4 space-y-4">
         {managersError && (
@@ -914,7 +915,7 @@ function AddBotForm({
         )}
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-1">
-            <label htmlFor={`${id}-manager`} className={LABEL}>Manager</label>
+            <label htmlFor={`${id}-manager`} className={LABEL}>Bot</label>
             <select
               id={`${id}-manager`}
               value={managerId}
@@ -922,7 +923,7 @@ function AddBotForm({
               className={cn(SELECT, "h-11")}
             >
               {managers.map((m) => (
-                <option key={m.id} value={m.id}>{`${m.name}${m.enabled ? "" : " (off)"}`}</option>
+                <option key={m.id} value={m.id}>{`${formatEmployeeDisplayName(m, "en")}${m.enabled ? "" : " (off)"}`}</option>
               ))}
             </select>
           </div>
@@ -932,7 +933,7 @@ function AddBotForm({
               id={`${id}-name`}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder={`${noun} · ${manager?.name ?? "Manager"}`}
+              placeholder={`${noun} · ${manager ? formatEmployeeDisplayName(manager, "en") : "Bot"}`}
               className="h-11"
             />
           </div>
@@ -978,7 +979,7 @@ function AddBotForm({
         {allowlist && <AllowlistEditor allowlist={allowlist} ids={ids} setIds={setIds} problems={problems} />}
 
         <div className="flex items-center gap-3">
-          <Switch checked={enabled} onChange={setEnabled} label={`Enable the new ${noun} bot`} />
+          <Switch checked={enabled} onChange={setEnabled} label={`Enable the new ${noun} connector`} />
           <span className="text-xs text-muted-foreground">Enabled (starts after the server restarts)</span>
         </div>
 
@@ -1064,7 +1065,7 @@ export function ChannelsSection() {
               ) : (
                 <Button type="button" variant="outline" size="sm" className="min-h-11" onClick={() => setAdding(type)}>
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  Add a {noun} bot
+                  Add a {noun} connector
                 </Button>
               )}
             </div>

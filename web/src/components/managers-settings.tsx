@@ -1037,11 +1037,11 @@ export function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
   return (
     <Card data-manager-consolidation="">
       <CardHeader className="pb-2">
-        <CardTitle className="text-sm font-semibold">归并至唯一数字员工</CardTitle>
+        <CardTitle className="text-sm font-semibold">归并至默认 Bot（秘书）</CardTitle>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
         <p className="text-xs text-muted-foreground">
-          将现有场景 Manager 的职责 Prompt、任务模板、路由规则、群聊绑定、触发器与活跃工作账本平滑收拢至主数字员工，并将原实例设为停用（不删除任何历史对话与任务）。
+          将现有领域 Bot 的职责 Prompt、任务模板、路由规则、群聊绑定、触发器与活跃工作账本平滑收拢至默认 Bot，并将原实例设为停用（不删除任何历史对话与任务）。
         </p>
         <div className="flex flex-wrap items-center gap-3">
           <label htmlFor={`${id}-include-explicit`} className="flex min-h-8 items-center gap-2 text-xs">
@@ -1161,7 +1161,7 @@ export function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
 
             {result.rename_default && (
               <p className="text-muted-foreground">
-                主数字员工名称：{result.rename_default.from || "（空）"} → {result.rename_default.to}
+                默认 Bot 名称：{result.rename_default.from || "（空）"} → {result.rename_default.to}
                 {!result.rename_default.will_rename && result.rename_default.skipped_reason
                   ? `（已跳过：${result.rename_default.skipped_reason}）`
                   : ""}

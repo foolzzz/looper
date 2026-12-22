@@ -241,7 +241,7 @@ describe("Work page shell", () => {
       const nav = host.querySelector("nav");
       expect(nav).not.toBeNull();
       const labels = [...nav!.querySelectorAll("button")].map(b => b.textContent ?? "");
-      expect(labels).toEqual(["Work 工作台", "数字员工"]);
+      expect(labels).toEqual(["Work 工作台", "Bots"]);
       expect(labels).not.toContain("Chat");
       expect(labels.some(label => label.includes("Needs you"))).toBe(false);
     };
@@ -450,7 +450,7 @@ describe("Work page shell", () => {
       modelCard.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
     });
     expect(window.localStorage.getItem("looper.work.section.detail-model")).toBe("true");
-    const section = host.querySelector('[aria-label="数字员工模型"]');
+    const section = host.querySelector('[aria-label="Bot 模型"]');
     expect(section).not.toBeNull();
     expect(section?.textContent).toContain("claude-opus");
 
@@ -459,7 +459,7 @@ describe("Work page shell", () => {
     act(() => root.unmount());
     root = createRoot(host);
     await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
-    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Bot 模型"]')).toBeNull();
     expect(host.textContent).not.toContain("boom");
   });
 
@@ -840,19 +840,19 @@ describe("Work page shell", () => {
     await render(<App />);
 
     const header = host.querySelector('header[aria-label="当前任务"]')!;
-    expect(header.querySelector("h1")?.textContent).toBe("前台秘书");
-    expect(header.querySelector('[data-work-manager-role="secretary"]')?.textContent).toBe("前台");
+    expect(header.querySelector("h1")?.textContent).toBe("秘书");
+    expect(header.querySelector('[data-work-manager-role="secretary"]')?.textContent).toBe("协调者");
     expect(header.querySelector("[data-return-to-secretary]")).toBeNull();
 
     const switcher = header.querySelector<HTMLSelectElement>("[data-work-manager-switcher]")!;
     expect(switcher).not.toBeNull();
     expect(switcher.value).toBe("manager");
     expect([...switcher.options].map((o) => [o.value, o.textContent])).toEqual([
-      ["manager", "前台秘书"],
+      ["manager", "秘书"],
       ["manager-ops", "运维专家"],
     ]);
 
-    // Switch to back-office Digital Employee via header switcher
+    // Switch to peer Bot via header switcher
     await act(async () => {
       switcher.value = "manager-ops";
       switcher.dispatchEvent(new Event("change", { bubbles: true }));
@@ -862,13 +862,13 @@ describe("Work page shell", () => {
     expect(window.location.hash).toBe("#work/manager/manager-ops");
     const opsHeader = host.querySelector('header[aria-label="当前任务"]')!;
     expect(opsHeader.querySelector("h1")?.textContent).toBe("运维专家");
-    expect(opsHeader.querySelector('[data-work-manager-role="backoffice"]')?.textContent).toBe("后台");
+    expect(opsHeader.querySelector('[data-work-manager-role="backoffice"]')?.textContent).toBe("Bot");
     expect(opsHeader.querySelector('button[aria-label="归档会话"]')).toBeNull();
 
-    // 1-click return to Front-Desk Secretary
+    // 1-click return to default Secretary Bot
     const returnBtn = opsHeader.querySelector<HTMLButtonElement>("[data-return-to-secretary]")!;
     expect(returnBtn).not.toBeNull();
-    expect(returnBtn.textContent).toContain("返回前台秘书");
+    expect(returnBtn.textContent).toContain("返回秘书");
     await act(async () => { returnBtn.click(); });
     await settle();
 

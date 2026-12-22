@@ -4,7 +4,6 @@ import {
   Bot,
   CalendarClock,
   ClipboardList,
-  Cpu,
   FolderInput,
   KeyRound,
   Languages,
@@ -20,7 +19,6 @@ import {
   Search,
   ShieldAlert,
   Sliders,
-  Sparkles,
   Sun,
 } from "lucide-react";
 import type { Page } from "@/components/sidebar";
@@ -32,6 +30,7 @@ import {
   type ManagerRosterItem,
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
+import { formatEmployeeDisplayName } from "@/components/digital-employee-roster-pane";
 import {
   clearPoolCooldown,
   fetchProviderPoolAccounts,
@@ -42,23 +41,18 @@ import {
   listPlaybooks,
   type DigitalEmployeePlaybook,
 } from "@/lib/api-digital-employees";
-import {
-  listSpecialists,
-  type WorkerSpecialist,
-} from "@/lib/specialists-api";
 import { dispatchOpenImportSession } from "@/lib/api-session-import";
 import { applyLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
-import { taskTitle, tasksSelect, workManagerSub, workSpecialistSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
+import { taskTitle, tasksSelect, workManagerSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 type PaletteGroupId =
   | "gates"
   | "actions"
   | "agents"
-  | "specialists"
   | "sessions"
   | "pool"
   | "playbooks"
@@ -94,7 +88,6 @@ export interface CommandPaletteSessionEntry {
 
 interface CommandPaletteIndexCache {
   managers: ManagerRosterItem[];
-  specialists: WorkerSpecialist[];
   sessions: CommandPaletteSessionEntry[];
   poolAccounts: ProviderPoolAccount[];
   playbooks: DigitalEmployeePlaybook[];
@@ -104,7 +97,6 @@ interface CommandPaletteIndexCache {
 
 const paletteIndexCache: CommandPaletteIndexCache = {
   managers: [],
-  specialists: [],
   sessions: [],
   poolAccounts: [],
   playbooks: [],
@@ -114,7 +106,6 @@ const paletteIndexCache: CommandPaletteIndexCache = {
 
 export function clearCommandPaletteCache(): void {
   paletteIndexCache.managers = [];
-  paletteIndexCache.specialists = [];
   paletteIndexCache.sessions = [];
   paletteIndexCache.poolAccounts = [];
   paletteIndexCache.playbooks = [];
@@ -126,7 +117,6 @@ export function warmCommandPaletteCache(
   partial: Partial<Omit<CommandPaletteIndexCache, "hasData">>,
 ): void {
   if (partial.managers !== undefined) paletteIndexCache.managers = partial.managers;
-  if (partial.specialists !== undefined) paletteIndexCache.specialists = partial.specialists;
   if (partial.sessions !== undefined) paletteIndexCache.sessions = partial.sessions;
   if (partial.poolAccounts !== undefined) paletteIndexCache.poolAccounts = partial.poolAccounts;
   if (partial.playbooks !== undefined) paletteIndexCache.playbooks = partial.playbooks;
@@ -271,7 +261,6 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const [managers, setManagers] = useState<ManagerRosterItem[]>(() => paletteIndexCache.managers);
-  const [specialists, setSpecialists] = useState<WorkerSpecialist[]>(() => paletteIndexCache.specialists);
   const [sessions, setSessions] = useState<CommandPaletteSessionEntry[]>(() => paletteIndexCache.sessions);
   const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>(() => paletteIndexCache.poolAccounts);
   const [playbooks, setPlaybooks] = useState<DigitalEmployeePlaybook[]>(() => paletteIndexCache.playbooks);
@@ -293,7 +282,6 @@ export function CommandPalette({
 
     if (paletteIndexCache.hasData) {
       setManagers(paletteIndexCache.managers);
-      setSpecialists(paletteIndexCache.specialists);
       setSessions(paletteIndexCache.sessions);
       setPoolAccounts(paletteIndexCache.poolAccounts);
       setPlaybooks(paletteIndexCache.playbooks);
@@ -372,18 +360,7 @@ export function CommandPalette({
           }
         });
 
-      const specialistsTask = listSpecialists({ scope: "all", status: "active" }, ctrl.signal)
-        .then((res) => {
-          if (!live || ctrl.signal.aborted) return;
-          const next = Array.isArray(res?.specialists) ? res.specialists : [];
-          paletteIndexCache.specialists = next;
-          setSpecialists(next);
-        })
-        .catch(() => {
-          // Graceful degradation when specialists endpoint is unavailable.
-        });
-
-      void Promise.all([rosterTask, poolTask, playbooksTask, specialistsTask]).then(() => {
+      void Promise.all([rosterTask, poolTask, playbooksTask]).then(() => {
         if (!live || ctrl.signal.aborted) return;
         paletteIndexCache.hasData = true;
         paletteIndexCache.fetchedAt = Date.now();
@@ -428,14 +405,13 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [];
-    const roster = managers.length > 0 ? managers : [{ id: "manager", name: tx("管家", "Manager"), enabled: true }];
+    const roster = managers.length > 0 ? managers : [{ id: "manager", name: tx("秘书", "Secretary"), enabled: true }];
     const groupGates = tx("待审批关卡", "Waiting Gates");
     const groupActions = tx("快捷动作", "Quick Actions");
-    const groupAgents = tx("智能体", "Agents");
-    const groupSpecialists = tx("常驻专岗", "Specialists");
+    const groupAgents = tx("Bots", "Bots");
     const groupSessions = tx("最近会话", "Recent sessions");
     const groupPool = tx("多账号配额池", "Account Pool");
-    const groupPlaybooks = tx("数字员工 Playbook", "Playbooks");
+    const groupPlaybooks = tx("Bot Playbook", "Bot Playbooks");
     const groupTasks = tx("任务", "Tasks");
     const groupNav = tx("导航与设置", "Navigation & settings");
     const groupTheme = tx("外观主题", "Appearance");
@@ -543,15 +519,16 @@ export function CommandPalette({
     );
 
     for (const agent of roster) {
+      const displayName = formatEmployeeDisplayName({ id: agent.id, name: agent.name }, locale);
       out.push({
         id: `agent:${agent.id}`,
         groupId: "agents",
         group: groupAgents,
-        title: agent.name,
+        title: displayName,
         subtitle: agent.id === "manager"
-          ? tx("默认数字员工 · 打开当前会话", "Default agent · Open current session")
+          ? tx("默认协调者 · 打开当前会话", "Default Coordinator · Open current session")
           : tx(`${agent.id} · 打开当前会话`, `${agent.id} · Open current session`),
-        keywords: `${agent.name} ${agent.id} agent manager 管家 智能体`,
+        keywords: `${displayName} ${agent.name} ${agent.id} bot agent manager secretary 秘书 协调者 管家 智能体`,
         icon: Bot,
         run: () => onNavigateWork(workManagerSub(agent.id)),
       });
@@ -559,9 +536,9 @@ export function CommandPalette({
         id: `agent-new:${agent.id}`,
         groupId: "agents",
         group: groupAgents,
-        title: tx(`与「${agent.name}」新建会话`, `New session with ${agent.name}`),
+        title: tx(`与「${displayName}」新建会话`, `New session with ${displayName}`),
         subtitle: tx("创建全新对话并立即输入", "Start a fresh conversation"),
-        keywords: `new session 新建会话 ${agent.name} ${agent.id}`,
+        keywords: `new session 新建会话 ${displayName} ${agent.name} ${agent.id}`,
         icon: Plus,
         run: async () => {
           const sid = await createNewAgentSession(agent.id);
@@ -570,33 +547,18 @@ export function CommandPalette({
       });
     }
 
-    for (const spec of specialists) {
-      const scopeBadge = spec.scope === "global" ? tx("全局", "Global") : tx("项目", "Project");
-      out.push({
-        id: `specialist:${spec.id}`,
-        groupId: "specialists",
-        group: groupSpecialists,
-        title: spec.display_name || spec.slug,
-        subtitle: `@${spec.slug}${spec.owned_paths.length > 0 ? ` · ${spec.owned_paths.slice(0, 2).join(", ")}` : ""}`,
-        badge: scopeBadge,
-        badgeTone: "default",
-        keywords: `${spec.display_name} ${spec.slug} ${spec.role_key} ${spec.scope} ${spec.owned_paths.join(" ")} specialist 常驻专岗 专岗 直聊`,
-        icon: Cpu,
-        run: () => onNavigateWork(workSpecialistSub(spec.id, spec.project_id ?? undefined)),
-      });
-    }
-
     for (const entry of sessions) {
+      const mgrDisplay = formatEmployeeDisplayName({ id: entry.managerId, name: entry.managerName }, locale);
       out.push({
         id: `session:${entry.managerId}:${entry.session.sessionId}`,
         groupId: "sessions",
         group: groupSessions,
         title: entry.session.title,
-        subtitle: `${entry.managerName} · ${channelBadgeLabel(entry.session.channel, locale)} · ${tx(
+        subtitle: `${mgrDisplay} · ${channelBadgeLabel(entry.session.channel, locale)} · ${tx(
           `${entry.session.messageCount} 条`,
           `${entry.session.messageCount} ${entry.session.messageCount === 1 ? "msg" : "msgs"}`,
         )}`,
-        keywords: `${entry.session.title} ${entry.session.preview} ${entry.managerName} ${entry.session.sessionId} ${entry.session.channel}`,
+        keywords: `${entry.session.title} ${entry.session.preview} ${mgrDisplay} ${entry.managerName} ${entry.session.sessionId} ${entry.session.channel}`,
         icon: MessageSquare,
         run: () => onNavigateWork(workManagerSub(entry.managerId, entry.session.sessionId)),
       });
@@ -689,9 +651,9 @@ export function CommandPalette({
       },
       {
         page: "employee",
-        label: tx("数字员工", "Digital Employee"),
-        icon: Sparkles,
-        kw: "digital employee 数字员工 playbook watch triage studio 盯防 职责手册 分诊",
+        label: tx("Bots", "Bots"),
+        icon: Bot,
+        kw: "bots bot digital employee 数字员工 playbook watch triage studio 盯防 职责手册 分诊",
       },
       {
         page: "dashboard",
@@ -756,11 +718,10 @@ export function CommandPalette({
 
     const q = query.trim().toLowerCase();
     if (!q) {
-      const dynamicCounts: Record<"sessions" | "pool" | "playbooks" | "specialists", number> = {
+      const dynamicCounts: Record<"sessions" | "pool" | "playbooks", number> = {
         sessions: 0,
         pool: 0,
         playbooks: 0,
-        specialists: 0,
       };
       const preview: PaletteItem[] = [];
       for (const item of out) {
@@ -768,7 +729,6 @@ export function CommandPalette({
           item.groupId === "sessions"
           || item.groupId === "pool"
           || item.groupId === "playbooks"
-          || item.groupId === "specialists"
         ) {
           if (dynamicCounts[item.groupId] >= EMPTY_QUERY_DYNAMIC_GROUP_CAP) continue;
           dynamicCounts[item.groupId] += 1;
@@ -788,7 +748,6 @@ export function CommandPalette({
   }, [
     waitingGatesCount,
     managers,
-    specialists,
     sessions,
     poolAccounts,
     playbooks,

@@ -42,15 +42,16 @@ afterEach(() => {
 });
 
 describe("WorkAgentSessions", () => {
-  it("normalizes generic default labels to 前台秘书 while preserving explicit custom names", () => {
-    expect(digitalEmployeeDisplayName(undefined)).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("管家")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("Manager")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("Manager (管家)")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("Manager(管家)")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("数字员工")).toBe("前台秘书");
-    expect(digitalEmployeeDisplayName("Digital Employee")).toBe("前台秘书");
+  it("normalizes generic default labels to 秘书 while preserving explicit custom names", () => {
+    expect(digitalEmployeeDisplayName(undefined)).toBe("秘书");
+    expect(digitalEmployeeDisplayName("")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("管家")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("Manager")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("Manager (管家)")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("Manager(管家)")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("数字员工")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("Digital Employee")).toBe("秘书");
+    expect(digitalEmployeeDisplayName("前台秘书")).toBe("秘书");
     expect(digitalEmployeeDisplayName("研发搭档")).toBe("研发搭档");
     expect(digitalEmployeeDisplayName("小秘")).toBe("小秘");
   });
@@ -171,7 +172,7 @@ describe("WorkAgentSessions", () => {
 
     const backOffice = host.querySelector("[data-work-backoffice-employees]")!;
     expect(backOffice).not.toBeNull();
-    expect(backOffice.textContent).toContain("后台数字员工");
+    expect(backOffice.textContent).toContain("Bots");
     expect(backOffice.textContent).toContain("运维助手");
 
     // Active Lark session is visible in the main list; archived session is tucked into collapsed drawer.
@@ -215,7 +216,7 @@ describe("WorkAgentSessions", () => {
     expect(onSelectSession).toHaveBeenCalledWith("manager", "lark:oc_unified_1");
   });
 
-  it("shows 前台秘书 primary link when no sessions exist yet", async () => {
+  it("shows 秘书 primary link when no sessions exist yet", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: {} })));
     await act(async () => {
       root.render(
@@ -229,7 +230,7 @@ describe("WorkAgentSessions", () => {
     await settle();
     const link = host.querySelector<HTMLAnchorElement>('a[href="#work/manager"]')!;
     expect(link).not.toBeNull();
-    expect(link.textContent?.trim()).toBe("前台秘书");
+    expect(link.textContent?.trim()).toBe("秘书");
     expect(host.querySelector("[data-work-backoffice-employees]")).toBeNull();
   });
 

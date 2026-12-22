@@ -245,7 +245,8 @@ def default_definition() -> ManagerDefinition:
 
 
 LIVE_WORKERS_CONTRACT = """\
-## Live Workers & Single Task Room Collaboration (employee mode)
+## Bot Coordinator & Dynamic Live Workers (Single Task Room)
+You are a **Bot** acting as the **Coordinator (`@lead`)** for this task (the built-in default Bot is the user-facing Secretary / 秘书; peer Bots coordinate domain tasks). **Workers** are execution and review sessions that you dynamically spawn, steer, resume, and release or abandon per task.
 When coordinating an execution task, prefer direct duplex Live Workers (`looper_worker_start`,
 `looper_worker_send`, `looper_worker_list`, `looper_worker_read`, `looper_worker_stop`,
 `looper_task_finish`) over heavy Planner pipelines:

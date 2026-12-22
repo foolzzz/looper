@@ -17,15 +17,12 @@ import {
   ScrollText,
   Send,
   ShieldCheck,
-  Sparkles,
   Terminal,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
-import { createPortal } from "react-dom";
 import { ConsensusStatusBadge } from "@/components/consensus-badge";
-import { PromoteSpecialistModal } from "@/components/promote-specialist-modal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -611,7 +608,7 @@ export interface LiveWorkerPanelProps {
 export function LiveWorkerPanel({
   taskId,
   worker,
-  projectId,
+  projectId: _projectId,
   consensus,
   reviewEnabled,
   globalReviewEnabled,
@@ -619,7 +616,7 @@ export function LiveWorkerPanel({
   onBack,
   onWorkerUpdated,
   onWorkersChanged,
-  onPromoted,
+  onPromoted: _onPromoted,
   hub = realtimeHub,
   className,
 }: LiveWorkerPanelProps) {
@@ -641,7 +638,6 @@ export function LiveWorkerPanel({
   const [draft, setDraft] = useState("");
   const [sendingMode, setSendingMode] = useState<"steer" | "interrupt" | null>(null);
   const [releasing, setReleasing] = useState(false);
-  const [promoteOpen, setPromoteOpen] = useState(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1100,19 +1096,6 @@ export function LiveWorkerPanel({
               <ScrollText className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span>{tx("执行轨迹", "Trace")}</span>
             </a>
-            <button
-              type="button"
-              data-live-worker-promote=""
-              onClick={() => setPromoteOpen(true)}
-              title={tx("将此席位沉淀为常驻专岗", "Promote this seat to a Resident Specialist")}
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/18 pointer-coarse:h-11",
-                FOCUS,
-              )}
-            >
-              <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{tx("沉淀为常驻专岗", "Promote to Specialist")}</span>
-            </button>
             <button
               type="button"
               onClick={() => void fetchSnapshot(undefined, true)}
@@ -1667,23 +1650,6 @@ export function LiveWorkerPanel({
           </div>
         </div>
       </footer>
-      {promoteOpen && createPortal(
-        <PromoteSpecialistModal
-          worker={detail}
-          projectId={projectId ?? detail.project_id ?? null}
-          onClose={() => setPromoteOpen(false)}
-          onPromoted={(specialist) => {
-            setStatusNotice(
-              tx(
-                `已沉淀为常驻专岗：${specialist.display_name} (@${specialist.slug})`,
-                `Promoted to Resident Specialist: ${specialist.display_name} (@${specialist.slug})`,
-              ),
-            );
-            onPromoted?.(specialist);
-          }}
-        />,
-        document.body,
-      )}
     </section>
   );
 }

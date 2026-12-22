@@ -7,7 +7,6 @@ import {
   MessageSquare,
   Shield,
   Sliders,
-  Sparkles,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
@@ -45,7 +44,7 @@ export function isWorkFamilyPage(page: Page): boolean {
 
 const NAV_ITEMS: { page: Page; icon: React.ElementType }[] = [
   { page: "work", icon: Layers },
-  { page: "employee", icon: Sparkles },
+  { page: "employee", icon: Bot },
 ];
 
 interface SidebarProps {
@@ -184,7 +183,7 @@ export function Sidebar({
   }, []);
 
   const workNavLabel = explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台";
-  const employeeNavLabel = tx("数字员工", "Digital Employee");
+  const employeeNavLabel = tx("Bots", "Bots");
   const cornerBadge = collapsed
     ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
     : undefined;

@@ -243,7 +243,7 @@ export function ProactiveGovernanceCard({
   const parsedHours = Number.isInteger(Number(staleHours)) && Number(staleHours) >= 1 ? Number(staleHours) : 72;
 
   const primaryButtonLabel = tx(
-    `启用数字员工主动治理预设（${formatHour(parsedStart)}–${formatHour(parsedEnd)} 免打扰 · 每日 ≤${parsedCap} 条` +
+    `启用 Bot 主动治理预设（${formatHour(parsedStart)}–${formatHour(parsedEnd)} 免打扰 · 每日 ≤${parsedCap} 条` +
       `${morningBriefEnabled ? " · 工作日晨报" : ""}）`,
     `Apply proactive governance preset (${formatHour(parsedStart)}–${formatHour(parsedEnd)} DND · ≤${parsedCap}/day` +
       `${morningBriefEnabled ? " · Morning brief" : ""})`,
@@ -255,7 +255,7 @@ export function ProactiveGovernanceCard({
         <div className="flex flex-wrap items-center gap-2">
           <ShieldCheck className="h-4 w-4 text-primary" aria-hidden="true" />
           <h2 className="text-base font-semibold">
-            {tx("数字员工主动治理预设", "Digital Employee Proactive Governance Presets")}
+            {tx("Bot 主动治理预设", "Bot Proactive Governance Presets")}
           </h2>
           <Badge variant="outline">{tx("一键原子生效", "Atomic 1-click apply")}</Badge>
         </div>
@@ -318,7 +318,7 @@ export function ProactiveGovernanceCard({
             onChange={(event) => setPreset(event.target.value as ProactivePresetName)}
           >
             <option value="digital_employee_balanced">
-              {tx("数字员工均衡模式（推荐）", "Balanced Digital Employee (recommended)")}
+              {tx("Bot 均衡模式（推荐）", "Balanced Bot (recommended)")}
             </option>
             <option value="quiet_only">
               {tx("仅免打扰与每日限流", "Quiet hours & daily cap only")}

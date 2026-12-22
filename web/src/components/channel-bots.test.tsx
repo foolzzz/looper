@@ -82,7 +82,7 @@ describe("Managers' bots in Settings → Channels", () => {
     expect(titles().slice(0, 3)).toEqual(["Telegram", "Lark (lark-cli)", "Lark (bot token)"]);
     expect(container.textContent).not.toContain("Talks to");
     expect(button("Remove")).toBeUndefined();
-    expect(["Add a Telegram bot", "Add a Lark (lark-cli) bot", "Add a Lark (bot token) bot"].map((t) => !!button(t))).toEqual([true, true, true]);
+    expect(["Add a Telegram connector", "Add a Lark (lark-cli) connector", "Add a Lark (bot token) connector"].map((t) => !!button(t))).toEqual([true, true, true]);
   });
 
   it("puts an added bot after its built-in card with its Manager and a Remove button", async () => {
@@ -95,8 +95,8 @@ describe("Managers' bots in Settings → Channels", () => {
 
   async function fillTelegramForm() {
     await render();
-    await click(button("Add a Telegram bot"));
-    await type(field("Manager"), "manager-review");
+    await click(button("Add a Telegram connector"));
+    await type(field("Bot"), "manager-review");
     await type(field("Bot token"), "123456:SECRET");
     await click(button("Add sender"));
     await type(scope().querySelector('input[placeholder="123456789"]') as HTMLInputElement, "42");
@@ -123,7 +123,7 @@ describe("Managers' bots in Settings → Channels", () => {
     await click(button("Save"));
     expect(container.textContent).toContain("Manager is deleted");
     expect(field("Bot token").value).toBe("");
-    expect(field("Manager").value).toBe("manager-review");
+    expect(field("Bot").value).toBe("manager-review");
     expect(calls.filter((c) => c.url === "/api/v1/channel_configs/list" && c.method === "POST")).toHaveLength(1);
   });
 

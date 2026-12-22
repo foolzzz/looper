@@ -89,7 +89,7 @@ describe("Run tree", () => {
 
     applyLocale("zh");
     const htmlZh = renderToStaticMarkup(<RunTreeContent nodes={[coordNode]} taskId="t-emp" />);
-    expect(htmlZh).toContain("数字员工协调器 · Run 10");
+    expect(htmlZh).toContain("Bot 协调器 · Run 10");
     expect(htmlZh).toContain("轨迹");
     applyLocale("en");
 

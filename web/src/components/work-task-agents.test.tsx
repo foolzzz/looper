@@ -351,7 +351,7 @@ describe("TaskAgentsTree and per-task expandable agents", () => {
     });
     await settle();
 
-    expect(host.querySelector('[data-task-agent-kind="coordinator"]')?.textContent).toContain("前台秘书");
+    expect(host.querySelector('[data-task-agent-kind="coordinator"]')?.textContent).toContain("秘书");
     expect(host.querySelector('[data-task-agents-workers-error="task-partial-err"]')?.textContent).toContain(
       "Worker pool timeout",
     );

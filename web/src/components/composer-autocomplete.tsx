@@ -101,9 +101,9 @@ const MANAGER_SLASH_COMMAND_SPECS: readonly SlashCommandSpec[] = [
     id: "slash:/playbook",
     label: "/playbook",
     insertText: "/playbook",
-    descriptionZh: "按关键词检索数字员工 Playbook",
+    descriptionZh: "按关键词检索 Bot Playbook",
     descriptionEn: "Search & apply Playbook",
-    keywords: ["recipe", "template", "workflow", "pb", "手册", "剧本", "模板", "数字员工"],
+    keywords: ["recipe", "template", "workflow", "pb", "手册", "剧本", "模板", "bot", "数字员工"],
     category: "command",
   },
   {

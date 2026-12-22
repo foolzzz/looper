@@ -303,17 +303,17 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.listCollabRequests).not.toHaveBeenCalled();
     expect(mocked.listLedgerHeartbeatHistory).not.toHaveBeenCalled();
     expect(mocked.listConnectorCredentials).not.toHaveBeenCalled();
-    expect(host.textContent).toContain("数字员工工作台");
+    expect(host.textContent).toContain("Bot 工作台");
 
     await act(async () => {
       applyLocale("en");
     });
-    expect(host.textContent).toContain("Digital Employee Studio");
+    expect(host.textContent).toContain("Bot Studio");
 
     await act(async () => {
       applyLocale("zh");
     });
-    expect(host.textContent).toContain("数字员工工作台");
+    expect(host.textContent).toContain("Bot 工作台");
   });
 
   it("loads studio tabs on expand in EN locale and supports watch breaker reset, trust matrix clamp badge, templates, and tidy undo", async () => {
@@ -321,7 +321,7 @@ describe("DigitalEmployeeStudio", () => {
     await act(async () => {
       root.render(<DigitalEmployeeStudio managerId="manager-ops" managerName="Ops" />);
     });
-    await click(button("Digital Employee Studio"));
+    await click(button("Bot Studio"));
     expect(mocked.listPlaybooks).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal));
     expect(host.textContent).toContain("Incident Triage");
 
