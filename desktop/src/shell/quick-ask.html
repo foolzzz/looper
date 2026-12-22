@@ -135,6 +135,13 @@
       select.target-select:focus {
         border-color: var(--accent);
       }
+      button:focus-visible,
+      select:focus-visible,
+      textarea:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
       .server-badge {
         font-size: 11px;
         color: var(--muted);
@@ -142,6 +149,34 @@
         overflow: hidden;
         text-overflow: ellipsis;
         max-width: 165px;
+      }
+      .route-hint-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        background: var(--btn-bg);
+        border: 1px solid var(--border);
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .route-hint-text {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .route-hint-badge {
+        flex-shrink: 0;
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        color: var(--fg);
       }
 
       /* Inline Pending Gate Banner */
@@ -898,10 +933,15 @@
         <div class="target-group">
           <span id="target-prefix" class="target-prefix">Quick Ask</span>
           <select id="target-select" class="target-select" aria-label="Message target">
-            <option value="manager:manager">Manager</option>
+            <option value="manager:manager">Secretary (Auto-route)</option>
           </select>
         </div>
         <span id="server-badge" class="server-badge">Local Looper</span>
+      </div>
+
+      <div id="route-hint-bar" class="route-hint-bar">
+        <span id="route-hint-text" class="route-hint-text"></span>
+        <span id="route-hint-badge" class="route-hint-badge"></span>
       </div>
 
       <div id="gate-banner" class="gate-banner" role="region" aria-label="Pending Gate">
@@ -984,6 +1024,8 @@
       const dropOverlayEl = document.getElementById("drop-overlay");
       const targetPrefixEl = document.getElementById("target-prefix");
       const targetSelect = document.getElementById("target-select");
+      const routeHintTextEl = document.getElementById("route-hint-text");
+      const routeHintBadgeEl = document.getElementById("route-hint-badge");
       const serverBadge = document.getElementById("server-badge");
       const gateBanner = document.getElementById("gate-banner");
       const gatePagerEl = document.getElementById("gate-pager");
@@ -1303,7 +1345,9 @@
             opt.value = targetKey(m);
             const displayName = localizeTargetName(m);
             opt.textContent =
-              m.id === "manager" ? tx(`${displayName}（默认）`, `${displayName} (Default)`) : displayName;
+              m.id === "manager"
+                ? tx("秘书（自动路由）", "Secretary (Auto-route)")
+                : `@${displayName}`;
             group.appendChild(opt);
           }
           for (const ns of newSessions) {
@@ -1398,6 +1442,74 @@
           selectedTargetKey = targetKey(orderedTargets[0]);
           targetSelect.value = selectedTargetKey;
         }
+        renderRouteHintPreview();
+      }
+
+      function renderRouteHintPreview() {
+        if (!routeHintTextEl || !routeHintBadgeEl) return;
+        const target = getSelectedTarget();
+        const draft = (inputEl && typeof inputEl.value === "string" ? inputEl.value : "").trim();
+        const mentionMatch = draft.match(/(?:^|\s)@([A-Za-z0-9._\-\u4e00-\u9fff]{1,40})/);
+        let nextBadge = "";
+        let nextText = "";
+        if (selectedLiveWorkerSeat && liveWorkersTaskId && liveWorkersSupported) {
+          nextBadge = `@${selectedLiveWorkerSeat}`;
+          nextText = tx(
+            `直连活 Worker 席位 ${selectedLiveWorkerSeat}（柔顺转向 / 打断）`,
+            `Direct to live worker seat ${selectedLiveWorkerSeat} (steer / interrupt)`,
+          );
+        } else if (target && target.kind === "manager" && target.id === "manager") {
+          if (mentionMatch) {
+            nextBadge = `@${mentionMatch[1]}`;
+            nextText = tx(
+              `秘书将优先路由给 @${mentionMatch[1]} 处理`,
+              `Secretary will route directly to @${mentionMatch[1]}`,
+            );
+          } else {
+            nextBadge = tx("自动路由", "Auto-route");
+            nextText = tx(
+              "发送给秘书（自动判断意图、委派 Bot 或拉起 Worker）",
+              "Route via Secretary (auto-triages intent, delegates to Bots or Workers)",
+            );
+          }
+        } else if (target && target.kind === "manager") {
+          const name = localizeTargetName(target);
+          nextBadge = `@${name}`;
+          nextText = tx(
+            `直达 Bot @${name} 的主工作区会话`,
+            `Direct to @${name}'s workspace session`,
+          );
+        } else if (target && target.kind === "session") {
+          nextBadge = tx("指定会话", "Session");
+          nextText = tx(
+            `继续活跃会话：${target.name}`,
+            `Continue active session: ${target.name}`,
+          );
+        } else if (target && target.kind === "specialist") {
+          nextBadge = tx("常驻专岗", "Specialist");
+          nextText = tx(
+            `直连专岗 ${target.name}（独立工作树与长期记忆）`,
+            `Direct to specialist ${target.name} (isolated worktree & memory)`,
+          );
+        } else if (target && target.kind === "new-session") {
+          nextBadge = tx("新会话", "New");
+          nextText = tx(
+            "创建全新隔离会话并立即发送",
+            "Create a fresh workspace session and send immediately",
+          );
+        } else {
+          nextBadge = tx("任务", "Task");
+          nextText = tx(
+            `发送至任务：${target ? target.name : ""}`,
+            `Send to task: ${target ? target.name : ""}`,
+          );
+        }
+        if (routeHintBadgeEl.textContent !== nextBadge) {
+          routeHintBadgeEl.textContent = nextBadge;
+        }
+        if (routeHintTextEl.textContent !== nextText) {
+          routeHintTextEl.textContent = nextText;
+        }
       }
 
       function cycleTarget(delta) {
@@ -1412,6 +1524,7 @@
         selectedTargetKey = targetKey(nextTarget);
         targetSelect.value = selectedTargetKey;
         const label = localizeTargetName(nextTarget);
+        renderRouteHintPreview();
         setStatus(
           tx(
             `已切换目标：${label} (${nextIdx + 1}/${orderedTargets.length})`,
@@ -2394,6 +2507,7 @@
             "Ask Looper, paste an image, or drop files… (Tab target · ⌥↵ watch reply · ⌘⇧↵ task)",
           );
         }
+        renderRouteHintPreview();
       }
 
       function resetLiveWorkersState() {
@@ -2410,6 +2524,7 @@
         renderLiveWorkersBar();
         renderLiveWorkerPreview();
         applyLiveWorkerInputMode();
+        renderRouteHintPreview();
       }
 
       function renderLiveWorkerPreview() {
@@ -3210,8 +3325,12 @@
       targetSelect.addEventListener("change", () => {
         stopWatchReply(false);
         selectedTargetKey = targetSelect.value;
+        renderRouteHintPreview();
         void loadRecentForCurrentTarget();
         inputEl.focus();
+      });
+      inputEl.addEventListener("input", () => {
+        renderRouteHintPreview();
       });
 
       btnWatch.addEventListener("click", () => {

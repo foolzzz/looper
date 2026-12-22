@@ -32,8 +32,23 @@ export type {
 };
 import type { EngineSnapshot, InstallCliSymlinksResult } from "../core/standalone-engine";
 import type { AppQuitPolicy, EngineMode } from "../core/standalone-state";
+import type {
+  FleetPulseSessionItem,
+  FleetPulseSnapshot,
+  FleetPulseSummary,
+  FleetPulseWorkerItem,
+} from "../core/fleet-pulse";
 
-export type { AppQuitPolicy, EngineMode, EngineSnapshot, InstallCliSymlinksResult };
+export type {
+  AppQuitPolicy,
+  EngineMode,
+  EngineSnapshot,
+  FleetPulseSessionItem,
+  FleetPulseSnapshot,
+  FleetPulseSummary,
+  FleetPulseWorkerItem,
+  InstallCliSymlinksResult,
+};
 
 export interface ShellGatePreview {
   taskId: string;
@@ -223,6 +238,24 @@ contextBridge.exposeInMainWorld("looperShell", {
   openQuickAsk: (): Promise<void> => ipcRenderer.invoke("looper-shell:open-quick-ask"),
   openMainRoute: (hash?: string): Promise<void> =>
     ipcRenderer.invoke("looper-shell:open-main-route", hash ?? ""),
+  openWorkspaceHash: (
+    hash: string,
+    options?: { popout?: boolean; title?: string },
+  ): Promise<{ ok: boolean; reused?: boolean; windowId?: number; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:open-workspace-hash", hash, options ?? {}),
+  createWorkspaceSession: (botId?: string): Promise<{ ok: boolean; hash: string }> =>
+    ipcRenderer.invoke("looper-shell:create-workspace-session", botId ?? "manager"),
+  openFleetMenu: (x: number, y: number): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:open-fleet-menu", x, y),
+  getFleetPulse: (): Promise<FleetPulseSnapshot> =>
+    ipcRenderer.invoke("looper-shell:get-fleet-pulse"),
+  onFleetPulse: (callback: (payload: FleetPulseSnapshot) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: FleetPulseSnapshot) => {
+      callback(payload);
+    };
+    ipcRenderer.on("shell:fleet-pulse", listener);
+    return () => ipcRenderer.removeListener("shell:fleet-pulse", listener);
+  },
   openPopoutRoute: (input: {
     routeHash: string;
     key?: string;
