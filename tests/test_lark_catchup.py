@@ -2278,3 +2278,121 @@ def test_partial_debt_clamp_survives_failed_scan_and_reopen(tmp_path, monkeypatc
             await bus.shutdown()
 
     asyncio.run(run())
+
+
+def test_page_cap_with_progressing_timestamps_advances_cursor_and_drains_across_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When history hits _CATCHUP_MAX_PAGES after moving forward in time, debt advances and drains cleanly."""
+    monkeypatch.setattr("looper.agents.channels.lark._CATCHUP_MAX_PAGES", 2)
+
+    async def run() -> None:
+        now = float(int(time.time()))
+        monkeypatch.setattr("looper.agents.channels.lark.time", lambda: now)
+        start_boundary = now - 60.0
+        await seed_boundary(tmp_path, start_boundary)
+
+        # 5 messages spread across distinct seconds (requires 3 pages at 2 msgs/page > _CATCHUP_MAX_PAGES=2).
+        all_messages = [
+            history_message(f"om_prog_{i}", at=now - 50.0 + i * 10.0)
+            for i in range(5)
+        ]
+        # Page 1: [om_prog_0 (t-50), om_prog_1 (t-40)]
+        # Page 2: [om_prog_2 (t-30), om_prog_3 (t-20)]  -> hits _CATCHUP_MAX_PAGES=2, advances next_start to t-20!
+        # Pass 2 (start=t-20): [om_prog_3 (t-20, deduped), om_prog_4 (t-10)], has_more=False -> completes!
+        requested_starts: list[float] = []
+
+        async def list_messages(chat_id: str, *, start: float, end: float, page_token: str = "") -> dict[str, Any]:
+            if not page_token:
+                requested_starts.append(start)
+            eligible = [m for m in all_messages if int(m["create_time"]) / 1000.0 >= int(start)]
+            offset = int(page_token) if page_token else 0
+            chunk = eligible[offset:offset + 2]
+            has_more = (offset + 2) < len(eligible)
+            return {
+                "chat_type": "group",
+                "messages": chunk,
+                "has_more": has_more,
+                "page_token": str(offset + 2) if has_more else "",
+            }
+
+        transport = HistoryTransport()
+        transport.list_messages = list_messages
+        instance = adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        wait_event = asyncio.Event()
+        release_retry = asyncio.Event()
+
+        async def retry_wait(delay: float) -> None:
+            wait_event.set()
+            await release_retry.wait()
+
+        monkeypatch.setattr(instance, "_catchup_retry_wait", retry_wait)
+        try:
+            with caplog.at_level("INFO", logger="looper.agents.channels.lark"):
+                await instance.start(bus)
+                await asyncio.wait_for(wait_event.wait(), 3)
+                # After pass 1: debt advanced to int(t-20), NOT dropped!
+                health_mid = instance.healthcheck()["catchup"]
+                assert health_mid["pending"] == 1
+                assert health_mid["dropped"] == 0
+                debts = await instance._inbox.debts()
+                assert debts["oc_synthetic_group"][0] == now - 20.0
+                assert "catch-up page cap progressed chat=oc_synthetic_group" in caplog.text
+
+                # Release pass 2 to drain [t-20, end].
+                release_retry.set()
+                assert instance._catchup_retry_task is not None
+                await asyncio.wait_for(instance._catchup_retry_task, 3)
+
+            health_end = instance.healthcheck()["catchup"]
+            assert health_end["pending"] == 0
+            assert health_end["dropped"] == 0
+            assert await instance._inbox.debts() == {}
+            delivered_ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert delivered_ids == [f"om_prog_{i}" for i in range(5)]
+            assert len(requested_starts) == 2
+            assert requested_starts[1] == now - 20.0
+        finally:
+            await instance.stop()
+            await bus.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_page_cap_without_timestamp_progress_still_drops_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When all capped pages fall inside the starting second, fall back to PAGE_CAP drop to avoid spinning."""
+    monkeypatch.setattr("looper.agents.channels.lark._CATCHUP_MAX_PAGES", 2)
+
+    async def run() -> None:
+        now = float(int(time.time()))
+        monkeypatch.setattr("looper.agents.channels.lark.time", lambda: now)
+        await seed_boundary(tmp_path, now - 50.0)  # start = now - 60.0
+
+        async def list_messages(chat_id: str, *, start: float, end: float, page_token: str = "") -> dict[str, Any]:
+            idx = int(page_token) if page_token else 0
+            return {
+                "chat_type": "group",
+                "messages": [history_message(f"om_same_sec_{idx}", at=start + 0.1)],
+                "has_more": True,
+                "page_token": str(idx + 1),
+            }
+
+        transport = HistoryTransport()
+        transport.list_messages = list_messages
+        instance = adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        try:
+            await instance.start(bus)
+            await catchup_done(instance, transport)
+            health = instance.healthcheck()["catchup"]
+            assert health["pending"] == 0
+            assert health["dropped"] == 1
+            assert health["windows"][0]["reason"] == "page_cap"
+        finally:
+            await instance.stop()
+            await bus.shutdown()
+
+    asyncio.run(asyncio.wait_for(run(), 5))

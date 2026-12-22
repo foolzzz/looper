@@ -59,8 +59,8 @@ CONFIG_MARKER = 'cli_auth_credentials_store = "file"'
 FORK_KEY = "codex_login_fork"
 # The models a ChatGPT login offers in Codex 0.162.0, its default first, as the Agent Profile form suggests them.
 # Each has a built-in price (``pricing.BUILTIN_PRICES``), so its runs show an equivalent cost.
-SUGGESTED_MODELS = ("gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-                    "gpt-5.6-luna")
+SUGGESTED_MODELS = ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-astra",
+                    "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
 PROBLEM_FIX = ("run `codex login status` on this machine (and `codex login` if it is not logged in), then clear "
                "the warning in Settings → LLM Providers → codex-login")
 _STATUS_TIMEOUT_SEC = 15.0
