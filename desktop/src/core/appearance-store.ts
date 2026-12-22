@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { type WorktreeAppId, isWorktreeAppId } from "./worktree-opener";
 
 export type ThemePreference = "dark" | "light" | "system";
 export type DesktopLocale = "zh" | "en";
@@ -8,6 +9,7 @@ export type DesktopLocale = "zh" | "en";
 export interface AppearanceConfig {
   themePreference: ThemePreference;
   locale?: DesktopLocale;
+  preferredIdeApp?: WorktreeAppId;
 }
 
 export function isThemePreference(value: unknown): value is ThemePreference {
@@ -37,12 +39,20 @@ export function loadAppearanceConfig(filePath: string): AppearanceConfig {
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
       themePreference?: unknown;
       locale?: unknown;
+      preferredIdeApp?: unknown;
     };
     const themePreference = isThemePreference(raw?.themePreference)
       ? raw.themePreference
       : "light";
     const locale = isDesktopLocale(raw?.locale) ? raw.locale : undefined;
-    return locale ? { themePreference, locale } : { themePreference };
+    const preferredIdeApp = isWorktreeAppId(raw?.preferredIdeApp)
+      ? raw.preferredIdeApp
+      : undefined;
+    return {
+      themePreference,
+      ...(locale ? { locale } : {}),
+      ...(preferredIdeApp ? { preferredIdeApp } : {}),
+    };
   } catch {
     return { themePreference: "light" };
   }
@@ -52,6 +62,7 @@ export function saveAppearanceConfig(filePath: string, config: AppearanceConfig)
   const payload: AppearanceConfig = {
     themePreference: isThemePreference(config.themePreference) ? config.themePreference : "light",
     ...(isDesktopLocale(config.locale) ? { locale: config.locale } : {}),
+    ...(isWorktreeAppId(config.preferredIdeApp) ? { preferredIdeApp: config.preferredIdeApp } : {}),
   };
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -119,9 +119,9 @@
         white-space: nowrap;
       }
       select.target-select {
-        flex: 1;
-        min-width: 0;
-        max-width: 380px;
+        flex: 0 1 200px;
+        min-width: 118px;
+        max-width: 240px;
         height: 28px;
         border-radius: 8px;
         border: 1px solid var(--border);
@@ -133,6 +133,108 @@
         outline: none;
       }
       select.target-select:focus {
+        border-color: var(--accent);
+      }
+      .session-picker-wrap {
+        display: none;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        flex: 1 1 180px;
+      }
+      .session-picker-wrap.visible {
+        display: inline-flex;
+      }
+      select.session-select {
+        flex: 1 1 auto;
+        min-width: 110px;
+        max-width: 225px;
+        height: 28px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+        font-size: 11.5px;
+        font-weight: 500;
+        padding: 0 7px;
+        outline: none;
+      }
+      select.session-select:focus {
+        border-color: var(--accent);
+      }
+      .btn-new-sess {
+        height: 28px;
+        width: 28px;
+        padding: 0;
+        border-radius: 8px;
+        flex-shrink: 0;
+        font-size: 14px;
+        line-height: 1;
+      }
+      .route-hint-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+      .route-correct-btn {
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        border: 1px solid var(--chip-border);
+        background: var(--chip-bg);
+        color: var(--accent);
+      }
+      .route-correct-btn:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: var(--chip-bg);
+      }
+      .route-correct-row {
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--chip-border);
+      }
+      .route-correct-row.visible {
+        display: flex;
+      }
+      .route-correct-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--accent);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .route-correct-select {
+        height: 25px;
+        min-width: 118px;
+        max-width: 170px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+        font-size: 11.5px;
+        padding: 0 6px;
+        outline: none;
+      }
+      .route-correct-note {
+        flex: 1 1 auto;
+        min-width: 80px;
+        height: 25px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+        font-size: 11.5px;
+        padding: 0 8px;
+        outline: none;
+      }
+      .route-correct-note:focus,
+      .route-correct-select:focus {
         border-color: var(--accent);
       }
       button:focus-visible,
@@ -935,13 +1037,31 @@
           <select id="target-select" class="target-select" aria-label="Message target">
             <option value="manager:manager">Secretary (Auto-route)</option>
           </select>
+          <div id="session-picker-wrap" class="session-picker-wrap">
+            <select id="session-select" class="session-select" aria-label="Session">
+              <option value="__main__">Main Session</option>
+              <option value="__new__">+ New Session</option>
+            </select>
+            <button id="btn-create-session" class="btn-new-sess" type="button" title="Create New Session" aria-label="Create New Session">+</button>
+          </div>
         </div>
         <span id="server-badge" class="server-badge">Local Looper</span>
       </div>
 
       <div id="route-hint-bar" class="route-hint-bar">
         <span id="route-hint-text" class="route-hint-text"></span>
-        <span id="route-hint-badge" class="route-hint-badge"></span>
+        <div class="route-hint-actions">
+          <button id="btn-route-correct" class="route-correct-btn" type="button" style="display:none">Reassign</button>
+          <span id="route-hint-badge" class="route-hint-badge"></span>
+        </div>
+      </div>
+
+      <div id="route-correct-row" class="route-correct-row" role="region" aria-label="Route correction">
+        <span id="route-correct-label" class="route-correct-label">Reassign to</span>
+        <select id="route-correct-select" class="route-correct-select" aria-label="Target Bot"></select>
+        <input id="route-correct-note" class="route-correct-note" type="text" placeholder="Optional handoff note…" />
+        <button id="btn-route-correct-apply" class="primary sm" type="button">Apply</button>
+        <button id="btn-route-correct-cancel" class="sm" type="button">Cancel</button>
       </div>
 
       <div id="gate-banner" class="gate-banner" role="region" aria-label="Pending Gate">
@@ -1024,8 +1144,18 @@
       const dropOverlayEl = document.getElementById("drop-overlay");
       const targetPrefixEl = document.getElementById("target-prefix");
       const targetSelect = document.getElementById("target-select");
+      const sessionPickerWrapEl = document.getElementById("session-picker-wrap");
+      const sessionSelect = document.getElementById("session-select");
+      const btnCreateSession = document.getElementById("btn-create-session");
       const routeHintTextEl = document.getElementById("route-hint-text");
       const routeHintBadgeEl = document.getElementById("route-hint-badge");
+      const btnRouteCorrect = document.getElementById("btn-route-correct");
+      const routeCorrectRowEl = document.getElementById("route-correct-row");
+      const routeCorrectLabelEl = document.getElementById("route-correct-label");
+      const routeCorrectSelect = document.getElementById("route-correct-select");
+      const routeCorrectNoteInput = document.getElementById("route-correct-note");
+      const btnRouteCorrectApply = document.getElementById("btn-route-correct-apply");
+      const btnRouteCorrectCancel = document.getElementById("btn-route-correct-cancel");
       const serverBadge = document.getElementById("server-badge");
       const gateBanner = document.getElementById("gate-banner");
       const gatePagerEl = document.getElementById("gate-pager");
@@ -1073,11 +1203,19 @@
       let activeServerRawName = "Local Looper";
       let latestMessages = [];
       let targets = [
-        { kind: "manager", id: "manager", name: "Manager", canSend: true },
+        { kind: "manager", id: "manager", name: "Secretary", canSend: true },
         { kind: "new-session", id: "new-session", managerId: "manager", name: "+ New Session", canSend: true },
       ];
       let orderedTargets = [...targets];
       let selectedTargetKey = "manager:manager";
+      let selectedBotId = "manager";
+      let selectedSessionOption = "__main__"; // "__main__" | "__new__" | "session:<botId>:<sessionId>"
+      let routeEventsForSession = [];
+      let routeEventsSupported = true;
+      let routeEventsFetchSeq = 0;
+      let routeCorrectionOpen = false;
+      let routeCorrectionBusy = false;
+      let creatingSessionBusy = false;
       let currentSessionId = null;
       let pendingGates = [];
       let pendingGatesTotal = 0;
@@ -1123,16 +1261,24 @@
         return rawName;
       }
 
+      const DEFAULT_SECRETARY_ALIASES = new Set([
+        "manager", "管家", "数字员工", "digital employee", "secretary", "秘书",
+      ]);
+
       function localizeTargetName(t) {
-        if (!t) return tx("数字员工", "Digital Employee");
+        if (!t) return tx("秘书", "Secretary");
         if (t.kind === "new-session") {
           if (!t.managerId || t.managerId === "manager") {
-            return tx("+ 新建数字员工会话", "+ New Session");
+            return tx("+ 新建会话", "+ New Session");
           }
           return t.name || tx(`+ 新建 ${t.managerId} 会话`, `+ New ${t.managerId} Session`);
         }
-        if (t.kind === "manager" && (t.name === "Manager" || t.name === "管家" || t.id === "manager")) {
-          return tx("数字员工", "Digital Employee");
+        if (
+          t.kind === "manager" &&
+          t.id === "manager" &&
+          (!t.name || DEFAULT_SECRETARY_ALIASES.has(String(t.name).trim().toLowerCase()))
+        ) {
+          return tx("秘书", "Secretary");
         }
         return t.name;
       }
@@ -1188,6 +1334,13 @@
         dropOverlayEl.textContent = tx("松开以添加文件或图片附件", "Drop files or images to attach");
         targetPrefixEl.textContent = tx("快速提问", "Quick Ask");
         targetSelect.setAttribute("aria-label", tx("发送目标", "Message target"));
+        sessionSelect.setAttribute("aria-label", tx("选择会话", "Select session"));
+        btnCreateSession.title = tx("立即新建会话", "Create new session");
+        btnCreateSession.setAttribute("aria-label", btnCreateSession.title);
+        routeCorrectRowEl.setAttribute("aria-label", tx("路由纠错与转派", "Route correction"));
+        routeCorrectSelect.setAttribute("aria-label", tx("目标 Bot", "Target Bot"));
+        routeCorrectNoteInput.placeholder = tx("可选交接说明…", "Optional handoff note…");
+        btnRouteCorrectCancel.textContent = tx("取消", "Cancel");
         serverBadge.textContent = localizeServerName(activeServerRawName);
         gateBanner.setAttribute("aria-label", tx("待确认门禁", "Pending Gate"));
         btnGatePrev.setAttribute("aria-label", tx("上一个门禁", "Previous gate"));
@@ -1265,16 +1418,359 @@
         return `manager:${t.id}`;
       }
 
+      function getManagersList() {
+        return targets.filter((t) => t.kind === "manager");
+      }
+
+      function getSessionsForBot(botId) {
+        const cleanBot = botId || "manager";
+        return targets.filter(
+          (t) => t.kind === "session" && (t.managerId || t.id || "manager") === cleanBot,
+        );
+      }
+
       function getSelectedTarget() {
-        return (
+        const base =
           orderedTargets.find((t) => targetKey(t) === selectedTargetKey) ||
           targets.find((t) => targetKey(t) === selectedTargetKey) || {
             kind: "manager",
             id: "manager",
-            name: "Manager",
+            name: tx("秘书", "Secretary"),
             canSend: true,
+          };
+        if (base.kind === "manager") {
+          const botId = base.id || "manager";
+          if (selectedSessionOption === "__new__") {
+            return {
+              kind: "new-session",
+              id: botId === "manager" ? "new-session" : botId,
+              managerId: botId,
+              name:
+                botId === "manager"
+                  ? tx("+ 新建会话", "+ New Session")
+                  : tx(`+ 新建 ${localizeTargetName(base)} 会话`, `+ New ${localizeTargetName(base)} Session`),
+              canSend: true,
+            };
           }
+          if (selectedSessionOption && selectedSessionOption !== "__main__") {
+            const matchedSession = targets.find(
+              (t) => t.kind === "session" && targetKey(t) === selectedSessionOption,
+            );
+            if (matchedSession && (matchedSession.managerId || matchedSession.id || "manager") === botId) {
+              return matchedSession;
+            }
+          }
+        }
+        return base;
+      }
+
+      function getActiveSessionKeyForRouting(t) {
+        if (!t) return null;
+        if (t.kind === "session") {
+          if (typeof t.sessionKey === "string" && t.sessionKey.trim()) {
+            return t.sessionKey.trim();
+          }
+          if (t.taskId) return `task:web:${t.taskId}`;
+          if (t.sessionId) {
+            if (t.sessionId.includes(":")) return t.sessionId;
+            return `operator:web:${t.sessionId}`;
+          }
+        }
+        return null;
+      }
+
+      function resolveRouteCorrectionState() {
+        const target = getSelectedTarget();
+        const bots = getManagersList().map((m) => ({
+          id: m.id,
+          name: localizeTargetName(m),
+        }));
+        if (!target || (target.kind !== "manager" && target.kind !== "session")) {
+          return { mode: "none", canCorrect: false, activeEvent: null, currentBotId: "manager", currentSessionKey: null, candidateBots: [] };
+        }
+        const currentBotId = target.kind === "session" ? (target.managerId || target.id || "manager") : (target.id || "manager");
+        const currentSessionKey = getActiveSessionKeyForRouting(target);
+        const reroutable = routeEventsForSession.find((ev) => {
+          if (ev.state !== "routed" && ev.state !== "proposed" && ev.state !== "needs_you") return false;
+          if (!currentSessionKey) return true;
+          return (
+            (ev.toBotId === currentBotId && ev.targetSessionKey === currentSessionKey) ||
+            (ev.sourceBotId === currentBotId && ev.sourceSessionKey === currentSessionKey)
+          );
+        }) || null;
+
+        if (reroutable) {
+          const excludeBot = reroutable.toBotId;
+          const candidateBots = bots.filter((b) => b.id !== excludeBot);
+          return {
+            mode: candidateBots.length > 0 ? "reroute" : "none",
+            canCorrect: candidateBots.length > 0,
+            activeEvent: reroutable,
+            currentBotId: excludeBot,
+            currentSessionKey: reroutable.targetSessionKey,
+            candidateBots,
+          };
+        }
+
+        const candidateBots = bots.filter((b) => b.id !== currentBotId);
+        if (currentSessionKey && currentSessionKey !== "main" && candidateBots.length > 0) {
+          return {
+            mode: "reassign",
+            canCorrect: true,
+            activeEvent: null,
+            currentBotId,
+            currentSessionKey,
+            candidateBots,
+          };
+        }
+        return { mode: "none", canCorrect: false, activeEvent: null, currentBotId, currentSessionKey, candidateBots };
+      }
+
+      function renderSessionPicker() {
+        const base =
+          orderedTargets.find((t) => targetKey(t) === selectedTargetKey) ||
+          targets.find((t) => targetKey(t) === selectedTargetKey);
+        if (!base || base.kind !== "manager") {
+          sessionPickerWrapEl.classList.remove("visible");
+          return;
+        }
+        const botId = base.id || "manager";
+        selectedBotId = botId;
+        const botSessions = getSessionsForBot(botId);
+
+        sessionSelect.textContent = "";
+
+        const mainOpt = document.createElement("option");
+        mainOpt.value = "__main__";
+        mainOpt.textContent = tx("主会话（默认）", "Main Session");
+        sessionSelect.appendChild(mainOpt);
+
+        const newOpt = document.createElement("option");
+        newOpt.value = "__new__";
+        newOpt.textContent = tx("+ 新建会话", "+ New Session");
+        sessionSelect.appendChild(newOpt);
+
+        if (botSessions.length > 0) {
+          const grp = document.createElement("optgroup");
+          grp.label = tx("活跃会话", "Active Sessions");
+          for (const s of botSessions) {
+            const opt = document.createElement("option");
+            opt.value = targetKey(s);
+            const projPrefix = s.projectName ? `[${s.projectName}] ` : "";
+            const workerBadge =
+              typeof s.activeWorkerCount === "number" && s.activeWorkerCount > 0
+                ? tx(` · ⚡${s.activeWorkerCount}`, ` · ⚡${s.activeWorkerCount}`)
+                : "";
+            opt.textContent = `${projPrefix}${s.name}${workerBadge}${localizeChannelTag(s.channel)}`;
+            grp.appendChild(opt);
+          }
+          sessionSelect.appendChild(grp);
+        }
+
+        const validValues = new Set(["__main__", "__new__", ...botSessions.map((s) => targetKey(s))]);
+        if (!validValues.has(selectedSessionOption)) {
+          selectedSessionOption = "__main__";
+        }
+        sessionSelect.value = selectedSessionOption;
+        sessionPickerWrapEl.classList.add("visible");
+      }
+
+      function renderRouteCorrectionUI() {
+        const state = resolveRouteCorrectionState();
+        if (!routeEventsSupported || !state.canCorrect) {
+          btnRouteCorrect.style.display = "none";
+          routeCorrectionOpen = false;
+          routeCorrectRowEl.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+
+        btnRouteCorrect.style.display = "inline-flex";
+        btnRouteCorrect.textContent =
+          state.mode === "reroute"
+            ? tx("改路由", "Reroute")
+            : tx("转派 Bot", "Reassign Bot");
+        btnRouteCorrect.title =
+          state.mode === "reroute"
+            ? tx("一键纠正路由并转派给其他 Bot", "1-click reroute this dispatch to another Bot")
+            : tx("将当前会话一键转派给其他 Bot（保留历史）", "1-click reassign this session to another Bot");
+
+        if (!routeCorrectionOpen) {
+          routeCorrectRowEl.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+
+        routeCorrectLabelEl.textContent =
+          state.mode === "reroute" ? tx("改路由至", "Reroute to") : tx("转派给", "Reassign to");
+        btnRouteCorrectApply.textContent =
+          state.mode === "reroute" ? tx("确认改路由", "Reroute") : tx("确认转派", "Reassign");
+        btnRouteCorrectApply.disabled = routeCorrectionBusy;
+        routeCorrectSelect.disabled = routeCorrectionBusy;
+
+        const prevVal = routeCorrectSelect.value;
+        routeCorrectSelect.textContent = "";
+        for (const bot of state.candidateBots) {
+          const opt = document.createElement("option");
+          opt.value = bot.id;
+          opt.textContent = bot.id === "manager" ? bot.name : `@${bot.name}`;
+          routeCorrectSelect.appendChild(opt);
+        }
+        if (state.candidateBots.some((b) => b.id === prevVal)) {
+          routeCorrectSelect.value = prevVal;
+        }
+        routeCorrectRowEl.classList.add("visible");
+        scheduleResize();
+      }
+
+      async function refreshRouteEventsForCurrentTarget() {
+        if (typeof api.getQuickAskRouteEvents !== "function") return;
+        const target = getSelectedTarget();
+        if (!target || (target.kind !== "manager" && target.kind !== "session")) {
+          routeEventsForSession = [];
+          renderRouteCorrectionUI();
+          return;
+        }
+        const botId = target.kind === "session" ? (target.managerId || target.id || "manager") : (target.id || "manager");
+        const sessionKey = getActiveSessionKeyForRouting(target);
+        const seq = ++routeEventsFetchSeq;
+        try {
+          const res = await api.getQuickAskRouteEvents({
+            botId,
+            ...(sessionKey ? { sessionKey } : {}),
+            limit: 10,
+          });
+          if (seq !== routeEventsFetchSeq) return;
+          routeEventsSupported = Boolean(res && res.supported !== false);
+          routeEventsForSession = res && Array.isArray(res.events) ? res.events : [];
+        } catch {
+          if (seq !== routeEventsFetchSeq) return;
+          routeEventsForSession = [];
+        }
+        renderRouteCorrectionUI();
+      }
+
+      async function createNewSessionImmediately() {
+        if (creatingSessionBusy || typeof api.createQuickAskSession !== "function") return;
+        const botId = selectedBotId || "manager";
+        creatingSessionBusy = true;
+        btnCreateSession.disabled = true;
+        setStatus(tx("正在创建新会话…", "Creating new session…"));
+        try {
+          const draftName = (inputEl.value || "").trim().slice(0, 32);
+          const res = await api.createQuickAskSession({
+            name: draftName || undefined,
+            managerId: botId,
+          });
+          if (res && res.ok && res.session) {
+            const created = res.session;
+            const newTarget = {
+              kind: "session",
+              id: botId,
+              managerId: botId,
+              sessionId: created.sessionId,
+              sessionKey: created.key,
+              sessionKind: "operator",
+              channel: "web",
+              name: created.name,
+              canSend: true,
+            };
+            targets = [...targets.filter((t) => targetKey(t) !== targetKey(newTarget)), newTarget];
+            selectedTargetKey = `manager:${botId}`;
+            selectedSessionOption = targetKey(newTarget);
+            renderTargets();
+            setStatus(tx(`已创建会话：${created.name}`, `Created session: ${created.name}`), "ok");
+            await loadRecentForCurrentTarget();
+            inputEl.focus();
+          } else {
+            setStatus((res && res.error) || tx("新建会话失败", "Failed to create session"), "error");
+          }
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : tx("新建会话失败", "Failed to create session"), "error");
+        } finally {
+          creatingSessionBusy = false;
+          btnCreateSession.disabled = false;
+        }
+      }
+
+      async function applyRouteCorrection() {
+        if (routeCorrectionBusy) return;
+        const state = resolveRouteCorrectionState();
+        const toBotId = routeCorrectSelect.value;
+        if (!state.canCorrect || !toBotId) return;
+        const handoffSummary = routeCorrectNoteInput.value.trim() || undefined;
+        const toBotObj = state.candidateBots.find((b) => b.id === toBotId);
+        const toBotName = toBotObj ? toBotObj.name : toBotId;
+
+        routeCorrectionBusy = true;
+        renderRouteCorrectionUI();
+        setStatus(
+          state.mode === "reroute"
+            ? tx(`正在改路由至 ${toBotName}…`, `Rerouting to ${toBotName}…`)
+            : tx(`正在转派会话至 ${toBotName}…`, `Reassigning session to ${toBotName}…`),
         );
+
+        try {
+          let nextChatSessionId = null;
+          let nextSessionKey = null;
+          if (state.mode === "reroute" && state.activeEvent) {
+            const res = await api.rerouteQuickAskSession({
+              eventId: state.activeEvent.id,
+              toBotId,
+              targetSessionKey: "new",
+              handoffSummary,
+            });
+            if (!res || !res.ok || !res.result) {
+              throw new Error((res && res.error) || tx("改路由失败", "Reroute failed"));
+            }
+            const ts = res.result.targetSession || {};
+            nextChatSessionId = typeof ts.chat_session_id === "string" ? ts.chat_session_id : null;
+            nextSessionKey = res.result.newEvent?.targetSessionKey || null;
+          } else if (state.currentSessionKey) {
+            const res = await api.reassignQuickAskSessionBot({
+              fromBotId: state.currentBotId,
+              sessionKey: state.currentSessionKey,
+              toBotId,
+              handoffSummary,
+            });
+            if (!res || !res.ok || !res.result) {
+              throw new Error((res && res.error) || tx("转派失败", "Reassign failed"));
+            }
+            nextChatSessionId = res.result.chatSessionId || null;
+            nextSessionKey = state.currentSessionKey;
+          }
+
+          routeCorrectionOpen = false;
+          routeCorrectNoteInput.value = "";
+          selectedTargetKey = `manager:${toBotId}`;
+          selectedBotId = toBotId;
+          if (nextChatSessionId) {
+            selectedSessionOption = `session:${toBotId}:${nextChatSessionId}`;
+          } else {
+            selectedSessionOption = "__main__";
+          }
+          await refreshContext();
+          if (nextSessionKey && selectedSessionOption === "__main__") {
+            const found = getSessionsForBot(toBotId).find((s) => s.sessionKey === nextSessionKey);
+            if (found) {
+              selectedSessionOption = targetKey(found);
+              renderSessionPicker();
+              await loadRecentForCurrentTarget();
+            }
+          }
+          setStatus(
+            state.mode === "reroute"
+              ? tx(`已改路由至 ${toBotName}`, `Rerouted to ${toBotName}`)
+              : tx(`已转派给 ${toBotName}`, `Reassigned to ${toBotName}`),
+            "ok",
+          );
+          inputEl.focus();
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : tx("路由纠错失败", "Route correction failed"), "error");
+        } finally {
+          routeCorrectionBusy = false;
+          renderRouteCorrectionUI();
+        }
       }
 
       function getActiveTaskIdForTarget(t) {
@@ -1322,23 +1818,14 @@
         targetSelect.textContent = "";
 
         const managers = targets.filter((t) => t.kind === "manager");
-        const newSessions = targets.filter((t) => t.kind === "new-session");
         const specialists = targets.filter((t) => t.kind === "specialist");
-        const sessions = targets.filter((t) => t.kind === "session");
-        const taskSessions = sessions.filter((s) => s.sessionKind === "task" || Boolean(s.taskId));
-        const namedSessions = sessions.filter((s) => s.sessionKind !== "task" && !s.taskId);
         const planners = targets.filter((t) => t.kind === "planner");
-
-        const managerNameById = new Map();
-        for (const m of managers) {
-          managerNameById.set(m.id, localizeTargetName(m));
-        }
 
         orderedTargets = [];
 
-        if (managers.length > 0 || newSessions.length > 0) {
+        if (managers.length > 0) {
           const group = document.createElement("optgroup");
-          group.label = tx("数字员工", "Digital Employee");
+          group.label = tx("秘书与 Bot", "Secretary & Bots");
           for (const m of managers) {
             orderedTargets.push(m);
             const opt = document.createElement("option");
@@ -1348,13 +1835,6 @@
               m.id === "manager"
                 ? tx("秘书（自动路由）", "Secretary (Auto-route)")
                 : `@${displayName}`;
-            group.appendChild(opt);
-          }
-          for (const ns of newSessions) {
-            orderedTargets.push(ns);
-            const opt = document.createElement("option");
-            opt.value = targetKey(ns);
-            opt.textContent = localizeTargetName(ns);
             group.appendChild(opt);
           }
           targetSelect.appendChild(group);
@@ -1382,45 +1862,6 @@
           targetSelect.appendChild(group);
         }
 
-        if (taskSessions.length > 0) {
-          const group = document.createElement("optgroup");
-          group.label = tx("任务会话", "Task Sessions");
-          for (const s of taskSessions) {
-            orderedTargets.push(s);
-            const opt = document.createElement("option");
-            opt.value = targetKey(s);
-            const ownerPrefix =
-              s.managerId && s.managerId !== "manager"
-                ? `[${managerNameById.get(s.managerId) || s.managerId}] `
-                : "";
-            const workerBadge =
-              typeof s.activeWorkerCount === "number" && s.activeWorkerCount > 0
-                ? tx(` · ${s.activeWorkerCount} 活跃`, ` · ${s.activeWorkerCount} live`)
-                : "";
-            const statusSuffix = s.status ? ` · ${s.status}` : "";
-            opt.textContent = `${ownerPrefix}${s.name}${workerBadge}${statusSuffix}`;
-            group.appendChild(opt);
-          }
-          targetSelect.appendChild(group);
-        }
-
-        if (namedSessions.length > 0) {
-          const group = document.createElement("optgroup");
-          group.label = tx("活跃会话", "Active Sessions");
-          for (const s of namedSessions) {
-            orderedTargets.push(s);
-            const opt = document.createElement("option");
-            opt.value = targetKey(s);
-            const ownerPrefix =
-              s.managerId && s.managerId !== "manager"
-                ? `[${managerNameById.get(s.managerId) || s.managerId}] `
-                : "";
-            opt.textContent = `${ownerPrefix}${s.name}${localizeChannelTag(s.channel)}`;
-            group.appendChild(opt);
-          }
-          targetSelect.appendChild(group);
-        }
-
         if (planners.length > 0) {
           const group = document.createElement("optgroup");
           group.label = tx("进行中的任务", "Active Tasks");
@@ -1442,7 +1883,9 @@
           selectedTargetKey = targetKey(orderedTargets[0]);
           targetSelect.value = selectedTargetKey;
         }
+        renderSessionPicker();
         renderRouteHintPreview();
+        renderRouteCorrectionUI();
       }
 
       function renderRouteHintPreview() {
@@ -1515,6 +1958,7 @@
       function cycleTarget(delta) {
         if (orderedTargets.length <= 1) return;
         stopWatchReply(true);
+        routeCorrectionOpen = false;
         const curIdx = Math.max(
           0,
           orderedTargets.findIndex((t) => targetKey(t) === selectedTargetKey),
@@ -1522,9 +1966,12 @@
         const nextIdx = (curIdx + delta + orderedTargets.length) % orderedTargets.length;
         const nextTarget = orderedTargets[nextIdx];
         selectedTargetKey = targetKey(nextTarget);
+        selectedSessionOption = "__main__";
         targetSelect.value = selectedTargetKey;
+        renderSessionPicker();
         const label = localizeTargetName(nextTarget);
         renderRouteHintPreview();
+        renderRouteCorrectionUI();
         setStatus(
           tx(
             `已切换目标：${label} (${nextIdx + 1}/${orderedTargets.length})`,
@@ -2736,7 +3183,8 @@
 
           const label = document.createElement("span");
           label.className = "lw-pill-label";
-          label.textContent = `${worker.seatKey} · ${localizeWorkerState(worker)}`;
+          const seatClean = String(worker.seatKey || "").replace(/^@+/, "");
+          label.textContent = `@${seatClean} · ${localizeWorkerState(worker)}`;
           pill.appendChild(label);
 
           pill.addEventListener("click", () => {
@@ -2899,6 +3347,7 @@
         recentBox.classList.remove("reply-ready");
         renderSpecialistBar();
         applyLiveWorkerInputMode();
+        void refreshRouteEventsForCurrentTarget();
         const activeTaskId = getActiveTaskIdForTarget(target);
         if (activeTaskId) {
           void loadLiveWorkersForTask(activeTaskId);
@@ -3136,13 +3585,9 @@
                   id: ownerId,
                   sessionId: resolvedSessionId,
                 };
-                selectedTargetKey = targetKey({
-                  kind: "session",
-                  id: ownerId,
-                  managerId: ownerId,
-                  sessionId: resolvedSessionId,
-                });
-                // Refresh targets quietly so the newly created session appears in the dropdown
+                selectedTargetKey = `manager:${ownerId}`;
+                selectedSessionOption = `session:${ownerId}:${resolvedSessionId}`;
+                // Refresh targets quietly so the newly created session appears in the session picker
                 api
                   .getQuickAskTargets()
                   .then((targetsRes) => {
@@ -3324,10 +3769,55 @@
       // Wire events
       targetSelect.addEventListener("change", () => {
         stopWatchReply(false);
+        routeCorrectionOpen = false;
         selectedTargetKey = targetSelect.value;
+        selectedSessionOption = "__main__";
+        renderSessionPicker();
         renderRouteHintPreview();
+        renderRouteCorrectionUI();
         void loadRecentForCurrentTarget();
         inputEl.focus();
+      });
+      sessionSelect.addEventListener("change", () => {
+        stopWatchReply(false);
+        routeCorrectionOpen = false;
+        selectedSessionOption = sessionSelect.value;
+        renderRouteHintPreview();
+        renderRouteCorrectionUI();
+        void loadRecentForCurrentTarget();
+        inputEl.focus();
+      });
+      btnCreateSession.addEventListener("click", () => {
+        void createNewSessionImmediately();
+      });
+      btnRouteCorrect.addEventListener("click", () => {
+        routeCorrectionOpen = !routeCorrectionOpen;
+        renderRouteCorrectionUI();
+        if (routeCorrectionOpen) {
+          routeCorrectSelect.focus();
+        } else {
+          inputEl.focus();
+        }
+      });
+      btnRouteCorrectApply.addEventListener("click", () => {
+        void applyRouteCorrection();
+      });
+      btnRouteCorrectCancel.addEventListener("click", () => {
+        routeCorrectionOpen = false;
+        renderRouteCorrectionUI();
+        inputEl.focus();
+      });
+      routeCorrectNoteInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void applyRouteCorrection();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          routeCorrectionOpen = false;
+          renderRouteCorrectionUI();
+          inputEl.focus();
+        }
       });
       inputEl.addEventListener("input", () => {
         renderRouteHintPreview();

@@ -1,4 +1,16 @@
 import { type DesktopLocale, localizeServerDisplayName } from "./appearance-store";
+import {
+  type FleetPulseSessionItem,
+  type FleetPulseSnapshot,
+  type FleetPulseWorkerItem,
+  type FleetWorkerTreeNode,
+  buildFleetSessionTree,
+  buildWorkerRouteHash,
+  flattenWorkerTree,
+  formatBotDisplayName,
+  formatWorkerSeatLabel,
+} from "./fleet-pulse";
+import type { WorktreeAppId } from "./worktree-opener";
 
 export interface TrayGateAgendaItem {
   id?: string;
@@ -58,6 +70,21 @@ export interface TrayLiveWorkerItem {
   currentActivityKind?: string | null;
   currentActivityStartedAt?: string | null;
   chatSessionId?: string | null;
+  coordinatorSessionKey?: string | null;
+  workDir?: string | null;
+  worktreeMode?: "shared" | "worktree";
+  projectId?: string | null;
+  parentDispatchId?: string | null;
+  treeDepth?: number;
+  roleKind?: "work" | "review";
+  roleKey?: string;
+  title?: string;
+  updatedAt?: string | null;
+}
+
+export interface TrayWorktreeAppRef {
+  id: WorktreeAppId;
+  label: string;
 }
 
 export interface TrayServerOption {
@@ -89,8 +116,16 @@ export interface TrayStatusInput {
   waitingUserGates: TrayGateItem[];
   waitingUserGatesTotal: number;
   runningTasks?: TrayRunningTaskItem[];
+  /** Active Bot Sessions from Fleet Pulse (grouped recursively with activeWorkers). */
+  activeSessions?: FleetPulseSessionItem[];
   /** Live active workers with real-time micro-status for the macOS Menu Bar. */
   activeWorkers?: TrayLiveWorkerItem[];
+  /** True when attached to the local Looper server (enables IDE & Terminal actions). */
+  isLocalServer?: boolean;
+  /** Preferred installed IDE/editor app for 1-click Open in IDE actions. */
+  preferredIdeApp?: TrayWorktreeAppRef | null;
+  /** Preferred installed macOS terminal app for 1-click Open in Terminal actions. */
+  preferredTerminalApp?: TrayWorktreeAppRef | null;
   /** Reference clock for elapsed durations (defaults to Date.now()). */
   nowMs?: number;
   /** Total open Peer Critic / consensus concerns across running tasks (optional). */
@@ -107,6 +142,14 @@ export interface TrayStatusInput {
 export type TrayMenuAction =
   | { type: "open-workbench"; hash?: string }
   | { type: "open-popout"; hash: string; title?: string }
+  | { type: "open-worktree-ide"; dirPath: string; appId?: WorktreeAppId }
+  | {
+      type: "open-worktree-terminal";
+      dirPath: string;
+      appId?: WorktreeAppId;
+      key?: string;
+      routeHash?: string;
+    }
   | { type: "open-quick-ask" }
   | {
       type: "approve-gate";
@@ -164,6 +207,7 @@ const SIMPLE_REJECT_PATTERN =
 
 const MAX_TRAY_RUNNING_TASKS = 8;
 const MAX_TRAY_LIVE_WORKERS = 6;
+const MAX_TRAY_BOT_SESSIONS = 6;
 
 function formatElapsedShort(startedAtIso: string | null | undefined, nowMs: number): string {
   if (!startedAtIso) return "";
@@ -176,15 +220,159 @@ function formatElapsedShort(startedAtIso: string | null | undefined, nowMs: numb
   return `${Math.floor(min / 60)}h`;
 }
 
-function workerHashForTray(worker: TrayLiveWorkerItem): string {
-  if (worker.taskId) {
-    return `#work/task/${encodeURIComponent(worker.taskId)}/agent/${encodeURIComponent(`live-${worker.dispatchId}`)}`;
+function activityKindGlyph(kind: string | null | undefined): string {
+  switch (kind) {
+    case "tool":
+      return "⚙ ";
+    case "thinking":
+      return "◌ ";
+    case "assistant":
+      return "✎ ";
+    case "room":
+      return "⇄ ";
+    default:
+      return "";
   }
-  const bot = encodeURIComponent(worker.managerId || "manager");
-  if (worker.chatSessionId) {
-    return `#work/manager/${bot}/${encodeURIComponent(worker.chatSessionId)}`;
+}
+
+function buildIdeWorkspaceActions(params: {
+  dirPath: string | null;
+  isLocalServer: boolean;
+  preferredIdeApp: TrayWorktreeAppRef | null;
+  preferredTerminalApp: TrayWorktreeAppRef | null;
+  terminalKey: string;
+  routeHash: string;
+  tx: (zh: string, en: string) => string;
+}): TrayMenuNode[] {
+  if (!params.isLocalServer || !params.dirPath) return [];
+  const actions: TrayMenuNode[] = [{ type: "separator" }];
+  const ideLabel = params.preferredIdeApp?.label || "IDE";
+  actions.push({
+    label: params.tx(`在 ${ideLabel} 中打开`, `Open in ${ideLabel}`),
+    action: {
+      type: "open-worktree-ide",
+      dirPath: params.dirPath,
+      appId: params.preferredIdeApp?.id,
+    },
+  });
+  const termLabel = params.preferredTerminalApp?.label || params.tx("终端", "Terminal");
+  actions.push({
+    label: params.tx(`在 ${termLabel} 中打开终端`, `Open Terminal (${termLabel})`),
+    action: {
+      type: "open-worktree-terminal",
+      dirPath: params.dirPath,
+      appId: params.preferredTerminalApp?.id,
+      key: params.terminalKey,
+      routeHash: params.routeHash,
+    },
+  });
+  return actions;
+}
+
+function toFleetWorkerItem(worker: TrayLiveWorkerItem): FleetPulseWorkerItem {
+  const validState =
+    worker.state === "starting" ||
+    worker.state === "working" ||
+    worker.state === "idle" ||
+    worker.state === "stopping" ||
+    worker.state === "released" ||
+    worker.state === "failed"
+      ? worker.state
+      : "working";
+  const validKind =
+    worker.currentActivityKind === "tool" ||
+    worker.currentActivityKind === "thinking" ||
+    worker.currentActivityKind === "assistant" ||
+    worker.currentActivityKind === "room" ||
+    worker.currentActivityKind === "idle"
+      ? worker.currentActivityKind
+      : null;
+  return {
+    dispatchId: worker.dispatchId,
+    taskId: worker.taskId,
+    managerId: worker.managerId,
+    botName: worker.botName,
+    coordinatorSessionKey: worker.coordinatorSessionKey ?? null,
+    chatSessionId: worker.chatSessionId ?? null,
+    seatKey: worker.seatKey,
+    roleKind: worker.roleKind === "review" ? "review" : "work",
+    roleKey: worker.roleKey || "worker",
+    title: worker.title || worker.seatKey,
+    state: validState,
+    workDir: worker.workDir || "",
+    worktreeMode: worker.worktreeMode === "worktree" ? "worktree" : "shared",
+    projectId: worker.projectId ?? null,
+    parentDispatchId: worker.parentDispatchId ?? null,
+    treeDepth: typeof worker.treeDepth === "number" ? worker.treeDepth : 1,
+    currentActivity: worker.currentActivity,
+    currentActivityKind: validKind,
+    currentActivityStartedAt: worker.currentActivityStartedAt ?? null,
+    updatedAt: worker.updatedAt ?? null,
+  };
+}
+
+function buildWorkerSubmenu(params: {
+  worker: FleetPulseWorkerItem;
+  resolvedWorkDir: string | null;
+  locale: DesktopLocale;
+  isLocalServer: boolean;
+  preferredIdeApp: TrayWorktreeAppRef | null;
+  preferredTerminalApp: TrayWorktreeAppRef | null;
+  tx: (zh: string, en: string) => string;
+}): TrayMenuNode[] {
+  const workerHash = buildWorkerRouteHash(params.worker);
+  const botLabel = formatBotDisplayName(params.worker.managerId, params.worker.botName, params.locale);
+  const seatLabel = formatWorkerSeatLabel(params.worker.seatKey);
+  return [
+    {
+      label: params.tx("打开 Worker 对话", "Open Worker"),
+      action: { type: "open-workbench", hash: workerHash },
+    },
+    {
+      label: params.tx("独立窗口", "Open Popout Window"),
+      action: {
+        type: "open-popout",
+        hash: workerHash,
+        title: `${botLabel} › ${seatLabel}`,
+      },
+    },
+    ...buildIdeWorkspaceActions({
+      dirPath: params.resolvedWorkDir,
+      isLocalServer: params.isLocalServer,
+      preferredIdeApp: params.preferredIdeApp,
+      preferredTerminalApp: params.preferredTerminalApp,
+      terminalKey: `worker:${params.worker.dispatchId}`,
+      routeHash: workerHash,
+      tx: params.tx,
+    }),
+  ];
+}
+
+function formatWorkerLineLabel(params: {
+  node: FleetWorkerTreeNode;
+  depth: number;
+  nowMs: number;
+  includeBotName: boolean;
+  locale: DesktopLocale;
+  tx: (zh: string, en: string) => string;
+}): string {
+  const { worker } = params.node;
+  const isWorking = worker.state === "working" || worker.state === "starting";
+  const elapsed = isWorking ? formatElapsedShort(worker.currentActivityStartedAt, params.nowMs) : "";
+  const glyph = isWorking ? activityKindGlyph(worker.currentActivityKind) : "";
+  const activityText = worker.currentActivity?.trim()
+    ? `${glyph}${worker.currentActivity.trim()}`
+    : isWorking
+      ? params.tx("执行中", "working")
+      : params.tx("待命", "idle");
+  const elapsedPart = elapsed ? ` (${elapsed})` : "";
+  const seatLabel = formatWorkerSeatLabel(worker.seatKey);
+  if (params.includeBotName) {
+    const botLabel = formatBotDisplayName(worker.managerId, worker.botName, params.locale);
+    return truncateLabel(`⚡ ${botLabel} › ${seatLabel}: ${activityText}${elapsedPart}`, 68);
   }
-  return `#work/manager/${bot}`;
+  const indent = params.depth > 1 ? `${"  ".repeat(Math.min(3, params.depth - 1))}└─ ` : "↳ ";
+  return truncateLabel(`${indent}${seatLabel}: ${activityText}${elapsedPart}`, 68);
 }
 
 function truncateLabel(text: string, maxLength: number): string {
@@ -435,56 +623,158 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
     });
   }
 
-  // Active Live Workers micro-status section (if any active workers reported by Fleet Pulse)
-  const liveWorkers =
-    input.reachable && Array.isArray(input.activeWorkers)
-      ? input.activeWorkers.slice(0, MAX_TRAY_LIVE_WORKERS)
-      : [];
-  if (liveWorkers.length > 0) {
+  // Active Bot Sessions & Recursive Worker Tree section (from Fleet Pulse)
+  const rawSessions =
+    input.reachable && Array.isArray(input.activeSessions) ? input.activeSessions : [];
+  const rawWorkers =
+    input.reachable && Array.isArray(input.activeWorkers) ? input.activeWorkers : [];
+  const isLocalServer = input.isLocalServer ?? input.activeServer.kind === "local";
+  const preferredIdeApp = input.preferredIdeApp ?? null;
+  const preferredTerminalApp = input.preferredTerminalApp ?? null;
+
+  if (rawSessions.length > 0 || rawWorkers.length > 0) {
     const nowMs = typeof input.nowMs === "number" ? input.nowMs : Date.now();
-    const workingWorkersCount = liveWorkers.filter(
+    const fleetWorkers = rawWorkers.map(toFleetWorkerItem);
+    const workingWorkersCount = fleetWorkers.filter(
       (w) => w.state === "working" || w.state === "starting",
     ).length;
+
     items.push({ type: "separator" });
-    items.push({
-      label: tx(
-        `实时 Agent (${workingWorkersCount}/${input.activeWorkers!.length})`,
-        `Live Agents (${workingWorkersCount}/${input.activeWorkers!.length})`,
-      ),
-      enabled: false,
-    });
-    for (const worker of liveWorkers) {
-      const workerHash = workerHashForTray(worker);
-      const isWorking = worker.state === "working" || worker.state === "starting";
-      const elapsed = isWorking ? formatElapsedShort(worker.currentActivityStartedAt, nowMs) : "";
-      const activityText = worker.currentActivity?.trim()
-        ? worker.currentActivity.trim()
-        : isWorking
-          ? tx("执行中", "working")
-          : tx("待命", "idle");
-      const elapsedPart = elapsed ? ` (${elapsed})` : "";
-      const botLabel = worker.botName?.trim() || worker.managerId;
-      const lineLabel = truncateLabel(
-        `⚡ ${botLabel} › ${worker.seatKey}: ${activityText}${elapsedPart}`,
-        64,
-      );
+    if (rawSessions.length > 0) {
+      const fleetSnap: FleetPulseSnapshot = {
+        serverTime: new Date(nowMs).toISOString(),
+        reachable: true,
+        summary: {
+          workingSessions: rawSessions.filter((s) => s.runtimeState === "working").length,
+          activeWorkers: fleetWorkers.length,
+          needsYouSessions: rawSessions.filter((s) => s.runtimeState === "needs_you").length,
+          waitingGates: input.waitingUserGatesTotal,
+        },
+        activeSessions: rawSessions,
+        activeWorkers: fleetWorkers,
+      };
+      const groups = buildFleetSessionTree(fleetSnap).slice(0, MAX_TRAY_BOT_SESSIONS);
       items.push({
-        label: lineLabel,
-        submenu: [
+        label: tx(
+          `Bot 会话与 Worker (${rawSessions.length} 会话 · ${workingWorkersCount}/${fleetWorkers.length} 活跃)`,
+          `Bot Sessions & Workers (${rawSessions.length} sessions · ${workingWorkersCount}/${fleetWorkers.length} live)`,
+        ),
+        enabled: false,
+      });
+
+      for (const group of groups) {
+        const botLabel = formatBotDisplayName(group.botId, group.botName, locale);
+        const stateGlyph =
+          group.runtimeState === "needs_you"
+            ? "▲"
+            : group.runtimeState === "working"
+              ? "●"
+              : "○";
+        const projectTag = group.projectName ? ` [${group.projectName}]` : "";
+        const workerCountTag =
+          group.totalWorkers > 0
+            ? ` · ⚡${group.workingWorkers}/${group.totalWorkers}`
+            : "";
+        const groupLabel = truncateLabel(
+          `${stateGlyph} ${botLabel} · ${group.title}${projectTag}${workerCountTag}`,
+          66,
+        );
+
+        const submenu: TrayMenuNode[] = [
           {
-            label: tx("打开工作区", "Open Workspace"),
-            action: { type: "open-workbench", hash: workerHash },
+            label: tx("打开会话", "Open Session"),
+            action: { type: "open-workbench", hash: group.routeHash },
           },
           {
             label: tx("独立窗口", "Open Popout Window"),
             action: {
               type: "open-popout",
-              hash: workerHash,
-              title: `${botLabel} › ${worker.seatKey}`,
+              hash: group.routeHash,
+              title: `${botLabel} · ${group.title}`,
             },
           },
-        ],
+          ...buildIdeWorkspaceActions({
+            dirPath: group.resolvedWorkDir,
+            isLocalServer,
+            preferredIdeApp,
+            preferredTerminalApp,
+            terminalKey: `session:${group.groupKey}`,
+            routeHash: group.routeHash,
+            tx,
+          }),
+        ];
+
+        const flatWorkers = flattenWorkerTree(group.workers).slice(0, MAX_TRAY_LIVE_WORKERS);
+        if (flatWorkers.length > 0) {
+          submenu.push({ type: "separator" });
+          submenu.push({
+            label: tx(`子 Worker (${flatWorkers.length})`, `Workers (${flatWorkers.length})`),
+            enabled: false,
+          });
+          for (const { node, depth } of flatWorkers) {
+            submenu.push({
+              label: formatWorkerLineLabel({
+                node,
+                depth,
+                nowMs,
+                includeBotName: false,
+                locale,
+                tx,
+              }),
+              submenu: buildWorkerSubmenu({
+                worker: node.worker,
+                resolvedWorkDir: node.resolvedWorkDir,
+                locale,
+                isLocalServer,
+                preferredIdeApp,
+                preferredTerminalApp,
+                tx,
+              }),
+            });
+          }
+        }
+
+        items.push({
+          label: groupLabel,
+          submenu,
+        });
+      }
+    } else {
+      const liveWorkers = fleetWorkers.slice(0, MAX_TRAY_LIVE_WORKERS);
+      items.push({
+        label: tx(
+          `活跃 Worker (${workingWorkersCount}/${fleetWorkers.length})`,
+          `Live Workers (${workingWorkersCount}/${fleetWorkers.length})`,
+        ),
+        enabled: false,
       });
+      for (const worker of liveWorkers) {
+        const node: FleetWorkerTreeNode = {
+          worker,
+          depth: worker.treeDepth,
+          children: [],
+          resolvedWorkDir: worker.workDir || null,
+        };
+        items.push({
+          label: formatWorkerLineLabel({
+            node,
+            depth: worker.treeDepth,
+            nowMs,
+            includeBotName: true,
+            locale,
+            tx,
+          }),
+          submenu: buildWorkerSubmenu({
+            worker,
+            resolvedWorkDir: node.resolvedWorkDir,
+            locale,
+            isLocalServer,
+            preferredIdeApp,
+            preferredTerminalApp,
+            tx,
+          }),
+        });
+      }
     }
   }
 

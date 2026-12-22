@@ -37,17 +37,33 @@ import type {
   FleetPulseSnapshot,
   FleetPulseSummary,
   FleetPulseWorkerItem,
+  FleetSessionTreeGroup,
+  FleetWorkerTreeNode,
 } from "../core/fleet-pulse";
+import type {
+  CreatedManagerSessionResult,
+  ReassignBotResult,
+  RerouteSessionResult,
+  SessionRouteEventItem,
+} from "../core/session-routing";
+import type { WorktreeAppId } from "../core/worktree-opener";
 
 export type {
   AppQuitPolicy,
+  CreatedManagerSessionResult,
   EngineMode,
   EngineSnapshot,
   FleetPulseSessionItem,
   FleetPulseSnapshot,
   FleetPulseSummary,
   FleetPulseWorkerItem,
+  FleetSessionTreeGroup,
+  FleetWorkerTreeNode,
   InstallCliSymlinksResult,
+  ReassignBotResult,
+  RerouteSessionResult,
+  SessionRouteEventItem,
+  WorktreeAppId,
 };
 
 export interface ShellGatePreview {
@@ -68,10 +84,15 @@ export interface QuickAskTarget {
   id: string;
   taskId?: string;
   sessionId?: string;
-  sessionKind?: "operator" | "task";
+  sessionKey?: string;
+  sessionKind?: "operator" | "task" | "workspace" | "main";
   managerId?: string;
   specialistId?: string;
   projectId?: string | null;
+  projectName?: string | null;
+  runtimeState?: "working" | "needs_you" | "idle";
+  primaryWorkDir?: string | null;
+  worktreePath?: string | null;
   scope?: "global" | "project";
   roleKind?: "work" | "review";
   charter?: string;
@@ -224,6 +245,7 @@ export interface ShellStatePayload {
   needsYouCount: number;
   waitingUserGates: ShellGatePreview[];
   waitingUserGatesTotal: number;
+  preferredIdeApp?: WorktreeAppId | null;
   shortcuts?: ShellShortcutsState;
   standaloneEngine?: EngineSnapshot | null;
 }
@@ -247,6 +269,41 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:create-workspace-session", botId ?? "manager"),
   openFleetMenu: (x: number, y: number): Promise<void> =>
     ipcRenderer.invoke("looper-shell:open-fleet-menu", x, y),
+  openFleetPopover: (anchor?: { x: number; y: number }): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:open-fleet-popover", anchor),
+  closeFleetPopover: (): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:close-fleet-popover"),
+  openFleetItemMenu: (input: {
+    x: number;
+    y: number;
+    routeHash: string;
+    title: string;
+    dirPath?: string | null;
+    terminalKey?: string | null;
+  }): Promise<void> => ipcRenderer.invoke("looper-shell:open-fleet-item-menu", input),
+  listWorktreeApps: (): Promise<{
+    isLocal: boolean;
+    apps: Array<{ id: WorktreeAppId; label: string }>;
+    preferredIdeApp: WorktreeAppId | null;
+    preferredTerminalApp: WorktreeAppId | null;
+  }> => ipcRenderer.invoke("looper-shell:list-worktree-apps"),
+  setPreferredIdeApp: (
+    appId: WorktreeAppId,
+  ): Promise<{ ok: boolean; preferredIdeApp: WorktreeAppId | null }> =>
+    ipcRenderer.invoke("looper-shell:set-preferred-ide-app", appId),
+  openWorktreeInIde: (
+    dirPath: string,
+    appId?: WorktreeAppId,
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:open-worktree-ide", dirPath, appId),
+  openWorktreeInTerminal: (input: {
+    dirPath: string;
+    appId?: WorktreeAppId;
+    key?: string;
+    mode?: "external" | "builtin";
+    routeHash?: string;
+  }): Promise<{ ok: boolean; sessionId?: string; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:open-worktree-terminal", input),
   getFleetPulse: (): Promise<FleetPulseSnapshot> =>
     ipcRenderer.invoke("looper-shell:get-fleet-pulse"),
   onFleetPulse: (callback: (payload: FleetPulseSnapshot) => void): (() => void) => {
@@ -293,6 +350,33 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:add-manual-server", input),
   getQuickAskTargets: (): Promise<{ ok: boolean; targets: QuickAskTarget[]; error?: string }> =>
     ipcRenderer.invoke("looper-shell:quick-ask-targets"),
+  createQuickAskSession: (input: {
+    name?: string;
+    managerId?: string;
+    profileId?: string | null;
+  }): Promise<{ ok: boolean; session?: CreatedManagerSessionResult; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-create-session", input),
+  getQuickAskRouteEvents: (input: {
+    botId?: string;
+    sessionKey?: string;
+    limit?: number;
+  }): Promise<{ ok: boolean; supported: boolean; events: SessionRouteEventItem[]; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-route-events", input),
+  reassignQuickAskSessionBot: (input: {
+    fromBotId: string;
+    sessionKey: string;
+    toBotId: string;
+    handoffSummary?: string;
+  }): Promise<{ ok: boolean; result?: ReassignBotResult; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-reassign-bot", input),
+  rerouteQuickAskSession: (input: {
+    eventId: string;
+    toBotId: string;
+    targetSessionKey?: string;
+    projectId?: string | null;
+    handoffSummary?: string;
+  }): Promise<{ ok: boolean; result?: RerouteSessionResult; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-reroute", input),
   getQuickAskLiveWorkers: (
     taskId: string,
   ): Promise<
