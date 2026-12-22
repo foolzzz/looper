@@ -629,17 +629,15 @@ async def _fields(data: Mapping[str, Any], *, update: bool, resolve_profiles: bo
     """The schedule fields in ``data``, validated, and the profile overrides and the task limits when given (each
     replaces the schedule's). Writes can defer resolving profiles until the kind is checked.
     ``enabled`` is the caller's."""
-    accepted = (*_ACCEPTED, "enabled") if update else (*_ACCEPTED, "manager_id")
-    if update and "manager_id" in data:
-        raise RequestError(HTTP_400, "a schedule's owner cannot change")
+    accepted = (*_ACCEPTED, "manager_id", "enabled") if update else (*_ACCEPTED, "manager_id")
     if "enabled" in data and not update:
         raise RequestError(HTTP_400, "a new schedule is created disabled; enable it with PUT /api/schedules/<id> "
                                      '{"enabled": true}')
     if unknown := [key for key in data if key not in accepted]:
         raise RequestError(HTTP_400, f"unknown field {unknown[0]!r}; a schedule has {', '.join(accepted)}")
     fields: dict[str, Any] = {}
-    if not update:
-        owner = data.get("manager_id", "manager")
+    if not update or "manager_id" in data:
+        owner = data.get("manager_id", "manager") if not update else data["manager_id"]
         if not isinstance(owner, str) or not owner.strip():
             raise RequestError(HTTP_400, "manager_id must be a nonempty Manager id")
         fields["manager_id"] = owner.strip()
@@ -1026,6 +1024,31 @@ async def update_schedule(schedule_id: str, data: dict[str, Any], *, now: dateti
     return {**answer, **await provider_notice.notices(before, schedule_id=schedule_id)}
 
 
+async def _check_owner_change_notify_target(
+    old_manager_id: str,
+    new_manager_id: str,
+    channel: str | None,
+    chat: str | None,
+    *,
+    allowlisted: set[tuple[str, str]],
+    conn: Any,
+) -> None:
+    """When transferring a schedule to another Manager, refuse keeping a notify_target bound exclusively to another owner."""
+    if not channel or not chat or old_manager_id == new_manager_id:
+        return
+    if (channel, chat) in allowlisted:
+        return
+    bindings = await db_chat_bindings.notification_targets(pool=conn)
+    matching = [b for b in bindings if b["channel_type"] == channel and b["chat_id"] == chat]
+    if matching and not any(b["manager_id"] == new_manager_id for b in matching):
+        bound_ids = ", ".join(sorted({b["manager_id"] for b in matching}))
+        raise RequestError(
+            HTTP_400,
+            f"notify_target ({channel} {chat!r}) is bound to {bound_ids}, not {new_manager_id!r}: "
+            f"clear notify_target or choose a chat compatible with {new_manager_id!r}",
+        )
+
+
 async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datetime | None = None,
                            runtime_root: Path | None = None, expected_version: str | None = None,
                            confirm_version: str | None = None,
@@ -1043,6 +1066,9 @@ async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datet
     if not data and stream is None:
         raise RequestError(HTTP_400, "give at least one field to change")
     fields, profiles, task_limits = await _fields(data, update=True, resolve_profiles=False)
+    allowlisted_targets: set[tuple[str, str]] = (
+        {(t["channel"], t["chat"]) for t in await _allowlisted_targets()} if "manager_id" in fields else set()
+    )
     if "kind" in fields:
         stored = await _existing(schedule_id)
         if fields.pop("kind") != stored["kind"]:
@@ -1100,6 +1126,22 @@ async def _update_schedule(schedule_id: str, data: dict[str, Any], *, now: datet
                                            fields.get("notify_chat", row["notify_chat"]), conn)
             stream_changes = (await _subscription_changes(conn, row, fields, stream, enabled=enabled, now=now)
                               if kind == Kind.SUBSCRIPTION.value else {})
+            if "manager_id" in fields and fields["manager_id"] != row["manager_id"]:
+                if error := await db_schedules.owner_error(
+                    conn, fields["manager_id"], enabled=True,
+                    template_key=fields.get("template_key"),
+                    creates_tasks=kind != Kind.SUBSCRIPTION.value,
+                    project_id=row["project_id"],
+                ):
+                    raise RequestError(HTTP_400, error)
+                await _check_owner_change_notify_target(
+                    row["manager_id"],
+                    fields["manager_id"],
+                    fields.get("notify_channel", row["notify_channel"]),
+                    fields.get("notify_chat", row["notify_chat"]),
+                    allowlisted=allowlisted_targets,
+                    conn=conn,
+                )
             if data != {"enabled": False} and kind != Kind.SUBSCRIPTION.value:
                 try:
                     await effective_schedule(conn, {**row, **fields,

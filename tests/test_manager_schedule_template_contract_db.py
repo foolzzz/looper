@@ -168,7 +168,7 @@ def test_selection_omission_replacement_and_explicit_clear(monkeypatch, tmp_path
     ({"template_inputs": {"unknown": "value"}}, "no input"),
     ({"template_inputs": {"url": 7}}, "static strings"),
     ({"template_inputs": {"url": "file:///tmp/source"}}, "http or https"),
-    ({"template_inputs": None}, "static strings"), ({"manager_id": "manager"}, "unknown key")])
+    ({"template_inputs": None}, "static strings"), ({"manager_id": "manager"}, "cannot assign or transfer")])
 @pytest.mark.parametrize("raise_cap", [False, True], ids=["immediate", "confirmation"])
 def test_invalid_owner_template_input_combinations_leave_schedule_unchanged(monkeypatch, tmp_path, patch, reason,
                                                                           raise_cap):
@@ -181,7 +181,7 @@ def test_invalid_owner_template_input_combinations_leave_schedule_unchanged(monk
         before = await _read(sid)
         fields = {**patch, **({"daily_budget_usd": 2} if raise_cap else {})}
         (answer,) = await chat.say("Change selection", (TOOL, {"action": "update", "schedule": sid, "fields": fields}))
-        assert _error(answer) in {"invalid", "conflict"} and reason in answer["error"]["message"]
+        assert _error(answer) in {"invalid", "conflict", "forbidden"} and reason in answer["error"]["message"]
         assert await _read(sid) == before
         assert "Private foreign report" not in str(answer) and "Different owner report" not in str(chat.turns)
     run_db(test, monkeypatch, timeout=120)

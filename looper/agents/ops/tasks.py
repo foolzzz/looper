@@ -31,7 +31,7 @@ from .. import task_templates, task_workspaces
 from ..managers_api import TaskPolicy
 from ..task_templates import TaskTemplate, TemplateError
 from ..gate_service import origin_chat, post_message as post_gate_message
-from ..message import CancelBy, MessageEnvelope, MessageType, is_lark, planner_address
+from ..message import CancelBy, MessageEnvelope, MessageType, is_lark, manager_address, planner_address
 from ..projects import HTTP_404, HTTP_409, PROFILES_NOTE, TASK_PROFILE_ROLES, RequestError
 from ..projects import edit_requirement, profile_choices, project_name, rename_task, set_task_agents
 from ..projects import add_task_supplement, check_task_control, control_task
@@ -357,11 +357,63 @@ async def _start_allowed(turn: Turn) -> bool:
     return not turn.autonomous and await operator_call(turn)
 
 
+async def _resolve_target_manager_id(call: Call, placement: Placement) -> str:
+    """Resolve the target dispatch Manager/Bot for a new task.
+
+    Precedence:
+      1. Explicit ``arguments.get("manager_id")`` (validated: exists, enabled, not deleted;
+         restricted non-operator Managers cannot dispatch to a different manager_id).
+      2. ``placement.project["default_manager_id"]`` when set, existing, enabled and not deleted,
+         for API clients, operators, or the default secretary (``call.manager_id == "manager"``).
+      3. Fallback to ``call.manager_id``.
+    """
+    from ..managers_api import ManagerTools
+
+    explicit = call.arguments.get("manager_id")
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise OpError(ErrorCode.INVALID, "manager_id must be a nonempty Manager id")
+        target_id = explicit.strip()
+        restricted = (
+            call.turn.channel != API_CHANNEL
+            and (call.scoped or call.scope.tasks.project_ids is not None
+                 or call.scope.tool_scope is ManagerTools.TASKS)
+        )
+        if restricted and target_id != call.manager_id:
+            raise OpError(ErrorCode.FORBIDDEN,
+                          "this Manager cannot dispatch tasks to another Manager; omit manager_id or target itself")
+        target = await db_managers.get_manager(target_id, include_deleted=True)
+        if target is None or target.get("deleted_at") is not None:
+            raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} does not exist or was deleted")
+        if not target.get("enabled"):
+            raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} is disabled; enable the Manager first")
+        if (placement.project is not None and target.get("task_scope") == "projects"
+                and placement.project["id"] not in (target.get("scope_project_ids") or ())):
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"manager_id {target_id!r} is scoped to other projects and cannot handle project "
+                          f"{placement.name!r}")
+        return target_id
+
+    if (placement.project is not None
+            and (default_mid := placement.project.get("default_manager_id"))
+            and (call.turn.channel == API_CHANNEL or call.manager_id == "manager")):
+        target = await db_managers.get_manager(default_mid, include_deleted=True)
+        if target is not None and target.get("deleted_at") is None and target.get("enabled"):
+            return default_mid
+        logger.warning(
+            "project %s default_manager_id=%s is unavailable (deleted or disabled); falling back to %s",
+            placement.project.get("id"), default_mid, call.manager_id,
+        )
+
+    return call.manager_id
+
+
 async def _new_project(call: Call) -> str | None:
     """None when the task's project exists; else the question whether to create it (the call is ``high``)."""
     template, _ = await _template_of(call)
     placement = await effective_placement(template, call.arguments)
     _placement_in_scope(call, placement)
+    await _resolve_target_manager_id(call, placement)
     await _profile_choices(call.arguments.get("profiles"), clearing=False)
     if placement.project is not None:
         return None
@@ -421,6 +473,7 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
     if origin_session is not None and placement.project is None:
         raise OpError(ErrorCode.NOT_FOUND, "no such task in this chat")
     _placement_in_scope(call, placement)
+    target_manager_id = await _resolve_target_manager_id(call, placement)
     name, project, work_dir = placement.name, placement.project, placement.work_dir
     profiles = await _merged_profiles(template, arguments)
     if arguments.get("profiles"):
@@ -461,7 +514,7 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
         "correlation_id": envelope.correlation_id if envelope is not None else "", "origin_channel_id": origin or "",
         **(target.columns() if target is not None else {}),
         "original_user_text": (str(envelope.payload.get("text") or "") or None) if envelope is not None else None,
-        "manager_id": call.manager_id, "client_id": turn.client_id, "initiator": initiator,
+        "manager_id": target_manager_id, "client_id": turn.client_id, "initiator": initiator,
     }
     if origin_session is not None:
         row["origin_session"] = origin_session
@@ -512,7 +565,7 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
     asked = arguments.get("start") is True
     held = None
     if asked:
-        held = await _start_created(call, task_id, created, origin_session)
+        held = await _start_created(call, task_id, created, origin_session, target_manager_id=target_manager_id)
     started = asked and held is None
     if turn.group or origin_session is not None:
         if started:
@@ -540,7 +593,7 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
             turn.created_task_blocks[task_id] = block
     answer = {"task_id": task_id, "name": shown, "status": "started" if started else "ready",
               "project": project["name"], "project_created": created, "work_dir": result["work_dir"],
-              "workspace_mode": result["workspace"]["mode"]}
+              "workspace_mode": result["workspace"]["mode"], "manager_id": target_manager_id}
     if asked:
         answer["started"] = started
         if held is not None:
@@ -549,7 +602,8 @@ async def _create(call: Call, *, origin_session: str | None = None, origin_chat:
     return answer
 
 
-async def _start_created(call: Call, task_id: str, created_project: bool, origin_session: str | None) -> str | None:
+async def _start_created(call: Call, task_id: str, created_project: bool, origin_session: str | None, *,
+                         target_manager_id: str | None = None) -> str | None:
     """Start the task ``call`` just created (``start``), as ``looper_task_control`` starts a ready task; None once
     started, else why it was left ready. Only the operator's own turn starts it (direct or in an explicitly bound
     group); a new project only through the confirmation that named the start; a project made by someone else
@@ -559,13 +613,14 @@ async def _start_created(call: Call, task_id: str, created_project: bool, origin
     if (call.confirmation.get(START_WITH_PROJECT) is True) != created_project:
         return "the project was not the one the user confirmed to create"
     from ..projects import start_ready_task
+    source = manager_address(target_manager_id) if target_manager_id else call.manager_address
     try:
         if call.mark_task is not None:  # before the start: a mark that cannot be written leaves the task ready
             await call.mark_task(task_id)
         await start_ready_task(
             task_id,
             call.platform.bus,
-            call.manager_address,
+            source,
             live_workers=getattr(call.platform, "live_workers", None),
         )
     except RequestError as exc:
@@ -638,11 +693,12 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
             raise OpError(ErrorCode.CONFLICT, f"task {task_id} is {status}, not ready: start only starts a task that "
                                               f"was created and never started{hint}")
         from ..projects import start_ready_task
+        source = manager_address(str(task.get("manager_id") or call.manager_id))
         try:
             await start_ready_task(
                 task_id,
                 call.platform.bus,
-                call.manager_address,
+                source,
                 live_workers=getattr(call.platform, "live_workers", None),
             )
         except RequestError as exc:
@@ -916,6 +972,10 @@ TOOLS: tuple[Tool, ...] = (
                                                           "commit a worktree task starts from (default: what the "
                                                           "directory has checked out)."},
                 "goal_id": {"type": "string", "description": "A short kebab-case id for the task's goal."},
+                "manager_id": {"type": "string", "minLength": 1,
+                               "description": "Optional target Manager/Bot id to dispatch this task to (e.g. "
+                                              "'manager-triage'). Leave out to inherit the project's "
+                                              "default_manager_id or fall back to the default Manager ('manager')."},
                 "profiles": {**_PROFILES_SCHEMA, "description": "An Agent Profile (id or name) the user chose for "
                                                                 "some of the task's roles."},
                 "start": {"type": "boolean", "description": "true to create and start the task in this call (default "

@@ -41,6 +41,8 @@ PROJECT["properties"]["acceptance_checks"] = ACCEPTANCE_CHECKS
 PROJECT["properties"]["sandbox_exemption"] = {"type": "string", "enum": ["exempt"]}
 PROJECT["properties"]["sandbox_exemption_reason"] = _STR
 PROJECT["properties"]["knowledge_dir"] = _NULL_STR
+PROJECT["properties"]["default_manager_id"] = _NULL_STR
+PROJECT["properties"]["default_manager_name"] = _NULL_STR
 INPUT_EXECUTION = {}
 for field, schema in EXECUTION.items():
     if field in ("task_budget_usd", "room_consult_budget_usd"):
@@ -53,7 +55,8 @@ for field, schema in EXECUTION.items():
         schema = {"anyOf": [schema, {"const": ""}]}
     INPUT_EXECUTION[field] = schema
 PATCH_FIELDS = {"name": _STR, "description": _STR, "work_dir": _STR, "background": _STR,
-                "default_workflow": _NULL_STR, "knowledge_dir": _NULL_STR, **INPUT_EXECUTION}
+                "default_workflow": _NULL_STR, "default_manager_id": _NULL_STR, "knowledge_dir": _NULL_STR,
+                **INPUT_EXECUTION}
 PATCH = {**_object(PATCH_FIELDS, [], closed=True), "minProperties": 1}
 PROJECT_RESULT = _object({"project": PROJECT})
 DELETED = _object({"deleted": _STR})
@@ -62,7 +65,7 @@ MOVED = _object({"project": PROJECT, "old_dir": _STR, "new_dir": _STR, "link_old
     "notes": _object({"moved": _BOOL, "from": _STR, "to": _STR, "reason": _STR}, required=("moved",))})
 # The Manager's compact project leaves out the advisor's settings while the project's advisor is off (the advisor
 # RFC, section 13: what the model sees stays as it was).
-COMPACT_PROJECT = _object({key: value for key, value in PROJECT["properties"].items() if key != "knowledge_dir"}, [name for name in PROJECT["properties"] if name not in (*ADVISOR_FIELDS, *SUBAGENT_FIELDS, "acceptance_checks", "memory_lessons", "knowledge_dir", "sandbox_exemption", "sandbox_exemption_reason")])
+COMPACT_PROJECT = _object({key: value for key, value in PROJECT["properties"].items() if key != "knowledge_dir"}, [name for name in PROJECT["properties"] if name not in (*ADVISOR_FIELDS, *SUBAGENT_FIELDS, "acceptance_checks", "memory_lessons", "knowledge_dir", "default_manager_id", "default_manager_name", "sandbox_exemption", "sandbox_exemption_reason")])
 COMPACT_PROJECT_RESULT = _object({"project": COMPACT_PROJECT})
 COMPACT_MOVED = {**MOVED, "properties": {**MOVED["properties"], "project": COMPACT_PROJECT}}
 MOVE_PREVIEW = _object({"old_dir": _STR, "new_dir": _STR, "impact": _STR, "move_version": _STR})

@@ -28,7 +28,7 @@ from ...db import (api_clients as db_clients, client_requests as db_requests, ma
                    tasks as db_tasks, user_gates as db_user_gates)
 from .. import client_requests, gate_service, projects, receipts, receipts_settings
 from ..managers_api import DEFAULT_MANAGER_ID
-from ..message import CancelBy, channel_address
+from ..message import CancelBy, channel_address, manager_address
 from ..tiers.journal import clip
 from ..user_gates import MESSAGE_MAX_CHARS
 from . import (API_CHANNEL, SELF, TOOL_CLIENT_CONFIRM, Call, ClientConfirmRule, ErrorCode, OpError, Risk, Tool, Turn,
@@ -180,7 +180,9 @@ async def _client_control(call: Call) -> dict[str, Any]:
         task_id = call.arguments["task_id"]
         task = await db_tasks.get_task(task_id)
         if task is not None and task["status"] == db_tasks.DRAFT:
-            await answered(projects.start_ready_task(task_id, call.platform.bus, call.manager_address))
+            source = manager_address(str(task.get("manager_id") or call.manager_id))
+            await answered(projects.start_ready_task(task_id, call.platform.bus, source,
+                                                     live_workers=getattr(call.platform, "live_workers", None)))
             return {"task_id": task_id, "started": True}
     return await _control(call, by=CancelBy.USER)
 

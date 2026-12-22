@@ -53,7 +53,7 @@ ENABLE_QUESTION = "要启用吗？回复「启用」就启用，之后按规则�
 GROUP_ENABLE_QUESTION = "要启用吗？@我回复「启用」就启用，之后按规则无人值守地运行。"
 # A schedule's settings as the user is shown them, in this order; ``fields.profiles`` is the API's profile_overrides.
 FIELD_WORDS = {
-    "name": "名称", "cron": "时间规则", "timezone": "时区", "work_dir": "目录", "requirement": "需求",
+    "name": "名称", "manager_id": "负责管家", "cron": "时间规则", "timezone": "时区", "work_dir": "目录", "requirement": "需求",
     "kind": "类型", "command": "命令", "env": "环境变量", "env_file": "环境文件",
     "success_deadline": "最晚成功时间", "alert_policy": "告警阈值",
     "overlap": "上一次还在运行时", "max_parallel_runs": "同时运行的上限", "catch_up": "错过的触发",
@@ -126,6 +126,7 @@ def _run_listed(run: Mapping[str, Any]) -> dict[str, Any]:
 
 def _listed(view: Mapping[str, Any]) -> dict[str, Any]:
     return {"schedule_id": view["schedule_id"], "name": view["name"], "project": view["project_name"],
+            "manager_id": view.get("manager_id", "manager"), "manager_name": view.get("manager_name"),
             "cron": view["cron"], "timezone": view["timezone"], "description": view["description"], "kind": view["kind"],
             "enabled": view["enabled"], "next_fire_at": view["next_fire_at"],
             "user_gates": view["user_gates"], "notify_format": view["notify_format"],
@@ -209,6 +210,9 @@ async def _authorize(call: Call) -> None:
                                                "general Manager or the dashboard to change or run them")
     if action in ("create", "update"):
         fields = arguments.get("fields") or {}
+        if "manager_id" in fields and fields["manager_id"] != call.manager_id:
+            raise OpError(ErrorCode.FORBIDDEN, "this Manager cannot assign or transfer schedules to another Manager; "
+                                               "use the general Manager or the dashboard")
         if fields.get("kind") == schedules.Kind.COMMAND.value or any(
                 key in fields for key in ("command", "env", "env_file", "gate_command", "gate_timeout_seconds")):
             raise OpError(ErrorCode.FORBIDDEN, "this Manager manages agent schedules only; use the general "
@@ -284,7 +288,7 @@ async def _schedules(call: Call) -> dict[str, Any]:
     if action == "get":
         view = await _in_scope(call, (await answered(schedules.get_schedule(row["id"])))["schedule"])
         runs = await answered(schedules.list_runs(row["id"], {"limit": str(RUNS_SHOWN), "skips": "hide"}))
-        return {"schedule": {**{k: v for k, v in view.items() if k not in {"last_run", "manager_id", "manager_name"}},
+        return {"schedule": {**{k: v for k, v in view.items() if k != "last_run"},
                              **({"subscription": _subscription_for_manager(view["subscription"])}
                                 if view.get("subscription") else {}),
                              "requirement": clip(view["requirement"], 1_000)},
@@ -333,7 +337,10 @@ async def _create(call: Call) -> dict[str, Any]:
     _required(arguments, "create", "project")
     project = await project_named(arguments["project"])
     data = _fields(arguments, "create")
-    data["manager_id"] = call.manager_id
+    if call.scoped or call.scope.tool_scope is ManagerTools.TASKS:
+        data["manager_id"] = call.manager_id
+    else:
+        data["manager_id"] = data.get("manager_id") or call.manager_id
     bot = parse_channel_id(turn.channel_id)
     if ("notify_target" not in data and (is_lark(turn.channel) or turn.channel == "telegram") and turn.sender
             and (bot is None or bot.builtin)):
@@ -628,6 +635,8 @@ def _money(value: Any, unset: str) -> str:
 def _shown(key: str, view: Mapping[str, Any], names: Mapping[str, str]) -> str:
     """A setting of a schedule's view as the user is shown it."""
     value = view.get(key)
+    if key == "manager_id":
+        return f"{view.get('manager_name') or value}（{value}）" if value else "默认管家（manager）"
     if key == "kind":
         return "命令（不经过 agent，不花模型额度）" if value == "command" else "agent 任务"
     if key == "command":
@@ -784,7 +793,9 @@ _FIELDS = {
                                       "description": "Alert after this many seconds without success; null: default."},
         "alert_overlap_after": {"type": ["integer", "null"],
                                 "description": "Alert after this many consecutive overlap skips; 0: off; null: default."},
-        "name": {"type": "string"}, "cron": {"type": "string", "description": "5 fields."},
+        "name": {"type": "string"}, "manager_id": {"type": "string", "minLength": 1,
+                 "description": "Dispatch Manager/Bot id (default 'manager'); unscoped callers may set or update it."},
+        "cron": {"type": "string", "description": "5 fields."},
         "timezone": {"type": "string", "description": "IANA."}, "requirement": {"type": "string"},
         "work_dir": {"type": "string", "description": "'' for the project's."},
         "overlap": {"type": "string", "enum": [o.value for o in schedules.Overlap]},

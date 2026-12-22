@@ -82,8 +82,9 @@ _FIELDS = {
 }
 SCHEDULE_CREATE = _object({**_FIELDS,
                            "manager_id": {"type": "string", "minLength": 1}}, ["name", "cron"], closed=True)
-SCHEDULE_PATCH = {**_object({**_FIELDS, "enabled": _BOOL}, [], closed=True),
-                  "anyOf": [{"required": [key]} for key in (*_FIELDS, "enabled")]}
+SCHEDULE_PATCH = {**_object({**_FIELDS, "manager_id": {"type": "string", "minLength": 1}, "enabled": _BOOL}, [],
+                            closed=True),
+                  "anyOf": [{"required": [key]} for key in (*_FIELDS, "manager_id", "enabled")]}
 SCHEMAS = {"ScheduleCreate": SCHEDULE_CREATE, "SchedulePatch": SCHEDULE_PATCH}
 RESULTS = {
     "schedules.create": _object({"schedule": LISTED_SCHEDULE, "enabled": _BOOL}),

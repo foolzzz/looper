@@ -54,7 +54,7 @@ def test_template_inputs_save_reload_details_and_keyboard(dashboard, tmp_path, w
     field.press("Tab")
     expect(field).not_to_be_focused()
     page.get_by_role("button", name="Create", exact=True).click()
-    expect(page.get_by_text("Owner: Review. Ownership cannot be changed.", exact=True)).to_be_visible()
+    expect(page.get_by_label("Owner", exact=True)).to_have_value("manager-review")
     schedule = state["schedules"][0]
     schedule["template_name"] = "Report review"
     assert schedule["template_key"] == "report"
@@ -162,7 +162,7 @@ def test_unavailable_saved_template_can_be_cleared(dashboard):
     page.get_by_label("Task template", exact=True).select_option("report")
     page.get_by_label("Report URL *", exact=True).fill("https://example.org/report")
     page.get_by_role("button", name="Create", exact=True).click()
-    expect(page.get_by_text("Owner: Review. Ownership cannot be changed.", exact=True)).to_be_visible()
+    expect(page.get_by_label("Owner", exact=True)).to_have_value("manager-review")
     rows = managers()
     rows[1]["templates"] = []
     page.route("**/api/v1/managers/list", lambda route: route.fulfill(

@@ -284,7 +284,8 @@ RESULTS: dict[str, dict[str, Any]] = {
         "gates": _array(), "waits": _array()}),
     "task_create": _object({
         **_TASK_ID_ONLY, "name": _STR, "status": _STR, "project": _STR, "project_created": _BOOL, "work_dir": _STR,
-        "workspace_mode": _STR}),
+        "workspace_mode": _STR, "manager_id": _STR},
+        ["task_id", "name", "status", "project", "project_created", "work_dir", "workspace_mode"]),
     "task_instruct": _object({**_TASK_ID_ONLY, "supplement_id": {"type": ["integer", "string"]}, "note": _STR}),
     "gates.list": _object({"gates": _array(), "total": _INT, "counts": _OBJ, "limit": _INT, "offset": _INT}),
     "gates.messages": _object({**_TASK_ID_ONLY, "gate": _OBJ, "messages": _array()}),

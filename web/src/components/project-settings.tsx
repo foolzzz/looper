@@ -4,9 +4,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
-  deleteProject, moveProjectDirectory, previewProjectDelete, previewProjectMove, updateProject,
-  type Project, type ProjectMovePreview, type ProjectMoveResult, type ProjectUpdate,
+  deleteProject, fetchManagers, moveProjectDirectory, previewProjectDelete, previewProjectMove, updateProject,
+  type ManagerInfo, type Project, type ProjectMovePreview, type ProjectMoveResult, type ProjectUpdate,
 } from "@/lib/api";
+import { SELECT } from "@/components/registry-ui";
 import { SkillProposalsSetting } from "@/components/skill-proposals";
 import { ProjectBackgroundField, backgroundTooLong } from "@/components/project-background-field";
 import { useLocale } from "@/lib/i18n";
@@ -26,6 +27,7 @@ interface Draft {
   name: string;
   workDir: string;
   knowledgeDir: string;
+  defaultManagerId: string;
   description: string;
   background: string;
   execution: ExecutionDraft;
@@ -36,6 +38,7 @@ function draftOf(project: Project): Draft {
     name: project.name,
     workDir: project.work_dir,
     knowledgeDir: project.knowledge_dir ?? "",
+    defaultManagerId: project.default_manager_id ?? "",
     description: project.description,
     background: project.background,
     execution: executionDraft(project),
@@ -49,6 +52,7 @@ function changesOf(draft: Draft, project: Project): ProjectUpdate {
   if (draft.description.trim() !== project.description) fields.description = draft.description.trim();
   if (draft.workDir.trim() !== project.work_dir) fields.work_dir = draft.workDir.trim();
   if ((draft.knowledgeDir.trim() || null) !== (project.knowledge_dir ?? null)) fields.knowledge_dir = draft.knowledgeDir.trim() || null;
+  if ((draft.defaultManagerId || null) !== (project.default_manager_id ?? null)) fields.default_manager_id = draft.defaultManagerId || null;
   if (draft.background !== project.background) fields.background = draft.background;
   return fields;
 }
@@ -166,7 +170,19 @@ export function ProjectSettingsForm({ project, projectsRoot = "", onDeleted }: {
   const [deleteError, setDeleteError] = useState("");
   const [saved, setSaved] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<{ impact: string } | V1PendingConfirmation | null>(null);
+  const [managers, setManagers] = useState<ManagerInfo[]>([]);
   const cancelDeleteRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let alive = true;
+    fetchManagers().then((rows) => { if (alive) setManagers(rows); }, () => {});
+    return () => { alive = false; };
+  }, []);
+
+  const enabledBots = managers.filter((m) => m.id !== "manager" && m.enabled);
+  const savedMissingManager = Boolean(
+    draft.defaultManagerId && !enabledBots.some((m) => m.id === draft.defaultManagerId),
+  );
 
   useEffect(() => {
     if (confirmDelete && !busy) cancelDeleteRef.current?.focus();
@@ -279,6 +295,35 @@ export function ProjectSettingsForm({ project, projectsRoot = "", onDeleted }: {
             {tx(
               "相对于知识库的目录。留空保持当前行为；保存不会迁移现有文档。",
               "Directory relative to the knowledge vault. Leave empty to keep current behavior; saving does not move existing documents.",
+            )}
+          </p>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-default-manager`} className="text-xs font-medium text-muted-foreground">
+            {tx("默认派发 Bot", "Default dispatch Bot")}
+          </label>
+          <select
+            id={`${id}-default-manager`}
+            value={draft.defaultManagerId}
+            onChange={(e) => set("defaultManagerId")(e.target.value)}
+            className={SELECT}
+          >
+            <option value="">{tx("默认（秘书）", "Default (Secretary)")}</option>
+            {enabledBots.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} ({m.id})
+              </option>
+            ))}
+            {savedMissingManager && (
+              <option value={draft.defaultManagerId}>
+                {project.default_manager_name || draft.defaultManagerId}
+              </option>
+            )}
+          </select>
+          <p className="text-xs text-muted-foreground">
+            {tx(
+              "未显式指定目标 Bot 时，该项目的新建任务（如 loopercli task-create）默认派发给此 Bot。",
+              "New tasks in this project (e.g. loopercli task-create) route to this Bot when no target Bot is explicitly specified.",
             )}
           </p>
         </div>

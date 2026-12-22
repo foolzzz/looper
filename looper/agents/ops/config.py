@@ -159,7 +159,7 @@ async def _project_action(call: Call) -> dict[str, Any]:
                 **({"projects_root": listed["projects_root"]} if listed["projects_root"] else {})}
     if action == "create":
         _required(arguments, action, "name")
-        fields = {"name": arguments["name"], **_given(arguments, ("work_dir", "background"))}
+        fields = {"name": arguments["name"], **_given(arguments, ("work_dir", "background", "default_manager_id"))}
         return {"project": await answered(projects.create_project(fields))}
     _required(arguments, action, "project")
     if call.confirmation.get("project_id"):
@@ -172,8 +172,8 @@ async def _project_action(call: Call) -> dict[str, Any]:
     if action == "get":
         return {"project": projects.project_view(project)}
     if action == "update":
-        fields = _given(arguments, ("name", "work_dir", "background", "dependency_conditions"),
-                        clears=("dependency_conditions",))
+        fields = _given(arguments, ("name", "work_dir", "background", "dependency_conditions", "default_manager_id"),
+                        clears=("dependency_conditions", "default_manager_id"))
         return {"project": await answered(projects.update_project(
             project["id"], fields, manager_id=call.manager_id if call.scoped else None,
             expected_directory_version=call.confirmation.get("directory_version")))}
@@ -944,6 +944,9 @@ TOOLS: tuple[Tool, ...] = (
                 "name": {"type": "string", "minLength": 1, "description": "create: its name; update: its new name."},
                 "work_dir": {"type": "string", "description": "Its default absolute directory; '' for none."},
                 "background": {"type": "string", "description": "What its agents should know."},
+                "default_manager_id": {"type": "string",
+                                       "description": "Default dispatch Manager/Bot id for tasks in this project; "
+                                                      "'' or null clears back to the default Manager ('manager')."},
                 "dependency_conditions": {"type": ["string", "null"], "enum": ["on", "off", None],
                                           "description": "update: enable, disable or inherit step readiness conditions."},
                 "to": {"type": "string", "description": "move: absolute destination; omit for projects root / safe project name."},
