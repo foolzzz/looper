@@ -1231,8 +1231,12 @@ class CodexAppServerSession:
         )
         self._shared_server = server
         try:
+            if self._closed:
+                raise RuntimeError("CodexAppServerSession is closed")
             resume_id = self._thread_id or self._resume_session_id
             thread_id = await self._start_thread_via_rpc(resume_id)
+            if self._closed:
+                raise RuntimeError("CodexAppServerSession is closed")
             slot = _ThreadSlot(thread_id=thread_id, stream=self._stream)
             server.register_slot(slot)
             self._shared_slot = slot
@@ -1247,9 +1251,14 @@ class CodexAppServerSession:
         """Tear down dedicated subprocess, tasks, and pending RPCs without permanently closing the session."""
         self._started = False
         self._turn_id = None
-        proc = self._process
-        reader_task = self._reader_task
-        stderr_task = self._stderr_task
+        proc, self._process = self._process, None
+        reader_task, self._reader_task = self._reader_task, None
+        stderr_task, self._stderr_task = self._stderr_task, None
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for future in pending:
+            if not future.done():
+                future.set_exception(ConnectionResetError("Codex app-server closed"))
         try:
             if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
                 with contextlib.suppress(OSError):
@@ -1271,13 +1280,13 @@ class CodexAppServerSession:
                     with contextlib.suppress(Exception):
                         await proc.wait()
         finally:
-            self._reader_task = None
-            self._stderr_task = None
-            self._process = None
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(ConnectionResetError("Codex app-server closed"))
-            self._pending.clear()
+            if reader_task is not None and not reader_task.done():
+                reader_task.cancel()
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
 
     async def _start_dedicated(self) -> str:
         if self._process is not None and (
@@ -1286,22 +1295,25 @@ class CodexAppServerSession:
             or self._process.stdin.is_closing()
         ):
             await self._teardown_dedicated()
-        if self._process is None:
-            self._stderr_tail.clear()
-            self._process = await asyncio.create_subprocess_exec(
-                *self._command,
-                cwd=self._cwd,
-                env=self._env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        if self._reader_task is None or self._reader_task.done():
-            self._reader_task = asyncio.create_task(self._read_loop(), name="codex-app-server-reader")
-        if self._process.stderr is not None and (self._stderr_task is None or self._stderr_task.done()):
-            self._stderr_task = asyncio.create_task(self._drain_stderr(), name="codex-app-server-stderr")
-
+        if self._closed:
+            raise RuntimeError("CodexAppServerSession is closed")
         try:
+            if self._process is None:
+                self._stderr_tail.clear()
+                self._process = await asyncio.create_subprocess_exec(
+                    *self._command,
+                    cwd=self._cwd,
+                    env=self._env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            if self._closed:
+                raise RuntimeError("CodexAppServerSession is closed")
+            if self._reader_task is None or self._reader_task.done():
+                self._reader_task = asyncio.create_task(self._read_loop(), name="codex-app-server-reader")
+            if self._process.stderr is not None and (self._stderr_task is None or self._stderr_task.done()):
+                self._stderr_task = asyncio.create_task(self._drain_stderr(), name="codex-app-server-stderr")
             init_resp = await self._rpc(
                 "initialize",
                 {"clientInfo": {"name": "looper", "title": None, "version": "0"}},
@@ -1312,6 +1324,8 @@ class CodexAppServerSession:
             async with self._lock:
                 await self._write({"method": "initialized"})
             thread_id = await self._start_thread_via_rpc(self._thread_id or self._resume_session_id)
+            if self._closed:
+                raise RuntimeError("CodexAppServerSession is closed")
             self._thread_id = thread_id
             self._started = True
             return thread_id
@@ -1332,7 +1346,7 @@ class CodexAppServerSession:
             try:
                 return await self._start_shared()
             except (ConnectionError, OSError, TimeoutError, RuntimeError) as exc:
-                if not self._fallback_to_dedicated:
+                if self._closed or not self._fallback_to_dedicated:
                     raise
                 logger.warning("Shared Codex app-server unavailable (%s); falling back to dedicated process", exc)
                 self._shared_pool = None

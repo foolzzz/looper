@@ -1763,3 +1763,126 @@ def test_codex_app_server_explicit_stop_permanently_closes_session(
                 await pool.close()
 
     asyncio.run(run())
+
+
+def test_codex_app_server_concurrent_stop_during_spawn_closes_and_kills_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    async def run() -> None:
+        # 1. Dedicated process spawn race
+        proc = _ControllableAppServerProc(thread_id="th-race", reply_text="never")
+        spawn_entered = asyncio.Event()
+        allow_spawn_return = asyncio.Event()
+
+        async def slow_spawn(*args: Any, **kwargs: Any) -> Any:
+            spawn_entered.set()
+            await allow_spawn_return.wait()
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_spawn)
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+        start_task = asyncio.create_task(session.start())
+        await spawn_entered.wait()
+        await session.stop()
+        allow_spawn_return.set()
+
+        with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+            await start_task
+        assert proc.terminated or proc.killed
+        assert proc.returncode is not None
+        assert session._closed is True
+        assert session._process is None
+        assert session._started is False
+        assert session.alive is False
+
+        # 2. Shared pool acquire race must release lease and NOT fall back to dedicated
+        shared_proc = _ControllableAppServerProc(thread_id="th-shared-race")
+        shared_entered = asyncio.Event()
+        allow_shared_return = asyncio.Event()
+        dedicated_spawns = 0
+
+        async def slow_pool_spawn(*args: Any, **kwargs: Any) -> Any:
+            shared_entered.set()
+            await allow_shared_return.wait()
+            return shared_proc
+
+        async def unexpected_dedicated_spawn(*args: Any, **kwargs: Any) -> Any:
+            nonlocal dedicated_spawns
+            dedicated_spawns += 1
+            return _ControllableAppServerProc(thread_id="th-unexpected")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_dedicated_spawn)
+        pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=slow_pool_spawn)
+        try:
+            shared_session = pool.open_session(
+                ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=True,
+            )
+            shared_start = asyncio.create_task(shared_session.start())
+            await shared_entered.wait()
+            await shared_session.stop()
+            allow_shared_return.set()
+            with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+                await shared_start
+            assert dedicated_spawns == 0
+            assert shared_session._shared_server is None
+            assert all(srv.leases == 0 for srv in pool._servers.values())
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
+
+
+def test_codex_app_server_teardown_dedicated_kills_orphan_when_cancelled() -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession
+
+    async def run() -> None:
+        proc = _ControllableAppServerProc(thread_id="th-orphan")
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m", process=proc)  # type: ignore[arg-type]
+        session._started = True
+
+        reader_cancelled = asyncio.Event()
+        release_reader = asyncio.Event()
+
+        async def stubborn_reader() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                reader_cancelled.set()
+                await release_reader.wait()
+                raise
+
+        async def idle_stderr() -> None:
+            await asyncio.Event().wait()
+
+        reader_task = asyncio.create_task(stubborn_reader())
+        stderr_task = asyncio.create_task(idle_stderr())
+        pending_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        session._reader_task = reader_task
+        session._stderr_task = stderr_task
+        session._pending[1] = pending_fut
+        await asyncio.sleep(0)
+
+        teardown_task = asyncio.create_task(session._teardown_dedicated())
+        try:
+            await reader_cancelled.wait()
+            # State must already be detached synchronously before any await.
+            assert session._process is None
+            assert session._reader_task is None
+            assert session._stderr_task is None
+            assert session._started is False
+            assert session._pending == {}
+            assert pending_fut.done() and isinstance(pending_fut.exception(), ConnectionResetError)
+
+            teardown_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await teardown_task
+
+            assert proc.killed is True
+            assert stderr_task.cancelling() > 0 or stderr_task.cancelled()
+        finally:
+            release_reader.set()
+            await asyncio.gather(reader_task, stderr_task, return_exceptions=True)
+
+    asyncio.run(run())
