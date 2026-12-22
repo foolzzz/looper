@@ -9,12 +9,13 @@ Supports two complementary warming layers:
    permission_mode)`` — explicitly excluding ``cwd``, ``prompt_file``,
    ``mcp_servers``, and ``model`` — so any new conversation or Live Worker
    adopts its OWN isolated process in ~0ms (1 process per session, zero
-   cross-session process sharing) and jumps straight into ``session/new`` or
-   ``session/load`` while scheduling async background replenishment.
+   cross-session process sharing) and jumps straight into ``session/new``,
+   ``session/load``, or ``session/resume`` while scheduling async background
+   replenishment.
 2. **Legacy session-bound standby pool** (``spec_fingerprint`` +
    ``prime_in_background`` / ``acquire``): pre-warms ``initialize`` +
-   ``session/new`` + optional ``session/set_model`` for exact fresh-session
-   specs.
+   ``session/new`` + optional ``session/set_model`` / ``session/set_config_option``
+   for exact fresh-session specs.
 
 Design invariants:
 - No hardcoded models or runtimes (RFC 0001 compliant).
@@ -82,6 +83,15 @@ def supports_antigravity_system_prompt_append(capabilities: Any) -> bool:
     return system_prompt.get("append") is True
 
 
+def _parse_init_can_resume(init_result: Mapping[str, Any]) -> bool:
+    """True when ACP ``agentCapabilities.sessionCapabilities`` advertises ``resume``."""
+    raw_caps = init_result.get("agentCapabilities")
+    if not isinstance(raw_caps, Mapping):
+        return False
+    sessions = raw_caps.get("sessionCapabilities")
+    return isinstance(sessions, Mapping) and "resume" in sessions and sessions.get("resume") not in (None, False)
+
+
 def _parse_init_capabilities(init_result: Mapping[str, Any]) -> tuple[dict[str, Any], bool, bool, bool]:
     """Return ``(capabilities_dict, can_load, can_add_directories, can_append_system_prompt)``."""
     raw_caps = init_result.get("agentCapabilities")
@@ -95,14 +105,15 @@ def _parse_init_capabilities(init_result: Mapping[str, Any]) -> tuple[dict[str, 
     return capabilities, can_load, can_add_directories, can_append_system_prompt
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class WarmProcessKey:
-    """Hashable key for an Option-A blank-initialized ACP process.
+    """Hashable key for an Option-A blank-initialized ACP v1 process.
 
-    Explicitly excludes session-specific fields (``cwd``, ``prompt_file``,
-    ``mcp_servers``, and ``model``) while preserving process-level identity
-    including normalized ``gemini_dir`` so a blank process is never adopted
-    with a mismatched ``--gemini-dir``.
+    Works for any ACP v1 runtime (e.g. ``agy``, ``dsh``, ``grok``). Explicitly
+    excludes session-specific fields (``cwd``, ``prompt_file``, ``mcp_servers``,
+    and ``model``) while preserving process-level identity including an optional
+    normalized per-owner state directory (``gemini_dir`` / ``state_dir``) so a
+    blank process is never adopted across incompatible home/state directories.
     """
 
     runtime_name: str
@@ -111,6 +122,35 @@ class WarmProcessKey:
     account_key: str
     permission_mode: str
     gemini_dir: str = ""
+
+    def __init__(
+        self,
+        runtime_name: str,
+        executable: str,
+        base_argv: Sequence[str],
+        account_key: str,
+        permission_mode: str,
+        gemini_dir: str = "",
+        *,
+        state_dir: str | None = None,
+    ) -> None:
+        if state_dir is not None:
+            if gemini_dir and gemini_dir != state_dir:
+                raise ValueError("WarmProcessKey received conflicting gemini_dir and state_dir")
+            resolved_dir = state_dir
+        else:
+            resolved_dir = gemini_dir
+        object.__setattr__(self, "runtime_name", runtime_name)
+        object.__setattr__(self, "executable", executable)
+        object.__setattr__(self, "base_argv", tuple(base_argv))
+        object.__setattr__(self, "account_key", account_key)
+        object.__setattr__(self, "permission_mode", permission_mode)
+        object.__setattr__(self, "gemini_dir", resolved_dir)
+
+    @property
+    def state_dir(self) -> str:
+        """Runtime-neutral alias for the normalized process state/home directory."""
+        return self.gemini_dir
 
 
 @dataclass
@@ -124,11 +164,13 @@ class WarmInitializedHandle:
     capabilities: dict[str, Any]
     created_at: float
     can_load: bool = False
+    can_resume: bool = False
     can_add_directories: bool = False
     can_append_system_prompt: bool = False
     requests_sent: int = 1
     stderr_task: asyncio.Task[str] | None = None
     label: str = "warm-acp-init"
+    tree: proc_tree.TurnTree | None = None
 
     @property
     def proc(self) -> asyncio.subprocess.Process:
@@ -234,6 +276,7 @@ def spec_fingerprint(
         "require_additional_dirs": bool(spec.require_additional_dirs),
         "model": spec.model,
         "set_model": bool(spec.set_model),
+        "config_options": [list(item) for item in spec.config_options],
         "read_only": bool(spec.read_only),
         "platform_tools_only": bool(spec.platform_tools_only),
         "allowed_mcp_servers": sorted(spec.allowed_mcp_servers),
@@ -267,6 +310,7 @@ class WarmAcpHandle:
     fingerprint: str
     created_at: float
     can_load: bool = False
+    can_resume: bool = False
     can_add_directories: bool = False
     can_append_system_prompt: bool = False
     native_system_prompt_sent: bool = False
@@ -274,6 +318,7 @@ class WarmAcpHandle:
     requests_sent: int = 0
     stderr_task: asyncio.Task[str] | None = None
     label: str = "warm-acp"
+    tree: proc_tree.TurnTree | None = None
 
     def is_alive(self) -> bool:
         """True iff the subprocess is still running with usable stdio pipes."""
@@ -449,6 +494,8 @@ async def spawn_initialized_handle(
             raise RuntimeError(f"warm {key.runtime_name} returned unsupported ACP protocolVersion")
 
         capabilities, can_load, can_add_directories, can_append_system_prompt = _parse_init_capabilities(init)
+        can_resume = _parse_init_can_resume(init)
+        tree = await asyncio.to_thread(proc_tree.track, process, label=label)
         handle = WarmInitializedHandle(
             key=key,
             process=process,
@@ -457,11 +504,13 @@ async def spawn_initialized_handle(
             capabilities=capabilities,
             created_at=clock(),
             can_load=can_load,
+            can_resume=can_resume,
             can_add_directories=can_add_directories,
             can_append_system_prompt=can_append_system_prompt,
             requests_sent=req_id,
             stderr_task=stderr_task,
             label=label,
+            tree=tree,
         )
         process = None
         stderr_task = None
@@ -518,6 +567,7 @@ async def spawn_warm_handle(
             raise RuntimeError(f"warm {spec.runtime_name} returned unsupported ACP protocolVersion")
 
         capabilities, can_load, can_add_directories, can_append_system_prompt = _parse_init_capabilities(init)
+        can_resume = _parse_init_can_resume(init)
         if spec.directories and spec.require_additional_dirs and not can_add_directories:
             raise RuntimeError(f"warm {spec.runtime_name} does not support additionalDirectories")
 
@@ -556,12 +606,25 @@ async def spawn_warm_handle(
                 runtime_name=spec.runtime_name,
             )
 
+        for config_id, value in spec.config_options:
+            req_id += 1
+            await _handshake_request(
+                process,
+                req_id,
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": config_id, "value": value},
+                timeout=SETUP_TIMEOUT_SEC,
+                runtime_name=spec.runtime_name,
+            )
+
+        tree = await asyncio.to_thread(proc_tree.track, process, label=label)
         handle = WarmAcpHandle(
             process=process,
             session_id=session_id,
             fingerprint=fp,
             created_at=clock(),
             can_load=can_load,
+            can_resume=can_resume,
             can_add_directories=can_add_directories,
             can_append_system_prompt=can_append_system_prompt,
             native_system_prompt_sent=native_system_prompt_sent,
@@ -569,6 +632,7 @@ async def spawn_warm_handle(
             requests_sent=req_id,
             stderr_task=stderr_task,
             label=label,
+            tree=tree,
         )
         process = None
         stderr_task = None
@@ -1212,6 +1276,39 @@ def default_warm_pool() -> WarmAcpPool:
     return _default_pool
 
 
+def schedule_initialized_prewarm(
+    key: WarmProcessKey,
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+    prepare: Callable[[], None] | None = None,
+    label: str | None = None,
+    spawner: InitializedSpawner | None = None,
+    pool: WarmAcpPool | None = None,
+    target_count: int = 1,
+) -> asyncio.Task[None] | None:
+    """Schedule non-blocking Option-A blank prewarming for any ACP v1 runtime.
+
+    Honors ``warm_pool_enabled()`` when no explicit ``pool`` is provided and
+    runs only ``initialize`` (never ``session/new``) so the warmed process can
+    be adopted atomically by any matching session of ``key.runtime_name``.
+    """
+    target_pool = pool if pool is not None else (default_warm_pool() if warm_pool_enabled() else None)
+    if target_pool is None:
+        return None
+    return target_pool.prime_initialized_in_background(
+        key,
+        command=command,
+        env=env,
+        cwd=cwd,
+        prepare=prepare,
+        label=label or f"{key.runtime_name} (warm-init)",
+        spawner=spawner,
+        target_count=target_count,
+    )
+
+
 def prime_agy_blank_in_background(
     *,
     executable: str,
@@ -1233,9 +1330,6 @@ def prime_agy_blank_in_background(
     """
     from .agy import ARGV_TAIL, NO_TOOLS_FLAGS, warm_process_key
 
-    target_pool = pool if pool is not None else (default_warm_pool() if warm_pool_enabled() else None)
-    if target_pool is None:
-        return None
     gdir_str = os.fspath(gemini_dir)
     argv = [
         executable,
@@ -1254,12 +1348,13 @@ def prime_agy_blank_in_background(
         permission_mode=permission_mode,
         gemini_dir=gdir_str,
     )
-    return target_pool.prime_initialized_in_background(
+    return schedule_initialized_prewarm(
         key,
         command=argv,
         env=env,
         cwd=cwd,
         prepare=prepare,
         label="agy (warm-init)",
+        pool=pool,
         target_count=target_count,
     )
