@@ -126,8 +126,10 @@ class _FakeLiveSession:
 
 
 async def _wait_for_state(dispatch_id: str, expected: str | set[str], *, timeout: float = 5.0) -> dict:
+    from tests.time_scale_support import time_scale
+
     wanted = {expected} if isinstance(expected, str) else set(expected)
-    deadline = asyncio.get_running_loop().time() + timeout
+    deadline = asyncio.get_running_loop().time() + timeout * time_scale()
     while asyncio.get_running_loop().time() < deadline:
         row = await db_live_workers.get_dispatch(dispatch_id)
         if row is not None and row["state"] in wanted:
@@ -459,8 +461,7 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             )
             did2 = started2["workers"][0]["dispatch_id"]
             await _wait_for_state(did2, "idle")
-            evicted = await db_live_workers.get_dispatch(did1)
-            assert evicted is not None and evicted["state"] == "released"
+            evicted = await _wait_for_state(did1, "released")
             assert evicted["provider_session_id"] == row1_fresh["provider_session_id"]
             assert evicted["prompt_signature"] == sig1_fresh
 
@@ -482,8 +483,10 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             steer_wt_path = Path(st_steer["workers"][0]["work_dir"])
             assert steer_wt_path.is_dir() and steer_wt_path.resolve() != repo_dir.resolve()
             assert (steer_wt_path / "README.md").is_file()
+            from tests.time_scale_support import time_scale
+
             steer_sess = sessions[-1]
-            await asyncio.wait_for(steer_sess.turn_started.wait(), timeout=2.0)
+            await asyncio.wait_for(steer_sess.turn_started.wait(), timeout=2.0 * time_scale())
 
             steered = await lw_pool.send_to_worker(task_id=tid, to=steer_did, body="Use strict typing", delivery="steer")
             assert steered["delivery_mode"] == "steered" and steered["interrupt_status"] == "steered"
@@ -505,7 +508,7 @@ def test_live_worker_pool_lifecycle_reuse_steer_lru_and_owned_paths(tmp_path: Pa
             fb_wt_path = Path(st_fb["workers"][0]["work_dir"])
             assert fb_wt_path.is_dir()
             fb_sess = sessions[-1]
-            await asyncio.wait_for(fb_sess.turn_started.wait(), timeout=2.0)
+            await asyncio.wait_for(fb_sess.turn_started.wait(), timeout=2.0 * time_scale())
             queued = await lw_pool.send_to_worker(task_id=tid, to=fb_did, body="After current turn", delivery="steer")
             assert queued["interrupt_status"] == "queued_after_turn"
             gates["fallback@s"].set()

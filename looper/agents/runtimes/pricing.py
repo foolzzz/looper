@@ -137,6 +137,10 @@ BUILTIN_PRICES: Mapping[str, ModelPrice] = {
     "claude-sonnet-5-5": _p(2.00, 10.00, 0.20, 2.50, 4.00),
     "claude-haiku-4-5": _p(1.00, 5.00, 0.10, 1.25, 2.00),
     # OpenAI, standard tier, up to 272K input tokens: GPT-5.6 and later bill a cache write at 1.25x input.
+    # checked 2026-12-21: GPT-6.2 Sol/Astra & GPT-6.1 Terra standard tier
+    "gpt-6.2-sol": _p(2.00, 10.00, 0.10, 2.50),
+    "gpt-6.2-astra": _p(8.00, 40.00, 0.40, 10.00),
+    "gpt-6.1-terra": _p(1.00, 5.00, 0.05, 1.25),
     "gpt-6.1-sol": _p(2.00, 10.00, 0.10, 2.50),
     "gpt-6-sol": _p(2.00, 10.00, 0.20, 2.50),
     "gpt-6-luna": _p(0.10, 0.50, 0.01, 0.125),
@@ -174,6 +178,12 @@ CLAUDE_CODE_ALIASES: Mapping[str, str] = {
     "sonnet": "claude-sonnet-5-5",
     "haiku": "claude-haiku-5-5",
 }
+# DeepSeek catalog aliases that resolve to canonical built-in pricing entries.
+DEEPSEEK_MODEL_ALIASES: Mapping[str, str] = {
+    "deepseek-v4.1-flash": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4.1-pro": "deepseek-v4-pro",
+}
 _CLAUDE_CODE = "claude-code"  # the Claude Code runtime's type, whose own login a provider may be
 
 _DATE = re.compile(r"-\d{8}$")
@@ -208,7 +218,16 @@ class PriceSnapshot:
         normalized = self.normalized.get(base)
         if normalized is not None:
             return normalized
-        return self.builtin.get(base, ModelPrice())
+        builtin = self.builtin.get(base)
+        if builtin is not None:
+            return builtin
+        canonical = DEEPSEEK_MODEL_ALIASES.get(base)
+        if canonical is not None:
+            normalized = self.normalized.get(canonical)
+            if normalized is not None:
+                return normalized
+            return self.builtin.get(canonical, ModelPrice())
+        return ModelPrice()
 
     def __call__(self, model: str, usage: Usage) -> float | None:
         return self.model_price(model).cost(usage)
@@ -236,7 +255,11 @@ def pricer(provider: LegacyProviderSpec | ProviderSpec | ResolvedModel, *,
     normalized: dict[str, ModelPrice] = {}
     for entry in entries:
         base = base_model(entry.name)
-        fallback = builtin.get(aliases.get(base, base), ModelPrice())
+        alias = aliases.get(base, base)
+        if alias in builtin:
+            fallback = builtin[alias]
+        else:
+            fallback = builtin.get(DEEPSEEK_MODEL_ALIASES.get(alias, ""), ModelPrice())
         # A model's one-hour write price is the built-in one: a catalog entry sets only the four.
         price = ModelPrice(**{name: getattr(entry, name) if getattr(entry, name) is not None
                              else getattr(fallback, name) for name in PRICE_FIELDS},

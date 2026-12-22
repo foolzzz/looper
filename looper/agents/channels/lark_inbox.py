@@ -166,6 +166,20 @@ class LarkInbox(SQLiteInbox):
                 "start = excluded.start, end = excluded.end", (chat_id, start, end))
 
     @serialized
+    def advance_debt(self, chat_id: str, new_start: float, end: float) -> None:
+        """Advance a chat's owed catch-up cursor forward and reset its retry count."""
+        if new_start >= end:
+            with self._db:
+                self._db.execute("DELETE FROM catchup_debt WHERE chat_id = ?", (chat_id,))
+            return
+        with self._db:
+            self._db.execute(
+                "INSERT INTO catchup_debt (chat_id, start, end, attempts) VALUES (?, ?, ?, 0) "
+                "ON CONFLICT(chat_id) DO UPDATE SET start = excluded.start, end = max(end, excluded.end), attempts = 0",
+                (chat_id, new_start, end),
+            )
+
+    @serialized
     def complete(self, chat_id: str) -> None:
         with self._db:
             self._db.execute("DELETE FROM catchup_debt WHERE chat_id = ?", (chat_id,))

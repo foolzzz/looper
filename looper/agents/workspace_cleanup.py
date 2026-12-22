@@ -45,9 +45,9 @@ def _normalize_statuses(raw: Sequence[str] | None) -> tuple[str, ...]:
 
 
 async def _find_orphaned_manager_tasks(pool: Any) -> list[dict[str, Any]]:
-    """Non-default manager_id tasks whose manager row is missing or archived."""
+    """Non-default manager_id tasks whose manager row is missing, disabled, soft-deleted, or archived."""
     archived_mgrs = await managers_api.list_archived_manager_ids(pool=pool)
-    existing_rows = await pool.fetch("SELECT id FROM managers WHERE enabled = TRUE")
+    existing_rows = await pool.fetch("SELECT id FROM managers WHERE enabled = TRUE AND deleted_at IS NULL")
     active_mgrs = {str(r["id"]) for r in existing_rows} - set(archived_mgrs)
     active_mgrs.add(managers_api.DEFAULT_MANAGER_ID)
     rows = await pool.fetch(
@@ -227,6 +227,37 @@ async def cleanup_workspaces(
             re_ids = [str(r["id"]) for r in orphaned_mgr_tasks]
             await db.execute(
                 "UPDATE tasks SET manager_id = $1 WHERE id = ANY($2::text[])",
+                managers_api.DEFAULT_MANAGER_ID,
+                re_ids,
+            )
+            # Re-home non-colliding Bot Sessions linked to these tasks and clear stale provider runtime state.
+            await db.execute(
+                """
+                UPDATE manager_sessions ms
+                SET manager_id = $1,
+                    session_id = NULL,
+                    runtime_type = NULL,
+                    profile_id = NULL,
+                    provider_id = NULL
+                WHERE ms.legacy_task_id = ANY($2::text[])
+                  AND ms.manager_id <> $1
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM manager_sessions existing
+                      WHERE existing.manager_id = $1
+                        AND existing.session_key = ms.session_key
+                  )
+                """,
+                managers_api.DEFAULT_MANAGER_ID,
+                re_ids,
+            )
+            await db.execute(
+                """
+                UPDATE live_worker_dispatches
+                SET manager_id = $1, updated_at = now()
+                WHERE task_id = ANY($2::text[])
+                  AND manager_id <> $1
+                """,
                 managers_api.DEFAULT_MANAGER_ID,
                 re_ids,
             )

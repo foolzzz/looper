@@ -1030,3 +1030,253 @@ def test_only_a_session_over_acp_can_interrupt_a_turn() -> None:
     assert session.can_interrupt
     session._fallback = True
     assert not session.can_interrupt and not session._legacy.can_interrupt
+
+
+# --- Option-A WarmAcpPool integration (RFC 0002) ---
+
+
+def test_acp_warm_argv_and_warm_process_key_exclude_session_fields(tmp_path: Path) -> None:
+    from looper.agents.runtimes.grok_acp import acp_warm_argv, warm_process_key
+
+    home = tmp_path / "sessions" / "manager"
+    launch_a = AcpLaunch("grok", model="grok-4.7", effort="low", trust=True, web_search=True)
+    launch_b = AcpLaunch("grok", model="grok-4.6", effort="xhigh", trust=True, web_search=True)
+    launch_untrusted = AcpLaunch("grok", model="grok-4.7", effort="low", trust=False, web_search=True)
+
+    # acp_argv stays unchanged (retains -m and --effort for cold spawn).
+    assert "-m" in acp_argv(launch_a, home, None) and "--effort" in acp_argv(launch_a, home, None)
+
+    warm_a = acp_warm_argv(launch_a, home, None)
+    assert "-m" not in warm_a and "--effort" not in warm_a
+    assert warm_a == [
+        "env", f"GROK_HOME={home}", f"HOME={home}", "grok", "--trust", "--no-auto-update",
+        "agent", "--always-approve", "stdio",
+    ]
+
+    key_a = warm_process_key(launch_a, home, None)
+    key_b = warm_process_key(launch_b, home, None)
+    key_untrusted = warm_process_key(launch_untrusted, home, None)
+
+    # Different model and effort share the exact same blank Option-A WarmProcessKey.
+    assert key_a == key_b
+    assert key_a.runtime_name == "grok"
+    assert key_a.executable == "grok"
+    assert key_a.account_key == "grok-default"
+    assert key_a.permission_mode == "always-approve"
+    assert key_a.state_dir == str(home)
+    assert key_untrusted != key_a
+    assert key_untrusted.permission_mode == "untrusted"
+
+
+_FAKE_WARM_ACP = FAKE_ACP + """
+    elif method == 'session/set_model':
+        if os.environ.get('FAKE_ACP_FAIL_SET_MODEL'):
+            out({'id': request, 'error': {'code': -32602, 'message': 'unsupported model'}})
+        else:
+            out({'id': request, 'result': {}})
+    elif method == 'session/set_config_option':
+        if os.environ.get('FAKE_ACP_FAIL_SET_CONFIG'):
+            out({'id': request, 'error': {'code': -32602, 'message': 'unsupported effort'}})
+        else:
+            out({'id': request, 'result': {}})
+"""
+
+
+def test_acp_grok_adopts_warm_process_configures_model_effort_and_replenishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes.grok_acp import acp_warm_argv, warm_process_key
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    _operator(tmp_path, monkeypatch)
+    root = tmp_path / "runtime"
+    grok_bin = fake_claude(tmp_path / "grok", _FAKE_WARM_ACP)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    cmd = _command(root, grok_bin, "prompt warm")
+    launch = parse_command(cmd)
+    owner_home = (root / ".local" / "grok" / "sessions" / "manager").absolute()
+    key = warm_process_key(launch, owner_home, None)
+    warm_argv = acp_warm_argv(launch, owner_home, None)
+
+    async def _run() -> dict[str, Any]:
+        session = AcpGrok(label="manager", warm_pool=pool)
+        await session.start(cmd, cwd=str(tmp_path), signature="sig", env=_launch().environment())
+        try:
+            # Prime a blank-initialized Grok ACP process ahead of turn 1.
+            await asyncio.to_thread(session._prepare_home, owner_home)
+            primed = await pool.prime_initialized(
+                key,
+                command=warm_argv,
+                env=_launch().environment(),
+                cwd=str(tmp_path),
+                label="grok-test-warm",
+            )
+            assert primed is not None
+            primed_pid = primed.process.pid
+            assert pool.initialized_size == 1
+
+            events = Events()
+            turn = await session.run_turn("hello warm", events)
+            adopted_pid = session.pid
+
+            # Wait for background replenishment task scheduled on adoption.
+            replenish_task = pool._init_priming.get(key)
+            if replenish_task is not None:
+                await replenish_task
+            replenished_size = pool.initialized_size
+            metrics = pool.metrics()
+            await session.stop()
+            return {
+                "turn": turn,
+                "primed_pid": primed_pid,
+                "adopted_pid": adopted_pid,
+                "replenished_size": replenished_size,
+                "metrics": metrics,
+            }
+        finally:
+            await pool.shutdown()
+
+    out = _go(_run())
+    assert out["adopted_pid"] == out["primed_pid"]
+    assert out["turn"].result_event["result"] == "prompt warm | hello warm | turn 1"
+    assert out["metrics"]["hits"] == 1
+    assert out["replenished_size"] == 1
+
+    reqs = [
+        json.loads(line)
+        for line in (root / ".local" / "grok" / "acp-requests.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    methods = [r.get("method") for r in reqs]
+    assert "session/set_model" in methods
+    assert "session/set_config_option" in methods
+    set_model_req = next(r for r in reqs if r.get("method") == "session/set_model")
+    assert set_model_req["params"]["modelId"] == "grok-4.7"
+    set_cfg_req = next(r for r in reqs if r.get("method") == "session/set_config_option")
+    assert set_cfg_req["params"]["configId"] == "reasoning_effort"
+    assert set_cfg_req["params"]["value"] == "low"
+
+
+@pytest.mark.parametrize("fail_env", ["FAKE_ACP_FAIL_SET_MODEL", "FAKE_ACP_FAIL_SET_CONFIG"])
+def test_acp_grok_falls_back_to_cold_spawn_when_warm_config_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_env: str,
+) -> None:
+    from looper.agents.runtimes.grok_acp import acp_warm_argv, warm_process_key
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    _operator(tmp_path, monkeypatch)
+    root = tmp_path / "runtime"
+    grok_bin = fake_claude(tmp_path / "grok", _FAKE_WARM_ACP)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    cmd = _command(root, grok_bin, "prompt fallback")
+    launch = parse_command(cmd)
+    owner_home = (root / ".local" / "grok" / "sessions" / "manager").absolute()
+    key = warm_process_key(launch, owner_home, None)
+    warm_argv = acp_warm_argv(launch, owner_home, None)
+    env = {**_launch().environment(), fail_env: "1"}
+
+    async def _run() -> dict[str, Any]:
+        session = AcpGrok(label="manager", warm_pool=pool)
+        await session.start(cmd, cwd=str(tmp_path), signature="sig", env=env)
+        try:
+            await asyncio.to_thread(session._prepare_home, owner_home)
+            primed = await pool.prime_initialized(
+                key,
+                command=warm_argv,
+                env=env,
+                cwd=str(tmp_path),
+                label="grok-test-warm-fail",
+            )
+            assert primed is not None
+            warm_pid = primed.process.pid
+            turn = await session.run_turn("hello cold fallback", Events())
+            cold_pid = session.pid
+            await session.stop()
+            return {"turn": turn, "warm_pid": warm_pid, "cold_pid": cold_pid}
+        finally:
+            await pool.shutdown()
+
+    out = _go(_run())
+    assert out["cold_pid"] is not None and out["cold_pid"] != out["warm_pid"]
+    assert out["turn"].result_event["result"] == "prompt fallback | hello cold fallback | turn 1"
+    runs = _acp_runs(root)
+    # Warm process had no -m, cold retry process carried -m grok-4.7.
+    warm_run = next(r for r in runs if r["pid"] == out["warm_pid"])
+    cold_run = next(r for r in runs if r["pid"] == out["cold_pid"])
+    assert "-m" not in warm_run["args"]
+    assert "-m" in cold_run["args"] and "grok-4.7" in cold_run["args"]
+
+
+def test_schedule_startup_grok_prewarm_uses_configured_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes.grok_acp import schedule_startup_grok_prewarm
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    _operator(tmp_path, monkeypatch)
+    root = tmp_path / "runtime"
+    grok_bin = fake_claude(tmp_path / "grok", _FAKE_WARM_ACP)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    profiles = [
+        {
+            "runtime_type": "dsh",
+            "runtime_executable": "dsh",
+            "provider": {"enabled": True},
+        },
+        {
+            "runtime_type": "grok",
+            "runtime_executable": grok_bin,
+            "web_search": True,
+            "provider": {"enabled": False},
+        },
+        {
+            "runtime_type": "grok",
+            "runtime_executable": grok_bin,
+            "web_search": True,
+            "provider": {"enabled": True, "env": {}},
+        },
+    ]
+
+    async def _run() -> dict[str, Any]:
+        try:
+            tasks = await schedule_startup_grok_prewarm(root, profiles=profiles, pool=pool)
+            assert len(tasks) == 1
+            await asyncio.gather(*tasks)
+            return {"initialized_size": pool.initialized_size, "metrics": pool.metrics()}
+        finally:
+            await pool.shutdown()
+
+    out = _go(_run())
+    assert out["initialized_size"] == 1
+    assert out["metrics"]["primed"] == 1
+
+
+def test_acp_grok_does_not_auto_prime_unprewarmed_default_pool_on_cold_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When warm_pool_enabled() is True but default_warm_pool() was never prewarmed for a key, cold spawns stay clean."""
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    _operator(tmp_path, monkeypatch)
+    root = tmp_path / "runtime"
+    grok_bin = _fake(tmp_path)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    monkeypatch.setattr(grok_acp, "warm_pool_enabled", lambda: True)
+    monkeypatch.setattr(grok_acp, "default_warm_pool", lambda: pool)
+    cmd = _command(root, grok_bin, "prompt clean")
+
+    async def _run() -> dict[str, Any]:
+        session = AcpGrok(label="planner-task-99")
+        await session.start(cmd, cwd=str(tmp_path), signature="sig", env=_launch().environment())
+        try:
+            turn = await session.run_turn("hello clean", Events())
+            await session.stop()
+            return {"turn": turn, "pending": pool.pending_count, "size": pool.initialized_size}
+        finally:
+            await pool.shutdown()
+
+    out = _go(_run())
+    assert out["turn"].result_event["result"] == "prompt clean | hello clean | turn 1"
+    assert out["pending"] == 0
+    assert out["size"] == 0
+    assert len(_acp_runs(root)) == 1
