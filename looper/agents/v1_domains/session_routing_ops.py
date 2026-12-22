@@ -77,6 +77,7 @@ OPERATIONS = (
                 "state": {"type": "string", "enum": ["proposed", "routed", "rerouted", "recalled", "needs_you"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             },
+            [],
             closed=True,
         ),
         _object({"events": _array(_ROUTE_EVENT_VIEW)}, ["events"]),
