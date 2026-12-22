@@ -1249,3 +1249,34 @@ def test_schedule_startup_grok_prewarm_uses_configured_profiles(
     out = _go(_run())
     assert out["initialized_size"] == 1
     assert out["metrics"]["primed"] == 1
+
+
+def test_acp_grok_does_not_auto_prime_unprewarmed_default_pool_on_cold_miss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When warm_pool_enabled() is True but default_warm_pool() was never prewarmed for a key, cold spawns stay clean."""
+    from looper.agents.runtimes.warm_pool import WarmAcpPool
+
+    _operator(tmp_path, monkeypatch)
+    root = tmp_path / "runtime"
+    grok_bin = _fake(tmp_path)
+    pool = WarmAcpPool(max_total=2, idle_ttl_seconds=60.0)
+    monkeypatch.setattr(grok_acp, "warm_pool_enabled", lambda: True)
+    monkeypatch.setattr(grok_acp, "default_warm_pool", lambda: pool)
+    cmd = _command(root, grok_bin, "prompt clean")
+
+    async def _run() -> dict[str, Any]:
+        session = AcpGrok(label="planner-task-99")
+        await session.start(cmd, cwd=str(tmp_path), signature="sig", env=_launch().environment())
+        try:
+            turn = await session.run_turn("hello clean", Events())
+            await session.stop()
+            return {"turn": turn, "pending": pool.pending_count, "size": pool.initialized_size}
+        finally:
+            await pool.shutdown()
+
+    out = _go(_run())
+    assert out["turn"].result_event["result"] == "prompt clean | hello clean | turn 1"
+    assert out["pending"] == 0
+    assert out["size"] == 0
+    assert len(_acp_runs(root)) == 1

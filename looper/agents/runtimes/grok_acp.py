@@ -69,6 +69,7 @@ logger = logging.getLogger(__name__)
 PROTOCOL_VERSION = 1
 INIT_TIMEOUT_SEC = 30.0  # `initialize`: Grok answers without calling a model
 SETUP_TIMEOUT_SEC = 60.0  # `session/new`, `session/load`: the MCP servers start here
+_WARM_CONFIG_TIMEOUT_SEC = 10.0  # post-adoption `session/set_model` / `session/set_config_option` before cold fallback
 _EXIT_POLL_SEC = 0.2
 CANCEL_GRACE_SEC = 5.0  # how long a cancelled turn may take to end before the process is ended
 PROFILE_FILE = "acp-agent.md"  # the agent profile of a read-only session, in the owner's home
@@ -744,21 +745,10 @@ class AcpGrok:
                     await asyncio.to_thread(self._prepare_home, home)
                     if self._turn_cancel is not None and self._turn_cancel.requested:
                         raise ConnectionError("the user stopped the turn")
-                    handle = await pool.adopt_initialized(key)
+                    handle = await pool.adopt_initialized(key, replenish=False)
                     if handle is not None:
                         await self._adopt_initialized_handle(handle)
                         adopted = True
-                        if warm_argv is not None:
-                            schedule_initialized_prewarm(
-                                key,
-                                command=warm_argv,
-                                env=dict(self._env) if self._env is not None else None,
-                                cwd=self._cwd,
-                                prepare=lambda h=home: self._prepare_home(h),
-                                label=f"{self._label} (warm-init)",
-                                pool=pool,
-                                target_count=1,
-                            )
                         if self._turn_cancel is not None and self._turn_cancel.requested:
                             raise ConnectionError("the user stopped the turn")
                 if not adopted:
@@ -780,7 +770,13 @@ class AcpGrok:
                     raise AcpUnavailable("Grok does not speak ACP protocol version " + str(PROTOCOL_VERSION))
                 capabilities = init.get("agentCapabilities") if isinstance(init, Mapping) else None
                 self._can_load = bool(isinstance(capabilities, Mapping) and capabilities.get("loadSession"))
-                if pool is not None and key is not None and warm_argv is not None and allow_warm:
+                if (
+                    pool is not None
+                    and key is not None
+                    and warm_argv is not None
+                    and allow_warm
+                    and (self._warm_pool is not None or key in pool._init_recipes)
+                ):
                     schedule_initialized_prewarm(
                         key,
                         command=warm_argv,
@@ -817,13 +813,13 @@ class AcpGrok:
                         await self._request(
                             "session/set_model",
                             {"sessionId": self._session, "modelId": self._launch.model},
-                            timeout=SETUP_TIMEOUT_SEC,
+                            timeout=_WARM_CONFIG_TIMEOUT_SEC,
                         )
                     if self._launch.effort:
                         await self._request(
                             "session/set_config_option",
                             {"sessionId": self._session, "configId": "reasoning_effort", "value": self._launch.effort},
-                            timeout=SETUP_TIMEOUT_SEC,
+                            timeout=_WARM_CONFIG_TIMEOUT_SEC,
                         )
                 except (AcpError, ConnectionError, TimeoutError) as exc:
                     logger.warning(
@@ -837,6 +833,17 @@ class AcpGrok:
                         self._new_session = initial_new_session
                     await self._ensure(allow_warm=False)
                     return
+                if pool is not None and key is not None and warm_argv is not None:
+                    schedule_initialized_prewarm(
+                        key,
+                        command=warm_argv,
+                        env=dict(self._env) if self._env is not None else None,
+                        cwd=self._cwd,
+                        prepare=lambda h=home: self._prepare_home(h),
+                        label=f"{self._label} (warm-init)",
+                        pool=pool,
+                        target_count=1,
+                    )
             self._active = True
 
     async def _stderr_note(self) -> str:
