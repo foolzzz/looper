@@ -40,6 +40,7 @@ DEFAULT_ROUTING_ENABLED = False
 CLIENT_CHANNEL = "api"  # the channel part of a client session's key: client:api:<client id>
 OPERATOR_CHANNEL = "web"  # the channel part of an operator session's key: operator:web:op-<32 hex>
 OPERATOR_THREAD = re.compile(r"op-[0-9a-f]{32}")  # never produced by the web ("session-...") or API clients ("cli-...")
+WORKSPACE_THREAD = re.compile(r"ws-[0-9a-f]{32}")  # first-class workspace Bot session: workspace:web:ws-<32 hex>
 TASK_THREAD = re.compile(r"(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]{0,95}")  # per-task coordinator session key: task:web:<task_id>
 MAX_RESIDENT_KEY = "manager.sessions.max_resident"
 DEFAULT_MAX_RESIDENT = 2  # RFC 4.2: a resident session costs about 240-310 MB; resuming on demand is 1-2 s slower
@@ -78,6 +79,7 @@ class SessionKind(str, Enum):
     DM = "dm"  # the direct chat of another allowed sender
     OPERATOR = "operator"  # a named dashboard session of the default Manager's operator, bound 1:1 to one dashboard thread
     TASK = "task"  # a per-task coordinator session of a Digital Employee (``task:web:<task_id>``)
+    WORKSPACE = "workspace"  # a first-class Bot workspace session (``workspace:web:ws-<32 hex>``)
 
 
 @dataclass(frozen=True)
@@ -102,6 +104,9 @@ class SessionKey:
         if self.kind is SessionKind.TASK and (self.channel_id != OPERATOR_CHANNEL or not isinstance(self.chat, str)
                                               or TASK_THREAD.fullmatch(self.chat) is None):
             raise ValueError("a task session key names the 'web' channel and a valid task id")
+        if self.kind is SessionKind.WORKSPACE and (self.channel_id != OPERATOR_CHANNEL or not isinstance(self.chat, str)
+                                                   or WORKSPACE_THREAD.fullmatch(self.chat) is None):
+            raise ValueError("a workspace session key names the 'web' channel and a ws-<32 hex> thread")
         if self.scope_fingerprint is not None and (self.kind is not SessionKind.GROUP
                 or not isinstance(self.scope_fingerprint, str)
                 or re.fullmatch(r"[0-9a-f]{16}", self.scope_fingerprint) is None):
@@ -134,6 +139,8 @@ def parse_key_text(text: str) -> SessionKey:
         raise ValueError("an operator session key is never parsed from text")
     if kind_text == SessionKind.TASK.value:
         raise ValueError("a task session key is never parsed from text")
+    if kind_text == SessionKind.WORKSPACE.value:
+        raise ValueError("a workspace session key is never parsed from text")
     channel, separator, chat = rest.partition(":")
     try:
         key = SessionKey(SessionKind(kind_text), channel or None, chat if separator else None, fingerprint)
@@ -164,7 +171,17 @@ def task_key(task_id: str) -> SessionKey:
     return SessionKey(SessionKind.TASK, OPERATOR_CHANNEL, task_id)
 
 
-FULL_CAPABILITY_KINDS = frozenset({SessionKind.MAIN, SessionKind.OPERATOR, SessionKind.TASK})
+def new_workspace_thread_id() -> str:
+    """A fresh server-generated thread id for a workspace Bot session (``ws-<32 hex>``)."""
+    return "ws-" + uuid.uuid4().hex
+
+
+def workspace_key(session_id: str) -> SessionKey:
+    """A Bot's first-class workspace session (``workspace:web:ws-<32 hex>``)."""
+    return SessionKey(SessionKind.WORKSPACE, OPERATOR_CHANNEL, session_id)
+
+
+FULL_CAPABILITY_KINDS = frozenset({SessionKind.MAIN, SessionKind.OPERATOR, SessionKind.TASK, SessionKind.WORKSPACE})
 
 
 def full_capability(key: SessionKey) -> bool:
@@ -182,8 +199,8 @@ def operator_group(key: SessionKey) -> bool:
 
 
 def always_routed(key: SessionKey) -> bool:
-    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's, an operator's named session, or a per-task coordinator session."""
-    return key.kind in (SessionKind.CLIENT, SessionKind.OPERATOR, SessionKind.TASK)
+    """Whether ``key``'s session runs apart from main whatever the routing switch says: an API client's, an operator's named session, a workspace Bot session, or a per-task coordinator session."""
+    return key.kind in (SessionKind.CLIENT, SessionKind.OPERATOR, SessionKind.TASK, SessionKind.WORKSPACE)
 
 
 def session_key_for(origin: Mapping[str, Any], *, client_id: str | None, operator_id: str | None) -> SessionKey:

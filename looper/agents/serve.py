@@ -1957,6 +1957,23 @@ async def _run_agent_system_watched(
                     logger.info("released %d orphaned live worker dispatch(es) from previous server", orphaned)
             except Exception:
                 logger.warning("could not recover orphaned live worker dispatches", exc_info=True)
+            from ..db import bot_sessions as db_bot_sessions
+
+            async def _backfill_sessions_on_startup() -> None:
+                try:
+                    migrated = await db_bot_sessions.backfill_legacy_tasks()
+                    tasks_done = int((migrated or {}).get("backfilled_tasks") or 0)
+                    ops_done = int((migrated or {}).get("synced_operator_sessions") or 0)
+                    if tasks_done or ops_done:
+                        logger.info(
+                            "backfilled %d legacy task(s) and %d operator session(s) into bot sessions",
+                            tasks_done,
+                            ops_done,
+                        )
+                except Exception:
+                    logger.warning("legacy task -> bot session backfill failed", exc_info=True)
+
+            asyncio.create_task(_backfill_sessions_on_startup(), name="backfill-bot-sessions")
             live_workers.start_reaper()
             from .subagents import SpawnService
             from .ops.subagents import PlannerSubagents, WorkerSubagents

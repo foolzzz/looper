@@ -351,6 +351,8 @@ class SessionRouter:
             return client  # an API client has a session of its own, with routing on or off
         if kind is MessageType.USER_MESSAGE and (named := await self._operator_session(envelope)) is not None:
             return named  # a registered dashboard thread has its operator session (or its archived-thread reply)
+        if kind is MessageType.USER_MESSAGE and (ws_sess := await self._workspace_session(envelope)) is not None:
+            return ws_sess  # a first-class Bot workspace session (workspace:web:ws-<32 hex>) bypasses main
         if kind is MessageType.USER_MESSAGE and (task_sess := await self._task_session(envelope)) is not None:
             return task_sess  # a per-task coordinator session (task:web:<task_id>) bypasses main
         if kind is MessageType.COMPLETION_DUE and (lanes_settings.enabled() or admission.enabled()):
@@ -438,6 +440,35 @@ class SessionRouter:
             await self._agent._send_reply(envelope, OPERATOR_ARCHIVED_REPLY, error="session_archived")
             return RouteOutcome.ANSWERED
         return self.session(session_routing.operator_key(row["thread_id"]))
+
+    async def _workspace_session(self, envelope: MessageEnvelope) -> ManagerSession | None:
+        """Resolve a first-class Bot workspace session (``workspace:web:ws-<32 hex>``) from web chat or metadata."""
+        from ...db import bot_sessions as db_bot_sessions
+        from .manager import _message_client, _message_origin
+
+        if _message_client(envelope)[0] is not None:
+            return None
+        origin = _message_origin(envelope)
+        chat = origin.get("chat")
+        candidate: str | None = None
+        if isinstance(envelope.metadata, dict):
+            target = envelope.metadata.get("target_session_key")
+            if isinstance(target, str) and target.startswith("workspace:web:"):
+                candidate = target.removeprefix("workspace:web:")
+        if candidate is None and origin.get("channel") == session_routing.OPERATOR_CHANNEL and isinstance(chat, str):
+            if chat.startswith("workspace:web:"):
+                candidate = chat.removeprefix("workspace:web:")
+            elif session_routing.WORKSPACE_THREAD.fullmatch(chat) is not None:
+                candidate = chat
+        if not candidate or session_routing.WORKSPACE_THREAD.fullmatch(candidate) is None:
+            return None
+        key = session_routing.workspace_key(candidate)
+        row = await db_bot_sessions.get_session(bot_id=self._agent.agent_id, session_key=key.text)
+        if row is None:
+            return None
+        if (ops := getattr(self._agent, "ops", None)) is not None:
+            ops.bind_route(key)
+        return self.session(key)
 
     async def _task_session(self, envelope: MessageEnvelope) -> ManagerSession | None:
         """Resolve a per-task coordinator session (``task:web:<task_id>``) from metadata or web origin chat.

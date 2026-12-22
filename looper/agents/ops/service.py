@@ -538,7 +538,7 @@ class ManagerOps:
 
         active_key = session_key if session_key is not None else self._session_of(self._turn)
         route = self.route_of(active_key) if active_key else None
-        in_task_session = route is not None and route.kind is SessionKind.TASK
+        in_task_session = route is not None and route.kind in (SessionKind.TASK, SessionKind.WORKSPACE)
         wanted = in_task_session or await live_workers_mod.enabled()
         has_tools = all(name in scope.tools for name in live_worker_tools.TOOL_NAMES)
         if wanted == has_tools:

@@ -411,6 +411,27 @@ async def create_task(
     from ..agents.channels.outbound import clear_task_revocations
 
     clear_task_revocations(task_id)
+    try:
+        from . import bot_sessions as db_bot_sessions
+
+        await db_bot_sessions.sync_task_to_session(
+            {
+                "id": task_id,
+                "manager_id": manager_id,
+                "title": task_name(title=task_title(title), goal_id=goal_id, requirement=requirement, task_id=task_id),
+                "requirement": requirement,
+                "project_id": project_id,
+                "work_dir": work_dir,
+                "workspace_dir": workspace_dir,
+                "status": status,
+                "schedule_id": schedule_id,
+                "created_at": now,
+                "updated_at": now,
+            },
+            pool=pool,
+        )
+    except Exception:
+        logger.debug("could not mirror task %s into bot session", task_id, exc_info=True)
     return {"task_id": task_id, "created_at": now.isoformat()}
 
 
