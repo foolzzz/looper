@@ -508,7 +508,8 @@ def test_prime_startup_warm_pool_reads_profiles_dynamically(tmp_path: Path, monk
     exe = tmp_path / "dsh-custom"
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
-    monkeypatch.setitem(ADAPTERS, "dsh", DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path))
+    adapter = DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path)
+    monkeypatch.setitem(ADAPTERS, "dsh", adapter)
 
     scheduled_keys = []
     pool = WarmAcpPool(max_total=4)
@@ -591,7 +592,8 @@ def test_prime_startup_warm_pool_reads_real_db_profile_json_schema(
     exe.parent.mkdir(parents=True)
     exe.write_text("#!/bin/sh\n", encoding="utf-8")
     exe.chmod(0o755)
-    monkeypatch.setitem(ADAPTERS, "dsh", DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path))
+    adapter = DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path)
+    monkeypatch.setitem(ADAPTERS, "dsh", adapter)
 
     real_rows = [
         # Valid DSH PROFILE_JSON row (flat runtime_type + provider_id + endpoint + model dict).
@@ -613,7 +615,7 @@ def test_prime_startup_warm_pool_reads_real_db_profile_json_schema(
                 "protocol": "anthropic-messages",
                 "base_url": "https://api.example.invalid/anthropic",
             },
-            "model": {"name": "deepseek-flash", "context_window": 1_048_576},
+            "model": {"id": "model-deepseek-flash", "name": "deepseek-flash", "context_window": 1_048_576},
             "effort": "high",
         },
         # Disabled provider must be skipped.
@@ -647,8 +649,18 @@ def test_prime_startup_warm_pool_reads_real_db_profile_json_schema(
     async def fake_list_models(*, provider_id: str | None = None):
         if provider_id == "prov-deepseek-real":
             return [
-                {"name": "deepseek-flash", "protocol": "anthropic-messages", "context_window": 1_048_576},
-                {"name": "deepseek-v4-pro", "protocol": "anthropic-messages", "context_window": 1_048_576},
+                {
+                    "id": "model-deepseek-flash",
+                    "name": "deepseek-flash",
+                    "protocol": "anthropic-messages",
+                    "context_window": 1_048_576,
+                },
+                {
+                    "id": "model-deepseek-v4-pro",
+                    "name": "deepseek-v4-pro",
+                    "protocol": "anthropic-messages",
+                    "context_window": 1_048_576,
+                },
             ]
         return []
 
@@ -677,6 +689,23 @@ def test_prime_startup_warm_pool_reads_real_db_profile_json_schema(
     assert key.executable == str(exe.resolve())
     assert kwargs["env"]["DEEPSEEK_API_KEY"] == "sk-from-db-key"
     assert kwargs["env"]["CUSTOM_VAR"] == "1"
+
+    # DB surrogate model.id ("model-deepseek-flash") must NEVER leak into the generated --patch file.
+    patch_file = Path(key.base_argv[key.base_argv.index("--patch") + 1])
+    patch_text = patch_file.read_text(encoding="utf-8")
+    assert "model-deepseek-flash" not in patch_text
+
+    # Primed WarmProcessKey must match the live resident_command() WarmProcessKey identically!
+    launch = _make_launch(
+        AgentType.MANAGER,
+        model=MODEL_A,
+        effort="high",
+        provider_id="prov-deepseek-real",
+        base_url="https://api.example.invalid/anthropic",
+    )
+    cmd = adapter.resident_command(str(exe), cwd=tmp_path / "w", prompt_file=_prompt_file(tmp_path), launch=launch)
+    spec = parse_resident_command(cmd, label="mgr-db", cwd=str(tmp_path / "w"))
+    assert key == spec.warm_key
 
 
 def test_warm_process_key_matches_between_startup_prewarm_and_resident_session(

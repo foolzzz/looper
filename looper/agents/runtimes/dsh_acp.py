@@ -1831,7 +1831,12 @@ async def prime_startup_warm_pool(
         raw_model = profile.get("model")
         if isinstance(raw_model, Mapping):
             profile_model = str(raw_model.get("name") or raw_model.get("id") or "").strip()
-            profile_model_entry: list[dict[str, Any]] = [dict(raw_model)] if profile_model else []
+            # Project only wire model name + context_window (never DB surrogate primary key "id").
+            profile_model_entry: list[dict[str, Any]] = (
+                [{"name": profile_model, "context_window": raw_model.get("context_window")}]
+                if profile_model
+                else []
+            )
         else:
             profile_model = str(raw_model or "").strip()
             profile_model_entry = []
