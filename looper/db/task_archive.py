@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
@@ -110,6 +111,67 @@ async def archive_task(
                 except asyncpg.UndefinedColumnError:
                     pass
                 return dict(record)
+
+
+async def archive_tasks(
+    entries: Sequence[tuple[str, str]],
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Mark multiple ``(task_id, status)`` pairs archived in a single transaction.
+
+    Idempotent: existing archive records are kept untouched and excluded from the
+    returned count of newly archived tasks.
+    """
+    deduped: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for task_id, status in entries:
+        if not isinstance(task_id, str) or not task_id or task_id in seen:
+            continue
+        seen.add(task_id)
+        deduped.append((task_id, str(status)))
+    if not deduped:
+        return 0
+
+    target = pool or get_pool()
+    async with _lock():
+        async with _connection(target) as conn:
+            own = not conn.is_in_transaction()
+            async with conn.transaction() if own else nullcontext():
+                raw = await conn.fetchval(
+                    "SELECT value FROM system_settings WHERE key = $1 FOR UPDATE",
+                    KEY,
+                )
+                mapping = _parse_map(raw)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                newly_archived_ids: list[str] = []
+                for task_id, status in deduped:
+                    if task_id in mapping:
+                        continue
+                    mapping[task_id] = {
+                        "archived_at": now_iso,
+                        "status_at_archive": status,
+                    }
+                    newly_archived_ids.append(task_id)
+                if not newly_archived_ids:
+                    return 0
+                await conn.execute(
+                    "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                    KEY,
+                    json.dumps(mapping, ensure_ascii=False, sort_keys=True),
+                )
+                try:
+                    async with conn.transaction():
+                        await conn.execute(
+                            "UPDATE manager_sessions "
+                            "SET lifecycle_state = 'archived', archived_at = COALESCE(archived_at, now()) "
+                            "WHERE legacy_task_id = ANY($1::text[])",
+                            newly_archived_ids,
+                        )
+                except asyncpg.UndefinedColumnError:
+                    pass
+                return len(newly_archived_ids)
 
 
 async def unarchive_task(

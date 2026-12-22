@@ -6,13 +6,15 @@ import asyncio
 import hashlib
 import json
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
-from looper.agents import api_v1, mobile_auth, overview, task_conversations_settings
+from looper.agents import api_v1, mobile_auth, overview, task_conversations_settings, workspace_cleanup
 from looper.agents.action_levels import ActionLevel
 from looper.agents.ops import ErrorCode, OpError
 from looper.agents.ops.clients import ClientOps
@@ -350,3 +352,252 @@ def test_pre_card_document_hash_stays_green():
         separators=(",", ":"),
     )
     assert hashlib.sha256(surface.encode()).hexdigest() == PRE_CARD_DOCUMENT
+
+
+class _RecordingCleanupPool:
+    """In-memory asyncpg Pool/Connection stand-in that records every SQL query and transaction."""
+
+    def __init__(
+        self,
+        *,
+        tasks: list[dict],
+        settings: dict[str, str] | None = None,
+        manager_sessions: dict[str, dict] | None = None,
+        raise_undefined_column: bool = False,
+    ) -> None:
+        self.tasks = [dict(t) for t in tasks]
+        self.settings: dict[str, str] = dict(settings or {})
+        self.manager_sessions: dict[str, dict] = {
+            k: dict(v) for k, v in (manager_sessions or {}).items()
+        }
+        self.raise_undefined_column = raise_undefined_column
+        self._in_tx = False
+        self.queries: list[tuple[str, str, tuple]] = []
+        self.tx_count = 0
+
+    def is_in_transaction(self) -> bool:
+        return self._in_tx
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.tx_count += 1
+        prev = self._in_tx
+        self._in_tx = True
+        try:
+            yield self
+        finally:
+            self._in_tx = prev
+
+    async def fetchval(self, sql: str, *args):
+        normalized = " ".join(sql.split())
+        self.queries.append(("fetchval", normalized, args))
+        if "FROM system_settings WHERE key = $1" in normalized:
+            return self.settings.get(args[0])
+        raise AssertionError(f"unexpected fetchval SQL: {sql}")
+
+    async def fetch(self, sql: str, *args):
+        normalized = " ".join(sql.split())
+        self.queries.append(("fetch", normalized, args))
+        if "FROM task_worktrees w" in normalized:
+            return []
+        if "FROM tasks WHERE status IN ('failed', 'stopped')" in normalized:
+            cutoff = args[0]
+            return [
+                {
+                    "id": t["id"],
+                    "title": t.get("title", ""),
+                    "status": t["status"],
+                    "settled_at": t["updated_at"],
+                }
+                for t in self.tasks
+                if t["status"] in ("failed", "stopped") and t["updated_at"] <= cutoff
+            ]
+        if "FROM managers WHERE enabled = TRUE" in normalized:
+            return []
+        if "FROM tasks WHERE manager_id <> $1" in normalized:
+            return []
+        raise AssertionError(f"unexpected fetch SQL: {sql}")
+
+    async def execute(self, sql: str, *args):
+        normalized = " ".join(sql.split())
+        self.queries.append(("execute", normalized, args))
+        if normalized.startswith("INSERT INTO system_settings"):
+            self.settings[args[0]] = args[1]
+            return "INSERT 0 1"
+        if normalized.startswith("UPDATE manager_sessions SET lifecycle_state = 'archived'"):
+            if self.raise_undefined_column:
+                raise asyncpg.UndefinedColumnError("column lifecycle_state does not exist")
+            if "WHERE legacy_task_id = ANY($1::text[])" in normalized:
+                tids = list(args[0])
+            elif "WHERE legacy_task_id = $1" in normalized:
+                tids = [args[0]]
+            else:
+                raise AssertionError(f"unexpected manager_sessions WHERE clause: {normalized}")
+            updated = 0
+            now = datetime.now(timezone.utc)
+            for tid in tids:
+                sess = self.manager_sessions.get(tid)
+                if sess is not None:
+                    sess["lifecycle_state"] = "archived"
+                    if sess.get("archived_at") is None:
+                        sess["archived_at"] = now
+                    updated += 1
+            return f"UPDATE {updated}"
+        raise AssertionError(f"unexpected execute SQL: {sql}")
+
+
+def test_cleanup_workspaces_archives_stale_tasks_in_single_batch_query(tmp_path: Path) -> None:
+    old_ts = datetime.now(timezone.utc) - timedelta(days=14)
+    stale_count = 50
+    existing_archived_at = "2026-01-01T00:00:00+00:00"
+    pre_archived_id = "task-already-archived"
+
+    tasks = [
+        {
+            "id": pre_archived_id,
+            "title": "Already archived",
+            "status": "stopped",
+            "updated_at": old_ts,
+        }
+    ]
+    sessions = {
+        pre_archived_id: {"lifecycle_state": "archived", "archived_at": existing_archived_at},
+    }
+    expected_new_ids: list[str] = []
+    for idx in range(stale_count):
+        tid = f"task-stale-{idx:03d}"
+        status = "failed" if idx % 2 == 0 else "stopped"
+        tasks.append({"id": tid, "title": f"Stale {idx}", "status": status, "updated_at": old_ts})
+        sessions[tid] = {"lifecycle_state": "active", "archived_at": None}
+        expected_new_ids.append(tid)
+
+    pool = _RecordingCleanupPool(
+        tasks=tasks,
+        settings={
+            db_task_archive.KEY: json.dumps({
+                pre_archived_id: {
+                    "archived_at": existing_archived_at,
+                    "status_at_archive": "failed",
+                }
+            })
+        },
+        manager_sessions=sessions,
+    )
+
+    result = asyncio.run(
+        workspace_cleanup.cleanup_workspaces(
+            runtime_root=tmp_path,
+            older_than_days=7,
+            dry_run=False,
+            pool=pool,
+        )
+    )
+
+    assert result["stale_tasks_matched"] == stale_count
+    assert result["tasks_archived"] == stale_count
+
+    # O(1) database traffic independent of N=50 stale tasks (no per-task N+1 loop).
+    assert len(pool.queries) <= 15, f"expected O(1) DB queries, got {len(pool.queries)}"
+    assert len(pool.queries) + pool.tx_count <= 15, (
+        f"expected O(1) DB queries + tx statements, got queries={len(pool.queries)} tx={pool.tx_count}"
+    )
+
+    for_update_queries = [q for q in pool.queries if "FOR UPDATE" in q[1]]
+    insert_queries = [q for q in pool.queries if q[1].startswith("INSERT INTO system_settings")]
+    session_updates = [
+        q for q in pool.queries if q[1].startswith("UPDATE manager_sessions SET lifecycle_state = 'archived'")
+    ]
+    assert len(for_update_queries) == 1
+    assert len(insert_queries) == 1
+    assert len(session_updates) == 1
+    assert "WHERE legacy_task_id = ANY($1::text[])" in session_updates[0][1]
+    assert session_updates[0][2] == (expected_new_ids,)
+
+    # Existing archived record is preserved untouched (idempotency).
+    stored_map = json.loads(pool.settings[db_task_archive.KEY])
+    assert stored_map[pre_archived_id] == {
+        "archived_at": existing_archived_at,
+        "status_at_archive": "failed",
+    }
+    assert pool.manager_sessions[pre_archived_id]["archived_at"] == existing_archived_at
+
+    # All 50 stale tasks were archived with matching status and synced to manager_sessions.
+    for idx, tid in enumerate(expected_new_ids):
+        expected_status = "failed" if idx % 2 == 0 else "stopped"
+        assert stored_map[tid]["status_at_archive"] == expected_status
+        assert stored_map[tid]["archived_at"]
+        assert pool.manager_sessions[tid]["lifecycle_state"] == "archived"
+        assert pool.manager_sessions[tid]["archived_at"] is not None
+
+
+def test_archive_tasks_batch_handles_empty_dedup_idempotency_and_missing_column() -> None:
+    async def check() -> None:
+        pool = _RecordingCleanupPool(
+            tasks=[],
+            settings={
+                db_task_archive.KEY: json.dumps({
+                    "task-existing": {
+                        "archived_at": "2026-02-01T00:00:00+00:00",
+                        "status_at_archive": "failed",
+                    }
+                })
+            },
+            manager_sessions={
+                "task-existing": {"lifecycle_state": "archived", "archived_at": "2026-02-01T00:00:00+00:00"},
+                "task-a": {"lifecycle_state": "active", "archived_at": None},
+                "task-b": {"lifecycle_state": "active", "archived_at": None},
+            },
+        )
+
+        # Empty or blank-only entries return 0 with zero DB queries.
+        assert await db_task_archive.archive_tasks([], pool=pool) == 0
+        assert await db_task_archive.archive_tasks([("", "failed")], pool=pool) == 0
+        assert pool.queries == []
+        assert pool.tx_count == 0
+
+        # Already-archived entries do not rewrite system_settings or touch manager_sessions.
+        assert await db_task_archive.archive_tasks([("task-existing", "stopped")], pool=pool) == 0
+        assert len(pool.queries) == 1
+        assert "FOR UPDATE" in pool.queries[0][1]
+        assert json.loads(pool.settings[db_task_archive.KEY])["task-existing"] == {
+            "archived_at": "2026-02-01T00:00:00+00:00",
+            "status_at_archive": "failed",
+        }
+
+        # Deduplicates input (first status wins), skips existing, and batches manager_sessions update.
+        pool.queries.clear()
+        pool.tx_count = 0
+        count = await db_task_archive.archive_tasks(
+            [
+                ("task-existing", "stopped"),
+                ("task-a", "failed"),
+                ("task-a", "stopped"),
+                ("task-b", "stopped"),
+            ],
+            pool=pool,
+        )
+        assert count == 2
+        assert len(pool.queries) == 3
+        assert pool.tx_count == 2  # outer tx + savepoint
+        assert pool.queries[2][2] == (["task-a", "task-b"],)
+        stored = json.loads(pool.settings[db_task_archive.KEY])
+        assert stored["task-a"]["status_at_archive"] == "failed"
+        assert stored["task-b"]["status_at_archive"] == "stopped"
+        assert stored["task-existing"]["status_at_archive"] == "failed"
+        assert pool.manager_sessions["task-a"]["lifecycle_state"] == "archived"
+        assert pool.manager_sessions["task-b"]["lifecycle_state"] == "archived"
+
+        # UndefinedColumnError on older manager_sessions schema is swallowed via nested savepoint.
+        legacy_pool = _RecordingCleanupPool(
+            tasks=[],
+            raise_undefined_column=True,
+        )
+        archived = await db_task_archive.archive_tasks([("task-legacy", "stopped")], pool=legacy_pool)
+        assert archived == 1
+        assert "task-legacy" in json.loads(legacy_pool.settings[db_task_archive.KEY])
+
+    asyncio.run(check())

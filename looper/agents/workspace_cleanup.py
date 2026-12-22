@@ -218,10 +218,11 @@ async def cleanup_workspaces(
                     "reason": str(exc)[:300],
                 })
 
-        for row in stale_tasks:
-            tid = str(row["id"])
-            await db_task_archive.archive_task(tid, status=str(row["status"]), pool=db)
-            tasks_archived += 1
+        if stale_tasks:
+            tasks_archived = await db_task_archive.archive_tasks(
+                [(str(row["id"]), str(row["status"])) for row in stale_tasks],
+                pool=db,
+            )
 
         if orphaned_mgr_tasks:
             re_ids = [str(r["id"]) for r in orphaned_mgr_tasks]
