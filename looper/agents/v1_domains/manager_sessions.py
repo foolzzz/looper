@@ -232,6 +232,17 @@ async def _rows(agent: Any) -> list[dict[str, Any]]:
             "total_worker_count": total_cnt,
         })
 
+    missing_task_ids = {
+        str(row["chat"])
+        for row in stored
+        if row["kind"] == SessionKind.TASK.value
+        and row["session_key"] not in emitted_task_keys
+        and row.get("chat")
+        and str(row["chat"]) not in tasks_by_id
+    }
+    if missing_task_ids:
+        tasks_by_id.update(await db_live_workers.get_task_coordinators(missing_task_ids))
+
     for row in stored:
         if row["kind"] in (SessionKind.CLIENT.value, SessionKind.OPERATOR.value):
             continue  # a client's session is its own thread's; an operator session is listed from its registry row
@@ -240,7 +251,7 @@ async def _rows(agent: Any) -> list[dict[str, Any]]:
                 continue
             tid = str(row.get("chat") or "")
             active_cnt, total_cnt = worker_counts.get(tid, (0, 0))
-            tinfo = tasks_by_id.get(tid) or (await db_live_workers.get_task_coordinator(tid) if tid else None)
+            tinfo = tasks_by_id.get(tid) if tid else None
             task_title = (str((tinfo or {}).get("title") or "").strip() or tid or "任务会话")[:60]
             base = _view(
                 agent,
