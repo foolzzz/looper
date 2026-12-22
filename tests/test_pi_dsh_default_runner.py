@@ -38,16 +38,16 @@ def _load(tmp_path, **environ):
 def test_defaults_resolve_to_runner_and_ignore_environment(tmp_path):
     config = _load(tmp_path, LOOPER_PI_RUNTIME="cli", LOOPX_PI_RUNTIME="cli",
                    LOOPER_DSH_RUNTIME="cli", LOOPX_DSH_RUNTIME="cli")
-    assert config.pi_runtime == "runner" and config.dsh_runtime == "runner"
+    assert config.pi_runtime == "runner" and config.dsh_runtime == "acp"
     assert "pi_runtime" not in config.sources and "dsh_runtime" not in config.sources
     rendered = ops.render(config)
     assert "The setting is read once at startup" in rendered
-    assert 'Set "cli" to opt out' in rendered
-    assert '# pi = "runner"' in rendered and '# dsh = "runner"' in rendered
+    assert 'Set "runner" or "cli" to opt out' in rendered
+    assert '# pi = "runner"' in rendered and '# dsh = "acp"' in rendered
     assert 'pi = "cli"' not in rendered and 'dsh = "cli"' not in rendered
     ops.write_private(config.path, rendered)
     loaded = _load(tmp_path)
-    assert loaded.pi_runtime == "runner" and loaded.dsh_runtime == "runner"
+    assert loaded.pi_runtime == "runner" and loaded.dsh_runtime == "acp"
     assert type(ADAPTERS["pi"]) is PiRuntime
     assert type(ADAPTERS["dsh"]) is DshRuntime
 
@@ -172,7 +172,7 @@ def test_dsh_sdk_outside_the_pin_names_the_version_and_the_opt_out(tmp_path, mon
     assert dsh_runner.enable(tmp_path) is None
     message = ADAPTERS["dsh"].unavailable
     assert type(ADAPTERS["dsh"]) is DshRunnerRuntime
-    assert "0.2.2-rc.5" in message and "0.2.0" in message and "node 22.19+" in message
+    assert "0.3.0-rc.4" in message and "0.2.0" in message and "node 22.19+" in message
     assert '[runtimes] dsh = "cli" in the ops file' in message
     with pytest.raises(RuntimeUnsupported, match="0.2.0"):
         ADAPTERS["dsh"].hosted_run("dsh", cwd=tmp_path, prompt_file=tmp_path / "absent", launch=None,
@@ -183,7 +183,7 @@ def test_supported_sdk_versions_still_install_the_runner(tmp_path, monkeypatch):
     monkeypatch.setitem(ADAPTERS, "pi", PiRuntime())
     monkeypatch.setitem(ADAPTERS, "dsh", dsh_runtime.DshRuntime())
     pi = _package(tmp_path / "pi-sdk", "@earendil-works/pi-coding-agent", "1.3.2")
-    dsh = _package(tmp_path / "dsh-sdk", "@deepseek-ai/dsh", "0.2.2-rc.5")
+    dsh = _package(tmp_path / "dsh-sdk", "@deepseek-ai/dsh", "0.3.0-rc.4")
     seen = {}
 
     def supervisor(root, commands, **kwargs):
@@ -373,7 +373,7 @@ def test_default_runner_pools_35_sdk_sessions_and_stops_idle_extra(tmp_path, mon
 def test_lazy_spawn_failure_retains_cause_and_opt_out(tmp_path, monkeypatch, kind, role):
     module = pi_runner if kind == "pi" else dsh_runner
     package, version = (("@earendil-works/pi-coding-agent", "1.3.2") if kind == "pi"
-                        else ("@deepseek-ai/dsh", "0.2.2-rc.5"))
+                        else ("@deepseek-ai/dsh", "0.3.0-rc.4"))
     executable = _package(tmp_path, package, version)
     node = tmp_path / "node"
     node.write_text("#!/bin/sh\nprintf 'v24.20.0\\n'\n")
@@ -600,7 +600,7 @@ def test_executable_removed_after_enable_names_cause_and_opt_out(tmp_path, monke
 
     module = pi_runner if kind == "pi" else dsh_runner
     package, version = (("@earendil-works/pi-coding-agent", "1.3.2") if kind == "pi"
-                        else ("@deepseek-ai/dsh", "0.2.2-rc.5"))
+                        else ("@deepseek-ai/dsh", "0.3.0-rc.4"))
     executable = _package(tmp_path, package, version)
     node = tmp_path / "node"
     node.write_text("#!/bin/sh\nprintf 'v24.20.0\\n'\n")

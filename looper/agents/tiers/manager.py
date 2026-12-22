@@ -166,6 +166,7 @@ from ...db import api_sessions as db_api_sessions
 from ...db import llm_records as db_llm_records
 from ...db.llm_records import RecordStatus
 from ...db import projects as db_projects
+from ...db import session_routing_events as db_session_routing
 from ...db import user_gates as db_user_gates
 
 TURNED_OFF_REPLY = "This Manager was turned off; your message was not handled."
@@ -469,7 +470,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "cross_manager_handoff", "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
     "restricted_profile", "outbound_review", "llmrec_attach",
-    "shell_sandbox", "build_user_message", "session_budget",
+    "shell_sandbox", "system_prompt_file", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
 )
@@ -534,6 +535,7 @@ class _PreparedConfigSnapshot:
     tools: list[dict[str, Any]]
     recognize_on: bool
     delegate_on: bool
+    session_routing_on: bool
     live_workers_on: bool
     memory_contract: str | None
     attention_contract: str | None
@@ -2822,6 +2824,7 @@ class ManagerAgent:
             self._has_templates = cached.has_templates
             self._recognize_on = cached.recognize_on
             self._delegate_on = cached.delegate_on
+            self._session_routing_on = cached.session_routing_on
             self._live_workers_on = cached.live_workers_on
             self._memory_contract = cached.memory_contract
             self._attention_contract = cached.attention_contract
@@ -2902,6 +2905,7 @@ class ManagerAgent:
             tools = await token.step("tool_listing", self.ops.current_listing(ask.turn)) if self.ops is not None else []
             self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
             self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
+            self._session_routing_on = any(t["name"] == ops_delegate.ROUTE_SESSION_TOOL_NAME for t in tools)
             self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
@@ -2911,7 +2915,10 @@ class ManagerAgent:
                 system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
                     manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
             try:
-                prompt_file = system_prompt.write_file(self._session_root())
+                prompt_file = await token.step(
+                    "system_prompt_file",
+                    asyncio.to_thread(system_prompt.write_file, self._session_root()),
+                )
             except OSError as exc:
                 raise RuntimeError(f"无法写入 system prompt 文件：{exc}") from None
             # The command carries the model, the effort and the library's directories; the file is named by
@@ -2935,6 +2942,7 @@ class ManagerAgent:
             has_reminders = any(t["name"] in REMINDER_TOOLS for t in tools)
             if (self._has_templates or has_workflows or has_leads or has_ledger or has_sessions or has_reminders
                     or self._recognize_on or getattr(self, "_delegate_on", False)
+                    or getattr(self, "_session_routing_on", False)
                     or getattr(self, "_live_workers_on", False)
                     or any(t["name"] == "looper_skill_propose" for t in tools)
                     or self._memory_contract is not None or self._attention_contract is not None
@@ -2988,6 +2996,7 @@ class ManagerAgent:
                     tools=tools,
                     recognize_on=self._recognize_on,
                     delegate_on=self._delegate_on,
+                    session_routing_on=self._session_routing_on,
                     live_workers_on=self._live_workers_on,
                     memory_contract=self._memory_contract,
                     attention_contract=self._attention_contract,
@@ -3979,6 +3988,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
             if getattr(self, "_delegate_on", False):
                 contract_name, contract = contract_name + "+DELEGATION_CONTRACT", contract + "\n" + ops_delegate.DELEGATION_CONTRACT
+        if getattr(self, "_session_routing_on", False):
+            contract_name, contract = contract_name + "+SESSION_ROUTING_CONTRACT", contract + "\n" + ops_delegate.SESSION_ROUTING_CONTRACT
         if getattr(self, "_live_workers_on", False):
             contract_name, contract = contract_name + "+LIVE_WORKERS_CONTRACT", contract + "\n" + LIVE_WORKERS_CONTRACT
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
@@ -4923,6 +4934,7 @@ class ManagerAgent:
             tools = await self.ops.current_listing(None) if self.ops is not None else []
             self._recognize_on = any(t["name"] == ops_recognize.TOOL_NAME for t in tools)
             self._delegate_on = any(t["name"] == ops_delegate.TOOL_NAME for t in tools)
+            self._session_routing_on = any(t["name"] == ops_delegate.ROUTE_SESSION_TOOL_NAME for t in tools)
             self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
@@ -5377,6 +5389,7 @@ class ManagerAgent:
         # brief, over the client's own chats only (``_recent_conversations``).
         if session.key != MAIN_SESSION and session.route.kind not in (session_routing.SessionKind.CLIENT,
                                                                       session_routing.SessionKind.OPERATOR,
+                                                                      session_routing.SessionKind.WORKSPACE,
                                                                       session_routing.SessionKind.TASK):
             policy = session_visibility.for_session(session.route, manager_id=self.agent_id)
             if session.scope is not None and session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
@@ -5412,7 +5425,9 @@ class ManagerAgent:
         ``CONVERSATION_MAX_CHARS``. Nothing when none is stored or they cannot be read."""
         # An API client's session reads its own client's chats and no other; main's brief leaves the clients' chats out.
         # An operator's named session starts empty: it never reads the other dashboard threads.
-        if self._session_now().route.kind in (session_routing.SessionKind.OPERATOR, session_routing.SessionKind.TASK):
+        if self._session_now().route.kind in (session_routing.SessionKind.OPERATOR,
+                                              session_routing.SessionKind.WORKSPACE,
+                                              session_routing.SessionKind.TASK):
             return []
         client = {"client_id": _message_client(envelope)[0]} \
             if self._session_now().route.kind is session_routing.SessionKind.CLIENT else {}
@@ -5846,10 +5861,24 @@ class ManagerAgent:
                     profile = ""
             if profile:
                 parts += [operator_profile.HEADING, *profile.split("\n"), ""]
-        if self.agent_id == DEFAULT_MANAGER_ID and getattr(self, "_delegate_on", False):
-            proj_chunk, leaders, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
+        if (self.agent_id == DEFAULT_MANAGER_ID and getattr(self, "_delegate_on", False)) or getattr(
+            self, "_session_routing_on", False
+        ):
+            async def _safe_active_directory() -> list[dict[str, Any]]:
+                try:
+                    return await db_session_routing.list_active_session_directory(
+                        exclude_bot_id=self.agent_id,
+                        limit_per_bot=4,
+                        total_limit=24,
+                    )
+                except Exception:
+                    logger.debug("%s: active session directory unavailable", self._log, exc_info=True)
+                    return []
+
+            proj_chunk, leaders, active_sessions, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
                 self._projects_section(),
-                ops_delegate.list_enabled_domain_leaders(),
+                ops_delegate.list_enabled_domain_leaders(exclude_bot_id=self.agent_id),
+                _safe_active_directory(),
                 self._templates_section(),
                 self._workflows_section(),
                 self._ready_tasks_section(),
@@ -5858,6 +5887,8 @@ class ManagerAgent:
             parts += proj_chunk
             if leaders:
                 parts += ops_delegate.format_domain_leaders_section(leaders)
+            if active_sessions:
+                parts += ops_delegate.format_active_session_directory(active_sessions)
         else:
             proj_chunk, tmpl_chunk, wf_chunk, ready_chunk, gates_chunk = await asyncio.gather(
                 self._projects_section(),

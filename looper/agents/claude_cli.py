@@ -1241,7 +1241,18 @@ class ResidentClaude:
         self._cwd = cwd
         self._totals, self._price = totals or Usage(), price
         self._output = _Output(self, process.stdout, autonomous)
-        self._tree = proc_tree.track(process, label=self._label)
+        try:
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        except BaseException:
+            if self._process is process or self._process is None:
+                await self.stop(kill=True)
+            else:
+                await proc_tree.end(process, label=self._label)
+            raise
+        if self._process is not process:
+            await tree.end()
+            raise RuntimeError("resident stopped while starting")
+        self._tree = tree
         self._tree.start_ticker()
         logger.info("%s started Claude Code (pid=%s)", self._label, process.pid)
 
@@ -1865,6 +1876,15 @@ class ResidentClaude:
             self._ending[task] = hurry
             self._ending_processes[task] = process
             task.add_done_callback(self._process_ended)
+        elif tree is not None:
+            await tree.stop_ticker()
+            if wait_tree:
+                await tree.end()
+            else:
+                task = asyncio.create_task(tree.end())
+                self._ending[task] = asyncio.Event()
+                self._background_ending.add(task)
+                task.add_done_callback(self._process_ended)
         ending = dict(self._ending)
         if kill:
             for hurry in ending.values():

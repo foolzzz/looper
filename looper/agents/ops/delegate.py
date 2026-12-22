@@ -1,29 +1,29 @@
-"""Front-desk delegation tool (``looper_delegate``) for handing work to active peer Digital Employees.
+"""Front-desk delegation (``looper_delegate``) and session-level Bot routing tools
+(``looper_route_session``, ``looper_session_consult``).
 
-Mounted dynamically on the default Manager (``manager``) only when at least one
-enabled, non-archived peer Digital Employee exists, keeping static
-``MANAGER_TOOLS`` and default-off baselines untouched.
+- ``looper_delegate`` stays 100% backward-compatible for single-hop Secretary delegation.
+- ``looper_route_session`` performs two-level ``<Bot, Session>`` routing (high-confidence direct
+  dispatch to an existing or new ``workspace:web:ws-<32hex>`` Bot Session, low-confidence inline
+  disambiguation proposal, and bounded multi-hop re-routing with ``MAX_ROUTE_HOPS = 2`` plus
+  ``visited_sessions`` cycle guard).
+- ``looper_session_consult`` requests cross-Bot consultation via ``employee_collab`` without
+  transferring session ownership.
 
-Enforces four invariants:
-1. Only the default Manager (``manager``) in an operator's direct turn may delegate
-   (single-hop ``hop_depth=0``; delegated turns can never re-delegate).
-2. Persists a typed ``handoff`` collaboration record in ``employee_collab_requests``
-   via ``employee_collab.send_collab_request`` (monotonic capability intersection).
-3. Publishes an asynchronous ``USER_MESSAGE`` envelope to the target Digital Employee
-   preserving the originating channel/thread context so downstream tasks anchor
-   gates and completion notices back to the operator's conversation.
-4. Appends a compact 1-line receipt block to ``turn.blocks`` rendered as a
-   collapsible capsule in the dashboard chat stream.
+All tools are mounted dynamically via ``ManagerOps._with_delegation_tools`` (static
+``MANAGER_TOOLS`` stays untouched).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from ...db import bot_sessions as db_bot_sessions
 from ...db import managers as db_managers
+from ...db import session_routing_events as db_session_routing
 from ...db import system_settings as db_system_settings
 from .. import employee_collab
 from ..employee_collab import CallerTier, CollabError, CollabKind
@@ -34,8 +34,14 @@ from . import Audience, Call, ErrorCode, OpError, RestrictedTool, Risk
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "looper_delegate"
+ROUTE_SESSION_TOOL_NAME = "looper_route_session"
+SESSION_CONSULT_TOOL_NAME = "looper_session_consult"
 SETTING_KEY = "manager.delegation.enabled"
 REFUSAL = "delegation to peer Bots is only available in the operator's own direct chat or dashboard"
+
+MAX_ROUTE_HOPS = 2
+DEFAULT_DISPATCH_CONFIDENCE = 0.85
+MIN_DISPATCH_CONFIDENCE = 0.65
 
 DELEGATION_CONTRACT = """\
 ## Peer Bot delegation (looper_delegate)
@@ -50,9 +56,29 @@ You are the built-in Secretary Bot (秘书), the user-facing coordinator. Each u
   and start the task on an unambiguous existing project in one turn.
 """
 
+SESSION_ROUTING_CONTRACT = """\
+## Session-level Bot routing & consult (looper_route_session / looper_session_consult)
+Each user message may list active sibling Bots ("Domain leaders") and their recent active sessions ("Active Bot sessions").
+- **Prefer `looper_route_session`** when routing work to a specific `<to_bot_id, target_session_key>`:
+  - Pass an existing `target_session_key` from "Active Bot sessions" to continue an in-flight topic,
+    or pass `target_session_key="new"` (with optional `project_id`) to open a fresh Bot Session.
+  - When confidence is low (`< 0.65`) or multiple Bots/sessions could reasonably own the request,
+    call `looper_route_session(..., mode="propose", confidence=<0..1>, candidates=[...])` instead of
+    blindly dispatching; Looper renders 1-click disambiguation pills for the user.
+  - Secondary transfer between peer Bots is bounded (`max_hops = 2`) with cycle detection. If the hop
+    limit or a loop is hit, Looper automatically escalates to a `needs_you` proposal card.
+- **Use `looper_session_consult`** when you want another Bot's specialist input while keeping
+  ownership of the current Session yourself.
+- Do not repeat the `[ROUTE_CAPSULE #...]` or `[ROUTE_PROPOSAL #...]` block that Looper appends after your reply.
+"""
 
-async def list_enabled_domain_leaders(*, pool: Any = None) -> list[dict[str, Any]]:
-    """Enabled, non-deleted, non-archived peer Digital Employees (``id != 'manager'``). Fails open to ``[]``."""
+
+async def list_enabled_domain_leaders(
+    *,
+    exclude_bot_id: str | None = DEFAULT_MANAGER_ID,
+    pool: Any = None,
+) -> list[dict[str, Any]]:
+    """Enabled, non-deleted, non-archived Bots (excluding ``exclude_bot_id``). Fails open to ``[]``."""
     try:
         rows = await db_managers.list_managers(pool=pool)
         archived_ids = await list_archived_manager_ids(pool=pool)
@@ -62,7 +88,7 @@ async def list_enabled_domain_leaders(*, pool: Any = None) -> list[dict[str, Any
     leaders: list[dict[str, Any]] = []
     for row in rows:
         mid = str(row.get("id") or "")
-        if not mid or mid == DEFAULT_MANAGER_ID:
+        if not mid or (exclude_bot_id and mid == exclude_bot_id):
             continue
         if not row.get("enabled") or mid in archived_ids:
             continue
@@ -70,8 +96,8 @@ async def list_enabled_domain_leaders(*, pool: Any = None) -> list[dict[str, Any
     return leaders
 
 
-async def has_enabled_domain_leaders(*, pool: Any = None) -> bool:
-    return bool(await list_enabled_domain_leaders(pool=pool))
+async def has_enabled_domain_leaders(*, exclude_bot_id: str | None = DEFAULT_MANAGER_ID, pool: Any = None) -> bool:
+    return bool(await list_enabled_domain_leaders(exclude_bot_id=exclude_bot_id, pool=pool))
 
 
 def _setting_truthy(raw: Any) -> bool:
@@ -83,8 +109,6 @@ def _setting_truthy(raw: Any) -> bool:
     if text in {"1", "true", "yes", "on"}:
         return True
     if text.startswith("{"):
-        import json
-
         try:
             parsed = json.loads(raw)
         except ValueError:
@@ -93,23 +117,37 @@ def _setting_truthy(raw: Any) -> bool:
     return False
 
 
-async def enabled(*, pool: Any = None) -> bool:
-    """Whether ``looper_delegate`` is active on the default Manager (opt-in setting + enabled peer employees)."""
+async def _setting_enabled(*, pool: Any = None) -> bool:
     try:
         stored = await db_system_settings.get_settings((SETTING_KEY,), pool=pool)
     except Exception:
         logger.debug("could not read %s setting; delegation stays off", SETTING_KEY, exc_info=True)
         return False
-    if not _setting_truthy(stored.get(SETTING_KEY)):
+    return _setting_truthy(stored.get(SETTING_KEY))
+
+
+async def enabled(*, pool: Any = None) -> bool:
+    """Whether ``looper_delegate`` is active on the default Manager (opt-in setting + enabled peer employees)."""
+    if not await _setting_enabled(pool=pool):
         return False
-    return await has_enabled_domain_leaders(pool=pool)
+    return await has_enabled_domain_leaders(exclude_bot_id=DEFAULT_MANAGER_ID, pool=pool)
+
+
+async def enabled_for_manager(manager_id: str, *, pool: Any = None) -> bool:
+    """Whether session-level routing/consult tools are active for ``manager_id`` (Secretary or enabled peer Bot)."""
+    if not await _setting_enabled(pool=pool):
+        return False
+    if manager_id == DEFAULT_MANAGER_ID:
+        return await has_enabled_domain_leaders(exclude_bot_id=DEFAULT_MANAGER_ID, pool=pool)
+    # Peer Bots need at least one other active peer or the built-in Secretary, plus delegation on.
+    return await has_enabled_domain_leaders(exclude_bot_id=manager_id, pool=pool)
 
 
 def format_domain_leaders_section(leaders: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Render compact ``Domain leaders:`` lines injected into the default Manager's turn context."""
+    """Render compact ``Domain leaders:`` lines injected into the Coordinator's turn context."""
     if not leaders:
         return []
-    lines = ["Domain leaders (use looper_delegate for work in their domain):"]
+    lines = ["Domain leaders (use looper_route_session or looper_delegate for work in their domain):"]
     for row in leaders:
         mid = str(row.get("id") or "")
         name = str(row.get("name") or mid)
@@ -122,6 +160,25 @@ def format_domain_leaders_section(leaders: Sequence[Mapping[str, Any]]) -> list[
         meta = ", ".join(meta_parts)
         summary = f" — {hint[:160]}" if hint else ""
         lines.append(f"  - {mid} ({name}; {meta}){summary}")
+    lines.append("")
+    return lines
+
+
+def format_active_session_directory(sessions: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Render bounded ``Active Bot sessions:`` lines alongside ``Domain leaders:``."""
+    if not sessions:
+        return []
+    lines = [
+        'Active Bot sessions (pass target_session_key to looper_route_session to continue, or "new" to start fresh):'
+    ]
+    for row in list(sessions)[: db_session_routing.MAX_DIRECTORY_TOTAL_LIMIT]:
+        bid = str(row.get("bot_id") or "")
+        bname = str(row.get("bot_name") or bid)
+        skey = str(row.get("session_key") or "")
+        title = " ".join(str(row.get("title") or skey).split())[:80]
+        pname = str(row.get("project_name") or row.get("project_id") or "").strip()
+        proj_tag = f" [project={pname}]" if pname else ""
+        lines.append(f"  - {bid} ({bname}) · {skey} · {title}{proj_tag}")
     lines.append("")
     return lines
 
@@ -156,11 +213,98 @@ def _format_handoff_message(
     return "\n".join(lines)
 
 
+def _format_session_route_message(
+    *,
+    event_id: str,
+    from_bot_id: str,
+    from_bot_name: str,
+    subject: str,
+    brief: str,
+    handoff_summary: str,
+    hop_depth: int,
+    route_kind: str,
+) -> str:
+    header = "SESSION CONSULT" if route_kind == "consult" else "ROUTED SESSION HANDOFF"
+    lines = [
+        f"[{header} #{event_id}]",
+        f"From: {from_bot_name} ({from_bot_id}) · hop {hop_depth}/{MAX_ROUTE_HOPS}",
+        f"Subject: {subject}",
+    ]
+    if handoff_summary:
+        lines.extend(["", "Handoff Summary:", handoff_summary])
+    lines.extend(["", brief])
+    return "\n".join(lines)
+
+
 def _capabilities_of(row: Mapping[str, Any]) -> tuple[str, ...]:
     tools = str(row.get("tools") or "tasks")
     if tools == "all":
         return ("tasks", "projects", "schedules", "settings", "delegate")
     return ("tasks", "projects", "schedules")
+
+
+def _route_block_line(tag: str, event_id: str, payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
+    return f"[{tag} #{event_id}]{encoded}"
+
+
+def _extract_route_lineage(call: Call) -> tuple[str, int, list[str]]:
+    """Read current session key, hop depth, and visited session trail from the inbound envelope."""
+    turn = call.turn
+    envelope = turn.envelope
+    meta = envelope.metadata if envelope is not None and isinstance(envelope.metadata, Mapping) else {}
+    raw_skey = str(meta.get("target_session_key") or "").strip()
+    if not raw_skey:
+        raw_chat = str(turn.chat or "").strip()
+        if raw_chat.startswith("ws-"):
+            raw_skey = f"workspace:web:{raw_chat}"
+        elif raw_chat.startswith("op-"):
+            raw_skey = f"operator:web:{raw_chat}"
+        elif raw_chat:
+            raw_skey = raw_chat
+        else:
+            raw_skey = "main"
+    try:
+        prev_hop = max(0, int(meta.get("hop_depth") or 0))
+    except (TypeError, ValueError):
+        prev_hop = 0
+    raw_visited = meta.get("visited_sessions")
+    visited = [str(item) for item in raw_visited if isinstance(item, str) and item.strip()] if isinstance(raw_visited, list) else []
+    current_marker = f"{call.manager_id}:{raw_skey}"
+    if current_marker not in visited:
+        visited.append(current_marker)
+    return raw_skey, prev_hop, visited
+
+
+async def _bot_display_name(bot_id: str) -> str:
+    if bot_id == DEFAULT_MANAGER_ID:
+        return "秘书"
+    try:
+        row = await db_managers.get_manager(bot_id)
+    except Exception:
+        row = None
+    if row and row.get("name"):
+        return str(row["name"]).strip() or bot_id
+    return bot_id
+
+
+async def _validate_active_target_bot(to_bot_id: str, *, platform: Any) -> dict[str, Any]:
+    target_row = await db_managers.get_manager(to_bot_id)
+    if target_row is None:
+        raise OpError(ErrorCode.NOT_FOUND, f"Bot {to_bot_id!r} not found")
+    archived_ids = await list_archived_manager_ids()
+    if not target_row.get("enabled") or to_bot_id in archived_ids:
+        raise OpError(
+            ErrorCode.CONFLICT,
+            f"Bot {target_row.get('name') or to_bot_id!r} ({to_bot_id}) is disabled or archived",
+        )
+    fleet = getattr(platform, "managers", None)
+    if fleet is not None and hasattr(fleet, "get") and fleet.get(to_bot_id) is None:
+        raise OpError(
+            ErrorCode.UNAVAILABLE,
+            f"Bot {target_row.get('name') or to_bot_id!r} ({to_bot_id}) is not running yet",
+        )
+    return dict(target_row)
 
 
 async def _run(call: Call) -> dict[str, Any]:
@@ -196,10 +340,6 @@ async def _run(call: Call) -> dict[str, Any]:
     if not brief or len(brief) > 8000:
         raise OpError(ErrorCode.INVALID, "brief must be 1 to 8000 characters")
 
-    # 3-way deterministic session routing resolution:
-    # Path 1: existing_task (task_id provided or session_mode == "existing_task")
-    # Path 2: new_task (pre-creates employee task + routes directly to task:web:<new_task_id>)
-    # Path 3: home (routes to target's main session without creating a task)
     from ...db import live_workers as db_live_workers, projects as db_projects, tasks as db_tasks
     from .. import live_workers as live_workers_mod
     from ..session_routing import task_key
@@ -248,7 +388,6 @@ async def _run(call: Call) -> dict[str, Any]:
             f"Digital Employee {target_row.get('name') or to_manager_id!r} ({to_manager_id}) is not running yet",
         )
 
-    # Mutate existing task state only after target Digital Employee validation succeeds.
     if existing_task_row is not None and routed_task_id is not None:
         from ...db import task_archive as db_task_archive
 
@@ -260,7 +399,6 @@ async def _run(call: Call) -> dict[str, Any]:
                 coordinator_session_key=routed_session_key,
             )
 
-    # Path 2: pre-create an employee-coordinated task when session_mode == "new_task" (or default while live_workers is on).
     if routed_task_id is None and raw_session_mode != "home":
         want_new_task = raw_session_mode == "new_task" or await live_workers_mod.enabled()
         if want_new_task:
@@ -407,6 +545,519 @@ async def _run(call: Call) -> dict[str, Any]:
     }
 
 
+async def _run_route_session(call: Call) -> dict[str, Any]:
+    from .service import operator_call
+
+    turn = call.turn
+    envelope = turn.envelope
+    if turn.autonomous or turn.group or not await operator_call(turn):
+        raise OpError(ErrorCode.FORBIDDEN, REFUSAL)
+
+    args = call.arguments
+    mode = str(args.get("mode") or "dispatch").strip()
+    if mode not in ("dispatch", "propose"):
+        raise OpError(ErrorCode.INVALID, "mode must be 'dispatch' or 'propose'")
+
+    raw_confidence = args.get("confidence", DEFAULT_DISPATCH_CONFIDENCE)
+    try:
+        confidence = float(raw_confidence)
+    except (TypeError, ValueError):
+        raise OpError(ErrorCode.INVALID, "confidence must be a number between 0 and 1") from None
+    if not (0.0 <= confidence <= 1.0):
+        raise OpError(ErrorCode.INVALID, "confidence must be between 0.0 and 1.0")
+
+    subject = " ".join(str(args.get("subject") or "").split())
+    brief = str(args.get("brief") or "").strip()
+    if not subject or len(subject) > 160:
+        raise OpError(ErrorCode.INVALID, "subject must be 1 to 160 characters")
+    if not brief or len(brief) > 8000:
+        raise OpError(ErrorCode.INVALID, "brief must be 1 to 8000 characters")
+
+    handoff_summary = str(args.get("handoff_summary") or "").strip()[:4000]
+    project_id = str(args.get("project_id") or "").strip() or None
+    to_bot_id = str(args.get("to_bot_id") or "").strip()
+    requested_skey = str(args.get("target_session_key") or "new").strip() or "new"
+
+    raw_candidates = args.get("candidates")
+    normalized_candidates: list[dict[str, Any]] = []
+    if isinstance(raw_candidates, list):
+        for item in raw_candidates[:6]:
+            if not isinstance(item, Mapping):
+                continue
+            c_bot = str(item.get("to_bot_id") or "").strip()
+            if not c_bot:
+                continue
+            c_skey = str(item.get("target_session_key") or "new").strip() or "new"
+            c_name = str(item.get("to_bot_name") or "").strip() or await _bot_display_name(c_bot)
+            c_label = str(item.get("label") or "").strip() or (
+                f"{c_name} · 新建会话" if c_skey == "new" else f"{c_name} · {c_skey}"
+            )
+            entry: dict[str, Any] = {
+                "to_bot_id": c_bot,
+                "to_bot_name": c_name,
+                "target_session_key": c_skey,
+                "label": c_label,
+            }
+            if item.get("reason"):
+                entry["reason"] = str(item["reason"]).strip()[:200]
+            if item.get("confidence") is not None:
+                try:
+                    entry["confidence"] = float(item["confidence"])
+                except (TypeError, ValueError):
+                    pass
+            normalized_candidates.append(entry)
+
+    if not to_bot_id and normalized_candidates:
+        to_bot_id = str(normalized_candidates[0]["to_bot_id"])
+        if requested_skey == "new":
+            requested_skey = str(normalized_candidates[0].get("target_session_key") or "new")
+    if not to_bot_id:
+        raise OpError(ErrorCode.INVALID, "to_bot_id is required (or provide at least one candidate)")
+
+    source_session_key, prev_hop, visited = _extract_route_lineage(call)
+    next_hop = prev_hop + 1
+    from_bot_id = call.manager_id
+    from_bot_name = await _bot_display_name(from_bot_id)
+    route_kind = "auto_route" if from_bot_id == DEFAULT_MANAGER_ID else "transfer"
+    target_mode = "new_session" if requested_skey == "new" else "existing_session"
+
+    # Low-confidence or explicit proposal mode: persist proposal without blind dispatch.
+    if mode == "propose" or confidence < MIN_DISPATCH_CONFIDENCE:
+        if not normalized_candidates:
+            to_name = await _bot_display_name(to_bot_id)
+            normalized_candidates = [
+                {
+                    "to_bot_id": to_bot_id,
+                    "to_bot_name": to_name,
+                    "target_session_key": requested_skey,
+                    "label": f"{to_name} · 新建会话" if requested_skey == "new" else f"{to_name} · {requested_skey}",
+                    "confidence": confidence,
+                }
+            ]
+        event = await db_session_routing.create_route_event(
+            source_bot_id=from_bot_id,
+            source_session_key=source_session_key,
+            source_message_id=turn.message_id,
+            from_bot_id=from_bot_id,
+            to_bot_id=to_bot_id,
+            target_session_key=requested_skey,
+            target_mode=target_mode,
+            route_kind=route_kind,
+            confidence=confidence,
+            hop_depth=min(next_hop, 3),
+            visited_sessions=visited,
+            project_id=project_id,
+            subject=subject,
+            brief=brief,
+            handoff_summary=handoff_summary or None,
+            candidates=normalized_candidates,
+            state="proposed",
+        )
+        proposal_payload = {
+            "event_id": event["id"],
+            "state": "proposed",
+            "needs_you": False,
+            "reason": "low_confidence" if confidence < MIN_DISPATCH_CONFIDENCE else "disambiguation",
+            "from_bot_id": from_bot_id,
+            "from_bot_name": from_bot_name,
+            "subject": subject,
+            "confidence": confidence,
+            "hop_depth": event["hop_depth"],
+            "candidates": normalized_candidates,
+        }
+        turn.blocks.append(_route_block_line("ROUTE_PROPOSAL", event["id"], proposal_payload))
+        return {
+            "event_id": event["id"],
+            "status": "proposed",
+            "confidence": confidence,
+            "candidates": normalized_candidates,
+            "shown_to_user": "Looper adds the interactive [ROUTE_PROPOSAL] card after your reply; do not repeat it.",
+        }
+
+    # Bounded hop & cycle guard: never loop between Bots; escalate to needs_you proposal.
+    target_marker = f"{to_bot_id}:{requested_skey}"
+    bot_already_visited = (
+        to_bot_id == from_bot_id
+        or target_marker in visited
+        or any(entry == to_bot_id or entry.startswith(f"{to_bot_id}:") for entry in visited)
+    )
+    if next_hop > MAX_ROUTE_HOPS or bot_already_visited:
+        reason = "hop_limit_exceeded" if next_hop > MAX_ROUTE_HOPS else "cycle_detected"
+        to_name = await _bot_display_name(to_bot_id)
+        escalation_candidates = normalized_candidates or [
+            {
+                "to_bot_id": to_bot_id,
+                "to_bot_name": to_name,
+                "target_session_key": requested_skey,
+                "label": f"{to_name} · 新建会话" if requested_skey == "new" else f"{to_name} · {requested_skey}",
+                "reason": reason,
+            }
+        ]
+        event = await db_session_routing.create_route_event(
+            source_bot_id=from_bot_id,
+            source_session_key=source_session_key,
+            source_message_id=turn.message_id,
+            from_bot_id=from_bot_id,
+            to_bot_id=to_bot_id,
+            target_session_key=requested_skey,
+            target_mode=target_mode,
+            route_kind=route_kind,
+            confidence=confidence,
+            hop_depth=min(next_hop, 3),
+            visited_sessions=visited,
+            project_id=project_id,
+            subject=subject,
+            brief=brief,
+            handoff_summary=handoff_summary or None,
+            candidates=escalation_candidates,
+            state="needs_you",
+        )
+        proposal_payload = {
+            "event_id": event["id"],
+            "state": "needs_you",
+            "needs_you": True,
+            "reason": reason,
+            "from_bot_id": from_bot_id,
+            "from_bot_name": from_bot_name,
+            "to_bot_id": to_bot_id,
+            "to_bot_name": to_name,
+            "subject": subject,
+            "confidence": confidence,
+            "hop_depth": event["hop_depth"],
+            "max_hops": MAX_ROUTE_HOPS,
+            "candidates": escalation_candidates,
+        }
+        turn.blocks.append(_route_block_line("ROUTE_PROPOSAL", event["id"], proposal_payload))
+        return {
+            "event_id": event["id"],
+            "status": "needs_you",
+            "reason": reason,
+            "hop_depth": next_hop,
+            "max_hops": MAX_ROUTE_HOPS,
+            "visited_sessions": visited,
+            "shown_to_user": "Looper adds the escalation [ROUTE_PROPOSAL] card after your reply; do not repeat it.",
+        }
+
+    # High-confidence dispatch within hop & cycle bounds.
+    target_row = await _validate_active_target_bot(to_bot_id, platform=call.platform)
+    target_name = str(target_row.get("name") or to_bot_id).strip() or to_bot_id
+    bus = getattr(call.platform, "bus", None)
+    if bus is None:
+        raise OpError(ErrorCode.UNAVAILABLE, "message bus is unavailable; cannot dispatch session route right now")
+
+    auto_restored = False
+    if requested_skey == "new":
+        target_session = await db_bot_sessions.create_session(
+            bot_id=to_bot_id,
+            title=subject,
+            project_id=project_id,
+        )
+        resolved_skey = str(target_session["session_key"])
+        chat_session_id = str(target_session["chat_session_id"])
+        legacy_task_id = target_session.get("legacy_task_id")
+        target_mode = "new_session"
+    else:
+        existing = await db_bot_sessions.get_session(bot_id=to_bot_id, session_key=requested_skey)
+        if existing is None:
+            raise OpError(
+                ErrorCode.NOT_FOUND,
+                f"Bot Session ({to_bot_id!r}, {requested_skey!r}) not found",
+            )
+        if existing.get("lifecycle_state") == "archived":
+            restored = await db_bot_sessions.set_lifecycle_state(
+                to_bot_id,
+                requested_skey,
+                state="active",
+                clear_auto_archive=True,
+            )
+            if restored is not None:
+                existing = restored
+            auto_restored = True
+        resolved_skey = str(existing["session_key"])
+        chat_session_id = str(existing["chat_session_id"])
+        legacy_task_id = existing.get("legacy_task_id")
+        project_id = project_id or existing.get("project_id")
+        target_mode = "existing_session"
+
+    next_visited = [*visited, f"{to_bot_id}:{resolved_skey}"]
+    event_id = db_session_routing.new_route_event_id()
+    correlation_id = f"route-{event_id}"
+    event = await db_session_routing.create_route_event(
+        event_id=event_id,
+        source_bot_id=from_bot_id,
+        source_session_key=source_session_key,
+        source_message_id=turn.message_id,
+        from_bot_id=from_bot_id,
+        to_bot_id=to_bot_id,
+        target_session_key=resolved_skey,
+        target_mode=target_mode,
+        route_kind=route_kind,
+        confidence=confidence,
+        hop_depth=next_hop,
+        visited_sessions=next_visited,
+        project_id=project_id,
+        subject=subject,
+        brief=brief,
+        handoff_summary=handoff_summary or None,
+        state="routed",
+        correlation_id=correlation_id,
+    )
+
+    origin_channel_id = (
+        (envelope.metadata.get("origin_channel_id") if envelope is not None else None)
+        or turn.channel_id
+        or (f"channel-{turn.channel}" if turn.channel else "channel-web")
+    )
+    origin_context = (
+        dict(envelope.payload.get("channel_context"))
+        if envelope is not None and isinstance(envelope.payload.get("channel_context"), Mapping)
+        else {k: v for k, v in (("sender_id", turn.sender),) if v}
+    )
+    origin_context["session_id"] = chat_session_id
+    origin_context["chat_id"] = chat_session_id
+    origin_source = (
+        envelope.source
+        if envelope is not None
+        else channel_address(turn.channel or "web", origin_channel_id)
+    )
+    routed_text = _format_session_route_message(
+        event_id=event["id"],
+        from_bot_id=from_bot_id,
+        from_bot_name=from_bot_name,
+        subject=subject,
+        brief=brief,
+        handoff_summary=handoff_summary,
+        hop_depth=next_hop,
+        route_kind=route_kind,
+    )
+    routed_meta: dict[str, Any] = {
+        "origin_channel_id": origin_channel_id,
+        "target_session_key": resolved_skey,
+        "route_event_id": event["id"],
+        "hop_depth": next_hop,
+        "visited_sessions": next_visited,
+        "session_route": {
+            "event_id": event["id"],
+            "from_bot_id": from_bot_id,
+            "to_bot_id": to_bot_id,
+            "target_session_key": resolved_skey,
+            "route_kind": route_kind,
+            "hop_depth": next_hop,
+        },
+        "reply_route": {
+            "session_id": chat_session_id,
+            "message_id": f"{correlation_id}:reply",
+        },
+    }
+    if legacy_task_id:
+        routed_meta["task_id"] = legacy_task_id
+
+    outbound = replace(
+        MessageEnvelope.create(
+            source=origin_source,
+            target=manager_address(to_bot_id),
+            message_type=MessageType.USER_MESSAGE,
+            payload={
+                "text": routed_text,
+                "channel_context": origin_context,
+            },
+            correlation_id=correlation_id,
+            metadata=routed_meta,
+        ),
+        message_id=correlation_id,
+    )
+    await bus.publish(outbound)
+
+    capsule_payload = {
+        "event_id": event["id"],
+        "state": "routed",
+        "route_kind": route_kind,
+        "from_bot_id": from_bot_id,
+        "from_bot_name": from_bot_name,
+        "to_bot_id": to_bot_id,
+        "to_bot_name": target_name,
+        "target_session_key": resolved_skey,
+        "chat_session_id": chat_session_id,
+        "legacy_task_id": legacy_task_id,
+        "target_mode": target_mode,
+        "subject": subject,
+        "project_id": project_id,
+        "confidence": confidence,
+        "hop_depth": next_hop,
+    }
+    turn.blocks.append(_route_block_line("ROUTE_CAPSULE", event["id"], capsule_payload))
+    return {
+        "event_id": event["id"],
+        "status": "routed",
+        "route_kind": route_kind,
+        "to_bot_id": to_bot_id,
+        "to_bot_name": target_name,
+        "target_session_key": resolved_skey,
+        "chat_session_id": chat_session_id,
+        "target_mode": target_mode,
+        "auto_restored": auto_restored,
+        "hop_depth": next_hop,
+        "visited_sessions": next_visited,
+        "correlation_id": correlation_id,
+        "shown_to_user": "Looper adds the interactive [ROUTE_CAPSULE] after your reply; do not repeat it.",
+    }
+
+
+async def _run_session_consult(call: Call) -> dict[str, Any]:
+    from .service import operator_call
+
+    turn = call.turn
+    envelope = turn.envelope
+    if turn.autonomous or turn.group or not await operator_call(turn):
+        raise OpError(ErrorCode.FORBIDDEN, REFUSAL)
+
+    args = call.arguments
+    to_bot_id = str(args.get("to_bot_id") or "").strip()
+    subject = " ".join(str(args.get("subject") or "").split())
+    question = str(args.get("question") or "").strip()
+    target_session_key = str(args.get("target_session_key") or "main").strip() or "main"
+
+    if not to_bot_id or to_bot_id == call.manager_id:
+        raise OpError(ErrorCode.INVALID, "to_bot_id must name a different active Bot")
+    if not subject or len(subject) > 160:
+        raise OpError(ErrorCode.INVALID, "subject must be 1 to 160 characters")
+    if not question or len(question) > 8000:
+        raise OpError(ErrorCode.INVALID, "question must be 1 to 8000 characters")
+
+    source_session_key, prev_hop, visited = _extract_route_lineage(call)
+    next_hop = prev_hop + 1
+    if next_hop > MAX_ROUTE_HOPS:
+        raise OpError(
+            ErrorCode.CONFLICT,
+            f"consult hop_depth {next_hop} exceeds max allowed depth {MAX_ROUTE_HOPS}",
+        )
+
+    target_row = await _validate_active_target_bot(to_bot_id, platform=call.platform)
+    target_name = str(target_row.get("name") or to_bot_id).strip() or to_bot_id
+    from_bot_name = await _bot_display_name(call.manager_id)
+    from_row = await db_managers.get_manager(call.manager_id) or {"tools": "all"}
+
+    try:
+        collab_result = await employee_collab.send_collab_request(
+            from_manager_id=call.manager_id,
+            to_manager_id=to_bot_id,
+            collab_kind=CollabKind.QUESTION,
+            caller_tier=CallerTier.MANAGER,
+            subject=subject,
+            hop_depth=prev_hop,
+            payload={
+                "question": question,
+                "source_session_key": source_session_key,
+                "target_session_key": target_session_key,
+                "origin_message_id": turn.message_id,
+            },
+            from_capabilities=_capabilities_of(from_row),
+            to_capabilities=_capabilities_of(target_row),
+        )
+    except CollabError as exc:
+        raise OpError(ErrorCode.INVALID, str(exc)) from None
+
+    collab_id = str(collab_result["request"]["collab_id"])
+    event_id = db_session_routing.new_route_event_id()
+    next_visited = [*visited, f"{to_bot_id}:{target_session_key}"]
+    correlation_id = f"consult-{collab_id}"
+
+    event = await db_session_routing.create_route_event(
+        event_id=event_id,
+        source_bot_id=call.manager_id,
+        source_session_key=source_session_key,
+        source_message_id=turn.message_id,
+        from_bot_id=call.manager_id,
+        to_bot_id=to_bot_id,
+        target_session_key=target_session_key,
+        target_mode="existing_session",
+        route_kind="consult",
+        confidence=1.0,
+        hop_depth=next_hop,
+        visited_sessions=next_visited,
+        subject=subject,
+        brief=question,
+        state="routed",
+        correlation_id=correlation_id,
+    )
+
+    bus = getattr(call.platform, "bus", None)
+    if bus is not None:
+        origin_channel_id = (
+            (envelope.metadata.get("origin_channel_id") if envelope is not None else None)
+            or turn.channel_id
+            or (f"channel-{turn.channel}" if turn.channel else "channel-web")
+        )
+        origin_source = (
+            envelope.source
+            if envelope is not None
+            else channel_address(turn.channel or "web", origin_channel_id)
+        )
+        origin_context = (
+            dict(envelope.payload.get("channel_context"))
+            if envelope is not None and isinstance(envelope.payload.get("channel_context"), Mapping)
+            else {k: v for k, v in (("session_id", turn.chat), ("chat_id", turn.chat), ("sender_id", turn.sender)) if v}
+        )
+        consult_text = _format_session_route_message(
+            event_id=event["id"],
+            from_bot_id=call.manager_id,
+            from_bot_name=from_bot_name,
+            subject=subject,
+            brief=question,
+            handoff_summary=f"Consult request #{collab_id} (ownership remains with {call.manager_id}).",
+            hop_depth=next_hop,
+            route_kind="consult",
+        )
+        outbound = replace(
+            MessageEnvelope.create(
+                source=origin_source,
+                target=manager_address(to_bot_id),
+                message_type=MessageType.USER_MESSAGE,
+                payload={"text": consult_text, "channel_context": origin_context},
+                correlation_id=correlation_id,
+                metadata={
+                    "origin_channel_id": origin_channel_id,
+                    "target_session_key": target_session_key,
+                    "route_event_id": event["id"],
+                    "consult_collab_id": collab_id,
+                    "hop_depth": next_hop,
+                    "visited_sessions": next_visited,
+                },
+            ),
+            message_id=correlation_id,
+        )
+        await bus.publish(outbound)
+
+    capsule_payload = {
+        "event_id": event["id"],
+        "collab_id": collab_id,
+        "state": "routed",
+        "route_kind": "consult",
+        "from_bot_id": call.manager_id,
+        "from_bot_name": from_bot_name,
+        "to_bot_id": to_bot_id,
+        "to_bot_name": target_name,
+        "target_session_key": target_session_key,
+        "chat_session_id": target_session_key.removeprefix("workspace:web:")
+        if target_session_key.startswith("workspace:web:")
+        else None,
+        "target_mode": "existing_session",
+        "subject": subject,
+        "hop_depth": next_hop,
+    }
+    turn.blocks.append(_route_block_line("ROUTE_CAPSULE", event["id"], capsule_payload))
+    return {
+        "event_id": event["id"],
+        "collab_id": collab_id,
+        "status": "consulted",
+        "to_bot_id": to_bot_id,
+        "to_bot_name": target_name,
+        "target_session_key": target_session_key,
+        "hop_depth": next_hop,
+        "shown_to_user": "Looper adds the [ROUTE_CAPSULE] consult receipt after your reply; do not repeat it.",
+    }
+
+
 TOOL = RestrictedTool(
     name=TOOL_NAME,
     description=(
@@ -465,3 +1116,135 @@ TOOL = RestrictedTool(
     refusal=REFUSAL,
     run=_run,
 )
+
+ROUTE_SESSION_TOOL = RestrictedTool(
+    name=ROUTE_SESSION_TOOL_NAME,
+    description=(
+        "Route work directly to a target Bot and Session (<to_bot_id, target_session_key>), either continuing "
+        "an active session from 'Active Bot sessions' or creating a fresh workspace session ('new'). Supports "
+        "low-confidence disambiguation proposals (mode='propose' or confidence < 0.65) and bounded peer Bot "
+        "transfers (max_hops = 2) with automatic cycle guard."
+    ),
+    schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["subject", "brief"],
+        "properties": {
+            "to_bot_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "Target Bot id from Domain leaders (optional if candidates is supplied in propose mode).",
+            },
+            "target_session_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Existing session_key from Active Bot sessions, or 'new' to create a fresh Bot Session.",
+            },
+            "subject": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "Short title for the routed work or new Bot Session.",
+            },
+            "brief": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000,
+                "description": "Complete user intent, context, links, and constraints.",
+            },
+            "project_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96,
+                "description": "Optional project_id to bind when creating a new Bot Session.",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["dispatch", "propose"],
+                "description": "dispatch (default when confidence >= 0.65) or propose (render inline disambiguation pills).",
+            },
+            "confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+                "description": "Routing confidence in [0, 1]. Values below 0.65 automatically degrade to a proposal.",
+            },
+            "handoff_summary": {
+                "type": "string",
+                "maxLength": 4000,
+                "description": "Optional structured handoff brief summarizing prior findings before transferring.",
+            },
+            "candidates": {
+                "type": "array",
+                "maxItems": 6,
+                "description": "Candidate <Bot, Session> targets shown as 1-click pills when proposing.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["to_bot_id"],
+                    "properties": {
+                        "to_bot_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "to_bot_name": {"type": "string", "maxLength": 120},
+                        "target_session_key": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "label": {"type": "string", "maxLength": 160},
+                        "reason": {"type": "string", "maxLength": 200},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    },
+                },
+            },
+        },
+    },
+    risk=Risk.WRITE,
+    audience=Audience.OPERATOR,
+    refusal=REFUSAL,
+    run=_run_route_session,
+)
+
+SESSION_CONSULT_TOOL = RestrictedTool(
+    name=SESSION_CONSULT_TOOL_NAME,
+    description=(
+        "Consult another active Bot for specialist advice without transferring ownership of the current Session. "
+        "Records a typed employee collaboration question and appends a compact consult capsule."
+    ),
+    schema={
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["to_bot_id", "subject", "question"],
+        "properties": {
+            "to_bot_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "Target specialist Bot id to consult.",
+            },
+            "subject": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160,
+                "description": "Concise consultation topic.",
+            },
+            "question": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000,
+                "description": "Specific question and relevant context for the consulted Bot.",
+            },
+            "target_session_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Optional existing session_key on the consulted Bot (defaults to 'main').",
+            },
+        },
+    },
+    risk=Risk.WRITE,
+    audience=Audience.OPERATOR,
+    refusal=REFUSAL,
+    run=_run_session_consult,
+)
+
+ROUTING_TOOLS: tuple[RestrictedTool, ...] = (ROUTE_SESSION_TOOL, SESSION_CONSULT_TOOL)
+ROUTING_TOOL_NAMES: frozenset[str] = frozenset({ROUTE_SESSION_TOOL_NAME, SESSION_CONSULT_TOOL_NAME})
+ALL_DELEGATION_TOOL_NAMES: frozenset[str] = frozenset({TOOL_NAME, ROUTE_SESSION_TOOL_NAME, SESSION_CONSULT_TOOL_NAME})

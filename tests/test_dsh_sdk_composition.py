@@ -20,8 +20,10 @@ from looper.agents.runtimes import RuntimeUnsupported, dsh_sdk_composition as sd
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_ONLY_MUST_STAY_OFF = {
-    "connection", "deliverable-file-references", "file-reference-local", "file-upload", "office-kit", "present",
-    "schedule", "skill-office", "tool-ask-user", "tool-office", "tool-schedule", "workspace", "workspace-dependencies",
+    "action-cards", "connection", "cordis-host-runner", "creation-recommendations", "deliverable-file-references",
+    "file-reference-local", "file-upload", "mcp-manager", "office-kit", "plugin-recommendations", "present",
+    "schedule", "skill-office", "tool-ask-user", "tool-cordis", "tool-document", "tool-schedule", "workspace",
+    "workspace-dependencies",
 }
 # Disabled so that a healthy launch has no entry that can never activate (see test_require_active_*).
 NEVER_ACTIVE = {"permission"}
@@ -60,7 +62,7 @@ def test_disabled_set_is_the_runner_set_plus_sdk_only_plus_reverse_channel(tmp_p
     assert set(sdk.RUNNER_DISABLED) <= disabled
     assert SDK_ONLY_MUST_STAY_OFF <= disabled
     assert REVERSE_CHANNEL <= disabled
-    assert {"tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-todo", "tool-working-directory",
+    assert {"tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-todo",
             "plan-mode", "mcp-resources"} | NEVER_ACTIVE <= disabled
     # The adapter pointed at the endpoint, the entry itself and the clock stay on.
     assert not disabled & {"llm-deepseek", "sdk-app-startup", "sdk-jsonrpc-server", "time-context", "tool-fs",
@@ -82,7 +84,9 @@ def test_runner_disabled_set_matches_the_runner_source():
     block = re.search(r"const disabled = \[(.*?)\];", source, re.S)
     assert block, "runner disabled list not found"
     runner = set(re.findall(r"'([a-z0-9-]+)'", re.sub(r"//[^\n]*", "", block.group(1))))
-    assert runner - set(sdk.RUNNER_DISABLED) == {"headless-startup", "headless-runner", "llm-deepseek"}
+    assert runner - set(sdk.RUNNER_DISABLED) == {
+        "headless-startup", "headless-runner", "agent-preset-registry", "llm-deepseek",
+    }
     assert set(sdk.RUNNER_DISABLED) - runner == set()
 
 

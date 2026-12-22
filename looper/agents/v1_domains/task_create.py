@@ -2,7 +2,7 @@
 
 import logging
 
-from ...db import agent_setting_layers, tasks, workflows as db_workflows
+from ...db import agent_setting_layers, managers as db_managers, projects as db_projects, tasks, workflows as db_workflows
 from .. import projects, workflows, task_conversations_settings, task_manager_settings
 from .task_direct import PROFILE_VIEW
 from ..action_levels import ActionLevel
@@ -45,6 +45,7 @@ NEW_PROJECT_FIELDS = _object({
     "name": {"type": "string", "minLength": 1, "pattern": r"\S"},
     "description": _STR, "work_dir": _STR,
     "background": _STR,
+    "default_manager_id": _NULL_STR,
     "task_budget_usd": _inherit("number"),
     "task_budget_action": _choice("fail", "wrap_up"), "review_policy": _choice("planner", "all"),
     "distill_lessons": {"type": ["string", "boolean", "null"],
@@ -66,6 +67,7 @@ REQUEST = {**_object({
     "requirement": {"type": "string", "minLength": 1, "maxLength": 32_000, "pattern": r"\S"},
     "project_id": {"type": "string", "minLength": 1}, "project": NEW_PROJECT_FIELDS,
     "work_dir": _STR, "config": {"type": "object"}, "goal_id": _STR, "workflow": _STR,
+    "manager_id": {"type": "string", "minLength": 1},
     "profile_overrides": _object({role: _STR
                                   for role in projects.TASK_PROFILE_ROLES}, [], closed=True),
     "advisor_profile_id": {"type": ["string", "null"], "minLength": 1},
@@ -226,6 +228,41 @@ def _execution_impact(execution: ProjectExecution, submitted: dict) -> str:
     return "\n".join(lines)
 
 
+async def _resolve_v1_manager_id(arguments: dict) -> str:
+    project_id = arguments.get("project_id") or None
+    explicit = arguments.get("manager_id")
+    if explicit is not None:
+        target_id = explicit.strip()
+        if not target_id:
+            raise OpError(ErrorCode.INVALID, "manager_id must be a nonempty Manager id")
+        manager = await db_managers.get_manager(target_id, include_deleted=True)
+        if manager is None or manager.get("deleted_at") is not None:
+            raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} does not exist or was deleted")
+        if not manager.get("enabled"):
+            raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} is disabled; enable the Manager first")
+        if (manager.get("task_scope") == "projects"
+                and (project_id is None or project_id not in (manager.get("scope_project_ids") or ()))):
+            raise OpError(
+                ErrorCode.FORBIDDEN,
+                f"manager_id {target_id!r} is scoped to other projects and cannot handle this project",
+            )
+        return target_id
+    default_mid: str | None = None
+    if project_id:
+        project = await db_projects.get_project(project_id)
+        default_mid = project.get("default_manager_id") if project else None
+    elif isinstance(arguments.get("project"), dict):
+        raw = arguments["project"].get("default_manager_id")
+        default_mid = raw.strip() if isinstance(raw, str) and raw.strip() else None
+    if default_mid:
+        manager = await db_managers.get_manager(default_mid, include_deleted=True)
+        if (manager is not None and manager.get("deleted_at") is None and manager.get("enabled")
+                and (manager.get("task_scope") != "projects"
+                     or (project_id is not None and project_id in (manager.get("scope_project_ids") or ())))):
+            return default_mid
+    return "manager"
+
+
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "tasks.create_draft":
         if not task_conversations_settings.enabled():
@@ -234,9 +271,10 @@ async def run(server, operation, arguments, principal, headers):
         # An early refusal, before anything is created (no choice: the role default must be one the task Manager
         # can run on); a chosen profile's decision that counts is made again under the lock.
         await task_manager_settings.validate_task_manager_profile(profile_id)
+        target_manager_id = await _resolve_v1_manager_id(arguments)
         result = await answered(projects.create_task_core(
             arguments, draft=True, task_fields={
-                "manager_id": "manager",
+                "manager_id": target_manager_id,
                 "client_id": principal.client_id,
                 "initiator": "operator" if principal.kind == "operator" else "client",
             }))
@@ -261,9 +299,10 @@ async def run(server, operation, arguments, principal, headers):
         return {**{key: result[key] for key in ("task_id", "status", "created_at", "project_id", "workspace")},
                 "task_manager_profile": view}
     chosen = await answered(projects._profile_overrides(arguments.get("profile_overrides")))
+    target_manager_id = await _resolve_v1_manager_id(arguments)
     result = await answered(projects.create_task_core(
         arguments, profiles=chosen, task_fields={
-            "manager_id": "manager",
+            "manager_id": target_manager_id,
             "client_id": principal.client_id,
             "initiator": "operator" if principal.kind == "operator" else "client",
         }))
@@ -272,7 +311,7 @@ async def run(server, operation, arguments, principal, headers):
     expected = {"requirement": arguments["requirement"].strip(), "config": arguments.get("config", {}),
                 "goal_id": arguments.get("goal_id", ""), "project_id": result["project_id"],
                 "workspace_dir": result["work_dir"], "workspace_mode": result["workspace"]["requested_mode"],
-                "workspace_base": arguments.get("base", "").strip(), "manager_id": "manager",
+                "workspace_base": arguments.get("base", "").strip(), "manager_id": target_manager_id,
                 "client_id": principal.client_id}
     if (stored is None or any(stored[key] != value for key, value in expected.items())
             or {role: profile["id"] for role, profile in profiles.items()} != {

@@ -7,6 +7,8 @@ import {
   WorkDelegationCapsules,
   extractDelegationCapsules,
 } from "@/components/work-delegation-capsule";
+import { WorkRouteCapsules } from "@/components/work-route-capsule";
+import { parseRouteCapsuleBlocks } from "@/lib/api-session-routing";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
 import type { LiveWorkerSummary } from "@/lib/api-live-workers";
@@ -275,11 +277,17 @@ export const WorkMessageRow = memo(
   }: WorkMessageRowProps) {
     const known = message.role === "user" || message.role === "assistant";
     const showFork = Boolean(onFork && known && !message.streaming);
+    const routeParsed =
+      message.role === "assistant" && !message.streaming
+        ? parseRouteCapsuleBlocks(message.content)
+        : null;
+    const contentWithoutRoutes = routeParsed ? routeParsed.prose : message.content;
+    const routeBlocks = routeParsed ? routeParsed.blocks : [];
     const extracted =
       message.role === "assistant" && !message.streaming
-        ? extractDelegationCapsules(message.content)
+        ? extractDelegationCapsules(contentWithoutRoutes)
         : null;
-    const assistantBody = extracted ? extracted.prose : message.content;
+    const assistantBody = extracted ? extracted.prose : contentWithoutRoutes;
     const assistantCapsules = extracted ? extracted.capsules : [];
     return (
       <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
@@ -300,6 +308,7 @@ export const WorkMessageRow = memo(
                 </Markdown>
               )}
               <WorkDelegationCapsules capsules={assistantCapsules} />
+              <WorkRouteCapsules blocks={routeBlocks} />
             </>
           ) : <p className="whitespace-pre-wrap">{message.content}</p>}
           {message.steerState && (

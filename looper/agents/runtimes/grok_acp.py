@@ -508,7 +508,18 @@ class AcpGrok:
             *argv, cwd=self._cwd, env=self._env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE)
         self._process, self._active = process, False
-        self._tree = proc_tree.track(process, label=self._label)
+        try:
+            tree = await asyncio.to_thread(proc_tree.track, process, label=self._label)
+        except BaseException:
+            if self._process is process:
+                await self._end_process()
+            else:
+                await proc_tree.end(process, label=self._label)
+            raise
+        if self._process is not process:
+            await tree.end()
+            raise ConnectionError("the Grok process ended while starting")
+        self._tree = tree
         self._tree.start_ticker()
         assert process.stdout is not None
         inbox = self._inbox
@@ -531,11 +542,10 @@ class AcpGrok:
         tree, self._tree = self._tree, None
         tasks, self._tasks = self._tasks, []
         stderr, self._stderr = self._stderr, None
-        if process is not None:
-            if tree is not None:  # from the snapshot followed while the process ran
-                await tree.end()
-            else:
-                await proc_tree.end(process, label=self._label)
+        if tree is not None:  # from the snapshot followed while the process ran
+            await tree.end()
+        elif process is not None:
+            await proc_tree.end(process, label=self._label)
         for task in (*tasks, *([stderr] if stderr is not None else [])):
             task.cancel()
         await asyncio.gather(*tasks, *([stderr] if stderr is not None else []), return_exceptions=True)

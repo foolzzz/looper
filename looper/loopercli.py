@@ -2554,7 +2554,7 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
         and body.get("start") is True
         and isinstance(answer.get("error"), Mapping)
         and answer["error"].get("code") == "forbidden"
-        and (set(body) - {"start"}) <= {"requirement", "title", "project"}
+        and (set(body) - {"start"}) <= {"requirement", "title", "project", "manager_id"}
     ):
         start_op: Generated | None = getattr(args, "_start_operation", None)
         if start_op is not None:
@@ -2747,6 +2747,7 @@ def _add_aliases(commands: Any, found: Mapping[tuple[str, str], Generated], take
             "workspace_mode": "worktree: an isolated git worktree; in_place: use the directory itself. "
                               "Omit for the project's default.",
             "base": "Branch, tag or commit for a worktree task (default: the directory's checked-out revision).",
+            "manager_id": "Target Manager/Bot id to dispatch this task to (default: project's default_manager_id or 'manager').",
             "profiles": "Agent Profile ids or names for the task's roles (JSON object).",
         }, omit=("start",))  # --start below creates, then starts with task_control.start
         sub.add_argument("--start", dest="start_after", action="store_true",

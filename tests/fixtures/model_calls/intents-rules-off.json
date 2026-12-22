@@ -226,6 +226,11 @@
                   "type": "string",
                   "description": "A short kebab-case id for the task's goal."
                 },
+                "manager_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Optional target Manager/Bot id to dispatch this task to (e.g. 'manager-triage'). Leave out to inherit the project's default_manager_id or fall back to the default Manager ('manager')."
+                },
                 "profiles": {
                   "type": "object",
                   "description": "An Agent Profile (id or name) the user chose for some of the task's roles.",
@@ -449,9 +454,14 @@
             "description": "Projects: list; get one; create (name, and the work_dir and background the user gave; never pick a directory); update its name, work_dir, background or dependency_conditions (a work_dir change asks the user first when enabled or queued command schedules run in its directory); delete one with its tasks and schedules, stopping its running tasks first (the user confirms first); move its directory and files to an absolute to path (omit to to use the configured projects root). Move asks the user first, rewrites command and agent schedule directories, preserves the old path with a symbolic link unless link_old is false, and refuses running tasks, commands or gates without interrupting them. dependency_conditions enables composed step readiness conditions (AND, OR and k-of).",
             "name": "looper_projects",
             "schema": {
+              "type": "object",
+              "required": [
+                "action"
+              ],
               "additionalProperties": false,
               "properties": {
                 "action": {
+                  "type": "string",
                   "enum": [
                     "list",
                     "get",
@@ -459,52 +469,54 @@
                     "update",
                     "delete",
                     "move"
-                  ],
-                  "type": "string"
+                  ]
+                },
+                "project": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The project (get, update, delete, move)."
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "create: its name; update: its new name."
+                },
+                "work_dir": {
+                  "type": "string",
+                  "description": "Its default absolute directory; '' for none."
                 },
                 "background": {
-                  "description": "What its agents should know.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "What its agents should know."
+                },
+                "default_manager_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Default dispatch Manager/Bot id for tasks in this project; null or '' clears back to the default Manager ('manager')."
                 },
                 "dependency_conditions": {
-                  "description": "update: enable, disable or inherit step readiness conditions.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
                   "enum": [
                     "on",
                     "off",
                     null
                   ],
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "link_old": {
-                  "description": "move: retain the old path as a symbolic link (default true).",
-                  "type": "boolean"
-                },
-                "name": {
-                  "description": "create: its name; update: its new name.",
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "project": {
-                  "description": "The project (get, update, delete, move).",
-                  "minLength": 1,
-                  "type": "string"
+                  "description": "update: enable, disable or inherit step readiness conditions."
                 },
                 "to": {
-                  "description": "move: absolute destination; omit for projects root / safe project name.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "move: absolute destination; omit for projects root / safe project name."
                 },
-                "work_dir": {
-                  "description": "Its default absolute directory; '' for none.",
-                  "type": "string"
+                "link_old": {
+                  "type": "boolean",
+                  "description": "move: retain the old path as a symbolic link (default true)."
                 }
-              },
-              "required": [
-                "action"
-              ],
-              "type": "object"
+              }
             }
           },
           {
@@ -1128,9 +1140,14 @@
             "description": "Schedules (a project's task, or a shell command with kind command, on a time rule): list; get (with latest runs); create (disabled; Looper shows it and asks whether to enable it); update; enable (it then fires unattended: its task, or its command; the user confirms first) or disable; run now (the user confirms first); delete (the user confirms first; an agent schedule's tasks stay; a command schedule is not deleted while its command runs: tell the user it can be deleted once the command finishes and that disabling it stops new fires; if it has a queued run, that run still starts after the running one, even when disabled; disable it only if the user asks (disabling it in the same turn after its delete was refused asks the user first); otherwise the delete removes its runs and messages, and a queued run will not execute; a command schedule has no tasks); reset_planner_session (the user confirms first; the next run starts fresh; a run in progress keeps its session and will not write it back).",
             "name": "looper_schedules",
             "schema": {
+              "type": "object",
+              "required": [
+                "action"
+              ],
               "additionalProperties": false,
               "properties": {
                 "action": {
+                  "type": "string",
                   "enum": [
                     "list",
                     "get",
@@ -1141,188 +1158,188 @@
                     "run",
                     "delete",
                     "reset_planner_session"
-                  ],
-                  "type": "string"
+                  ]
+                },
+                "schedule": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Its id (sched-...) or name."
+                },
+                "project": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "create: its project; list: only its schedules; with a schedule's name: its project."
                 },
                 "enabled": {
-                  "description": "list: only those enabled (true) or not.",
-                  "type": "boolean"
+                  "type": "boolean",
+                  "description": "list: only those enabled (true) or not."
                 },
                 "fields": {
+                  "type": "object",
                   "description": "create, update (only those to change; null clears one).",
                   "properties": {
-                    "alert_failures_after": {
-                      "description": "Alert after this many consecutive failures; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "alert_overlap_after": {
-                      "description": "Alert after this many consecutive overlap skips; 0: off; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "alert_stale_after_seconds": {
-                      "description": "Alert after this many seconds without success; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "catch_up": {
-                      "enum": [
-                        "once",
-                        "skip"
-                      ],
-                      "type": "string"
-                    },
-                    "command": {
-                      "description": "kind command: the shell command, as the user gave it.",
-                      "type": "string"
-                    },
-                    "cron": {
-                      "description": "5 fields.",
-                      "type": "string"
-                    },
-                    "daily_budget_usd": {
-                      "type": "number"
-                    },
-                    "env": {
-                      "additionalProperties": {
-                        "type": "string"
-                      },
-                      "description": "kind command: variables to set; never secrets (use env_file).",
-                      "type": "object"
-                    },
-                    "env_file": {
-                      "description": "kind command: a KEY=VALUE file read at each run; only its path is stored.",
-                      "type": "string"
-                    },
-                    "gate_command": {
-                      "description": "Shell; prints each run's input, nothing skips it.",
-                      "type": "string"
-                    },
-                    "gate_timeout_seconds": {
-                      "type": "integer"
-                    },
                     "kind": {
-                      "description": "create only. command: runs `command` with /bin/sh at each firing, no task, no agent and no model spend; for scripts the user names. Default agent.",
+                      "type": "string",
                       "enum": [
                         "agent",
                         "command"
                       ],
-                      "type": "string"
+                      "description": "create only. command: runs `command` with /bin/sh at each firing, no task, no agent and no model spend; for scripts the user names. Default agent."
                     },
-                    "max_parallel_runs": {
-                      "type": "integer"
+                    "command": {
+                      "type": "string",
+                      "description": "kind command: the shell command, as the user gave it."
+                    },
+                    "env": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "kind command: variables to set; never secrets (use env_file)."
+                    },
+                    "env_file": {
+                      "type": "string",
+                      "description": "kind command: a KEY=VALUE file read at each run; only its path is stored."
+                    },
+                    "success_deadline": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "HH:MM in the schedule's zone: alert once when no run succeeded since the previous deadline."
+                    },
+                    "alert_failures_after": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many consecutive failures; null: default."
+                    },
+                    "alert_stale_after_seconds": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many seconds without success; null: default."
+                    },
+                    "alert_overlap_after": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many consecutive overlap skips; 0: off; null: default."
                     },
                     "name": {
                       "type": "string"
                     },
+                    "manager_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Dispatch Manager/Bot id (default 'manager'); unscoped callers may set or update it."
+                    },
+                    "cron": {
+                      "type": "string",
+                      "description": "5 fields."
+                    },
+                    "timezone": {
+                      "type": "string",
+                      "description": "IANA."
+                    },
+                    "requirement": {
+                      "type": "string"
+                    },
+                    "work_dir": {
+                      "type": "string",
+                      "description": "'' for the project's."
+                    },
+                    "overlap": {
+                      "type": "string",
+                      "enum": [
+                        "skip",
+                        "queue",
+                        "parallel"
+                      ]
+                    },
+                    "max_parallel_runs": {
+                      "type": "integer"
+                    },
+                    "catch_up": {
+                      "type": "string",
+                      "enum": [
+                        "once",
+                        "skip"
+                      ]
+                    },
+                    "run_timeout_seconds": {
+                      "description": "Seconds; null: no limit; 'default' (a new schedule's): the system default."
+                    },
+                    "run_budget_usd": {
+                      "type": "number"
+                    },
+                    "daily_budget_usd": {
+                      "type": "number"
+                    },
+                    "gate_command": {
+                      "type": "string",
+                      "description": "Shell; prints each run's input, nothing skips it."
+                    },
+                    "gate_timeout_seconds": {
+                      "type": "integer"
+                    },
                     "notify": {
+                      "type": "string",
                       "enum": [
                         "failures",
                         "alerts",
                         "always",
                         "never"
-                      ],
-                      "type": "string"
+                      ]
                     },
                     "notify_format": {
-                      "description": "report (default): operator report; deliverable: delivered text only, agent schedules only.",
+                      "type": "string",
                       "enum": [
                         "report",
                         "deliverable"
                       ],
-                      "type": "string"
-                    },
-                    "notify_target": {
-                      "description": "{channel, chat}; null: dashboard only.",
-                      "type": "object"
-                    },
-                    "overlap": {
-                      "enum": [
-                        "skip",
-                        "queue",
-                        "parallel"
-                      ],
-                      "type": "string"
-                    },
-                    "profiles": {
-                      "description": "{planner, worker, reviewer}: Agent Profile (id or name) per role; a role left out keeps the project's. Set only what the user asks for: a repetitive schedule's Planner may be a cheaper profile.",
-                      "type": "object"
-                    },
-                    "requirement": {
-                      "type": "string"
-                    },
-                    "run_budget_usd": {
-                      "type": "number"
-                    },
-                    "run_timeout_seconds": {
-                      "description": "Seconds; null: no limit; 'default' (a new schedule's): the system default."
-                    },
-                    "success_deadline": {
-                      "description": "HH:MM in the schedule's zone: alert once when no run succeeded since the previous deadline.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "task_limits": {
-                      "description": "{worker, reviewer}: each run's task's own limits.",
-                      "type": "object"
-                    },
-                    "template_inputs": {
-                      "additionalProperties": {
-                        "type": "string"
-                      },
-                      "description": "Static string values by template input key; omitted: keep inputs unless changing template_key. Supplied values replace all inputs.",
-                      "type": "object"
-                    },
-                    "template_key": {
-                      "description": "This schedule owner's template key; omitted: keep selection; a new key resets inherited inputs; null clears selection and inputs.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "timezone": {
-                      "description": "IANA.",
-                      "type": "string"
+                      "description": "report (default): operator report; deliverable: delivered text only, agent schedules only."
                     },
                     "user_gates": {
-                      "description": "Allow this schedule's tasks to ask for user input when the project also allows user gates. Default off. Waiting counts against the run timeout.",
+                      "type": "string",
                       "enum": [
                         "off",
                         "on"
                       ],
-                      "type": "string"
+                      "description": "Allow this schedule's tasks to ask for user input when the project also allows user gates. Default off. Waiting counts against the run timeout."
                     },
-                    "work_dir": {
-                      "description": "'' for the project's.",
-                      "type": "string"
+                    "notify_target": {
+                      "type": "object",
+                      "description": "{channel, chat}; null: dashboard only."
+                    },
+                    "profiles": {
+                      "type": "object",
+                      "description": "{planner, worker, reviewer}: Agent Profile (id or name) per role; a role left out keeps the project's. Set only what the user asks for: a repetitive schedule's Planner may be a cheaper profile."
+                    },
+                    "task_limits": {
+                      "type": "object",
+                      "description": "{worker, reviewer}: each run's task's own limits."
+                    },
+                    "template_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "This schedule owner's template key; omitted: keep selection; a new key resets inherited inputs; null clears selection and inputs."
+                    },
+                    "template_inputs": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "Static string values by template input key; omitted: keep inputs unless changing template_key. Supplied values replace all inputs."
                     }
-                  },
-                  "type": "object"
-                },
-                "project": {
-                  "description": "create: its project; list: only its schedules; with a schedule's name: its project.",
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "schedule": {
-                  "description": "Its id (sched-...) or name.",
-                  "minLength": 1,
-                  "type": "string"
+                  }
                 }
-              },
-              "required": [
-                "action"
-              ],
-              "type": "object"
+              }
             }
           },
           {
@@ -2586,6 +2603,11 @@
                   "type": "string",
                   "description": "A short kebab-case id for the task's goal."
                 },
+                "manager_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Optional target Manager/Bot id to dispatch this task to (e.g. 'manager-triage'). Leave out to inherit the project's default_manager_id or fall back to the default Manager ('manager')."
+                },
                 "profiles": {
                   "type": "object",
                   "description": "An Agent Profile (id or name) the user chose for some of the task's roles.",
@@ -2809,9 +2831,14 @@
             "description": "Projects: list; get one; create (name, and the work_dir and background the user gave; never pick a directory); update its name, work_dir, background or dependency_conditions (a work_dir change asks the user first when enabled or queued command schedules run in its directory); delete one with its tasks and schedules, stopping its running tasks first (the user confirms first); move its directory and files to an absolute to path (omit to to use the configured projects root). Move asks the user first, rewrites command and agent schedule directories, preserves the old path with a symbolic link unless link_old is false, and refuses running tasks, commands or gates without interrupting them. dependency_conditions enables composed step readiness conditions (AND, OR and k-of).",
             "name": "looper_projects",
             "schema": {
+              "type": "object",
+              "required": [
+                "action"
+              ],
               "additionalProperties": false,
               "properties": {
                 "action": {
+                  "type": "string",
                   "enum": [
                     "list",
                     "get",
@@ -2819,52 +2846,54 @@
                     "update",
                     "delete",
                     "move"
-                  ],
-                  "type": "string"
+                  ]
+                },
+                "project": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The project (get, update, delete, move)."
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "create: its name; update: its new name."
+                },
+                "work_dir": {
+                  "type": "string",
+                  "description": "Its default absolute directory; '' for none."
                 },
                 "background": {
-                  "description": "What its agents should know.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "What its agents should know."
+                },
+                "default_manager_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Default dispatch Manager/Bot id for tasks in this project; null or '' clears back to the default Manager ('manager')."
                 },
                 "dependency_conditions": {
-                  "description": "update: enable, disable or inherit step readiness conditions.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
                   "enum": [
                     "on",
                     "off",
                     null
                   ],
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "link_old": {
-                  "description": "move: retain the old path as a symbolic link (default true).",
-                  "type": "boolean"
-                },
-                "name": {
-                  "description": "create: its name; update: its new name.",
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "project": {
-                  "description": "The project (get, update, delete, move).",
-                  "minLength": 1,
-                  "type": "string"
+                  "description": "update: enable, disable or inherit step readiness conditions."
                 },
                 "to": {
-                  "description": "move: absolute destination; omit for projects root / safe project name.",
-                  "type": "string"
+                  "type": "string",
+                  "description": "move: absolute destination; omit for projects root / safe project name."
                 },
-                "work_dir": {
-                  "description": "Its default absolute directory; '' for none.",
-                  "type": "string"
+                "link_old": {
+                  "type": "boolean",
+                  "description": "move: retain the old path as a symbolic link (default true)."
                 }
-              },
-              "required": [
-                "action"
-              ],
-              "type": "object"
+              }
             }
           },
           {
@@ -3488,9 +3517,14 @@
             "description": "Schedules (a project's task, or a shell command with kind command, on a time rule): list; get (with latest runs); create (disabled; Looper shows it and asks whether to enable it); update; enable (it then fires unattended: its task, or its command; the user confirms first) or disable; run now (the user confirms first); delete (the user confirms first; an agent schedule's tasks stay; a command schedule is not deleted while its command runs: tell the user it can be deleted once the command finishes and that disabling it stops new fires; if it has a queued run, that run still starts after the running one, even when disabled; disable it only if the user asks (disabling it in the same turn after its delete was refused asks the user first); otherwise the delete removes its runs and messages, and a queued run will not execute; a command schedule has no tasks); reset_planner_session (the user confirms first; the next run starts fresh; a run in progress keeps its session and will not write it back).",
             "name": "looper_schedules",
             "schema": {
+              "type": "object",
+              "required": [
+                "action"
+              ],
               "additionalProperties": false,
               "properties": {
                 "action": {
+                  "type": "string",
                   "enum": [
                     "list",
                     "get",
@@ -3501,188 +3535,188 @@
                     "run",
                     "delete",
                     "reset_planner_session"
-                  ],
-                  "type": "string"
+                  ]
+                },
+                "schedule": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Its id (sched-...) or name."
+                },
+                "project": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "create: its project; list: only its schedules; with a schedule's name: its project."
                 },
                 "enabled": {
-                  "description": "list: only those enabled (true) or not.",
-                  "type": "boolean"
+                  "type": "boolean",
+                  "description": "list: only those enabled (true) or not."
                 },
                 "fields": {
+                  "type": "object",
                   "description": "create, update (only those to change; null clears one).",
                   "properties": {
-                    "alert_failures_after": {
-                      "description": "Alert after this many consecutive failures; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "alert_overlap_after": {
-                      "description": "Alert after this many consecutive overlap skips; 0: off; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "alert_stale_after_seconds": {
-                      "description": "Alert after this many seconds without success; null: default.",
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "catch_up": {
-                      "enum": [
-                        "once",
-                        "skip"
-                      ],
-                      "type": "string"
-                    },
-                    "command": {
-                      "description": "kind command: the shell command, as the user gave it.",
-                      "type": "string"
-                    },
-                    "cron": {
-                      "description": "5 fields.",
-                      "type": "string"
-                    },
-                    "daily_budget_usd": {
-                      "type": "number"
-                    },
-                    "env": {
-                      "additionalProperties": {
-                        "type": "string"
-                      },
-                      "description": "kind command: variables to set; never secrets (use env_file).",
-                      "type": "object"
-                    },
-                    "env_file": {
-                      "description": "kind command: a KEY=VALUE file read at each run; only its path is stored.",
-                      "type": "string"
-                    },
-                    "gate_command": {
-                      "description": "Shell; prints each run's input, nothing skips it.",
-                      "type": "string"
-                    },
-                    "gate_timeout_seconds": {
-                      "type": "integer"
-                    },
                     "kind": {
-                      "description": "create only. command: runs `command` with /bin/sh at each firing, no task, no agent and no model spend; for scripts the user names. Default agent.",
+                      "type": "string",
                       "enum": [
                         "agent",
                         "command"
                       ],
-                      "type": "string"
+                      "description": "create only. command: runs `command` with /bin/sh at each firing, no task, no agent and no model spend; for scripts the user names. Default agent."
                     },
-                    "max_parallel_runs": {
-                      "type": "integer"
+                    "command": {
+                      "type": "string",
+                      "description": "kind command: the shell command, as the user gave it."
+                    },
+                    "env": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "kind command: variables to set; never secrets (use env_file)."
+                    },
+                    "env_file": {
+                      "type": "string",
+                      "description": "kind command: a KEY=VALUE file read at each run; only its path is stored."
+                    },
+                    "success_deadline": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "HH:MM in the schedule's zone: alert once when no run succeeded since the previous deadline."
+                    },
+                    "alert_failures_after": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many consecutive failures; null: default."
+                    },
+                    "alert_stale_after_seconds": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many seconds without success; null: default."
+                    },
+                    "alert_overlap_after": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "Alert after this many consecutive overlap skips; 0: off; null: default."
                     },
                     "name": {
                       "type": "string"
                     },
+                    "manager_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Dispatch Manager/Bot id (default 'manager'); unscoped callers may set or update it."
+                    },
+                    "cron": {
+                      "type": "string",
+                      "description": "5 fields."
+                    },
+                    "timezone": {
+                      "type": "string",
+                      "description": "IANA."
+                    },
+                    "requirement": {
+                      "type": "string"
+                    },
+                    "work_dir": {
+                      "type": "string",
+                      "description": "'' for the project's."
+                    },
+                    "overlap": {
+                      "type": "string",
+                      "enum": [
+                        "skip",
+                        "queue",
+                        "parallel"
+                      ]
+                    },
+                    "max_parallel_runs": {
+                      "type": "integer"
+                    },
+                    "catch_up": {
+                      "type": "string",
+                      "enum": [
+                        "once",
+                        "skip"
+                      ]
+                    },
+                    "run_timeout_seconds": {
+                      "description": "Seconds; null: no limit; 'default' (a new schedule's): the system default."
+                    },
+                    "run_budget_usd": {
+                      "type": "number"
+                    },
+                    "daily_budget_usd": {
+                      "type": "number"
+                    },
+                    "gate_command": {
+                      "type": "string",
+                      "description": "Shell; prints each run's input, nothing skips it."
+                    },
+                    "gate_timeout_seconds": {
+                      "type": "integer"
+                    },
                     "notify": {
+                      "type": "string",
                       "enum": [
                         "failures",
                         "alerts",
                         "always",
                         "never"
-                      ],
-                      "type": "string"
+                      ]
                     },
                     "notify_format": {
-                      "description": "report (default): operator report; deliverable: delivered text only, agent schedules only.",
+                      "type": "string",
                       "enum": [
                         "report",
                         "deliverable"
                       ],
-                      "type": "string"
-                    },
-                    "notify_target": {
-                      "description": "{channel, chat}; null: dashboard only.",
-                      "type": "object"
-                    },
-                    "overlap": {
-                      "enum": [
-                        "skip",
-                        "queue",
-                        "parallel"
-                      ],
-                      "type": "string"
-                    },
-                    "profiles": {
-                      "description": "{planner, worker, reviewer}: Agent Profile (id or name) per role; a role left out keeps the project's. Set only what the user asks for: a repetitive schedule's Planner may be a cheaper profile.",
-                      "type": "object"
-                    },
-                    "requirement": {
-                      "type": "string"
-                    },
-                    "run_budget_usd": {
-                      "type": "number"
-                    },
-                    "run_timeout_seconds": {
-                      "description": "Seconds; null: no limit; 'default' (a new schedule's): the system default."
-                    },
-                    "success_deadline": {
-                      "description": "HH:MM in the schedule's zone: alert once when no run succeeded since the previous deadline.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "task_limits": {
-                      "description": "{worker, reviewer}: each run's task's own limits.",
-                      "type": "object"
-                    },
-                    "template_inputs": {
-                      "additionalProperties": {
-                        "type": "string"
-                      },
-                      "description": "Static string values by template input key; omitted: keep inputs unless changing template_key. Supplied values replace all inputs.",
-                      "type": "object"
-                    },
-                    "template_key": {
-                      "description": "This schedule owner's template key; omitted: keep selection; a new key resets inherited inputs; null clears selection and inputs.",
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "timezone": {
-                      "description": "IANA.",
-                      "type": "string"
+                      "description": "report (default): operator report; deliverable: delivered text only, agent schedules only."
                     },
                     "user_gates": {
-                      "description": "Allow this schedule's tasks to ask for user input when the project also allows user gates. Default off. Waiting counts against the run timeout.",
+                      "type": "string",
                       "enum": [
                         "off",
                         "on"
                       ],
-                      "type": "string"
+                      "description": "Allow this schedule's tasks to ask for user input when the project also allows user gates. Default off. Waiting counts against the run timeout."
                     },
-                    "work_dir": {
-                      "description": "'' for the project's.",
-                      "type": "string"
+                    "notify_target": {
+                      "type": "object",
+                      "description": "{channel, chat}; null: dashboard only."
+                    },
+                    "profiles": {
+                      "type": "object",
+                      "description": "{planner, worker, reviewer}: Agent Profile (id or name) per role; a role left out keeps the project's. Set only what the user asks for: a repetitive schedule's Planner may be a cheaper profile."
+                    },
+                    "task_limits": {
+                      "type": "object",
+                      "description": "{worker, reviewer}: each run's task's own limits."
+                    },
+                    "template_key": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "This schedule owner's template key; omitted: keep selection; a new key resets inherited inputs; null clears selection and inputs."
+                    },
+                    "template_inputs": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "Static string values by template input key; omitted: keep inputs unless changing template_key. Supplied values replace all inputs."
                     }
-                  },
-                  "type": "object"
-                },
-                "project": {
-                  "description": "create: its project; list: only its schedules; with a schedule's name: its project.",
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "schedule": {
-                  "description": "Its id (sched-...) or name.",
-                  "minLength": 1,
-                  "type": "string"
+                  }
                 }
-              },
-              "required": [
-                "action"
-              ],
-              "type": "object"
+              }
             }
           },
           {

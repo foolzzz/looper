@@ -65,8 +65,11 @@ def dashboard(dashboard_url):  # noqa: F811
                 state["schedules"].append(schedule)
                 result = {"schedule": schedule}
             elif path == "schedule_admin/update":
-                assert "manager_id" not in body["fields"]
                 state["schedules"][0].update(body["fields"])
+                if "manager_id" in body["fields"]:
+                    owner = body["fields"]["manager_id"]
+                    state["schedules"][0]["manager_name"] = {
+                        "manager": "Default", "manager-review": "Review", "manager-paused": "Paused"}[owner]
                 result = {"schedule": state["schedules"][0]}
             elif path == "schedule_admin/runs":
                 rows = state["runs"]
@@ -189,11 +192,10 @@ def test_scenario_owner_create_reload_and_immutable_edit(dashboard, tmp_path, wi
     expect(owner.locator("option")).to_have_text(["Default", "Review", "Paused (disabled)"])
     owner.select_option("manager-review")
     page.get_by_role("button", name="Create", exact=True).click()
-    expect(page.get_by_text("Owner: Review. Ownership cannot be changed.", exact=True)).to_be_visible()
+    expect(page.get_by_label("Owner", exact=True)).to_have_value("manager-review")
     assert state["schedules"][0]["manager_id"] == "manager-review"
     page.reload()
-    expect(page.get_by_text("Owner: Review. Ownership cannot be changed.", exact=True)).to_be_visible()
-    expect(page.get_by_label("Owner", exact=True)).to_have_count(0)
+    expect(page.get_by_label("Owner", exact=True)).to_have_value("manager-review")
     page.get_by_label("Name *", exact=True).fill("Updated review")
     page.get_by_role("button", name="Save", exact=True).click()
     expect(page.get_by_role("button", name="Save", exact=True)).to_be_disabled()
@@ -232,7 +234,7 @@ def test_default_only_creation_omits_owner_control_and_field(dashboard):
     expect(page.get_by_role("button", name="Create", exact=True)).to_be_enabled()
     expect(page.get_by_label("Owner", exact=True)).to_have_count(0)
     page.get_by_role("button", name="Create", exact=True).click()
-    expect(page.get_by_text("Owner: Default. Ownership cannot be changed.", exact=True)).to_be_visible()
+    expect(page.get_by_text("Owner: Default", exact=True)).to_be_visible()
     create = next(body for path, body in state["calls"] if path == "schedule_admin/create")
     assert "manager_id" not in create["fields"]
 

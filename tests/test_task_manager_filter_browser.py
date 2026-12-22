@@ -99,7 +99,7 @@ def test_manager_filter_composes_and_survives_refresh_pagination_and_back(dashbo
     for row in state["rows"]:
         row.update(schedule_id="schedule-demo", schedule_name="Synthetic schedule")
     page.goto(f"{base}/#tasks?project=demo&group=attention&schedule=schedule-demo&status=failed&query=Synthetic")
-    selector = page.get_by_role("combobox", name="Manager", exact=True)
+    selector = page.get_by_role("combobox", name="Bot", exact=True)
     selector.select_option("scenario-a")
     expect(page.get_by_text("Synthetic scenario-new", exact=True)).to_be_visible()
     filters = {"project_id": "demo", "manager_id": "scenario-a", "group": "attention",
@@ -132,7 +132,7 @@ def test_old_filter_response_cannot_replace_or_append_new_filter(dashboard, pend
     state["hold"] = pending == "initial"
     with page.expect_request(lambda request: request.url.endswith("/tasks/page")):
         page.goto(f"{base}/#tasks?manager=scenario-a")
-    selector = page.get_by_role("combobox", name="Manager", exact=True)
+    selector = page.get_by_role("combobox", name="Bot", exact=True)
     if pending != "initial":
         expect(page.get_by_text("Synthetic scenario-new", exact=True)).to_be_visible()
         state["hold"] = True
@@ -186,10 +186,10 @@ def test_default_only_install_hides_selector_until_explicit_filter(dashboard):
     state["managers"] = state["managers"][:1]
     page.goto(f"{base}/#tasks")
     expect(page.get_by_text("Synthetic default-new", exact=True)).to_be_visible()
-    expect(page.get_by_role("combobox", name="Manager", exact=True)).to_have_count(0)
+    expect(page.get_by_role("combobox", name="Bot", exact=True)).to_have_count(0)
     assert all("manager_id" not in body for path, body in state["calls"] if path == "tasks/page")
     page.goto(f"{base}/#tasks?manager=manager")
-    expect(page.get_by_role("combobox", name="Manager", exact=True)).to_have_value("manager")
+    expect(page.get_by_role("combobox", name="Bot", exact=True)).to_have_value("manager")
     expect(page.get_by_text("1 total tasks", exact=True)).to_be_visible()
     assert ("tasks/page", {"manager_id": "manager", "exclude_scheduled": True, "statuses": DEFAULT_STATUSES}) in state["calls"]
 
@@ -199,13 +199,13 @@ def test_unavailable_owner_keeps_empty_filter_until_removed(dashboard):
 
     page, base, state = dashboard
     page.goto(f"{base}/#tasks?manager=removed-owner")
-    selector = page.get_by_role("combobox", name="Manager", exact=True)
+    selector = page.get_by_role("combobox", name="Bot", exact=True)
     expect(selector).to_have_value("removed-owner")
     expect(selector.locator("option:checked")).to_have_text("removed-owner (unavailable)")
-    expect(page.get_by_role("status")).to_contain_text("The Manager filter is still applied")
+    expect(page.get_by_role("status")).to_contain_text("The Bot filter is still applied")
     expect(page.get_by_text("No tasks yet", exact=True)).to_be_visible()
     assert ("tasks/page", {"manager_id": "removed-owner", "exclude_scheduled": True, "statuses": DEFAULT_STATUSES}) in state["calls"]
-    page.get_by_role("button", name="Remove Manager filter", exact=True).click()
+    page.get_by_role("button", name="Remove Bot filter", exact=True).click()
     expect(selector).to_have_value("")
     expect(page.get_by_text("Synthetic default-new", exact=True)).to_be_visible()
     expect(page).to_have_url(f"{base}/#tasks")
@@ -216,7 +216,7 @@ def test_disabled_manager_keyboard_narrow_and_error_states(dashboard):
 
     page, base, state = dashboard
     page.goto(f"{base}/#tasks")
-    selector = page.get_by_role("combobox", name="Manager", exact=True)
+    selector = page.get_by_role("combobox", name="Bot", exact=True)
     expect(selector.locator('option[value="scenario-b"]')).to_have_text("Scenario B (disabled)")
     selector.focus()
     page.keyboard.type("Scenario B")
@@ -232,5 +232,5 @@ def test_disabled_manager_keyboard_narrow_and_error_states(dashboard):
     state["error"] = True
     page.goto(f"{base}/#tasks?manager=scenario-a")
     expect(page.get_by_text("Synthetic list unavailable", exact=True)).to_be_visible()
-    expect(page.get_by_role("combobox", name="Manager", exact=True)).to_have_value("scenario-a")
+    expect(page.get_by_role("combobox", name="Bot", exact=True)).to_have_value("scenario-a")
     assert ("tasks/page", {"manager_id": "scenario-a", "exclude_scheduled": True, "statuses": DEFAULT_STATUSES}) in state["calls"]

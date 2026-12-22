@@ -212,7 +212,11 @@ describe("schedule form types", () => {
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
   };
-  const render = async (existing?: ScheduleInfo) => {
+  const render = async (
+    existing?: ScheduleInfo,
+    managers: { id: string; name?: string; enabled: boolean; templates?: unknown[] }[] = [{ id: "manager", enabled: true }],
+    projectOverrides: Partial<Project> = {},
+  ) => {
     let stored = existing ?? storedSchedule();
     vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       let result: unknown;
@@ -223,7 +227,7 @@ describe("schedule form types", () => {
         gate_command_max_chars: 2000, gate_timeout_default_seconds: 30, gate_timeout_max_seconds: 300,
         max_parallel_runs_limit: 10, concurrency_max: 100, notify_targets: [],
       } };
-      else if (url === "/api/v1/managers/list") result = { managers: [{ id: "manager", enabled: true }], max_enabled: 8 };
+      else if (url === "/api/v1/managers/list") result = { managers, max_enabled: 8 };
       else if (url === "/api/v1/registry/view") result = { providers: [], profiles: [] };
       else if (url === "/api/v1/schedule_admin/create" || url === "/api/v1/schedule_admin/update") {
         const { fields } = JSON.parse(String(init?.body));
@@ -237,7 +241,7 @@ describe("schedule form types", () => {
       return Response.json({ status: "ok", result });
     }));
     await act(async () => root.render(<ProjectSchedulesSection
-      project={{ project_id: "project", name: "Example", work_dir: "/srv/example" } as Project}
+      project={{ project_id: "project", name: "Example", work_dir: "/srv/example", ...projectOverrides } as Project}
       linked="" onLink={() => {}} />));
     await act(async () => existing
       ? container.querySelector<HTMLButtonElement>('[aria-controls="schedule-sched/a-panel"]')!.click()
@@ -367,7 +371,7 @@ describe("schedule form types", () => {
     expect(container.querySelector("details")?.open).toBe(true);
     expect(container.textContent).toContain("2 failures in a row");
     expect(container.textContent).toContain(kind === "command" ? "Every run that ran a command" : "Every run that ran a task");
-    expect(container.textContent?.includes("Ownership cannot be changed")).toBe(kind === "agent");
+    expect(container.textContent?.includes("Owner: manager")).toBe(kind === "agent");
     const base = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (url, init) => String(url).endsWith("schedule_admin/get")
       ? Response.json({ status: "ok", result: { schedule: stored } }) : base(url, init));
@@ -405,6 +409,44 @@ describe("schedule form types", () => {
     await act(async () => button("Save").click());
     expect(writes).toEqual([{ success_deadline: "09:30", alert_failures_after: null,
       alert_stale_after_seconds: 330, alert_overlap_after: 0 }]);
+  });
+
+  it("allows changing the dispatch Bot (manager_id) when editing an existing agent schedule", async () => {
+    const stored = storedSchedule("agent");
+    await render(stored, [
+      { id: "manager", name: "Secretary", enabled: true, templates: [] },
+      { id: "manager-triage", name: "Triage", enabled: true, templates: [] },
+    ]);
+    const ownerSelect = container.querySelector<HTMLSelectElement>('select[id$="-manager"]')!;
+    expect(ownerSelect).not.toBeNull();
+    expect(ownerSelect.value).toBe("manager");
+    await act(async () => {
+      ownerSelect.value = "manager-triage";
+      ownerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => button("Save").click());
+    expect(writes).toEqual([{ manager_id: "manager-triage" }]);
+  });
+
+  it("exposes owner selector on create when project.default_manager_id is soft-deleted so user can switch back", async () => {
+    await render(
+      undefined,
+      [{ id: "manager", name: "Secretary", enabled: true, templates: [] }],
+      { default_manager_id: "manager-gone", default_manager_name: "Deleted Bot" },
+    );
+    const ownerSelect = container.querySelector<HTMLSelectElement>('select[id$="-manager"]')!;
+    expect(ownerSelect).not.toBeNull();
+    expect(ownerSelect.value).toBe("manager-gone");
+    expect([...ownerSelect.options].map((o) => o.textContent)).toEqual(["Secretary", "Deleted Bot (unavailable)"]);
+    await act(async () => {
+      ownerSelect.value = "manager";
+      ownerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await required();
+    await fill("requirement", "Check alerts");
+    await act(async () => button("Create").click());
+    expect(writes).toHaveLength(1);
+    expect(writes[0].manager_id).toBeUndefined();
   });
 });
 

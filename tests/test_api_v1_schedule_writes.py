@@ -18,6 +18,8 @@ from looper.agents.v1_domains import schedule_writes
      {"project_id": "project-a", "fields": {"name": "Hourly", "cron": "0 * * * *", "requirement": "Read reports", "manager_id": "manager-reports"}}),
     ("update", ["--schedule-id", "sched-a", "--fields", '{"enabled":true}'],
      {"schedule_id": "sched-a", "fields": {"enabled": True}}),
+    ("update", ["--schedule-id", "sched-a", "--fields", '{"manager_id":"manager-reports"}'],
+     {"schedule_id": "sched-a", "fields": {"manager_id": "manager-reports"}}),
     ("update", ["--schedule-id", "sched-a", "--fields", '{"daily_budget_equivalent_usd":5}'],
      {"schedule_id": "sched-a", "fields": {"daily_budget_equivalent_usd": 5}}),
     *[(action, ["--schedule-id", "sched-a"], {"schedule_id": "sched-a"})
@@ -39,7 +41,7 @@ def test_generated_cli_posts_declared_schedule_write(action, options, body):
     *[("create", {"project_id": "project-a", "fields": {"name": "Hourly", "cron": "0 * * * *", "requirement": "Read", "manager_id": owner}})
       for owner in ("", None, 1)],
     ("update", {"schedule_id": "sched-a", "fields": {}}),
-    ("update", {"schedule_id": "sched-a", "fields": {"manager_id": "manager-reports"}}),
+    *[("update", {"schedule_id": "sched-a", "fields": {"manager_id": owner}}) for owner in ("", None, 1)],
     ("update", {"schedule_id": "sched-a", "fields": {"kind": "shell"}}),
     ("update", {"schedule_id": "sched-a", "fields": {"max_parallel_runs": True}}),
     ("update", {"schedule_id": "sched-a", "fields": {"profile_overrides": {"manager": "profile-a"}}}),

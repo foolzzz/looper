@@ -1137,17 +1137,18 @@ def test_codex_app_server_startup_rpc_timeout_defaults_and_live_monkeypatch(monk
     from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
 
     # Default production budgets: CodexChannel steer stays within WORKER_INPUT_DELIVERY_TIMEOUT (4.5s),
-    # while app-server session RPCs default to 15s and cold startup RPCs (initialize/thread/start) get >= 20s (30s).
-    assert codex_steer._REQUEST_TIMEOUT_SEC <= 4.0
-    assert codex_steer._APP_SERVER_REQUEST_TIMEOUT_SEC >= 15.0
+    # while app-server session RPCs default to 15s and cold startup RPCs (initialize/thread/start) get 60s (4x).
+    assert codex_steer._REQUEST_TIMEOUT_SEC == pytest.approx(4.0)
+    assert codex_steer._APP_SERVER_REQUEST_TIMEOUT_SEC == pytest.approx(15.0)
+    assert codex_steer._START_RPC_TIMEOUT_MULTIPLIER == pytest.approx(4.0)
     default_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
-    assert default_session._request_timeout >= 15.0
-    assert default_session._start_rpc_timeout() >= 20.0
+    assert default_session._request_timeout == pytest.approx(15.0)
+    assert default_session._start_rpc_timeout() == pytest.approx(60.0)
 
     # Pools created BEFORE monkeypatching (including _DEFAULT_SHARED_POOL) must resolve live _REQUEST_TIMEOUT_SEC.
     default_pool = CodexSharedServerPool()
     explicit_pool = CodexSharedServerPool(request_timeout_sec=1.5)
-    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._start_rpc_timeout() >= 20.0
+    assert default_pool.open_session(["codex", "app-server"], cwd="/tmp", model="m")._start_rpc_timeout() == pytest.approx(60.0)
 
     monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
     patched_session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
@@ -1170,7 +1171,7 @@ def test_codex_app_server_startup_rpcs_use_multiplier_and_respect_monkeypatch(
     from looper.agents.runtimes import codex_steer
     from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
 
-    # Base timeout is 0.10s, startup RPC timeout is 2x = 0.20s.
+    # Base timeout is 0.10s, startup RPC timeout is 4x = 0.40s.
     # A 0.13s delay on initialize / thread/resume / thread/start exceeds base timeout
     # but succeeds under the startup multiplier; a stalled startup times out quickly (< 1.0s).
     monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.10)
@@ -1298,5 +1299,590 @@ def test_codex_app_server_startup_rpcs_use_multiplier_and_respect_monkeypatch(
             with pytest.raises(TimeoutError):
                 await stalled_session.start()
             assert asyncio.get_running_loop().time() - t0 < 1.0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+@pytest.mark.parametrize("stderr_case", ["empty", "multiline", "long"])
+def test_codex_app_server_rpc_timeout_includes_method_deadline_and_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool, stderr_case: str,
+) -> None:
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    # Base timeout 0.05s -> startup multiplier 4x = 0.2s for thread/start.
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+
+    if stderr_case == "empty":
+        stderr_bytes = b""
+    elif stderr_case == "multiline":
+        stderr_bytes = b"line one\n  line two\twith spaces  \nfinal error\n"
+    else:
+        stderr_bytes = b"HEAD_DROPPED\n" + b"err " * 150 + b"\nTAIL_KEPT"
+
+    class _StallThreadStartProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            if stderr_bytes:
+                self.stderr.feed_data(stderr_bytes)
+            self.stderr.feed_eof()
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    method = msg.get("method")
+                    if method == "initialize" and "id" in msg:
+                        reply = {"id": msg["id"], "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+                    # Stall thread/start intentionally without replying.
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> str:
+        proc = _StallThreadStartProc()
+        if use_shared_pool:
+            async def _spawn(*args: Any, **kwargs: Any) -> Any:
+                return proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                with pytest.raises(TimeoutError) as exc_info:
+                    await session.start()
+                return str(exc_info.value)
+            finally:
+                await pool.close()
+        else:
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=proc,  # type: ignore[arg-type]
+            )
+            with pytest.raises(TimeoutError) as exc_info:
+                await session.start()
+            return str(exc_info.value)
+
+    message = asyncio.run(run())
+    assert message.startswith("Codex app-server 'thread/start' timed out after 0.2s")
+    assert "\n" not in message
+    if stderr_case == "empty":
+        assert message == "Codex app-server 'thread/start' timed out after 0.2s"
+    elif stderr_case == "multiline":
+        assert "(stderr: line one line two with spaces final error)" in message
+    else:
+        assert "TAIL_KEPT" in message
+        assert "HEAD_DROPPED" not in message
+        _, stderr_part = message.split("(stderr: ", 1)
+        assert len(stderr_part.removesuffix(")")) <= 400
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+def test_codex_app_server_rpc_timeout_redacts_secrets_and_ansi_in_stderr(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool,
+) -> None:
+    from looper.agents import log_redaction
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+    registered_secret = "registered-secret-value-99"
+    monkeypatch.setattr(log_redaction, "_secrets", (*log_redaction._secrets, registered_secret))
+    raw_stderr = (
+        "\x1b[31mauth failed\x1b[0m: Authorization: Bearer top-secret-bearer-token-1234 "
+        "api_key=sk-live_1234567890abcdef "
+        f"registered={registered_secret} "
+        "url=https://api.telegram.org/bot12345678:AAsecretTokenXYZ/getUpdates"
+    ).encode("utf-8")
+
+    class _SecretStderrStallProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(raw_stderr)
+            self.stderr.feed_eof()
+            proc = self
+
+            class _Stdin:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, data: bytes) -> None:
+                    msg = json.loads(data.decode("utf-8"))
+                    if msg.get("method") == "initialize" and "id" in msg:
+                        reply = {"id": msg["id"], "result": {}}
+                        proc.stdout.feed_data((json.dumps(reply) + "\n").encode("utf-8"))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    self._closing = True
+                    proc.stdout.feed_eof()
+
+            self.stdin = _Stdin()
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            self.stdin.close()
+
+        def kill(self) -> None:
+            self.terminate()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+    async def run() -> str:
+        proc = _SecretStderrStallProc()
+        if use_shared_pool:
+            async def _spawn(*args: Any, **kwargs: Any) -> Any:
+                return proc
+
+            pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=_spawn)
+            try:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+                with pytest.raises(TimeoutError) as exc_info:
+                    await session.start()
+                return str(exc_info.value)
+            finally:
+                await pool.close()
+        else:
+            session = CodexAppServerSession(
+                ["codex", "app-server"], cwd="/tmp", model="m", process=proc,  # type: ignore[arg-type]
+            )
+            with pytest.raises(TimeoutError) as exc_info:
+                await session.start()
+            return str(exc_info.value)
+
+    message = asyncio.run(run())
+    assert "Codex app-server 'thread/start' timed out after 0.2s (stderr:" in message
+    assert "auth failed" in message
+    assert "\x1b" not in message
+    assert "top-secret-bearer-token-1234" not in message
+    assert "sk-live_1234567890abcdef" not in message
+    assert registered_secret not in message
+    assert "12345678:AAsecretTokenXYZ" not in message
+    assert "[redacted]" in message
+    assert "***" in message
+
+
+class _ControllableAppServerProc:
+    """In-memory fake ``codex app-server`` subprocess for lifecycle/retry/crash tests."""
+
+    def __init__(
+        self,
+        *,
+        thread_id: str = "th-1",
+        reply_text: str = "ok",
+        stall_method: str | None = None,
+        stderr_bytes: bytes = b"",
+        resume_succeeds: bool = False,
+    ) -> None:
+        self.returncode: int | None = None
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        if stderr_bytes:
+            self.stderr.feed_data(stderr_bytes)
+        self.stderr.feed_eof()
+        self.methods: list[str] = []
+        self.terminated = False
+        self.killed = False
+        self._thread_id = thread_id
+        self._reply_text = reply_text
+        self._stall_method = stall_method
+        self._resume_succeeds = resume_succeeds
+        self._turn_seq = 0
+        proc = self
+
+        class _Stdin:
+            def __init__(self) -> None:
+                self._closing = False
+
+            def is_closing(self) -> bool:
+                return self._closing
+
+            def write(self, data: bytes) -> None:
+                msg = json.loads(data.decode("utf-8"))
+                method = msg.get("method")
+                if isinstance(method, str):
+                    proc.methods.append(method)
+                if "id" not in msg or method == proc._stall_method:
+                    return
+                req_id = msg["id"]
+                if method == "initialize":
+                    proc._send({"id": req_id, "result": {}})
+                elif method == "thread/resume":
+                    if proc._resume_succeeds:
+                        proc._send({"id": req_id, "result": {"thread": {"id": proc._thread_id}}})
+                    else:
+                        proc._send({"id": req_id, "error": {"code": -1, "message": "not found"}})
+                elif method == "thread/start":
+                    proc._send({"id": req_id, "result": {"thread": {"id": proc._thread_id}}})
+                elif method == "turn/start":
+                    proc._turn_seq += 1
+                    tid = f"turn-{proc._turn_seq}"
+                    proc._send({"id": req_id, "result": {"turn": {"id": tid}}})
+                    proc._send({"method": "turn/started", "params": {"threadId": proc._thread_id, "turn": {"id": tid}}})
+                    proc._send({
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": proc._thread_id,
+                            "turnId": tid,
+                            "item": {"id": f"msg-{proc._turn_seq}", "type": "agentMessage", "text": proc._reply_text},
+                        },
+                    })
+                    proc._send({
+                        "method": "turn/completed",
+                        "params": {"threadId": proc._thread_id, "turn": {"id": tid, "status": "completed"}},
+                    })
+                else:
+                    proc._send({"id": req_id, "result": {}})
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                self._closing = True
+                proc.stdout.feed_eof()
+
+        self.stdin = _Stdin()
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        self.stdout.feed_data((json.dumps(payload) + "\n").encode("utf-8"))
+
+    def crash(self, returncode: int = 137) -> None:
+        self.returncode = returncode
+        self.stdout.feed_eof()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 0
+        self.stdin.close()
+
+    def kill(self) -> None:
+        self.killed = True
+        self.terminate()
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+@pytest.mark.parametrize("stall_method", ["initialize", "thread/start"])
+def test_codex_app_server_transient_startup_failure_recovers_on_retry(
+    monkeypatch: pytest.MonkeyPatch, stall_method: str,
+) -> None:
+    from looper.agents.runtimes import codex_steer
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession
+
+    monkeypatch.setattr(codex_steer, "_REQUEST_TIMEOUT_SEC", 0.05)
+
+    async def run() -> None:
+        first_proc = _ControllableAppServerProc(
+            thread_id="th-never",
+            stall_method=stall_method,
+            stderr_bytes=b"stale startup warning\n",
+        )
+        second_proc = _ControllableAppServerProc(
+            thread_id="th-recovered",
+            reply_text="recovered reply",
+        )
+        third_proc = _ControllableAppServerProc(
+            thread_id="th-timeout-again",
+            stall_method="thread/start",
+            stderr_bytes=b"",
+        )
+        spawned: list[_ControllableAppServerProc] = []
+        procs = iter([first_proc, second_proc, third_proc])
+
+        async def fake_spawn(*args: Any, **kwargs: Any) -> Any:
+            proc = next(procs)
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+        try:
+            with pytest.raises(TimeoutError) as first_exc:
+                await session.start()
+            assert f"Codex app-server {stall_method!r} timed out" in str(first_exc.value)
+            assert "stale startup warning" in str(first_exc.value)
+            assert first_proc.terminated is True
+            assert session._closed is False
+            assert session._started is False
+            assert session._process is None
+            assert session._reader_task is None
+            assert session._stderr_task is None
+            assert session._pending == {}
+
+            events = [ev async for ev in session.run_turn("hello after timeout")]
+            assert len(spawned) == 2
+            assert session.session_id == "th-recovered"
+            assert session.alive is True
+            results = [e for e in events if e.get("type") == "result"]
+            assert len(results) == 1
+            assert not results[0]["is_error"]
+            assert results[0]["result"] == "recovered reply"
+
+            # Verify stale stderr from first_proc was cleared on fresh spawn and does not leak into a later timeout.
+            second_proc.crash(1)
+            await asyncio.sleep(0)
+            with pytest.raises(TimeoutError) as third_exc:
+                await session.start()
+            assert "stale startup warning" not in str(third_exc.value)
+            assert third_proc.terminated is True
+            assert session._closed is False
+        finally:
+            await session.stop()
+
+    asyncio.run(run())
+
+
+def test_codex_app_server_crashed_dedicated_process_respawns_on_next_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession
+
+    async def run() -> None:
+        first_proc = _ControllableAppServerProc(thread_id="th-1", reply_text="turn one")
+        second_proc = _ControllableAppServerProc(thread_id="th-2", reply_text="turn two", resume_succeeds=False)
+        spawned: list[_ControllableAppServerProc] = []
+        procs = iter([first_proc, second_proc])
+
+        async def fake_spawn(*args: Any, **kwargs: Any) -> Any:
+            proc = next(procs)
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+        try:
+            events1 = [ev async for ev in session.run_turn("first")]
+            assert any(e.get("type") == "result" and e.get("result") == "turn one" for e in events1)
+            assert session.session_id == "th-1"
+            assert len(spawned) == 1
+
+            # Simulate unexpected subprocess crash between turns.
+            first_proc.crash(137)
+            await asyncio.sleep(0)
+            assert session.alive is False
+            assert session._closed is False
+
+            events2 = [ev async for ev in session.run_turn("second")]
+            assert len(spawned) == 2
+            assert session.alive is True
+            assert session.session_id == "th-2"
+            assert "thread/resume" in second_proc.methods
+            assert "thread/start" in second_proc.methods
+            results2 = [e for e in events2 if e.get("type") == "result"]
+            assert len(results2) == 1
+            assert not results2[0]["is_error"]
+            assert results2[0]["result"] == "turn two"
+        finally:
+            await session.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("use_shared_pool", [False, True])
+def test_codex_app_server_explicit_stop_permanently_closes_session(
+    monkeypatch: pytest.MonkeyPatch, use_shared_pool: bool,
+) -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    async def run() -> None:
+        proc = _ControllableAppServerProc(thread_id="th-stop", reply_text="before stop")
+
+        async def fake_spawn(*args: Any, **kwargs: Any) -> Any:
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+
+        pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=fake_spawn) if use_shared_pool else None
+        try:
+            if pool is not None:
+                session = pool.open_session(
+                    ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=False,
+                )
+            else:
+                session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+
+            tid = await session.start()
+            assert tid == "th-stop"
+            assert session.alive is True
+
+            await session.stop()
+            assert session._closed is True
+            assert session.alive is False
+
+            with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+                await session.start()
+            with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+                async for _ in session.run_turn("after stop"):
+                    pass
+        finally:
+            if pool is not None:
+                await pool.close()
+
+    asyncio.run(run())
+
+
+def test_codex_app_server_concurrent_stop_during_spawn_closes_and_kills_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession, CodexSharedServerPool
+
+    async def run() -> None:
+        # 1. Dedicated process spawn race
+        proc = _ControllableAppServerProc(thread_id="th-race", reply_text="never")
+        spawn_entered = asyncio.Event()
+        allow_spawn_return = asyncio.Event()
+
+        async def slow_spawn(*args: Any, **kwargs: Any) -> Any:
+            spawn_entered.set()
+            await allow_spawn_return.wait()
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_spawn)
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m")
+        start_task = asyncio.create_task(session.start())
+        await spawn_entered.wait()
+        await session.stop()
+        allow_spawn_return.set()
+
+        with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+            await start_task
+        assert proc.terminated or proc.killed
+        assert proc.returncode is not None
+        assert session._closed is True
+        assert session._process is None
+        assert session._started is False
+        assert session.alive is False
+
+        # 2. Shared pool acquire race must release lease and NOT fall back to dedicated
+        shared_proc = _ControllableAppServerProc(thread_id="th-shared-race")
+        shared_entered = asyncio.Event()
+        allow_shared_return = asyncio.Event()
+        dedicated_spawns = 0
+
+        async def slow_pool_spawn(*args: Any, **kwargs: Any) -> Any:
+            shared_entered.set()
+            await allow_shared_return.wait()
+            return shared_proc
+
+        async def unexpected_dedicated_spawn(*args: Any, **kwargs: Any) -> Any:
+            nonlocal dedicated_spawns
+            dedicated_spawns += 1
+            return _ControllableAppServerProc(thread_id="th-unexpected")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_dedicated_spawn)
+        pool = CodexSharedServerPool(idle_timeout_sec=60.0, process_factory=slow_pool_spawn)
+        try:
+            shared_session = pool.open_session(
+                ["codex", "app-server"], cwd="/tmp", model="m", fallback_to_dedicated=True,
+            )
+            shared_start = asyncio.create_task(shared_session.start())
+            await shared_entered.wait()
+            await shared_session.stop()
+            allow_shared_return.set()
+            with pytest.raises(RuntimeError, match="CodexAppServerSession is closed"):
+                await shared_start
+            assert dedicated_spawns == 0
+            assert shared_session._shared_server is None
+            assert all(srv.leases == 0 for srv in pool._servers.values())
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
+
+
+def test_codex_app_server_teardown_dedicated_kills_orphan_when_cancelled() -> None:
+    from looper.agents.runtimes.codex_steer import CodexAppServerSession
+
+    async def run() -> None:
+        proc = _ControllableAppServerProc(thread_id="th-orphan")
+        session = CodexAppServerSession(["codex", "app-server"], cwd="/tmp", model="m", process=proc)  # type: ignore[arg-type]
+        session._started = True
+
+        reader_cancelled = asyncio.Event()
+        release_reader = asyncio.Event()
+
+        async def stubborn_reader() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                reader_cancelled.set()
+                await release_reader.wait()
+                raise
+
+        async def idle_stderr() -> None:
+            await asyncio.Event().wait()
+
+        reader_task = asyncio.create_task(stubborn_reader())
+        stderr_task = asyncio.create_task(idle_stderr())
+        pending_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        session._reader_task = reader_task
+        session._stderr_task = stderr_task
+        session._pending[1] = pending_fut
+        await asyncio.sleep(0)
+
+        teardown_task = asyncio.create_task(session._teardown_dedicated())
+        try:
+            await reader_cancelled.wait()
+            # State must already be detached synchronously before any await.
+            assert session._process is None
+            assert session._reader_task is None
+            assert session._stderr_task is None
+            assert session._started is False
+            assert session._pending == {}
+            assert pending_fut.done() and isinstance(pending_fut.exception(), ConnectionResetError)
+
+            teardown_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await teardown_task
+
+            assert proc.killed is True
+            assert stderr_task.cancelling() > 0 or stderr_task.cancelled()
+        finally:
+            release_reader.set()
+            await asyncio.gather(reader_task, stderr_task, return_exceptions=True)
 
     asyncio.run(run())

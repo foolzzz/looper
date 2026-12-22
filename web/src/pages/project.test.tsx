@@ -108,6 +108,7 @@ describe("project overview task preview", () => {
     vi.stubGlobal("fetch", fetcher);
 
     await act(async () => root.render(<ProjectPage sub="demo" onNavigate={() => {}} />));
+    calls.length = 0;
     const archiveBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档");
     expect(archiveBtn).toBeDefined();
     await act(async () => archiveBtn!.click());

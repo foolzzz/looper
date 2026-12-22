@@ -10,8 +10,9 @@ import {
   type LlmRecordEvent,
   type LlmRecordSummary,
 } from "@/lib/api";
+import { sendBotSessionMessage } from "@/lib/api-sessions";
 import { randomId } from "@/lib/ids";
-import type { Locale } from "@/lib/i18n";
+import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 
 function agentKindLabel(target: ChatTargetInfo, locale: Locale = "zh"): string {
@@ -41,7 +42,10 @@ interface ParsedTranscriptBlock {
   text: string;
 }
 
-function parseEventBlocks(ev: LlmRecordEvent): ParsedTranscriptBlock[] {
+function parseEventBlocks(
+  ev: LlmRecordEvent,
+  tx: (zh: string, en: string) => string,
+): ParsedTranscriptBlock[] {
   const raw = ev.event ?? {};
   const type = typeof raw.type === "string" ? raw.type : "";
   const blocks: ParsedTranscriptBlock[] = [];
@@ -55,7 +59,7 @@ function parseEventBlocks(ev: LlmRecordEvent): ParsedTranscriptBlock[] {
         if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
           blocks.push({ key: `${ev.seq}:t:${idx}`, kind: "assistant", text: b.text });
         } else if (b.type === "tool_use") {
-          const name = typeof b.name === "string" ? b.name : "工具调用";
+          const name = typeof b.name === "string" ? b.name : tx("工具调用", "Tool call");
           blocks.push({
             key: `${ev.seq}:tu:${idx}`,
             kind: "tool",
@@ -78,7 +82,7 @@ function parseEventBlocks(ev: LlmRecordEvent): ParsedTranscriptBlock[] {
         const b = item as Record<string, unknown>;
         if (b.type === "tool_result") {
           const text = typeof b.content === "string" ? b.content : JSON.stringify(b.content ?? "", null, 2);
-          blocks.push({ key: `${ev.seq}:tr:${idx}`, kind: "tool", title: "工具返回", text });
+          blocks.push({ key: `${ev.seq}:tr:${idx}`, kind: "tool", title: tx("工具返回", "Tool result"), text });
         } else if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
           blocks.push({ key: `${ev.seq}:ut:${idx}`, kind: "user", text: b.text });
         }
@@ -106,15 +110,18 @@ function parseEventBlocks(ev: LlmRecordEvent): ParsedTranscriptBlock[] {
  */
 export function WorkAgentTranscript({
   taskId,
+  botId = "manager",
   agent,
   canSendToPlanner,
   onSentToPlanner,
 }: {
   taskId: string;
+  botId?: string;
   agent: ChatTargetInfo;
   canSendToPlanner: boolean;
   onSentToPlanner: () => void;
 }) {
+  const { locale, tx } = useWorkLocale();
   const [records, setRecords] = useState<LlmRecordSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [events, setEvents] = useState<LlmRecordEvent[]>([]);
@@ -169,17 +176,27 @@ export function WorkAgentTranscript({
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed || sending || !canSendToPlanner) return;
+    if (!trimmed || sending) return;
     setSending(true);
     setSendNotice("");
     try {
-      const prefix = `[针对 ${taskAgentShortLabel(agent)}] `;
-      await sendChat(
-        `${prefix}${trimmed}`,
-        `planner-${taskId}`,
-        randomId(),
-        { kind: "planner", task_id: taskId },
-      );
+      const agentLabel = taskAgentShortLabel(agent, locale);
+      const prefix = tx(`[针对 ${agentLabel}] `, `[For ${agentLabel}] `);
+      if (canSendToPlanner) {
+        await sendChat(
+          `${prefix}${trimmed}`,
+          `planner-${taskId}`,
+          randomId(),
+          { kind: "planner", task_id: taskId },
+        );
+      } else {
+        await sendBotSessionMessage({
+          bot_id: botId || "manager",
+          session_key: `task:web:${taskId}`,
+          text: `${prefix}${trimmed}`,
+          message_id: randomId(),
+        });
+      }
       setDraft("");
       onSentToPlanner();
     } catch (err) {
@@ -189,43 +206,44 @@ export function WorkAgentTranscript({
     }
   };
 
-  const blocks = events.flatMap(parseEventBlocks);
+  const blocks = events.flatMap((ev) => parseEventBlocks(ev, tx));
+  const agentLabel = taskAgentShortLabel(agent, locale);
 
   return (
-    <section aria-label="子智能体会话记录" className="flex h-full min-h-0 flex-1 flex-col">
+    <section aria-label={tx("子智能体会话记录", "Sub-agent transcript")} className="flex h-full min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/20 px-4 py-2 text-xs">
         <div className="flex min-w-0 items-center gap-2">
           <Bot className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-          <span className="font-medium text-foreground">{taskAgentShortLabel(agent)}</span>
+          <span className="font-medium text-foreground">{agentLabel}</span>
           <span className="truncate font-mono text-[11px] text-muted-foreground">{agent.id}</span>
         </div>
         {records.length > 1 && selectedRunId !== null && (
           <select
-            aria-label="选择执行记录"
+            aria-label={tx("选择执行记录", "Select run")}
             value={String(selectedRunId)}
             onChange={(e) => setSelectedRunId(Number(e.target.value))}
-            className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+            className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {records.map((rec, idx) => (
               <option key={rec.id} value={String(rec.id)}>
-                第 {records.length - idx} 次运行 · {rec.status}
+                {tx(`第 ${records.length - idx} 次运行 · ${rec.status}`, `Run #${records.length - idx} · ${rec.status}`)}
               </option>
             ))}
           </select>
         )}
       </div>
 
-      <div aria-label="对话历史" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+      <div aria-label={tx("对话历史", "Conversation history")} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
         {agent.instruction && (
           <div className="rounded-lg border border-border/70 bg-card/70 p-3 text-xs">
-            <div className="mb-1 font-medium text-muted-foreground">步骤指令</div>
+            <div className="mb-1 font-medium text-muted-foreground">{tx("步骤指令", "Step instruction")}</div>
             <p className="whitespace-pre-wrap text-foreground/90">{agent.instruction}</p>
           </div>
         )}
-        {loading && <p role="status" className="text-sm text-muted-foreground">正在加载子智能体记录…</p>}
-        {error && <p role="alert" className="text-sm text-destructive">读取记录失败：{error}</p>}
+        {loading && <p role="status" className="text-sm text-muted-foreground">{tx("正在加载子智能体记录…", "Loading sub-agent transcript…")}</p>}
+        {error && <p role="alert" className="text-sm text-destructive">{tx(`读取记录失败：${error}`, `Failed to load transcript: ${error}`)}</p>}
         {!loading && !error && blocks.length === 0 && (
-          <p role="status" className="text-sm text-muted-foreground">暂无会话输出记录</p>
+          <p role="status" className="text-sm text-muted-foreground">{tx("暂无会话输出记录", "No transcript output yet")}</p>
         )}
         {blocks.map((block) => {
           if (block.kind === "tool") {
@@ -233,7 +251,7 @@ export function WorkAgentTranscript({
               <details key={block.key} className="rounded-lg border border-border/70 bg-muted/25 px-3 py-2 text-xs">
                 <summary className="flex cursor-pointer items-center gap-1.5 font-mono text-muted-foreground">
                   <Wrench className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{block.title || "工具调用"}</span>
+                  <span className="truncate">{block.title || tx("工具调用", "Tool call")}</span>
                 </summary>
                 <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
                   {block.text}
@@ -257,15 +275,19 @@ export function WorkAgentTranscript({
           <input
             type="text"
             value={draft}
-            disabled={!canSendToPlanner || sending}
+            disabled={sending}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder={canSendToPlanner ? `针对「${taskAgentShortLabel(agent)}」给任务规划者发送补充指令…` : "当前任务规划者未在运行，无法发送补充指令"}
-            aria-label="给任务规划者发送补充指令"
+            placeholder={
+              canSendToPlanner
+                ? tx(`针对「${agentLabel}」发送补充指令…`, `Send a follow-up for ${agentLabel}…`)
+                : tx("继续补充指令（将自动由所属 Bot 接手续聊）…", "Continue chatting (the owning Bot will resume automatically)…")
+            }
+            aria-label={tx("发送补充指令", "Send follow-up message")}
             className="h-10 min-w-0 flex-1 rounded-xl border border-input bg-card/75 px-3.5 text-sm text-foreground placeholder:text-muted-foreground outline-none focus:border-ring/50 focus:ring-2 focus:ring-ring/25 disabled:opacity-60"
           />
-          <Button type="submit" variant="outline" className="h-10 px-3" disabled={!canSendToPlanner || sending || !draft.trim()}>
+          <Button type="submit" variant="outline" className="h-10 px-3" disabled={sending || !draft.trim()}>
             <Send className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-            发给规划者
+            {canSendToPlanner ? tx("发给规划者", "Send to Planner") : tx("继续对话", "Continue")}
           </Button>
         </div>
         {sendNotice && <p role="alert" className="text-xs text-destructive">{sendNotice}</p>}

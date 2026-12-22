@@ -17,7 +17,10 @@ start:
   review must enforce. Before adding or changing any model call, read
   [RFC 0001](rfc/0001-model-uses-are-configurable.md), check every item in its
   checklist during review, and file an issue plus a Known Gaps entry in that
-  RFC whenever a violation is found.
+  RFC whenever a violation is found. Before adding or changing an ACP runtime,
+  warm pool, runner prewarm, or live streaming transport, read
+  [RFC 0002](rfc/0002-acp-first-and-warm-pool.md) and check every item in its
+  checklist.
 
 ## Work Toward The Requested Outcome
 

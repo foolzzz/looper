@@ -183,7 +183,8 @@ def _registration_probe(missing: str, root: Path) -> None:
                 await registration(pool=pool)
 
             patch.setattr(serve, "_run_agent_system_owned", owned)
-            config = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE, database_url=DSN)
+            config = ops_config.OpsConfig(runtime_root=root, path=root / ops_config.FILE, database_url=DSN,
+                                          dsh_runtime="runner")
             await serve._run_agent_system(ops=config, runtime_root=root, work_dir=root)
 
         run_db(exercise, patch, timeout=60)

@@ -68,7 +68,8 @@ class EffectiveSchedule:
 async def effective_schedule(conn: Any, schedule: Mapping[str, Any], *, enabled: bool = True) -> EffectiveSchedule:
     conn = conn or connection.get_pool()
     key = schedule.get("template_key")
-    if error := await schedules.owner_error(conn, schedule["manager_id"], enabled=enabled, template_key=key):
+    if error := await schedules.owner_error(conn, schedule["manager_id"], enabled=enabled, template_key=key,
+                                            project_id=schedule.get("project_id")):
         raise TemplateError(error)
     # Hold the placement and template rows through the firing's writes. Manager template edits also
     # lock the owner, so the owner SHARE above serializes policy/template updates with creation.

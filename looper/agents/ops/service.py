@@ -111,7 +111,8 @@ BINDINGS_KEPT = 64
 # The tools that put what a turn says into a task (``looper_task_update`` only with a new requirement): in a session
 # that found leads, the task they write is marked (RFC section 6.3).
 TAINTING_TOOLS = frozenset({"looper_task_create", "looper_task_instruct", "looper_task_gate_reply",
-                            "looper_task_update", delegate_tools.TOOL_NAME})
+                            "looper_task_update", delegate_tools.TOOL_NAME,
+                            delegate_tools.ROUTE_SESSION_TOOL_NAME, delegate_tools.SESSION_CONSULT_TOOL_NAME})
 CALLS_KEPT = 4096  # the tool_use ids the hook can place in their turn
 CONFIRMATION_TTL_SECONDS = 600
 CONFIRMATION_SECONDS = CONFIRMATION_TTL_SECONDS
@@ -204,6 +205,7 @@ _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
                                                     skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
                                                     *attention_ack_tools.TOOLS, delegate_tools.TOOL,
+                                                    *delegate_tools.ROUTING_TOOLS,
                                                     *live_worker_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
@@ -412,7 +414,7 @@ class ManagerOps:
         scope = await self._with_operator_tools(scope)
         scope = await self._with_skill_proposal_tool(scope)
         scope = await self._with_memory_tool(scope)
-        scope = await self._with_delegate_tool(scope)
+        scope = await self._with_delegation_tools(scope)
         scope = await self._with_live_worker_tools(scope)
         if scope.revision < 0 or scope.manager_id == DEFAULT_MANAGER_ID:
             return scope
@@ -434,6 +436,7 @@ class ManagerOps:
         current = scope_for(definition, keys or (), [row["key"] for row in await db_workflows.list_workflows()])
         current = await self._with_ledger_tools(current)
         current = await self._with_skill_proposal_tool(current)
+        current = await self._with_delegation_tools(current)
         current = await self._with_live_worker_tools(current)
         if self._scope is scope:  # not replaced meanwhile by the fleet
             self.set_scope(current)
@@ -519,18 +522,35 @@ class ManagerOps:
             self._scope = adjusted
         return adjusted
 
-    async def _with_delegate_tool(self, scope: OpsScope) -> OpsScope:
-        """Mount ``looper_delegate`` on the default Manager only while delegation is enabled and peer employees exist."""
-        if scope.manager_id != DEFAULT_MANAGER_ID or scope.tool_scope is not ManagerTools.ALL:
+    async def _with_delegation_tools(self, scope: OpsScope) -> OpsScope:
+        """Mount ``looper_delegate`` (Secretary only) and session routing/consult tools
+        (``looper_route_session``, ``looper_session_consult``) dynamically for Secretary and enabled peer Bots."""
+        if scope.manager_id == DEFAULT_MANAGER_ID:
+            if scope.tool_scope is not ManagerTools.ALL:
+                return scope
+            wanted_tools: tuple[Tool, ...] = (
+                (delegate_tools.TOOL, *delegate_tools.ROUTING_TOOLS)
+                if await delegate_tools.enabled()
+                else ()
+            )
+        else:
+            wanted_tools = (
+                delegate_tools.ROUTING_TOOLS
+                if await delegate_tools.enabled_for_manager(scope.manager_id)
+                else ()
+            )
+        wanted_names = {t.name for t in wanted_tools}
+        current_names = {name for name in delegate_tools.ALL_DELEGATION_TOOL_NAMES if name in scope.tools}
+        if wanted_names == current_names:
             return scope
-        wanted = await delegate_tools.enabled()
-        if wanted == (delegate_tools.TOOL_NAME in scope.tools):
-            return scope
-        kept = [tool for tool in scope.tools.values() if tool.name != delegate_tools.TOOL_NAME]
-        adjusted = replace(scope, tools=_tool_map([*kept, *((delegate_tools.TOOL,) if wanted else ())]))
+        kept = [tool for tool in scope.tools.values() if tool.name not in delegate_tools.ALL_DELEGATION_TOOL_NAMES]
+        adjusted = replace(scope, tools=_tool_map([*kept, *wanted_tools]))
         if self._scope is scope:
             self._scope = adjusted
         return adjusted
+
+    async def _with_delegate_tool(self, scope: OpsScope) -> OpsScope:
+        return await self._with_delegation_tools(scope)
 
     async def _with_live_worker_tools(self, scope: OpsScope, *, session_key: str | None = None) -> OpsScope:
         """Mount live worker coordinator tools when enabled in settings or inside a ``SessionKind.TASK`` session."""
@@ -538,7 +558,7 @@ class ManagerOps:
 
         active_key = session_key if session_key is not None else self._session_of(self._turn)
         route = self.route_of(active_key) if active_key else None
-        in_task_session = route is not None and route.kind is SessionKind.TASK
+        in_task_session = route is not None and route.kind in (SessionKind.TASK, SessionKind.WORKSPACE)
         wanted = in_task_session or await live_workers_mod.enabled()
         has_tools = all(name in scope.tools for name in live_worker_tools.TOOL_NAMES)
         if wanted == has_tools:

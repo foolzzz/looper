@@ -190,6 +190,12 @@ def _request(command: list[str], *, host: Host, root: Path, cwd: str | Path, lau
             area = root / ".local" / launch.runtime.type / "instructions"
             if isinstance(instructions, str) and (file := Path(instructions).resolve()).parent == area:
                 read_files.append(file)
+    if launch.runtime.type == "dsh" and "--patch" in command:
+        index = command.index("--patch") + 1
+        if index < len(command) and Path(command[index]).is_absolute():
+            candidate = Path(command[index]).resolve()
+            if candidate.parent == root / ".local" / "dsh" / "acp" / "patches":
+                read_files.append(candidate)
     auth_files: tuple[Path, ...] = ()
     if launch.runtime.type == "cursor-agent" and launch.profile.runtime.launcher is Launcher.TTADK:
         from .runtimes import cursor_login

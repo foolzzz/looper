@@ -75,6 +75,13 @@
           "type": "string",
           "description": "What its agents should know."
         },
+        "default_manager_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Default dispatch Manager/Bot id for tasks in this project; null or '' clears back to the default Manager ('manager')."
+        },
         "dependency_conditions": {
           "type": [
             "string",

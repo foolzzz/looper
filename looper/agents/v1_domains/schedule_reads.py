@@ -96,8 +96,7 @@ SUBSCRIPTION_RUN["properties"]["extract_counts"] = {"anyOf": [
 RUN["properties"]["subscription"] = SUBSCRIPTION_RUN  # a subscription's runs only
 RUN["required"] = [name for name in RUN["required"] if name != "subscription"]
 _SCHEDULE_FIELDS["subscription"] = SUBSCRIPTION  # a subscription's only
-SCHEDULE_WITHOUT_LAST_RUN = _object({key: value for key, value in _SCHEDULE_FIELDS.items()
-                                    if key not in {"manager_id", "manager_name"}})
+SCHEDULE_WITHOUT_LAST_RUN = _object(dict(_SCHEDULE_FIELDS))
 SCHEDULE = _object({**_SCHEDULE_FIELDS, "last_run": _nullable(RUN)})
 # Full schedule projections include availability; compact tool results may omit it.
 _USAGE_HOLD = _object({"until": _STR, "reason": _STR, "reset_known": _BOOL, "window": _NULL_STR},
@@ -137,7 +136,8 @@ LISTED_RUN = _object({
     "exit_code": _NULL_INT, "kind": _enum("agent", "command", "subscription")},
     ["run_id", "status", "trigger", "at", "task_id", "summary", "cost_usd", "exit_code", "kind"])
 LISTED_SCHEDULE = _object({
-    **dict.fromkeys(("schedule_id", "name", "project", "cron", "timezone", "description"), _STR),
+    **dict.fromkeys(("schedule_id", "name", "project", "manager_id", "cron", "timezone", "description"), _STR),
+    "manager_name": _NULL_STR,
     "user_gates": _enum("off", "on"), "notify_format": _enum("report", "deliverable"),
     "kind": _enum("agent", "command", "subscription"),
     "enabled": _BOOL, "next_fire_at": _NULL_STR, "consecutive_failures": _INT, "last_run": _nullable(LISTED_RUN)})

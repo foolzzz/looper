@@ -1054,10 +1054,11 @@ async def _run_agent_system(
     try:
         if runner_supervisor is None:
             want_pi = ops.pi_runtime == "runner"
+            want_dsh_acp = ops.dsh_runtime == "acp"
             want_dsh_runner = ops.dsh_runtime == "runner"
             want_dsh_sdk = ops.dsh_runtime == "sdk"
-            if want_pi or want_dsh_runner or want_dsh_sdk:
-                from .runtimes import dsh_runner, pi_runner
+            if want_pi or want_dsh_acp or want_dsh_runner or want_dsh_sdk:
+                from .runtimes import dsh_acp, dsh_runner, pi_runner
                 from .runtimes.runner.node_probe import NodeProbe, probe_node_async
 
                 runner_started = time.monotonic()
@@ -1095,6 +1096,9 @@ async def _run_agent_system(
 
                 async def _enable_dsh() -> RunnerSupervisor | None:
                     nonlocal sdk_manager, dsh_worker_supervisor
+                    if want_dsh_acp:
+                        await dsh_acp.enable_async(runtime_root)
+                        return None
                     if want_dsh_runner:
                         return await dsh_runner.enable_async(runtime_root, node_probe=shared_node)
                     from .runtimes.dsh_sdk import enable as enable_dsh_sdk
@@ -1108,7 +1112,7 @@ async def _run_agent_system(
                 tasks: list[Awaitable[RunnerSupervisor | None]] = []
                 if want_pi:
                     tasks.append(pi_runner.enable_async(runtime_root, pi_executable, node_probe=shared_node))
-                if want_dsh_runner or want_dsh_sdk:
+                if want_dsh_acp or want_dsh_runner or want_dsh_sdk:
                     tasks.append(_enable_dsh())
                 first_error: BaseException | None = None
                 for result in await asyncio.gather(*tasks, return_exceptions=True):
@@ -1287,6 +1291,7 @@ async def _run_agent_system_watched(
     lease = None
     manifest_prewarm: asyncio.Task[Any] | None = None
     runtime_warm: asyncio.Task[None] | None = None
+    dsh_warm: asyncio.Task[Any] | None = None
     deferred_runtime_warms: list[Any] = []
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
@@ -1357,7 +1362,7 @@ async def _run_agent_system_watched(
         runner_turn.begin_service_shutdown()
         stop_run_session_sweep()
         await stop_component(task_managers, "shutdown")
-        await cancel_tasks([manifest_prewarm, runtime_warm, *lazy_starters])
+        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
         await stop_advisory_checks(advisory_checks)
         if mode is ShutdownMode.DETACH_KEPT:
             await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
@@ -1434,6 +1439,7 @@ async def _run_agent_system_watched(
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
+        await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, *lazy_starters])
         try:
             await default_warm_pool().close_all()
         except Exception:
@@ -1446,7 +1452,6 @@ async def _run_agent_system_watched(
                 await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
             except Exception:
                 logger.warning("request recording proxy shutdown failed", exc_info=True)
-        await cancel_tasks([manifest_prewarm, runtime_warm, *lazy_starters])
         if advisory_checks is not None:
             await stop_advisory_checks(advisory_checks)
         try:
@@ -1957,6 +1962,23 @@ async def _run_agent_system_watched(
                     logger.info("released %d orphaned live worker dispatch(es) from previous server", orphaned)
             except Exception:
                 logger.warning("could not recover orphaned live worker dispatches", exc_info=True)
+            from ..db import bot_sessions as db_bot_sessions
+
+            async def _backfill_sessions_on_startup() -> None:
+                try:
+                    migrated = await db_bot_sessions.backfill_legacy_tasks()
+                    tasks_done = int((migrated or {}).get("backfilled_tasks") or 0)
+                    ops_done = int((migrated or {}).get("synced_operator_sessions") or 0)
+                    if tasks_done or ops_done:
+                        logger.info(
+                            "backfilled %d legacy task(s) and %d operator session(s) into bot sessions",
+                            tasks_done,
+                            ops_done,
+                        )
+                except Exception:
+                    logger.warning("legacy task -> bot session backfill failed", exc_info=True)
+
+            asyncio.create_task(_backfill_sessions_on_startup(), name="backfill-bot-sessions")
             live_workers.start_reaper()
             from .subagents import SpawnService
             from .ops.subagents import PlannerSubagents, WorkerSubagents
@@ -2068,6 +2090,31 @@ async def _run_agent_system_watched(
 
             runtime_warm = asyncio.create_task(
                 warm_deferred_runtimes(deferred_runtime_warms), name="warm-registered-runtimes")
+        if ops.dsh_runtime == "acp":
+            from .runtimes import dsh_acp
+
+            dsh_warm = asyncio.create_task(
+                dsh_acp.prime_startup_warm_pool(runtime_root),
+                name="warm-dsh-acp-pool",
+            )
+        elif ops.dsh_runtime == "runner":
+            dsh_sup = next(
+                (sup for sup in runner_supervisors if "dsh" in getattr(sup, "_kinds", ())),
+                None,
+            )
+            if dsh_sup is not None and callable(getattr(dsh_sup, "warm", None)):
+                async def _warm_dsh_runner(sup: Any) -> None:
+                    try:
+                        await sup.warm("dsh")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning("DSH runner startup prewarm failed", exc_info=True)
+
+                dsh_warm = asyncio.create_task(
+                    _warm_dsh_runner(dsh_sup),
+                    name="warm-dsh-runner",
+                )
         manager_config.http_ready.set()
         tools_ready.set()
 

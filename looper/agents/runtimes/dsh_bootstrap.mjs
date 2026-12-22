@@ -123,7 +123,7 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
         // The configuration lists what to disable, so a plugin it does not know could still register a tool. Before
         // the one request, require both the global registry and the calling agent's own view (where an agent-scoped
         // registration lives) to be empty: anything registered stops the run unsent.
-        const registered = agent => ctx.tools.view().visible.size + (agent ? ctx.tools.view(agent).visible.size : 0);
+        const registered = agent => ctx.tools.getAll().length + (agent ? ctx.tools.getAll(agent).length : 0);
         ctx.on('agent/pre-step', async (payload, next) =>
           payload.step > 1 || registered(payload.agent) > 0 ? { kind: 'reject' } : next());
         ctx.systemPrompt.section({ name: 'looper', order: 20000, text, interpolate: false, complete: true });
@@ -175,13 +175,36 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
           continue;
         }
         try {
-          const before = new Set(ctx.tools.view().visible.keys());
+          const before = new Set(ctx.tools.getAll().map(tool => tool.name));
+          const registered = new Set();
+          const clientCtx = own ? new Proxy(ctx, {
+            get(target, prop) {
+              if (prop === 'tools') {
+                const tools = target.tools;
+                return new Proxy(tools, {
+                  get(t, p) {
+                    if (p === 'register') {
+                      return function register(definition, ...rest) {
+                        if (definition && typeof definition.name === 'string') registered.add(definition.name);
+                        return t.register(definition, ...rest);
+                      };
+                    }
+                    const value = Reflect.get(t, p, t);
+                    return typeof value === 'function' ? value.bind(t) : value;
+                  },
+                });
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          }) : ctx;
           const resolved = client.Config({ ...options, env: resolveRefs(envRefs), headers: resolveRefs(headerRefs),
             failOnStartupError: true });
           // Do not mount an optional Cordis entry: its rejected activation would not fail the required runner.
-          await client.apply(ctx, resolved);
+          await client.apply(clientCtx, resolved);
           if (own) {
-            const added = [...ctx.tools.view().visible.keys()].filter(name => !before.has(name)).sort();
+            const visibleNow = new Set(ctx.tools.getAll().map(tool => tool.name));
+            const added = [...registered].filter(name => visibleNow.has(name) && !before.has(name)).sort();
             // Shared resource tools arrive with the first server. They are outside the
             // bridge contract and must not widen the read-only guard.
             const resourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']);

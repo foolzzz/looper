@@ -90,9 +90,12 @@ def test_compact_get_stays_clipped_and_compact_list_keeps_its_shape(tmp_path, mo
             assert len(full["schedule"]["requirement"]) > 1000
             assert len(compact["schedule"]["requirement"]) == 1000
             assert "last_run" not in compact["schedule"]
-            assert not {"manager_id", "manager_name"} & compact["schedule"].keys()
+            assert compact["schedule"]["manager_id"] == "manager"
+            assert "manager_name" in compact["schedule"]
             assert compact["latest_runs"][0]["firings"] == 3
             _, listed = await call("/api/v1/ops/schedules/list")
+            assert listed["schedules"][0]["manager_id"] == "manager"
+            assert "manager_name" in listed["schedules"][0]
             assert listed["schedules"][0]["last_run"]["run_id"] == rid
             assert "requirement" not in listed["schedules"][0]
     run_db(run, monkeypatch, timeout=30)

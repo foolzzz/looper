@@ -140,10 +140,20 @@ import {
 import {
   type DesktopRealtimeEvent,
   MainSseClient,
+  isFleetPulseTopic,
   shouldForwardEventToRenderers,
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
 } from "./sse-client";
+import {
+  type FleetPulseSnapshot,
+  FleetPulseStore,
+  buildSessionRouteHash,
+  buildWorkerRouteHash,
+  createWorkspaceSessionRoute,
+  fetchFleetPulseSnapshot,
+  formatFleetElapsed,
+} from "../core/fleet-pulse";
 import { StandaloneEngineManager } from "../core/standalone-engine";
 import {
   isRunningFromReadOnlyVolume,
@@ -218,7 +228,15 @@ let isQuitting = false;
 let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
 let trayRefreshDebounceTimer: NodeJS.Timeout | null = null;
+let fleetResyncDebounceTimer: NodeJS.Timeout | null = null;
 let mainSseClient: MainSseClient | null = null;
+const fleetPulseStore = new FleetPulseStore({
+  coalesceMs: 250,
+  onEmit: (snapshot) => {
+    broadcastFleetPulse(snapshot);
+    updateTrayMenu();
+  },
+});
 let activeQuickAskReplyStream: { runId: string; abort: () => void } | null = null;
 let quickAskReplyStreamSeq = 0;
 let offlineRetryTimer: NodeJS.Timeout | null = null;
@@ -1110,6 +1128,36 @@ function isTrustedShellSender(sender: Electron.WebContents): boolean {
   return false;
 }
 
+function broadcastFleetPulse(snapshot: FleetPulseSnapshot): void {
+  if (chromeView && !chromeView.webContents.isDestroyed()) {
+    chromeView.webContents.send("shell:fleet-pulse", snapshot);
+  }
+  if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
+    quickAskWindow.webContents.send("shell:fleet-pulse", snapshot);
+  }
+}
+
+function scheduleFleetPulseResync(): void {
+  if (IS_HEADLESS_MODE || isQuitting) return;
+  if (fleetResyncDebounceTimer) {
+    clearTimeout(fleetResyncDebounceTimer);
+  }
+  fleetResyncDebounceTimer = setTimeout(() => {
+    fleetResyncDebounceTimer = null;
+    void (async () => {
+      try {
+        const auth = await getActiveServerAuthParams();
+        const snap = await fetchFleetPulseSnapshot({ ...auth, limit: 30 });
+        if (snap) {
+          fleetPulseStore.applySnapshot(snap);
+        }
+      } catch {
+        // Ignore transient fleet pulse resync failures
+      }
+    })();
+  }, SSE_TRAY_REFRESH_DEBOUNCE_MS);
+}
+
 function broadcastShellState(): void {
   if (!serverStore) return;
   const payload = buildShellState();
@@ -1312,6 +1360,12 @@ function ensureMainSseClientStarted(resetCursor = false): void {
         }
       },
       onEvent: (ev) => {
+        if (isFleetPulseTopic(ev.type)) {
+          const { shouldResync } = fleetPulseStore.ingestEvent(ev);
+          if (shouldResync) {
+            scheduleFleetPulseResync();
+          }
+        }
         if (shouldRefreshTrayForEvent(ev.type)) {
           scheduleTraySummaryRefresh();
         }
@@ -1522,7 +1576,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   latestSummary = summary;
 
   if (summary.reachable) {
-    const [gatesResult, attentionCount, runningTasks] = await Promise.all([
+    const [gatesResult, attentionCount, runningTasks, fleetPulse] = await Promise.all([
       fetchWaitingUserGates({
         baseUrl,
         bearerToken,
@@ -1537,11 +1591,15 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
         pinnedSha256,
       }),
       fetchRunningTasksForTray(auth, 8),
+      fetchFleetPulseSnapshot({ ...auth, limit: 30 }),
     ]);
     latestWaitingUserGates = gatesResult.gates;
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
     latestRunningTasks = runningTasks;
+    if (fleetPulse) {
+      fleetPulseStore.applySnapshot(fleetPulse);
+    }
     const activeTaskIds = new Set(runningTasks.map((t) => t.taskId));
     for (const tid of latestConsensusConcernsByTask.keys()) {
       if (!activeTaskIds.has(tid)) {
@@ -1554,6 +1612,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
     latestAttentionTotal = null;
     latestRunningTasks = [];
     latestConsensusConcernsByTask.clear();
+    fleetPulseStore.setOffline();
   }
 
   const nextNeedsYou = getCurrentNeedsYouCount();
@@ -2428,6 +2487,13 @@ function executeTrayAction(action: TrayMenuAction): void {
     case "open-workbench":
       navigateMainWindowToHash(action.hash);
       return;
+    case "open-popout":
+      void openRegisteredPopoutWindow({
+        key: derivePopoutKeyFromHash(action.hash),
+        routeHash: action.hash,
+        title: action.title,
+      });
+      return;
     case "open-quick-ask":
       openQuickAskWindow();
       return;
@@ -2594,6 +2660,7 @@ function updateTrayMenu(): void {
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
     runningTasks: runningTasksWithConsensus,
+    activeWorkers: fleetPulseStore.getSnapshot().activeWorkers,
     openConsensusConcernsCount: totalOpenConsensusConcerns,
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
@@ -3197,6 +3264,143 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("looper-shell:open-main-route", (_event, hash?: string) => {
     navigateMainWindowToHash(hash);
+  });
+  ipcMain.handle("looper-shell:get-fleet-pulse", () => fleetPulseStore.getSnapshot());
+  ipcMain.handle(
+    "looper-shell:open-workspace-hash",
+    async (
+      event,
+      hash: string,
+      options?: { popout?: boolean; title?: string },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:open-workspace-hash");
+      }
+      const routeHash = typeof hash === "string" && hash.trim() ? hash.trim() : "#work";
+      if (options?.popout) {
+        return openRegisteredPopoutWindow({
+          key: derivePopoutKeyFromHash(routeHash),
+          routeHash,
+          title: typeof options.title === "string" ? options.title : undefined,
+        });
+      }
+      navigateMainWindowToHash(routeHash);
+      return { ok: true };
+    },
+  );
+  ipcMain.handle("looper-shell:create-workspace-session", async (event, botId?: string) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:create-workspace-session");
+    }
+    const auth = await getActiveServerAuthParams();
+    const res = await createWorkspaceSessionRoute({ ...auth, botId });
+    navigateMainWindowToHash(res.hash);
+    scheduleFleetPulseResync();
+    return res;
+  });
+  ipcMain.handle("looper-shell:open-fleet-menu", (event, x: number, y: number) => {
+    if (!isTrustedShellSender(event.sender) || !mainWindow) return;
+    const snap = fleetPulseStore.getSnapshot();
+    const nowMs = Date.now();
+    const items: Electron.MenuItemConstructorOptions[] = [];
+
+    if (!snap.reachable) {
+      items.push({ label: tx("服务器离线", "Server offline"), enabled: false });
+    } else {
+      const workingCount = snap.activeWorkers.filter(
+        (w) => w.state === "working" || w.state === "starting",
+      ).length;
+      items.push({
+        label: tx(
+          `实时多 Agent (${workingCount} 运行中 / ${snap.activeWorkers.length} 活跃)`,
+          `Live Fleet (${workingCount} running / ${snap.activeWorkers.length} active)`,
+        ),
+        enabled: false,
+      });
+
+      if (snap.activeWorkers.length > 0) {
+        items.push({ type: "separator" });
+        for (const worker of snap.activeWorkers.slice(0, 12)) {
+          const hash = buildWorkerRouteHash(worker);
+          const isWorking = worker.state === "working" || worker.state === "starting";
+          const elapsed = isWorking ? formatFleetElapsed(worker.currentActivityStartedAt, nowMs) : "";
+          const act = worker.currentActivity || (isWorking ? tx("执行中", "working") : tx("待命", "idle"));
+          const label = `⚡ ${worker.botName} › ${worker.seatKey}: ${act}${elapsed ? ` (${elapsed})` : ""}`;
+          items.push({
+            label: label.length > 72 ? `${label.slice(0, 71)}…` : label,
+            submenu: [
+              {
+                label: tx("打开", "Open"),
+                click: () => navigateMainWindowToHash(hash),
+              },
+              {
+                label: tx("独立窗口", "Popout Window"),
+                click: () => {
+                  void openRegisteredPopoutWindow({
+                    key: derivePopoutKeyFromHash(hash),
+                    routeHash: hash,
+                    title: `${worker.botName} › ${worker.seatKey}`,
+                  });
+                },
+              },
+            ],
+          });
+        }
+      }
+
+      if (snap.activeSessions.length > 0) {
+        items.push({ type: "separator" });
+        items.push({
+          label: tx("活跃工作区会话", "Active Workspace Sessions"),
+          enabled: false,
+        });
+        for (const sess of snap.activeSessions.slice(0, 8)) {
+          const hash = buildSessionRouteHash(sess);
+          const icon = sess.runtimeState === "working" ? "●" : sess.runtimeState === "needs_you" ? "▲" : "○";
+          const title = `${icon} ${sess.botName} · ${sess.title}`;
+          items.push({
+            label: title.length > 64 ? `${title.slice(0, 63)}…` : title,
+            submenu: [
+              {
+                label: tx("打开", "Open"),
+                click: () => navigateMainWindowToHash(hash),
+              },
+              {
+                label: tx("独立窗口", "Popout Window"),
+                click: () => {
+                  void openRegisteredPopoutWindow({
+                    key: derivePopoutKeyFromHash(hash),
+                    routeHash: hash,
+                    title: sess.title,
+                  });
+                },
+              },
+            ],
+          });
+        }
+      }
+
+      items.push(
+        { type: "separator" },
+        {
+          label: tx("+ 新建工作区", "+ New Workspace"),
+          click: () => {
+            void (async () => {
+              const auth = await getActiveServerAuthParams();
+              const res = await createWorkspaceSessionRoute(auth);
+              navigateMainWindowToHash(res.hash);
+              scheduleFleetPulseResync();
+            })();
+          },
+        },
+      );
+    }
+
+    Menu.buildFromTemplate(items).popup({
+      window: mainWindow,
+      x: Math.round(x),
+      y: Math.round(y),
+    });
   });
   ipcMain.handle("looper-shell:quick-ask-resize", (_event, height: number) => {
     if (typeof height === "number" && Number.isFinite(height)) {

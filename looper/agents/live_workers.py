@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..db import bot_sessions as db_bot_sessions
 from ..db import chat as db_chat
 from ..db import live_workers as db_live_workers
 from ..db import llm_records as db_llm_records
@@ -160,12 +161,98 @@ def _stamp(value: Any) -> str | None:
     return str(value)
 
 
-def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> dict[str, Any]:
+MAX_CURRENT_ACTIVITY_CHARS = 80
+_ACTIVITY_KINDS = frozenset({"tool", "thinking", "assistant", "room", "idle"})
+
+
+def _condense_activity_text(text: Any, *, max_chars: int = MAX_CURRENT_ACTIVITY_CHARS) -> str | None:
+    """Collapse whitespace and trim to a clean 1-line summary (<= ``max_chars``)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    first_nonempty = ""
+    for line in raw.splitlines():
+        cleaned = " ".join(line.split())
+        if cleaned:
+            first_nonempty = cleaned
+            break
+    if not first_nonempty:
+        return None
+    if len(first_nonempty) <= max_chars:
+        return first_nonempty
+    return first_nonempty[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _extract_activity_update(
+    kind: str,
+    text: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Return ``(should_update, activity_summary, activity_kind)`` for a worker event or delta."""
+    norm = str(kind or "").strip().lower()
+    meta = metadata or {}
+    if norm in ("done", "error", "idle", "standby"):
+        return True, None, "idle"
+    if norm in ("tool", "tool_start", "tool_end"):
+        if norm == "tool_end" and meta.get("raw_type") == "tool_result":
+            # Avoid overwriting a concise tool invocation label with raw stdout result blobs.
+            tool_name = _condense_activity_text(meta.get("name"))
+            if tool_name:
+                return True, tool_name, "tool"
+            return False, None, None
+        label = (
+            _condense_activity_text(meta.get("label"))
+            or _condense_activity_text(text)
+            or _condense_activity_text(meta.get("name"))
+        )
+        if not label:
+            return False, None, None
+        return True, label, "tool"
+    if norm == "thinking":
+        summary = _condense_activity_text(text) or "Thinking…"
+        return True, summary, "thinking"
+    if norm == "assistant":
+        summary = _condense_activity_text(text)
+        if not summary:
+            return False, None, None
+        return True, summary, "assistant"
+    if norm == "room":
+        summary = _condense_activity_text(text) or "Room sync"
+        return True, summary, "room"
+    return False, None, None
+
+
+def serialize_worker(
+    row: Mapping[str, Any],
+    *,
+    reused: bool | None = None,
+    live_handle: Any = None,
+) -> dict[str, Any]:
     """Serialize a ``live_worker_dispatches`` row to the wire shape (supports nullable ``task_id``)."""
     cached = int(row.get("cached_input_tokens") or 0)
     total = int(row.get("total_input_tokens") or 0)
     ratio = round(cached / total, 4) if total > 0 else 0.0
     raw_task_id = row.get("task_id")
+    state_str = str(row["state"])
+    current_activity: str | None = None
+    current_activity_kind: str | None = None
+    current_activity_started_at: str | None = None
+    if state_str not in ("released", "failed"):
+        if live_handle is not None:
+            raw_act = getattr(live_handle, "current_activity", None)
+            raw_kind = getattr(live_handle, "current_activity_kind", None)
+            raw_started = getattr(live_handle, "current_activity_started_at", None)
+            current_activity = _condense_activity_text(raw_act) if raw_act else None
+            current_activity_kind = raw_kind if raw_kind in _ACTIVITY_KINDS else None
+            current_activity_started_at = _stamp(raw_started)
+        else:
+            raw_act = row.get("current_activity")
+            raw_kind = row.get("current_activity_kind")
+            current_activity = _condense_activity_text(raw_act) if raw_act else None
+            current_activity_kind = raw_kind if raw_kind in _ACTIVITY_KINDS else None
+            current_activity_started_at = _stamp(row.get("current_activity_started_at"))
+        if state_str == "idle" and current_activity is None and current_activity_kind is None:
+            current_activity_kind = "idle"
     out: dict[str, Any] = {
         "dispatch_id": str(row["id"]),
         "task_id": str(raw_task_id) if raw_task_id is not None else None,
@@ -176,7 +263,7 @@ def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> d
         "role_charter": str(row.get("role_charter") or ""),
         "title": str(row.get("title") or ""),
         "spec": str(row.get("spec") or ""),
-        "state": str(row["state"]),
+        "state": state_str,
         "transport_mode": str(row.get("transport_mode") or "duplex_chat"),
         "worktree_mode": str(row.get("worktree_mode") or "shared"),
         "work_dir": str(row["work_dir"]),
@@ -200,6 +287,8 @@ def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> d
         "dispatch_kind": str(row.get("dispatch_kind") or "task"),
         "specialist_id": str(row["specialist_id"]) if row.get("specialist_id") else None,
         "project_id": str(row["project_id"]) if row.get("project_id") else None,
+        "parent_dispatch_id": str(row["parent_dispatch_id"]) if row.get("parent_dispatch_id") else None,
+        "tree_depth": int(row.get("tree_depth") or 1),
         "chat_session_id": str(row["chat_session_id"]) if row.get("chat_session_id") else None,
         "memory_version_used": int(row["memory_version_used"]) if row.get("memory_version_used") is not None else None,
         "active_ms": int(row.get("active_ms") or 0),
@@ -210,6 +299,9 @@ def serialize_worker(row: Mapping[str, Any], *, reused: bool | None = None) -> d
         "total_fast_fix_rounds": int(row.get("total_fast_fix_rounds") or 0),
         "review_rejections": int(row.get("review_rejections") or 0),
         "first_pass_approved": row.get("first_pass_approved"),
+        "current_activity": current_activity,
+        "current_activity_kind": current_activity_kind,
+        "current_activity_started_at": current_activity_started_at,
     }
     if reused is not None:
         out["reused"] = bool(reused)
@@ -567,6 +659,36 @@ class _LiveHandle:
     launch_settings: Any = None
     launch: Any = None
     fenced: bool = False
+    current_activity: str | None = None
+    current_activity_kind: str | None = None
+    current_activity_started_at: str | None = None
+
+    def record_activity(
+        self,
+        kind: str,
+        text: str,
+        metadata: Mapping[str, Any] | None = None,
+        *,
+        ts: str | None = None,
+    ) -> None:
+        """Update in-memory micro-status fields from a live event or delta."""
+        should_update, activity, activity_kind = _extract_activity_update(kind, text, metadata)
+        if not should_update:
+            return
+        if activity_kind == "idle":
+            self.current_activity = None
+            self.current_activity_kind = "idle"
+            self.current_activity_started_at = None
+            return
+        changed = (
+            self.current_activity_kind != activity_kind
+            or (activity_kind in ("tool", "room") and self.current_activity != activity)
+            or self.current_activity_started_at is None
+        )
+        self.current_activity = activity
+        self.current_activity_kind = activity_kind
+        if changed:
+            self.current_activity_started_at = ts or datetime.now(timezone.utc).isoformat()
 
     def append_event(
         self,
@@ -582,14 +704,16 @@ class _LiveHandle:
         meta = dict(metadata or {})
         if canonical != kind:
             meta.setdefault("stage", kind)
+        now_iso = datetime.now(timezone.utc).isoformat()
         entry = {
             "seq": self.event_seq,
             "kind": canonical,
             "text": text,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now_iso,
             "metadata": meta,
         }
         self.events.append(entry)
+        self.record_activity(kind, text, meta, ts=now_iso)
         if persist and self.persist_event_cb is not None and canonical in _CANONICAL_EVENT_KINDS:
             self.persist_event_cb(self.dispatch_id, self.event_seq, canonical, text, actor, meta)
         return entry
@@ -1219,6 +1343,31 @@ class LiveWorkerPool:
             if key in self._delta_buffers or key in self._delta_timers:
                 self._flush_delta_key(key)
 
+    def live_handle_for(self, dispatch_id: str) -> _LiveHandle | None:
+        return self._handles.get(dispatch_id)
+
+    def live_activity_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return a lightweight snapshot of live in-memory micro-activity keyed by ``dispatch_id``."""
+        snap: dict[str, dict[str, Any]] = {}
+        for dispatch_id, handle in list(self._handles.items()):
+            snap[dispatch_id] = {
+                "dispatch_id": handle.dispatch_id,
+                "task_id": handle.task_id,
+                "manager_id": handle.manager_id,
+                "seat_key": handle.seat_key,
+                "role_kind": handle.role_kind,
+                "role_key": handle.role_key,
+                "state": handle.state,
+                "work_dir": handle.work_dir,
+                "worktree_mode": handle.worktree_mode,
+                "project_id": handle.project_id,
+                "chat_session_id": handle.chat_session_id,
+                "current_activity": handle.current_activity,
+                "current_activity_kind": handle.current_activity_kind,
+                "current_activity_started_at": handle.current_activity_started_at,
+            }
+        return snap
+
     def _publish_delta(
         self,
         *,
@@ -1229,6 +1378,9 @@ class LiveWorkerPool:
         text: str,
         meta: Mapping[str, Any] | None = None,
     ) -> None:
+        handle = self._handles.get(dispatch_id)
+        if handle is not None:
+            handle.record_activity(kind, text, meta)
         if self._broadcaster is None:
             return
         if kind not in _COALESCED_DELTA_KINDS:
@@ -1293,6 +1445,9 @@ class LiveWorkerPool:
         eff_verdict = review_verdict if review_verdict is not None else (
             row.get("review_verdict") if row is not None else None
         )
+        handle = self._handles.get(did) if did else None
+        if handle is not None and eff_state in ("idle", "released", "failed"):
+            handle.record_activity("idle", "")
         payload = {
             "type": "live_worker.state",
             "task_id": tid,
@@ -1301,7 +1456,7 @@ class LiveWorkerPool:
             "state": eff_state,
             "review_enabled": review_enabled,
             "review_verdict": eff_verdict,
-            "worker": serialize_worker(row, reused=reused) if row is not None else None,
+            "worker": serialize_worker(row, reused=reused, live_handle=handle) if row is not None else None,
             "ts": datetime.now(timezone.utc).isoformat(),
         }
         self._broadcaster.publish_topic("live_worker.state", payload, task_id=tid)
@@ -1491,13 +1646,20 @@ class LiveWorkerPool:
             self._event_persist_tasks.clear()
 
     async def _reap_loop(self, interval_seconds: float) -> None:
+        ticks = 0
         try:
             while True:
                 await asyncio.sleep(interval_seconds)
+                ticks += 1
                 try:
                     await self.reap_expired_idle()
                 except Exception:
                     logger.warning("live worker idle reaper sweep failed", exc_info=True)
+                if ticks % 10 == 0:
+                    try:
+                        await db_bot_sessions.reap_auto_archive_sessions()
+                    except Exception:
+                        logger.debug("bot session auto-archive reaper sweep failed", exc_info=True)
         except asyncio.CancelledError:
             raise
 
@@ -2222,7 +2384,7 @@ class LiveWorkerPool:
                 summary=f"Worker @{seat_label} dispatched: {title_label}"[:500],
                 metadata={"dispatch_id": str(row["id"]), "seat_key": seat_label, "reused": reused},
             )
-            results.append(serialize_worker(row, reused=reused))
+            results.append(serialize_worker(row, reused=reused, live_handle=self._handles.get(str(row["id"]))))
 
         if results:
             await self._advance_task_phase(tid, "working", only_from=("pending", "coordinating"))
@@ -2240,7 +2402,7 @@ class LiveWorkerPool:
                 coordinator_session_key=coord_key,
                 work_dir=task_work_dir,
             )
-            results.append(serialize_worker(rev_row, reused=False))
+            results.append(serialize_worker(rev_row, reused=False, live_handle=self._handles.get(str(rev_row["id"]))))
 
         return {
             "task_id": tid,
@@ -4042,7 +4204,7 @@ class LiveWorkerPool:
             "task_review_override": task_override,
             "consensus": consensus,
             "recent_room_messages": recent_room_messages,
-            "workers": [serialize_worker(row) for row in rows],
+            "workers": [serialize_worker(row, live_handle=self._handles.get(str(row["id"]))) for row in rows],
         }
 
     async def read_worker(self, dispatch_id: str, *, limit: int = 50) -> dict[str, Any]:
@@ -4088,7 +4250,7 @@ class LiveWorkerPool:
             except Exception:
                 logger.debug("could not read room messages for live worker %s", dispatch_id, exc_info=True)
         system_prompt = await asyncio.to_thread(self._read_system_prompt_for_row, row)
-        worker_payload = serialize_worker(row)
+        worker_payload = serialize_worker(row, live_handle=handle)
         worker_payload["system_prompt"] = system_prompt
         return {
             "worker": worker_payload,
@@ -4398,12 +4560,23 @@ class LiveWorkerPool:
             row = await db_live_workers.get_dispatch(dispatch_id)
             if row is None or str(row["task_id"]) != task_id:
                 raise OpError(ErrorCode.NOT_FOUND, f"live worker dispatch {dispatch_id!r} not found in task {task_id!r}")
-            targets = [row]
+            descendants: list[dict[str, Any]] = []
+            try:
+                descendants = await db_bot_sessions.list_descendant_dispatches(
+                    parent_dispatch_id=dispatch_id, active_only=True
+                )
+            except Exception:
+                descendants = []
+            active_descendants = [
+                d for d in descendants if d.get("state") in ("starting", "working", "idle", "stopping")
+            ]
+            targets = [*active_descendants, row]
         else:
             targets = list(await db_live_workers.list_dispatches(
                 task_id=task_id,
                 states=("starting", "working", "idle", "stopping"),
             ))
+            targets.sort(key=lambda r: int(r.get("tree_depth") or 1), reverse=True)
             seen_ids = {str(r["id"]) for r in targets}
             for h in list(self._handles.values()):
                 if h.task_id == task_id and h.dispatch_id not in seen_ids:
@@ -4734,7 +4907,7 @@ class LiveWorkerPool:
             "dispatch_id": did,
             "seat_key": seat_key,
             "recorded": True,
-            "worker": serialize_worker(updated or row),
+            "worker": serialize_worker(updated or row, live_handle=self._handles.get(str((updated or row)["id"]))),
             **result_extra,
         }
 
@@ -5696,4 +5869,493 @@ class LiveWorkerPool:
                     return delivered
             return {"dispatch_id": eff_did, "session_id": eff_thread, "delivery_mode": mode}
 
+        if row.get("dispatch_kind") == "session":
+            resumed = await self._resume_session_dispatch(
+                row,
+                prompt_text=prompt,
+                chat_sink=chat_sink,
+                before_launch=before_launch,
+            )
+            return resumed
+
         raise OpError(ErrorCode.CONFLICT, f"live worker dispatch {did!r} cannot be resumed")
+
+    async def start_session_workers(
+        self,
+        *,
+        manager_id: str,
+        session_key: str,
+        workers: Sequence[Mapping[str, Any]],
+        work_dir: str | None = None,
+        project_id: str | None = None,
+        parent_dispatch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Spawn 1..N Bot-owned ``Worker Sessions`` (``dispatch_kind='session'``) under a Bot Session.
+
+        Supports optional ``parent_dispatch_id`` recursion up to ``MAX_WORKER_TREE_DEPTH`` (4),
+        nullable per-worker ``project_id`` resolved from ``work_dir`` without forcing a default project,
+        and auto-populates the root Bot Session's ``project_id`` only when it is currently ``NULL``.
+        """
+        if not workers:
+            raise OpError(ErrorCode.INVALID, "workers must contain at least one worker spec")
+        session_row = await db_bot_sessions.get_session(bot_id=manager_id, session_key=session_key)
+        if session_row is None:
+            raise OpError(
+                ErrorCode.NOT_FOUND,
+                f"bot session ({manager_id!r}, {session_key!r}) not found",
+            )
+        legacy_task_id = str(session_row["legacy_task_id"]) if session_row.get("legacy_task_id") else None
+        root_project_id = str(session_row["project_id"]) if session_row.get("project_id") else None
+
+        if work_dir is not None and not await asyncio.to_thread(_is_existing_dir, work_dir):
+            raise OpError(ErrorCode.INVALID_PATH, f"work_dir does not exist: {work_dir}")
+
+        started: list[dict[str, Any]] = []
+        seen_seats: set[str] = set()
+        for idx, raw in enumerate(workers):
+            spec_text = str(raw.get("spec") or "").strip()
+            if not spec_text:
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].spec must be non-empty")
+
+            raw_parent = str(raw.get("parent_dispatch_id") or parent_dispatch_id or "").strip() or None
+            tree_depth = 1
+            if raw_parent is not None:
+                parent_row = await db_live_workers.get_dispatch(raw_parent)
+                if parent_row is None:
+                    raise OpError(ErrorCode.NOT_FOUND, f"parent worker dispatch {raw_parent!r} not found")
+                same_owner = str(parent_row.get("manager_id") or "") == manager_id and (
+                    str(parent_row.get("coordinator_session_key") or "") == session_key
+                    or (legacy_task_id is not None and str(parent_row.get("task_id") or "") == legacy_task_id)
+                )
+                if not same_owner:
+                    raise OpError(
+                        ErrorCode.INVALID,
+                        f"parent worker dispatch {raw_parent!r} does not belong to session ({manager_id!r}, {session_key!r})",
+                    )
+                tree_depth = int(parent_row.get("tree_depth") or 1) + 1
+                if tree_depth > db_bot_sessions.MAX_WORKER_TREE_DEPTH:
+                    raise OpError(
+                        ErrorCode.INVALID,
+                        f"worker nesting depth {tree_depth} exceeds maximum allowed depth {db_bot_sessions.MAX_WORKER_TREE_DEPTH}",
+                        details={
+                            "reason": "worker_depth_limit_exceeded",
+                            "max_depth": db_bot_sessions.MAX_WORKER_TREE_DEPTH,
+                            "parent_dispatch_id": raw_parent,
+                        },
+                    )
+
+            role_kind = str(raw.get("role_kind") or "work").strip().lower()
+            if role_kind not in ("work", "review"):
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].role_kind must be 'work' or 'review'")
+            role_key = str(raw.get("role_key") or ("reviewer" if role_kind == "review" else "worker")).strip() or "worker"
+            raw_seat = str(raw.get("seat_key") or "").strip()
+            raw_name = str(raw.get("name") or "").strip()
+            if raw_seat:
+                seat_key = validate_seat_key(raw_seat)
+            elif raw_name:
+                seat_key = validate_seat_key(raw_name if "@" in raw_name else f"{role_key}@{raw_name}")
+            else:
+                seat_key = validate_seat_key(f"{role_key}@s-{uuid.uuid4().hex[:6]}")
+            if seat_key in seen_seats:
+                raise OpError(ErrorCode.CONFLICT, f"duplicate seat_key {seat_key!r} in spawn_workers batch")
+            seen_seats.add(seat_key)
+
+            explicit_pid = str(raw.get("project_id") or project_id or "").strip() or None
+            explicit_proj: dict[str, Any] | None = None
+            if explicit_pid is not None:
+                explicit_proj = await db_projects.get_project(explicit_pid)
+                if explicit_proj is None:
+                    raise OpError(ErrorCode.NOT_FOUND, f"project {explicit_pid!r} not found")
+
+            seat_base_dir: str | None = (
+                str(raw.get("work_dir") or "").strip()
+                or (work_dir.strip() if work_dir else "")
+                or (str(explicit_proj.get("work_dir") or "").strip() if explicit_proj else "")
+                or str(session_row.get("primary_work_dir") or "").strip()
+                or None
+            )
+            if seat_base_dir is None and root_project_id:
+                root_proj = await db_projects.get_project(root_project_id)
+                if root_proj and root_proj.get("work_dir"):
+                    seat_base_dir = str(root_proj["work_dir"])
+
+            if seat_base_dir is not None and not await asyncio.to_thread(_is_existing_dir, seat_base_dir):
+                raise OpError(ErrorCode.INVALID_PATH, f"workers[{idx}].work_dir does not exist: {seat_base_dir}")
+
+            eff_project_id = explicit_pid
+            if eff_project_id is None and seat_base_dir is not None:
+                eff_project_id = await db_bot_sessions.match_project_for_work_dir(seat_base_dir)
+            if eff_project_id is None:
+                eff_project_id = root_project_id
+
+            if eff_project_id is not None and not root_project_id:
+                populated = await db_bot_sessions.maybe_populate_session_project(
+                    manager_id,
+                    session_key,
+                    seat_base_dir,
+                    project_id=eff_project_id,
+                )
+                if populated:
+                    root_project_id = eff_project_id
+
+            dispatch_id = f"lw-{uuid.uuid4().hex[:12]}"
+            chat_session_id = db_chat.worker_chat_thread(dispatch_id)
+            owned_paths = [_normalize_owned_path(p) for p in (raw.get("owned_paths") or ()) if str(p).strip()]
+            desired_mode = str(raw.get("worktree_mode") or "shared").strip().lower()
+            if desired_mode not in ("shared", "worktree"):
+                raise OpError(ErrorCode.INVALID, f"workers[{idx}].worktree_mode must be 'shared' or 'worktree'")
+
+            workspace_id: str | None = None
+            if seat_base_dir is None:
+                sandbox_dir = await asyncio.to_thread(
+                    _ensure_dir, self._safe_direct_chat_path(dispatch_id, "sandbox")
+                )
+                effective_work_dir = str(sandbox_dir)
+                worktree_mode = "shared"
+            else:
+                is_git = await asyncio.to_thread(_is_git_repo, seat_base_dir)
+                if desired_mode == "worktree" and is_git:
+                    wt_dir = self._safe_direct_chat_path(dispatch_id, "worktree")
+                    branch = f"looper/session-{_safe_slug(seat_key)}-{dispatch_id}"
+                    await asyncio.to_thread(_git_add_worktree, seat_base_dir, wt_dir, branch)
+                    effective_work_dir = str(wt_dir)
+                    workspace_id = seat_base_dir
+                    worktree_mode = "worktree"
+                else:
+                    effective_work_dir = seat_base_dir
+                    worktree_mode = "shared"
+
+            role_charter = str(raw.get("role_charter") or "").strip()
+            eff_title = str(raw.get("title") or raw_name or seat_key).strip()
+            eff_profile = str(raw["profile_id"]).strip() if raw.get("profile_id") else None
+            proj_knowledge = await self._load_project_knowledge(eff_project_id, effective_work_dir)
+            sig = compute_prompt_signature(
+                role_kind=role_kind,
+                role_key=role_key,
+                role_charter=role_charter,
+                owned_paths=owned_paths,
+                worktree_mode=worktree_mode,
+                mcp_tool_names=(),
+                knowledge_sha256=proj_knowledge.sha256,
+            )
+            prompt_file = await asyncio.to_thread(
+                self._write_frozen_prompt,
+                task_id=legacy_task_id,
+                seat_key=seat_key,
+                role_kind=role_kind,
+                role_key=role_key,
+                role_charter=role_charter,
+                owned_paths=owned_paths,
+                worktree_mode=worktree_mode,
+                overwrite=True,
+                dispatch_id=dispatch_id,
+                knowledge_section=proj_knowledge.prompt_section,
+                direct_chat=True,
+            )
+            session = await self._build_session(
+                WorkerSessionSpec(
+                    dispatch_id=dispatch_id,
+                    task_id=legacy_task_id,
+                    seat_key=seat_key,
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    work_dir=effective_work_dir,
+                    prompt_file=prompt_file,
+                    prompt_signature=sig,
+                    profile_id=eff_profile,
+                    project_id=eff_project_id,
+                    resume_session_id=None,
+                    mcp_token=None,
+                    knowledge=proj_knowledge,
+                )
+            )
+            row = await db_live_workers.upsert_session_dispatch({
+                "id": dispatch_id,
+                "task_id": legacy_task_id,
+                "manager_id": manager_id,
+                "coordinator_session_key": session_key,
+                "seat_key": seat_key,
+                "role_kind": role_kind,
+                "role_key": role_key,
+                "role_charter": role_charter,
+                "title": eff_title,
+                "spec": spec_text,
+                "profile_id": eff_profile,
+                "worktree_mode": worktree_mode,
+                "work_dir": effective_work_dir,
+                "workspace_id": workspace_id,
+                "owned_paths": owned_paths,
+                "state": "working",
+                "keep_open": bool(raw.get("keep_open", False)),
+                "transport_mode": session.transport_mode,
+                "prompt_signature": sig,
+                "provider_session_id": None,
+                "runtime_type": session.runtime_type,
+                "review_mode": str(raw.get("review_mode") or "on_demand"),
+                "project_id": eff_project_id,
+                "chat_session_id": chat_session_id,
+                "knowledge_sha256": proj_knowledge.sha256,
+                "parent_dispatch_id": raw_parent,
+                "tree_depth": tree_depth,
+            })
+            initial_seq = await self._safe_max_event_seq(dispatch_id)
+            new_handle = _LiveHandle(
+                dispatch_id=dispatch_id,
+                task_id=legacy_task_id,
+                manager_id=manager_id,
+                seat_key=seat_key,
+                role_kind=role_kind,
+                role_key=role_key,
+                session=session,
+                prompt_signature=sig,
+                run_id=f"live-{dispatch_id}",
+                work_dir=effective_work_dir,
+                dispatch_kind="session",
+                project_id=eff_project_id,
+                chat_session_id=chat_session_id,
+                knowledge_sha256=proj_knowledge.sha256,
+                base_repo_dir=workspace_id,
+                worktree_mode=worktree_mode,
+                role_charter=role_charter,
+                owned_paths=list(owned_paths),
+                keep_open=bool(raw.get("keep_open", False)),
+                state="working",
+                last_idle_at=self._clock(),
+                event_seq=initial_seq,
+                persist_event_cb=self._schedule_persist_event,
+                launch_settings=getattr(session, "_looper_launch_settings", None),
+                launch=getattr(session, "_looper_launch", None),
+            )
+            new_handle.append_event(
+                "turn_start",
+                spec_text[:500],
+                {"session_key": session_key, "tree_depth": tree_depth, "parent_dispatch_id": raw_parent},
+                actor="coordinator",
+            )
+            self._handles[dispatch_id] = new_handle
+            self._publish_state(row, reused=False)
+            async with new_handle.lock:
+                self._launch_turn_locked(new_handle, spec_text)
+            started.append(serialize_worker(row, reused=False, live_handle=new_handle))
+
+        return {
+            "bot_id": manager_id,
+            "session_key": session_key,
+            "workers": started,
+        }
+
+    async def _resume_session_dispatch(
+        self,
+        row: Mapping[str, Any],
+        *,
+        prompt_text: str,
+        chat_sink: Any = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Cold-resume a released/stopped ``dispatch_kind='session'`` worker dispatch."""
+        dispatch_id = str(row["id"])
+        thread_id = db_chat.worker_chat_thread(dispatch_id)
+        manager_id = str(row["manager_id"])
+        session_key = str(row.get("coordinator_session_key") or "")
+        seat_key = str(row["seat_key"])
+        role_kind = str(row.get("role_kind") or "work")
+        role_key = str(row.get("role_key") or "worker")
+        role_charter = str(row.get("role_charter") or "")
+        owned_paths = list(row.get("owned_paths") or ())
+        eff_project_id = str(row["project_id"]) if row.get("project_id") else None
+        legacy_task_id = str(row["task_id"]) if row.get("task_id") else None
+        workspace_id = str(row["workspace_id"]) if row.get("workspace_id") else None
+        worktree_mode = str(row.get("worktree_mode") or "shared")
+
+        effective_work_dir = str(row.get("work_dir") or "")
+        if not effective_work_dir or not await asyncio.to_thread(_is_existing_dir, effective_work_dir):
+            if workspace_id and await asyncio.to_thread(_is_existing_dir, workspace_id):
+                effective_work_dir = workspace_id
+                worktree_mode = "shared"
+            else:
+                sandbox_dir = await asyncio.to_thread(
+                    _ensure_dir, self._safe_direct_chat_path(dispatch_id, "sandbox")
+                )
+                effective_work_dir = str(sandbox_dir)
+                worktree_mode = "shared"
+
+        async with self._dispatch_lock(dispatch_id):
+            live = self._handles.get(dispatch_id)
+            if live is not None:
+                delivered = await self._deliver_to_live_handle(
+                    live,
+                    did=dispatch_id,
+                    thread_id=thread_id,
+                    task_id=legacy_task_id,
+                    seat_key=seat_key,
+                    prompt=prompt_text,
+                    eff_delivery="queue",
+                    chat_sink=chat_sink,
+                    before_launch=before_launch,
+                )
+                if delivered is not None:
+                    return delivered
+
+            proj_knowledge = await self._load_project_knowledge(eff_project_id, effective_work_dir)
+            knowledge_sha256 = (
+                str(row["knowledge_sha256"]) if row.get("knowledge_sha256") is not None else proj_knowledge.sha256
+            )
+            sig = compute_prompt_signature(
+                role_kind=role_kind,
+                role_key=role_key,
+                role_charter=role_charter,
+                owned_paths=owned_paths,
+                worktree_mode=worktree_mode,
+                mcp_tool_names=(),
+                knowledge_sha256=knowledge_sha256,
+            )
+            resume_sid = (
+                str(row["provider_session_id"])
+                if (
+                    row.get("provider_session_id")
+                    and (not row.get("prompt_signature") or row.get("prompt_signature") == sig)
+                )
+                else None
+            )
+            prompt_file = await asyncio.to_thread(
+                self._write_frozen_prompt,
+                task_id=legacy_task_id,
+                seat_key=seat_key,
+                role_kind=role_kind,
+                role_key=role_key,
+                role_charter=role_charter,
+                owned_paths=owned_paths,
+                worktree_mode=worktree_mode,
+                overwrite=not bool(resume_sid),
+                dispatch_id=dispatch_id,
+                knowledge_section=proj_knowledge.prompt_section,
+                direct_chat=True,
+            )
+            session = await self._build_session(
+                WorkerSessionSpec(
+                    dispatch_id=dispatch_id,
+                    task_id=legacy_task_id,
+                    seat_key=seat_key,
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    work_dir=effective_work_dir,
+                    prompt_file=prompt_file,
+                    prompt_signature=sig,
+                    profile_id=row.get("profile_id"),
+                    project_id=eff_project_id,
+                    resume_session_id=resume_sid,
+                    mcp_token=None,
+                    knowledge=proj_knowledge,
+                )
+            )
+            updated = await db_live_workers.upsert_session_dispatch({
+                **dict(row),
+                "work_dir": effective_work_dir,
+                "worktree_mode": worktree_mode,
+                "state": "working",
+                "transport_mode": session.transport_mode,
+                "prompt_signature": sig,
+                "provider_session_id": resume_sid,
+                "runtime_type": session.runtime_type,
+                "idle_expires_at": None,
+                "ended_at": None,
+                "chat_session_id": thread_id,
+                "knowledge_sha256": knowledge_sha256,
+            })
+            initial_seq = await self._safe_max_event_seq(dispatch_id)
+            new_handle = _LiveHandle(
+                dispatch_id=dispatch_id,
+                task_id=legacy_task_id,
+                manager_id=manager_id,
+                seat_key=seat_key,
+                role_kind=role_kind,
+                role_key=role_key,
+                session=session,
+                prompt_signature=sig,
+                run_id=f"live-{dispatch_id}",
+                work_dir=effective_work_dir,
+                dispatch_kind="session",
+                project_id=eff_project_id,
+                chat_session_id=thread_id,
+                knowledge_sha256=knowledge_sha256,
+                base_repo_dir=workspace_id,
+                worktree_mode=worktree_mode,
+                role_charter=role_charter,
+                owned_paths=list(owned_paths),
+                keep_open=bool(row.get("keep_open", False)),
+                state="working",
+                last_idle_at=self._clock(),
+                event_seq=initial_seq,
+                persist_event_cb=self._schedule_persist_event,
+                launch_settings=getattr(session, "_looper_launch_settings", None),
+                launch=getattr(session, "_looper_launch", None),
+            )
+            if before_launch is not None:
+                await before_launch(thread_id)
+            if chat_sink is not None:
+                if hasattr(chat_sink, "set_session_id"):
+                    chat_sink.set_session_id(thread_id)
+                new_handle.chat_sinks.append(chat_sink)
+            new_handle.append_event(
+                "turn_start",
+                prompt_text[:500],
+                {"session_key": session_key, "reused": bool(resume_sid), "source": "operator_chat"},
+                actor="operator",
+            )
+            self._handles[dispatch_id] = new_handle
+            self._publish_state(updated, reused=bool(resume_sid))
+            async with new_handle.lock:
+                self._launch_turn_locked(new_handle, prompt_text)
+            return {"dispatch_id": dispatch_id, "session_id": thread_id, "delivery_mode": "resumed"}
+
+    async def stop_session_tree(
+        self,
+        *,
+        bot_id: str,
+        session_key: str,
+        legacy_task_id: str | None = None,
+        parent_dispatch_id: str | None = None,
+        cleanup_worktrees: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Bottom-up cascade stop for all worker dispatches under a Bot Session (or a sub-tree root)."""
+        if parent_dispatch_id is not None:
+            descendants = await db_bot_sessions.list_descendant_dispatches(
+                parent_dispatch_id=parent_dispatch_id, active_only=False
+            )
+            root_row = await db_live_workers.get_dispatch(parent_dispatch_id)
+            targets = [*descendants, *([root_row] if root_row is not None else [])]
+        else:
+            seen: dict[str, dict[str, Any]] = {}
+            by_session = await db_live_workers.list_dispatches(
+                manager_id=bot_id,
+                coordinator_session_key=session_key,
+            )
+            for row in by_session:
+                seen[str(row["id"])] = row
+            if legacy_task_id:
+                by_task = await db_live_workers.list_dispatches(task_id=legacy_task_id)
+                for row in by_task:
+                    seen[str(row["id"])] = row
+            targets = sorted(
+                seen.values(),
+                key=lambda r: (int(r.get("tree_depth") or 1), str(r.get("created_at") or "")),
+                reverse=True,
+            )
+
+        stopped: list[dict[str, Any]] = []
+        for row in targets:
+            did = str(row["id"])
+            seat = str(row.get("seat_key") or "")
+            depth = int(row.get("tree_depth") or 1)
+            is_active = did in self._handles or row.get("state") in ("starting", "working", "idle", "stopping")
+            if is_active:
+                updated = await self._release_handle(did, persist=True, cleanup_worktree=cleanup_worktrees)
+                stopped.append({
+                    "dispatch_id": did,
+                    "seat_key": seat,
+                    "tree_depth": depth,
+                    "state": str((updated or {}).get("state") or "released"),
+                })
+            elif cleanup_worktrees and row.get("worktree_mode") == "worktree":
+                await self._cleanup_dispatch_worktree(row)
+        return stopped

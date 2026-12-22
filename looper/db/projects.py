@@ -47,10 +47,13 @@ def _execution(execution: Mapping[str, Any] | None) -> dict[str, Any]:
 
 _WITH_COUNTS = """
     SELECT p.*,
+           dm.name AS default_manager_name,
            count(t.id) AS task_count,
            count(t.id) FILTER (WHERE t.status = ANY($1::text[])) AS active_count,
            (SELECT count(*) FROM schedules s WHERE s.project_id = p.id AND $2::text IS NULL) AS schedule_count
-    FROM projects p LEFT JOIN tasks t ON t.project_id = p.id AND ($2::text IS NULL OR t.manager_id = $2)
+    FROM projects p
+    LEFT JOIN managers dm ON dm.id = p.default_manager_id AND dm.deleted_at IS NULL
+    LEFT JOIN tasks t ON t.project_id = p.id AND ($2::text IS NULL OR t.manager_id = $2)
 """
 
 
@@ -60,7 +63,7 @@ async def list_projects(*, manager_id: str | None = None, project_ids: Sequence[
     case; with ``manager_id``, the counts are of that Manager's tasks and its schedules are 0."""
     pool = pool or get_pool()
     rows = await pool.fetch(_WITH_COUNTS + "WHERE ($3::text[] IS NULL OR p.id = ANY($3)) "
-                            "GROUP BY p.id ORDER BY lower(p.name)", list(ACTIVE_STATUSES), manager_id, project_ids)
+                            "GROUP BY p.id, dm.name ORDER BY lower(p.name)", list(ACTIVE_STATUSES), manager_id, project_ids)
     return [dict(r) for r in rows]
 
 
@@ -69,7 +72,7 @@ async def get_project(project_id: str, *, manager_id: str | None = None,
     """One project with its ``task_count``, ``active_count`` and ``schedule_count`` (``list_projects``'s
     ``manager_id``)."""
     pool = pool or get_pool()
-    row = await pool.fetchrow(_WITH_COUNTS + "WHERE p.id = $3 GROUP BY p.id", list(ACTIVE_STATUSES), manager_id,
+    row = await pool.fetchrow(_WITH_COUNTS + "WHERE p.id = $3 GROUP BY p.id, dm.name", list(ACTIVE_STATUSES), manager_id,
                               project_id)
     return dict(row) if row else None
 
@@ -126,6 +129,7 @@ async def create_project(
     work_dir: str = "",
     background: str = "",
     default_workflow: str | None = None,
+    default_manager_id: str | None = None,
     knowledge_dir: str | None = None,
     execution: Mapping[str, Any] | None = None,
     project_id: str | None = None,
@@ -133,9 +137,10 @@ async def create_project(
 ) -> dict[str, Any]:
     pool = pool or get_pool()
     settings = _execution(execution)
-    columns = ["id", "name", "description", "work_dir", "background", "default_workflow", "knowledge_dir", *settings]
+    columns = ["id", "name", "description", "work_dir", "background", "default_workflow", "default_manager_id",
+               "knowledge_dir", *settings]
     values = [project_id or f"proj-{uuid.uuid4().hex[:12]}", name, description, work_dir, background,
-              default_workflow, knowledge_dir, *settings.values()]
+              default_workflow, default_manager_id, knowledge_dir, *settings.values()]
     row = await pool.fetchrow(
         f"INSERT INTO projects ({', '.join(columns)}) "
         f"VALUES ({', '.join(f'${i}' for i in range(1, len(values) + 1))}) RETURNING *",
@@ -163,17 +168,20 @@ async def update_project(
     work_dir: str | None = None,
     background: str | None = None,
     default_workflow: str | None | EllipsisType = ...,
+    default_manager_id: str | None | EllipsisType = ...,
     knowledge_dir: str | None | EllipsisType = ...,
     execution: Mapping[str, Any] | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> bool:
     """Set the fields given (not ``None``) and every execution column in ``execution`` (``None`` there
-    goes back to inheriting); False when there is no such project. An omitted default_workflow keeps
-    its value; None clears it."""
+    goes back to inheriting); False when there is no such project. An omitted default_workflow or
+    default_manager_id keeps its value; None clears it."""
     pool = pool or get_pool()
     settings = _execution(execution)
     if default_workflow is not ...:
         settings["default_workflow"] = default_workflow
+    if default_manager_id is not ...:
+        settings["default_manager_id"] = default_manager_id
     if knowledge_dir is not ...:
         settings["knowledge_dir"] = knowledge_dir
     assignments = "".join(f"{column} = ${i}, " for i, column in enumerate(settings, start=6))

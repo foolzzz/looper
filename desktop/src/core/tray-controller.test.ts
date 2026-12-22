@@ -412,4 +412,84 @@ describe("tray-controller", () => {
     expect(zhRunning?.submenu?.[0].label).toContain("⚠ 2 质询");
     expect(zhRunning?.submenu?.[1].label).toContain("⚠ 协作告警");
   });
+
+  it("renders live worker micro-status lines with Open Workspace and Popout Window actions in zh and en", () => {
+    const activeWorkers = [
+      {
+        dispatchId: "lw-10",
+        taskId: "task-9",
+        managerId: "manager",
+        botName: "DevBot",
+        seatKey: "backend",
+        state: "working",
+        currentActivity: "pytest tests/test_fleet.py",
+        currentActivityKind: "tool",
+        currentActivityStartedAt: "2026-12-22T00:00:00Z",
+      },
+    ];
+    const nowMs = Date.parse("2026-12-22T00:00:14Z");
+
+    const zh = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      activeWorkers,
+      nowMs,
+      locale: "zh",
+    });
+
+    const zhWorker = zh.items.find((i) => i.label?.startsWith("⚡ DevBot › backend:"));
+    expect(zhWorker?.label).toBe("⚡ DevBot › backend: pytest tests/test_fleet.py (14s)");
+    expect(zhWorker?.submenu).toEqual([
+      {
+        label: "打开工作区",
+        action: { type: "open-workbench", hash: "#work/task/task-9/agent/live-lw-10" },
+      },
+      {
+        label: "独立窗口",
+        action: {
+          type: "open-popout",
+          hash: "#work/task/task-9/agent/live-lw-10",
+          title: "DevBot › backend",
+        },
+      },
+    ]);
+
+    const en = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      activeWorkers,
+      nowMs,
+      locale: "en",
+    });
+
+    const enWorker = en.items.find((i) => i.label?.startsWith("⚡ DevBot › backend:"));
+    expect(enWorker?.submenu?.[0]).toEqual({
+      label: "Open Workspace",
+      action: { type: "open-workbench", hash: "#work/task/task-9/agent/live-lw-10" },
+    });
+    expect(enWorker?.submenu?.[1]).toEqual({
+      label: "Open Popout Window",
+      action: {
+        type: "open-popout",
+        hash: "#work/task/task-9/agent/live-lw-10",
+        title: "DevBot › backend",
+      },
+    });
+  });
 });

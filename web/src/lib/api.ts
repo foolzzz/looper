@@ -519,6 +519,9 @@ export interface AcceptanceChecksSettings { acceptance_checks: AcceptanceChecksM
 export interface Project extends ProjectExecution {
   /** Operator-selected directory relative to the knowledge vault; unset keeps current storage. */
   knowledge_dir?: string | null;
+  /** Default dispatch Manager/Bot id for tasks in this project; unset/null falls back to default secretary ("manager"). */
+  default_manager_id?: string | null;
+  default_manager_name?: string | null;
   /** Omitted while off; permission is changed only through acceptance_checks operations. */
   acceptance_checks?: "local" | "network";
   project_id: string;
@@ -1444,6 +1447,8 @@ export interface NewProjectFields extends Partial<ProjectExecution> {
   work_dir?: string;
   /** At most BACKGROUND_MAX_CHARS characters; omit or "" for none. */
   background?: string;
+  /** Default dispatch Manager/Bot id; omit or null for default secretary ("manager"). */
+  default_manager_id?: string | null;
 }
 
 /** A new task names exactly one project: an existing one or one created with it. */
@@ -1700,6 +1705,7 @@ export async function createProject(fields: NewProjectFields): Promise<Project> 
 /** The project fields an update can change; an execution setting set to null inherits again. */
 export type ProjectUpdate = Partial<Omit<NewProjectFields, "name">> & { name?: string } & {
   knowledge_dir?: string | null;
+  default_manager_id?: string | null;
 } & {
   [K in keyof ProjectExecution]?: ProjectExecution[K] | string;
 };
@@ -2086,10 +2092,10 @@ export interface ScheduleFields {
   notify_target?: ScheduleNotifyTarget | null;
 }
 
-/** Ownership is chosen only when a schedule is created. */
+/** Ownership defaults to the default Manager when omitted. */
 export type ScheduleCreate = ScheduleFields & { kind?: ScheduleKind; manager_id?: string; subscription?: SubscriptionFields };
-/** Any mutable schedule field, plus turning it on or off. */
-export type ScheduleUpdate = Partial<ScheduleFields> & { enabled?: boolean; subscription?: SubscriptionFields };
+/** Any mutable schedule field, plus owner and turning it on or off. */
+export type ScheduleUpdate = Partial<ScheduleFields> & { enabled?: boolean; manager_id?: string; subscription?: SubscriptionFields };
 
 /** One of the scheduler's system settings and where its value comes from. */
 export interface SchedulerSetting {

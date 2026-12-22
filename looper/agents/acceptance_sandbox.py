@@ -135,7 +135,7 @@ async def _run_probe(argv: tuple[str, ...], work_dir: Path,
             process = await proc_tree.spawn(
                 *argv, cwd=work_dir, env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            tree = proc_tree.track(process, label="acceptance sandbox preflight")
+            tree = await asyncio.to_thread(proc_tree.track, process, label="acceptance sandbox preflight")
             assert process.stdout is not None
             # Fixed probes print less than 256 bytes. Bound even a broken launcher.
             output = await process.stdout.read(4097)

@@ -59,7 +59,7 @@ MODEL_MAP = {
 }
 
 HOME_LAYOUT_ID = "dsh-home/v1"
-SUPPORTED_VERSION = "0.2.2-rc.5"
+SUPPORTED_VERSION = "0.3.0-rc.4"
 READ_ONLY_DENIAL = "Error: LOOPER_READ_ONLY: tool is not allowed in a read-only run"
 _PROBE_TIMEOUT_SEC = 10.0
 _PACKAGE = "@deepseek-ai/dsh"
@@ -67,7 +67,8 @@ _PACKAGE = "@deepseek-ai/dsh"
 # Every model-facing tool package of the headless composition, then the services and out-of-band model calls behind
 # them (compaction, titles, goals, subagents, web). The model cannot reach what no plugin registers.
 NO_TOOLS_DISABLED = (
-    "tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-jobs", "tool-fs", "tool-fs-search", "tool-skill", "tool-working-directory",
+    "tool-bash", "tool-pwsh", "bash-sandbox", "pwsh-sandbox", "tool-jobs", "tool-fs", "tool-fs-search", "tool-skill",
+    "working-directory-context", "upstream-skills", "cli-account", "agent-preset-registry", "permission",
     "tool-agent-team", "tool-subagent", "tool-subagent-fork", "tool-subagent-control", "tool-workflow",
     "tool-todo", "tool-goal", "tool-web", "mcp-resources", "plan-mode",
     "skill", "skill-filesystem", "subagent", "agent-team", "subagent-spawn-in-process", "subagent-fork-in-process",
@@ -654,6 +655,14 @@ class DshRuntime(RuntimeAdapter):
             return f"Running: {str(tool_input.get('command') or '')[:80]}"
         if tool_name in ("read", "write", "edit", "glob", "grep"):
             return f"{tool_name}: {str(tool_input.get('path') or tool_input.get('pattern') or '')[:80]}"
+        if tool_name == "apply_patch":
+            patch_input = str(tool_input.get("input") or "")
+            target = str(tool_input.get("path") or "") or next(
+                (line.split(":", 1)[1].strip() for line in patch_input.splitlines()
+                 if line.startswith(("*** Update File:", "*** Add File:", "*** Delete File:"))),
+                "",
+            )
+            return f"apply_patch: {target[:80]}" if target else "Tool: apply_patch"
         return f"Tool: {tool_name}"
 
     def permission_denials(self, result_event: dict[str, Any] | None) -> list[dict[str, str]]:
@@ -1239,7 +1248,7 @@ const {apply} = await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-ski
 let provider;
 const ctx = {skills: {registerProvider(make) {
   provider = make({signal: new AbortController().signal, invalidate() {}});
-}}, get() {}, on() {}, effect() {}, logger: {warn() {}}};
+}}, get() {}, on() {}, effect() {}, inject() {}, logger: {warn() {}}};
 apply(ctx, {includeDefaultRoots: false, customSkillDirs: JSON.parse(process.argv[2]), watch: false});
 try {console.log(JSON.stringify(await provider.list({})));} finally {await provider.dispose();}
 '''

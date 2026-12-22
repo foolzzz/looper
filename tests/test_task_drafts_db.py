@@ -498,7 +498,16 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "specialists.memory.approve_draft", "specialists.memory.rollback", "specialists.memory.update",
         "specialists.promote_from_dispatch", "specialists.update",
         # Operator-only cross-task search and workspace hygiene; no Manager tool.
-        "tasks.search", "workspaces.cleanup_preview", "workspaces.cleanup_run"}
+        "tasks.search", "workspaces.cleanup_preview", "workspaces.cleanup_run",
+        # Session-first Bot sessions, recursive Worker session trees & Project cross-Bot work summary; no Manager tool.
+        "sessions.list", "sessions.get", "sessions.create", "sessions.update",
+        "sessions.tree", "sessions.send", "sessions.archive", "sessions.restore",
+        "sessions.spawn_workers", "projects.work_summary",
+        # Session-level routing events, Route Capsule reroute/recall, proposal confirmation & Bot ownership transfer.
+        "session_routing.events_list", "session_routing.reroute", "session_routing.recall",
+        "session_routing.reassign_bot", "session_routing.confirm_proposal",
+        # Real-time Multi-Agent Fleet Pulse snapshot for Web IDE & Mac App; operator-only, no Manager tool.
+        "fleet.pulse"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

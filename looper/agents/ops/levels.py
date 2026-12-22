@@ -110,6 +110,8 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_attention_ack": INSIDE, "looper_attention_undo": INSIDE,
     "looper_attention_list": INSIDE,  # reads Looper's own needs-you summary; no text other people wrote
     "looper_delegate": INSIDE,  # typed peer Digital Employee handoff inside Looper
+    "looper_route_session": INSIDE,  # session-level Bot routing & bounded handoff inside Looper
+    "looper_session_consult": INSIDE,  # cross-Bot consult request inside Looper
     # Duplex live worker coordination and completion stay inside Looper.
     "looper_worker_start": INSIDE, "looper_worker_send": INSIDE, "looper_worker_list": INSIDE,
     "looper_worker_read": INSIDE, "looper_worker_stop": INSIDE, "looper_task_finish": INSIDE,
