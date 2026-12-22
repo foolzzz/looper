@@ -470,7 +470,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "cross_manager_handoff", "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
     "restricted_profile", "outbound_review", "llmrec_attach",
-    "shell_sandbox", "build_user_message", "session_budget",
+    "shell_sandbox", "system_prompt_file", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate",
 )
@@ -2915,7 +2915,10 @@ class ManagerAgent:
                 system_prompt = await token.step("shell_sandbox", asyncio.to_thread(
                     manager_shell_sandbox.with_instructions, system_prompt, self._session_work_dir()))
             try:
-                prompt_file = system_prompt.write_file(self._session_root())
+                prompt_file = await token.step(
+                    "system_prompt_file",
+                    asyncio.to_thread(system_prompt.write_file, self._session_root()),
+                )
             except OSError as exc:
                 raise RuntimeError(f"无法写入 system prompt 文件：{exc}") from None
             # The command carries the model, the effort and the library's directories; the file is named by

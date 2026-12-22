@@ -1071,3 +1071,41 @@ def test_a_queued_stopped_message_replies_when_its_save_never_finishes(
             await bus.shutdown()
 
     asyncio.run(run())
+
+
+def test_prepare_turn_offloads_system_prompt_write_file_and_preserves_oserror(
+    tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from looper.agents.system_prompt import SystemPrompt
+
+    async def run() -> None:
+        loop_thread = threading.get_ident()
+        seen_threads: list[int] = []
+        original_write = SystemPrompt.write_file
+
+        def tracking_write(self: SystemPrompt, runtime_root: Path) -> Path:
+            seen_threads.append(threading.get_ident())
+            return original_write(self, runtime_root)
+
+        monkeypatch.setattr(SystemPrompt, "write_file", tracking_write)
+        session = _Session(hold=False)
+        manager, bus, queue = _manager(tmp_path, session)
+        try:
+            await asyncio.wait_for(manager._handle(_web("你好")), 5)
+            assert seen_threads and all(tid != loop_thread for tid in seen_threads)
+            (reply,) = _replies(queue)
+            assert reply["outcome"] == "answered"
+
+            def failing_write(self: SystemPrompt, runtime_root: Path) -> Path:
+                raise OSError("disk full")
+
+            monkeypatch.setattr(SystemPrompt, "write_file", failing_write)
+            await asyncio.wait_for(manager._handle(_web("再问一次", 1)), 5)
+            (err_reply,) = _replies(queue)
+            assert err_reply["outcome"] == "failed"
+            assert "无法写入 system prompt 文件：disk full" in (err_reply.get("error") or err_reply.get("text") or "")
+        finally:
+            await bus.shutdown()
+
+    asyncio.run(run())
