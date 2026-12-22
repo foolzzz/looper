@@ -97,6 +97,40 @@ describe("project deletion", () => {
     }));
   });
 
+  it("shows disabled/unavailable status warnings and normalizes 'manager' without duplicate option", async () => {
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+      { id: "manager-disabled", name: "Paused", enabled: false } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm project={project({ default_manager_id: "manager-disabled" })} onDeleted={() => {}} />,
+    ));
+    let select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.value).toBe("manager-disabled");
+    expect(select.options[1]?.textContent).toContain("Paused (manager-disabled) (disabled)");
+    expect(container.textContent).toContain("configured Bot is disabled");
+
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm key="deleted" project={project({ default_manager_id: "manager-gone", default_manager_name: "Old Bot" })} onDeleted={() => {}} />,
+    ));
+    select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.options[1]?.textContent).toBe("Old Bot (unavailable)");
+    expect(container.textContent).toContain("unavailable or deleted");
+
+    vi.mocked(fetchManagers).mockResolvedValueOnce([
+      { id: "manager", name: "Secretary", enabled: true } as ManagerInfo,
+    ]);
+    await act(async () => root.render(
+      <ProjectSettingsForm key="explicit-manager" project={project({ default_manager_id: "manager" })} onDeleted={() => {}} />,
+    ));
+    select = container.querySelector<HTMLSelectElement>('select[id$="-default-manager"]')!;
+    expect(select.value).toBe("");
+    expect([...select.options].map((o) => o.value)).toEqual([""]);
+  });
+
   it("requires local confirmation before an authenticated operator can delete, and cancels without deleting", async () => {
     const fetcher = vi.fn().mockResolvedValue(Response.json({ status: "ok", result: { deleted: "project-example" } }));
     vi.stubGlobal("fetch", fetcher);

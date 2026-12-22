@@ -38,7 +38,7 @@ from ..message import is_lark, parse_channel_id
 from ..project_execution import format_usd
 from ..schedule_templates import MissingDirectory, effective_schedule, merge_selection
 from ..tiers.journal import clip
-from . import Call, ErrorCode, OpError, Risk, Tool
+from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool
 from .config import _PROJECT, _required, answered, project_named
 
 # How many of a schedule's latest runs looper_schedules get shows (the routine skips left out, as on its page).
@@ -195,6 +195,21 @@ async def _authorize(call: Call) -> None:
     if action not in ("list", "create", "get") and (
             await _schedule(arguments, call))["kind"] == schedules.Kind.SUBSCRIPTION.value:
         raise OpError(ErrorCode.FORBIDDEN, SUBSCRIPTION_REFUSAL)
+    restricted = (
+        call.turn.channel != API_CHANNEL
+        and (call.scoped or call.scope.tasks.project_ids is not None
+             or call.scope.tool_scope is ManagerTools.TASKS)
+    )
+    if restricted and action in ("create", "update"):
+        fields = arguments.get("fields") or {}
+        if "manager_id" in fields and (
+            not isinstance(fields["manager_id"], str) or fields["manager_id"].strip() != call.manager_id
+        ):
+            raise OpError(
+                ErrorCode.FORBIDDEN,
+                "this Manager cannot assign or transfer schedules to another Manager; "
+                "use the general Manager or the dashboard",
+            )
     if call.scope.tool_scope is not ManagerTools.TASKS:
         return
     arguments, action = call.arguments, call.arguments["action"]
@@ -210,9 +225,6 @@ async def _authorize(call: Call) -> None:
                                                "general Manager or the dashboard to change or run them")
     if action in ("create", "update"):
         fields = arguments.get("fields") or {}
-        if "manager_id" in fields and fields["manager_id"] != call.manager_id:
-            raise OpError(ErrorCode.FORBIDDEN, "this Manager cannot assign or transfer schedules to another Manager; "
-                                               "use the general Manager or the dashboard")
         if fields.get("kind") == schedules.Kind.COMMAND.value or any(
                 key in fields for key in ("command", "env", "env_file", "gate_command", "gate_timeout_seconds")):
             raise OpError(ErrorCode.FORBIDDEN, "this Manager manages agent schedules only; use the general "
@@ -337,7 +349,9 @@ async def _create(call: Call) -> dict[str, Any]:
     _required(arguments, "create", "project")
     project = await project_named(arguments["project"])
     data = _fields(arguments, "create")
-    if call.scoped or call.scope.tool_scope is ManagerTools.TASKS:
+    if (call.turn.channel != API_CHANNEL
+            and (call.scoped or call.scope.tasks.project_ids is not None
+                 or call.scope.tool_scope is ManagerTools.TASKS)):
         data["manager_id"] = call.manager_id
     else:
         data["manager_id"] = data.get("manager_id") or call.manager_id

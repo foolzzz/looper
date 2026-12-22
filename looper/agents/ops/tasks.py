@@ -387,8 +387,9 @@ async def _resolve_target_manager_id(call: Call, placement: Placement) -> str:
             raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} does not exist or was deleted")
         if not target.get("enabled"):
             raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} is disabled; enable the Manager first")
-        if (placement.project is not None and target.get("task_scope") == "projects"
-                and placement.project["id"] not in (target.get("scope_project_ids") or ())):
+        if (target.get("task_scope") == "projects"
+                and (placement.project is None
+                     or placement.project["id"] not in (target.get("scope_project_ids") or ()))):
             raise OpError(ErrorCode.FORBIDDEN,
                           f"manager_id {target_id!r} is scoped to other projects and cannot handle project "
                           f"{placement.name!r}")
@@ -398,10 +399,12 @@ async def _resolve_target_manager_id(call: Call, placement: Placement) -> str:
             and (default_mid := placement.project.get("default_manager_id"))
             and (call.turn.channel == API_CHANNEL or call.manager_id == "manager")):
         target = await db_managers.get_manager(default_mid, include_deleted=True)
-        if target is not None and target.get("deleted_at") is None and target.get("enabled"):
+        if (target is not None and target.get("deleted_at") is None and target.get("enabled")
+                and (target.get("task_scope") != "projects"
+                     or placement.project["id"] in (target.get("scope_project_ids") or ()))):
             return default_mid
         logger.warning(
-            "project %s default_manager_id=%s is unavailable (deleted or disabled); falling back to %s",
+            "project %s default_manager_id=%s is unavailable (deleted, disabled, or out of scope); falling back to %s",
             placement.project.get("id"), default_mid, call.manager_id,
         )
 

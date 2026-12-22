@@ -1076,7 +1076,7 @@ function TaskScheduleForm({
             ...(onSubscription ? [SUBSCRIPTION_CHOICE] : []),
           ]} />
       )}
-      {!isCommand && (managers?.some((manager) => manager.id !== "manager") || (schedule && schedule.manager_id !== "manager")) ? (
+      {!isCommand && (managers?.some((manager) => manager.id !== "manager") || (schedule && schedule.manager_id !== "manager") || draft.managerId !== "manager") ? (
         <div className="space-y-1">
           <label htmlFor={id("manager")} className={LABEL}>{tx("派发 Bot", "Owner")}</label>
           <select
@@ -1084,6 +1084,7 @@ function TaskScheduleForm({
             className={SELECT}
             value={draft.managerId}
             disabled={!managers || Boolean(managerError)}
+            aria-describedby={id("manager-hint")}
             onChange={(e) => selectOwner(e.target.value)}
           >
             {(managers ?? []).map((manager) => (
@@ -1092,10 +1093,15 @@ function TaskScheduleForm({
               </option>
             ))}
             {draft.managerId && !managers?.some((manager) => manager.id === draft.managerId) && (
-              <option value={draft.managerId}>{schedule?.manager_name || draft.managerId}</option>
+              <option value={draft.managerId}>
+                {schedule?.manager_name
+                  || (draft.managerId === project.default_manager_id ? project.default_manager_name : "")
+                  || draft.managerId}
+                {managers ? tx("（不可用）", " (unavailable)") : ""}
+              </option>
             )}
           </select>
-          <p className="text-xs text-muted-foreground">
+          <p id={id("manager-hint")} className="text-xs text-muted-foreground">
             {tx(
               "每次触发创建的任务将由该 Bot 负责派发与执行。",
               "Tasks created by each firing are dispatched to this Bot.",

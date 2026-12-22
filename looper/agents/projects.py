@@ -350,8 +350,10 @@ async def _validate_knowledge_dir(fields: dict[str, Any]) -> None:
         raise RequestError(HTTP_400, f"invalid knowledge_dir: {exc}") from None
 
 
-async def _validate_default_manager(fields: Mapping[str, Any], *, pool: Any = None) -> dict[str, Any] | None:
-    """Validate that a non-null ``default_manager_id`` names an existing, enabled, non-deleted Manager."""
+async def _validate_default_manager(
+    fields: Mapping[str, Any], *, project_id: str | None = None, pool: Any = None,
+) -> dict[str, Any] | None:
+    """Validate that a non-null ``default_manager_id`` names an existing, enabled, non-deleted, in-scope Manager."""
     manager_id = fields.get("default_manager_id")
     if manager_id is None:
         return None
@@ -363,13 +365,19 @@ async def _validate_default_manager(fields: Mapping[str, Any], *, pool: Any = No
         raise RequestError(HTTP_400, f"default_manager_id {manager_id!r} does not exist or was deleted")
     if not manager.get("enabled"):
         raise RequestError(HTTP_400, f"default_manager_id {manager_id!r} is disabled; enable the Manager first")
+    if (manager.get("task_scope") == "projects"
+            and (project_id is None or project_id not in (manager.get("scope_project_ids") or ()))):
+        raise RequestError(
+            HTTP_400,
+            f"default_manager_id {manager_id!r} is scoped to other projects and cannot be the default for this project",
+        )
     return manager
 
 
 async def create_project(data: dict[str, Any], *, include_knowledge_dir: bool = False) -> dict[str, Any]:
     fields = _project_fields(data, update=False)
     await _validate_knowledge_dir(fields)
-    default_manager = await _validate_default_manager(fields)
+    default_manager = await _validate_default_manager(fields, project_id=None)
     try:
         if projects_root() and not fields.get("work_dir"):
             with project_directories() as created:
@@ -420,7 +428,7 @@ async def update_project(project_id: str, data: dict[str, Any], *, manager_id: s
                          include_knowledge_dir: bool = False) -> dict[str, Any]:
     fields = _project_fields(data, update=True)
     await _validate_knowledge_dir(fields)
-    await _validate_default_manager(fields)
+    await _validate_default_manager(fields, project_id=project_id)
     if not fields:
         raise RequestError(
             HTTP_400, "give at least one of " + ", ".join(("name", "description", "work_dir", "background",
@@ -690,7 +698,7 @@ async def create_task_core(
         if not isinstance(new_project, dict):
             raise RequestError(HTTP_400, "project must be an object with a name")
         new_fields = _project_fields(new_project, update=False)
-        await _validate_default_manager(new_fields, pool=conn)
+        await _validate_default_manager(new_fields, project_id=None, pool=conn)
 
     workflow = data.get("workflow") if workflow is None else workflow
     if workflow is not None and (not isinstance(workflow, str) or not workflow.strip()):

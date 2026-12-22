@@ -16,8 +16,9 @@ from looper.agents import api_v1, projects as project_ops, schedules as schedule
 from looper.agents.managers_api import ManagerTools
 from looper.agents.message import AgentAddress, MessageType, manager_address
 from looper.agents.ops import API_CHANNEL, Call, ErrorCode, OpError, Turn, client_policy
-from looper.agents.ops import schedules as ops_schedules, tasks as ops_tasks
+from looper.agents.ops import config as ops_config, schedules as ops_schedules, tasks as ops_tasks
 from looper.agents.ops.service import DEFAULT_SCOPE
+from looper.agents.v1_domains import task_create as v1_task_create
 from looper.db import migrations, projects as db_projects, schedules as db_schedules, tasks as db_tasks
 
 
@@ -38,6 +39,14 @@ def test_project_create_and_update_validate_and_expose_default_manager_id(monkey
         "manager-triage": {"id": "manager-triage", "name": "Triage", "enabled": True, "deleted_at": None},
         "manager-disabled": {"id": "manager-disabled", "name": "Paused", "enabled": False, "deleted_at": None},
         "manager-deleted": {"id": "manager-deleted", "name": "Gone", "enabled": False, "deleted_at": datetime.now(timezone.utc)},
+        "manager-other-proj": {
+            "id": "manager-other-proj", "name": "OtherProj", "enabled": True, "deleted_at": None,
+            "task_scope": "projects", "scope_project_ids": ["proj-other"],
+        },
+        "manager-this-proj": {
+            "id": "manager-this-proj", "name": "ThisProj", "enabled": True, "deleted_at": None,
+            "task_scope": "projects", "scope_project_ids": ["proj-alerts"],
+        },
     }
     stored: dict[str, dict[str, Any]] = {}
 
@@ -50,7 +59,7 @@ def test_project_create_and_update_validate_and_expose_default_manager_id(monkey
     async def fake_create_project(**kwargs: Any) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         row = {
-            "id": "proj-alarm", "name": kwargs["name"], "description": kwargs.get("description", ""),
+            "id": "proj-alerts", "name": kwargs["name"], "description": kwargs.get("description", ""),
             "work_dir": kwargs.get("work_dir", ""), "background": kwargs.get("background", ""),
             "default_workflow": kwargs.get("default_workflow"),
             "default_manager_id": kwargs.get("default_manager_id"),
@@ -88,24 +97,34 @@ def test_project_create_and_update_validate_and_expose_default_manager_id(monkey
         assert created["default_manager_id"] == "manager-triage"
         assert created["default_manager_name"] == "Triage"
 
-        # Invalid, disabled, and deleted managers are rejected with HTTP 400
+        # Invalid, disabled, deleted, and out-of-scope managers are rejected with HTTP 400
         for bad_id, match in (
             ("manager-missing", "does not exist"),
             ("manager-deleted", "does not exist or was deleted"),
             ("manager-disabled", "disabled"),
+            ("manager-other-proj", "scoped to other projects"),
         ):
             with pytest.raises(project_ops.RequestError, match=match) as exc:
-                await project_ops.update_project("proj-alarm", {"default_manager_id": bad_id})
+                await project_ops.update_project("proj-alerts", {"default_manager_id": bad_id})
             assert exc.value.status == project_ops.HTTP_400
 
+        # New project cannot choose a project-scoped manager (no project id in scope yet)
+        with pytest.raises(project_ops.RequestError, match="scoped to other projects") as exc:
+            await project_ops.create_project({"name": "other-alerts", "default_manager_id": "manager-this-proj"})
+        assert exc.value.status == project_ops.HTTP_400
+
+        # Updating an existing project to a manager scoped to that exact project succeeds
+        scoped_ok = await project_ops.update_project("proj-alerts", {"default_manager_id": "manager-this-proj"})
+        assert scoped_ok["default_manager_id"] == "manager-this-proj"
+
         # Clearing with None or empty string resets back to default (omitted from view)
-        cleared = await project_ops.update_project("proj-alarm", {"default_manager_id": None})
+        cleared = await project_ops.update_project("proj-alerts", {"default_manager_id": None})
         assert "default_manager_id" not in cleared
         assert "default_manager_name" not in cleared
 
-        restored = await project_ops.update_project("proj-alarm", {"default_manager_id": "manager-triage"})
+        restored = await project_ops.update_project("proj-alerts", {"default_manager_id": "manager-triage"})
         assert restored["default_manager_id"] == "manager-triage"
-        cleared_empty = await project_ops.update_project("proj-alarm", {"default_manager_id": "  "})
+        cleared_empty = await project_ops.update_project("proj-alerts", {"default_manager_id": "  "})
         assert "default_manager_id" not in cleared_empty
 
     asyncio.run(run())
@@ -143,7 +162,7 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
             "project_id": project_row["id"], "workspace": {"mode": "worktree"},
             "project": dict(project_row), "project_created": False,
             "work_dir": project_row["work_dir"], "name": data.get("title") or tid,
-            "configuration": "任务已创建：\n- 项目：alarm\n\n现在开始吗？",
+            "configuration": "任务已创建：\n- 项目：alerts\n\n现在开始吗？",
         }
 
     async def fake_start_ready_task(task_id: str, bus: Any, source: AgentAddress, *, pool: Any = None, live_workers: Any = None) -> dict[str, Any]:
@@ -223,7 +242,7 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
             await ops_tasks._create(call_disabled)
         assert exc.value.code is ErrorCode.INVALID
 
-        # Project-scoped target manager outside the project is refused
+        # Project-scoped target manager outside the project (or for a new project) is refused
         call_wrong_scope = Call(
             {"project": "alerts", "title": "WrongScope", "requirement": "Out of scope",
              "manager_id": "manager-other-proj"},
@@ -233,6 +252,26 @@ def test_task_create_manager_precedence_scope_and_start_wake(monkeypatch: pytest
         with pytest.raises(OpError, match="scoped to other projects") as exc:
             await ops_tasks._create(call_wrong_scope)
         assert exc.value.code is ErrorCode.FORBIDDEN
+
+        call_new_proj_scope = Call(
+            {"project": "brand-new", "title": "NewProj", "requirement": "Out of scope",
+             "work_dir": "/tmp/brand-new", "manager_id": "manager-other-proj"},
+            Turn(channel=API_CHANNEL, chat="cli", message_id="m6b"),
+            platform,
+        )
+        with pytest.raises(OpError, match="scoped to other projects") as exc:
+            await ops_tasks._create(call_new_proj_scope)
+        assert exc.value.code is ErrorCode.FORBIDDEN
+
+        # Inherited default_manager_id that is out of project scope gracefully falls back to call.manager_id
+        project_row["default_manager_id"] = "manager-other-proj"
+        call_out_of_scope_default = Call(
+            {"project": "alerts", "title": "OutOfScopeDefault", "requirement": "Use secretary"},
+            Turn(channel=API_CHANNEL, chat="cli", message_id="m6c"),
+            platform,
+        )
+        ans_oos = await ops_tasks._create(call_out_of_scope_default)
+        assert ans_oos["manager_id"] == "manager"
 
         # Precedence 3: Disabled project default_manager_id gracefully falls back to call.manager_id ("manager")
         project_row["default_manager_id"] = "manager-disabled"
@@ -315,10 +354,10 @@ def test_schedule_update_changes_manager_id_and_validates_owner_and_notify_targe
         "manager-other-proj": {"enabled": True, "deleted_at": None, "task_policy": "free", "task_scope": "projects", "scope_project_ids": ["proj-other"]},
     }
     schedule_row: dict[str, Any] = {
-        "id": "sched-alarm-1", "project_id": "proj-alarm", "project_name": "alarm",
+        "id": "sched-alerts-1", "project_id": "proj-alerts", "project_name": "alerts",
         "manager_id": "manager", "manager_name": "Secretary",
-        "name": "Alarm poll", "kind": "agent", "cron": "*/5 * * * *", "timezone": "UTC",
-        "requirement": "Check alerts", "work_dir": "/tmp/alarm", "overlap": "skip", "max_parallel_runs": 3,
+        "name": "Alert poll", "kind": "agent", "cron": "*/5 * * * *", "timezone": "UTC",
+        "requirement": "Check alerts", "work_dir": "/tmp/alerts", "overlap": "skip", "max_parallel_runs": 3,
         "catch_up": "once", "run_timeout_mode": "inherit", "run_timeout_seconds": None,
         "run_budget_usd": None, "daily_budget_usd": None, "gate_command": None, "gate_timeout_seconds": None,
         "notify": "failures", "notify_format": "report", "notify_channel": None, "notify_chat": None,
@@ -386,24 +425,24 @@ def test_schedule_update_changes_manager_id_and_validates_owner_and_notify_targe
     async def run() -> None:
         # Disabled target rejected
         with pytest.raises(project_ops.RequestError, match="disabled") as exc:
-            await schedule_ops.update_schedule("sched-alarm-1", {"manager_id": "manager-disabled"})
+            await schedule_ops.update_schedule("sched-alerts-1", {"manager_id": "manager-disabled"})
         assert exc.value.status == project_ops.HTTP_400
 
         # Out-of-scope target rejected
         with pytest.raises(project_ops.RequestError, match="scoped to other projects") as exc:
-            await schedule_ops.update_schedule("sched-alarm-1", {"manager_id": "manager-other-proj"})
+            await schedule_ops.update_schedule("sched-alerts-1", {"manager_id": "manager-other-proj"})
         assert exc.value.status == project_ops.HTTP_400
 
         # Incompatible exclusive group chat notify_target rejected unless cleared
         schedule_row["notify_channel"] = "lark"
         schedule_row["notify_chat"] = "oc_old_only"
         with pytest.raises(project_ops.RequestError, match="bound to manager, not 'manager-triage'") as exc:
-            await schedule_ops.update_schedule("sched-alarm-1", {"manager_id": "manager-triage"})
+            await schedule_ops.update_schedule("sched-alerts-1", {"manager_id": "manager-triage"})
         assert exc.value.status == project_ops.HTTP_400
 
         # Allowlisted operator DM is compatible with any owner
         schedule_row["notify_chat"] = "ou_operator123"
-        result = await schedule_ops.update_schedule("sched-alarm-1", {"manager_id": "manager-triage"})
+        result = await schedule_ops.update_schedule("sched-alerts-1", {"manager_id": "manager-triage"})
         assert result["schedule"]["manager_id"] == "manager-triage"
         assert result["schedule"]["manager_name"] == "Triage"
         assert updated_writes[-1]["manager_id"] == "manager-triage"
@@ -437,12 +476,76 @@ def test_ops_schedules_exposes_manager_and_blocks_scoped_transfer(monkeypatch: p
         SimpleNamespace(),
         scope=scoped,
     )
+    # Scoped Manager with tool_scope=ALL (task_scope=own) is ALSO blocked from reassigning schedule owner
+    scoped_all_tools = replace(DEFAULT_SCOPE, manager_id="manager-triage", tool_scope=ManagerTools.ALL,
+                               tasks=db_tasks.TaskFilter(manager_id="manager-triage"))
+    call_all_tools = Call(
+        {"action": "create", "project": "alerts", "fields": {"name": "X", "cron": "*/5 * * * *", "requirement": "R",
+                                                             "manager_id": "manager"}},
+        Turn(channel="lark", chat="oc_1", message_id="m2"),
+        SimpleNamespace(),
+        scope=scoped_all_tools,
+    )
     async def check() -> None:
         with pytest.raises(OpError, match="cannot assign or transfer") as exc:
             await ops_schedules._authorize(call)
         assert exc.value.code is ErrorCode.FORBIDDEN
+        with pytest.raises(OpError, match="cannot assign or transfer") as exc2:
+            await ops_schedules._authorize(call_all_tools)
+        assert exc2.value.code is ErrorCode.FORBIDDEN
 
     asyncio.run(check())
+
+
+def test_scoped_manager_cannot_modify_project_default_manager_and_null_schema_valid() -> None:
+    scoped_all_tools = replace(DEFAULT_SCOPE, manager_id="manager-triage", tool_scope=ManagerTools.ALL,
+                               tasks=db_tasks.TaskFilter(manager_id="manager-triage"))
+    call = Call(
+        {"action": "update", "project": "alerts", "default_manager_id": "manager"},
+        Turn(channel="lark", chat="oc_1", message_id="m1"),
+        SimpleNamespace(),
+        scope=scoped_all_tools,
+    )
+    async def check() -> None:
+        with pytest.raises(OpError, match="cannot change a project's default_manager_id") as exc:
+            await ops_config._project_action(call)
+        assert exc.value.code is ErrorCode.FORBIDDEN
+
+    asyncio.run(check())
+
+    # OpenAPI schema for projects.update accepts both string and null for default_manager_id
+    op = api_v1.find("POST", "/api/v1/ops/projects/update")
+    assert op is not None
+    api_v1.validate_arguments(op.request, {"project": "alerts", "default_manager_id": None})
+    api_v1.validate_arguments(op.request, {"project": "alerts", "default_manager_id": "manager-triage"})
+
+
+def test_v1_task_create_manager_enforces_project_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    managers_map: dict[str, dict[str, Any]] = {
+        "manager-other-proj": {
+            "id": "manager-other-proj", "name": "Other", "enabled": True, "deleted_at": None,
+            "task_scope": "projects", "scope_project_ids": ["proj-other"],
+        },
+    }
+
+    async def fake_get_manager(manager_id: str, *, include_deleted: bool = False, pool: Any = None) -> dict[str, Any] | None:
+        return managers_map.get(manager_id)
+
+    async def fake_get_project(project_id: str, **_kwargs: Any) -> dict[str, Any] | None:
+        return {"id": project_id, "name": "alerts", "default_manager_id": "manager-other-proj"}
+
+    from looper.db import managers as db_managers
+
+    monkeypatch.setattr(db_managers, "get_manager", fake_get_manager)
+    monkeypatch.setattr(db_projects, "get_project", fake_get_project)
+
+    async def run() -> None:
+        with pytest.raises(OpError, match="scoped to other projects") as exc:
+            await v1_task_create._resolve_v1_manager_id({"project_id": "proj-alerts", "manager_id": "manager-other-proj"})
+        assert exc.value.code is ErrorCode.FORBIDDEN
+        assert await v1_task_create._resolve_v1_manager_id({"project_id": "proj-alerts"}) == "manager"
+
+    asyncio.run(run())
 
 
 # --- 4. loopercli flag generation & client policy ---
@@ -461,9 +564,14 @@ def test_ops_schedules_exposes_manager_and_blocks_scoped_transfer(monkeypatch: p
         {"schedule": "sched-1", "fields": {"manager_id": "manager-triage"}},
     ),
     (
-        ["projects", "update", "--project", "alerts", "--default-manager-id", "manager-triage"],
+        ["projects", "update", "--project", "alerts", "--default-manager-id", '"manager-triage"'],
         "/api/v1/ops/projects/update",
         {"project": "alerts", "default_manager_id": "manager-triage"},
+    ),
+    (
+        ["projects", "update", "--project", "alerts", "--default-manager-id", "null"],
+        "/api/v1/ops/projects/update",
+        {"project": "alerts", "default_manager_id": None},
     ),
     (
         ["project-admin", "update", "--project-id", "proj-alerts",

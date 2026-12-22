@@ -229,6 +229,7 @@ def _execution_impact(execution: ProjectExecution, submitted: dict) -> str:
 
 
 async def _resolve_v1_manager_id(arguments: dict) -> str:
+    project_id = arguments.get("project_id") or None
     explicit = arguments.get("manager_id")
     if explicit is not None:
         target_id = explicit.strip()
@@ -239,17 +240,25 @@ async def _resolve_v1_manager_id(arguments: dict) -> str:
             raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} does not exist or was deleted")
         if not manager.get("enabled"):
             raise OpError(ErrorCode.INVALID, f"manager_id {target_id!r} is disabled; enable the Manager first")
+        if (manager.get("task_scope") == "projects"
+                and (project_id is None or project_id not in (manager.get("scope_project_ids") or ()))):
+            raise OpError(
+                ErrorCode.FORBIDDEN,
+                f"manager_id {target_id!r} is scoped to other projects and cannot handle this project",
+            )
         return target_id
     default_mid: str | None = None
-    if arguments.get("project_id"):
-        project = await db_projects.get_project(arguments["project_id"])
+    if project_id:
+        project = await db_projects.get_project(project_id)
         default_mid = project.get("default_manager_id") if project else None
     elif isinstance(arguments.get("project"), dict):
         raw = arguments["project"].get("default_manager_id")
         default_mid = raw.strip() if isinstance(raw, str) and raw.strip() else None
     if default_mid:
         manager = await db_managers.get_manager(default_mid, include_deleted=True)
-        if manager is not None and manager.get("deleted_at") is None and manager.get("enabled"):
+        if (manager is not None and manager.get("deleted_at") is None and manager.get("enabled")
+                and (manager.get("task_scope") != "projects"
+                     or (project_id is not None and project_id in (manager.get("scope_project_ids") or ())))):
             return default_mid
     return "manager"
 

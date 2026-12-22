@@ -157,6 +157,12 @@ async def _project_action(call: Call) -> dict[str, Any]:
         listed = await projects.list_projects(manager_id=f.manager_id, project_ids=f.project_ids)
         return {"projects": [_project_listed(p) for p in listed["projects"]],
                 **({"projects_root": listed["projects_root"]} if listed["projects_root"] else {})}
+    if action in ("create", "update") and "default_manager_id" in arguments:
+        if call.turn.channel != API_CHANNEL and (call.scoped or f.project_ids is not None):
+            raise OpError(
+                ErrorCode.FORBIDDEN,
+                "this Manager cannot change a project's default_manager_id; use the general Manager or the dashboard",
+            )
     if action == "create":
         _required(arguments, action, "name")
         fields = {"name": arguments["name"], **_given(arguments, ("work_dir", "background", "default_manager_id"))}
@@ -944,9 +950,9 @@ TOOLS: tuple[Tool, ...] = (
                 "name": {"type": "string", "minLength": 1, "description": "create: its name; update: its new name."},
                 "work_dir": {"type": "string", "description": "Its default absolute directory; '' for none."},
                 "background": {"type": "string", "description": "What its agents should know."},
-                "default_manager_id": {"type": "string",
+                "default_manager_id": {"type": ["string", "null"],
                                        "description": "Default dispatch Manager/Bot id for tasks in this project; "
-                                                      "'' or null clears back to the default Manager ('manager')."},
+                                                      "null or '' clears back to the default Manager ('manager')."},
                 "dependency_conditions": {"type": ["string", "null"], "enum": ["on", "off", None],
                                           "description": "update: enable, disable or inherit step readiness conditions."},
                 "to": {"type": "string", "description": "move: absolute destination; omit for projects root / safe project name."},

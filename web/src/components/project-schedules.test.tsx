@@ -215,6 +215,7 @@ describe("schedule form types", () => {
   const render = async (
     existing?: ScheduleInfo,
     managers: { id: string; name?: string; enabled: boolean; templates?: unknown[] }[] = [{ id: "manager", enabled: true }],
+    projectOverrides: Partial<Project> = {},
   ) => {
     let stored = existing ?? storedSchedule();
     vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -240,7 +241,7 @@ describe("schedule form types", () => {
       return Response.json({ status: "ok", result });
     }));
     await act(async () => root.render(<ProjectSchedulesSection
-      project={{ project_id: "project", name: "Example", work_dir: "/srv/example" } as Project}
+      project={{ project_id: "project", name: "Example", work_dir: "/srv/example", ...projectOverrides } as Project}
       linked="" onLink={() => {}} />));
     await act(async () => existing
       ? container.querySelector<HTMLButtonElement>('[aria-controls="schedule-sched/a-panel"]')!.click()
@@ -425,6 +426,27 @@ describe("schedule form types", () => {
     });
     await act(async () => button("Save").click());
     expect(writes).toEqual([{ manager_id: "manager-triage" }]);
+  });
+
+  it("exposes owner selector on create when project.default_manager_id is soft-deleted so user can switch back", async () => {
+    await render(
+      undefined,
+      [{ id: "manager", name: "Secretary", enabled: true, templates: [] }],
+      { default_manager_id: "manager-gone", default_manager_name: "Deleted Bot" },
+    );
+    const ownerSelect = container.querySelector<HTMLSelectElement>('select[id$="-manager"]')!;
+    expect(ownerSelect).not.toBeNull();
+    expect(ownerSelect.value).toBe("manager-gone");
+    expect([...ownerSelect.options].map((o) => o.textContent)).toEqual(["Secretary", "Deleted Bot (unavailable)"]);
+    await act(async () => {
+      ownerSelect.value = "manager";
+      ownerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await required();
+    await fill("requirement", "Check alerts");
+    await act(async () => button("Create").click());
+    expect(writes).toHaveLength(1);
+    expect(writes[0].manager_id).toBeUndefined();
   });
 });
 
