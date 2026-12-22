@@ -408,6 +408,48 @@ def _build_reassign_handoff_brief(
     return brief
 
 
+def routing_correction_tag(from_bot_id: str, to_bot_id: str, project_id: str | None = None) -> str:
+    """Build a stable pattern tag for routing correction deduplication and Rule-of-Three synthesis."""
+    base = f"routing_correction:{from_bot_id.strip()}->{to_bot_id.strip()}"
+    clean_project = (project_id or "").strip()
+    return f"{base}:project:{clean_project}" if clean_project else base
+
+
+def _dedupe_recent_texts(values: Sequence[Any], *, limit: int = 5, max_chars: int = 120) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in values:
+        text = " ".join(str(raw or "").split()).strip()
+        if not text:
+            continue
+        clipped = text[:max_chars]
+        key = clipped.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(clipped)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _build_suggested_routing_hint(
+    *,
+    from_bot_id: str,
+    to_bot_id: str,
+    project_id: str | None,
+    sample_subjects: Sequence[str],
+) -> str:
+    scope = f"project {project_id} " if project_id else ""
+    if sample_subjects:
+        topics = ", ".join(sample_subjects[:3])
+        return (
+            f"Prefer routing {scope}requests matching topics like [{topics}] directly to "
+            f"{to_bot_id} instead of {from_bot_id}."
+        )
+    return f"Prefer routing this {scope}request pattern directly to {to_bot_id} instead of {from_bot_id}."
+
+
 async def record_routing_correction_learning(
     *,
     from_bot_id: str,
@@ -415,35 +457,149 @@ async def record_routing_correction_learning(
     subject: str = "",
     reason: str = "",
     session_key: str = "",
+    project_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any] | None:
-    """Best-effort insert of a routing correction sample into ``learning_proposals``."""
-    tag = f"routing_correction:{from_bot_id}->{to_bot_id}"
-    title = f"Routing correction: {from_bot_id} -> {to_bot_id}"
-    if subject:
-        title = f"{title} ({subject[:80]})"
-    rationale = (reason or "Operator corrected Bot assignment").strip()[:1000]
-    proposed_content = json.dumps(
-        {
-            "tag": tag,
-            "from_bot_id": from_bot_id,
-            "to_bot_id": to_bot_id,
-            "session_key": session_key,
-            "subject": subject[:200],
-            "reason": rationale,
-        },
-        ensure_ascii=False,
-    )
+    """Best-effort upsert of a deduplicated routing correction proposal with Rule-of-Three synthesis."""
+    src = (from_bot_id or "").strip()
+    dst = (to_bot_id or "").strip()
+    clean_project_id = (project_id or "").strip() or None
+    pattern_tag = routing_correction_tag(src, dst, clean_project_id)
+    cleaned_subject = " ".join((subject or "").split()).strip()
+    cleaned_reason = (reason or "Operator corrected Bot assignment").strip()
+
     try:
+        conn = pool or get_pool()
+        history_rows = await conn.fetch(
+            """
+            SELECT subject, brief, handoff_summary
+            FROM session_route_events
+            WHERE from_bot_id = $1
+              AND to_bot_id = $2
+              AND (route_kind IN ('reassigned', 'manual_reroute') OR state = 'rerouted')
+              AND ($3::text IS NULL OR project_id = $3)
+            ORDER BY created_at DESC, id DESC
+            LIMIT 50
+            """,
+            src,
+            dst,
+            clean_project_id,
+        )
+
+        existing = await conn.fetchrow(
+            """
+            SELECT proposal_id, proposed_content
+            FROM learning_proposals
+            WHERE manager_id = 'manager'
+              AND target_kind = 'routing_rule'
+              AND target_ref = $1
+              AND status = 'pending'
+            ORDER BY updated_at DESC, proposal_id ASC
+            LIMIT 1
+            """,
+            pattern_tag,
+        )
+
+        prev_count = 0
+        prev_subjects: list[str] = []
+        prev_reasons: list[str] = []
+        if existing is not None:
+            try:
+                prev_payload = json.loads(str(existing["proposed_content"] or "{}"))
+            except ValueError:
+                prev_payload = {}
+            if isinstance(prev_payload, dict):
+                raw_count = prev_payload.get("occurrence_count")
+                if isinstance(raw_count, int) and raw_count > 0:
+                    prev_count = raw_count
+                if isinstance(prev_payload.get("sample_subjects"), list):
+                    prev_subjects = [str(item) for item in prev_payload["sample_subjects"]]
+                if isinstance(prev_payload.get("sample_reasons"), list):
+                    prev_reasons = [str(item) for item in prev_payload["sample_reasons"]]
+
+        occurrence_count = max(len(history_rows), prev_count + 1, 1)
+        rule_of_three_ready = occurrence_count >= 3
+
+        sample_subjects = _dedupe_recent_texts(
+            [cleaned_subject, *[row["subject"] for row in history_rows], *prev_subjects],
+            limit=5,
+            max_chars=120,
+        )
+        sample_reasons = _dedupe_recent_texts(
+            [
+                cleaned_reason,
+                *[row["handoff_summary"] or row["brief"] for row in history_rows],
+                *prev_reasons,
+            ],
+            limit=5,
+            max_chars=200,
+        )
+        suggested_routing_hint = _build_suggested_routing_hint(
+            from_bot_id=src,
+            to_bot_id=dst,
+            project_id=clean_project_id,
+            sample_subjects=sample_subjects,
+        )
+
+        base_title = f"Routing correction: {src} -> {dst}"
+        if cleaned_subject:
+            base_title = f"{base_title} ({cleaned_subject[:60]})"
+        title = f"[Rule of 3 · {occurrence_count}x] {base_title}" if rule_of_three_ready else base_title
+        title = title[:180]
+
+        rationale_parts = [cleaned_reason]
+        if occurrence_count > 1:
+            rationale_parts.append(f"Observed {occurrence_count} routing corrections for {pattern_tag}.")
+        if sample_subjects:
+            rationale_parts.append(f"Recent subjects: {'; '.join(sample_subjects[:5])}.")
+        rationale = " ".join(rationale_parts)[:1000]
+
+        proposed_content = json.dumps(
+            {
+                "tag": pattern_tag,
+                "from_bot_id": src,
+                "to_bot_id": dst,
+                "project_id": clean_project_id,
+                "session_key": session_key,
+                "subject": cleaned_subject[:200],
+                "occurrence_count": occurrence_count,
+                "rule_of_three_ready": rule_of_three_ready,
+                "sample_subjects": sample_subjects,
+                "sample_reasons": sample_reasons,
+                "reason": cleaned_reason[:500],
+                "suggested_routing_hint": suggested_routing_hint,
+            },
+            ensure_ascii=False,
+        )
+
+        if existing is not None:
+            updated = await conn.fetchrow(
+                f"""
+                UPDATE learning_proposals
+                SET title = $2,
+                    rationale = $3,
+                    proposed_content = $4,
+                    updated_at = now()
+                WHERE proposal_id = $1
+                RETURNING {db_inbound._PROPOSAL_COLUMNS}
+                """,
+                existing["proposal_id"],
+                title,
+                rationale,
+                proposed_content,
+            )
+            if updated is not None:
+                return db_inbound._proposal_dict(updated)
+
         return await db_inbound.create_learning_proposal(
             manager_id="manager",
             target_kind="routing_rule",
-            target_ref=tag,
-            title=title[:180],
+            target_ref=pattern_tag,
+            title=title,
             rationale=rationale,
             proposed_content=proposed_content,
             status="pending",
-            pool=pool,
+            pool=conn,
         )
     except Exception:
         logger.debug("best-effort routing correction learning proposal skipped", exc_info=True)
@@ -625,6 +781,7 @@ async def reassign_session_owner(
         subject=title,
         reason=handoff_summary or f"Transferred session {skey} from {src} to {dst}",
         session_key=skey,
+        project_id=project_id,
         pool=conn,
     )
     return {

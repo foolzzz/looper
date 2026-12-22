@@ -413,6 +413,7 @@ async def run(server, operation, arguments, principal, headers):
             subject=str(orig.get("subject") or ""),
             reason=handoff_summary or f"Operator rerouted event {event_id}",
             session_key=resolved_skey,
+            project_id=target_session.get("project_id"),
         )
         return {
             "original_event": updated_orig or orig,
