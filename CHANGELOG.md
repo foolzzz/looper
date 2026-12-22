@@ -18,6 +18,30 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.98] - 2026-12-22
+
+### Added
+
+- **Configurable Bot dispatch routing (`manager_id` / `projects.default_manager_id`)**:
+  - Projects now support an optional `default_manager_id` (`projects.default_manager_id` column, validated against enabled non-deleted Managers), editable via `project_admin.update`, `projects.update` (`loopercli projects update --default-manager-id`), and the Project Settings UI.
+  - Task creation (`looper_task_create`, `loopercli task-create --manager-id`, and `tasks.create`) resolves the dispatch Bot in precedence order: explicit `manager_id` > project `default_manager_id` (for API clients, operators, and the default Manager) > caller's `manager_id`, and wakes the resolved target Bot directly on start.
+  - Existing schedules can now change their dispatch Bot (`manager_id`) via `schedule_admin.update`, `schedules.update` (`loopercli schedules update --fields '{"manager_id":"..."}'`), and the Schedule edit form, with owner policy/scope and `notify_target` compatibility validation. `schedules.list` and `schedules.get` now expose `manager_id` and `manager_name`.
+
+### Changed
+
+- **DSH native ACP transport (`dsh --profile acp`) as default**: added `DshAcpRuntime` (`looper/agents/runtimes/dsh_acp.py`) over `AcpResidentSession` with Option-A blank `WarmAcpPool` startup prewarm, in-process Streamable HTTP MCP attachment, deterministic permission-enforced `--patch` files (`full`, `read_only`, `platform_tools_only`), and incremental JSONL turn usage readback. `[runtimes] dsh` now defaults to `"acp"` while preserving explicit `"runner"` (with `RunnerSupervisor.warm("dsh")` startup prewarm parity), `"cli"`, and `"sdk"` modes, and keeping `Launch.no_tools` strictly on hardened `dsh --profile headless`.
+
+### Fixed
+
+- **Recoverable Codex app-server startup and crash respawn**: Keep `CodexAppServerSession` open for retries after a transient dedicated startup failure and respawn cleanly when a dedicated subprocess exits unexpectedly, while preserving permanent closure on explicit `stop()`.
+- **Non-blocking Manager system prompt file write**: Offload `system_prompt.write_file(...)` in `ManagerAgent._prepare_turn` to a worker thread via `token.step("system_prompt_file", asyncio.to_thread(...))` so filesystem stalls do not block the asyncio event loop.
+
+- **Batch-loaded task coordinator metadata in `manager_sessions.list`**: replaced the per-row `get_task_coordinator` lookup in `manager_sessions._rows()` with a single batched `get_task_coordinators(task_ids)` query (`WHERE id = ANY($1::text[])`), eliminating N+1 database queries when listing managers with many historical or archived task sessions.
+
+### Internal
+
+- **Schedule browser tests**: Wait for deep-link navigation to the newly created schedule URL before reloading in `tests/test_schedule_manager_browser.py` and `tests/test_schedule_template_browser.py` so the editable `Owner` select on the Create form does not short-circuit the post-create wait.
+
 ## [2.15.97] - 2026-12-22
 
 ### Added
