@@ -282,6 +282,53 @@ class RunnerSupervisor:
         while state.failures and state.failures[0] <= time.monotonic() - FAILURE_WINDOW:
             state.failures.popleft()
 
+    async def warm(self, kind: str) -> bool:
+        """Prewarm one resident runner member for ``kind`` without blocking on backoff.
+
+        Returns ``True`` when a new member was started, ``False`` when the supervisor is
+        stopped, ``kind`` already has a live member, startup is fatally blocked or in
+        backoff/exhausted, or the prewarm attempt itself failed.
+        """
+        if self._stopped:
+            return False
+        if kind not in self._kinds:
+            raise ValueError("runner kind is not configured")
+        state = self._kinds[kind]
+        async with state.lock:
+            if self._stopped:
+                return False
+            for member in list(state.members):
+                if member.process.returncode is not None or member.bridge._error:
+                    self._failed(member)
+                if member.failed:
+                    await self._retire(member)
+            if state.members:
+                return False
+            self._trim(state)
+            if state.fatal or len(state.failures) >= MAX_FAILURES:
+                return False
+            if state.restart is not None and not state.restart.done():
+                return False
+            starting = self._own(self._start(kind, state))
+            self._starts.add(starting)
+            starting.add_done_callback(self._starts.discard)
+            try:
+                await asyncio.shield(starting)
+                return True
+            except RunnerUnavailable as error:
+                logger.warning("runner %s prewarm failed: %s", kind, error)
+                return False
+            except asyncio.CancelledError:
+                if not starting.done():
+                    if not starting.cancelling():
+                        starting.cancel()
+                elif not starting.cancelled() and starting.exception() is None:
+                    unused = starting.result()
+                    state.members.remove(unused)
+                    await _joined(self._own(self._dispose(unused)))
+                await asyncio.shield(asyncio.gather(starting, return_exceptions=True))
+                raise
+
     async def acquire(self, kind: str, *, owner: str | None = None,
                       state_dir: Path | None = None) -> RunnerLease:
         if owner is not None and state_dir is not None:

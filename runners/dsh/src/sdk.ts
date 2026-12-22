@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { RpcError } from '../../common/rpc.ts';
 
-const VERSION = '0.2.2-rc.5';
+const VERSION = '0.3.0-rc.4';
 const packages = ['dsh-launch-environment', 'dsh-llm', 'dsh-llm-deepseek', 'dsh-session',
   'dsh-session-persistence', 'dsh-session-persistence-jsonl', 'dsh-agent', 'dsh-agent-loop',
   'dsh-tools', 'dsh-tool-fs', 'dsh-tool-fs-search', 'dsh-system-prompt', 'cordis'] as const;
@@ -58,8 +58,8 @@ export async function load(executable: string): Promise<Dsh> {
     }
     if (!pkg) throw new RpcError(-32009, 'dsh executable is not inside @deepseek-ai/dsh');
     const gate = (metadata: Manifest, name: string) => {
-      if (name === '@deepseek-ai/cordis' ? !/^4\.1\.\d+$/.test(metadata.version) : metadata.version !== VERSION) {
-        throw new RpcError(-32009, `${name} version ${metadata.version} is unsupported; require ${name === '@deepseek-ai/cordis' ? '4.1.x' : VERSION}`);
+      if (name === '@deepseek-ai/cordis' ? !/^4\.2\.\d+$/.test(metadata.version) : metadata.version !== VERSION) {
+        throw new RpcError(-32009, `${name} version ${metadata.version} is unsupported; require ${name === '@deepseek-ai/cordis' ? '4.2.x' : VERSION}`);
       }
     };
     gate(pkg, '@deepseek-ai/dsh');
@@ -122,7 +122,8 @@ const disabled = ['hmr', 'settings', 'config-editor', 'plugin-manager', 'tool-pl
   'subagent', 'subagent-spawn-in-process', 'subagent-fork-in-process', 'tool-subagent-control',
   'tool-subagent', 'agent-team', 'tool-agent-team', 'tool-subagent-fork', 'ptc-runtime', 'workflow-ptc', 'tool-workflow',
   'web', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'tool-web',
-  'skill', 'skill-filesystem', 'tool-skill', 'goal', 'goal-round-driver', 'command-goal', 'tool-goal'];
+  'skill', 'skill-filesystem', 'tool-skill', 'goal', 'goal-round-driver', 'command-goal', 'tool-goal',
+  'upstream-skills', 'cli-account', 'agent-preset-registry'];
 // headless-startup is disabled, so sandbox-policy must drop its headlessStartup
 // injection or it waits for that service forever (and the tools with it).
 const policyInject = { inject: [] as string[] };
@@ -138,7 +139,7 @@ async function captureConsultDefaults(): Promise<any> {
     'otel', 'session-telemetry-otel', 'session-log-deepseek', 'plugin-package-inventory-deepseek',
     'session-title', 'session-title-llm', 'agent-instructions', 'headless-startup', 'headless-runner',
     'web-search-deepseek', 'web-deepseek-api', 'goal-round-driver', 'command-goal', 'agent-team', 'tool-agent-team',
-    'compaction-basic', 'command-compact'];
+    'compaction-basic', 'command-compact', 'upstream-skills', 'cli-account', 'agent-preset-registry'];
   const config = {
     'sandbox-policy': { mode: 'danger-full-access', workspaceRoot: process.cwd() },
     approval: { policy: 'never' },
@@ -161,7 +162,13 @@ async function captureConsultDefaults(): Promise<any> {
     const snapshot = dsh.environment.createLaunchEnvironmentSnapshot([{ source: 'process', values }]);
     ({ ctx: template } = await dsh.profile.runProfile({ environment: snapshot, profile: 'headless', patchFiles: [overlay], args: [] }));
     if (!template?.systemPrompt || !template.tools) throw new Error();
-    const assembly = structuredClone(await template.systemPrompt.assemble());
+    const raw = await template.systemPrompt.assemble();
+    const assembly = structuredClone({
+      sections: raw.sections,
+      contexts: raw.contexts,
+      variables: raw.variables,
+      tools: raw.tools,
+    });
     // Since 0.2.1-rc.3 exit_plan_mode is declared only after a Session first enters plan mode, so the
     // CLI never shows it to a one-shot run; the template snapshot lists every registered tool.
     assembly.tools = assembly.tools.filter((tool: any) => tool.name !== 'exit_plan_mode');
@@ -188,8 +195,6 @@ let booting: Promise<Context> | undefined;
 export function boot(stateRoot: string): Promise<Context> {
   return booting ??= (async () => {
     try {
-      // Dispose the declaration-only profile before booting the live composition.
-      await (defaults ??= captureConsultDefaults());
       const config = {
         'sandbox-policy': { mode: 'danger-full-access', workspaceRoot: process.cwd() },
         approval: { policy: 'never' },
