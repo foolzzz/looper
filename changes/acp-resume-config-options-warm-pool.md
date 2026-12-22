@@ -1,3 +1,0 @@
-### Added
-
-- **Generic ACP v1 `session/resume`, `session/set_config_option`, post-turn usage hook, and multi-runtime blank prewarming**: generalized `AcpResidentSession` and `WarmAcpPool` beyond `agy` to support runtimes advertising `sessionCapabilities.resume` (with clean fallback to `session/new`), typed `config_options` applied via `session/set_config_option`, optional `turn_usage_hook` billable usage readback, capability-gated `additionalDirectories`, and `schedule_initialized_prewarm(...)` / `WarmProcessKey(..., state_dir=...)` for any ACP v1 runtime. Also offloaded `proc_tree.track(...)` calls in `AcpResidentSession` to a worker thread so `ps` process-tree tracking never blocks the event loop.
