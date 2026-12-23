@@ -526,7 +526,7 @@ _PER_RUN_WORK_PREFIXES = (
     ".local/explorers/",
     ".local/verification/",
 )
-_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor", "cursor-agent", "agy", "omp", "pi"})
+_PER_RUN_HOME_RUNTIMES = frozenset({"codex", "grok", "coco", "cursor", "cursor-agent", "agy", "omp", "pi", "dsh"})
 
 
 def _has_dotdot(path: str) -> bool:
@@ -675,7 +675,8 @@ def _named_grant_problem(path: str, runtime: str, kind: str) -> str | None:
     elif kind == "launch_file":
         accepted = (rel == ".local/cursor-agent/ttadk-bin/agent"
                     or any(_is_per_run_file(rel, directory) for directory in (
-                        ".local/outbound-hook", ".local/codex/instructions", ".local/coco/instructions",
+                        ".local/outbound-hook", ".local/codex/instructions",
+                        ".local/coco/instructions", ".local/dsh/acp/patches",
                     )))
     elif kind == "library":
         parts = rel.split("/")

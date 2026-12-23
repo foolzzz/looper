@@ -1629,3 +1629,97 @@ def test_dsh_acp_run_command_rejects_symlink_or_traversal_session_dir(tmp_path: 
             launch=launch,
             session_dir=tmp_path / "run-sessions" / ".." / "escape",
         )
+
+
+def test_dsh_acp_allows_unresolved_symlinked_ancestor_above_runtime_root(tmp_path: Path) -> None:
+    """Symlinked ancestors above runtime_root (such as macOS /var -> /private/var) never fail prepare/run_command."""
+    real_base = tmp_path / "real-base"
+    real_base.mkdir()
+    symlink_base = tmp_path / "var-link"
+    symlink_base.symlink_to(real_base)
+    unresolved_root = symlink_base / "runtime"
+    unresolved_root.mkdir()
+
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=unresolved_root)
+    prompt = _prompt_file(unresolved_root)
+    launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=262_144)
+
+    # 1. Resident command + parse_resident_command.prepare() succeeds with unresolved symlinked runtime_root.
+    res_cmd = adapter.resident_command("/usr/local/bin/dsh", cwd=unresolved_root, prompt_file=prompt, launch=launch)
+    spec = parse_resident_command(res_cmd, label="worker-symlink", cwd=str(unresolved_root))
+    assert spec.prepare is not None
+    spec.prepare()
+
+    # 2. One-shot run_command with nested session_dir under runtime_root/.local succeeds.
+    nested = unresolved_root / ".local" / "dsh" / "run-sessions" / "task-sym" / "worker-sym"
+    run_cmd = adapter.run_command(
+        "/usr/local/bin/dsh",
+        cwd=unresolved_root,
+        prompt_file=prompt,
+        launch=launch,
+        session_dir=nested,
+    )
+    assert (nested / "dsh").is_dir()
+    assert f"DSH_HOME={nested / 'dsh'}" in run_cmd
+
+
+def test_ensure_state_dirs_rejects_unrelated_or_traversal_boundary(tmp_path: Path) -> None:
+    """ensure_state_dirs fails fast with RuntimeUnsupported instead of recursing infinitely on invalid boundaries."""
+    target = tmp_path / "target" / "sub"
+    other = tmp_path / "other"
+
+    with pytest.raises(RuntimeUnsupported):
+        ensure_state_dirs(target, boundary=other)
+
+    with pytest.raises(RuntimeUnsupported):
+        ensure_state_dirs(other / "child", boundary=tmp_path / "x" / ".." / "other")
+
+
+def test_dsh_acp_one_shot_session_dir_passes_process_confinement_prepare_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One-shot DSH ACP worker with nested run-sessions/<task>/<worker> passes full process_confinement.prepare_launch."""
+    from looper.agents import process_confinement, worker_confinement
+    from looper.agents.vault import SandboxDenials
+
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=tmp_path)
+    monkeypatch.setitem(ADAPTERS, "dsh", adapter)
+    work_dir = tmp_path / "worktrees" / "w-oneshot"
+    work_dir.mkdir(parents=True)
+    prompt_file = _prompt_file(tmp_path)
+    launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=262_144)
+    session_dir = tmp_path / ".local" / "dsh" / "run-sessions" / "task-008d12c18f28" / "worker-ff5bae8c0b3a"
+
+    cmd = adapter.run_command(
+        "/usr/local/bin/dsh",
+        cwd=work_dir,
+        prompt_file=prompt_file,
+        launch=launch,
+        session_dir=session_dir,
+    )
+    host = worker_confinement.Host(
+        database_url="postgresql://localhost/test",
+        ops_path=tmp_path / "ops.toml",
+        http_port=8767,
+    )
+    req = worker_confinement._request(
+        cmd,
+        host=host,
+        root=tmp_path,
+        cwd=work_dir,
+        launch=launch,
+        env={},
+        prompt_file=prompt_file,
+        session_dir=session_dir,
+        vault_denials=SandboxDenials(),
+    )
+    # Full prepare_launch must accept per-run .local/dsh/run-sessions/... home and .local/dsh/acp/patches/<digest>.json.
+    patch_file = next(p for p in req.extra_read_files if p.parent == (tmp_path / ".local" / "dsh" / "acp" / "patches").resolve())
+    assert process_confinement._named_grant_problem(str(session_dir), str(tmp_path), "runtime_home") is None
+    assert process_confinement._named_grant_problem(str(patch_file), str(tmp_path), "launch_file") is None
+    # Shared warm-pool ACP state dir must remain denied as a confined per-run runtime_home.
+    shared_state = tmp_path / ".local" / "dsh" / "acp" / "state" / "deadbeef" / "full"
+    assert process_confinement._named_grant_problem(str(shared_state), str(tmp_path), "runtime_home") is not None
+    profile = process_confinement.seatbelt_profile(req)
+    assert str(session_dir.resolve()) in profile
+    assert str(patch_file.resolve()) in profile
