@@ -2443,7 +2443,7 @@ class ManagerAgent:
         """Ensure unattended scheduled employee-mode tasks do not hang in ``executing`` when the coordinator
         finishes a turn with no running live workers and did not explicitly call ``looper_task_finish``."""
         task_id = _coordinator_task_id(envelope)
-        if not task_id or asked:
+        if not task_id:
             return
         try:
             from .. import projects as projects_mod
@@ -2452,12 +2452,16 @@ class ManagerAgent:
             lw = projects_mod.current_live_workers()
             if lw is None:
                 return
+            if asked:
+                if not failed_error and hasattr(lw, "clear_coordinator_retry"):
+                    lw.clear_coordinator_retry(task_id)
+                return
             task = await db_tasks.get_task(task_id)
-            if (
-                task is None
-                or task.get("coordinator_mode") != "employee"
-                or task.get("status") not in ("pending", "executing")
-            ):
+            if task is None or task.get("coordinator_mode") != "employee":
+                return
+            if task.get("status") not in ("pending", "executing"):
+                if not failed_error and hasattr(lw, "clear_coordinator_retry"):
+                    lw.clear_coordinator_retry(task_id)
                 return
             wake = envelope.metadata.get("live_worker_wake")
             wake_reason = wake.get("reason") if isinstance(wake, Mapping) else None

@@ -1233,3 +1233,356 @@ def test_manager_routes_non_scheduled_employee_wake_failure_and_clears_retry_on_
         )
     )
     assert legacy_unstarted == [("task-emp-mgr-1", "legacy startup error")]
+
+
+def test_coordinator_wake_failure_coalesces_bursts_and_upgrades_full_requirement(
+    tmp_path: Path, monkeypatch
+):
+    from looper.db import activity as db_activity, live_workers as db_lw, tasks as db_tasks
+
+    bus = MessageBus(tmp_path)
+    published = []
+    orig_publish = bus.publish
+
+    async def capture_publish(envelope):
+        published.append(envelope)
+        return await orig_publish(envelope)
+
+    bus.publish = capture_publish  # type: ignore[method-assign]
+
+    coord = live_workers.LiveWorkerPool(bus=bus)
+    coord.unstarted_retry_delays = (0.04, 0.04)
+
+    task_row = {
+        "id": "task-burst-1",
+        "project_id": "proj-1",
+        "manager_id": "manager-bot",
+        "title": "Burst triage",
+        "requirement": "Full requirement needed after restart upgrade.",
+        "work_dir": "/tmp/work",
+        "status": "executing",
+        "coordinator_mode": "employee",
+        "coordinator_session_key": "task:web:task-burst-1",
+    }
+    dispatches_state = [{"id": "lw-1", "state": "idle"}]
+    gate = asyncio.Event()
+    in_list = 0
+
+    async def fake_get_task(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_get_task_coordinator(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_list_dispatches(task_id=None, **kwargs):
+        nonlocal in_list
+        in_list += 1
+        if not gate.is_set():
+            await gate.wait()
+        return list(dispatches_state)
+
+    monkeypatch.setattr(db_tasks, "get_task", fake_get_task)
+    monkeypatch.setattr(db_lw, "get_task_coordinator", fake_get_task_coordinator)
+    monkeypatch.setattr(db_lw, "list_dispatches", fake_list_dispatches)
+    monkeypatch.setattr(db_activity, "insert_activity", AsyncMock(return_value=1))
+
+    async def scenario():
+        # 1. Two concurrent failures coalesce onto 1 timer without burning attempt #2.
+        t1 = asyncio.create_task(
+            coord.handle_coordinator_wake_failure(
+                task_row["id"], error="resident_busy 1", wake_reason="worker_completed"
+            )
+        )
+        t2 = asyncio.create_task(
+            coord.handle_coordinator_wake_failure(
+                task_row["id"], error="resident_busy 2", wake_reason="worker_completed"
+            )
+        )
+        await asyncio.sleep(0.01)
+        gate.set()
+        res1, res2 = await asyncio.gather(t1, t2)
+        assert res1 == "retry_scheduled"
+        assert res2 == "retry_scheduled"
+        assert coord._unstarted_retry_attempts.get(task_row["id"]) == 1
+        assert coord._coordinator_retry_full_req.get(task_row["id"]) is False
+        assert task_row["id"] in coord._unstarted_retry_timers
+
+        # 2. A restart failure while timer is armed upgrades full_requirement False -> True at same attempt.
+        res3 = await coord.handle_coordinator_wake_failure(
+            task_row["id"], error="resident_busy 3", wake_reason="restart"
+        )
+        assert res3 == "retry_scheduled"
+        assert coord._unstarted_retry_attempts.get(task_row["id"]) == 1
+        assert coord._coordinator_retry_full_req.get(task_row["id"]) is True
+
+        await asyncio.sleep(0.1)
+        assert len(published) == 1
+        assert published[0].metadata["live_worker_wake"]["reason"] == "restart_retry"
+        assert "Full requirement needed after restart upgrade." in published[0].payload["text"]
+
+        # 3. Concurrent clear_coordinator_retry during DB await causes stale failure to return ignored (no zombie timer).
+        gate.clear()
+        stale_task = asyncio.create_task(
+            coord.handle_coordinator_wake_failure(
+                task_row["id"], error="stale error", wake_reason="worker_completed"
+            )
+        )
+        await asyncio.sleep(0.01)
+        coord.clear_coordinator_retry(task_row["id"])
+        gate.set()
+        assert await stale_task == "ignored"
+        assert task_row["id"] not in coord._unstarted_retry_timers
+        assert task_row["id"] not in coord._unstarted_retry_attempts
+
+        await coord.stop_all()
+
+    asyncio.run(scenario())
+
+
+def test_coordinator_wake_retry_mid_flight_clear_prevents_stale_wake(
+    tmp_path: Path, monkeypatch
+):
+    from looper.db import activity as db_activity, live_workers as db_lw, tasks as db_tasks
+
+    bus = MessageBus(tmp_path)
+    published = []
+    orig_publish = bus.publish
+
+    async def capture_publish(envelope):
+        published.append(envelope)
+        return await orig_publish(envelope)
+
+    bus.publish = capture_publish  # type: ignore[method-assign]
+
+    coord = live_workers.LiveWorkerPool(bus=bus)
+    coord.unstarted_retry_delays = (0.02,)
+
+    task_row = {
+        "id": "task-midflight-1",
+        "project_id": "proj-1",
+        "manager_id": "manager-bot",
+        "title": "Mid-flight cancel",
+        "requirement": "Test cancel.",
+        "work_dir": "/tmp/work",
+        "status": "executing",
+        "coordinator_mode": "employee",
+        "coordinator_session_key": "task:web:task-midflight-1",
+    }
+    dispatches_state = [{"id": "lw-1", "state": "idle"}]
+    entered_fire_db = asyncio.Event()
+    release_fire_db = asyncio.Event()
+    list_calls = 0
+
+    async def fake_get_task(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_get_task_coordinator(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_list_dispatches(task_id=None, **kwargs):
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 2:
+            # Inside _fire_coordinator_wake_retry: pause so clear_coordinator_retry runs mid-flight.
+            entered_fire_db.set()
+            await release_fire_db.wait()
+        return list(dispatches_state)
+
+    monkeypatch.setattr(db_tasks, "get_task", fake_get_task)
+    monkeypatch.setattr(db_lw, "get_task_coordinator", fake_get_task_coordinator)
+    monkeypatch.setattr(db_lw, "list_dispatches", fake_list_dispatches)
+    monkeypatch.setattr(db_activity, "insert_activity", AsyncMock(return_value=1))
+
+    async def scenario():
+        res = await coord.handle_coordinator_wake_failure(
+            task_row["id"], error="timeout", wake_reason="worker_completed"
+        )
+        assert res == "retry_scheduled"
+        await asyncio.wait_for(entered_fire_db.wait(), timeout=2.0)
+        assert task_row["id"] in coord._coordinator_retry_in_flight
+
+        # Clear while _fire_coordinator_wake_retry is suspended mid-flight.
+        coord.clear_coordinator_retry(task_row["id"])
+        release_fire_db.set()
+        await asyncio.sleep(0.05)
+
+        assert published == []
+        assert task_row["id"] not in coord._coordinator_retry_in_flight
+        assert task_row["id"] not in coord._unstarted_retry_timers
+        await coord.stop_all()
+
+    asyncio.run(scenario())
+
+
+def test_coordinator_wake_retry_publish_exception_advances_chain_and_settles_failed(
+    tmp_path: Path, monkeypatch
+):
+    from looper.db import activity as db_activity, live_workers as db_lw, tasks as db_tasks
+
+    bus = MessageBus(tmp_path)
+    publish_attempts = 0
+
+    async def failing_publish(_envelope):
+        nonlocal publish_attempts
+        publish_attempts += 1
+        raise RuntimeError(f"bus down #{publish_attempts}")
+
+    bus.publish = failing_publish  # type: ignore[method-assign]
+
+    coord = live_workers.LiveWorkerPool(bus=bus)
+    coord.unstarted_retry_delays = (0.02, 0.02)
+
+    task_row = {
+        "id": "task-pub-err-1",
+        "project_id": "proj-1",
+        "manager_id": "manager-bot",
+        "title": "Publish exception recovery",
+        "requirement": "Recover from bus failures.",
+        "work_dir": "/tmp/work",
+        "status": "executing",
+        "coordinator_mode": "employee",
+        "coordinator_session_key": "task:web:task-pub-err-1",
+    }
+    dispatches_state: list[dict] = [{"id": "lw-1", "state": "idle"}]
+    finished_calls: list[dict] = []
+    finished_event = asyncio.Event()
+
+    async def fake_get_task(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_get_task_coordinator(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_list_dispatches(task_id=None, **kwargs):
+        return list(dispatches_state)
+
+    async def fake_finish_task(**kwargs):
+        finished_calls.append(kwargs)
+        task_row["status"] = kwargs["status"]
+        finished_event.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(db_tasks, "get_task", fake_get_task)
+    monkeypatch.setattr(db_lw, "get_task_coordinator", fake_get_task_coordinator)
+    monkeypatch.setattr(db_lw, "list_dispatches", fake_list_dispatches)
+    monkeypatch.setattr(db_activity, "insert_activity", AsyncMock(return_value=1))
+    monkeypatch.setattr(coord, "finish_task", fake_finish_task)
+
+    async def scenario():
+        # 1. Post-worker retry chain advances on bus.publish exceptions and settles failed.
+        res = await coord.handle_coordinator_wake_failure(
+            task_row["id"], error="initial timeout", wake_reason="worker_completed"
+        )
+        assert res == "retry_scheduled"
+        await asyncio.wait_for(finished_event.wait(), timeout=2.0)
+        assert publish_attempts == 2
+        assert len(finished_calls) == 1
+        assert finished_calls[0]["status"] == "failed"
+        assert "bus down #2" in finished_calls[0]["summary"]
+
+        # 2. Unstarted retry chain also advances on bus.publish exceptions and settles failed.
+        publish_attempts_before = publish_attempts
+        task_row["status"] = "executing"
+        dispatches_state.clear()
+        finished_calls.clear()
+        finished_event.clear()
+        res_unstarted = await coord.handle_unstarted_coordinator_failure(
+            task_row["id"], error="initial startup err"
+        )
+        assert res_unstarted == "retry_scheduled"
+        await asyncio.wait_for(finished_event.wait(), timeout=2.0)
+        assert publish_attempts - publish_attempts_before == 2
+        assert len(finished_calls) == 1
+        assert finished_calls[0]["status"] == "failed"
+        assert "Coordinator failed to start after 3 attempts" in finished_calls[0]["summary"]
+
+        await coord.stop_all()
+
+    asyncio.run(scenario())
+
+
+def test_manager_clears_coordinator_retry_on_asked_and_waiting_user(monkeypatch):
+    from types import SimpleNamespace
+
+    from looper.agents import projects as projects_mod
+    from looper.agents.message import AgentAddress, MessageEnvelope, MessageType
+    from looper.db import tasks as db_tasks
+
+    cleared: list[str] = []
+    finish_calls: list[dict] = []
+
+    class _FakeLW:
+        def clear_coordinator_retry(self, task_id: str) -> None:
+            cleared.append(task_id)
+
+        async def finish_task(self, **kwargs):
+            finish_calls.append(kwargs)
+            return {"ok": True}
+
+    monkeypatch.setattr(projects_mod, "current_live_workers", lambda: _FakeLW())
+    get_task_mock = AsyncMock(return_value={
+        "id": "task-ask-1",
+        "status": "waiting_user",
+        "coordinator_mode": "employee",
+        "coordinator_session_key": "task:web:task-ask-1",
+        "schedule_id": None,
+    })
+    monkeypatch.setattr(db_tasks, "get_task", get_task_mock)
+
+    fake_mgr = SimpleNamespace(_log="manager")
+    env = MessageEnvelope.create(
+        source=AgentAddress(agent_type="channel", agent_id="channel-web"),
+        target=AgentAddress(agent_type="manager", agent_id="manager"),
+        message_type=MessageType.USER_MESSAGE,
+        payload={"text": "clarify"},
+        metadata={
+            "task_id": "task-ask-1",
+            "live_worker_wake": {"task_id": "task-ask-1", "reason": "coordinator_retry"},
+        },
+    )
+
+    # 1. asked=True on successful turn clears retries immediately without querying DB.
+    asyncio.run(
+        ManagerAgent._maybe_settle_scheduled_employee_task(
+            fake_mgr, env, response_text="Please confirm?", asked=True
+        )
+    )
+    assert cleared == ["task-ask-1"]
+    assert get_task_mock.await_count == 0
+    assert finish_calls == []
+
+    # 2. asked=True with failed_error does NOT clear retries.
+    cleared.clear()
+    asyncio.run(
+        ManagerAgent._maybe_settle_scheduled_employee_task(
+            fake_mgr, env, failed_error="some error", asked=True
+        )
+    )
+    assert cleared == []
+
+    # 3. Successful turn when task transitioned to waiting_user / awaiting_budget clears retries.
+    for non_exec_status in ("waiting_user", "awaiting_budget"):
+        cleared.clear()
+        get_task_mock.return_value = {
+            "id": "task-ask-1",
+            "status": non_exec_status,
+            "coordinator_mode": "employee",
+            "coordinator_session_key": "task:web:task-ask-1",
+            "schedule_id": None,
+        }
+        asyncio.run(
+            ManagerAgent._maybe_settle_scheduled_employee_task(
+                fake_mgr, env, response_text="Paused pending input."
+            )
+        )
+        assert cleared == ["task-ask-1"]
+        assert finish_calls == []
+
+    # 4. Failed turn when task is waiting_user does NOT clear retries.
+    cleared.clear()
+    asyncio.run(
+        ManagerAgent._maybe_settle_scheduled_employee_task(
+            fake_mgr, env, failed_error="transient error"
+        )
+    )
+    assert cleared == []

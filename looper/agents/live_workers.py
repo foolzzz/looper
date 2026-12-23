@@ -1075,6 +1075,9 @@ class LiveWorkerPool:
         self._unstarted_retry_timers: dict[str, asyncio.TimerHandle] = {}
         self._unstarted_retry_attempts: dict[str, int] = {}
         self._unstarted_retry_tasks: set[asyncio.Task[None]] = set()
+        self._coordinator_retry_gen: dict[str, int] = {}
+        self._coordinator_retry_full_req: dict[str, bool] = {}
+        self._coordinator_retry_in_flight: dict[str, asyncio.Task[None]] = {}
         self.unstarted_retry_delays: tuple[float, ...] = (15.0, 45.0, 120.0)
         self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
         self._message_seq: int = 0
@@ -1110,11 +1113,21 @@ class LiveWorkerPool:
             return False
 
     def clear_coordinator_retry(self, task_id: str) -> None:
-        """Cancel any scheduled coordinator wake retry timer and reset retry attempts for ``task_id``."""
+        """Cancel any scheduled or in-flight coordinator wake retry and reset retry state for ``task_id``."""
+        self._coordinator_retry_gen[task_id] = self._coordinator_retry_gen.get(task_id, 0) + 1
         retry_timer = self._unstarted_retry_timers.pop(task_id, None)
         if retry_timer is not None:
             retry_timer.cancel()
         self._unstarted_retry_attempts.pop(task_id, None)
+        self._coordinator_retry_full_req.pop(task_id, None)
+        in_flight = self._coordinator_retry_in_flight.pop(task_id, None)
+        if in_flight is not None and not in_flight.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if in_flight is not current:
+                in_flight.cancel()
 
     def cancel_pending_wakes(self, task_id: str) -> None:
         """Cancel any scheduled debounced coordinator wake or startup retry for ``task_id``."""
@@ -1641,10 +1654,21 @@ class LiveWorkerPool:
         self._operator_wake_timers.clear()
         self._operator_wake_notes.clear()
         self._operator_wake_reasons.clear()
+        tracked_retry_tasks = (
+            set(self._coordinator_retry_gen)
+            | set(self._unstarted_retry_timers)
+            | set(self._unstarted_retry_attempts)
+            | set(self._coordinator_retry_full_req)
+            | set(self._coordinator_retry_in_flight)
+        )
+        for tid in tracked_retry_tasks:
+            self._coordinator_retry_gen[tid] = self._coordinator_retry_gen.get(tid, 0) + 1
         for timer in list(self._unstarted_retry_timers.values()):
             timer.cancel()
         self._unstarted_retry_timers.clear()
         self._unstarted_retry_attempts.clear()
+        self._coordinator_retry_full_req.clear()
+        self._coordinator_retry_in_flight.clear()
         for t in list(self._unstarted_retry_tasks):
             if not t.done():
                 t.cancel()
@@ -4406,6 +4430,7 @@ class LiveWorkerPool:
                         ev_kind = "room" if kind == "room" else "turn_start"
                         handle.append_event(ev_kind, formatted[:500], {"kind": kind, "message_id": message_id})
                         self._launch_turn_locked(handle, formatted)
+                        self.clear_coordinator_retry(task_id)
                         if updated_row is not None:
                             self._publish_state(updated_row)
                         delivery_modes.append("dispatched_idle")
@@ -4486,6 +4511,7 @@ class LiveWorkerPool:
                 item=item,
                 existing=row,
             )
+            self.clear_coordinator_retry(task_id)
             delivery_modes.append("resumed")
             interrupt_statuses.append("resumed")
 
@@ -5069,6 +5095,7 @@ class LiveWorkerPool:
                 await db_room.settle_open_threads_on_complete(task_id)
 
         await db_tasks.update_task_status(task_id, status, result_summary=summary, notify=False)
+        self.cancel_pending_wakes(task_id)
         await self._advance_task_phase(task_id, "completed" if status == "completed" else "failed")
         from ..db import activity as db_activity
 
@@ -5407,6 +5434,46 @@ class LiveWorkerPool:
         await self._bus.publish(envelope)
         return True
 
+    def _arm_coordinator_retry_timer(
+        self,
+        task_id: str,
+        *,
+        delay: float,
+        expected_gen: int,
+        task_name: str,
+        coro_factory: Callable[[], Awaitable[None]],
+    ) -> bool:
+        """Synchronously arm the single per-task coordinator retry timer (zero awaits)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        existing_timer = self._unstarted_retry_timers.pop(task_id, None)
+        if existing_timer is not None:
+            existing_timer.cancel()
+
+        def _fire() -> None:
+            self._unstarted_retry_timers.pop(task_id, None)
+            self._coordinator_retry_full_req.pop(task_id, None)
+            if self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
+                return
+            try:
+                t = asyncio.create_task(coro_factory(), name=task_name)
+                self._unstarted_retry_tasks.add(t)
+                self._coordinator_retry_in_flight[task_id] = t
+
+                def _cleanup(done_task: asyncio.Task[None]) -> None:
+                    self._unstarted_retry_tasks.discard(done_task)
+                    if self._coordinator_retry_in_flight.get(task_id) is done_task:
+                        self._coordinator_retry_in_flight.pop(task_id, None)
+
+                t.add_done_callback(_cleanup)
+            except RuntimeError:
+                pass
+
+        self._unstarted_retry_timers[task_id] = loop.call_later(delay, _fire)
+        return True
+
     async def handle_unstarted_coordinator_failure(self, task_id: str, *, error: str) -> str:
         """Retry an employee-mode task whose initial coordinator wake failed before dispatching any worker.
 
@@ -5415,6 +5482,7 @@ class LiveWorkerPool:
         fails with zero worker dispatches, settles the task as ``failed`` so it never hangs in
         ``executing`` forever.
         """
+        entry_gen = self._coordinator_retry_gen.get(task_id, 0)
         task = await db_tasks.get_task(task_id)
         if (
             task is None
@@ -5426,53 +5494,64 @@ class LiveWorkerPool:
         if dispatches:
             self.clear_coordinator_retry(task_id)
             return "has_dispatches"
+        if self._coordinator_retry_gen.get(task_id, 0) != entry_gen:
+            return "ignored"
 
         clean_error = (error or "Coordinator failed to start.").strip()
         delays = tuple(self.unstarted_retry_delays)
+        if task_id in self._unstarted_retry_timers:
+            if not self._coordinator_retry_full_req.get(task_id, False) and self._bus is not None and delays:
+                cur_attempt = max(1, self._unstarted_retry_attempts.get(task_id, 1))
+                delay = max(0.01, float(delays[min(cur_attempt - 1, len(delays) - 1)]))
+                self._coordinator_retry_full_req[task_id] = True
+                self._arm_coordinator_retry_timer(
+                    task_id,
+                    delay=delay,
+                    expected_gen=entry_gen,
+                    task_name=f"live-coord-start-retry:{task_id}:{cur_attempt}",
+                    coro_factory=lambda: self._fire_unstarted_coordinator_retry(
+                        task_id,
+                        attempt=cur_attempt,
+                        total_retries=len(delays),
+                        last_error=clean_error,
+                        expected_gen=entry_gen,
+                    ),
+                )
+            return "retry_scheduled"
+
         attempt = self._unstarted_retry_attempts.get(task_id, 0)
         if attempt < len(delays) and self._bus is not None:
             delay = max(0.01, float(delays[attempt]))
             next_attempt = attempt + 1
-            self._unstarted_retry_attempts[task_id] = next_attempt
-            existing_timer = self._unstarted_retry_timers.pop(task_id, None)
-            if existing_timer is not None:
-                existing_timer.cancel()
-            from ..db import activity as db_activity
-
-            await self._record_task_activity(
+            armed = self._arm_coordinator_retry_timer(
                 task_id,
-                worker="coordinator",
-                kind="phase",
-                category=db_activity.ActivityCategory.PROGRESS,
-                summary=(
-                    f"Coordinator startup failed ({clean_error[:200]}); "
-                    f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
-                )[:500],
+                delay=delay,
+                expected_gen=entry_gen,
+                task_name=f"live-coord-start-retry:{task_id}:{next_attempt}",
+                coro_factory=lambda: self._fire_unstarted_coordinator_retry(
+                    task_id,
+                    attempt=next_attempt,
+                    total_retries=len(delays),
+                    last_error=clean_error,
+                    expected_gen=entry_gen,
+                ),
             )
+            if armed:
+                self._unstarted_retry_attempts[task_id] = next_attempt
+                self._coordinator_retry_full_req[task_id] = True
+                from ..db import activity as db_activity
 
-            def _fire() -> None:
-                self._unstarted_retry_timers.pop(task_id, None)
-                try:
-                    t = asyncio.create_task(
-                        self._fire_unstarted_coordinator_retry(
-                            task_id,
-                            attempt=next_attempt,
-                            total_retries=len(delays),
-                            last_error=clean_error,
-                        ),
-                        name=f"live-coord-start-retry:{task_id}:{next_attempt}",
-                    )
-                    self._unstarted_retry_tasks.add(t)
-                    t.add_done_callback(self._unstarted_retry_tasks.discard)
-                except RuntimeError:
-                    pass
-
-            try:
-                loop = asyncio.get_running_loop()
-                self._unstarted_retry_timers[task_id] = loop.call_later(delay, _fire)
+                await self._record_task_activity(
+                    task_id,
+                    worker="coordinator",
+                    kind="phase",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary=(
+                        f"Coordinator startup failed ({clean_error[:200]}); "
+                        f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
+                    )[:500],
+                )
                 return "retry_scheduled"
-            except RuntimeError:
-                pass
 
         self.clear_coordinator_retry(task_id)
         await self.finish_task(
@@ -5491,21 +5570,26 @@ class LiveWorkerPool:
         attempt: int,
         total_retries: int,
         last_error: str,
+        expected_gen: int,
     ) -> None:
-        if self._bus is None:
+        if self._bus is None or self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
             return
         try:
             task = await db_tasks.get_task(task_id)
+            if self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
+                return
             if (
                 task is None
                 or task.get("coordinator_mode") != "employee"
                 or task.get("status") not in ("pending", "executing")
             ):
-                self._unstarted_retry_attempts.pop(task_id, None)
+                self.clear_coordinator_retry(task_id)
                 return
             dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+            if self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
+                return
             if dispatches:
-                self._unstarted_retry_attempts.pop(task_id, None)
+                self.clear_coordinator_retry(task_id)
                 return
             from . import projects as projects_mod
 
@@ -5522,8 +5606,20 @@ class LiveWorkerPool:
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.warning("live_workers: unstarted coordinator retry failed for task %s", task_id, exc_info=True)
+            if self._coordinator_retry_gen.get(task_id, 0) == expected_gen:
+                try:
+                    await self.handle_unstarted_coordinator_failure(
+                        task_id,
+                        error=str(exc) or type(exc).__name__,
+                    )
+                except Exception:
+                    logger.warning(
+                        "live_workers: failed to advance unstarted coordinator retry chain for task %s",
+                        task_id,
+                        exc_info=True,
+                    )
 
     async def handle_coordinator_wake_failure(
         self,
@@ -5543,6 +5639,7 @@ class LiveWorkerPool:
           backoff and settles the task as ``failed`` if all retries are exhausted. Manual human turns
           (``wake_reason is None``) are never auto-retried or auto-failed.
         """
+        entry_gen = self._coordinator_retry_gen.get(task_id, 0)
         task = await db_tasks.get_task(task_id)
         if (
             task is None
@@ -5551,6 +5648,8 @@ class LiveWorkerPool:
         ):
             return "ignored"
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+        if self._coordinator_retry_gen.get(task_id, 0) != entry_gen:
+            return "ignored"
         if not dispatches:
             return await self.handle_unstarted_coordinator_failure(task_id, error=error)
         if any(r.get("state") in ("starting", "working") for r in dispatches):
@@ -5569,52 +5668,63 @@ class LiveWorkerPool:
         )
         clean_error = (error or "Coordinator wake failed.").strip()
         delays = tuple(self.unstarted_retry_delays)
+        if task_id in self._unstarted_retry_timers:
+            if full_requirement and not self._coordinator_retry_full_req.get(task_id, False) and self._bus is not None and delays:
+                cur_attempt = max(1, self._unstarted_retry_attempts.get(task_id, 1))
+                delay = max(0.01, float(delays[min(cur_attempt - 1, len(delays) - 1)]))
+                self._coordinator_retry_full_req[task_id] = True
+                self._arm_coordinator_retry_timer(
+                    task_id,
+                    delay=delay,
+                    expected_gen=entry_gen,
+                    task_name=f"live-coord-wake-retry:{task_id}:{cur_attempt}",
+                    coro_factory=lambda: self._fire_coordinator_wake_retry(
+                        task_id,
+                        attempt=cur_attempt,
+                        total_retries=len(delays),
+                        last_error=clean_error,
+                        full_requirement=True,
+                        original_reason=reason_str,
+                        expected_gen=entry_gen,
+                    ),
+                )
+            return "retry_scheduled"
+
         attempt = self._unstarted_retry_attempts.get(task_id, 0)
         if attempt < len(delays) and self._bus is not None:
             delay = max(0.01, float(delays[attempt]))
             next_attempt = attempt + 1
-            self._unstarted_retry_attempts[task_id] = next_attempt
-            existing_timer = self._unstarted_retry_timers.pop(task_id, None)
-            if existing_timer is not None:
-                existing_timer.cancel()
-            from ..db import activity as db_activity
-
-            await self._record_task_activity(
+            armed = self._arm_coordinator_retry_timer(
                 task_id,
-                worker="coordinator",
-                kind="phase",
-                category=db_activity.ActivityCategory.PROGRESS,
-                summary=(
-                    f"Coordinator wake ({reason_str}) failed ({clean_error[:200]}); "
-                    f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
-                )[:500],
+                delay=delay,
+                expected_gen=entry_gen,
+                task_name=f"live-coord-wake-retry:{task_id}:{next_attempt}",
+                coro_factory=lambda: self._fire_coordinator_wake_retry(
+                    task_id,
+                    attempt=next_attempt,
+                    total_retries=len(delays),
+                    last_error=clean_error,
+                    full_requirement=full_requirement,
+                    original_reason=reason_str,
+                    expected_gen=entry_gen,
+                ),
             )
+            if armed:
+                self._unstarted_retry_attempts[task_id] = next_attempt
+                self._coordinator_retry_full_req[task_id] = full_requirement
+                from ..db import activity as db_activity
 
-            def _fire() -> None:
-                self._unstarted_retry_timers.pop(task_id, None)
-                try:
-                    t = asyncio.create_task(
-                        self._fire_coordinator_wake_retry(
-                            task_id,
-                            attempt=next_attempt,
-                            total_retries=len(delays),
-                            last_error=clean_error,
-                            full_requirement=full_requirement,
-                            original_reason=reason_str,
-                        ),
-                        name=f"live-coord-wake-retry:{task_id}:{next_attempt}",
-                    )
-                    self._unstarted_retry_tasks.add(t)
-                    t.add_done_callback(self._unstarted_retry_tasks.discard)
-                except RuntimeError:
-                    pass
-
-            try:
-                loop = asyncio.get_running_loop()
-                self._unstarted_retry_timers[task_id] = loop.call_later(delay, _fire)
+                await self._record_task_activity(
+                    task_id,
+                    worker="coordinator",
+                    kind="phase",
+                    category=db_activity.ActivityCategory.PROGRESS,
+                    summary=(
+                        f"Coordinator wake ({reason_str}) failed ({clean_error[:200]}); "
+                        f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
+                    )[:500],
+                )
                 return "retry_scheduled"
-            except RuntimeError:
-                pass
 
         self.clear_coordinator_retry(task_id)
         await self.finish_task(
@@ -5638,11 +5748,14 @@ class LiveWorkerPool:
         last_error: str,
         full_requirement: bool,
         original_reason: str,
+        expected_gen: int,
     ) -> None:
-        if self._bus is None:
+        if self._bus is None or self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
             return
         try:
             task = await db_tasks.get_task(task_id)
+            if self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
+                return
             if (
                 task is None
                 or task.get("coordinator_mode") != "employee"
@@ -5651,6 +5764,8 @@ class LiveWorkerPool:
                 self.clear_coordinator_retry(task_id)
                 return
             dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+            if self._coordinator_retry_gen.get(task_id, 0) != expected_gen:
+                return
             if any(r.get("state") in ("starting", "working") for r in dispatches):
                 self.clear_coordinator_retry(task_id)
                 return
@@ -5669,7 +5784,7 @@ class LiveWorkerPool:
                     ),
                 )
             else:
-                await self.wake_coordinator(
+                woke = await self.wake_coordinator(
                     task_id,
                     reason="coordinator_retry",
                     summary=(
@@ -5679,10 +5794,26 @@ class LiveWorkerPool:
                         "looper_task_finish when ready."
                     ),
                 )
+                if not woke:
+                    self.clear_coordinator_retry(task_id)
+                    return
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.warning("live_workers: coordinator wake retry failed for task %s", task_id, exc_info=True)
+            if self._coordinator_retry_gen.get(task_id, 0) == expected_gen:
+                try:
+                    await self.handle_coordinator_wake_failure(
+                        task_id,
+                        error=str(exc) or type(exc).__name__,
+                        wake_reason="restart_retry" if full_requirement else "coordinator_retry",
+                    )
+                except Exception:
+                    logger.warning(
+                        "live_workers: failed to advance coordinator wake retry chain for task %s",
+                        task_id,
+                        exc_info=True,
+                    )
 
     # --- Direct Workbench Worker Chat (live_worker & specialist targets) ---
 
