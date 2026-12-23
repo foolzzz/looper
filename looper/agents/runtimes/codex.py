@@ -137,6 +137,7 @@ CODEX = CodexHome("CODEX_HOME", "config.toml", "", "codex", HOME_LAYOUT_ID, code
 class CodexRuntime(RuntimeAdapter):
     room_push = RoomPush.STEER
     first_event_known = True
+    resident_compaction_events = True
     home: ClassVar[CodexHome] = CODEX
     can_replace_system_prompt = True
     type = "codex"

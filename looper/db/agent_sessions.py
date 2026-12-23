@@ -21,6 +21,35 @@ import asyncpg
 from .connection import _connection, get_pool
 
 
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _parse_json_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [dict(item) for item in parsed if isinstance(item, Mapping)]
+
+
 async def get_session(
     agent_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any] | None:
@@ -30,7 +59,8 @@ async def get_session(
     pool = pool or get_pool()
     row = await pool.fetchrow(
         "SELECT session_id, session_totals, runtime_type, provider_id, profile_id, clean_start, "
-        "selected_profile_id, pending_handoff, context_tokens "
+        "selected_profile_id, pending_handoff, context_tokens, "
+        "provider_handle_chain, context_boundary_seq, context_receipts, compaction_gen "
         "FROM agent_sessions WHERE agent_id = $1", agent_id,
     )
     if row is None:
@@ -39,7 +69,11 @@ async def get_session(
     saved = {"session_id": row["session_id"], "session_totals": json.loads(totals) if isinstance(totals, str) else {},
              "runtime_type": row["runtime_type"], "provider_id": row["provider_id"],
              "profile_id": row["profile_id"], "clean_start": row["clean_start"],
-             "selected_profile_id": row["selected_profile_id"]}
+             "selected_profile_id": row["selected_profile_id"],
+             "provider_handle_chain": _parse_json_dict_list(row["provider_handle_chain"]),
+             "context_boundary_seq": int(row["context_boundary_seq"] or 0),
+             "context_receipts": _parse_json_obj(row["context_receipts"]),
+             "compaction_gen": int(row["compaction_gen"] or 0)}
     if row["pending_handoff"] is not None:
         saved["pending_handoff"] = row["pending_handoff"]
     if row["context_tokens"] is not None:
@@ -188,3 +222,79 @@ async def set_leads_session(agent_id: str, session_id: str, *,
     await pool.execute("INSERT INTO agent_sessions (agent_id, leads_session_id) VALUES ($1, $2) "
                        "ON CONFLICT (agent_id) DO UPDATE SET leads_session_id = EXCLUDED.leads_session_id", agent_id,
                        session_id)
+
+
+async def update_context_receipts(
+    agent_id: str,
+    receipts: Mapping[str, Any],
+    *,
+    expected_compaction_gen: int | None = None,
+    replace: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Persist compact ``context_receipts`` on ``agent_sessions`` with optional ``compaction_gen`` CAS guard."""
+    pool = pool or get_pool()
+    payload = json.dumps(dict(receipts), ensure_ascii=False)
+    expr = "$2::jsonb" if replace else "COALESCE(context_receipts, '{}'::jsonb) || $2::jsonb"
+    if expected_compaction_gen is not None:
+        status = await pool.execute(
+            f"UPDATE agent_sessions SET context_receipts = {expr}, updated_at = now() "
+            "WHERE agent_id = $1 AND compaction_gen = $3",
+            agent_id, payload, int(expected_compaction_gen),
+        )
+    else:
+        status = await pool.execute(
+            f"UPDATE agent_sessions SET context_receipts = {expr}, updated_at = now() "
+            "WHERE agent_id = $1",
+            agent_id, payload,
+        )
+    return not status.endswith(" 0")
+
+
+async def append_provider_handle_link(
+    agent_id: str,
+    link: Mapping[str, Any],
+    *,
+    max_links: int = 32,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Append one provider handle lineage entry to ``agent_sessions``."""
+    pool = pool or get_pool()
+    existing = await pool.fetchval(
+        "SELECT provider_handle_chain FROM agent_sessions WHERE agent_id = $1",
+        agent_id,
+    )
+    chain = _parse_json_dict_list(existing)
+    chain.append(dict(link))
+    if len(chain) > max_links:
+        chain = chain[-max_links:]
+    await pool.execute(
+        "UPDATE agent_sessions SET provider_handle_chain = $2::jsonb, updated_at = now() "
+        "WHERE agent_id = $1",
+        agent_id, json.dumps(chain, ensure_ascii=False),
+    )
+    return chain
+
+
+async def bump_compaction_gen(
+    agent_id: str,
+    *,
+    clear_receipts: bool = True,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Increment ``compaction_gen`` on ``agent_sessions`` and optionally clear ``context_receipts``."""
+    pool = pool or get_pool()
+    if clear_receipts:
+        val = await pool.fetchval(
+            "UPDATE agent_sessions SET compaction_gen = compaction_gen + 1, "
+            "context_receipts = '{}'::jsonb, updated_at = now() "
+            "WHERE agent_id = $1 RETURNING compaction_gen",
+            agent_id,
+        )
+    else:
+        val = await pool.fetchval(
+            "UPDATE agent_sessions SET compaction_gen = compaction_gen + 1, updated_at = now() "
+            "WHERE agent_id = $1 RETURNING compaction_gen",
+            agent_id,
+        )
+    return int(val or 0)

@@ -509,6 +509,7 @@ def _render_system_prompt(
     worktree_mode: str,
     memory_markdown: str = "",
     knowledge_section: str = "",
+    vault_section: str = "",
     direct_chat: bool = False,
 ) -> str:
     lines = [
@@ -522,6 +523,8 @@ def _render_system_prompt(
         lines.extend(["", memory_markdown.strip()])
     if knowledge_section.strip():
         lines.extend(["", knowledge_section.strip()])
+    if vault_section.strip():
+        lines.extend(["", vault_section.strip()])
     if direct_chat:
         lines.extend([
             "",
@@ -662,6 +665,9 @@ class _LiveHandle:
     current_activity: str | None = None
     current_activity_kind: str | None = None
     current_activity_started_at: str | None = None
+    context_receipts: dict[str, Any] = field(default_factory=dict)
+    pending_receipt_patch: dict[str, Any] = field(default_factory=dict)
+    compaction_gen: int = 0
 
     def record_activity(
         self,
@@ -1905,6 +1911,7 @@ class LiveWorkerPool:
         dispatch_id: str | None = None,
         memory_markdown: str = "",
         knowledge_section: str = "",
+        vault_section: str = "",
         direct_chat: bool = False,
     ) -> Path:
         if task_id is not None:
@@ -1924,6 +1931,7 @@ class LiveWorkerPool:
                 worktree_mode=worktree_mode,
                 memory_markdown=memory_markdown,
                 knowledge_section=knowledge_section,
+                vault_section=vault_section,
                 direct_chat=direct_chat,
             )
             prompt_file.write_text(content, encoding="utf-8")
@@ -2723,19 +2731,41 @@ class LiveWorkerPool:
                     f"resident specialist {specialist_id!r} reached max_concurrency ({max_conc})",
                 )
 
-        # Load project knowledge; when reusing an existing dispatch, keep its frozen knowledge_sha256 so
-        # mid-task knowledge edits never break same-task provider_session_id resume.
+        # Load project knowledge; keep launch knowledge_sha256 frozen in prompt_signature so mid-task
+        # edits never break provider_session_id resume, while delivering updates via <context_update> ride-along.
         proj_knowledge = await self._load_project_knowledge(project_id, str(item["work_dir"]))
+        latest_knowledge_sha = proj_knowledge.sha256
         if existing is not None and reuse_existing and existing.get("knowledge_sha256") is not None:
             knowledge_sha256: str | None = str(existing["knowledge_sha256"]) or None
         else:
-            knowledge_sha256 = proj_knowledge.sha256
+            knowledge_sha256 = latest_knowledge_sha
 
-        mcp_tools = (
+        latest_memory_ver: int | None = memory_version_used
+        latest_memory_md: str = memory_markdown
+        if specialist_id and existing is not None and reuse_existing:
+            try:
+                latest_mem = await db_specialists.get_memory(specialist_id)
+                if latest_mem is not None:
+                    latest_memory_ver = int(latest_mem["version"])
+                    latest_memory_md = str(latest_mem.get("rendered_markdown") or "")
+            except Exception:
+                pass
+
+        vault_cfg = await self._resolve_worker_vault(project_id, str(item["role_kind"]))
+        vault_section = ""
+        vault_tools: tuple[str, ...] = ()
+        if vault_cfg is not None:
+            from .ops import vault as ops_vault
+
+            vault_tools = tuple(t.name for t in ops_vault.tools_for(vault_cfg))
+            vault_section = ops_vault.run_section(vault_cfg)
+
+        base_mcp_tools = (
             ("looper_room_roster", "looper_room_post", "looper_room_inbox", "looper_room_read", "looper_room_watch", "looper_worker_done")
             if item["role_kind"] == "work"
             else ("looper_room_roster", "looper_room_post", "looper_room_inbox", "looper_room_read", "looper_worker_done")
         )
+        mcp_tools = (*base_mcp_tools, *vault_tools)
         effective_charter = str(item["role_charter"] or ("" if fresh_session else (existing.get("role_charter") if existing else "") or ""))
         sig = compute_prompt_signature(
             role_kind=item["role_kind"],
@@ -2764,7 +2794,28 @@ class LiveWorkerPool:
                     prev_paths=prev_paths,
                     new_paths=new_paths,
                 )
-                turn_prompt = f"{delta_prefix}\n\n{item['spec']}" if delta_prefix else str(item["spec"])
+                ctx_update, ctx_patch = self._build_worker_context_update(
+                    handle.context_receipts,
+                    prev_knowledge_sha=handle.knowledge_sha256,
+                    latest_knowledge_sha=latest_knowledge_sha,
+                    latest_knowledge_section=proj_knowledge.prompt_section,
+                    prev_memory_ver=handle.memory_version_used,
+                    latest_memory_ver=latest_memory_ver,
+                    latest_memory_markdown=latest_memory_md,
+                )
+                pb_block, pb_versions = await self._matched_playbooks_for_worker(
+                    manager_id,
+                    f"{item['role_key']}\n{new_charter}\n{item['spec']}",
+                    handle.context_receipts.get("playbooks"),
+                )
+                if pb_versions:
+                    prior_pb = dict(handle.context_receipts.get("playbooks") or {})
+                    prior_pb.update(pb_versions)
+                    ctx_patch["playbooks"] = prior_pb
+                if ctx_patch:
+                    handle.pending_receipt_patch.update(ctx_patch)
+                turn_parts = [p for p in (delta_prefix, ctx_update, pb_block, str(item["spec"])) if p]
+                turn_prompt = "\n\n".join(turn_parts)
                 if handle.state == "idle":
                     updated = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
@@ -2872,6 +2923,7 @@ class LiveWorkerPool:
                 tid,
                 seat,
                 room=True,
+                vault=vault_cfg,
                 mode=RoomInput.PUSHED,
                 live_worker=True,
             )
@@ -2889,6 +2941,7 @@ class LiveWorkerPool:
             dispatch_id=dispatch_id,
             memory_markdown=memory_markdown,
             knowledge_section=proj_knowledge.prompt_section,
+            vault_section=vault_section,
         )
         session_spec = WorkerSessionSpec(
             dispatch_id=dispatch_id,
@@ -2984,6 +3037,8 @@ class LiveWorkerPool:
             session_spec=session_spec,
             launch_settings=getattr(session, "_looper_launch_settings", None),
             launch=getattr(session, "_looper_launch", None),
+            context_receipts=dict((existing or {}).get("context_receipts") or {}) if reused else {},
+            compaction_gen=int((existing or {}).get("compaction_gen") or 0) if reused else 0,
         )
         new_handle.append_event(
             "resumed" if reused else "started",
@@ -2996,11 +3051,140 @@ class LiveWorkerPool:
         self._handles[dispatch_id] = new_handle
         self._by_seat[(tid, seat_key)] = dispatch_id
         self._publish_state(row, reused=reused)
-        prefixes = [p for p in (roster_prefix if not reused else "", delta_prefix) if p]
+        replacement_catchup = ""
+        if (
+            existing is not None
+            and reuse_existing
+            and not reused
+            and int(existing.get("turn_count") or 0) > 0
+        ):
+            from . import session_continuation
+
+            bundle = await session_continuation.build_live_worker_catchup(
+                existing,
+                exclude_latest_prompt=str(item["spec"]),
+                reason="worker prompt or profile changed",
+                runtime_root=self._runtime_root,
+                link_id=f"sig-{uuid.uuid4().hex[:8]}",
+            )
+            if bundle is not None:
+                replacement_catchup = bundle.prompt
+        ctx_update = ""
+        ctx_patch: dict[str, Any] = {}
+        if reused:
+            ctx_update, ctx_patch = self._build_worker_context_update(
+                new_handle.context_receipts,
+                prev_knowledge_sha=knowledge_sha256,
+                latest_knowledge_sha=latest_knowledge_sha,
+                latest_knowledge_section=proj_knowledge.prompt_section,
+                prev_memory_ver=memory_version_used,
+                latest_memory_ver=latest_memory_ver,
+                latest_memory_markdown=latest_memory_md,
+            )
+        pb_block, pb_versions = await self._matched_playbooks_for_worker(
+            manager_id,
+            f"{item['role_key']}\n{effective_charter}\n{item['spec']}",
+            new_handle.context_receipts.get("playbooks"),
+        )
+        if pb_versions:
+            prior_pb = dict(new_handle.context_receipts.get("playbooks") or {})
+            prior_pb.update(pb_versions)
+            ctx_patch["playbooks"] = prior_pb
+        if ctx_patch:
+            new_handle.pending_receipt_patch.update(ctx_patch)
+        prefixes = [
+            p for p in (
+                replacement_catchup,
+                roster_prefix if not reused else "",
+                delta_prefix,
+                ctx_update,
+                pb_block,
+            ) if p
+        ]
         turn_prompt = "\n\n".join([*prefixes, str(item["spec"])]) if prefixes else str(item["spec"])
         async with new_handle.lock:
             self._launch_turn_locked(new_handle, turn_prompt)
         return row, reused
+
+    async def _resolve_worker_vault(self, project_id: str | None, role_kind: str) -> Any:
+        if not project_id:
+            return None
+        try:
+            from dataclasses import replace as _dc_replace
+            from ..db import projects as db_projects
+            from . import vault as vault_mod
+
+            project = await db_projects.get_project(project_id)
+            if project is None:
+                return None
+            cfg = await vault_mod.for_project(project)
+            if cfg is None:
+                return None
+            if role_kind != "work" and (cfg.writable or cfg.generated):
+                cfg = _dc_replace(cfg, writable=(), generated=())
+            return cfg
+        except Exception:
+            logger.debug("could not resolve project vault for live worker (project=%s)", project_id, exc_info=True)
+            return None
+
+    async def _matched_playbooks_for_worker(
+        self,
+        manager_id: str | None,
+        query_text: str,
+        receipted: Any,
+    ) -> tuple[str, dict[str, int]]:
+        if not manager_id:
+            return "", {}
+        try:
+            from ..db import digital_employee_autonomy as db_de
+            from . import playbooks as pb_mod
+
+            async with asyncio.timeout(0.5):
+                rows = await db_de.list_playbooks(manager_id, enabled_only=True)
+        except Exception:
+            return "", {}
+        if not rows:
+            return "", {}
+        matched = pb_mod.select_relevant_playbooks(rows, query_text, max_playbooks=2, max_chars=3000)
+        if not matched:
+            return "", {}
+        receipted_map = receipted if isinstance(receipted, Mapping) else {}
+        fresh = [m for m in matched if receipted_map.get(m.playbook.slug) != m.playbook.version]
+        if not fresh:
+            return "", {}
+        rendered = pb_mod.render_playbook_injection(fresh, max_chars=3000)
+        if not rendered.strip():
+            return "", {}
+        return f"<matched_playbooks>\n{rendered.strip()}\n</matched_playbooks>", {
+            m.playbook.slug: m.playbook.version for m in fresh
+        }
+
+    @staticmethod
+    def _build_worker_context_update(
+        receipts: Mapping[str, Any],
+        *,
+        prev_knowledge_sha: str | None,
+        latest_knowledge_sha: str | None,
+        latest_knowledge_section: str,
+        prev_memory_ver: int | None,
+        latest_memory_ver: int | None,
+        latest_memory_markdown: str,
+    ) -> tuple[str, dict[str, Any]]:
+        parts: list[str] = []
+        patch: dict[str, Any] = {}
+        seen_ksha = receipts.get("knowledge_sha256") or prev_knowledge_sha
+        if latest_knowledge_sha and latest_knowledge_sha != seen_ksha and latest_knowledge_section.strip():
+            parts.append("### Updated Project Knowledge\n" + latest_knowledge_section.strip()[:2200])
+            patch["knowledge_sha256"] = latest_knowledge_sha
+        seen_mver = receipts.get("memory_version_used")
+        if seen_mver is None:
+            seen_mver = prev_memory_ver
+        if latest_memory_ver is not None and latest_memory_ver != seen_mver and latest_memory_markdown.strip():
+            parts.append(f"### Updated Module Memory (v{latest_memory_ver})\n" + latest_memory_markdown.strip()[:1600])
+            patch["memory_version_used"] = latest_memory_ver
+        if not parts:
+            return "", {}
+        return "<context_update>\n" + "\n\n".join(parts)[:4000] + "\n</context_update>", patch
 
     def _launch_turn_locked(self, handle: _LiveHandle, prompt: str) -> None:
         handle.turn_seq += 1
@@ -3611,6 +3795,75 @@ class LiveWorkerPool:
                 logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
                 result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
 
+            # Automatic one-shot recovery when resuming a saved worker provider session fails.
+            if (
+                getattr(result, "session_lost", False)
+                and not result.interrupted
+                and not handle.fenced
+                and self._handles.get(handle.dispatch_id) is handle
+                and handle.session_spec is not None
+                and handle.session_spec.resume_session_id
+            ):
+                lost_sid = handle.session_spec.resume_session_id
+                logger.warning(
+                    "live worker %s (%s): saved session %s could not be resumed; rebuilding with continuation catch-up",
+                    handle.dispatch_id,
+                    handle.seat_key,
+                    lost_sid,
+                )
+                with contextlib.suppress(Exception):
+                    await handle.session.stop()
+                link_id = f"lnk-{uuid.uuid4().hex[:10]}"
+                with contextlib.suppress(Exception):
+                    await db_live_workers.append_provider_handle_link(
+                        handle.dispatch_id,
+                        {
+                            "link_id": link_id,
+                            "runtime": handle.session.runtime_type,
+                            "native_session_id": lost_sid,
+                            "replace_reason": "restore_failed",
+                            "created_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                fresh_spec = WorkerSessionSpec(
+                    dispatch_id=handle.session_spec.dispatch_id,
+                    task_id=handle.session_spec.task_id,
+                    seat_key=handle.session_spec.seat_key,
+                    role_kind=handle.session_spec.role_kind,
+                    role_key=handle.session_spec.role_key,
+                    work_dir=handle.session_spec.work_dir,
+                    prompt_file=handle.session_spec.prompt_file,
+                    prompt_signature=handle.session_spec.prompt_signature,
+                    profile_id=handle.session_spec.profile_id,
+                    project_id=handle.session_spec.project_id,
+                    resume_session_id=None,
+                    mcp_token=handle.session_spec.mcp_token,
+                    specialist_id=handle.session_spec.specialist_id,
+                    memory_version_used=handle.session_spec.memory_version_used,
+                    knowledge=handle.session_spec.knowledge,
+                )
+                try:
+                    existing_for_catchup = await db_live_workers.get_dispatch(handle.dispatch_id) or {"id": handle.dispatch_id}
+                    from . import session_continuation
+
+                    bundle = await session_continuation.build_live_worker_catchup(
+                        existing_for_catchup,
+                        exclude_latest_prompt=current_prompt,
+                        reason=f"saved provider session {lost_sid} could not be resumed",
+                        runtime_root=self._runtime_root,
+                        link_id=link_id,
+                    )
+                    rebuilt_session = await self._build_session(fresh_spec)
+                    handle.session = rebuilt_session
+                    handle.session_spec = fresh_spec
+                    handle.launch_settings = getattr(rebuilt_session, "_looper_launch_settings", None)
+                    handle.launch = getattr(rebuilt_session, "_looper_launch", None)
+                    retry_prompt = f"{bundle.prompt}\n\n{current_prompt}" if bundle is not None else current_prompt
+                    result = await handle.session.run_turn(retry_prompt, _on_event)
+                except Exception as exc:
+                    logger.warning("live worker %s (%s) continuation retry failed", handle.dispatch_id, handle.seat_key, exc_info=True)
+                    result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
+
             if llm_record_id is not None:
                 _flush_pending_deltas_to_trace()
                 if not saw_result_event:
@@ -3743,6 +3996,16 @@ class LiveWorkerPool:
                 summary = result.summary or (existing or {}).get("last_summary") or ""
                 files = result.files_modified or list((existing or {}).get("files_modified") or ())
 
+                pending_patch = dict(handle.pending_receipt_patch)
+                handle.pending_receipt_patch = {}
+                if result.outcome == "succeeded" and not result.interrupted and pending_patch:
+                    handle.context_receipts.update(pending_patch)
+                    with contextlib.suppress(Exception):
+                        await db_live_workers.update_context_receipts(
+                            handle.dispatch_id,
+                            handle.context_receipts,
+                            expected_compaction_gen=handle.compaction_gen,
+                        )
                 telemetry_updates: dict[str, Any] = {
                     "provider_session_id": sid,
                     "turn_count": new_turn_count,
@@ -6169,6 +6432,12 @@ class LiveWorkerPool:
             eff_title = str(raw.get("title") or raw_name or seat_key).strip()
             eff_profile = str(raw["profile_id"]).strip() if raw.get("profile_id") else None
             proj_knowledge = await self._load_project_knowledge(eff_project_id, effective_work_dir)
+            vault_cfg = await self._resolve_worker_vault(eff_project_id, role_kind)
+            vault_section = ""
+            if vault_cfg is not None:
+                from .ops import vault as ops_vault
+
+                vault_section = ops_vault.run_section(vault_cfg)
             sig = compute_prompt_signature(
                 role_kind=role_kind,
                 role_key=role_key,
@@ -6190,6 +6459,7 @@ class LiveWorkerPool:
                 overwrite=True,
                 dispatch_id=dispatch_id,
                 knowledge_section=proj_knowledge.prompt_section,
+                vault_section=vault_section,
                 direct_chat=True,
             )
             session = await self._build_session(
@@ -6272,10 +6542,18 @@ class LiveWorkerPool:
                 {"session_key": session_key, "tree_depth": tree_depth, "parent_dispatch_id": raw_parent},
                 actor="coordinator",
             )
+            pb_block, pb_versions = await self._matched_playbooks_for_worker(
+                manager_id,
+                f"{role_key}\n{role_charter}\n{spec_text}",
+                {},
+            )
+            if pb_versions:
+                new_handle.pending_receipt_patch["playbooks"] = dict(pb_versions)
+            initial_prompt = f"{pb_block}\n\n{spec_text}" if pb_block else spec_text
             self._handles[dispatch_id] = new_handle
             self._publish_state(row, reused=False)
             async with new_handle.lock:
-                self._launch_turn_locked(new_handle, spec_text)
+                self._launch_turn_locked(new_handle, initial_prompt)
             started.append(serialize_worker(row, reused=False, live_handle=new_handle))
 
         return {

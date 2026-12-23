@@ -19,13 +19,49 @@ from .connection import get_pool
 _COLUMNS = ("manager_id, session_key, kind, channel_id, chat, session_id, session_totals, runtime_type, "
             "profile_id, provider_id, clean_start, pending_handoff, context_tokens, last_turn_cost_usd, "
             "scope_id, scope_version, audience, scope_fingerprint, retired_at, retired_reason, activity_cursor, "
-            "created_at, last_active_at, context_policy_version")
+            "created_at, last_active_at, context_policy_version, "
+            "provider_handle_chain, context_boundary_seq, context_receipts, compaction_gen")
+
+_MAX_HANDLE_CHAIN_LINKS = 32
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _parse_json_dict_list(raw: Any) -> builtins.list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (builtins.list, tuple)):
+        parsed = builtins.list(raw)
+    else:
+        return []
+    if not isinstance(parsed, builtins.list):
+        return []
+    return [dict(item) for item in parsed if isinstance(item, Mapping)]
 
 
 def _row(record: asyncpg.Record) -> dict[str, Any]:
     row = dict(record)
     totals = row["session_totals"]
     row["session_totals"] = json.loads(totals) if isinstance(totals, str) else dict(totals or {})
+    row["provider_handle_chain"] = _parse_json_dict_list(row.get("provider_handle_chain"))
+    row["context_boundary_seq"] = int(row.get("context_boundary_seq") or 0)
+    row["context_receipts"] = _parse_json_obj(row.get("context_receipts"))
+    row["compaction_gen"] = int(row.get("compaction_gen") or 0)
     return row
 
 
@@ -129,3 +165,81 @@ async def delete(
     pool = pool or get_pool()
     await pool.execute("DELETE FROM manager_sessions WHERE manager_id = $1 AND session_key = $2",
                        manager_id, session_key)
+
+
+async def update_context_receipts(
+    manager_id: str,
+    session_key: str,
+    receipts: Mapping[str, Any],
+    *,
+    expected_compaction_gen: int | None = None,
+    replace: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Persist compact ``context_receipts`` with optional ``compaction_gen`` CAS guard."""
+    pool = pool or get_pool()
+    payload = json.dumps(dict(receipts), ensure_ascii=False)
+    expr = "$3::jsonb" if replace else "COALESCE(context_receipts, '{}'::jsonb) || $3::jsonb"
+    if expected_compaction_gen is not None:
+        status = await pool.execute(
+            f"UPDATE manager_sessions SET context_receipts = {expr} "
+            "WHERE manager_id = $1 AND session_key = $2 AND compaction_gen = $4",
+            manager_id, session_key, payload, int(expected_compaction_gen),
+        )
+    else:
+        status = await pool.execute(
+            f"UPDATE manager_sessions SET context_receipts = {expr} "
+            "WHERE manager_id = $1 AND session_key = $2",
+            manager_id, session_key, payload,
+        )
+    return not status.endswith(" 0")
+
+
+async def append_provider_handle_link(
+    manager_id: str,
+    session_key: str,
+    link: Mapping[str, Any],
+    *,
+    max_links: int = _MAX_HANDLE_CHAIN_LINKS,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> builtins.list[dict[str, Any]]:
+    """Append one provider handle lineage entry (bounded to the latest ``max_links``)."""
+    pool = pool or get_pool()
+    existing = await pool.fetchval(
+        "SELECT provider_handle_chain FROM manager_sessions WHERE manager_id = $1 AND session_key = $2",
+        manager_id, session_key,
+    )
+    chain = _parse_json_dict_list(existing)
+    chain.append(dict(link))
+    if len(chain) > max_links:
+        chain = chain[-max_links:]
+    await pool.execute(
+        "UPDATE manager_sessions SET provider_handle_chain = $3::jsonb "
+        "WHERE manager_id = $1 AND session_key = $2",
+        manager_id, session_key, json.dumps(chain, ensure_ascii=False),
+    )
+    return chain
+
+
+async def bump_compaction_gen(
+    manager_id: str,
+    session_key: str,
+    *,
+    clear_receipts: bool = True,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Increment ``compaction_gen`` and optionally clear ``context_receipts``."""
+    pool = pool or get_pool()
+    if clear_receipts:
+        val = await pool.fetchval(
+            "UPDATE manager_sessions SET compaction_gen = compaction_gen + 1, context_receipts = '{}'::jsonb "
+            "WHERE manager_id = $1 AND session_key = $2 RETURNING compaction_gen",
+            manager_id, session_key,
+        )
+    else:
+        val = await pool.fetchval(
+            "UPDATE manager_sessions SET compaction_gen = compaction_gen + 1 "
+            "WHERE manager_id = $1 AND session_key = $2 RETURNING compaction_gen",
+            manager_id, session_key,
+        )
+    return int(val or 0)

@@ -876,6 +876,7 @@ class AgyRuntime(RuntimeAdapter):
         Capability.NO_TOOLS,
     })
     resident_transport = ResidentTransport.ACP
+    resident_compaction_events = True
     can_interrupt = True
     can_side_run = True
     can_fork_consult = True

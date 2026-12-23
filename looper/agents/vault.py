@@ -57,6 +57,8 @@ class VaultConfig:
     rules_file: str | None
     # The default Manager may search and read it in the user's own turns (``ops.manager_vault``); off by default.
     manager_read: bool = False
+    # Non-default Domain Bots may also search and read it in operator-only turns (``ops.manager_vault``); off by default.
+    domain_bot_read: bool = False
     profile_source: str = DEFAULT_PROFILE_SOURCE
     worktree_root: Path | None = None
     backend: str = FILES
@@ -181,13 +183,16 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
     keys = ("path", "worktree_root") if backend == FILES else ("obs_srv_url", "obs_srv_token_file", "obs_srv_token", "obs_srv_vault",
                                                     "obs_srv_root", "obs_srv_scope", "obs_srv_admin_url")
     for key in raw:
-        if key not in ("backend", "writable", "generated_folders", "rules_file", "manager_read", "profile_source", *keys):
+        if key not in ("backend", "writable", "generated_folders", "rules_file", "manager_read", "domain_bot_read", "profile_source", *keys):
             raise ValueError(f"unknown knowledge vault key {key!r}")
     manager_read = raw.get("manager_read", False)
     if not isinstance(manager_read, bool):
         raise ValueError("manager_read must be true or false")
+    domain_bot_read = raw.get("domain_bot_read", False)
+    if not isinstance(domain_bot_read, bool):
+        raise ValueError("domain_bot_read must be true or false")
     if backend == OBS_SRV:
-        return _check_obs_srv(raw, manager_read)
+        return _check_obs_srv(raw, manager_read, domain_bot_read=domain_bot_read)
     path = raw.get("path")
     if not isinstance(path, str):
         raise ValueError("path must be a string")
@@ -260,11 +265,11 @@ def check_config(raw: Mapping, *, validate_profile: bool = True) -> VaultConfig:
             raise ValueError("worktree_root must be an absolute path")
         from . import vault_commit
         worktree_root = vault_commit.check_worktree_root(Path(worktree_root), root)
-    return VaultConfig(root, tuple(folders), rules, manager_read, source, worktree_root,
+    return VaultConfig(root, tuple(folders), rules, manager_read, domain_bot_read, source, worktree_root,
                        generated=_check_generated(raw, folders))
 
 
-def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
+def _check_obs_srv(raw: Mapping, manager_read: bool, *, domain_bot_read: bool = False) -> VaultConfig:
     """The obs-srv setting: its URL, its token (stored, or in a file), the vault to name, and the folders Looper
     may write in. Nothing about the vault is checked locally; obs-srv enforces its own spaces."""
     url = vault_obs_srv.check_url(raw.get("obs_srv_url"))
@@ -317,7 +322,7 @@ def _check_obs_srv(raw: Mapping, manager_read: bool) -> VaultConfig:
     source = raw.get("profile_source", DEFAULT_PROFILE_SOURCE)
     if not isinstance(source, str):
         raise ValueError("profile_source must be a path relative to the knowledge vault")
-    return VaultConfig(None, tuple(folders), rules, manager_read, source, None, OBS_SRV, url, token_file, token,
+    return VaultConfig(None, tuple(folders), rules, manager_read, domain_bot_read, source, None, OBS_SRV, url, token_file, token,
                        vault_name, admin_url, _check_generated(raw, folders, root), root, root is None)
 
 
@@ -549,12 +554,16 @@ async def settings_view(*, probe: bool = False) -> dict:
                 "obs_srv_vault": config.vault_name, "obs_srv_admin_url": config.admin_url,
                 "obs_srv_root": config.root, "obs_srv_scope": _scope_word(config.root, config.whole_vault),
                 "path": None, "writable": list(config.writable), "rules_file": config.rules_file,
-                "manager_read": config.manager_read, "profile_source": config.profile_source, "git": False,
+                "manager_read": config.manager_read,
+                **({"domain_bot_read": True} if config.domain_bot_read else {}),
+                "profile_source": config.profile_source, "git": False,
                 **({"generated_folders": list(config.generated)} if config.generated else {}),
                 "unattended_writes": unattended_state(config, problem), "problem": None}
     if config:
         raw = {"path": str(config.path), "writable": list(config.writable), "rules_file": config.rules_file,
-               "manager_read": config.manager_read, "profile_source": config.profile_source,
+               "manager_read": config.manager_read,
+               **({"domain_bot_read": True} if config.domain_bot_read else {}),
+               "profile_source": config.profile_source,
                **({"generated_folders": list(config.generated)} if config.generated else {}),
                **({"worktree_root": str(config.worktree_root)} if config.worktree_root else {})}
     elif problem:
@@ -581,6 +590,7 @@ async def settings_view(*, probe: bool = False) -> dict:
     is_git = await _git_root(Path(path)) is not None if isinstance(path, str) and os.path.isabs(path) else False
     return {"configured": config is not None, "path": path, "writable": raw.get("writable") or [],
             "rules_file": raw.get("rules_file"), "manager_read": raw.get("manager_read") is True,
+            **({"domain_bot_read": True} if raw.get("domain_bot_read") is True else {}),
             "profile_source": raw.get("profile_source", DEFAULT_PROFILE_SOURCE), "git": is_git,
             "problem": problem, "unattended_writes": unattended_state(config, problem),
             **({"worktree_root": raw["worktree_root"]} if raw.get("worktree_root") else {}),
@@ -607,9 +617,9 @@ async def update_settings(body: Mapping) -> dict:
     from . import projects
 
     try:
-        if ("path" in body and body["path"] is None and set(body) <= {"path", "writable", "rules_file", "manager_read", "worktree_root"}
+        if ("path" in body and body["path"] is None and set(body) <= {"path", "writable", "rules_file", "manager_read", "domain_bot_read", "worktree_root"}
                 and body.get("writable") in (None, []) and body.get("rules_file") in (None, "")
-                and not body.get("manager_read") and body.get("worktree_root") is None):
+                and not body.get("manager_read") and not body.get("domain_bot_read") and body.get("worktree_root") is None):
             await system_settings.put_settings({SETTING_KEY: None})
         else:
             body = await with_stored_token(body)
@@ -632,7 +642,8 @@ async def update_settings(body: Mapping) -> dict:
                     **({"generated_folders": list(config.generated)} if config.generated else {}),
                     **({"profile_source": config.profile_source}
                        if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
-                    **({"manager_read": True} if config.manager_read else {})})})
+                    **({"manager_read": True} if config.manager_read else {}),
+                    **({"domain_bot_read": True} if config.domain_bot_read else {})})})
                 return await settings_view()
             await _refuse_recorded(config)
             await system_settings.put_settings({SETTING_KEY: json.dumps({
@@ -640,6 +651,7 @@ async def update_settings(body: Mapping) -> dict:
                 **({"generated_folders": list(config.generated)} if config.generated else {}),
                 **({"profile_source": config.profile_source} if config.profile_source != DEFAULT_PROFILE_SOURCE else {}),
                 **({"manager_read": True} if config.manager_read else {}),
+                **({"domain_bot_read": True} if config.domain_bot_read else {}),
                 **({"worktree_root": str(config.worktree_root)} if config.worktree_root else {})})})
     except ValueError as exc:
         raise projects.RequestError(projects.HTTP_400, str(exc)) from None

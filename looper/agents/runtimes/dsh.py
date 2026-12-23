@@ -494,6 +494,7 @@ class DshRuntime(RuntimeAdapter):
     type = "dsh"
     label = "DSH"
     streams_usage = True
+    resident_compaction_events = True
     default_executable = "dsh"
     capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.RESIDENT_SESSION, Capability.RESUME,
                               Capability.NO_TOOLS})

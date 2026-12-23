@@ -88,7 +88,7 @@ from . import memory_propose as memory_tools
 from . import task_hold as task_hold_tools
 from .config import TOOLS as CONFIG_TOOLS, project_tool
 from .leads import LEADS_TOOL, TOOL as LEADS_SEARCH, leads_tool
-from .manager_vault import TOOLS as VAULT_READ_TOOLS, manager_vault
+from .manager_vault import TOOLS as VAULT_READ_TOOLS, manager_vault, manager_vault_for
 from .schedules import TOOLS as SCHEDULE_TOOLS
 from .session_search import TOOL as SESSION_SEARCH, enabled as session_search_on
 from .settings import TOOLS as SETTINGS_TOOLS, engine_tool
@@ -488,7 +488,15 @@ class ManagerOps:
         Any other Manager's as it is; off, the
         default Manager's is what it was before them."""
         if scope.manager_id != DEFAULT_MANAGER_ID:
-            return scope
+            vault_wanted = await manager_vault_for(scope.manager_id) is not None
+            has_vault = all(tool.name in scope.tools for tool in VAULT_READ_TOOLS)
+            if vault_wanted == has_vault:
+                return scope
+            kept = [tool for tool in scope.tools.values() if tool.name not in {t.name for t in VAULT_READ_TOOLS}]
+            adjusted = replace(scope, tools=_tool_map([*kept, *(VAULT_READ_TOOLS if vault_wanted else ())]))
+            if self._scope is scope:
+                self._scope = adjusted
+            return adjusted
         from ..failures import FailureTyping, typing_mode
         act = await typing_mode() is FailureTyping.ACT
         chosen_settings = engine_tool() if act else SETTINGS_TOOLS[0]
@@ -531,7 +539,15 @@ class ManagerOps:
 
     async def _with_memory_tool(self, scope: OpsScope) -> OpsScope:
         if scope.manager_id != DEFAULT_MANAGER_ID:
-            return scope
+            vault_wanted = await manager_vault_for(scope.manager_id) is not None
+            has_vault = all(tool.name in scope.tools for tool in VAULT_READ_TOOLS)
+            if vault_wanted == has_vault:
+                return scope
+            kept = [tool for tool in scope.tools.values() if tool.name not in {t.name for t in VAULT_READ_TOOLS}]
+            adjusted = replace(scope, tools=_tool_map([*kept, *(VAULT_READ_TOOLS if vault_wanted else ())]))
+            if self._scope is scope:
+                self._scope = adjusted
+            return adjusted
         wanted = await memory_tools.memory_tool()
         if wanted is scope.tools.get(memory_tools.TOOL_NAME):
             return scope

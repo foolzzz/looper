@@ -70,6 +70,41 @@ def chat_thread_id_for_session(kind: str, channel_id: str, chat: str, legacy_tas
     return f"{channel_id}:{chat}"
 
 
+def chat_thread_aliases_for_session(session_key: str, legacy_task_id: str | None = None) -> tuple[str, ...]:
+    """All ``chat_messages.session_id`` aliases that may hold messages for ``session_key``.
+
+    Covers both canonical chat thread ids (e.g. ``ws-<id>``, ``task-chat:<tid>``) and raw ``session_key``
+    deliveries (e.g. ``workspace:web:ws-<id>``, ``task:web:<tid>``) without leaking across other sessions.
+    """
+    seen: list[str] = []
+
+    def _add(val: str | None) -> None:
+        cleaned = (val or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+
+    if session_key == "main":
+        _add("main")
+        _add("default")
+        return tuple(seen)
+    try:
+        kind, channel_id, chat = split_session_key(session_key)
+    except ValueError:
+        _add(session_key)
+        if legacy_task_id:
+            _add(f"task-chat:{legacy_task_id}")
+        return tuple(seen)
+    _add(chat_thread_id_for_session(kind, channel_id, chat, legacy_task_id))
+    _add(session_key)
+    if kind == "task":
+        _add(f"task-chat:{chat}")
+        _add(chat)
+    elif legacy_task_id:
+        _add(f"task-chat:{legacy_task_id}")
+        _add(f"task:web:{legacy_task_id}")
+    return tuple(seen)
+
+
 def _stamp(value: Any) -> str | None:
     if value is None:
         return None

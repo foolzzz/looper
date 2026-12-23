@@ -134,6 +134,7 @@ class GrokRuntime(RuntimeAdapter):
     type = "grok"
     label = "Grok"
     streams_usage = True
+    resident_compaction_events = True
     default_executable = "grok"
     # Headless Grok: one process per turn, resumed; MCP; compaction events; its cost, once a run ends.
     # COMPACTION_EVENTS describes the headless stream; ACP resident sessions do not report compaction.
