@@ -508,7 +508,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "session_routing.events_list", "session_routing.reroute", "session_routing.recall",
         "session_routing.reassign_bot", "session_routing.confirm_proposal",
         # Real-time Multi-Agent Fleet Pulse snapshot for Web IDE & Mac App; operator-only, no Manager tool.
-        "fleet.pulse"}
+        "fleet.pulse",
+        # Per-Bot 4-tier operational memory, bidirectional mirror, RFC 0001 Tidy-up, 1-click Undo & convergence; operator-only.
+        "bot_memories.list", "bot_memories.get", "bot_memories.update",
+        "bot_memories.undo", "bot_memories.tidy", "bot_memories.converge"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
