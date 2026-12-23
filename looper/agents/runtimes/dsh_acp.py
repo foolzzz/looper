@@ -489,12 +489,45 @@ def acp_state_root(local_dir: Path, provider_id: str, permission_mode: str) -> P
     return local / _LOCAL_DIRNAME / "state" / provider_hash / permission_mode
 
 
+def _state_boundary_for(state_root: Path, *, patch_path: Path | None = None) -> Path | None:
+    """Infer the trusted ``.local`` boundary for a DSH ACP state dir so macOS ``/var``/``/tmp`` symlinks above it are never walked."""
+    root = Path(state_root).absolute()
+    parents = root.parents
+    if len(parents) >= 5 and parents[1].name == "state" and parents[2].name == "acp" and parents[3].name == "dsh":
+        candidate = parents[4]
+        if candidate.parent != candidate:
+            return candidate
+    if patch_path is not None:
+        patch_parents = Path(patch_path).absolute().parents
+        if (
+            len(patch_parents) >= 4
+            and patch_parents[0].name == "patches"
+            and patch_parents[1].name == "acp"
+            and patch_parents[2].name == "dsh"
+        ):
+            candidate = patch_parents[3]
+            if candidate.parent != candidate and ".." not in root.parts and root.is_relative_to(candidate):
+                return candidate
+    return None
+
+
 def ensure_state_dirs(state_root: Path, *, boundary: Path | None = None) -> dsh.DshHome:
     """Create private ``0o700`` subdirectories for ``state_root`` and return its ``DshHome``."""
     root = Path(state_root).absolute()
+    if ".." in root.parts:
+        raise RuntimeUnsupported("DSH state path cannot contain parent traversal")
     home = dsh.DshHome(root, root)
-    if boundary is not None and Path(boundary).absolute() != root:
-        dsh._private_dir(root, root=Path(boundary).absolute())
+    boundary_abs = Path(boundary).absolute() if boundary is not None else None
+    if boundary_abs is not None:
+        if ".." in boundary_abs.parts:
+            raise RuntimeUnsupported("DSH state boundary cannot contain parent traversal")
+        if not root.is_relative_to(boundary_abs):
+            raise RuntimeUnsupported("DSH state path must be inside its boundary")
+        if boundary_abs != root:
+            dsh._private_dir(root, root=boundary_abs)
+        else:
+            dsh._snapshot_parent(root.parent)
+            dsh._private_dir(root, root=root)
     else:
         dsh._snapshot_parent(root.parent)
         dsh._private_dir(root, root=root)
@@ -949,6 +982,7 @@ def parse_resident_command(
         # ensures resumed sessions never double-count historical turns even on warm-pool adoption.
         tracker.prime_offset_sync(session_id)
 
+    state_boundary = _state_boundary_for(state_root, patch_path=patch_path)
     return AcpResidentSpec(
         argv=resolved_argv,
         runtime_name="dsh",
@@ -970,7 +1004,7 @@ def parse_resident_command(
         permission_mode=permission_mode,
         max_turns=max_turns,
         api_key_source="api_key",
-        prepare=lambda: ensure_state_dirs(state_root),
+        prepare=lambda root=state_root, bound=state_boundary: ensure_state_dirs(root, boundary=bound),
         turn_usage_hook=tracker.read_turn_usage,
         prompt_steers=False,
         warm_key=key,
@@ -1634,7 +1668,12 @@ class DshAcpRuntime(dsh.DshRuntime):
             if session_dir is not None
             else acp_state_root(shared_local, state_provider_id, perm_mode)
         )
-        ensure_state_dirs(state_root, boundary=None if session_dir is not None else shared_local)
+        state_boundary = (
+            shared_local
+            if session_dir is None or (".." not in state_root.parts and state_root.is_relative_to(shared_local))
+            else None
+        )
+        ensure_state_dirs(state_root, boundary=state_boundary)
         return _acp_env_argv(executable, patch_path, state_root)
 
     def consult_command(
@@ -2108,7 +2147,7 @@ async def prime_startup_warm_pool(
                 command=command,
                 env=proc_env,
                 cwd=str(runtime_root),
-                prepare=lambda root=state_root: ensure_state_dirs(root),
+                prepare=lambda root=state_root, bound=local_dir: ensure_state_dirs(root, boundary=bound),
                 label=f"dsh-acp:{state_provider_id}:{perm_mode}",
                 pool=pool,
                 target_count=1,
