@@ -1237,6 +1237,148 @@ def test_publish_binding_writes_atomically_with_mode_0600(tmp_path: Path) -> Non
     bare.publish_binding("b1")  # no file configured: nothing to write
 
 
+def test_publish_binding_async_offloads_to_worker_thread_and_writes_0600(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+    import threading
+    from looper.agents.ops import service as ops_service
+
+    path = tmp_path / ".local" / "manager-turn.json"
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok", turn_file=path)
+    real_write = ops_service._write_binding_file
+    writer_threads: list[int] = []
+
+    def spy_write(target: Path, epoch: int, binding: str | None) -> None:
+        writer_threads.append(threading.get_ident())
+        real_write(target, epoch, binding)
+
+    monkeypatch.setattr(ops_service, "_write_binding_file", spy_write)
+
+    async def run() -> None:
+        loop_tid = threading.get_ident()
+        await ops.publish_binding_async("b1")
+        assert ops.published_binding() == "b1"
+        assert writer_threads and all(tid != loop_tid for tid in writer_threads)
+        first = json.loads(path.read_text())
+        assert first["turn"] == "b1" and stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+        await ops.clear_binding_async("b1")
+        assert ops.published_binding() is None
+        second = json.loads(path.read_text())
+        assert second["turn"] is None and second["epoch"] > first["epoch"]
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+        bare = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok")
+        await bare.publish_binding_async("b1")
+        assert bare.published_binding() == "b1"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("second_op", ["replace", "clear", "cancel_then_clear"])
+def test_publish_binding_async_serializes_concurrent_writes_and_preserves_latest_epoch(
+    second_op: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from looper.agents.ops import service as ops_service
+
+    path = tmp_path / ".local" / "manager-turn.json"
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok", turn_file=path)
+    real_write = ops_service._write_binding_file
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def slow_first_write(target: Path, epoch: int, binding: str | None) -> None:
+        if binding == "turn-1":
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+        real_write(target, epoch, binding)
+
+    monkeypatch.setattr(ops_service, "_write_binding_file", slow_first_write)
+
+    async def run() -> None:
+        first_task = asyncio.create_task(ops.publish_binding_async("turn-1"))
+        await asyncio.to_thread(first_started.wait, 5.0)
+        assert ops.published_binding() == "turn-1"
+
+        if second_op == "replace":
+            second_task = asyncio.create_task(ops.publish_binding_async("turn-2"))
+            await asyncio.sleep(0.02)
+            assert ops.published_binding() == "turn-2"
+            release_first.set()
+            await asyncio.gather(first_task, second_task)
+            final = json.loads(path.read_text())
+            assert final["turn"] == "turn-2"
+            assert ops.published_binding() == "turn-2"
+        elif second_op == "clear":
+            second_task = asyncio.create_task(ops.clear_binding_async("turn-1"))
+            await asyncio.sleep(0.02)
+            assert ops.published_binding() is None
+            release_first.set()
+            await asyncio.gather(first_task, second_task)
+            final = json.loads(path.read_text())
+            assert final["turn"] is None
+            assert ops.published_binding() is None
+        else:
+            first_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first_task
+            clear_task = asyncio.create_task(ops.publish_binding_async(None))
+            await asyncio.sleep(0.02)
+            release_first.set()
+            await clear_task
+            final = json.loads(path.read_text())
+            assert final["turn"] is None
+            assert ops.published_binding() is None
+
+    asyncio.run(run())
+
+
+def test_publish_binding_async_catches_up_when_newer_waiter_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a waiter updating _desired_disk_binding is cancelled on the lock, the active writer catches up to its epoch."""
+    import threading
+    from looper.agents.ops import service as ops_service
+
+    path = tmp_path / ".local" / "manager-turn.json"
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok", turn_file=path)
+    real_write = ops_service._write_binding_file
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def slow_first_write(target: Path, epoch: int, binding: str | None) -> None:
+        if binding == "turn-1":
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+        real_write(target, epoch, binding)
+
+    monkeypatch.setattr(ops_service, "_write_binding_file", slow_first_write)
+
+    async def run() -> None:
+        first_task = asyncio.create_task(ops.publish_binding_async("turn-1"))
+        await asyncio.to_thread(first_started.wait, 5.0)
+
+        second_task = asyncio.create_task(ops.publish_binding_async("turn-2"))
+        await asyncio.sleep(0.02)  # Task 2 recorded epoch 2 and is now blocked on the per-session lock.
+        assert ops.published_binding() == "turn-2"
+
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+
+        release_first.set()
+        await first_task
+
+        final = json.loads(path.read_text())
+        assert final == {"epoch": 2, "turn": "turn-2"}
+        assert ops.published_binding() == "turn-2"
+
+    asyncio.run(run())
+
+
 def test_each_session_has_its_own_binding_file_and_main_keeps_its_own(tmp_path: Path) -> None:
     import hashlib
 

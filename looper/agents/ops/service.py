@@ -52,6 +52,7 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
@@ -272,6 +273,20 @@ DEFAULT_SCOPE = _default_scope()
 _UNKNOWN_ROUTE = SessionKey(SessionKind.DM, "unknown", "unknown")
 
 
+def _write_binding_file(path: Path, epoch: int, binding: str | None) -> None:
+    """Atomically write the turn-binding JSON file with mode 0o600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{epoch}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"epoch": epoch, "turn": binding}))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 class ManagerOps:
     def __init__(self, platform: Platform, *, url: str, token: str | None = None,
                  scope: OpsScope | None = None, tools: Sequence[Tool] | None = None,
@@ -288,6 +303,10 @@ class ManagerOps:
         self._turn: Turn | None = None
         self._turn_file = turn_file
         self._epoch = 0
+        self._desired_disk_binding: dict[str, tuple[int, str | None]] = {}
+        self._written_epoch: dict[str, int] = {}
+        self._binding_locks: dict[str, asyncio.Lock] = {}
+        self._disk_locks: dict[str, threading.Lock] = {}
         self._bindings: OrderedDict[str, Turn] = OrderedDict()  # the last BINDINGS_KEPT turns, ended ones too
         self._binding_sessions: dict[str, str] = {}
         self._published_bindings: dict[str, str | None] = {}
@@ -1674,6 +1693,20 @@ class ManagerOps:
         return (self._turn_file.parent / "manager-sessions" / session_routing.session_digest(self._scope.manager_id, session_key)
                 / ".local" / "manager-turn.json")
 
+    def _write_binding_if_newer(
+        self,
+        session_key: str,
+        disk_lock: threading.Lock,
+        path: Path,
+        epoch: int,
+        binding: str | None,
+    ) -> None:
+        with disk_lock:
+            if self._written_epoch.get(session_key, 0) >= epoch:
+                return
+            _write_binding_file(path, epoch, binding)
+            self._written_epoch[session_key] = epoch
+
     def publish_binding(self, binding: str | None, *, session_key: str = MAIN_SESSION) -> None:
         """Write the binding file of ``session_key`` (``turn_file_for``) the MCP bridge reads at each call
         (synchronously and atomically: it must be on disk before the prompt reaches the runtime). ``None``: no turn
@@ -1688,17 +1721,36 @@ class ManagerOps:
             self._published_bindings[session_key] = binding
             return
         self._epoch += 1
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"epoch": self._epoch, "turn": binding}))
-            os.replace(tmp, path)
-            self._published_bindings[session_key] = binding
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+        epoch = self._epoch
+        self._desired_disk_binding[session_key] = (epoch, binding)
+        disk_lock = self._disk_locks.setdefault(session_key, threading.Lock())
+        self._write_binding_if_newer(session_key, disk_lock, path, epoch, binding)
+        self._published_bindings[session_key] = binding
+
+    async def publish_binding_async(self, binding: str | None, *, session_key: str = MAIN_SESSION) -> None:
+        """Async variant of ``publish_binding``: updates in-memory tracking synchronously and serializes
+        atomic disk writes off the asyncio event loop without letting an older write clobber a newer epoch."""
+        if binding is not None and (turn := self._bindings.get(binding)) is not None:
+            self._binding_sessions[binding] = session_key
+            self._session_turns[session_key] = turn
+            if session_key != MAIN_SESSION:
+                self._routed_turns[id(turn)] = turn
+        path = self.turn_file_for(session_key)
+        self._published_bindings[session_key] = binding
+        if path is None:
+            return
+        self._epoch += 1
+        self._desired_disk_binding[session_key] = (self._epoch, binding)
+        lock = self._binding_locks.setdefault(session_key, asyncio.Lock())
+        disk_lock = self._disk_locks.setdefault(session_key, threading.Lock())
+        async with lock:
+            while True:
+                latest_epoch, latest_binding = self._desired_disk_binding[session_key]
+                if self._written_epoch.get(session_key, 0) >= latest_epoch:
+                    return
+                await asyncio.to_thread(
+                    self._write_binding_if_newer, session_key, disk_lock, path, latest_epoch, latest_binding
+                )
 
     def published_binding(self, session_key: str | None = None) -> str | None:
         """The turn binding currently published for ``session_key``, or ``None`` when idle."""
@@ -1708,6 +1760,11 @@ class ManagerOps:
         """Clear only this turn's published binding; a later turn may already own the bridge."""
         if self._published_bindings.get(session_key) == binding:
             self.publish_binding(None, session_key=session_key)
+
+    async def clear_binding_async(self, binding: str, *, session_key: str = MAIN_SESSION) -> None:
+        """Async variant of ``clear_binding`` that writes off the event loop."""
+        if self._published_bindings.get(session_key) == binding:
+            await self.publish_binding_async(None, session_key=session_key)
 
     def begin_turn(self, turn: Turn, binding: str | None = None, *, session_key: str = MAIN_SESSION) -> str:
         """``turn`` runs now; the note its message starts with (``_begin_turn``), then, in a user turn, what the

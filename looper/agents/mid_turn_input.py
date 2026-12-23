@@ -195,6 +195,28 @@ class MidTurnInputs:
         native = next((item for item in self._native.values() if item.session is session and not item.completed), None)
         self.agent._publish_binding(native.token if native is not None else None)
 
+    async def release_binding_async(self, token: TurnToken) -> None:
+        """Async variant of ``release_binding`` that updates the binding file off the event loop.
+
+        Holds any ``CancelledError`` arriving during cleanup (for example ``cancel_and_wait``
+        re-cancelling a retiring Manager task) until the atomic write completes, then re-raises.
+        """
+        self._native.pop(token.message_id, None)
+        session = self.agent._session_now()
+        native = next((item for item in self._native.values() if item.session is session and not item.completed), None)
+        write_task = asyncio.create_task(
+            self.agent._publish_binding_async(native.token if native is not None else None)
+        )
+        cancelled = False
+        while not write_task.done():
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        write_task.result()
+        if cancelled:
+            raise asyncio.CancelledError()
+
     def expected(self, token: TurnToken, call_id: Any) -> bool:
         """A replayed tool_use was already offered to the bridge while B was buffered."""
         native = self._native.get(token.message_id)
@@ -426,7 +448,11 @@ class MidTurnInputs:
                     native = self._native.pop(envelope.message_id, None)
                     if native is not None and self.agent.ops is not None:
                         self.agent.ops.end_turn(native.token.ops_turn)
-                        self.agent.ops.clear_binding(native.token.binding, session_key=session.key)
+                        clear_async = getattr(self.agent.ops, "clear_binding_async", None)
+                        if clear_async is not None:
+                            await clear_async(native.token.binding, session_key=session.key)
+                        else:
+                            self.agent.ops.clear_binding(native.token.binding, session_key=session.key)
                     return
                 native = self._native.get(envelope.message_id)
                 if native is None:
@@ -454,7 +480,11 @@ class MidTurnInputs:
                         if merged_token.cancel.requested or not merged_token.live:
                             self.agent.ops.stop_turn(turn)
                         self.agent.ops.begin_turn(turn, merged_token.binding, session_key=session.key)
-                        self.agent.ops.publish_binding(merged_token.binding, session_key=session.key)
+                        publish_async = getattr(self.agent.ops, "publish_binding_async", None)
+                        if publish_async is not None:
+                            await publish_async(merged_token.binding, session_key=session.key)
+                        else:
+                            self.agent.ops.publish_binding(merged_token.binding, session_key=session.key)
                     # Once B's tool binding exists: a restart from here on must not replay what B already ran.
                     await self._mark_consumed(envelope, token)
                 if event.get("type") == "result" and event.get("parent_tool_use_id") is None:

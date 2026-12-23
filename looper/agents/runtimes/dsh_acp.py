@@ -242,6 +242,7 @@ def _normalize_catalog_models(
     *,
     extra_model: str | None = None,
     extra_context_window: int | None = None,
+    override_extra_window: bool = False,
 ) -> list[dict[str, Any]]:
     """Build a deterministic, sorted ``llm-deepseek.models`` list for a provider."""
     by_id: dict[str, int | None] = {}
@@ -267,7 +268,7 @@ def _normalize_catalog_models(
             if isinstance(extra_context_window, int) and not isinstance(extra_context_window, bool) and extra_context_window > 0
             else None
         )
-        if wire not in by_id or (by_id[wire] is None and valid_window is not None):
+        if wire not in by_id or (valid_window is not None and (override_extra_window or by_id[wire] is None)):
             by_id[wire] = valid_window
 
     models: list[dict[str, Any]] = []
@@ -1379,6 +1380,29 @@ class DshAcpRuntime(dsh.DshRuntime):
         self.dsh = dsh_bin
         self.runtime_root = runtime_root
         self.unavailable = unavailable
+        self._provider_catalogs: dict[str, tuple[dict[str, Any], ...]] = {}
+
+    def _shared_local(self, prompt_file: Path | None = None) -> Path:
+        """Shared ``<runtime_root>/.local`` directory for warm-pool patches and ACP state.
+
+        Falls back to ``prompt_file.parent.parent`` when ``runtime_root`` is not configured
+        (for standalone callers/tests) and to ``instructions.runtime_root() / '.local'`` when
+        neither is given.
+        """
+        if self.runtime_root is not None:
+            return Path(self.runtime_root).absolute() / ".local"
+        if prompt_file is not None:
+            return Path(prompt_file).absolute().parent.parent
+        return instructions.runtime_root().absolute() / ".local"
+
+    def remember_provider_catalog(self, provider_id: str, models: Sequence[Mapping[str, Any]]) -> None:
+        """Remember a provider's normalized model catalog so 1-model launches match startup warm patches."""
+        pid = str(provider_id or "").strip()
+        if not pid:
+            return
+        normalized = _normalize_catalog_models(models)
+        if normalized:
+            self._provider_catalogs[pid] = tuple(dict(item) for item in normalized)
 
     def _require_available(self) -> None:
         if self.unavailable:
@@ -1388,10 +1412,13 @@ class DshAcpRuntime(dsh.DshRuntime):
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
         window = launch.settings.resolved_model.model.context_window
+        cached = self._provider_catalogs.get(provider.id, ())
+        launch_catalog = getattr(provider, "catalog", ()) or ()
         models = _normalize_catalog_models(
-            getattr(provider, "catalog", ()) or (),
+            (*cached, *launch_catalog),
             extra_model=policy.model,
             extra_context_window=window,
+            override_extra_window=True,
         )
         rows = build_acp_patch(
             base_url=policy.base_url,
@@ -1448,11 +1475,12 @@ class DshAcpRuntime(dsh.DshRuntime):
         dsh.bind_provider(provider, launch.model, launch.effort)
 
         perm_mode = permission_mode_for_launch(launch)
-        local = Path(prompt_file).absolute().parent.parent
-        patch_path = self._patch_for_launch(launch, local, perm_mode)
-        prepared_prompt = _write_acp_prompt(local, prompt_file, launch, cwd)
-        state_root = acp_state_root(local, provider.id, perm_mode)
-        ensure_state_dirs(state_root, boundary=local)
+        session_local = Path(prompt_file).absolute().parent.parent
+        shared_local = self._shared_local(prompt_file)
+        patch_path = self._patch_for_launch(launch, shared_local, perm_mode)
+        prepared_prompt = _write_acp_prompt(session_local, prompt_file, launch, cwd)
+        state_root = acp_state_root(shared_local, provider.id, perm_mode)
+        ensure_state_dirs(state_root, boundary=shared_local)
 
         mcp_config = getattr(launch.library, "mcp_config", None)
         return [
@@ -1507,10 +1535,14 @@ class DshAcpRuntime(dsh.DshRuntime):
         provider = launch.profile.provider
         dsh.bind_provider(provider, launch.model, launch.effort)
         perm_mode = permission_mode_for_launch(launch)
-        local = Path(prompt_file).absolute().parent.parent
-        patch_path = self._patch_for_launch(launch, local, perm_mode)
-        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, provider.id, perm_mode)
-        ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else local)
+        shared_local = self._shared_local(prompt_file)
+        patch_path = self._patch_for_launch(launch, shared_local, perm_mode)
+        state_root = (
+            Path(session_dir).absolute()
+            if session_dir is not None
+            else acp_state_root(shared_local, provider.id, perm_mode)
+        )
+        ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else shared_local)
         return _acp_env_argv(executable, patch_path, state_root)
 
     def consult_command(
@@ -1549,8 +1581,8 @@ class DshAcpRuntime(dsh.DshRuntime):
             shutil.copytree(source / "dsh", fork / "dsh", symlinks=True)
             dsh._snapshot_tree(fork / "dsh")
             ensure_state_dirs(fork)
-            local = Path(prompt_file).absolute().parent.parent
-            patch_path = self._patch_for_launch(launch, local, PERM_READ_ONLY)
+            shared_local = self._shared_local(prompt_file)
+            patch_path = self._patch_for_launch(launch, shared_local, PERM_READ_ONLY)
             meta = fork / CONSULT_META_FILE
             if meta.is_symlink():
                 raise RuntimeUnsupported("DSH consult metadata cannot be a symlink")
@@ -1588,11 +1620,12 @@ class DshAcpRuntime(dsh.DshRuntime):
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
         perm_mode = permission_mode_for_launch(launch)
-        if prompt_file is not None:
-            local = Path(prompt_file).absolute().parent.parent
-        else:
-            local = (self.runtime_root or instructions.runtime_root()).absolute() / ".local"
-        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, provider.id, perm_mode)
+        shared_local = self._shared_local(prompt_file)
+        state_root = (
+            Path(session_dir).absolute()
+            if session_dir is not None
+            else acp_state_root(shared_local, provider.id, perm_mode)
+        )
         visible = {**child_env.inherited(), **dict(launch.env)}
         mcp_config = getattr(launch.library, "mcp_config", None)
         consult_meta = (state_root / CONSULT_META_FILE) if (launch.consult and session_dir is not None) else None
@@ -1715,7 +1748,7 @@ def _prepare_startup_target(
     catalog: Sequence[Any],
     fallback_model: str,
     permission_mode: str,
-) -> tuple[WarmProcessKey, list[str], Path]:
+) -> tuple[WarmProcessKey, list[str], Path, list[dict[str, Any]]]:
     canonical_exe = _canonical_executable(executable)
     models = _normalize_catalog_models(catalog, extra_model=fallback_model)
     rows = build_acp_patch(
@@ -1734,7 +1767,7 @@ def _prepare_startup_target(
         dsh_home=state_root / "dsh",
     )
     command = _acp_env_argv(canonical_exe, patch_path, state_root)
-    return key, command, state_root
+    return key, command, state_root, models
 
 
 async def prime_startup_warm_pool(
@@ -1770,6 +1803,41 @@ async def prime_startup_warm_pool(
     inherited_ext = dsh._external_environment(child_env.inherited())
     api_key_cache: dict[str, str | None] = {}
     models_cache: dict[str, list[dict[str, Any]]] = {}
+
+    # Aggregate model entries across sibling DSH profiles for each provider before building patches,
+    # so providers with multiple profiles (and no explicit provider.catalog) share one full-catalog patch.
+    provider_profile_models: dict[str, list[dict[str, Any]]] = {}
+    for profile in profiles:
+        if not isinstance(profile, Mapping):
+            continue
+        provider = profile.get("provider")
+        if not isinstance(provider, Mapping):
+            continue
+        runtime_obj = profile.get("runtime") if isinstance(profile.get("runtime"), Mapping) else {}
+        runtime_type = profile.get("runtime_type") or runtime_obj.get("type")
+        if runtime_type != "dsh" or provider.get("enabled", True) is False:
+            continue
+        if provider.get("auth") != AuthKind.API_KEY.value:
+            continue
+        endpoint = profile.get("endpoint") if isinstance(profile.get("endpoint"), Mapping) else None
+        if endpoint is not None:
+            if endpoint.get("protocol") != ApiProtocol.ANTHROPIC_MESSAGES.value:
+                continue
+        else:
+            protocols = provider.get("protocols") or ()
+            if ApiProtocol.ANTHROPIC_MESSAGES.value not in protocols:
+                continue
+        pid = str(profile.get("provider_id") or provider.get("id") or "").strip()
+        if not pid:
+            continue
+        bucket = provider_profile_models.setdefault(pid, [])
+        raw_model = profile.get("model")
+        if isinstance(raw_model, Mapping):
+            pname = str(raw_model.get("name") or raw_model.get("id") or "").strip()
+            if pname:
+                bucket.append({"name": pname, "context_window": raw_model.get("context_window")})
+        elif isinstance(raw_model, str) and raw_model.strip():
+            bucket.append({"name": raw_model.strip()})
 
     for profile in profiles:
         if not isinstance(profile, Mapping):
@@ -1865,7 +1933,9 @@ async def prime_startup_warm_pool(
                     and r["name"].strip()
                 ]
             catalog_entries = list(models_cache[provider_id])
-        if profile_model_entry:
+        if provider_profile_models.get(provider_id):
+            catalog_entries.extend(provider_profile_models[provider_id])
+        elif profile_model_entry:
             catalog_entries.extend(profile_model_entry)
         if not catalog_entries and not profile_model:
             continue
@@ -1885,7 +1955,7 @@ async def prime_startup_warm_pool(
                 continue
             seen.add(dedup)
             try:
-                key, command, state_root = await asyncio.to_thread(
+                key, command, state_root, normalized_models = await asyncio.to_thread(
                     _prepare_startup_target,
                     local_dir,
                     executable=canonical_bin,
@@ -1898,6 +1968,9 @@ async def prime_startup_warm_pool(
             except Exception as exc:
                 logger.warning("DSH ACP startup warm preparation failed for %s (%s): %s", provider_id, perm_mode, exc)
                 continue
+
+            if isinstance(adapter, DshAcpRuntime):
+                adapter.remember_provider_catalog(provider_id, normalized_models)
 
             task = schedule_initialized_prewarm(
                 key,

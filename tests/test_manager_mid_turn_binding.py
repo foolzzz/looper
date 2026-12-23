@@ -118,8 +118,9 @@ def test_native_input_binds_tools_before_claim_and_records_actual_prompt(enabled
             await asyncio.wait_for(wrapping_a.wait(), 10)
             await until(lambda: (tmp_path / "native-tool").exists())
             # A has not reached release_binding yet: only unfolded can publish B.
-            early_binding = json.loads(bridge_file.read_text())["turn"]
-            assert early_binding == rig.manager._turns.find(second.message_id).binding
+            expected_early = rig.manager._turns.find(second.message_id).binding
+            await until(lambda: bridge_file.exists() and json.loads(bridge_file.read_text())["turn"] == expected_early,
+                        "unfolded native input binding to reach disk")
             assert not release_a.is_set()
             release_a.set()
             assert await rig.reply(first) == "answer A"
@@ -350,7 +351,8 @@ def test_discarded_reservation_clears_only_its_own_binding(enabled, tmp_path, re
             await until(lambda: owner.buffering, "native input to start buffering")
             assert resident._output.queued.get(second.message_id) is owner
             binding = rig.manager._turns.find(second.message_id).binding
-            assert json.loads(bridge_file.read_text())["turn"] == binding
+            await until(lambda: bridge_file.exists() and json.loads(bridge_file.read_text())["turn"] == binding,
+                        "unfolded native input binding to reach disk")
             (tmp_path / "finish-b").touch()
             await asyncio.wait_for(owner.completed.wait(), 3)
             if replacement:
