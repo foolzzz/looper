@@ -472,7 +472,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "restricted_profile", "outbound_review", "llmrec_attach",
     "shell_sandbox", "system_prompt_file", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
-    "recorder_annotate",
+    "recorder_annotate", "publish_binding",
 )
 
 
@@ -3361,14 +3361,14 @@ class ManagerAgent:
                 self._process = _Process(command, signature, prepared.system_prompt, launch, prepared.signature_components)
                 if self.ops is not None:
                     self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+            if not self._claude.shares_bridge:
+                # A process of its own per turn: its bridge starts after this, and the last turn's tree is gone.
+                await token.step("publish_binding", self._publish_binding_async(token))
         except TurnStopped:
             # Stopped while the record was open: it ends as stopped, with no spend.
             await token.keep("recorder_finish", self._finish_stopped_early(token, recorder, prepared.turn), 10)
             raise
         run.command = command
-        if not self._claude.shares_bridge:
-            # A process of its own per turn: its bridge starts after this, and the last turn's tree is gone.
-            self._publish_binding(token)
 
     def _publish_binding(self, token: TurnToken | None) -> None:
         """The binding file the MCP bridge reads at each call names ``token``'s turn, or no turn (None). Published
@@ -3378,6 +3378,22 @@ class ManagerAgent:
             token.ops_turn.require_match = self._claude.shares_bridge
         if self.ops is not None:
             self.ops.publish_binding(token.binding if token is not None else None, session_key=self._session_now().key)
+
+    async def _publish_binding_async(self, token: TurnToken | None) -> None:
+        """Async variant of ``_publish_binding`` that writes the binding file off the event loop."""
+        if "_publish_binding" in self.__dict__ or type(self)._publish_binding is not ManagerAgent._publish_binding:
+            self._publish_binding(token)
+            return
+        if token is not None and token.ops_turn is not None:
+            token.ops_turn.require_match = self._claude.shares_bridge
+        if self.ops is not None:
+            binding = token.binding if token is not None else None
+            session_key = self._session_now().key
+            publish_async = getattr(self.ops, "publish_binding_async", None)
+            if publish_async is not None:
+                await publish_async(binding, session_key=session_key)
+            else:
+                self.ops.publish_binding(binding, session_key=session_key)
 
     @turn_admission.admitted_manager_turn
     @cost_manager.defer_maintenance
@@ -3426,9 +3442,9 @@ class ManagerAgent:
                 if prepared.run.recorder is not None:
                     await prepared.run.recorder.end_left_open(failure)
             finally:
-                if not token.abandoned:  # (a turn the Manager let go of: another may hold the binding by now)
-                    self._mid_turn.release_binding(token)  # a queued native turn may already own the bridge
                 self._last_activity = self._clock()
+                if not token.abandoned:  # (a turn the Manager let go of: another may hold the binding by now)
+                    await self._mid_turn.release_binding_async(token)  # a queued native turn may already own the bridge
 
     async def _confirm_stop_mark(self, result: StopResult, settlement: Settlement | None) -> StopResult:
         if settlement is None:
@@ -4167,7 +4183,7 @@ class ManagerAgent:
 
         async def on_event(payload: dict[str, Any]) -> None:
             if payload.get("type") == "system" and payload.get("subtype") == "transport" and not token.abandoned:
-                self._publish_binding(token)
+                await self._publish_binding_async(token)
             observe(payload)
             events.put_nowait(payload)
 
@@ -4365,7 +4381,11 @@ class ManagerAgent:
                 raise TurnFailed(OUTBOUND_UNHOOKED_REPLY, "the outbound review is on and the Manager's process has no "
                                  "tool hook")
             if self._claude.shares_bridge:
-                self._publish_binding(token)  # on disk before the runtime gets the prompt
+                await self._publish_binding_async(token)  # on disk before the runtime gets the prompt
+                if token.cancel.requested:
+                    await self._publish_binding_async(None)
+                    await self._finish_stopped_early(token, recorder, ops_turn)
+                    raise TurnStopped()
             token.cancel.sent()  # the prompt goes to the runtime now: starting -> running
             handling = asyncio.create_task(handle_events())
             # A turn cut off by Claude's exit ends without a result; that Claude

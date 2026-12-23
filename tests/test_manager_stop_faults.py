@@ -95,6 +95,8 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
             async def other_command() -> None:
                 session.command = ["claude", "--other"]
             session.on_start = other_command
+        case "publish_binding":
+            session.shares_bridge = False
     return session
 
 
@@ -139,6 +141,7 @@ def test_a_stop_at_each_preparation_step(name: str, agent_db: Any, monkeypatch: 
             session.stale = lambda signature: False  # type: ignore[method-assign]
             session.on_start = None
             session.started = False
+            session.shares_bridge = True
             manager._sessions["main"].session_id = None
             monkeypatch.setattr("looper.agents.tiers.turn_token.FAULTS", None)
             monkeypatch.setattr("looper.agents.chat_settings._shell_sandbox_enabled", False)
