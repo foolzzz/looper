@@ -10,6 +10,9 @@ public struct APIErrorDetails: Codable, Sendable, Equatable {
     public let dirtyFiles: [String]?
     public let unmergedCommits: [String]?
     public let worktreePath: String?
+    public let currentVersion: Int?
+    public let currentSha256: String?
+    public let lastWriter: String?
 
     enum CodingKeys: String, CodingKey {
         case reason
@@ -18,6 +21,9 @@ public struct APIErrorDetails: Codable, Sendable, Equatable {
         case dirtyFiles = "dirty_files"
         case unmergedCommits = "unmerged_commits"
         case worktreePath = "worktree_path"
+        case currentVersion = "current_version"
+        case currentSha256 = "current_sha256"
+        case lastWriter = "last_writer"
     }
 
     public init(
@@ -26,7 +32,10 @@ public struct APIErrorDetails: Codable, Sendable, Equatable {
         branch: String? = nil,
         dirtyFiles: [String]? = nil,
         unmergedCommits: [String]? = nil,
-        worktreePath: String? = nil
+        worktreePath: String? = nil,
+        currentVersion: Int? = nil,
+        currentSha256: String? = nil,
+        lastWriter: String? = nil
     ) {
         self.reason = reason
         self.state = state
@@ -34,6 +43,9 @@ public struct APIErrorDetails: Codable, Sendable, Equatable {
         self.dirtyFiles = dirtyFiles
         self.unmergedCommits = unmergedCommits
         self.worktreePath = worktreePath
+        self.currentVersion = currentVersion
+        self.currentSha256 = currentSha256
+        self.lastWriter = lastWriter
     }
 
     public init(from decoder: any Decoder) throws {
@@ -44,6 +56,9 @@ public struct APIErrorDetails: Codable, Sendable, Equatable {
         self.dirtyFiles = try? container.decodeIfPresent([String].self, forKey: .dirtyFiles)
         self.unmergedCommits = try? container.decodeIfPresent([String].self, forKey: .unmergedCommits)
         self.worktreePath = try? container.decodeIfPresent(String.self, forKey: .worktreePath)
+        self.currentVersion = try? container.decodeIfPresent(Int.self, forKey: .currentVersion)
+        self.currentSha256 = try? container.decodeIfPresent(String.self, forKey: .currentSha256)
+        self.lastWriter = try? container.decodeIfPresent(String.self, forKey: .lastWriter)
     }
 }
 

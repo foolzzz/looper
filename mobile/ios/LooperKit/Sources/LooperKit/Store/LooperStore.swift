@@ -2257,6 +2257,141 @@ public final class LooperStore {
         }
     }
 
+    // MARK: - Per-Bot 4-Tier Operational Memory
+
+    /// Lists 4-tier operational memory documents for a Bot (`POST /api/v1/bots/memories/list`).
+    /// Returns `BotMemoryListResult(supported: false)` cleanly when talking to an older host.
+    public func listBotMemories(
+        botId: String,
+        reconcileMirror: Bool? = nil
+    ) async throws -> BotMemoryListResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.listBotMemories(botId: botId, reconcileMirror: reconcileMirror)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
+    /// Reads one Bot operational memory document and revision history (`POST /api/v1/bots/memories/get`).
+    public func getBotMemory(
+        botId: String,
+        docKey: String,
+        historyLimit: Int? = 30,
+        reconcileMirror: Bool? = nil
+    ) async throws -> BotMemoryGetResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.getBotMemory(
+                botId: botId,
+                docKey: docKey,
+                historyLimit: historyLimit,
+                reconcileMirror: reconcileMirror
+            )
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
+    /// Saves a Bot operational memory document with optimistic locking (`POST /api/v1/bots/memories/update`).
+    /// Enforces `read_only` device pairing guard before sending any network call.
+    public func updateBotMemory(_ request: BotMemoryUpdateRequest) async throws -> BotMemoryUpdateResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        guard server.scope.allowsWrites else {
+            throw LooperAPIError.deviceReadOnly("")
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.updateBotMemory(request)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
+    /// Undoes a single Bot memory revision or a multi-doc Tidy-up batch (`POST /api/v1/bots/memories/undo`).
+    public func undoBotMemory(_ request: BotMemoryUndoRequest) async throws -> BotMemoryUndoResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        guard server.scope.allowsWrites else {
+            throw LooperAPIError.deviceReadOnly("")
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.undoBotMemory(request)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
+    /// Runs a Tidy-up preview (`dryRun: true`) or applies a Tidy-up pass (`dryRun: false`) for a Bot's `MEMORY.md`.
+    public func tidyBotMemory(
+        botId: String,
+        dryRun: Bool = true,
+        force: Bool = true
+    ) async throws -> BotMemoryTidyResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        if !dryRun && !server.scope.allowsWrites {
+            throw LooperAPIError.deviceReadOnly("")
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.tidyBotMemory(botId: botId, dryRun: dryRun, force: force)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
+    /// Idempotently converges legacy specialist memories, lessons, and scratchpads into Bot operational memory.
+    public func convergeBotMemories(botId: String? = nil) async throws -> BotMemoryConvergeResult {
+        guard let server = activeServer else {
+            throw LooperAPIError.missingToken
+        }
+        guard server.scope.allowsWrites else {
+            throw LooperAPIError.deviceReadOnly("")
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            return try await client.convergeBotMemories(botId: botId)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId && (apiError == .unauthorized || apiError == .missingToken) {
+                handleAPIError(apiError)
+            }
+            throw apiError
+        }
+    }
+
     /// Switches directly to a Bot Session from Fleet Pulse or Workbench.
     public func openBotSession(_ session: FleetPulseSessionItem) async {
         selectedTab = .managerChat

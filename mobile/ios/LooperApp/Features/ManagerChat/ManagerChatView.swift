@@ -16,6 +16,7 @@ struct ManagerChatView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isShowingFileImporter: Bool = false
     @State private var isShowingSessionSwitcher: Bool = false
+    @State private var isShowingBotMemory: Bool = false
     @State private var activeRouteCorrectionTarget: SessionRouteCorrectionTarget?
     @State private var isSteerModeActive: Bool = false
     @State private var forkStatusNotice: String?
@@ -166,38 +167,22 @@ struct ManagerChatView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if store.activeServer != nil && store.activeServer?.scope.allowsWrites != false && store.allActiveBotTargets.count > 1 {
+                    if store.activeServer != nil {
                         Button {
                             LooperHaptics.impactLight()
-                            activeRouteCorrectionTarget = SessionRouteCorrectionTarget(
-                                fromBotId: store.selectedManagerId,
-                                fromBotName: store.activeManagerDisplayName,
-                                sessionKey: store.activeSessionKey,
-                                sessionTitle: localizedActiveSessionTitle
-                            )
+                            isShowingBotMemory = true
                         } label: {
-                            Image(systemName: "arrow.triangle.swap")
+                            Image(systemName: "brain")
                         }
-                        .accessibilityLabel(store.tx("转派 Bot / 重路由", "Reassign Bot / Reroute"))
+                        .accessibilityLabel(store.tx("Bot 记忆", "Bot Memory"))
+                        .accessibilityHint(
+                            store.tx(
+                                "查看和编辑当前 Bot 的 4 层记忆",
+                                "View and edit 4-tier memory for the active Bot"
+                            )
+                        )
                     }
                     if store.activeServer != nil && !store.messages.isEmpty {
-                        Button {
-                            LooperHaptics.impactLight()
-                            Task {
-                                if let forked = await store.forkCurrentSession() {
-                                    LooperHaptics.success()
-                                    forkStatusNotice = store.tx(
-                                        "已分叉为新会话「\(forked.title)」(\(forked.copiedCount) 条消息)",
-                                        "Forked to \"\(forked.title)\" (\(forked.copiedCount) messages)"
-                                    )
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "arrow.triangle.branch")
-                        }
-                        .disabled(store.activeServer?.scope.allowsWrites == false)
-                        .accessibilityLabel(store.tx("分叉会话", "Fork session"))
-
                         Button {
                             LooperHaptics.impactLight()
                             store.startNewConversation()
@@ -206,10 +191,64 @@ struct ManagerChatView: View {
                         }
                         .accessibilityLabel(store.tx("新建对话", "New conversation"))
                     }
+                    let canReassignBot = store.activeServer != nil
+                        && store.activeServer?.scope.allowsWrites != false
+                        && store.allActiveBotTargets.count > 1
+                    let canForkSession = store.activeServer != nil && !store.messages.isEmpty
+                    if canReassignBot || canForkSession {
+                        Menu {
+                            if canReassignBot {
+                                Button {
+                                    LooperHaptics.impactLight()
+                                    activeRouteCorrectionTarget = SessionRouteCorrectionTarget(
+                                        fromBotId: store.selectedManagerId,
+                                        fromBotName: store.activeManagerDisplayName,
+                                        sessionKey: store.activeSessionKey,
+                                        sessionTitle: localizedActiveSessionTitle
+                                    )
+                                } label: {
+                                    Label(
+                                        store.tx("转派 Bot / 重路由", "Reassign Bot / Reroute"),
+                                        systemImage: "arrow.triangle.swap"
+                                    )
+                                }
+                            }
+                            if canForkSession {
+                                Button {
+                                    LooperHaptics.impactLight()
+                                    Task {
+                                        if let forked = await store.forkCurrentSession() {
+                                            LooperHaptics.success()
+                                            forkStatusNotice = store.tx(
+                                                "已分叉为新会话「\(forked.title)」(\(forked.copiedCount) 条消息)",
+                                                "Forked to \"\(forked.title)\" (\(forked.copiedCount) messages)"
+                                            )
+                                        }
+                                    }
+                                } label: {
+                                    Label(
+                                        store.tx("分叉会话", "Fork session"),
+                                        systemImage: "arrow.triangle.branch"
+                                    )
+                                }
+                                .disabled(store.activeServer?.scope.allowsWrites == false)
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .accessibilityLabel(store.tx("会话操作", "Session actions"))
+                    }
                 }
             }
             .sheet(isPresented: $isShowingSessionSwitcher) {
                 ManagerSessionSwitcherSheet(store: store)
+            }
+            .sheet(isPresented: $isShowingBotMemory) {
+                BotMemorySheet(
+                    botId: store.selectedManagerId,
+                    botName: store.activeManagerDisplayName,
+                    store: store
+                )
             }
             .sheet(item: $activeRouteCorrectionTarget) { target in
                 SessionRouteCorrectionSheet(target: target, store: store) { notice in
