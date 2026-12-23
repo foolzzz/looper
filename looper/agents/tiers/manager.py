@@ -4844,7 +4844,7 @@ class ManagerAgent:
                 user_text=message,
                 assistant_text=final_text or None,
                 raw_events=observed_tool_events,
-                record_id=recorder.record_id,
+                record_id=getattr(recorder, "record_id", None),
                 epoch=0,
             )
         # Mid-turn post-tool context overflow cannot safely auto-retry without risking duplicate tool side effects,
