@@ -59,7 +59,7 @@ def test_control_task_auto_switches_legacy_planner_to_employee_on_restart_and_st
         "run_no": 2,
     }
     set_coord = AsyncMock()
-    update_status = AsyncMock()
+    reset_restart = AsyncMock(return_value=True)
     stop_workers = AsyncMock()
     operator_reset = AsyncMock()
     published: list[MessageEnvelope] = []
@@ -72,7 +72,7 @@ def test_control_task_auto_switches_legacy_planner_to_employee_on_restart_and_st
             published.append(env)
 
     monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=dict(task_row)))
-    monkeypatch.setattr(db_tasks, "update_task_status", update_status)
+    monkeypatch.setattr(db_tasks, "reset_task_for_restart", reset_restart)
     monkeypatch.setattr(db_live_workers, "set_task_coordinator", set_coord)
     monkeypatch.setattr(live_workers_mod, "default_coordinator_mode", AsyncMock(return_value="employee"))
     monkeypatch.setattr(optional_capabilities, "desktop_revoke_on_background", AsyncMock())
@@ -99,7 +99,14 @@ def test_control_task_auto_switches_legacy_planner_to_employee_on_restart_and_st
     set_coord.assert_awaited_once_with(tid, coordinator_mode="employee", coordinator_session_key=expected_key)
     operator_reset.assert_awaited_once_with(tid, operator=True, actor="operator:test")
     stop_workers.assert_awaited_once_with(task_id=tid, action=expected_stop_action)
-    update_status.assert_awaited_once_with(tid, "executing", notify=False)
+    reset_restart.assert_awaited_once_with(
+        tid,
+        keep_steps=(action != "start_over"),
+        expected_status="stopped",
+        status="executing",
+        phase="pending",
+        notify=False,
+    )
     assert len(published) == 1
     assert published[0].message_type is MessageType.USER_MESSAGE
     assert published[0].metadata["target_session_key"] == expected_key

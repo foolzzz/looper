@@ -1928,6 +1928,7 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
 
     lw = live_workers if live_workers is not None else current_live_workers()
     use_employee = task.get("coordinator_mode") == "employee"
+    pending_employee_coord_key: str | None = None
     if (
         not use_employee
         and action in ("restart", "start_over")
@@ -1937,16 +1938,11 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
         from . import live_workers as live_workers_mod
 
         if await live_workers_mod.default_coordinator_mode() == "employee":
-            from ..db import live_workers as db_live_workers
             from .session_routing import task_key
 
-            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
-            await db_live_workers.set_task_coordinator(
-                task_id,
-                coordinator_mode="employee",
-                coordinator_session_key=coord_key,
-            )
-            task = {**task, "coordinator_mode": "employee", "coordinator_session_key": coord_key}
+            # Defer the DB switch until reset_task_for_restart atomically claims the row so a 409 race
+            # leaves a live legacy Planner task's coordinator_mode untouched.
+            pending_employee_coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
             use_employee = True
 
     if use_employee:
@@ -1997,7 +1993,35 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                     logger.warning("task %s: scheduler.task_ended failed on %s", task_id, action, exc_info=True)
             return
 
-        # restart / start_over in employee mode: clear any failure hold, release old handles, wake Digital Employee.
+        # restart / start_over in employee mode: atomically claim & clear terminal fields before releasing
+        # old handles and waking the Digital Employee so restarted tasks stay visible across server restarts.
+        claimed = await db_tasks.reset_task_for_restart(
+            task_id,
+            keep_steps=(action != "start_over"),
+            expected_status=str(task["status"]),
+            status="executing",
+            phase="pending",
+            notify=False,
+        )
+        if not claimed:
+            current = await db_tasks.get_task(task_id)
+            cur_status = current["status"] if current is not None else "missing"
+            raise RequestError(
+                HTTP_409,
+                f"task {task_id} is {cur_status}: restart and start_over run a stopped, "
+                "failed or cancelled task again (a ready one starts with action start)",
+            )
+        if pending_employee_coord_key is not None:
+            await db_live_workers.set_task_coordinator(
+                task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=pending_employee_coord_key,
+            )
+            task = {
+                **task,
+                "coordinator_mode": "employee",
+                "coordinator_session_key": pending_employee_coord_key,
+            }
         from .ops import optional_capabilities
 
         await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
@@ -2014,8 +2038,10 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 lw.cancel_pending_wakes(task_id)
             if hasattr(lw, "stop_coordinator"):
                 await lw.stop_coordinator(manager_id, coord_key, via=f"task_{action}")
-            await lw.stop_workers(task_id=task_id, action="kill" if action == "start_over" else "release")
-        await db_tasks.update_task_status(task_id, "executing", notify=False)
+            try:
+                await lw.stop_workers(task_id=task_id, action="kill" if action == "start_over" else "release")
+            except Exception:
+                logger.warning("task %s: stop_workers failed during %s; proceeding with coordinator wake", task_id, action, exc_info=True)
         await _record_employee_task_activity(
             task_id,
             "Task started over (employee mode)" if action == "start_over" else "Task restarted (employee mode)",
@@ -2026,7 +2052,13 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
             if action == "start_over"
             else "Task was restarted; resume coordination from the current workspace state."
         )
-        await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason=action, note=note)
+        restarted_task = {
+            **task,
+            "status": "executing",
+            "phase": "pending",
+            "run_no": int(task.get("run_no") or 1) + 1,
+        }
+        await _wake_employee_coordinator(bus, restarted_task, coord_key=coord_key, reason=action, note=note)
         return
 
     message_type = {"stop": MessageType.TASK_STOP, "cancel": MessageType.TASK_CANCEL,
