@@ -243,6 +243,7 @@ OPERATIONS = (
                 "decision": _PROPOSAL_DECISION,
                 "reviewer_note": _STR,
                 "current_content": _STR,
+                "apply_to_vault": _BOOL,
             },
             ["proposal_id", "decision"],
             closed=True,
@@ -253,7 +254,19 @@ OPERATIONS = (
                 "applied_playbook": _nullable(PLAYBOOK_VIEW),
                 "ready_for_vault_apply": _BOOL,
                 "verified_base_sha256": _STR,
+                "vault_write": _nullable(
+                    _object(
+                        {
+                            "path": _STR,
+                            "sha256": _STR,
+                            "commit": _NULL_STR,
+                            "backend": _STR,
+                        },
+                        closed=True,
+                    )
+                ),
             },
+            ["proposal", "applied_playbook", "ready_for_vault_apply", "verified_base_sha256"],
             closed=True,
         ),
     ),
@@ -345,6 +358,11 @@ async def run(server, operation, arguments, principal, headers):
                     proposal_id=arguments.get("proposal_id"),
                 )
             elif target_kind == learning_flywheel.ProposalTargetKind.KNOWLEDGE_NOTE.value:
+                if current_content is None:
+                    try:
+                        current_content, _, _ = await learning_flywheel.read_vault_note_for_proposal(target_ref)
+                    except learning_flywheel.LearningProposalError:
+                        current_content = ""
                 proposal = learning_flywheel.create_knowledge_note_proposal(
                     manager_id=manager_id,
                     note_path=target_ref,
@@ -386,6 +404,7 @@ async def run(server, operation, arguments, principal, headers):
                 decision=arguments["decision"],
                 reviewer_note=arguments.get("reviewer_note", ""),
                 current_content=arguments.get("current_content"),
+                apply_to_vault=bool(arguments.get("apply_to_vault", False)),
             )
 
         raise PublicOpError(ErrorCode.INVALID, f"unknown operation: {op_id}")

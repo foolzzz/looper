@@ -85,6 +85,7 @@ from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
 from . import memory_propose as memory_tools
+from . import bot_memory_ops as bot_memory_tools
 from . import task_hold as task_hold_tools
 from .config import TOOLS as CONFIG_TOOLS, project_tool
 from .leads import LEADS_TOOL, TOOL as LEADS_SEARCH, leads_tool
@@ -204,7 +205,8 @@ READ_ONLY_TASKS = frozenset({"looper_projects"})
 # (``ManagerOps._with_operator_tools``).
 _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH,
                                                     *reminder_tools.TOOLS, intents_recognize.TOOL,
-                                                    skill_proposal_tools.TOOL, memory_tools.TOOL, task_hold_tools.TOOL,
+                                                    skill_proposal_tools.TOOL, memory_tools.TOOL,
+                                                    *bot_memory_tools.TOOLS, task_hold_tools.TOOL,
                                                     *attention_ack_tools.TOOLS, delegate_tools.TOOL,
                                                     *delegate_tools.ROUTING_TOOLS,
                                                     *live_worker_tools.TOOLS)}
@@ -455,6 +457,7 @@ class ManagerOps:
         current = scope_for(definition, keys or (), [row["key"] for row in await db_workflows.list_workflows()])
         current = await self._with_ledger_tools(current)
         current = await self._with_skill_proposal_tool(current)
+        current = await self._with_memory_tool(current)
         current = await self._with_delegation_tools(current)
         current = await self._with_live_worker_tools(current)
         if self._scope is scope:  # not replaced meanwhile by the fleet
@@ -540,19 +543,35 @@ class ManagerOps:
     async def _with_memory_tool(self, scope: OpsScope) -> OpsScope:
         if scope.manager_id != DEFAULT_MANAGER_ID:
             vault_wanted = await manager_vault_for(scope.manager_id) is not None
+            propose_wanted = (
+                await memory_tools.memory_tool()
+                if (vault_wanted or scope.tool_scope is ManagerTools.ALL)
+                else None
+            )
             has_vault = all(tool.name in scope.tools for tool in VAULT_READ_TOOLS)
-            if vault_wanted == has_vault:
+            has_propose = scope.tools.get(memory_tools.TOOL_NAME) is propose_wanted
+            has_bot_mem = all(tool.name in scope.tools for tool in bot_memory_tools.TOOLS)
+            if vault_wanted == has_vault and has_propose and has_bot_mem:
                 return scope
-            kept = [tool for tool in scope.tools.values() if tool.name not in {t.name for t in VAULT_READ_TOOLS}]
-            adjusted = replace(scope, tools=_tool_map([*kept, *(VAULT_READ_TOOLS if vault_wanted else ())]))
+            drop_names = {t.name for t in VAULT_READ_TOOLS} | {memory_tools.TOOL_NAME} | bot_memory_tools.TOOL_NAMES
+            kept = [tool for tool in scope.tools.values() if tool.name not in drop_names]
+            extras: list[Tool] = list(bot_memory_tools.TOOLS)
+            if vault_wanted:
+                extras.extend(VAULT_READ_TOOLS)
+            if propose_wanted is not None:
+                extras.append(propose_wanted)
+            adjusted = replace(scope, tools=_tool_map([*kept, *extras]))
             if self._scope is scope:
                 self._scope = adjusted
             return adjusted
         wanted = await memory_tools.memory_tool()
-        if wanted is scope.tools.get(memory_tools.TOOL_NAME):
+        has_bot_mem = all(tool.name in scope.tools for tool in bot_memory_tools.TOOLS)
+        if wanted is scope.tools.get(memory_tools.TOOL_NAME) and has_bot_mem:
             return scope
-        kept = [tool for tool in scope.tools.values() if tool.name != memory_tools.TOOL_NAME]
-        adjusted = replace(scope, tools=_tool_map([*kept, *((wanted,) if wanted is not None else ())]))
+        drop_names = {memory_tools.TOOL_NAME} | bot_memory_tools.TOOL_NAMES
+        kept = [tool for tool in scope.tools.values() if tool.name not in drop_names]
+        extras = [*bot_memory_tools.TOOLS, *((wanted,) if wanted is not None else ())]
+        adjusted = replace(scope, tools=_tool_map([*kept, *extras]))
         if self._scope is scope:
             self._scope = adjusted
         return adjusted
