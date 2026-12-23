@@ -28,6 +28,7 @@ from looper.agents.runtimes.dsh_acp import (
     READ_ONLY_TOOL_FS_CONFIG,
     acp_mcp_servers,
     build_acp_patch,
+    ensure_state_dirs,
     format_model_config_option,
     parse_resident_command,
     prime_startup_warm_pool,
@@ -1565,3 +1566,66 @@ def test_dsh_acp_launch_handles_new_model_and_updated_context_window(tmp_path: P
     }
     assert models_shrunk["custom-model-a"]["contextWindow"] == 131_072
     assert models_shrunk["custom-model-b"]["contextWindow"] == 262_144
+
+
+def test_dsh_acp_run_command_creates_nested_session_dir_parents(tmp_path: Path) -> None:
+    """One-shot DSH ACP run_command creates missing run-sessions/<task>/<worker> parents with 0700 perms."""
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=tmp_path)
+    prompt = _prompt_file(tmp_path)
+    launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=262_144)
+
+    nested_session_dir = tmp_path / ".local" / "dsh" / "run-sessions" / "task-008d12c18f28" / "worker-ff5bae8c0b3a"
+    assert not nested_session_dir.parent.exists()
+
+    cmd = adapter.run_command(
+        "/usr/local/bin/dsh",
+        cwd=tmp_path,
+        prompt_file=prompt,
+        launch=launch,
+        session_dir=nested_session_dir,
+    )
+    assert nested_session_dir.is_dir()
+    assert (nested_session_dir / "dsh").is_dir()
+    assert (nested_session_dir.stat().st_mode & 0o777) == 0o700
+    assert (nested_session_dir.parent.stat().st_mode & 0o777) == 0o700
+    assert f"DSH_HOME={nested_session_dir / 'dsh'}" in cmd
+
+    # ensure_state_dirs with boundary=None / boundary==state_root preserves existing outer ancestor permissions.
+    outer = tmp_path / "outer-ancestor"
+    outer.mkdir()
+    outer.chmod(0o755)
+    isolated = outer / "task-x" / "worker-y"
+    ensure_state_dirs(isolated, boundary=isolated)
+    assert (isolated / "dsh").is_dir()
+    assert (isolated.stat().st_mode & 0o777) == 0o700
+    assert (outer.stat().st_mode & 0o777) == 0o755
+
+
+def test_dsh_acp_run_command_rejects_symlink_or_traversal_session_dir(tmp_path: Path) -> None:
+    """run_command fails closed if session_dir has a symlink parent or parent traversal."""
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=tmp_path)
+    prompt = _prompt_file(tmp_path)
+    launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=262_144)
+
+    target = tmp_path / "real-target"
+    target.mkdir()
+    link = tmp_path / "linked-parent"
+    link.symlink_to(target)
+
+    with pytest.raises(RuntimeUnsupported):
+        adapter.run_command(
+            "/usr/local/bin/dsh",
+            cwd=tmp_path,
+            prompt_file=prompt,
+            launch=launch,
+            session_dir=link / "worker-1",
+        )
+
+    with pytest.raises(RuntimeUnsupported):
+        adapter.run_command(
+            "/usr/local/bin/dsh",
+            cwd=tmp_path,
+            prompt_file=prompt,
+            launch=launch,
+            session_dir=tmp_path / "run-sessions" / ".." / "escape",
+        )

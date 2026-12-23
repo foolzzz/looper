@@ -492,9 +492,12 @@ def acp_state_root(local_dir: Path, provider_id: str, permission_mode: str) -> P
 def ensure_state_dirs(state_root: Path, *, boundary: Path | None = None) -> dsh.DshHome:
     """Create private ``0o700`` subdirectories for ``state_root`` and return its ``DshHome``."""
     root = Path(state_root).absolute()
+    if ".." in root.parts:
+        raise RuntimeUnsupported("DSH state path cannot contain parent traversal")
     home = dsh.DshHome(root, root)
-    if boundary is not None:
-        dsh._private_dir(root, root=Path(boundary).absolute())
+    boundary_abs = Path(boundary).absolute() if boundary is not None else None
+    if boundary_abs is not None and boundary_abs != root:
+        dsh._private_dir(root, root=boundary_abs)
     else:
         dsh._snapshot_parent(root.parent)
         dsh._private_dir(root, root=root)
@@ -1634,7 +1637,7 @@ class DshAcpRuntime(dsh.DshRuntime):
             if session_dir is not None
             else acp_state_root(shared_local, state_provider_id, perm_mode)
         )
-        ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else shared_local)
+        ensure_state_dirs(state_root, boundary=None if session_dir is not None else shared_local)
         return _acp_env_argv(executable, patch_path, state_root)
 
     def consult_command(
