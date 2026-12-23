@@ -4712,8 +4712,8 @@ class ManagerAgent:
 
         reports_overflow = isinstance(self._claude, ReportsContext) and self._claude.context_full
         wire_overflow = (
-            _session_continuation.is_context_overflow_error(turn.result_event)
-            or _session_continuation.is_context_overflow_error(turn.stderr)
+            _session_continuation.is_context_overflow_error(getattr(turn, "result_event", None))
+            or _session_continuation.is_context_overflow_error(getattr(turn, "stderr", None))
         )
         active_sid = getattr(session, "session_id", None) or resuming
         pre_output_wire_overflow = bool(wire_overflow and active_sid and not model_output and not retried)
