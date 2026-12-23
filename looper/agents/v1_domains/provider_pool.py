@@ -280,7 +280,7 @@ OPERATIONS = (
     ),
     _op(
         "modes",
-        "List per-provider OAuth credential modes ('host' to reuse host CLI login vs 'pool' for isolated accounts); operator only.",
+        "List per-provider OAuth credential modes ('host' vs 'pool'); operator only.",
         _object({}, [], closed=True),
         _object({"modes": {"type": "object", "additionalProperties": _PROVIDER_AUTH_MODE}}, closed=True),
         risk="read",
@@ -289,7 +289,7 @@ OPERATIONS = (
     ),
     _op(
         "set_mode",
-        "Set whether an OAuth CLI provider reuses the host machine's default OAuth CLI login ('host') or uses the isolated account pool ('pool'); operator only.",
+        "Set a provider's OAuth credential mode ('host' vs 'pool'); operator only.",
         _object({"provider_id": _NON_EMPTY_STR, "mode": _PROVIDER_AUTH_MODE}, ["provider_id", "mode"], closed=True),
         _object(
             {

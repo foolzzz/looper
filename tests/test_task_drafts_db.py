@@ -418,6 +418,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.oauth_start", "provider_pool.oauth_poll", "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
         "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
+        "provider_pool.modes", "provider_pool.set_mode",
         # Operator session forking, session rename/archive prefs, and single-message Wire-Diet detail: operator-only; no Manager tool.
         "operator_chat.fork_session", "operator_chat.update_session", "operator_chat.message_detail",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
