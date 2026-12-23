@@ -240,6 +240,7 @@ class _Grant:
     browser: bool = False
     vision: bool = False
     live_worker: bool = False
+    manager_id: str | None = None
 
 
 class RoomOps:
@@ -261,13 +262,15 @@ class RoomOps:
 
     def issue(self, task_id: str, seat: Seat, *, room: bool = True, vault: VaultConfig | None = None,
               kept: bool = False, mode: RoomInput = RoomInput.PULL, subagents: bool = False,
-              browser: bool = False, vision: bool = False, live_worker: bool = False) -> str:
+              browser: bool = False, vision: bool = False, live_worker: bool = False,
+              manager_id: str | None = None) -> str:
         """A new token for ``seat``'s run in ``task_id``."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         self._grants[_digest(token)] = _Grant(task_id, seat, room=room, kept=kept, mode=mode,
                                                subagents=subagents and seat.kind is MemberKind.WORK,
                                                vault_tools=vault_ops.tools_for(vault) if vault else (),
-                                               browser=browser, vision=vision, live_worker=live_worker)
+                                               browser=browser, vision=vision, live_worker=live_worker,
+                                               manager_id=manager_id)
         return token
 
     def revoke_run(self, run: str) -> None:
@@ -359,9 +362,17 @@ class RoomOps:
         browser_tools = optional_capabilities.task_browser_tools_for(role_name) if grant.browser else ()
         live_tools: tuple[Tool, ...] = ()
         if grant.live_worker:
+            from . import bot_memory_ops
             from .live_workers import WORKER_DONE_TOOL
 
-            live_tools = (WORKER_DONE_TOOL,)
+            mem_tools: tuple[Tool, ...] = ()
+            if grant.manager_id:
+                mem_tools = (
+                    bot_memory_ops.TOOLS
+                    if grant.seat.kind is MemberKind.WORK
+                    else (bot_memory_ops.READ_TOOL,)
+                )
+            live_tools = (WORKER_DONE_TOOL, *mem_tools)
         listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools, *browser_tools, *live_tools)]
         if grant.live_worker:
             for tool in listed:
@@ -442,6 +453,36 @@ class RoomOps:
                 logger.exception("task %s: %s's call of %s failed", grant.task_id, grant.seat.key, name)
                 return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); go on "
                                                      "without it")
+            return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
+        if grant.live_worker and grant.manager_id and name in ("looper_bot_memory_read", "looper_bot_memory_write"):
+            from . import bot_memory_ops
+
+            if name == bot_memory_ops.WRITE_TOOL_NAME and grant.seat.kind is not MemberKind.WORK:
+                return _error(ErrorCode.FORBIDDEN, "review seats have read-only access to Bot operational memory")
+            tool_def = bot_memory_ops.READ_TOOL if name == bot_memory_ops.READ_TOOL_NAME else bot_memory_ops.WRITE_TOOL
+            try:
+                arguments = check_arguments(tool_def.schema, raw)
+                if name == bot_memory_ops.READ_TOOL_NAME:
+                    result = await bot_memory_ops.run_read(
+                        grant.manager_id,
+                        arguments,
+                        runtime_root=self._runtime_root,
+                    )
+                else:
+                    work_path = Path(grant.seat.work_dir) if grant.seat.work_dir else None
+                    result = await bot_memory_ops.run_write(
+                        grant.manager_id,
+                        arguments,
+                        actor="worker",
+                        source_session=f"worker:{grant.seat.run}",
+                        work_dir=work_path,
+                        runtime_root=self._runtime_root,
+                    )
+            except OpError as exc:
+                return _error(exc.code, str(exc))
+            except Exception as exc:
+                logger.exception("task %s: %s's call of %s failed", grant.task_id, grant.seat.key, name)
+                return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc})")
             return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
         if grant.live_worker and name == "looper_worker_done":
             from .live_workers import WORKER_DONE_TOOL

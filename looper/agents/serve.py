@@ -1336,6 +1336,7 @@ async def _run_agent_system_watched(
     memory_drafter: MemoryDraftService | None = None
     memory_retro_service: MemoryRetroService | None = None
     memory_push_service: MemoryPushService | None = None
+    bot_memory_tidy_service: Any = None
     mode = ShutdownMode.END_RUNS
     startup_signal_previous: list[tuple[int, Any]] = []
     running_signals: set[signal.Signals] = set()
@@ -1423,6 +1424,7 @@ async def _run_agent_system_watched(
         await stop_component(intent_push_service)
         await stop_component(memory_drafter)
         await stop_component(memory_retro_service)
+        await stop_component(bot_memory_tidy_service)
         await stop_component(memory_push_service)
         await stop_component(memory_writer)
         await stop_component(reminder_service)
@@ -1866,8 +1868,10 @@ async def _run_agent_system_watched(
             memory_writer = MemoryWriteService(runtime_root=runtime_root, drain=drain)
             memory_push_service = MemoryPushService(registry, drain=drain, dashboard_url=dashboard_url)
             memory_drafter = MemoryDraftService(runtime_root, drain=drain, claude_bin=claude_bin, sender=registry.notify)
+            from .bot_memory_tidy import BotMemoryTidyService
+            bot_memory_tidy_service = BotMemoryTidyService(runtime_root, drain=drain, claude_bin=claude_bin)
             drain.add_source(lambda: {"starting": memory_writer.drain_waiting() + memory_drafter.drain_waiting() +
-                                      memory_retro_service.drain_waiting()})
+                                      memory_retro_service.drain_waiting() + bot_memory_tidy_service.drain_waiting()})
             reminder_service = ReminderService(registry, drain=drain)
             ledger_reconciler = LedgerReconciler()
             entity_watch_poller = EntityWatchPoller.from_env()
@@ -2278,6 +2282,8 @@ async def _run_agent_system_watched(
         await memory_drafter.start(dsn)
         check_starting()
         await memory_retro_service.start(dsn)  # off ticks and terminal callbacks only check the in-memory switch
+        check_starting()
+        await bot_memory_tidy_service.start()
         check_starting()
         await memory_push_service.start()
         check_starting()

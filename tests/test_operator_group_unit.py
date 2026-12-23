@@ -92,10 +92,11 @@ def test_the_stored_profile_switch_is_applied_at_load(monkeypatch: pytest.Monkey
 
 
 def test_group_denies_tools_that_can_return_private_content() -> None:
-    from looper.agents.ops import intents_recognize, task_hold
+    from looper.agents.ops import bot_memory_ops, intents_recognize, task_hold
 
     assert session_visibility.OPERATOR_GROUP_DENIED_TOOLS == frozenset({
         session_search.TOOL_NAME, leads.LEADS_TOOL, *manager_vault.TOOL_NAMES, memory_propose.TOOL_NAME,
+        *bot_memory_ops.TOOL_NAMES,
         reminders.LIST, reminders.CANCEL, intents_recognize.TOOL_NAME, task_hold.TOOL.name,
         "looper_config_export", *attention_ack.TOOL_NAMES, skill_proposals.TOOL_NAME})
     key = f"group:channel-lark:oc_x~{'a' * 16}"

@@ -1,6 +1,6 @@
 # RFC / ERD: 统一会话上下文接力、双账本增量同步与 Bot 四层长期记忆架构（Wave 1–3）
 
-> **状态**：Wave 1 已上线，Wave 2 实施完成（Wave 3 待实施）
+> **状态**：Wave 1–3 全部实施完成
 > **范围**：`looper/db`、`looper/agents/tiers/manager*.py`、`looper/agents/live_workers.py`、`looper/agents/runtimes/`、`looper/agents/session_continuation.py`、`looper/agents/playbooks.py`、`looper/agents/vault*.py`、`web/`
 
 ---
@@ -94,7 +94,7 @@ Looper 已演进为「秘书（`manager`）+ 领域 Bot（`manager-<slug>`）+ �
 
 ---
 
-### Wave 3：长期记忆「双域 × 四层」收敛、六道宿主护栏与夜间无工具 `Tidy-up`（规划）
+### Wave 3：长期记忆「双域 × 四层」收敛、六道宿主护栏与夜间无工具 `Tidy-up`（已实施）
 
 - **修复外部 Vault 服务提案写回**：`memory_write` 适配 `vault_obs_srv` `/v1/apply`（带 `expected_sha256` 乐观锁），解除对本地磁盘 git 目录的硬编码依赖，支持 Domain Bot 提交人工确认提案。
 - **迁移 `2830` — Bot 四层运行记忆账本**：

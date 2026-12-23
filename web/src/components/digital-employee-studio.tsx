@@ -88,12 +88,14 @@ import {
   PortableBlueprintPanel,
   StudioBanner,
 } from "@/components/digital-employee-copilot-panels";
+import { BotMemoryPanel } from "@/components/bot-memory-panel";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
 
 type StudioTab =
   | "playbooks"
+  | "memory"
   | "triggers"
   | "watches"
   | "trust"
@@ -934,6 +936,7 @@ export function DigitalEmployeeStudio({
 
   const tabs: Array<{ key: StudioTab; label: string; count?: number }> = [
     { key: "playbooks", label: tx("职责手册", "Playbooks"), count: playbooks.length },
+    { key: "memory", label: tx("运行记忆", "Bot Memory") },
     { key: "triggers", label: tx("触发器", "Triggers"), count: triggers.length },
     { key: "watches", label: tx("实体盯防", "Watches"), count: watches.length },
     { key: "trust", label: tx("信任矩阵", "Trust Matrix"), count: policies.length },
@@ -1140,6 +1143,10 @@ export function DigitalEmployeeStudio({
                   )}
                 </div>
               </div>
+            )}
+
+            {tab === "memory" && (
+              <BotMemoryPanel managerId={managerId} managerName={managerName} />
             )}
 
             {tab === "triggers" && (

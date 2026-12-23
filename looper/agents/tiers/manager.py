@@ -4218,6 +4218,8 @@ class ManagerAgent:
             contract += "\n" + scope_contract(self._definition, has_templates=self._has_templates)
             if getattr(self, "_vault_on", False):
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
+            if (memory := getattr(self, "_memory_contract", None)):
+                contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
         else:  # a Manager without the switches read has neither
             if getattr(self, "_leads_on", False):
                 contract_name, contract = contract_name + "+LEADS_CONTRACT", contract + "\n" + ops_leads.LEADS_CONTRACT
@@ -6329,7 +6331,32 @@ class ManagerAgent:
         fleet_chunk = await self._active_fleet_pulse_section(envelope, session_now)
         if fleet_chunk:
             parts += fleet_chunk
+        bot_mem_chunk = await self._bot_memory_section(envelope, session_now)
+        if bot_mem_chunk:
+            parts += bot_mem_chunk
         return parts
+
+    async def _bot_memory_section(
+        self,
+        envelope: MessageEnvelope | None,
+        session: ManagerSession,
+    ) -> list[str]:
+        from .. import bot_memory
+
+        bound_pid: str | None = None
+        if envelope is not None and isinstance(getattr(envelope, "payload", None), Mapping):
+            raw_pid = envelope.payload.get("project_id")
+            if isinstance(raw_pid, str) and raw_pid.strip():
+                bound_pid = raw_pid.strip()
+        if not bound_pid and self._definition.scope_project_ids:
+            bound_pid = self._definition.scope_project_ids[0]
+        rendered, _ver = await bot_memory.render_bot_memory_section(
+            self.agent_id,
+            project_id=bound_pid,
+        )
+        if not rendered:
+            return []
+        return [*rendered.splitlines(), ""]
 
     async def _replace_agy_session(
         self,

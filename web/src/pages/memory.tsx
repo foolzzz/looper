@@ -292,9 +292,11 @@ export function MemoryPage({ sub = "", onNavigate }: { sub?: string; onNavigate?
         <h1 className="text-xl font-semibold">{tx("记忆", "Memory")}</h1>
         <p className="text-sm text-muted-foreground">
           {tx(
-            "待你确认的、要写进知识库的记忆。确认之前不会写任何文件。",
-            "Proposed memories waiting for your confirmation before writing to the vault. No files are written until confirmed.",
+            "待你确认的、要写进知识库的记忆。确认之前不会写任何文件。各 Bot 独立的四层运行记忆与一键撤回可在 ",
+            "Proposed memories waiting for your confirmation before writing to the vault. No files are written until confirmed. Manage per-Bot 4-tier operational memory and 1-click Undo in ",
           )}
+          <a className="text-primary underline" href="#employee">{tx("Bot 工作台 → 运行记忆", "Bot Studio → Bot Memory")}</a>
+          {tx(" 中管理。", ".")}
         </p>
       </div>
 

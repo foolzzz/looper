@@ -104,6 +104,8 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_ledger_add": INSIDE, "looper_ledger_update": INSIDE,
     "looper_skill_propose": INSIDE,  # stores only a proposal row in Looper's own database
     "looper_memory_propose": INSIDE,  # stores only a seed row in Looper's own database
+    "looper_bot_memory_read": INSIDE,  # reads this Bot's operational memory ledger
+    "looper_bot_memory_write": MACHINE,  # updates this Bot's operational memory and local Markdown mirror
     "looper_leads_search": INSIDE,  # reads message leads stored by Looper, including full-text search
     "looper_intents_recognize": OPERATOR,
     # A row in Looper's own reminder table (or an intent's own state); no source changes, nothing leaves Looper.

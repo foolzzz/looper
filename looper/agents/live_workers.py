@@ -3115,6 +3115,7 @@ class LiveWorkerPool:
                 vault=vault_cfg,
                 mode=RoomInput.PUSHED,
                 live_worker=True,
+                manager_id=manager_id,
             )
 
         prompt_file = await asyncio.to_thread(
@@ -3258,6 +3259,13 @@ class LiveWorkerPool:
             )
             if bundle is not None:
                 replacement_catchup = bundle.prompt
+        from . import bot_memory as _bot_memory
+
+        bot_memory_md, bot_memory_ver = await _bot_memory.render_bot_memory_section(
+            manager_id,
+            project_id=project_id,
+            max_chars=2400,
+        )
         ctx_update = ""
         ctx_patch: dict[str, Any] = {}
         if reused:
@@ -3269,7 +3277,13 @@ class LiveWorkerPool:
                 prev_memory_ver=memory_version_used,
                 latest_memory_ver=latest_memory_ver,
                 latest_memory_markdown=latest_memory_md,
+                latest_bot_memory_ver=bot_memory_ver,
+                latest_bot_memory_markdown=bot_memory_md,
             )
+        elif bot_memory_md:
+            ctx_update = f"<context_update>\n{bot_memory_md}\n</context_update>"
+            if bot_memory_ver > 0:
+                ctx_patch["bot_memory_ver"] = bot_memory_ver
         pb_block, pb_versions = await self._matched_playbooks_for_worker(
             manager_id,
             f"{item['role_key']}\n{effective_charter}\n{item['spec']}",
@@ -3358,6 +3372,8 @@ class LiveWorkerPool:
         prev_memory_ver: int | None,
         latest_memory_ver: int | None,
         latest_memory_markdown: str,
+        latest_bot_memory_ver: int = 0,
+        latest_bot_memory_markdown: str = "",
     ) -> tuple[str, dict[str, Any]]:
         parts: list[str] = []
         patch: dict[str, Any] = {}
@@ -3371,6 +3387,10 @@ class LiveWorkerPool:
         if latest_memory_ver is not None and latest_memory_ver != seen_mver and latest_memory_markdown.strip():
             parts.append(f"### Updated Module Memory (v{latest_memory_ver})\n" + latest_memory_markdown.strip()[:1600])
             patch["memory_version_used"] = latest_memory_ver
+        seen_bmver = receipts.get("bot_memory_ver")
+        if latest_bot_memory_ver > 0 and latest_bot_memory_ver != seen_bmver and latest_bot_memory_markdown.strip():
+            parts.append(latest_bot_memory_markdown.strip()[:1800])
+            patch["bot_memory_ver"] = latest_bot_memory_ver
         if not parts:
             return "", {}
         return "<context_update>\n" + "\n\n".join(parts)[:4000] + "\n</context_update>", patch

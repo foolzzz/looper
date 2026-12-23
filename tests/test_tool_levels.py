@@ -60,6 +60,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_room_watch": INSIDE,
     "looper_agent_spawn": INSIDE, "looper_agent_wait": INSIDE, "looper_agent_cancel": INSIDE,
     "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": "args",
+    "looper_bot_memory_read": INSIDE, "looper_bot_memory_write": MACHINE,
 }
 
 
@@ -331,6 +332,10 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "projects.files_list": MACHINE,  # reads a bounded relative file tree from a local project workspace
     "projects.file_read": MACHINE,  # reads a confined file preview from a local project workspace
     "projects.file_write": MACHINE,  # atomically writes UTF-8 text to a confined file in a local project workspace
+    "bot_memories.update": MACHINE,  # writes Bot operational memory in PG and mirrors local Markdown files
+    "bot_memories.undo": MACHINE,  # reverts Bot operational memory revision/batch and syncs local Markdown mirror
+    "bot_memories.tidy": MACHINE,  # runs lossless anchored Tidy-up and syncs local Markdown mirror
+    "bot_memories.converge": MACHINE,  # backfills legacy memories into Bot operational memory and mirrors to disk
 }
 
 

@@ -417,12 +417,40 @@ def decide_learning_proposal(
     )
 
 
+async def read_vault_note_for_proposal(note_path: str) -> tuple[str, str | None, bool]:
+    """Read current note text & sha256 from the active knowledge vault (files or obs-srv).
+
+    Returns ``(content_text, sha256_or_none, exists)``. When the note does not exist yet,
+    returns ``("", None, False)``. Raises ``LearningProposalError`` if no vault holds or read fails.
+    """
+    from . import vault, vault_obs_srv
+    from .ops import ErrorCode, OpError
+
+    clean_path = _validate_note_path(note_path)
+    config, problem = await vault.load_any()
+    if config is None:
+        raise LearningProposalError(f"knowledge vault is not available: {problem or 'not configured'}")
+    try:
+        if config.backend == vault.OBS_SRV:
+            note = await vault_obs_srv.read_note(config, clean_path)
+            if note.data is None:
+                return "", None, False
+            return note.data.decode("utf-8"), note.sha256, True
+        found = await vault.read(config, clean_path)
+        return str(found.get("content") or ""), str(found.get("sha256") or "") or None, True
+    except OpError as exc:
+        if exc.code is ErrorCode.NOT_FOUND:
+            return "", None, False
+        raise LearningProposalError(f"failed to read vault note {clean_path!r}: {exc}") from None
+
+
 async def apply_learning_proposal_decision(
     proposal_id: str,
     *,
     decision: ProposalDecision | str,
     reviewer_note: str = "",
     current_content: str | None = None,
+    apply_to_vault: bool = False,
     pool=None,
 ) -> dict[str, Any]:
     """Load, verify, and persist an operator decision for ``proposal_id``."""
@@ -433,6 +461,7 @@ async def apply_learning_proposal_decision(
     proposal = LearningProposal.from_mapping(row)
     existing_playbook: dict[str, Any] | None = None
     effective_current_content = current_content
+    live_vault_sha256: str | None = None
 
     if proposal.target_kind is ProposalTargetKind.PLAYBOOK and str(decision).strip().lower() == "approve":
         existing_playbook = await db_inbound.find_playbook_for_proposal(
@@ -445,12 +474,73 @@ async def apply_learning_proposal_decision(
                 str(existing_playbook["sop_markdown"]) if existing_playbook is not None else ""
             )
 
+    if (
+        proposal.target_kind is ProposalTargetKind.KNOWLEDGE_NOTE
+        and str(decision).strip().lower() == "approve"
+        and apply_to_vault
+    ):
+        live_text, live_sha, _exists = await read_vault_note_for_proposal(proposal.target_ref)
+        live_vault_sha256 = live_sha
+        if effective_current_content is None:
+            effective_current_content = live_text
+
     result = decide_learning_proposal(
         proposal,
         decision=decision,
         reviewer_note=reviewer_note,
         current_content=effective_current_content,
     )
+
+    if (
+        apply_to_vault
+        and result.ready_for_vault_apply
+        and proposal.target_kind is ProposalTargetKind.KNOWLEDGE_NOTE
+    ):
+        from . import vault
+        from .ops import ErrorCode, OpError
+
+        config, problem = await vault.load_any()
+        if config is None:
+            raise LearningProposalError(f"knowledge vault is not available: {problem or 'not configured'}")
+        reason = f"learning proposal {proposal.proposal_id}: {proposal.title}".replace("\n", " ").strip()[:180]
+        try:
+            vault_res = await vault.write(
+                config,
+                proposal.target_ref,
+                proposal.proposed_content,
+                live_vault_sha256,
+                reason,
+                task_id=proposal.proposal_id,
+                who=proposal.manager_id,
+                attended=True,
+            )
+        except OpError as exc:
+            if exc.code is ErrorCode.CONFLICT:
+                raise ProposalConflictError(
+                    f"knowledge note {proposal.target_ref!r} changed concurrently in vault: {exc}",
+                    expected_sha256=proposal.base_sha256,
+                ) from None
+            raise LearningProposalError(f"vault write failed for {proposal.target_ref!r}: {exc}") from None
+        persisted_proposal = await db_inbound.update_learning_proposal_status(
+            proposal.proposal_id,
+            status=ProposalStatus.APPLIED.value,
+            reviewer_note=result.proposal.reviewer_note,
+            pool=pool,
+        )
+        if persisted_proposal is None:
+            raise LookupError(f"learning proposal {proposal_id!r} not found")
+        return {
+            "proposal": persisted_proposal,
+            "applied_playbook": None,
+            "ready_for_vault_apply": False,
+            "verified_base_sha256": result.verified_base_sha256,
+            "vault_write": {
+                "path": str(vault_res.get("path") or proposal.target_ref),
+                "sha256": str(vault_res.get("sha256") or ""),
+                "commit": vault_res.get("commit"),
+                "backend": config.backend,
+            },
+        }
 
     if result.applied_to_target and proposal.target_kind is ProposalTargetKind.PLAYBOOK:
         slug = (
