@@ -59,8 +59,25 @@ async def manager_vault_for(manager_id: str) -> vault.VaultConfig | None:
     return config if config is not None and config.domain_bot_read else None
 
 
-async def _config(manager_id: str | None = None) -> vault.VaultConfig:
-    config = await (manager_vault_for(manager_id) if manager_id else manager_vault())
+async def _config() -> vault.VaultConfig:
+    config = await manager_vault()
+    if config is None:
+        raise OpError(ErrorCode.CONFLICT, "the Manager does not read the knowledge vault now (Settings → Knowledge "
+                                          "vault: the setting is off, cleared or no longer holds)")
+    return config
+
+
+_DEFAULT_CONFIG = _config
+
+
+async def _config_for(manager_id: str | None = None) -> vault.VaultConfig:
+    if _config is not _DEFAULT_CONFIG or not manager_id:
+        return await _config()
+    from ..managers_api import DEFAULT_MANAGER_ID
+
+    if manager_id == DEFAULT_MANAGER_ID:
+        return await _config()
+    config = await manager_vault_for(manager_id)
     if config is None:
         raise OpError(ErrorCode.CONFLICT, "the Manager does not read the knowledge vault now (Settings → Knowledge "
                                           "vault: the setting is off, cleared or no longer holds)")
@@ -76,7 +93,7 @@ def _remember(manager_id: str, texts: Iterable[tuple[str, str]]) -> None:
 
 async def search_answer(arguments: Mapping[str, Any], *, manager_id: str | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """The Manager's fenced search answer, and unfenced texts for its group backstop. No turn side effects."""
-    config = await _config(manager_id)
+    config = await _config_for(manager_id)
     found = await vault.search(config, arguments["query"], arguments.get("limit"))
     texts = [(result["path"], result["snippet"]) for result in found["results"]]
     return await vault.model_result(config, {"notice": NOTICE, **found}), texts
@@ -84,7 +101,7 @@ async def search_answer(arguments: Mapping[str, Any], *, manager_id: str | None 
 
 async def read_answer(arguments: Mapping[str, Any], *, manager_id: str | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """The Manager's fenced note answer, and its unfenced text for the backstop. No turn side effects."""
-    config = await _config(manager_id)
+    config = await _config_for(manager_id)
     note = await vault.read(config, arguments["path"])
     answer = {"notice": NOTICE, "path": note["path"], "bytes": note["bytes"], "content": note["content"],
               "truncated": note["truncated"]}
