@@ -2,6 +2,8 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildBotMemoryRouteHash,
+  buildBotMemoryStudioUrl,
   buildQuickAskBotLabel,
   createQuickAskManagerSession,
   fetchBotSessionsForQuickAsk,
@@ -354,5 +356,28 @@ describe("session-routing", () => {
     });
     expect(mainOnly.mode).toBe("none");
     expect(mainOnly.canCorrect).toBe(false);
+  });
+
+  it("builds #employee Bot Memory Studio route hashes and validated full URLs", () => {
+    expect(buildBotMemoryRouteHash()).toBe("#employee?tab=memory");
+    expect(buildBotMemoryRouteHash({ botId: "manager" })).toBe("#employee?tab=memory");
+    expect(buildBotMemoryRouteHash({ botId: "devbot" })).toBe("#employee?manager=devbot&tab=memory");
+    expect(
+      buildBotMemoryRouteHash({ botId: "devbot", docKey: "memory/release.md" }),
+    ).toBe("#employee?manager=devbot&tab=memory&doc=memory%2Frelease.md");
+    expect(buildBotMemoryRouteHash({ botId: "manager", tab: null })).toBe("#employee");
+    expect(buildBotMemoryRouteHash({ botId: "opsbot", tab: null })).toBe("#employee?manager=opsbot");
+
+    expect(buildBotMemoryStudioUrl("http://127.0.0.1:8767/#work", { botId: "devbot" })).toBe(
+      "http://127.0.0.1:8767/#employee?manager=devbot&tab=memory",
+    );
+    expect(
+      buildBotMemoryStudioUrl("https://looper.example.com/app/", {
+        botId: "manager",
+        docKey: "MEMORY.md",
+      }),
+    ).toBe("https://looper.example.com/app/#employee?tab=memory&doc=MEMORY.md");
+    expect(buildBotMemoryStudioUrl("javascript:alert(1)", { botId: "devbot" })).toBeNull();
+    expect(buildBotMemoryStudioUrl("not-a-url")).toBeNull();
   });
 });
