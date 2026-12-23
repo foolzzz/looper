@@ -493,7 +493,7 @@ def ensure_state_dirs(state_root: Path, *, boundary: Path | None = None) -> dsh.
     """Create private ``0o700`` subdirectories for ``state_root`` and return its ``DshHome``."""
     root = Path(state_root).absolute()
     home = dsh.DshHome(root, root)
-    if boundary is not None:
+    if boundary is not None and Path(boundary).absolute() != root:
         dsh._private_dir(root, root=Path(boundary).absolute())
     else:
         dsh._snapshot_parent(root.parent)
@@ -1634,7 +1634,7 @@ class DshAcpRuntime(dsh.DshRuntime):
             if session_dir is not None
             else acp_state_root(shared_local, state_provider_id, perm_mode)
         )
-        ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else shared_local)
+        ensure_state_dirs(state_root, boundary=None if session_dir is not None else shared_local)
         return _acp_env_argv(executable, patch_path, state_root)
 
     def consult_command(

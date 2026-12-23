@@ -1565,3 +1565,51 @@ def test_dsh_acp_launch_handles_new_model_and_updated_context_window(tmp_path: P
     }
     assert models_shrunk["custom-model-a"]["contextWindow"] == 131_072
     assert models_shrunk["custom-model-b"]["contextWindow"] == 262_144
+
+
+@pytest.mark.parametrize("protocol", (ApiProtocol.ANTHROPIC_MESSAGES, ApiProtocol.OPENAI_CHAT))
+def test_dsh_acp_run_command_creates_nested_missing_session_dir(
+    tmp_path: Path, protocol: ApiProtocol,
+) -> None:
+    """One-shot DSH ACP run_command creates missing parent directories for a kept session_dir."""
+    root = tmp_path.resolve()
+    exe = root / "dsh"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    prompt = root / ".local" / "prompts" / "worker.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text("Worker instructions", encoding="utf-8")
+
+    provider = LegacyProviderSpec(
+        id="prov-gw",
+        name="Gateway",
+        auth=AuthKind.API_KEY,
+        protocols=frozenset({protocol}),
+        api_key=TEST_KEY,
+        base_url="https://gateway.example.invalid/v1",
+        catalog=(CatalogModel("deepseek-v4.1-flash-1214", context_window=1_048_576),),
+    )
+    profile = resolved_profile(
+        "prof-gw",
+        "Gateway",
+        RuntimeSpec("rt-dsh", "DSH", "dsh", str(exe), DshAcpRuntime().capabilities),
+        provider,
+        "deepseek-v4.1-flash-1214",
+        "high",
+    )
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
+    adapter = DshAcpRuntime(dsh_bin=exe, runtime_root=root)
+
+    session_dir = root / ".local" / "dsh" / "run-sessions" / "task-nested" / "worker-nested"
+    assert not session_dir.parent.exists()
+
+    cmd = adapter.run_command(
+        str(exe),
+        cwd=root,
+        prompt_file=prompt,
+        launch=launch,
+        session_dir=session_dir,
+    )
+    assert session_dir.is_dir()
+    assert (session_dir / "dsh").is_dir()
+    assert f"DSH_HOME={session_dir / 'dsh'}" in cmd
