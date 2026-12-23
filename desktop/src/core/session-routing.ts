@@ -103,6 +103,12 @@ export interface RouteCorrectionResolution {
   candidateBots: QuickAskBotOption[];
 }
 
+export interface BotMemoryRouteOptions {
+  botId?: string | null;
+  tab?: string | null;
+  docKey?: string | null;
+}
+
 function asNonEmptyString(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -640,4 +646,50 @@ export function resolveQuickAskRouteCorrectionMode(input: {
     currentSessionKey,
     candidateBots,
   };
+}
+
+/**
+ * Pure helper: build the `#employee` Studio hash route targeting a Bot's operational
+ * memory panel. Mirrors `DigitalEmployeeHubPage` query parsing (`?manager=<botId>` for
+ * peer Bots; default `"manager"` omits `manager`) and defaults `tab` to `"memory"`.
+ */
+export function buildBotMemoryRouteHash(options: BotMemoryRouteOptions = {}): string {
+  const parts: string[] = [];
+  const cleanBotId = asNonEmptyString(options.botId);
+  if (cleanBotId && cleanBotId !== "manager") {
+    parts.push(`manager=${encodeURIComponent(cleanBotId)}`);
+  }
+  const cleanTab = options.tab === undefined ? "memory" : asNonEmptyString(options.tab);
+  if (cleanTab) {
+    parts.push(`tab=${encodeURIComponent(cleanTab)}`);
+  }
+  const cleanDocKey = asNonEmptyString(options.docKey);
+  if (cleanDocKey) {
+    parts.push(`doc=${encodeURIComponent(cleanDocKey)}`);
+  }
+  return parts.length > 0 ? `#employee?${parts.join("&")}` : "#employee";
+}
+
+/**
+ * Pure helper: build a validated same-origin HTTP(S) URL for opening a Bot's Memory
+ * Studio panel from desktop tray, popover, or deep-link flows. Returns `null` for
+ * invalid or non-HTTP(S) base URLs.
+ */
+export function buildBotMemoryStudioUrl(
+  baseUrl: string,
+  options: BotMemoryRouteOptions = {},
+): string | null {
+  const cleanBase = asNonEmptyString(baseUrl);
+  if (!cleanBase) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanBase);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const pathname = parsed.pathname || "/";
+  return `${parsed.origin}${pathname}${buildBotMemoryRouteHash(options)}`;
 }
