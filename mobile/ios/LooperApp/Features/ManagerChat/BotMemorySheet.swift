@@ -1,8 +1,11 @@
 import LooperKit
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Per-Bot 4-tier operational memory sheet (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`, `memory/archive.md`).
-/// Supports optimistic-lock editing, collapsed-by-default guardrail metadata & revision history with 1-click Undo,
+/// Supports optimistic-lock editing, collapsed-by-default guardrail metadata & revision history with confirmed Undo,
 /// and lossless Tidy-up preview (`dry_run: true`) + confirmed apply.
 struct BotMemorySheet: View {
     let botId: String
@@ -14,9 +17,18 @@ struct BotMemorySheet: View {
         case reloadAll
         case loadDocument(String)
         case save
+        case undoEntry(BotMemoryHistoryEntry)
+        case undoBatch(String)
         case previewTidy
         case applyTidy
         case converge
+    }
+
+    private enum PendingDiscardAction: Equatable {
+        case dismiss
+        case switchDoc(String)
+        case refresh
+        case openTopic
     }
 
     @State private var documents: [BotMemorySummary] = []
@@ -49,6 +61,9 @@ struct BotMemorySheet: View {
     @State private var tidyPreview: BotMemoryTidyResult?
     @State private var lastAppliedBatchId: String?
     @State private var isConfirmingTidyApply: Bool = false
+    @State private var pendingUndoEntry: BotMemoryHistoryEntry?
+    @State private var pendingUndoBatchId: String?
+    @State private var pendingDiscardAction: PendingDiscardAction?
     @State private var isPresentingNewTopicAlert: Bool = false
     @State private var newTopicSlug: String = ""
 
@@ -63,7 +78,12 @@ struct BotMemorySheet: View {
     }
 
     private var hasUnsavedChanges: Bool {
-        draftContent != (currentDocument?.content ?? "")
+        guard !isCurrentDocReadOnly, let currentDocument else { return false }
+        return draftContent != currentDocument.content
+    }
+
+    private var hasAnyAlertBanner: Bool {
+        conflictError != nil || errorMessage != nil || statusNotice != nil
     }
 
     private var orderedDocKeys: [String] {
@@ -92,22 +112,34 @@ struct BotMemorySheet: View {
                 if !isSupported {
                     unsupportedHostView
                 } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            alertBanners
-                            documentSwitcherBar
-                            editorCard
-                            if let tidyPreview {
-                                tidyPreviewCard(tidyPreview)
+                    VStack(spacing: 0) {
+                        if hasAnyAlertBanner {
+                            VStack(alignment: .leading, spacing: 8) {
+                                alertBanners
                             }
-                            guardrailDisclosureCard
-                            historyDisclosureCard
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(LooperTheme.groupedBackground)
+                            Divider()
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                documentSwitcherBar
+                                editorCard
+                                if let tidyPreview {
+                                    tidyPreviewCard(tidyPreview)
+                                }
+                                guardrailDisclosureCard
+                                historyDisclosureCard
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                        }
+                        .background(LooperTheme.groupedBackground)
+                        .scrollDismissesKeyboard(.interactively)
                     }
                     .background(LooperTheme.groupedBackground)
-                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .navigationTitle(store.tx("\(botName) · 记忆", "\(botName) · Memory"))
@@ -115,13 +147,21 @@ struct BotMemorySheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(store.tx("完成", "Done")) {
-                        dismiss()
+                        if hasUnsavedChanges {
+                            pendingDiscardAction = .dismiss
+                        } else {
+                            dismiss()
+                        }
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         LooperHaptics.impactLight()
-                        Task { await loadAll(reconcileMirror: true) }
+                        if hasUnsavedChanges {
+                            pendingDiscardAction = .refresh
+                        } else {
+                            Task { await loadAll(reconcileMirror: true) }
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -142,7 +182,11 @@ struct BotMemorySheet: View {
 
                             if !isDeviceReadOnly {
                                 Button {
-                                    isPresentingNewTopicAlert = true
+                                    if hasUnsavedChanges {
+                                        pendingDiscardAction = .openTopic
+                                    } else {
+                                        isPresentingNewTopicAlert = true
+                                    }
                                 } label: {
                                     Label(
                                         store.tx("新建主题文件", "New Topic File"),
@@ -209,7 +253,86 @@ struct BotMemorySheet: View {
                     )
                 )
             }
+            .alert(
+                store.tx("确认撤销修订？", "Undo Revision?"),
+                isPresented: Binding(
+                    get: { pendingUndoEntry != nil },
+                    set: { if !$0 { pendingUndoEntry = nil } }
+                ),
+                presenting: pendingUndoEntry
+            ) { entry in
+                Button(store.tx("取消", "Cancel"), role: .cancel) {
+                    pendingUndoEntry = nil
+                }
+                Button(store.tx("撤销", "Undo"), role: .destructive) {
+                    pendingUndoEntry = nil
+                    Task { await undoEntry(entry) }
+                }
+            } message: { entry in
+                if let batchId = entry.batchId, !batchId.isEmpty {
+                    Text(
+                        store.tx(
+                            "将撤销批次 \(batchId) 修改的全部记忆文档，恢复到该批次之前的内容。",
+                            "This will revert all memory documents changed in batch \(batchId) back to their prior state."
+                        )
+                    )
+                } else {
+                    Text(
+                        store.tx(
+                            "将撤销 \(selectedDocKey) 的 v\(entry.version) 修订并恢复上一版本内容。",
+                            "This will revert \(selectedDocKey) revision v\(entry.version) and restore the previous content."
+                        )
+                    )
+                }
+            }
+            .alert(
+                store.tx("确认撤销 Tidy-up 批次？", "Undo Tidy-up Batch?"),
+                isPresented: Binding(
+                    get: { pendingUndoBatchId != nil },
+                    set: { if !$0 { pendingUndoBatchId = nil } }
+                ),
+                presenting: pendingUndoBatchId
+            ) { batchId in
+                Button(store.tx("取消", "Cancel"), role: .cancel) {
+                    pendingUndoBatchId = nil
+                }
+                Button(store.tx("撤销批次", "Undo Batch"), role: .destructive) {
+                    pendingUndoBatchId = nil
+                    Task { await undoBatch(batchId) }
+                }
+            } message: { batchId in
+                Text(
+                    store.tx(
+                        "将回滚批次 \(batchId) 修改的所有记忆文档（含 MEMORY.md、主题与归档）。",
+                        "This will restore all documents touched by Tidy-up batch \(batchId) (including MEMORY.md, topics, and archive)."
+                    )
+                )
+            }
+            .alert(
+                store.tx("放弃未保存的修改？", "Discard Unsaved Changes?"),
+                isPresented: Binding(
+                    get: { pendingDiscardAction != nil },
+                    set: { if !$0 { pendingDiscardAction = nil } }
+                ),
+                presenting: pendingDiscardAction
+            ) { action in
+                Button(store.tx("继续编辑", "Keep Editing"), role: .cancel) {
+                    pendingDiscardAction = nil
+                }
+                Button(store.tx("放弃修改", "Discard"), role: .destructive) {
+                    pendingDiscardAction = nil
+                    executeDiscardAction(action)
+                }
+            } message: { _ in
+                Text(
+                    store.tx(
+                        "当前 \(selectedDocKey) 有未保存的修改。继续操作将丢失这些草稿。",
+                        "You have unsaved edits in \(selectedDocKey). Continuing will discard your draft."
+                    )
+                )
+            }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
         .presentationDetents([.large])
     }
 
@@ -246,7 +369,7 @@ struct BotMemorySheet: View {
         .background(LooperTheme.groupedBackground)
     }
 
-    // MARK: - Alert Banners
+    // MARK: - Alert Banners (Pinned Above ScrollView)
 
     @ViewBuilder
     private var alertBanners: some View {
@@ -259,14 +382,11 @@ struct BotMemorySheet: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(LooperTheme.warning)
                     Spacer()
-                    Button {
+                    dismissIconButton(
+                        accessibilityLabel: store.tx("关闭冲突提示", "Dismiss conflict")
+                    ) {
                         self.conflictError = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(store.tx("关闭冲突提示", "Dismiss conflict"))
                 }
                 Text(conflictDescription(conflictError))
                     .font(.caption)
@@ -283,16 +403,31 @@ struct BotMemorySheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(LooperTheme.warning)
                     .controlSize(.small)
+
+                    Button {
+                        copyDraftToClipboard()
+                    } label: {
+                        Label(store.tx("复制草稿", "Copy Draft"), systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(LooperTheme.warning)
+                    .controlSize(.small)
                 }
             }
             .padding(12)
             .background(LooperTheme.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(LooperTheme.warning.opacity(0.35), lineWidth: 0.5)
+            )
         }
 
         if let errorMessage {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.octagon.fill")
                     .foregroundStyle(LooperTheme.danger)
+                    .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(errorMessage)
                         .font(.caption)
@@ -308,21 +443,22 @@ struct BotMemorySheet: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(LooperTheme.danger)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                     }
                 }
-                Button {
+                dismissIconButton(
+                    accessibilityLabel: store.tx("关闭错误提示", "Dismiss error")
+                ) {
                     self.errorMessage = nil
                     self.retryOperation = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.tx("关闭错误提示", "Dismiss error"))
             }
             .padding(12)
             .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(LooperTheme.danger.opacity(0.3), lineWidth: 0.5)
+            )
         }
 
         if let statusNotice {
@@ -335,28 +471,30 @@ struct BotMemorySheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if let batchId = lastAppliedBatchId, !isDeviceReadOnly {
                     Button {
-                        Task { await undoBatch(batchId) }
+                        LooperHaptics.impactLight()
+                        pendingUndoBatchId = batchId
                     } label: {
                         Text(store.tx("撤销批次", "Undo Batch"))
                             .font(.caption2.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
                     .tint(LooperTheme.accent)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .disabled(isUndoing)
                 }
-                Button {
+                dismissIconButton(
+                    accessibilityLabel: store.tx("关闭提示", "Dismiss notice")
+                ) {
                     self.statusNotice = nil
                     self.lastAppliedBatchId = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.tx("关闭提示", "Dismiss notice"))
             }
             .padding(12)
             .background(LooperTheme.success.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(LooperTheme.success.opacity(0.3), lineWidth: 0.5)
+            )
         }
     }
 
@@ -382,11 +520,11 @@ struct BotMemorySheet: View {
                         Button {
                             guard selectedDocKey != docKey else { return }
                             LooperHaptics.impactLight()
-                            selectedDocKey = docKey
-                            conflictError = nil
-                            errorMessage = nil
-                            retryOperation = nil
-                            Task { await loadDocument(docKey, reconcileMirror: false) }
+                            if hasUnsavedChanges {
+                                pendingDiscardAction = .switchDoc(docKey)
+                            } else {
+                                switchToDocument(docKey)
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: iconName(for: docKey))
@@ -412,12 +550,19 @@ struct BotMemorySheet: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityLabel(docSwitcherAccessibilityLabel(for: docKey, version: summary?.version))
+                        .accessibilityHint(docSwitcherAccessibilityHint(for: docKey))
                     }
 
                     if !isDeviceReadOnly {
                         Button {
                             LooperHaptics.impactLight()
-                            isPresentingNewTopicAlert = true
+                            if hasUnsavedChanges {
+                                pendingDiscardAction = .openTopic
+                            } else {
+                                isPresentingNewTopicAlert = true
+                            }
                         } label: {
                             Label(store.tx("主题", "Topic"), systemImage: "plus")
                                 .font(.caption.weight(.medium))
@@ -427,6 +572,7 @@ struct BotMemorySheet: View {
                                 .background(LooperTheme.accent.opacity(0.12), in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(store.tx("新建主题记忆", "New Topic Memory"))
                     }
                 }
                 .padding(.vertical, 2)
@@ -456,6 +602,10 @@ struct BotMemorySheet: View {
                         )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    } else if isLoadingDocument {
+                        Text(store.tx("正在加载文档...", "Loading document..."))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -473,6 +623,10 @@ struct BotMemorySheet: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(LooperTheme.secondaryBackground, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.5)
+                    )
                 }
             }
 
@@ -504,6 +658,10 @@ struct BotMemorySheet: View {
                     }
                 }
                 .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.5)
+                )
             } else {
                 TextEditor(text: $draftContent)
                     .font(.system(.footnote, design: .monospaced))
@@ -517,6 +675,10 @@ struct BotMemorySheet: View {
                         RoundedRectangle(cornerRadius: 10)
                             .stroke(LooperTheme.separator.opacity(0.7), lineWidth: 0.75)
                     )
+                    .disabled(currentDocument == nil || isLoadingDocument)
+                    .accessibilityLabel(
+                        store.tx("\(selectedDocKey) 内容编辑器", "\(selectedDocKey) content editor")
+                    )
 
                 TextField(
                     store.tx("修改原因（可选，写入审计历史）", "Edit reason (optional, recorded in history)"),
@@ -524,6 +686,7 @@ struct BotMemorySheet: View {
                 )
                 .font(.caption)
                 .textFieldStyle(.roundedBorder)
+                .disabled(currentDocument == nil || isLoadingDocument)
 
                 HStack(spacing: 10) {
                     Button {
@@ -542,7 +705,7 @@ struct BotMemorySheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(LooperTheme.accent)
-                    .disabled(isSaving || isLoadingDocument || !hasUnsavedChanges)
+                    .disabled(currentDocument == nil || isSaving || isLoadingDocument || !hasUnsavedChanges)
 
                     if selectedDocKey == "MEMORY.md" {
                         Button {
@@ -566,18 +729,24 @@ struct BotMemorySheet: View {
             }
 
             if !lastGuardrailEvents.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
+                HStack(alignment: .center, spacing: 6) {
                     Image(systemName: "shield.lefthalf.filled")
                         .font(.caption)
                         .foregroundStyle(LooperTheme.info)
                     Text(
                         store.tx(
                             "护栏记录了 \(lastGuardrailEvents.count) 条事件：\(summarizeGuardrailEvents(lastGuardrailEvents))",
-                            "Guardrails recorded \(lastGuardrailEvents.count) event(s): \(summarizeGuardrailEvents(lastGuardrailEvents))"
+                            "Guardrails recorded \(lastGuardrailEvents.count) \(lastGuardrailEvents.count == 1 ? "event" : "events"): \(summarizeGuardrailEvents(lastGuardrailEvents))"
                         )
                     )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    dismissIconButton(
+                        accessibilityLabel: store.tx("关闭护栏提示", "Dismiss guardrail notice")
+                    ) {
+                        lastGuardrailEvents = []
+                    }
                 }
                 .padding(.top, 2)
             }
@@ -600,14 +769,11 @@ struct BotMemorySheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(LooperTheme.info)
                 Spacer()
-                Button {
+                dismissIconButton(
+                    accessibilityLabel: store.tx("关闭预览", "Dismiss preview")
+                ) {
                     tidyPreview = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(store.tx("关闭预览", "Dismiss preview"))
             }
 
             Text(
@@ -657,6 +823,10 @@ struct BotMemorySheet: View {
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.5)
+                        )
                     }
                 }
             }
@@ -792,10 +962,11 @@ struct BotMemorySheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     if !entry.guardrailEvents.isEmpty {
+                                        let count = entry.guardrailEvents.count
                                         Text(
                                             store.tx(
-                                                "护栏 \(entry.guardrailEvents.count)",
-                                                "\(entry.guardrailEvents.count) guardrail"
+                                                "护栏 \(count)",
+                                                count == 1 ? "1 guardrail" : "\(count) guardrails"
                                             )
                                         )
                                         .font(.caption2)
@@ -807,19 +978,26 @@ struct BotMemorySheet: View {
                             if !entry.isUndone && !isCurrentDocReadOnly {
                                 Button {
                                     LooperHaptics.impactLight()
-                                    Task { await undoEntry(entry) }
+                                    pendingUndoEntry = entry
                                 } label: {
                                     Label(store.tx("撤销", "Undo"), systemImage: "arrow.uturn.backward")
                                         .font(.caption2.weight(.semibold))
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(LooperTheme.warning)
-                                .controlSize(.mini)
+                                .controlSize(.small)
                                 .disabled(isUndoing)
+                                .accessibilityLabel(
+                                    store.tx("撤销 v\(entry.version)", "Undo v\(entry.version)")
+                                )
                             }
                         }
                         .padding(10)
                         .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(LooperTheme.separator.opacity(0.45), lineWidth: 0.5)
+                        )
                     }
                 }
             }
@@ -841,7 +1019,47 @@ struct BotMemorySheet: View {
         .background(LooperTheme.cardBackground, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - Networking Actions
+    // MARK: - State Transitions & Networking Actions
+
+    private func switchToDocument(_ docKey: String) {
+        resetDocumentState(for: docKey)
+        Task { await loadDocument(docKey, reconcileMirror: false) }
+    }
+
+    private func resetDocumentState(for docKey: String) {
+        selectedDocKey = docKey
+        currentDocument = nil
+        documentExists = false
+        history = []
+        draftContent = ""
+        editReason = ""
+        lastGuardrailEvents = []
+        conflictError = nil
+        errorMessage = nil
+        retryOperation = nil
+    }
+
+    private func executeDiscardAction(_ action: PendingDiscardAction) {
+        switch action {
+        case .dismiss:
+            dismiss()
+        case .switchDoc(let docKey):
+            switchToDocument(docKey)
+        case .refresh:
+            Task { await loadAll(reconcileMirror: true) }
+        case .openTopic:
+            isPresentingNewTopicAlert = true
+        }
+    }
+
+    private func copyDraftToClipboard() {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = draftContent
+        #endif
+        LooperHaptics.success()
+        lastAppliedBatchId = nil
+        statusNotice = store.tx("已复制当前草稿到剪贴板", "Copied current draft to clipboard")
+    }
 
     private func loadAll(reconcileMirror: Bool) async {
         isLoadingList = true
@@ -867,7 +1085,6 @@ struct BotMemorySheet: View {
         isLoadingDocument = true
         errorMessage = nil
         retryOperation = nil
-        defer { isLoadingDocument = false }
 
         do {
             let result = try await store.getBotMemory(
@@ -876,6 +1093,8 @@ struct BotMemorySheet: View {
                 historyLimit: 30,
                 reconcileMirror: reconcileMirror
             )
+            guard selectedDocKey == docKey else { return }
+            isLoadingDocument = false
             isSupported = result.supported
             guard result.supported else { return }
             documentExists = result.exists
@@ -884,13 +1103,15 @@ struct BotMemorySheet: View {
             draftContent = result.document.content
             conflictError = nil
         } catch {
+            guard selectedDocKey == docKey else { return }
+            isLoadingDocument = false
             errorMessage = error.localizedDescription
             retryOperation = .loadDocument(docKey)
         }
     }
 
     private func saveCurrentDocument() async {
-        guard !isCurrentDocReadOnly else { return }
+        guard !isCurrentDocReadOnly, let activeDoc = currentDocument else { return }
         isSaving = true
         errorMessage = nil
         retryOperation = nil
@@ -899,17 +1120,18 @@ struct BotMemorySheet: View {
         lastAppliedBatchId = nil
         defer { isSaving = false }
 
-        let expectedVersion = documentExists ? currentDocument?.version : nil
+        let expectedVersion = documentExists ? activeDoc.version : nil
         let expectedSha: String?
-        if documentExists, let sha = currentDocument?.sha256, !sha.isEmpty {
-            expectedSha = sha
+        if documentExists, !activeDoc.sha256.isEmpty {
+            expectedSha = activeDoc.sha256
         } else {
             expectedSha = nil
         }
 
+        let targetDocKey = selectedDocKey
         let request = BotMemoryUpdateRequest(
             botId: botId,
-            docKey: selectedDocKey,
+            docKey: targetDocKey,
             content: draftContent,
             expectedVersion: expectedVersion,
             expectedSha256: expectedSha,
@@ -918,6 +1140,7 @@ struct BotMemorySheet: View {
 
         do {
             let result = try await store.updateBotMemory(request)
+            guard selectedDocKey == targetDocKey else { return }
             LooperHaptics.success()
             currentDocument = result.document
             documentExists = true
@@ -925,11 +1148,12 @@ struct BotMemorySheet: View {
             editReason = ""
             lastGuardrailEvents = result.guardrailEvents
             statusNotice = store.tx(
-                "已保存 \(selectedDocKey) (v\(result.document.version))",
-                "Saved \(selectedDocKey) (v\(result.document.version))"
+                "已保存 \(targetDocKey) (v\(result.document.version))",
+                "Saved \(targetDocKey) (v\(result.document.version))"
             )
-            await refreshListAndHistorySilently()
+            await refreshListAndHistorySilently(for: targetDocKey)
         } catch let apiError as LooperAPIError {
+            guard selectedDocKey == targetDocKey else { return }
             LooperHaptics.error()
             if case .botMemoryConflict(let conflict) = apiError {
                 conflictError = conflict
@@ -938,6 +1162,7 @@ struct BotMemorySheet: View {
                 retryOperation = .save
             }
         } catch {
+            guard selectedDocKey == targetDocKey else { return }
             LooperHaptics.error()
             errorMessage = error.localizedDescription
             retryOperation = .save
@@ -947,6 +1172,7 @@ struct BotMemorySheet: View {
     private func undoEntry(_ entry: BotMemoryHistoryEntry) async {
         isUndoing = true
         errorMessage = nil
+        retryOperation = nil
         conflictError = nil
         statusNotice = nil
         defer { isUndoing = false }
@@ -975,13 +1201,14 @@ struct BotMemorySheet: View {
         } catch {
             LooperHaptics.error()
             errorMessage = error.localizedDescription
-            retryOperation = .loadDocument(selectedDocKey)
+            retryOperation = .undoEntry(entry)
         }
     }
 
     private func undoBatch(_ batchId: String) async {
         isUndoing = true
         errorMessage = nil
+        retryOperation = nil
         defer { isUndoing = false }
 
         do {
@@ -999,6 +1226,7 @@ struct BotMemorySheet: View {
         } catch {
             LooperHaptics.error()
             errorMessage = error.localizedDescription
+            retryOperation = .undoBatch(batchId)
         }
     }
 
@@ -1075,17 +1303,17 @@ struct BotMemorySheet: View {
         }
     }
 
-    private func refreshListAndHistorySilently() async {
+    private func refreshListAndHistorySilently(for targetDocKey: String) async {
         if let list = try? await store.listBotMemories(botId: botId, reconcileMirror: false), list.supported {
             mirrorDir = list.mirrorDir
             documents = list.documents
         }
         if let fetched = try? await store.getBotMemory(
             botId: botId,
-            docKey: selectedDocKey,
+            docKey: targetDocKey,
             historyLimit: 30,
             reconcileMirror: false
-        ), fetched.supported {
+        ), fetched.supported, selectedDocKey == targetDocKey {
             history = fetched.history
         }
     }
@@ -1098,6 +1326,10 @@ struct BotMemorySheet: View {
             await loadDocument(key, reconcileMirror: true)
         case .save:
             await saveCurrentDocument()
+        case .undoEntry(let entry):
+            await undoEntry(entry)
+        case .undoBatch(let batchId):
+            await undoBatch(batchId)
         case .previewTidy:
             await runTidyPreview()
         case .applyTidy:
@@ -1108,6 +1340,7 @@ struct BotMemorySheet: View {
     }
 
     private func openTopicSlug() {
+        retryOperation = nil
         let slug = newTopicSlug
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -1122,11 +1355,29 @@ struct BotMemorySheet: View {
             )
             return
         }
-        selectedDocKey = "memory/\(slug).md"
-        Task { await loadDocument(selectedDocKey, reconcileMirror: false) }
+        let targetKey = "memory/\(slug).md"
+        if hasUnsavedChanges {
+            pendingDiscardAction = .switchDoc(targetKey)
+            return
+        }
+        switchToDocument(targetKey)
     }
 
-    // MARK: - Formatting Helpers
+    // MARK: - Formatting & Accessibility Helpers
+
+    private func dismissIconButton(
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
 
     private func metadataRow(label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -1153,7 +1404,7 @@ struct BotMemorySheet: View {
         switch docKey {
         case "MEMORY.md": return "MEMORY.md"
         case "SOUL.md": return "SOUL.md"
-        case "memory/archive.md": return store.tx("归档", "archive.md")
+        case "memory/archive.md": return store.tx("归档", "Archive")
         default:
             if docKey.hasPrefix("memory/") {
                 return String(docKey.dropFirst("memory/".count))
@@ -1170,6 +1421,24 @@ struct BotMemorySheet: View {
         case .tier4Archive: return store.tx("Tier 4 归档", "Tier 4 Archive")
         case .unknown: return store.tx("记忆", "Memory")
         }
+    }
+
+    private func docSwitcherAccessibilityLabel(for docKey: String, version: Int?) -> String {
+        var parts: [String] = [docKey, localizedTierName(for: docKey)]
+        if let version, version > 0 {
+            parts.append("v\(version)")
+        }
+        if docKey == "SOUL.md" {
+            parts.append(store.tx("只读", "read-only"))
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func docSwitcherAccessibilityHint(for docKey: String) -> String {
+        if docKey == "SOUL.md" {
+            return store.tx("只读身份文档，点按查看", "Read-only identity document. Double-tap to view.")
+        }
+        return store.tx("点按切换并查看或编辑此记忆文档", "Double-tap to switch and view or edit this memory document.")
     }
 
     private func tierColor(for docKey: String) -> Color {
