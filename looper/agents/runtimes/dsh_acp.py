@@ -494,7 +494,9 @@ def _state_boundary_for(state_root: Path, *, patch_path: Path | None = None) -> 
     root = Path(state_root).absolute()
     parents = root.parents
     if len(parents) >= 5 and parents[1].name == "state" and parents[2].name == "acp" and parents[3].name == "dsh":
-        return parents[4]
+        candidate = parents[4]
+        if candidate.parent != candidate:
+            return candidate
     if patch_path is not None:
         patch_parents = Path(patch_path).absolute().parents
         if (
@@ -504,7 +506,7 @@ def _state_boundary_for(state_root: Path, *, patch_path: Path | None = None) -> 
             and patch_parents[2].name == "dsh"
         ):
             candidate = patch_parents[3]
-            if ".." not in root.parts and root.is_relative_to(candidate):
+            if candidate.parent != candidate and ".." not in root.parts and root.is_relative_to(candidate):
                 return candidate
     return None
 
