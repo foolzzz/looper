@@ -222,14 +222,16 @@ async def end_late(self: ManagerAgent, run: asyncio.Task[str], label: object, st
         self._running_token = None
     if state.get("side_run"):
         return
-    if self._lock_owner is token:
-        turn_metrics.note_lock_end(self._session_now(), token, origin)
-        self._lock_owner = None
-        self._turn_lock.release()
-    await self._publish_binding_async(None)
     late, self._claude = self._claude, self._claude_runtime.resident_session(self._resident_label())
     self._process = None
     self._track_runtime_cleanup(late)
+    try:
+        await self._publish_binding_async(None)
+    finally:
+        if self._lock_owner is token:
+            turn_metrics.note_lock_end(self._session_now(), token, origin)
+            self._lock_owner = None
+            self._turn_lock.release()
 
 
 async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *, note: str | None = None) -> None:

@@ -1336,6 +1336,49 @@ def test_publish_binding_async_serializes_concurrent_writes_and_preserves_latest
     asyncio.run(run())
 
 
+def test_publish_binding_async_catches_up_when_newer_waiter_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a waiter updating _desired_disk_binding is cancelled on the lock, the active writer catches up to its epoch."""
+    import threading
+    from looper.agents.ops import service as ops_service
+
+    path = tmp_path / ".local" / "manager-turn.json"
+    ops = ManagerOps(Platform(bus=None, task_router=None), url="http://127.0.0.1:9/", token="tok", turn_file=path)
+    real_write = ops_service._write_binding_file
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def slow_first_write(target: Path, epoch: int, binding: str | None) -> None:
+        if binding == "turn-1":
+            first_started.set()
+            assert release_first.wait(timeout=5.0)
+        real_write(target, epoch, binding)
+
+    monkeypatch.setattr(ops_service, "_write_binding_file", slow_first_write)
+
+    async def run() -> None:
+        first_task = asyncio.create_task(ops.publish_binding_async("turn-1"))
+        await asyncio.to_thread(first_started.wait, 5.0)
+
+        second_task = asyncio.create_task(ops.publish_binding_async("turn-2"))
+        await asyncio.sleep(0.02)  # Task 2 recorded epoch 2 and is now blocked on the per-session lock.
+        assert ops.published_binding() == "turn-2"
+
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+
+        release_first.set()
+        await first_task
+
+        final = json.loads(path.read_text())
+        assert final == {"epoch": 2, "turn": "turn-2"}
+        assert ops.published_binding() == "turn-2"
+
+    asyncio.run(run())
+
+
 def test_each_session_has_its_own_binding_file_and_main_keeps_its_own(tmp_path: Path) -> None:
     import hashlib
 

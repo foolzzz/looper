@@ -1740,17 +1740,17 @@ class ManagerOps:
         if path is None:
             return
         self._epoch += 1
-        epoch = self._epoch
-        self._desired_disk_binding[session_key] = (epoch, binding)
+        self._desired_disk_binding[session_key] = (self._epoch, binding)
         lock = self._binding_locks.setdefault(session_key, asyncio.Lock())
         disk_lock = self._disk_locks.setdefault(session_key, threading.Lock())
         async with lock:
-            if self._written_epoch.get(session_key, 0) >= epoch:
-                return
-            latest_epoch, latest_binding = self._desired_disk_binding[session_key]
-            await asyncio.to_thread(
-                self._write_binding_if_newer, session_key, disk_lock, path, latest_epoch, latest_binding
-            )
+            while True:
+                latest_epoch, latest_binding = self._desired_disk_binding[session_key]
+                if self._written_epoch.get(session_key, 0) >= latest_epoch:
+                    return
+                await asyncio.to_thread(
+                    self._write_binding_if_newer, session_key, disk_lock, path, latest_epoch, latest_binding
+                )
 
     def published_binding(self, session_key: str | None = None) -> str | None:
         """The turn binding currently published for ``session_key``, or ``None`` when idle."""

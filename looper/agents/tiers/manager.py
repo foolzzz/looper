@@ -4362,6 +4362,15 @@ class ManagerAgent:
                             await show("thinking", phase=True, activity="thinking")
 
         try:
+            if token.cancel.requested:
+                await self._finish_stopped_early(token, recorder, ops_turn)
+                raise TurnStopped()
+            if outbound_hook.known_enabled() and (self._process is None or self._process.launch.tool_hook is None):
+                # Turned on after this turn was prepared: its process has no hook, and the next turn starts one that has.
+                raise TurnFailed(OUTBOUND_UNHOOKED_REPLY, "the outbound review is on and the Manager's process has no "
+                                 "tool hook")
+            if self._claude.shares_bridge:
+                await self._publish_binding_async(token)  # on disk before the runtime gets the prompt
             if run.state is not None and run.state_generation != self._state_generation:
                 # A compaction or a turn of its own since the state was rendered: the session may not hold the block.
                 run.state, run.state_generation = (self._render_state(
@@ -4374,18 +4383,14 @@ class ManagerAgent:
             turn_text = f"{brief}\n\n{text}" if brief else text
             turn_text = self.ops.live_note(prepared.turn, turn_text) if self.ops is not None else turn_text
             if token.cancel.requested:
+                if self._claude.shares_bridge:
+                    await self._publish_binding_async(None)
                 await self._finish_stopped_early(token, recorder, ops_turn)
                 raise TurnStopped()
             if outbound_hook.known_enabled() and (self._process is None or self._process.launch.tool_hook is None):
                 # Turned on after this turn was prepared: its process has no hook, and the next turn starts one that has.
                 raise TurnFailed(OUTBOUND_UNHOOKED_REPLY, "the outbound review is on and the Manager's process has no "
                                  "tool hook")
-            if self._claude.shares_bridge:
-                await self._publish_binding_async(token)  # on disk before the runtime gets the prompt
-                if token.cancel.requested:
-                    await self._publish_binding_async(None)
-                    await self._finish_stopped_early(token, recorder, ops_turn)
-                    raise TurnStopped()
             token.cancel.sent()  # the prompt goes to the runtime now: starting -> running
             handling = asyncio.create_task(handle_events())
             # A turn cut off by Claude's exit ends without a result; that Claude
