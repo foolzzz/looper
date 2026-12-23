@@ -45,8 +45,39 @@ async def manager_vault() -> vault.VaultConfig | None:
     return config if config is not None and config.manager_read else None
 
 
+async def manager_vault_for(manager_id: str) -> vault.VaultConfig | None:
+    """The vault ``manager_id`` may read now: ``manager_read`` for the default Manager, or ``domain_bot_read``
+    for non-default Domain Bots."""
+    from ..managers_api import DEFAULT_MANAGER_ID
+
+    if manager_id == DEFAULT_MANAGER_ID:
+        return await manager_vault()
+    try:
+        config = await vault.active()
+    except Exception:
+        return None
+    return config if config is not None and config.domain_bot_read else None
+
+
 async def _config() -> vault.VaultConfig:
     config = await manager_vault()
+    if config is None:
+        raise OpError(ErrorCode.CONFLICT, "the Manager does not read the knowledge vault now (Settings → Knowledge "
+                                          "vault: the setting is off, cleared or no longer holds)")
+    return config
+
+
+_DEFAULT_CONFIG = _config
+
+
+async def _config_for(manager_id: str | None = None) -> vault.VaultConfig:
+    if _config is not _DEFAULT_CONFIG or not manager_id:
+        return await _config()
+    from ..managers_api import DEFAULT_MANAGER_ID
+
+    if manager_id == DEFAULT_MANAGER_ID:
+        return await _config()
+    config = await manager_vault_for(manager_id)
     if config is None:
         raise OpError(ErrorCode.CONFLICT, "the Manager does not read the knowledge vault now (Settings → Knowledge "
                                           "vault: the setting is off, cleared or no longer holds)")
@@ -60,17 +91,17 @@ def _remember(manager_id: str, texts: Iterable[tuple[str, str]]) -> None:
                                     for path, text in texts])
 
 
-async def search_answer(arguments: Mapping[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+async def search_answer(arguments: Mapping[str, Any], *, manager_id: str | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """The Manager's fenced search answer, and unfenced texts for its group backstop. No turn side effects."""
-    config = await _config()
+    config = await _config_for(manager_id)
     found = await vault.search(config, arguments["query"], arguments.get("limit"))
     texts = [(result["path"], result["snippet"]) for result in found["results"]]
     return await vault.model_result(config, {"notice": NOTICE, **found}), texts
 
 
-async def read_answer(arguments: Mapping[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+async def read_answer(arguments: Mapping[str, Any], *, manager_id: str | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]]:
     """The Manager's fenced note answer, and its unfenced text for the backstop. No turn side effects."""
-    config = await _config()
+    config = await _config_for(manager_id)
     note = await vault.read(config, arguments["path"])
     answer = {"notice": NOTICE, "path": note["path"], "bytes": note["bytes"], "content": note["content"],
               "truncated": note["truncated"]}
@@ -78,13 +109,13 @@ async def read_answer(arguments: Mapping[str, Any]) -> tuple[dict[str, Any], lis
 
 
 async def _search(call: Call) -> dict[str, Any]:
-    answer, texts = await search_answer(call.arguments)
+    answer, texts = await search_answer(call.arguments, manager_id=call.manager_id)
     _remember(call.manager_id, texts)
     return answer
 
 
 async def _read(call: Call) -> dict[str, Any]:
-    answer, texts = await read_answer(call.arguments)
+    answer, texts = await read_answer(call.arguments, manager_id=call.manager_id)
     _remember(call.manager_id, texts)
     return answer
 

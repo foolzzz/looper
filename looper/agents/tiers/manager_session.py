@@ -142,6 +142,14 @@ class ManagerSession:
     pool_account_override: Any = None
     sticky_pool_account_id: str | None = None
     account_rotation_pending: bool = False
+    # Durable handle lineage, compact cold receipts, and compaction generation (migration 2810).
+    provider_handle_chain: list[dict[str, Any]] = field(default_factory=list)
+    context_receipts: dict[str, Any] = field(default_factory=dict)
+    compaction_gen: int = 0
+    diff_turns_since_whole: int = 0
+    last_turn_input_tokens: int = 0
+    last_fleet_lines: list[str] = field(default_factory=list)
+    pending_receipt_patch: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.route, SessionKey) or self.route.text != self.key:

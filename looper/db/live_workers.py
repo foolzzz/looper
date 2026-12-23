@@ -22,10 +22,41 @@ _COLUMNS = (
     "knowledge_sha256, lease_owner, active_ms, cold_start_ms, wasted_active_ms, "
     "output_tokens, cache_creation_tokens, cost_usd, wasted_turns, wasted_cost_usd, "
     "total_fast_fix_rounds, review_rejections, first_pass_approved, "
-    "parent_dispatch_id, tree_depth"
+    "parent_dispatch_id, tree_depth, "
+    "provider_handle_chain, context_boundary_seq, context_receipts, compaction_gen"
 )
 
 _ACTIVE_STATES = ("starting", "working", "idle", "stopping")
+_MAX_HANDLE_CHAIN_LINKS = 32
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _parse_json_dict_list(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [dict(item) for item in parsed if isinstance(item, Mapping)]
 
 
 def _parse_json_list(raw: Any) -> list[str]:
@@ -49,6 +80,10 @@ def _row(record: asyncpg.Record) -> dict[str, Any]:
     row = dict(record)
     row["owned_paths"] = _parse_json_list(row.get("owned_paths"))
     row["files_modified"] = _parse_json_list(row.get("files_modified"))
+    row["provider_handle_chain"] = _parse_json_dict_list(row.get("provider_handle_chain"))
+    row["context_boundary_seq"] = int(row.get("context_boundary_seq") or 0)
+    row["context_receipts"] = _parse_json_obj(row.get("context_receipts"))
+    row["compaction_gen"] = int(row.get("compaction_gen") or 0)
     return row
 
 
@@ -643,8 +678,13 @@ _UPDATABLE_FIELDS = frozenset({
     "first_pass_approved",
     "parent_dispatch_id",
     "tree_depth",
+    "provider_handle_chain",
+    "context_boundary_seq",
+    "context_receipts",
+    "compaction_gen",
 })
 _JSON_LIST_FIELDS = frozenset({"owned_paths", "files_modified"})
+_JSONB_RAW_FIELDS = frozenset({"provider_handle_chain", "context_receipts"})
 
 
 async def update_dispatch(
@@ -665,6 +705,9 @@ async def update_dispatch(
         if key in _JSON_LIST_FIELDS:
             args.append(json.dumps(list(value or ())))
             assignments.append(f"{key} = ${len(args)}::jsonb")
+        elif key in _JSONB_RAW_FIELDS:
+            args.append(json.dumps(value if value is not None else ({} if key == "context_receipts" else []), ensure_ascii=False))
+            assignments.append(f"{key} = ${len(args)}::jsonb")
         else:
             args.append(value)
             assignments.append(f"{key} = ${len(args)}")
@@ -674,6 +717,82 @@ async def update_dispatch(
         *args,
     )
     return None if record is None else _row(record)
+
+
+async def update_context_receipts(
+    dispatch_id: str,
+    receipts: Mapping[str, Any],
+    *,
+    expected_compaction_gen: int | None = None,
+    replace: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Persist compact ``context_receipts`` on a dispatch with optional ``compaction_gen`` CAS guard."""
+    conn = pool or get_pool()
+    payload = json.dumps(dict(receipts), ensure_ascii=False)
+    expr = "$2::jsonb" if replace else "COALESCE(context_receipts, '{}'::jsonb) || $2::jsonb"
+    if expected_compaction_gen is not None:
+        status = await conn.execute(
+            f"UPDATE live_worker_dispatches SET context_receipts = {expr}, updated_at = now() "
+            "WHERE id = $1 AND compaction_gen = $3",
+            dispatch_id, payload, int(expected_compaction_gen),
+        )
+    else:
+        status = await conn.execute(
+            f"UPDATE live_worker_dispatches SET context_receipts = {expr}, updated_at = now() "
+            "WHERE id = $1",
+            dispatch_id, payload,
+        )
+    return not status.endswith(" 0")
+
+
+async def append_provider_handle_link(
+    dispatch_id: str,
+    link: Mapping[str, Any],
+    *,
+    max_links: int = _MAX_HANDLE_CHAIN_LINKS,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """Append one provider handle lineage entry on a live worker dispatch."""
+    conn = pool or get_pool()
+    existing = await conn.fetchval(
+        "SELECT provider_handle_chain FROM live_worker_dispatches WHERE id = $1",
+        dispatch_id,
+    )
+    chain = _parse_json_dict_list(existing)
+    chain.append(dict(link))
+    if len(chain) > max_links:
+        chain = chain[-max_links:]
+    await conn.execute(
+        "UPDATE live_worker_dispatches SET provider_handle_chain = $2::jsonb, updated_at = now() "
+        "WHERE id = $1",
+        dispatch_id, json.dumps(chain, ensure_ascii=False),
+    )
+    return chain
+
+
+async def bump_compaction_gen(
+    dispatch_id: str,
+    *,
+    clear_receipts: bool = True,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Increment ``compaction_gen`` on a live worker dispatch and optionally clear ``context_receipts``."""
+    conn = pool or get_pool()
+    if clear_receipts:
+        val = await conn.fetchval(
+            "UPDATE live_worker_dispatches SET compaction_gen = compaction_gen + 1, "
+            "context_receipts = '{}'::jsonb, updated_at = now() "
+            "WHERE id = $1 RETURNING compaction_gen",
+            dispatch_id,
+        )
+    else:
+        val = await conn.fetchval(
+            "UPDATE live_worker_dispatches SET compaction_gen = compaction_gen + 1, updated_at = now() "
+            "WHERE id = $1 RETURNING compaction_gen",
+            dispatch_id,
+        )
+    return int(val or 0)
 
 
 async def list_expired_idle(

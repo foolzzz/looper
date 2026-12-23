@@ -653,6 +653,25 @@ class AcpResidentTurn:
             if terminal:
                 events.extend(self._tool_result(update, ident))
             return events
+        if kind == "compaction_update":
+            status = str(update.get("status") or "").lower()
+            if status in {"completed", "done", "succeeded"}:
+                pre_tokens = update.get("tokensBefore") or update.get("pre_tokens")
+                post_tokens = update.get("tokensAfter") or update.get("post_tokens")
+                meta: dict[str, Any] = {"trigger": str(update.get("trigger") or "acp")}
+                if isinstance(pre_tokens, int) and not isinstance(pre_tokens, bool):
+                    meta["pre_tokens"] = pre_tokens
+                if isinstance(post_tokens, int) and not isinstance(post_tokens, bool):
+                    meta["post_tokens"] = post_tokens
+                return [
+                    {
+                        "type": "system",
+                        "subtype": "compact_boundary",
+                        "session_id": self.session_id,
+                        "compact_metadata": meta,
+                    }
+                ]
+            return []
         if kind == "usage_update":
             # usage_update measures context window size, not billable tokens.
             # Keep USD cost only as informational metadata when explicitly reported.
@@ -951,6 +970,7 @@ class AcpResidentSession:
         self._ended = False
         self._active = False
         self._new_session = False
+        self._replaced_lost_session = False
         self._can_load = False
         self._can_resume = False
         self._can_add_directories = False
@@ -963,6 +983,12 @@ class AcpResidentSession:
         self._totals = totals or Usage()
         self._price = price
         self._autonomous = autonomous
+
+    def consume_replaced_lost_session(self) -> bool:
+        """Return True once if ``session/resume`` failed and fell back to a fresh ``session/new``."""
+        flag = getattr(self, "_replaced_lost_session", False)
+        self._replaced_lost_session = False
+        return bool(flag)
 
     async def try_stop_if_idle(self) -> bool:
         return False
@@ -1584,6 +1610,7 @@ class AcpResidentSession:
                             exc,
                         )
                         self._session = None
+                        self._replaced_lost_session = True
                 else:
                     raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
 
@@ -2538,6 +2565,12 @@ class FallbackAcpResidentSession:
             logger.warning("%s: the stopped %s turn did not end in time", self._label, self._acp.runtime_label)
             return StopMethod.KILL
         return done.result()
+
+    def consume_replaced_lost_session(self) -> bool:
+        """Return True once if ``session/resume`` failed and fell back to a fresh ``session/new``."""
+        flag = getattr(self, "_replaced_lost_session", False)
+        self._replaced_lost_session = False
+        return bool(flag)
 
     async def try_stop_if_idle(self) -> bool:
         if self._fallback_active:

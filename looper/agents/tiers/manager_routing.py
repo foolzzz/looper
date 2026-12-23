@@ -1535,13 +1535,26 @@ class SessionRouter:
         return stopped
 
     async def reclaim_idle(self, now: float) -> None:
-        """Stop expired scoped residents, retaining their saved session ids; retirement owns its tree cleanup."""
+        """Stop expired idle child residents, retaining their saved session ids; retirement owns its tree cleanup.
+
+        Scoped Managers reclaim every non-main idle resident; non-scoped Managers reclaim idle workspace, task,
+        and operator child sessions while keeping ``per_chat`` group/DM chats under their existing lifecycle.
+        """
         timeout = session_routing.idle_reclaim_seconds()
-        if not session_routing.scoped(self._agent.agent_id) or not timeout:
+        if not timeout:
             return
+        is_scoped = session_routing.scoped(self._agent.agent_id)
+        reclaimable_unscoped = (
+            session_routing.SessionKind.WORKSPACE,
+            session_routing.SessionKind.TASK,
+            session_routing.SessionKind.OPERATOR,
+        )
         for session in list(self._agent._sessions.values()):
-            if session.key != MAIN_SESSION and session.retired is None and session.claude.started \
-                    and self.idle(session) and now - session.last_activity >= timeout:
+            if session.key == MAIN_SESSION or session.retired is not None or not session.claude.started:
+                continue
+            if not is_scoped and session.route.kind not in reclaimable_unscoped:
+                continue
+            if self.idle(session) and now - session.last_activity >= timeout:
                 await self._stop_idle(session)
 
     async def sweep(self) -> None:

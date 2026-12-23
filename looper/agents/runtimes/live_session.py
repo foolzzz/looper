@@ -212,6 +212,7 @@ class LiveTurnResult:
     model: str | None = None
     interrupted: bool = False
     error: str | None = None
+    session_lost: bool = False
     files_modified: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -408,6 +409,7 @@ class ClaudeLiveSession:
         prompt: str,
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
+        was_resuming = bool(self._resume_session_id and not self._resident.started)
         await self.start()
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
@@ -462,10 +464,20 @@ class ClaudeLiveSession:
             acc["output_tokens"] = max(acc["output_tokens"], out_tok)
             acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
             acc["cost_usd"] = max(acc["cost_usd"], cost_val)
-        is_error = bool(result_event.get("is_error"))
+        session_started = getattr(turn, "session_started", True)
+        exit_code = getattr(turn, "exit_code", None)
+        no_result_failure = turn.result_event is None and turn.stopped is None and (
+            not session_started or exit_code not in (None, 0)
+        )
+        session_lost = bool(was_resuming and not session_started and turn.stopped is None)
+        is_error = bool(result_event.get("is_error")) or no_result_failure or session_lost
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
         err_msg = "; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None
+        if not err_msg and session_lost:
+            err_msg = f"saved provider session {self._resume_session_id} could not be resumed"
+        elif not err_msg and no_result_failure:
+            err_msg = f"runtime turn ended without a result (exit_code={exit_code})"
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
             summary=summary,
@@ -482,6 +494,7 @@ class ClaudeLiveSession:
             model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
+            session_lost=session_lost,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
@@ -678,9 +691,25 @@ class AcpLiveSession:
         prompt: str,
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
+        acp_before = self._acp
+        was_resuming = bool(
+            (self._resume_session_id or (acp_before is not None and acp_before.session_id))
+            and not self._resident.started
+        )
         await self.start()
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
+        acp_after_start = self._acp or self._resident
+        consume_lost = getattr(acp_after_start, "consume_replaced_lost_session", None)
+        if was_resuming and callable(consume_lost) and consume_lost():
+            return LiveTurnResult(
+                outcome="failed",
+                summary="",
+                session_id=self.session_id,
+                cold_start_ms=cold_start_ms,
+                error=f"saved ACP session {self._resume_session_id or self._session_id} could not be resumed",
+                session_lost=True,
+            )
         turn_t0 = time.monotonic()
         acc: dict[str, Any] = {
             "input_tokens": 0,
@@ -733,10 +762,29 @@ class AcpLiveSession:
             acc["output_tokens"] = max(acc["output_tokens"], out_tok)
             acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
             acc["cost_usd"] = max(acc["cost_usd"], cost_val)
-        is_error = bool(result_event.get("is_error"))
+        session_started = getattr(turn, "session_started", True)
+        exit_code = getattr(turn, "exit_code", None)
+        acp_after = self._acp
+        replaced_lost = bool(
+            acp_after is not None
+            and hasattr(acp_after, "consume_replaced_lost_session")
+            and acp_after.consume_replaced_lost_session()
+        )
+        no_result_failure = turn.result_event is None and turn.stopped is None and (
+            not session_started or exit_code not in (None, 0)
+        )
+        session_lost = bool(
+            (was_resuming and not session_started and turn.stopped is None)
+            or (replaced_lost and not session_started)
+        )
+        is_error = bool(result_event.get("is_error")) or no_result_failure or session_lost
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
         err_msg = "; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None
+        if not err_msg and session_lost:
+            err_msg = f"saved ACP session {self._resume_session_id or self._session_id} could not be resumed"
+        elif not err_msg and no_result_failure:
+            err_msg = f"ACP turn ended without a result (exit_code={exit_code})"
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
             summary=summary,
@@ -753,6 +801,7 @@ class AcpLiveSession:
             model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
+            session_lost=session_lost,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
@@ -826,6 +875,7 @@ class ResidentFallbackLiveSession:
         prompt: str,
         on_event: LiveEventCallback,
     ) -> LiveTurnResult:
+        was_resuming = bool(self._resume_session_id and not getattr(self._resident, "started", False))
         await self.start()
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
@@ -868,10 +918,20 @@ class ResidentFallbackLiveSession:
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
         _merge_usage(acc, _extract_usage_metrics(result_event))
-        is_error = bool(result_event.get("is_error"))
+        session_started = getattr(turn, "session_started", True)
+        exit_code = getattr(turn, "exit_code", None)
+        no_result_failure = turn.result_event is None and turn.stopped is None and (
+            not session_started or exit_code not in (None, 0)
+        )
+        session_lost = bool(was_resuming and not session_started and turn.stopped is None)
+        is_error = bool(result_event.get("is_error")) or no_result_failure or session_lost
         summary = _extract_result_text(result_event) or last_text
         errors = result_event.get("errors")
         err_msg = "; ".join(str(e) for e in errors) if isinstance(errors, list) and errors else None
+        if not err_msg and session_lost:
+            err_msg = f"saved provider session {self._resume_session_id} could not be resumed"
+        elif not err_msg and no_result_failure:
+            err_msg = f"runtime turn ended without a result (exit_code={exit_code})"
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
             summary=summary,
@@ -888,6 +948,7 @@ class ResidentFallbackLiveSession:
             model=acc["model"],
             interrupted=turn.stopped is not None,
             error=err_msg,
+            session_lost=session_lost,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
