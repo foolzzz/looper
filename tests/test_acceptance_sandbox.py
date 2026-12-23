@@ -14,6 +14,7 @@ import pytest
 
 from looper import child_env
 from looper.agents import acceptance_sandbox as sandbox, proc_tree
+from tests.time_scale_support import time_scale
 
 
 def test_missing_or_unsupported_facility_never_starts_a_process(tmp_path, monkeypatch):
@@ -229,7 +230,8 @@ else:
                                         stderr=asyncio.subprocess.STDOUT)
         tree = proc_tree.track(process, label="sandbox integration probe")
         try:
-            output, _ = await asyncio.wait_for(process.communicate(), 2)
+            async with asyncio.timeout(10 * time_scale()):
+                output, _ = await process.communicate()
             assert process.returncode == 0, output.decode()
         finally:
             await tree.end()

@@ -1374,3 +1374,194 @@ def test_dsh_acp_openai_chat_patch_resident_command_and_warm_pool(tmp_path: Path
     asyncio.run(prime_startup_warm_pool(tmp_path, profiles=profiles, pool=WarmAcpPool(max_total=4)))
     assert len(scheduled_keys) == 1
     assert scheduled_keys[0][0].account_key == "prov-ark:openai-chat"
+
+
+def _make_single_model_launch(
+    role: AgentType,
+    *,
+    model: str,
+    context_window: int | None = 262_144,
+    effort: str = "high",
+    provider_id: str = "prov-custom-gw",
+    base_url: str = "https://gateway.example.invalid/anthropic/v1/",
+    access: Access | None = None,
+) -> Launch:
+    """Build a Launch mirroring ResolvedProfile.binding_provider() (1-model catalog)."""
+    provider = LegacyProviderSpec(
+        id=provider_id,
+        name="Custom Gateway",
+        auth=AuthKind.API_KEY,
+        protocols=frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
+        api_key=TEST_KEY,
+        base_url=base_url,
+        catalog=(CatalogModel(model, context_window=context_window),),
+    )
+    profile = resolved_profile("prof-custom", "Custom", RuntimeSpec("rt-dsh", "DSH", "dsh"), provider, model, effort)
+    kwargs: dict[str, object] = {"role": role, "use_id": launch_use_id(role), "library": AgentLibrary()}
+    if access is not None:
+        kwargs["access"] = access
+    return Launch(AgentSettings(profile=profile), **kwargs)
+
+
+def test_live_worker_and_non_main_manager_match_startup_warm_pool_key_with_single_model_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live Workers and non-main Manager sessions share startup warm keys despite nested prompt paths and 1-model launches."""
+    exe = tmp_path / "bin" / "dsh"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    adapter = DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path)
+    monkeypatch.setitem(ADAPTERS, "dsh", adapter)
+
+    # Provider has 3 non-builtin models across separate profiles (no provider.catalog key on individual rows).
+    profiles = [
+        {
+            "id": f"prof-{idx}",
+            "runtime_type": "dsh",
+            "runtime_executable": str(exe),
+            "provider_id": "prov-custom-gw",
+            "provider": {
+                "id": "prov-custom-gw",
+                "auth": "api_key",
+                "enabled": True,
+                "api_key": TEST_KEY,
+                "env": {},
+            },
+            "endpoint": {
+                "protocol": "anthropic-messages",
+                "base_url": "https://gateway.example.invalid/anthropic/v1/",
+            },
+            "model": {"name": model_name, "context_window": 262_144},
+        }
+        for idx, model_name in enumerate(("custom-model-a", "custom-model-b", "custom-model-c"), start=1)
+    ]
+
+    pool = WarmAcpPool(max_total=4, clock=lambda: 100.0)
+    primed_keys: list = []
+
+    async def fake_spawn(key, **kwargs):
+        primed_keys.append(key)
+        writer = SimpleNamespace(is_closing=lambda: False)
+        reader = SimpleNamespace(at_eof=lambda: False)
+        proc = SimpleNamespace(returncode=None, stdin=writer, stdout=reader)
+        return WarmInitializedHandle(
+            key=key,
+            process=proc,  # type: ignore[arg-type]
+            reader=reader,  # type: ignore[arg-type]
+            writer=writer,  # type: ignore[arg-type]
+            capabilities={},
+            created_at=100.0,
+        )
+
+    monkeypatch.setattr("looper.agents.runtimes.warm_pool.spawn_initialized_handle", fake_spawn)
+
+    async def _run() -> None:
+        tasks = await prime_startup_warm_pool(tmp_path, profiles=profiles, pool=pool)
+        assert len(tasks) == 1
+        await asyncio.gather(*tasks)
+
+        assert len(primed_keys) == 1
+        startup_key = primed_keys[0]
+        shared_acp_root = (tmp_path / ".local" / "dsh" / "acp").resolve()
+
+        # 1. Live Worker with nested prompt path and 1-model launch catalog ("custom-model-b").
+        lw_prompt = tmp_path / ".local" / "live-workers" / "task-123" / "prompts" / "worker.md"
+        lw_prompt.parent.mkdir(parents=True)
+        lw_prompt.write_text("LIVE WORKER CONTRACT", encoding="utf-8")
+        lw_launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-b", context_window=262_144)
+        lw_cmd = adapter.resident_command(str(exe), cwd=tmp_path / "wt-1", prompt_file=lw_prompt, launch=lw_launch)
+        lw_spec = parse_resident_command(lw_cmd, label="lw-task-123", cwd=str(tmp_path / "wt-1"))
+
+        assert lw_spec.warm_key == startup_key
+        lw_patch = Path(lw_cmd[lw_cmd.index("--patch") + 1]).resolve()
+        lw_state = Path(lw_cmd[lw_cmd.index("--state-dir") + 1]).resolve()
+        lw_prepared_prompt = Path(lw_cmd[lw_cmd.index("--prompt-file") + 1]).resolve()
+        assert lw_patch.is_relative_to(shared_acp_root)
+        assert lw_state.is_relative_to(shared_acp_root)
+        assert not lw_patch.is_relative_to((tmp_path / ".local" / "live-workers").resolve())
+        assert not lw_state.is_relative_to((tmp_path / ".local" / "live-workers").resolve())
+        assert lw_prepared_prompt.is_file()
+        assert "LIVE WORKER CONTRACT" in lw_prepared_prompt.read_text(encoding="utf-8")
+
+        # Adopting the startup-primed process from WarmAcpPool succeeds!
+        adopted = await pool.adopt_initialized(lw_spec.warm_key)
+        assert adopted is not None
+        assert pool.hits == 1
+
+        # 2. Non-main Manager session with nested prompt path and 1-model launch catalog ("custom-model-c").
+        nm_prompt = tmp_path / ".local" / "manager-sessions" / "abc123" / ".local" / "prompts" / "manager.md"
+        nm_prompt.parent.mkdir(parents=True)
+        nm_prompt.write_text("NON-MAIN MANAGER CONTRACT", encoding="utf-8")
+        nm_launch = _make_single_model_launch(AgentType.MANAGER, model="custom-model-c", context_window=262_144)
+        nm_cmd = adapter.resident_command(str(exe), cwd=tmp_path / "wt-2", prompt_file=nm_prompt, launch=nm_launch)
+        nm_spec = parse_resident_command(nm_cmd, label="mgr-group", cwd=str(tmp_path / "wt-2"))
+
+        assert nm_spec.warm_key == startup_key
+        nm_patch = Path(nm_cmd[nm_cmd.index("--patch") + 1]).resolve()
+        nm_state = Path(nm_cmd[nm_cmd.index("--state-dir") + 1]).resolve()
+        nm_prepared_prompt = Path(nm_cmd[nm_cmd.index("--prompt-file") + 1]).resolve()
+        assert nm_patch.is_relative_to(shared_acp_root)
+        assert nm_state.is_relative_to(shared_acp_root)
+        assert not nm_patch.is_relative_to((tmp_path / ".local" / "manager-sessions").resolve())
+        assert not nm_state.is_relative_to((tmp_path / ".local" / "manager-sessions").resolve())
+        assert nm_prepared_prompt.is_file()
+        assert "NON-MAIN MANAGER CONTRACT" in nm_prepared_prompt.read_text(encoding="utf-8")
+
+    asyncio.run(_run())
+
+
+def test_dsh_acp_standalone_without_runtime_root_falls_back_to_prompt_parent(tmp_path: Path) -> None:
+    """When runtime_root is omitted, DshAcpRuntime derives local dir from prompt_file.parent.parent."""
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=None)
+    nested_prompt = tmp_path / "standalone" / "prompts" / "worker.md"
+    nested_prompt.parent.mkdir(parents=True)
+    nested_prompt.write_text("STANDALONE CONTRACT", encoding="utf-8")
+
+    launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=262_144)
+    cmd = adapter.resident_command("/usr/local/bin/dsh", cwd=tmp_path, prompt_file=nested_prompt, launch=launch)
+    patch_path = Path(cmd[cmd.index("--patch") + 1]).resolve()
+    state_dir = Path(cmd[cmd.index("--state-dir") + 1]).resolve()
+    expected_root = (tmp_path / "standalone" / "dsh" / "acp").resolve()
+    assert patch_path.is_relative_to(expected_root)
+    assert state_dir.is_relative_to(expected_root)
+
+
+def test_dsh_acp_launch_handles_new_model_and_updated_context_window(tmp_path: Path) -> None:
+    """Remembered provider catalog lets new models launch and lets an updated launch context_window win."""
+    adapter = DshAcpRuntime(dsh_bin=Path("/usr/local/bin/dsh"), runtime_root=tmp_path)
+    adapter.remember_provider_catalog(
+        "prov-custom-gw",
+        [
+            {"name": "custom-model-a", "context_window": 262_144},
+            {"name": "custom-model-b", "context_window": 262_144},
+        ],
+    )
+    prompt = _prompt_file(tmp_path)
+
+    # 1. Brand-new model not in startup cache still builds a valid patch including both cached + new models.
+    new_launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-new", context_window=131_072)
+    cmd_new = adapter.resident_command("/usr/local/bin/dsh", cwd=tmp_path, prompt_file=prompt, launch=new_launch)
+    patch_new = json.loads(Path(cmd_new[cmd_new.index("--patch") + 1]).read_text(encoding="utf-8"))
+    models_new = {
+        m["id"]: m
+        for row in patch_new
+        if row.get("id") == "llm-deepseek"
+        for m in row["config"]["models"]
+    }
+    assert set(models_new) == {"custom-model-a", "custom-model-b", "custom-model-new"}
+    assert models_new["custom-model-new"]["contextWindow"] == 131_072
+
+    # 2. Updated (smaller) context_window on an already-cached model overrides the stale cached window.
+    shrunk_launch = _make_single_model_launch(AgentType.WORKER, model="custom-model-a", context_window=131_072)
+    cmd_shrunk = adapter.resident_command("/usr/local/bin/dsh", cwd=tmp_path, prompt_file=prompt, launch=shrunk_launch)
+    patch_shrunk = json.loads(Path(cmd_shrunk[cmd_shrunk.index("--patch") + 1]).read_text(encoding="utf-8"))
+    models_shrunk = {
+        m["id"]: m
+        for row in patch_shrunk
+        if row.get("id") == "llm-deepseek"
+        for m in row["config"]["models"]
+    }
+    assert models_shrunk["custom-model-a"]["contextWindow"] == 131_072
+    assert models_shrunk["custom-model-b"]["contextWindow"] == 262_144

@@ -95,6 +95,8 @@ def _setup(name: str, manager: ManagerAgent, session: _Session, agent_db: Any,
             async def other_command() -> None:
                 session.command = ["claude", "--other"]
             session.on_start = other_command
+        case "publish_binding":
+            session.shares_bridge = False
     return session
 
 
@@ -139,6 +141,7 @@ def test_a_stop_at_each_preparation_step(name: str, agent_db: Any, monkeypatch: 
             session.stale = lambda signature: False  # type: ignore[method-assign]
             session.on_start = None
             session.started = False
+            session.shares_bridge = True
             manager._sessions["main"].session_id = None
             monkeypatch.setattr("looper.agents.tiers.turn_token.FAULTS", None)
             monkeypatch.setattr("looper.agents.chat_settings._shell_sandbox_enabled", False)
@@ -1105,6 +1108,149 @@ def test_prepare_turn_offloads_system_prompt_write_file_and_preserves_oserror(
             (err_reply,) = _replies(queue)
             assert err_reply["outcome"] == "failed"
             assert "无法写入 system prompt 文件：disk full" in (err_reply.get("error") or err_reply.get("text") or "")
+        finally:
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_background_turn_end_late_swaps_runtime_before_releasing_lock(
+    tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """end_late must install the fresh runtime and clear _process before releasing _turn_lock."""
+    from looper.agents import completion_events
+    from looper.agents.ops import TurnOrigin
+    from looper.agents.tiers import background_turn
+    from looper.agents.tiers.turn_token import TurnToken
+
+    monkeypatch.setattr(completion_events, "END_SECONDS", 0.02)
+
+    async def run() -> None:
+        late = _Session(hold=False)
+        fresh = _Session(hold=False)
+        manager, bus, _queue = _manager(tmp_path, late)
+        turn_file = tmp_path / "turn.json"
+        ops = ManagerOps(Platform(bus=bus, task_router=None, manager=manager),
+                         url="http://127.0.0.1:1", tools=(), turn_file=turn_file)
+        ops.publish_binding("stale-turn")
+        manager.ops = ops
+        monkeypatch.setattr(manager._claude_runtime, "resident_session", lambda label: fresh)
+
+        publish_started = asyncio.Event()
+        release_publish = asyncio.Event()
+        real_publish_async = ops.publish_binding_async
+
+        async def slow_publish_async(binding: str | None, *, session_key: str = "main") -> None:
+            publish_started.set()
+            await release_publish.wait()
+            await real_publish_async(binding, session_key=session_key)
+
+        monkeypatch.setattr(ops, "publish_binding_async", slow_publish_async)
+
+        release_hung = asyncio.Event()
+
+        async def hung_turn() -> str:
+            while not release_hung.is_set():
+                try:
+                    await release_hung.wait()
+                except asyncio.CancelledError:
+                    pass
+            return "late"
+
+        token = TurnToken(
+            message_id="bg-late-1", client_message_id=None, channel="web", chat="c1",
+            received_at=0.0, binding="stale-turn",
+        )
+        await manager._turn_lock.acquire()
+        manager._lock_owner = token
+        manager._running_token = token
+        manager._process = object()  # type: ignore[assignment]
+        late_task = asyncio.create_task(hung_turn())
+
+        waiter_acquired = asyncio.Event()
+        waiter_seen_claude: list[Any] = []
+
+        async def waiting_user_turn() -> None:
+            async with manager._turn_lock:
+                waiter_seen_claude.append(manager._claude)
+                waiter_acquired.set()
+
+        end_task = asyncio.create_task(
+            background_turn.end_late(
+                manager, late_task, "batch-1", {"token": token, "turn": None},
+                origin=TurnOrigin.COMPLETION, stop_reason="timeout",
+            )
+        )
+        waiter_task: asyncio.Task[None] | None = None
+        try:
+            await asyncio.wait_for(publish_started.wait(), 5)
+            # While publish_binding_async is still awaiting, _turn_lock must stay locked and fresh must already be active.
+            assert manager._turn_lock.locked()
+            assert manager._claude is fresh
+            assert manager._process is None
+
+            waiter_task = asyncio.create_task(waiting_user_turn())
+            await asyncio.sleep(0.02)
+            assert not waiter_acquired.is_set()
+
+            release_publish.set()
+            await asyncio.wait_for(end_task, 5)
+            await asyncio.wait_for(waiter_task, 5)
+            assert waiter_seen_claude == [fresh]
+            assert json.loads(turn_file.read_text())["turn"] is None
+        finally:
+            release_publish.set()
+            release_hung.set()
+            if waiter_task is not None and not waiter_task.done():
+                waiter_task.cancel()
+            await asyncio.gather(end_task, late_task, *(t for t in (waiter_task,) if t is not None),
+                                 return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_converse_publishes_binding_before_state_generation_check(
+    tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A _state_generation bump occurring during publish_binding_async triggers a re-render before prompt send."""
+    async def run() -> None:
+        session = _Session(hold=False)
+        manager, bus, queue = _manager(tmp_path, session)
+        turn_file = tmp_path / "turn.json"
+        ops = ManagerOps(Platform(bus=bus, task_router=None, manager=manager),
+                         url="http://127.0.0.1:1", tools=(), turn_file=turn_file)
+        ops._working_at = ops._clock()
+        manager.ops = ops
+
+        bumped = False
+        real_publish_async = ops.publish_binding_async
+
+        async def bump_during_publish(binding: str | None, *, session_key: str = "main") -> None:
+            nonlocal bumped
+            await real_publish_async(binding, session_key=session_key)
+            if binding is not None and not bumped:
+                bumped = True
+                manager._state_generation += 1
+
+        render_calls = 0
+        real_render = manager._render_state
+
+        def count_render(*args: Any, **kwargs: Any) -> Any:
+            nonlocal render_calls
+            render_calls += 1
+            return real_render(*args, **kwargs)
+
+        monkeypatch.setattr(manager_module.state_view, "enabled", AsyncMock(return_value=True))
+        monkeypatch.setattr(ops, "publish_binding_async", bump_during_publish)
+        monkeypatch.setattr(manager, "_render_state", count_render)
+        try:
+            await asyncio.wait_for(manager._handle(_web("你好")), 5)
+            assert bumped
+            # Rendered once during preparation and re-rendered after _state_generation bumped during publish_binding_async.
+            assert render_calls >= 2
+            (reply,) = _replies(queue)
+            assert reply["outcome"] == "answered"
         finally:
             await bus.shutdown()
 
