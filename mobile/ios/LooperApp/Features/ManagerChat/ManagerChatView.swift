@@ -16,6 +16,7 @@ struct ManagerChatView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isShowingFileImporter: Bool = false
     @State private var isShowingSessionSwitcher: Bool = false
+    @State private var isShowingBotMemory: Bool = false
     @State private var activeRouteCorrectionTarget: SessionRouteCorrectionTarget?
     @State private var isSteerModeActive: Bool = false
     @State private var forkStatusNotice: String?
@@ -166,6 +167,15 @@ struct ManagerChatView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.activeServer != nil {
+                        Button {
+                            LooperHaptics.impactLight()
+                            isShowingBotMemory = true
+                        } label: {
+                            Image(systemName: "brain")
+                        }
+                        .accessibilityLabel(store.tx("Bot 记忆", "Bot Memory"))
+                    }
                     if store.activeServer != nil && store.activeServer?.scope.allowsWrites != false && store.allActiveBotTargets.count > 1 {
                         Button {
                             LooperHaptics.impactLight()
@@ -210,6 +220,13 @@ struct ManagerChatView: View {
             }
             .sheet(isPresented: $isShowingSessionSwitcher) {
                 ManagerSessionSwitcherSheet(store: store)
+            }
+            .sheet(isPresented: $isShowingBotMemory) {
+                BotMemorySheet(
+                    botId: store.selectedManagerId,
+                    botName: store.activeManagerDisplayName,
+                    store: store
+                )
             }
             .sheet(item: $activeRouteCorrectionTarget) { target in
                 SessionRouteCorrectionSheet(target: target, store: store) { notice in

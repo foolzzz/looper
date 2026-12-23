@@ -21,6 +21,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case forbidden(code: String, message: String)
     case tunnelOffline(slug: String?)
     case fileConflict(currentSha256: String?, message: String)
+    case botMemoryConflict(BotMemoryConflict)
     case worktreeDirty(WorktreeDirtyConflict)
     case apiError(code: String, message: String, statusCode: Int)
     case needsConfirmation(confirmationId: String, impact: String)
@@ -34,6 +35,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return true
         }
         return false
+    }
+
+    /// Extracts a typed `BotMemoryConflict` when this error is `.botMemoryConflict`.
+    public var botMemoryConflict: BotMemoryConflict? {
+        if case .botMemoryConflict(let conflict) = self {
+            return conflict
+        }
+        return nil
     }
 
     /// Extracts a typed `WorktreeDirtyConflict` when this error is `.worktreeDirty`.
@@ -111,6 +120,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return message.isEmpty
                 ? "File changed on disk since it was loaded. Reload the latest version before saving."
                 : message
+        case .botMemoryConflict(let conflict):
+            if !conflict.message.isEmpty {
+                return conflict.message
+            }
+            if let version = conflict.currentVersion {
+                return "Bot memory changed concurrently (current version v\(version)). Reload the latest version before saving."
+            }
+            return "Bot memory changed concurrently. Reload the latest version before saving."
         case .worktreeDirty(let conflict):
             return conflict.message.isEmpty
                 ? "Direct-chat worktree has uncommitted changes or unmerged commits."
@@ -294,6 +311,18 @@ public protocol LooperClientProtocol: Sendable {
     ) async throws -> [SessionRouteEvent]
     func reassignSessionBot(_ request: SessionReassignBotRequest) async throws -> SessionReassignBotResponse
     func rerouteSessionEvent(_ request: SessionRerouteRequest) async throws -> SessionRerouteResponse
+
+    func listBotMemories(botId: String, reconcileMirror: Bool?) async throws -> BotMemoryListResult
+    func getBotMemory(
+        botId: String,
+        docKey: String,
+        historyLimit: Int?,
+        reconcileMirror: Bool?
+    ) async throws -> BotMemoryGetResult
+    func updateBotMemory(_ request: BotMemoryUpdateRequest) async throws -> BotMemoryUpdateResult
+    func undoBotMemory(_ request: BotMemoryUndoRequest) async throws -> BotMemoryUndoResult
+    func tidyBotMemory(botId: String, dryRun: Bool?, force: Bool?) async throws -> BotMemoryTidyResult
+    func convergeBotMemories(botId: String?) async throws -> BotMemoryConvergeResult
     func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -593,6 +622,35 @@ public extension LooperClientProtocol {
 
     func rerouteSessionEvent(_ request: SessionRerouteRequest) async throws -> SessionRerouteResponse {
         throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func listBotMemories(botId: String, reconcileMirror: Bool? = nil) async throws -> BotMemoryListResult {
+        BotMemoryListResult.unsupported(botId: botId)
+    }
+
+    func getBotMemory(
+        botId: String,
+        docKey: String,
+        historyLimit: Int? = nil,
+        reconcileMirror: Bool? = nil
+    ) async throws -> BotMemoryGetResult {
+        BotMemoryGetResult.unsupported(botId: botId, docKey: docKey)
+    }
+
+    func updateBotMemory(_ request: BotMemoryUpdateRequest) async throws -> BotMemoryUpdateResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func undoBotMemory(_ request: BotMemoryUndoRequest) async throws -> BotMemoryUndoResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func tidyBotMemory(botId: String, dryRun: Bool? = true, force: Bool? = true) async throws -> BotMemoryTidyResult {
+        BotMemoryTidyResult.unsupported(botId: botId)
+    }
+
+    func convergeBotMemories(botId: String? = nil) async throws -> BotMemoryConvergeResult {
+        BotMemoryConvergeResult.unsupported()
     }
 
     func sendOperatorChat(
@@ -1714,6 +1772,119 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         return try await execute(request, expecting: SessionRerouteResponse.self)
     }
 
+    // MARK: - Per-Bot 4-Tier Operational Memory (`/api/v1/bots/memories/*`)
+
+    public func listBotMemories(
+        botId: String,
+        reconcileMirror: Bool? = nil
+    ) async throws -> BotMemoryListResult {
+        struct Payload: Encodable {
+            let bot_id: String
+            let reconcile_mirror: Bool?
+        }
+        let cleanedBot = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/list",
+            body: Payload(bot_id: cleanedBot, reconcile_mirror: reconcileMirror)
+        )
+        do {
+            return try await execute(request, expecting: BotMemoryListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundError(apiError) {
+            return BotMemoryListResult.unsupported(botId: cleanedBot)
+        }
+    }
+
+    public func getBotMemory(
+        botId: String,
+        docKey: String,
+        historyLimit: Int? = nil,
+        reconcileMirror: Bool? = nil
+    ) async throws -> BotMemoryGetResult {
+        struct Payload: Encodable {
+            let bot_id: String
+            let doc_key: String
+            let history_limit: Int?
+            let reconcile_mirror: Bool?
+        }
+        let cleanedBot = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedKey = docKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = historyLimit.map { max(1, min($0, 200)) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/get",
+            body: Payload(
+                bot_id: cleanedBot,
+                doc_key: cleanedKey,
+                history_limit: clampedLimit,
+                reconcile_mirror: reconcileMirror
+            )
+        )
+        do {
+            return try await execute(request, expecting: BotMemoryGetResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundError(apiError) {
+            return BotMemoryGetResult.unsupported(botId: cleanedBot, docKey: cleanedKey)
+        }
+    }
+
+    public func updateBotMemory(_ payload: BotMemoryUpdateRequest) async throws -> BotMemoryUpdateResult {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/update",
+            body: payload
+        )
+        return try await execute(request, expecting: BotMemoryUpdateResult.self)
+    }
+
+    public func undoBotMemory(_ payload: BotMemoryUndoRequest) async throws -> BotMemoryUndoResult {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/undo",
+            body: payload
+        )
+        return try await execute(request, expecting: BotMemoryUndoResult.self)
+    }
+
+    public func tidyBotMemory(
+        botId: String,
+        dryRun: Bool? = true,
+        force: Bool? = true
+    ) async throws -> BotMemoryTidyResult {
+        struct Payload: Encodable {
+            let bot_id: String
+            let dry_run: Bool?
+            let force: Bool?
+        }
+        let cleanedBot = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/tidy",
+            body: Payload(bot_id: cleanedBot, dry_run: dryRun, force: force)
+        )
+        do {
+            return try await execute(request, expecting: BotMemoryTidyResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundError(apiError) {
+            return BotMemoryTidyResult.unsupported(botId: cleanedBot)
+        }
+    }
+
+    public func convergeBotMemories(botId: String? = nil) async throws -> BotMemoryConvergeResult {
+        struct Payload: Encodable {
+            let bot_id: String?
+        }
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bots/memories/converge",
+            body: Payload(bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil)
+        )
+        do {
+            return try await execute(request, expecting: BotMemoryConvergeResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundError(apiError) {
+            return BotMemoryConvergeResult.unsupported()
+        }
+    }
+
     public func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -2237,6 +2408,23 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     dirtyFiles: details?.dirtyFiles ?? [],
                     unmergedCommits: details?.unmergedCommits ?? [],
                     worktreePath: details?.worktreePath ?? "",
+                    message: message
+                )
+            )
+        }
+
+        if statusCode == 409 && (
+            details?.currentVersion != nil
+                || details?.currentSha256 != nil
+                || normalizedReason == "version_mismatch"
+                || normalizedReason == "burst_barrier"
+        ) {
+            return .botMemoryConflict(
+                BotMemoryConflict(
+                    reason: normalizedReason ?? code,
+                    currentVersion: details?.currentVersion,
+                    currentSha256: details?.currentSha256,
+                    lastWriter: details?.lastWriter,
                     message: message
                 )
             )
