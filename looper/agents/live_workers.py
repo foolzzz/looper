@@ -1109,6 +1109,13 @@ class LiveWorkerPool:
             logger.warning("live_workers: coordinator_stopper failed for %s", session_key, exc_info=True)
             return False
 
+    def clear_coordinator_retry(self, task_id: str) -> None:
+        """Cancel any scheduled coordinator wake retry timer and reset retry attempts for ``task_id``."""
+        retry_timer = self._unstarted_retry_timers.pop(task_id, None)
+        if retry_timer is not None:
+            retry_timer.cancel()
+        self._unstarted_retry_attempts.pop(task_id, None)
+
     def cancel_pending_wakes(self, task_id: str) -> None:
         """Cancel any scheduled debounced coordinator wake or startup retry for ``task_id``."""
         timer = self._operator_wake_timers.pop(task_id, None)
@@ -1116,10 +1123,7 @@ class LiveWorkerPool:
             timer.cancel()
         self._operator_wake_notes.pop(task_id, None)
         self._operator_wake_reasons.pop(task_id, None)
-        retry_timer = self._unstarted_retry_timers.pop(task_id, None)
-        if retry_timer is not None:
-            retry_timer.cancel()
-        self._unstarted_retry_attempts.pop(task_id, None)
+        self.clear_coordinator_retry(task_id)
 
     def active_worker_runs(self) -> list[dict[str, Any]]:
         """Snapshot currently active task live workers for dashboard overview projections."""
@@ -2393,6 +2397,7 @@ class LiveWorkerPool:
                 existing=existing_by_seat.get(item["seat_key"]),
                 roster_prefix=roster_prefix,
             )
+            self.clear_coordinator_retry(tid)
             seat_label = str(item["seat_key"])
             title_label = str(item.get("title") or "").strip() or str(item.get("spec") or "").strip()[:120] or seat_label
             await self._record_task_activity(
@@ -5378,7 +5383,7 @@ class LiveWorkerPool:
 
         reply_id = f"emp-{uuid.uuid4().hex[:12]}:reply"
         text = f"[LIVE WORKER WAKE ({reason}) — Task {task_id}]\n{summary or 'Check live worker status or room updates.'}"
-        if reason in ("worker_completed", "review_approved", "server_restart", "worker_failed"):
+        if reason in ("worker_completed", "review_approved", "server_restart", "worker_failed", "coordinator_retry"):
             text += (
                 f"\nWhen all work is verified complete (or unrecoverably failed) and no user input is needed, "
                 f"call looper_task_finish(task_id='{task_id}', status='completed'|'failed', summary=...) before ending your turn."
@@ -5419,7 +5424,7 @@ class LiveWorkerPool:
             return "ignored"
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
         if dispatches:
-            self._unstarted_retry_attempts.pop(task_id, None)
+            self.clear_coordinator_retry(task_id)
             return "has_dispatches"
 
         clean_error = (error or "Coordinator failed to start.").strip()
@@ -5469,10 +5474,7 @@ class LiveWorkerPool:
             except RuntimeError:
                 pass
 
-        self._unstarted_retry_attempts.pop(task_id, None)
-        existing_timer = self._unstarted_retry_timers.pop(task_id, None)
-        if existing_timer is not None:
-            existing_timer.cancel()
+        self.clear_coordinator_retry(task_id)
         await self.finish_task(
             task_id=task_id,
             status="failed",
@@ -5522,6 +5524,165 @@ class LiveWorkerPool:
             raise
         except Exception:
             logger.warning("live_workers: unstarted coordinator retry failed for task %s", task_id, exc_info=True)
+
+    async def handle_coordinator_wake_failure(
+        self,
+        task_id: str,
+        *,
+        error: str,
+        wake_reason: str | None = None,
+    ) -> str:
+        """Retry an employee-mode coordinator wake failure whenever no live worker is actively running.
+
+        - When zero dispatches exist, delegates to ``handle_unstarted_coordinator_failure`` (preserving
+          initial-startup retry semantics).
+        - When any dispatch is ``starting`` or ``working``, clears any pending retry timer and returns
+          ``"active_workers"`` because the running worker will wake the coordinator upon completion.
+        - When dispatches exist but none are active (e.g. finished/idle workers awaiting finalization, or
+          historical failed dispatches from before a restart), retries automated wakes with exponential
+          backoff and settles the task as ``failed`` if all retries are exhausted. Manual human turns
+          (``wake_reason is None``) are never auto-retried or auto-failed.
+        """
+        task = await db_tasks.get_task(task_id)
+        if (
+            task is None
+            or task.get("coordinator_mode") != "employee"
+            or task.get("status") not in ("pending", "executing")
+        ):
+            return "ignored"
+        dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+        if not dispatches:
+            return await self.handle_unstarted_coordinator_failure(task_id, error=error)
+        if any(r.get("state") in ("starting", "working") for r in dispatches):
+            self.clear_coordinator_retry(task_id)
+            return "active_workers"
+        reason_str = str(wake_reason).strip() if wake_reason is not None else ""
+        if not reason_str:
+            return "manual_turn"
+
+        full_requirement = reason_str in (
+            "task_start",
+            "task_start_retry",
+            "restart",
+            "start_over",
+            "restart_retry",
+        )
+        clean_error = (error or "Coordinator wake failed.").strip()
+        delays = tuple(self.unstarted_retry_delays)
+        attempt = self._unstarted_retry_attempts.get(task_id, 0)
+        if attempt < len(delays) and self._bus is not None:
+            delay = max(0.01, float(delays[attempt]))
+            next_attempt = attempt + 1
+            self._unstarted_retry_attempts[task_id] = next_attempt
+            existing_timer = self._unstarted_retry_timers.pop(task_id, None)
+            if existing_timer is not None:
+                existing_timer.cancel()
+            from ..db import activity as db_activity
+
+            await self._record_task_activity(
+                task_id,
+                worker="coordinator",
+                kind="phase",
+                category=db_activity.ActivityCategory.PROGRESS,
+                summary=(
+                    f"Coordinator wake ({reason_str}) failed ({clean_error[:200]}); "
+                    f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
+                )[:500],
+            )
+
+            def _fire() -> None:
+                self._unstarted_retry_timers.pop(task_id, None)
+                try:
+                    t = asyncio.create_task(
+                        self._fire_coordinator_wake_retry(
+                            task_id,
+                            attempt=next_attempt,
+                            total_retries=len(delays),
+                            last_error=clean_error,
+                            full_requirement=full_requirement,
+                            original_reason=reason_str,
+                        ),
+                        name=f"live-coord-wake-retry:{task_id}:{next_attempt}",
+                    )
+                    self._unstarted_retry_tasks.add(t)
+                    t.add_done_callback(self._unstarted_retry_tasks.discard)
+                except RuntimeError:
+                    pass
+
+            try:
+                loop = asyncio.get_running_loop()
+                self._unstarted_retry_timers[task_id] = loop.call_later(delay, _fire)
+                return "retry_scheduled"
+            except RuntimeError:
+                pass
+
+        self.clear_coordinator_retry(task_id)
+        await self.finish_task(
+            task_id=task_id,
+            status="failed",
+            summary=(
+                f"Coordinator failed after {len(delays) + 1} attempts "
+                f"(wake={reason_str}, no active workers): {clean_error[:850]}"
+            ),
+            skip_pending_review=True,
+            override_consensus=True,
+        )
+        return "failed"
+
+    async def _fire_coordinator_wake_retry(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        total_retries: int,
+        last_error: str,
+        full_requirement: bool,
+        original_reason: str,
+    ) -> None:
+        if self._bus is None:
+            return
+        try:
+            task = await db_tasks.get_task(task_id)
+            if (
+                task is None
+                or task.get("coordinator_mode") != "employee"
+                or task.get("status") not in ("pending", "executing")
+            ):
+                self.clear_coordinator_retry(task_id)
+                return
+            dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+            if any(r.get("state") in ("starting", "working") for r in dispatches):
+                self.clear_coordinator_retry(task_id)
+                return
+            if full_requirement:
+                from . import projects as projects_mod
+
+                coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+                await projects_mod._wake_employee_coordinator(
+                    self._bus,
+                    task,
+                    coord_key=coord_key,
+                    reason="restart_retry",
+                    note=(
+                        f"Automatic restart retry {attempt}/{total_retries} after previous "
+                        f"coordinator wake ({original_reason}) error: {last_error[:300]}"
+                    ),
+                )
+            else:
+                await self.wake_coordinator(
+                    task_id,
+                    reason="coordinator_retry",
+                    summary=(
+                        f"Automatic retry {attempt}/{total_retries} after previous coordinator wake "
+                        f"({original_reason}) failed ({last_error[:300]}). All live workers are "
+                        "idle/finished — call looper_worker_list to verify outcomes and call "
+                        "looper_task_finish when ready."
+                    ),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("live_workers: coordinator wake retry failed for task %s", task_id, exc_info=True)
 
     # --- Direct Workbench Worker Chat (live_worker & specialist targets) ---
 

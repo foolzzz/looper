@@ -2469,9 +2469,18 @@ class ManagerAgent:
             )
             if not is_scheduled:
                 if failed_error:
-                    dispatches = await db_live_workers.list_dispatches(task_id=task_id)
-                    if not dispatches and hasattr(lw, "handle_unstarted_coordinator_failure"):
-                        await lw.handle_unstarted_coordinator_failure(task_id, error=failed_error)
+                    if hasattr(lw, "handle_coordinator_wake_failure"):
+                        await lw.handle_coordinator_wake_failure(
+                            task_id,
+                            error=failed_error,
+                            wake_reason=wake_reason,
+                        )
+                    else:
+                        dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+                        if not dispatches and hasattr(lw, "handle_unstarted_coordinator_failure"):
+                            await lw.handle_unstarted_coordinator_failure(task_id, error=failed_error)
+                elif hasattr(lw, "clear_coordinator_retry"):
+                    lw.clear_coordinator_retry(task_id)
                 return
             dispatches = await db_live_workers.list_dispatches(task_id=task_id)
             if any(r.get("state") in ("starting", "working") for r in dispatches):
