@@ -71,6 +71,9 @@ FRESH_WINDOW_MAX_AGE = timedelta(minutes=20)
 MAX_WINDOW_CYCLE_AGE = timedelta(days=8)
 NEW_SESSION_MAX_UTILIZATION = 0.97
 BACKOFF_MINUTES = (5, 10, 20, 40, 60)
+HOST_RESYNC_MIN_INTERVAL_SECONDS = 30.0
+HOST_RESYNC_MIN_VALIDITY = timedelta(seconds=60)
+AUTH_REFRESH_RETRY_SECONDS = (60, 120, 300)
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 _GEMINI_MODEL_RE = re.compile(r"^(?:google/)?(?:gemini|gemma)-|^tab_", re.IGNORECASE)
@@ -97,12 +100,18 @@ _KEYCHAIN_UNLOCK_JXA = (
 # triggering cascading skips across multiple healthy backup accounts.
 _failover_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _refresh_locks: dict[str, asyncio.Lock] = {}
+_host_resync_last_attempt: dict[str, float] = {}
 _session_account_pins_lock = threading.Lock()
 _session_account_pins: dict[str, str] = {}
 _profile_account_bindings: dict[str, str] = {}
 _bindings_hydrated = False
 _bindings_dirty_sessions: set[str] = set()
 _bindings_dirty_profiles: set[str] = set()
+
+
+def reset_host_resync_state() -> None:
+    """Clear per-provider host credential auto-resync throttle timestamps (for tests)."""
+    _host_resync_last_attempt.clear()
 _AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4,6}-[A-Z0-9]{4,6})\b")
@@ -1058,9 +1067,14 @@ def _should_accept_refreshed_agy(current: ParsedAgyCredential, candidate: Parsed
         return False
     if candidate.auth_slot != current.auth_slot or candidate.auth_method != current.auth_method:
         return False
-    if current.refresh_token and candidate.refresh_token != current.refresh_token:
+    if current.refresh_token and not candidate.refresh_token:
         return False
     if current.subject_hash and candidate.subject_hash and candidate.subject_hash != current.subject_hash:
+        return False
+    has_identity_match = bool(
+        current.subject_hash and candidate.subject_hash and candidate.subject_hash == current.subject_hash
+    )
+    if current.refresh_token and candidate.refresh_token != current.refresh_token and not has_identity_match:
         return False
     if current.expiry is not None and candidate.expiry is not None and candidate.expiry < current.expiry:
         return False
@@ -2339,6 +2353,226 @@ async def has_pooled_accounts(provider_id: str) -> bool:
         return False
 
 
+def _vault_has_expired_refreshable_token(
+    runtime_type: str,
+    auth_slot: str,
+    storage_relpath: str,
+    runtime_root: Path,
+    now: datetime,
+) -> bool:
+    """Return True when the pooled vault holds an expired access token alongside a refresh token.
+
+    A login/auth error in this state commonly reflects a transient network failure during OAuth
+    refresh rather than permanent account revocation.
+    """
+    try:
+        account_dir = resolve_account_dir(runtime_root, storage_relpath)
+    except AccountPoolError:
+        return False
+    grace_cutoff = now + timedelta(seconds=30)
+    try:
+        if runtime_type == "agy":
+            raw = _read_bounded_regular(account_dir / agy_token_filename(auth_slot), MAX_CREDENTIAL_BYTES)
+            if not raw:
+                return False
+            parsed = parse_agy_credential(raw.decode("utf-8"))
+            return bool(parsed.refresh_token and parsed.expiry is not None and parsed.expiry <= grace_cutoff)
+        if runtime_type == "claude-code":
+            raw = _read_bounded_regular(account_dir / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+            if not raw:
+                return False
+            parsed_claude = parse_claude_credential(raw.decode("utf-8"))
+            return bool(
+                parsed_claude.refresh_token
+                and parsed_claude.expires_at is not None
+                and parsed_claude.expires_at <= grace_cutoff
+            )
+        if runtime_type in ("codex", "grok"):
+            fname = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+            raw = _read_bounded_regular(account_dir / fname, MAX_CREDENTIAL_BYTES)
+            if not raw:
+                return False
+            parsed_cf = parse_codex_family_credential(runtime_type, raw.decode("utf-8"))
+            return bool(parsed_cf.refresh_token and parsed_cf.expiry is not None and parsed_cf.expiry <= grace_cutoff)
+    except (AccountPoolError, UnicodeDecodeError, OSError):
+        return False
+    return False
+
+
+async def try_resync_provider_from_host(
+    provider_id: str,
+    runtime_type: str | None = None,
+    *,
+    force: bool = False,
+    runtime_root: Path | None = None,
+    operator_home: Path | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Best-effort resync of an already-enrolled pooled account from the host's active OAuth login.
+
+    Only updates an existing pooled account whose non-empty ``subject_hash`` matches the host login
+    and only when the host holds a valid, unexpired, newer credential. Never auto-enrolls a new
+    account and never raises on missing/locked host credentials.
+
+    Returns the restored ``account_id`` when a vault credential was refreshed, else ``None``.
+    """
+    mono_now = time.monotonic()
+    if not force:
+        last_try = _host_resync_last_attempt.get(provider_id)
+        if last_try is not None and (mono_now - last_try) < HOST_RESYNC_MIN_INTERVAL_SECONDS:
+            return None
+    _host_resync_last_attempt[provider_id] = mono_now
+
+    try:
+        accounts = await db_pool.list_accounts(provider_id)
+    except Exception:
+        return None
+    if not accounts:
+        return None
+    eff_runtime = (runtime_type or accounts[0].get("runtime_type") or "").strip()
+    if eff_runtime not in SUPPORTED_RUNTIMES:
+        return None
+
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    home = operator_home if operator_home is not None else Path.home()
+    current_time = now or datetime.now(timezone.utc)
+    min_valid_until = current_time + HOST_RESYNC_MIN_VALIDITY
+
+    try:
+        if eff_runtime == "agy":
+            host_agy, install_bytes, source = await asyncio.to_thread(_read_host_agy_credential, home)
+            host_subject = host_agy.subject_hash
+            host_email = host_agy.email_hint
+            host_slot = host_agy.auth_slot
+            if host_agy.expiry is not None and host_agy.expiry <= min_valid_until:
+                return None
+        elif eff_runtime == "claude-code":
+            canonical, host_email, host_subject, source = await asyncio.to_thread(_read_host_claude_credential, home)
+            host_claude = parse_claude_credential(canonical)
+            host_slot = "default"
+            if host_claude.expires_at is not None and host_claude.expires_at <= min_valid_until:
+                return None
+        else:
+            canonical, host_email, host_subject, source = await asyncio.to_thread(
+                _read_host_codex_family_credential, eff_runtime
+            )
+            host_cf = parse_codex_family_credential(eff_runtime, canonical)
+            host_slot = "default"
+            if host_cf.expiry is not None and host_cf.expiry <= min_valid_until:
+                return None
+    except Exception:
+        return None
+
+    if not host_subject:
+        return None
+    matched = next((row for row in accounts if row.get("subject_hash") == host_subject), None)
+    if matched is None:
+        return None
+
+    account_id = matched["account_id"]
+    storage_relpath = matched["storage_relpath"]
+    is_signed_out = matched.get("status") == "signed_out"
+
+    async with _refresh_lock(account_id):
+        try:
+            account_dir = resolve_account_dir(root, storage_relpath)
+        except AccountPoolError:
+            return None
+
+        def _check_and_write() -> bool:
+            _ensure_private_dir(account_dir)
+            if eff_runtime == "agy":
+                token_name = agy_token_filename(host_slot)
+                vault_bytes = _read_bounded_regular(
+                    account_dir / agy_token_filename(matched.get("auth_slot") or host_slot),
+                    MAX_CREDENTIAL_BYTES,
+                )
+                should_write = vault_bytes is None
+                if vault_bytes is not None:
+                    try:
+                        vault_parsed = parse_agy_credential(vault_bytes.decode("utf-8"))
+                        if _should_accept_refreshed_agy(vault_parsed, host_agy):
+                            should_write = True
+                        elif is_signed_out and (
+                            vault_parsed.auth_slot != host_agy.auth_slot
+                            or host_agy.access_token != vault_parsed.access_token
+                            or (
+                                host_agy.expiry is not None
+                                and (vault_parsed.expiry is None or host_agy.expiry > vault_parsed.expiry)
+                            )
+                        ):
+                            should_write = True
+                    except (AccountPoolError, UnicodeDecodeError):
+                        should_write = True
+                if not should_write:
+                    return False
+                _atomic_write_private(account_dir / token_name, host_agy.raw_json.encode("utf-8"))
+                if host_slot == "unified":
+                    _atomic_write_private(account_dir / AGY_UNIFIED_SESSION_FILE, b"")
+                if install_bytes and not (account_dir / AGY_INSTALLATION_ID_FILE).exists():
+                    _atomic_write_private(account_dir / AGY_INSTALLATION_ID_FILE, install_bytes)
+                return True
+
+            if eff_runtime == "claude-code":
+                vault_bytes = _read_bounded_regular(account_dir / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+                should_write = vault_bytes is None
+                if vault_bytes is not None:
+                    try:
+                        vault_parsed = parse_claude_credential(vault_bytes.decode("utf-8"))
+                        if _should_accept_refreshed_claude(vault_parsed, host_claude):
+                            should_write = True
+                        elif is_signed_out and host_claude.access_token != vault_parsed.access_token:
+                            should_write = True
+                    except (AccountPoolError, UnicodeDecodeError):
+                        should_write = True
+                if not should_write:
+                    return False
+                _atomic_write_private(account_dir / CLAUDE_CREDENTIALS_FILE, canonical.encode("utf-8"))
+                return True
+
+            fname = CODEX_CREDENTIALS_FILE if eff_runtime == "codex" else GROK_CREDENTIALS_FILE
+            vault_bytes = _read_bounded_regular(account_dir / fname, MAX_CREDENTIAL_BYTES)
+            should_write = vault_bytes is None
+            if vault_bytes is not None:
+                try:
+                    vault_parsed = parse_codex_family_credential(eff_runtime, vault_bytes.decode("utf-8"))
+                    if _should_accept_refreshed_codex_family(vault_parsed, host_cf):
+                        should_write = True
+                    elif is_signed_out and host_cf.access_token != vault_parsed.access_token:
+                        should_write = True
+                except (AccountPoolError, UnicodeDecodeError):
+                    should_write = True
+            if not should_write:
+                return False
+            _atomic_write_private(account_dir / fname, canonical.encode("utf-8"))
+            return True
+
+        wrote = await asyncio.to_thread(_check_and_write)
+        if not wrote:
+            return None
+
+        await db_pool.update_account(
+            account_id,
+            status="active",
+            email_hint=host_email or matched.get("email_hint") or "",
+            auth_slot=host_slot,
+            last_error="",
+        )
+        try:
+            existing_cd = await db_pool.get_cooldown(account_id, "all")
+            if existing_cd is not None and existing_cd.get("reason") == "auth_refresh_retry":
+                await db_pool.clear_cooldowns(account_id, "all")
+        except Exception:
+            logger.debug("could not clear auth_refresh_retry cooldown for %s", account_id, exc_info=True)
+        logger.info(
+            "provider_pool auto-resynced %s (%s) from host (%s)",
+            matched["label"],
+            account_id,
+            source,
+        )
+        return account_id
+
+
 async def pool_launch_problem(provider_id: str) -> str | None:
     """Return a clear error if a provider has pooled accounts and none are active; None otherwise."""
     try:
@@ -2349,6 +2583,14 @@ async def pool_launch_problem(provider_id: str) -> str | None:
         return None
     if any(row["status"] == "active" for row in accounts):
         return None
+    if any(row["status"] == "signed_out" for row in accounts):
+        if await try_resync_provider_from_host(provider_id):
+            try:
+                accounts = await db_pool.list_accounts(provider_id)
+            except Exception:
+                return None
+            if any(row["status"] == "active" for row in accounts):
+                return None
     return (
         f"all {len(accounts)} pooled login account(s) for provider {provider_id!r} are paused or signed out; "
         "resume or re-import an account in Settings → LLM Providers → Accounts"
@@ -2583,82 +2825,92 @@ async def select_account_for_launch(
     sticky_clean = (sticky_account_id or "").strip() or None
     profile_binding = get_profile_account(profile_id) if profile_id else None
 
-    accounts_by_id = {row["account_id"]: row for row in accounts}
-    candidates: list[tuple[dict[str, Any], str]] = []
-    seen_ids: set[str] = set()
-    unavailable_notes: list[str] = []
+    for _attempt in range(2):
+        accounts_by_id = {row["account_id"]: row for row in accounts}
+        candidates: list[tuple[dict[str, Any], str]] = []
+        seen_ids: set[str] = set()
+        unavailable_notes: list[str] = []
 
-    for tier_name, tier_acct_id in (
-        ("session_pin", session_pin),
-        ("sticky_session", sticky_clean),
-        ("profile_binding", profile_binding),
-    ):
-        if not tier_acct_id or tier_acct_id in seen_ids:
-            continue
-        row = accounts_by_id.get(tier_acct_id)
-        if row is None:
-            unavailable_notes.append(f"{tier_name}:{tier_acct_id}=not_in_provider_pool")
-            continue
-        seen_ids.add(tier_acct_id)
-        candidates.append((row, tier_name))
+        for tier_name, tier_acct_id in (
+            ("session_pin", session_pin),
+            ("sticky_session", sticky_clean),
+            ("profile_binding", profile_binding),
+        ):
+            if not tier_acct_id or tier_acct_id in seen_ids:
+                continue
+            row = accounts_by_id.get(tier_acct_id)
+            if row is None:
+                unavailable_notes.append(f"{tier_name}:{tier_acct_id}=not_in_provider_pool")
+                continue
+            seen_ids.add(tier_acct_id)
+            candidates.append((row, tier_name))
 
-    pool_rows = [row for row in accounts if row["account_id"] not in seen_ids]
-    pool_rows.sort(
-        key=lambda row: (
-            int(row.get("priority", 100)),
-            round(_account_group_utilization_summary(windows, row["account_id"], quota_group, current_time)[0], 4),
-            row.get("last_used_at") or _EPOCH_UTC,
-            row.get("created_at") or _EPOCH_UTC,
-            row["account_id"],
-        )
-    )
-    for row in pool_rows:
-        seen_ids.add(row["account_id"])
-        candidates.append((row, "pool"))
-
-    for row, source in candidates:
-        acct_id = row["account_id"]
-        # Continuing an already-started resident session on its own sticky account may finish up to <100%;
-        # starting any new session (including failing over to a different account) enforces <= 97%.
-        candidate_new_session = True if new_session else (acct_id != sticky_clean)
-        reason = _account_unavailability_reason(
-            row,
-            excluded=excluded,
-            cooldowns=cooldowns,
-            windows=windows,
-            quota_group=quota_group,
-            now=current_time,
-            new_session=candidate_new_session,
-        )
-        if reason is not None:
-            if source in ("session_pin", "sticky_session", "profile_binding"):
-                unavailable_notes.append(f"{source}:{row['label']}({acct_id})={reason}")
-            continue
-        if touch:
-            try:
-                await db_pool.touch_account_used(acct_id, used_at=current_time)
-            except Exception:
-                logger.debug("could not touch last_used_at for %s", acct_id, exc_info=True)
-        fallback_note = "; ".join(unavailable_notes) if unavailable_notes else None
-        if fallback_note:
-            logger.info(
-                "provider_pool selection fell back to %s (%s) via %s: %s",
-                row["label"],
-                acct_id,
-                source,
-                fallback_note,
+        pool_rows = [row for row in accounts if row["account_id"] not in seen_ids]
+        pool_rows.sort(
+            key=lambda row: (
+                int(row.get("priority", 100)),
+                round(_account_group_utilization_summary(windows, row["account_id"], quota_group, current_time)[0], 4),
+                row.get("last_used_at") or _EPOCH_UTC,
+                row.get("created_at") or _EPOCH_UTC,
+                row["account_id"],
             )
-        return PoolAccountSelection(
-            account_id=acct_id,
-            provider_id=provider_id,
-            runtime_type=row["runtime_type"],
-            label=row["label"],
-            auth_slot=row["auth_slot"],
-            storage_relpath=row["storage_relpath"],
-            quota_group=quota_group,
-            selection_source=source,
-            fallback_note=fallback_note,
         )
+        for row in pool_rows:
+            seen_ids.add(row["account_id"])
+            candidates.append((row, "pool"))
+
+        for row, source in candidates:
+            acct_id = row["account_id"]
+            # Continuing an already-started resident session on its own sticky account may finish up to <100%;
+            # starting any new session (including failing over to a different account) enforces <= 97%.
+            candidate_new_session = True if new_session else (acct_id != sticky_clean)
+            reason = _account_unavailability_reason(
+                row,
+                excluded=excluded,
+                cooldowns=cooldowns,
+                windows=windows,
+                quota_group=quota_group,
+                now=current_time,
+                new_session=candidate_new_session,
+            )
+            if reason is not None:
+                if source in ("session_pin", "sticky_session", "profile_binding"):
+                    unavailable_notes.append(f"{source}:{row['label']}({acct_id})={reason}")
+                continue
+            if touch:
+                try:
+                    await db_pool.touch_account_used(acct_id, used_at=current_time)
+                except Exception:
+                    logger.debug("could not touch last_used_at for %s", acct_id, exc_info=True)
+            fallback_note = "; ".join(unavailable_notes) if unavailable_notes else None
+            if fallback_note:
+                logger.info(
+                    "provider_pool selection fell back to %s (%s) via %s: %s",
+                    row["label"],
+                    acct_id,
+                    source,
+                    fallback_note,
+                )
+            return PoolAccountSelection(
+                account_id=acct_id,
+                provider_id=provider_id,
+                runtime_type=row["runtime_type"],
+                label=row["label"],
+                auth_slot=row["auth_slot"],
+                storage_relpath=row["storage_relpath"],
+                quota_group=quota_group,
+                selection_source=source,
+                fallback_note=fallback_note,
+            )
+        if _attempt == 0 and any(row["status"] == "signed_out" for row in accounts):
+            if await try_resync_provider_from_host(provider_id, runtime_type, now=current_time):
+                try:
+                    accounts = await db_pool.list_accounts(provider_id)
+                    cooldowns = await db_pool.list_cooldowns(provider_id=provider_id)
+                except Exception:
+                    return None
+                continue
+        break
     return None
 
 
@@ -2697,11 +2949,70 @@ async def handle_account_failure_and_next(
     quota_group = selection.quota_group or quota_group_for_model(selection.runtime_type, model)
     current_time = now or datetime.now(timezone.utc)
 
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    resynced_self_row: dict[str, Any] | None = None
+
     async with _failover_lock(selection.provider_id, selection.account_id, quota_group):
         if failure.cause is FailureCause.LOGIN:
-            await db_pool.mark_account_status(
-                selection.account_id, "signed_out", last_error="authentication required"
+            resynced_id = await try_resync_provider_from_host(
+                selection.provider_id,
+                selection.runtime_type,
+                force=True,
+                runtime_root=root,
+                now=current_time,
             )
+            if resynced_id == selection.account_id:
+                resynced_self_row = await db_pool.get_account(selection.account_id)
+            else:
+                expired_refreshable = await asyncio.to_thread(
+                    _vault_has_expired_refreshable_token,
+                    selection.runtime_type,
+                    selection.auth_slot,
+                    selection.storage_relpath,
+                    root,
+                    current_time,
+                )
+                if expired_refreshable:
+                    existing_cd = await db_pool.get_cooldown(selection.account_id, "all")
+                    already_retrying = (
+                        existing_cd is not None
+                        and existing_cd.get("reason") == "auth_refresh_retry"
+                        and existing_cd.get("cooldown_until") is not None
+                        and existing_cd["cooldown_until"] > current_time
+                    )
+                    if not already_retrying:
+                        prior_step = (
+                            int(existing_cd["backoff_step"])
+                            if existing_cd is not None and existing_cd.get("reason") == "auth_refresh_retry"
+                            else 0
+                        )
+                        if prior_step < len(AUTH_REFRESH_RETRY_SECONDS):
+                            delay = AUTH_REFRESH_RETRY_SECONDS[prior_step]
+                            await db_pool.upsert_cooldown(
+                                selection.account_id,
+                                "all",
+                                reason="auth_refresh_retry",
+                                cooldown_until=current_time + timedelta(seconds=delay),
+                                until_known=False,
+                                backoff_step=prior_step + 1,
+                                record_id=record_id,
+                            )
+                            logger.warning(
+                                "provider_pool transient auth refresh failure on %s (%s); cooling down %ds (attempt %d/%d)",
+                                selection.label,
+                                selection.account_id,
+                                delay,
+                                prior_step + 1,
+                                len(AUTH_REFRESH_RETRY_SECONDS),
+                            )
+                        else:
+                            await db_pool.mark_account_status(
+                                selection.account_id, "signed_out", last_error="authentication required"
+                            )
+                else:
+                    await db_pool.mark_account_status(
+                        selection.account_id, "signed_out", last_error="authentication required"
+                    )
         else:
             existing = await db_pool.get_cooldown(selection.account_id, quota_group)
             already_cooled = (
@@ -2760,6 +3071,19 @@ async def handle_account_failure_and_next(
                     )
                 except Exception:
                     logger.debug("could not schedule post-429 quota poll", exc_info=True)
+
+    if resynced_self_row is not None and resynced_self_row.get("status") == "active":
+        return PoolAccountSelection(
+            account_id=selection.account_id,
+            provider_id=selection.provider_id,
+            runtime_type=resynced_self_row["runtime_type"],
+            label=resynced_self_row["label"],
+            auth_slot=resynced_self_row["auth_slot"],
+            storage_relpath=resynced_self_row["storage_relpath"],
+            quota_group=quota_group,
+            selection_source="host_resync",
+            fallback_note=f"host_resync:{selection.account_id}",
+        )
 
     return await select_account_for_launch(
         selection.provider_id,

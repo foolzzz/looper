@@ -672,9 +672,40 @@ async def wake_left_running_employee_tasks(live_workers: Any, employee_ids: Sequ
         "Server restarted; previously active worker handles were released with saved sessions—"
         "call looper_worker_list to inspect workspace/room state and resume or finish."
     )
+    unstarted_note = (
+        "Server restarted before this task dispatched any workers; start coordinating from the requirement below."
+    )
+    from ..db import live_workers as db_live_workers, tasks as db_tasks
+    from . import projects as projects_mod
+    from .session_routing import task_key
+
+    bus = getattr(live_workers, "_bus", None)
     for task_id in employee_ids:
         try:
-            await live_workers.wake_coordinator(task_id, reason="server_restart", summary=summary)
+            woke_full = False
+            if bus is not None:
+                try:
+                    dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+                except Exception:
+                    dispatches = None
+                if dispatches == []:
+                    task = await db_tasks.get_task(task_id)
+                    if (
+                        task is not None
+                        and task.get("coordinator_mode") == "employee"
+                        and task.get("status") in ("pending", "executing")
+                    ):
+                        coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+                        await projects_mod._wake_employee_coordinator(
+                            bus,
+                            task,
+                            coord_key=coord_key,
+                            reason="server_restart",
+                            note=unstarted_note,
+                        )
+                        woke_full = True
+            if not woke_full:
+                await live_workers.wake_coordinator(task_id, reason="server_restart", summary=summary)
         except Exception:
             logger.warning("task %s: failed to wake employee coordinator after restart", task_id, exc_info=True)
 

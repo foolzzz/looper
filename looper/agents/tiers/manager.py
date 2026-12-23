@@ -2468,6 +2468,10 @@ class ManagerAgent:
                 or coord_key.startswith("schedule:")
             )
             if not is_scheduled:
+                if failed_error:
+                    dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+                    if not dispatches and hasattr(lw, "handle_unstarted_coordinator_failure"):
+                        await lw.handle_unstarted_coordinator_failure(task_id, error=failed_error)
                 return
             dispatches = await db_live_workers.list_dispatches(task_id=task_id)
             if any(r.get("state") in ("starting", "working") for r in dispatches):
@@ -2850,8 +2854,21 @@ class ManagerAgent:
             agent_settings = await token.step("agent_settings", self._load_agent_settings(fallback=False))
             if agent_settings.error:  # the session's choice may be among what could not be read
                 raise ProfileUnavailable(agent_settings.error, agent_settings.profile_source)
-            if agent_settings.profile_error:  # answered as an error; never another profile
-                raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
+            if agent_settings.profile_error:
+                resolved_fallback = await token.step(
+                    "profile_fallback",
+                    self._resolve_manager_profile_fallback(agent_settings),
+                )
+                if resolved_fallback is not None:
+                    agent_settings = resolved_fallback
+                    session.sticky_pool_account_id = (
+                        agent_settings.pool_account.account_id
+                        if agent_settings.pool_account is not None
+                        else None
+                    )
+                    self._agent_settings = agent_settings
+                else:
+                    raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
             if not restricted:
                 await token.step("templates", self._read_templates())
             library = EMPTY_LIBRARY if restricted else await token.step("library", load_installed(
@@ -3917,6 +3934,46 @@ class ManagerAgent:
         if own_thread:  # a view of another session must not replace the cache of the session that runs
             self._agent_settings = agent_settings
         return agent_settings
+
+    async def _resolve_manager_profile_fallback(self, primary: AgentSettings) -> AgentSettings | None:
+        """Walk ``fallback_profile_id`` for a Manager turn when the primary profile cannot launch.
+
+        Returns ``None`` when no fallback is configured or every hop also fails validation, preserving
+        the primary profile's error message for callers without a fallback chain.
+        """
+        if not primary.profile.fallback_profile_id:
+            return None
+        from .. import agent_settings as agent_settings_mod, fallback_policy
+
+        seen = {primary.profile.id}
+        current = primary
+        for _ in range(fallback_policy.MAX_HOPS):
+            try:
+                candidate = await agent_settings_mod.fallback_settings(current, AgentType.MANAGER)
+            except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                raise ProfileUnavailable(str(exc), primary.profile_source) from None
+            except Exception:
+                logger.warning(
+                    "%s: failed to resolve fallback profile for %s",
+                    self._log,
+                    current.profile.id,
+                    exc_info=True,
+                )
+                return None
+            if candidate is None or candidate.profile.id in seen:
+                return None
+            seen.add(candidate.profile.id)
+            if not candidate.error and not candidate.profile_error:
+                logger.warning(
+                    "%s: primary profile %r unavailable (%s); falling back to %r",
+                    self._log,
+                    primary.profile.name,
+                    primary.profile_error,
+                    candidate.profile.name,
+                )
+                return candidate
+            current = candidate
+        return None
 
     async def _runner_limits(self) -> TurnLimits:
         settings = await self._load_agent_settings(fallback=False)

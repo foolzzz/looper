@@ -42,7 +42,7 @@ REFUSED_EVENT_KIND = "profile_fallback_refused"
 UNREADABLE = "settings_unreadable"
 UNREADABLE_REFUSED = "unreadable_settings_refused"
 # The model uses whose launch walks a profile's fallback (``agent_settings.fallback_settings``).
-FALLBACK_USES = frozenset({"planner", "worker", "reviewer", "gate"})
+FALLBACK_USES = frozenset({"manager", "manager.background", "planner", "worker", "reviewer", "gate"})
 
 
 class Mode(str, Enum):

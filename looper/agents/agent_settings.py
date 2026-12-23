@@ -1006,7 +1006,7 @@ async def fallback_settings(settings: AgentSettings, role: AgentType) -> AgentSe
         raise fallback_policy.CrossRuntimeFallbackRefused(
             fallback_policy.step(settings.profile), fallback_policy.step(profile))
     return await _check_profile_settings(replace(settings, profile=profile,
-                                                 profile_error=None, pricing_catalog=()), role)
+                                                 profile_error=None, pool_account=None, pricing_catalog=()), role)
 
 
 def _profile_cost_source(profile: AgentProfile) -> CostSource:
