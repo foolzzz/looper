@@ -89,6 +89,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "provider_pool.oauth_submit_code",
     "provider_pool.pin_session_account",
     "provider_pool.bind_profile_account",
+    "provider_pool.set_mode",
     "operator_chat.fork_session",
     "operator_chat.update_session",
     "quick_squad.launch",

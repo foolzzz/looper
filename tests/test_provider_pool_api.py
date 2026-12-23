@@ -30,12 +30,15 @@ def test_provider_pool_operations_registered_and_mobile_read_only_guarded():
         "provider_pool.get_session_account",
         "provider_pool.bind_profile_account",
         "provider_pool.profile_bindings",
+        "provider_pool.modes",
+        "provider_pool.set_mode",
     }
     read_only_ops = {
         "provider_pool.list",
         "provider_pool.oauth_poll",
         "provider_pool.get_session_account",
         "provider_pool.profile_bindings",
+        "provider_pool.modes",
     }
     for op in pool_domain.OPERATIONS:
         assert op.operator_only is True

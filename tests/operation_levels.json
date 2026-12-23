@@ -720,6 +720,8 @@
  "provider_pool.get_session_account": "inside",
  "provider_pool.bind_profile_account": "inside",
  "provider_pool.profile_bindings": "inside",
+ "provider_pool.modes": "inside",
+ "provider_pool.set_mode": "inside",
  "tasks.git_status": "machine",
  "tasks.git_commit_push": "machine",
  "tasks.pr_status": "machine",

@@ -481,6 +481,34 @@ async def poll_account_usage(
                 runtime_root=root,
             )
             if rc != 0 and _signed_out_stderr(stderr):
+                resynced_id = await account_pool.try_resync_provider_from_host(
+                    provider_id,
+                    "agy",
+                    force=True,
+                    runtime_root=root,
+                    now=current_time,
+                )
+                if resynced_id == account_id:
+                    await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+                    return {"account_id": account_id, "ok": False, "error": "resynced from host", "windows": []}
+                expired_refreshable = await asyncio.to_thread(
+                    account_pool._vault_has_expired_refreshable_token,
+                    "agy",
+                    row["auth_slot"],
+                    row["storage_relpath"],
+                    root,
+                    current_time,
+                )
+                if expired_refreshable:
+                    await db_pool.touch_quota_polled(
+                        account_id, polled_at=current_time, last_error="transient auth refresh failed"
+                    )
+                    return {
+                        "account_id": account_id,
+                        "ok": False,
+                        "error": "transient auth refresh failed",
+                        "windows": [],
+                    }
                 await db_pool.mark_account_status(account_id, "signed_out", last_error="sign-in required")
                 await db_pool.touch_quota_polled(account_id, polled_at=current_time)
                 return {"account_id": account_id, "ok": False, "error": "sign-in required", "windows": []}

@@ -4,26 +4,31 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  HOST_LOGIN_ACCOUNT_ID,
   bindProfilePoolAccount,
   clearPoolCooldown,
   fetchProfilePoolBindings,
   fetchProfilesList,
   fetchProviderPoolAccounts,
+  getCachedProviderPoolModes,
   importCredentialPoolAccount,
   importHostPoolAccount,
   pollPoolOAuthLogin,
   pollPoolUsage,
   removePoolAccount,
+  setProviderPoolMode,
   startPoolOAuthLogin,
   submitPoolOAuthCode,
   updatePoolAccount,
   type AgentProfile,
   type PoolOAuthJobState,
   type PoolOAuthMode,
+  type ProviderOAuthMode,
   type ProviderPoolAccount,
   type ProviderPoolWindow,
 } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
+import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const POOL_RUNTIMES = new Set(["agy", "claude-code", "codex", "grok"]);
@@ -393,6 +398,7 @@ export function ProviderLoginPool({
   runtimeType?: string;
 }) {
   const formId = useId();
+  const { tx } = useWorkLocale();
   const [accounts, setAccounts] = useState<ProviderPoolAccount[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -420,6 +426,7 @@ export function ProviderLoginPool({
   const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [profileBindings, setProfileBindings] = useState<Record<string, string>>({});
+  const [authMode, setAuthMode] = useState<ProviderOAuthMode>("pool");
   const [quotaDisplayMode, setQuotaDisplayMode] = useState<PoolQuotaDisplayMode>(readQuotaDisplayMode);
   const autoPolledProviderRef = useRef<string | null>(null);
   const reloadRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
@@ -448,7 +455,11 @@ export function ProviderLoginPool({
     let rows: ProviderPoolAccount[] = [];
     try {
       rows = await fetchProviderPoolAccounts(providerId, signal);
-      if (!signal?.aborted) setAccounts(rows);
+      const modesMap = getCachedProviderPoolModes();
+      if (!signal?.aborted) {
+        setAccounts(rows);
+        setAuthMode(modesMap[providerId] === "host" ? "host" : "pool");
+      }
     } catch (err) {
       if (!signal?.aborted) setError(errorText(err));
       return;
@@ -644,6 +655,25 @@ export function ProviderLoginPool({
       await reload();
     });
 
+  const handleSwitchAuthMode = (nextMode: ProviderOAuthMode) => {
+    if (busy || nextMode === authMode) return;
+    void runAction(async () => {
+      const res = await setProviderPoolMode(providerId, nextMode);
+      setAuthMode(res.mode);
+      setNotice(
+        res.mode === "host"
+          ? tx(
+              `已切换为「复用本机默认 OAuth 登录」：${providerName} 将直接复用宿主机已登录的 CLI 会话（下方池账号保留不变，随时可切回）。`,
+              `Switched ${providerName} to host default OAuth CLI login (saved pool accounts remain intact).`,
+            )
+          : tx(
+              `已切换为「使用隔离账号池」：${providerName} 将按账号池优先级与配额健康度运行（池为空时自动回退至本机默认登录）。`,
+              `Switched ${providerName} to isolated account pool (falls back to host login when empty).`,
+            ),
+      );
+    });
+  };
+
   const handleBindProfile = (profile: AgentProfile, nextAccountId: string) =>
     void runAction(async () => {
       const target = nextAccountId.trim() || null;
@@ -654,11 +684,26 @@ export function ProviderLoginPool({
         else delete next[profile.profile_id];
         return next;
       });
+      if (res.account_id === HOST_LOGIN_ACCOUNT_ID) {
+        setNotice(
+          tx(
+            `已将 Profile「${profile.name}」默认绑定至「复用本机默认 OAuth 登录 (Host CLI)」（重启后持久保留）。`,
+            `Bound Profile "${profile.name}" to host default OAuth CLI login (persisted across restarts).`,
+          ),
+        );
+        return;
+      }
       const boundAcct = (accounts ?? []).find((a) => a.account_id === res.account_id);
       setNotice(
         boundAcct
-          ? `已将 Profile「${profile.name}」默认绑定至「${boundAcct.label}」（重启后持久保留）。`
-          : `已清除 Profile「${profile.name}」的默认账号绑定，恢复自动轮转。`,
+          ? tx(
+              `已将 Profile「${profile.name}」默认绑定至「${boundAcct.label}」（重启后持久保留）。`,
+              `Bound Profile "${profile.name}" to "${boundAcct.label}" (persisted across restarts).`,
+            )
+          : tx(
+              `已清除 Profile「${profile.name}」的默认账号绑定，跟随供应商凭证模式。`,
+              `Cleared default account binding for Profile "${profile.name}"; following provider mode.`,
+            ),
       );
     });
 
@@ -708,6 +753,59 @@ export function ProviderLoginPool({
       aria-label={`Login pool for ${providerName}`}
       className="mt-2 space-y-3 rounded-md border border-border bg-muted/20 p-3"
     >
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background/80 px-3 py-2">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="text-xs font-medium text-foreground">
+            {tx("CLI OAuth 凭证模式", "CLI OAuth credential source")}
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {authMode === "host"
+              ? tx(
+                  "直接复用宿主机默认 OAuth 登录的 CLI 会话（由本机 CLI 自动续期，不读取下方池快照；已保存账号保留不变）。",
+                  "Directly reuses the host machine's default OAuth CLI login (auto-refreshed by the CLI; saved pool accounts remain preserved below).",
+                )
+              : tx(
+                  "优先使用下方独立隔离账号池并支持 429 自动轮转；账号池为空时自动回退至本机默认 OAuth 登录。",
+                  "Uses the isolated account pool below with automatic 429 failover; falls back to the host login when empty.",
+                )}
+          </p>
+        </div>
+        <div
+          role="group"
+          aria-label={tx(`${providerName} OAuth 凭证模式`, `OAuth credential mode for ${providerName}`)}
+          className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/35 p-0.5 text-xs"
+        >
+          <button
+            type="button"
+            disabled={busy}
+            aria-pressed={authMode === "host"}
+            onClick={() => handleSwitchAuthMode("host")}
+            className={cn(
+              "rounded px-2.5 py-1 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+              authMode === "host"
+                ? "bg-primary font-medium text-primary-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {tx("复用本机默认登录", "Reuse host CLI")}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            aria-pressed={authMode === "pool"}
+            onClick={() => handleSwitchAuthMode("pool")}
+            className={cn(
+              "rounded px-2.5 py-1 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+              authMode === "pool"
+                ? "bg-primary font-medium text-primary-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {tx("使用登录账号池", "Account pool")}
+          </button>
+        </div>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h4 className="text-sm font-medium">Login pool ({accounts ? accounts.length : "…"})</h4>
@@ -1023,7 +1121,7 @@ export function ProviderLoginPool({
           No pooled accounts yet. Import the current host login or enroll an additional account via CLI to enable automatic 429 failover.
         </p>
       ) : (
-        <ul className="space-y-2">
+        <ul className={cn("space-y-2 transition-opacity", authMode === "host" && "opacity-75")}>
           {accounts.map((account) => (
             <PoolAccountRow
               key={account.account_id}
@@ -1080,7 +1178,10 @@ export function ProviderLoginPool({
               <span>Agent Profile 默认账号绑定</span>
             </div>
             <span className="text-[11px] text-muted-foreground">
-              优先级：会话固定 &gt; Profile 绑定 &gt; 配额池自动轮转
+              {tx(
+                "优先级：会话固定 > Profile 绑定 > 供应商模式（本机 CLI / 账号池）",
+                "Precedence: Session pin > Profile binding > Provider mode (Host CLI / Pool)",
+              )}
             </span>
           </div>
           <ul className="space-y-1.5">
@@ -1106,7 +1207,14 @@ export function ProviderLoginPool({
                     onChange={(e) => handleBindProfile(profile, e.target.value)}
                     className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                   >
-                    <option value="">自动轮转 (Auto Pool)</option>
+                    <option value="">
+                      {authMode === "host"
+                        ? tx("跟随供应商（本机默认登录）", "Follow provider (Host CLI)")
+                        : tx("自动轮转 (Auto Pool)", "Auto Pool")}
+                    </option>
+                    <option value={HOST_LOGIN_ACCOUNT_ID}>
+                      {tx("复用本机默认 OAuth 登录 (Host CLI)", "Reuse host default OAuth CLI")}
+                    </option>
                     {accounts.map((acct) => (
                       <option key={acct.account_id} value={acct.account_id}>
                         {acct.label}

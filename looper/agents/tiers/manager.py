@@ -2468,6 +2468,10 @@ class ManagerAgent:
                 or coord_key.startswith("schedule:")
             )
             if not is_scheduled:
+                if failed_error:
+                    dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+                    if not dispatches and hasattr(lw, "handle_unstarted_coordinator_failure"):
+                        await lw.handle_unstarted_coordinator_failure(task_id, error=failed_error)
                 return
             dispatches = await db_live_workers.list_dispatches(task_id=task_id)
             if any(r.get("state") in ("starting", "working") for r in dispatches):
@@ -2850,7 +2854,7 @@ class ManagerAgent:
             agent_settings = await token.step("agent_settings", self._load_agent_settings(fallback=False))
             if agent_settings.error:  # the session's choice may be among what could not be read
                 raise ProfileUnavailable(agent_settings.error, agent_settings.profile_source)
-            if agent_settings.profile_error:  # answered as an error; never another profile
+            if agent_settings.profile_error:  # answered as an error when no fallback profile resolved
                 raise ProfileUnavailable(agent_settings.profile_error, agent_settings.profile_source)
             if not restricted:
                 await token.step("templates", self._read_templates())
@@ -3864,18 +3868,40 @@ class ManagerAgent:
         if not has_existing_session:
             session.sticky_pool_account_id = None
         sticky_account_id = session.sticky_pool_account_id if has_existing_session else None
+        from .. import account_pool
+
+        await account_pool.hydrate_bindings()
+        pin_candidates = (
+            *(
+                (f"{self.agent_id}:{operator_thread}", operator_thread)
+                if operator_thread
+                else ()
+            ),
+            f"{self.agent_id}:{session.key}",
+            session.key,
+        )
+        matched_pin_key = next((key for key in pin_candidates if account_pool.get_pinned_account(key)), None)
+        effective_session_key = matched_pin_key or f"{self.agent_id}:{session.key}"
         agent_settings = await load_agent_settings(
             AgentType.MANAGER,
             manager_id=self.agent_id,
             wait=wait,
             **filter_supported_kwargs(
                 load_agent_settings,
-                {"new_session": not has_existing_session, "sticky_account_id": sticky_account_id},
+                {
+                    "session_key": effective_session_key,
+                    "new_session": not has_existing_session,
+                    "sticky_account_id": sticky_account_id,
+                },
             ),
             **own,
         )
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
+        if agent_settings.profile_error and agent_settings.profile.fallback_profile_id:
+            resolved_fallback = await self._resolve_manager_profile_fallback(agent_settings)
+            if resolved_fallback is not None:
+                agent_settings = resolved_fallback
         override = session.pool_account_override if session.pool_account_override is not None else getattr(self, "_pool_account_override", None)
         if (
             override is not None
@@ -3884,20 +3910,10 @@ class ManagerAgent:
         ):
             agent_settings = replace(agent_settings, pool_account=override)
         elif agent_settings.pool_account is not None:
-            from .. import account_pool
-
-            await account_pool.hydrate_bindings()
-            pin_candidates = (
-                *(
-                    (f"{self.agent_id}:{operator_thread}", operator_thread)
-                    if operator_thread
-                    else ()
-                ),
-                f"{self.agent_id}:{session.key}",
-                session.key,
-            )
-            pinned = next((acct for key in pin_candidates if (acct := account_pool.get_pinned_account(key))), None)
-            if pinned and pinned != agent_settings.pool_account.account_id:
+            pinned = account_pool.get_pinned_account(matched_pin_key) if matched_pin_key else None
+            if pinned == account_pool.HOST_LOGIN_ACCOUNT_ID:
+                agent_settings = replace(agent_settings, pool_account=None)
+            elif pinned and pinned != agent_settings.pool_account.account_id:
                 reselected = await account_pool.select_account_for_launch(
                     agent_settings.profile.provider.id,
                     agent_settings.profile.runtime.type,
@@ -3912,11 +3928,55 @@ class ManagerAgent:
                 )
                 if reselected is not None:
                     agent_settings = replace(agent_settings, pool_account=reselected)
-        if own_thread and wait and agent_settings.pool_account is not None:
-            session.sticky_pool_account_id = agent_settings.pool_account.account_id
+        if own_thread and wait:
+            session.sticky_pool_account_id = (
+                agent_settings.pool_account.account_id
+                if agent_settings.pool_account is not None
+                else None
+            )
         if own_thread:  # a view of another session must not replace the cache of the session that runs
             self._agent_settings = agent_settings
         return agent_settings
+
+    async def _resolve_manager_profile_fallback(self, primary: AgentSettings) -> AgentSettings | None:
+        """Walk ``fallback_profile_id`` for a Manager turn when the primary profile cannot launch.
+
+        Returns ``None`` when no fallback is configured or every hop also fails validation, preserving
+        the primary profile's error message for callers without a fallback chain.
+        """
+        if not primary.profile.fallback_profile_id:
+            return None
+        from .. import agent_settings as agent_settings_mod, fallback_policy
+
+        seen = {primary.profile.id}
+        current = primary
+        for _ in range(fallback_policy.MAX_HOPS):
+            try:
+                candidate = await agent_settings_mod.fallback_settings(current, AgentType.MANAGER)
+            except fallback_policy.CrossRuntimeFallbackRefused as exc:
+                raise ProfileUnavailable(str(exc), primary.profile_source) from None
+            except Exception:
+                logger.warning(
+                    "%s: failed to resolve fallback profile for %s",
+                    self._log,
+                    current.profile.id,
+                    exc_info=True,
+                )
+                return None
+            if candidate is None or candidate.profile.id in seen:
+                return None
+            seen.add(candidate.profile.id)
+            if not candidate.error and not candidate.profile_error:
+                logger.warning(
+                    "%s: primary profile %r unavailable (%s); falling back to %r",
+                    self._log,
+                    primary.profile.name,
+                    primary.profile_error,
+                    candidate.profile.name,
+                )
+                return candidate
+            current = candidate
+        return None
 
     async def _runner_limits(self) -> TurnLimits:
         settings = await self._load_agent_settings(fallback=False)
@@ -5066,6 +5126,45 @@ class ManagerAgent:
                     results.append({"session_key": session.key, "action": "ready_next_turn"})
         action = results[0]["action"] if len(results) == 1 else "rotated_multiple"
         return {"manager_id": self.agent_id, "session_key": session_key, "action": action, "sessions": results}
+
+    async def rotate_provider_accounts(self, provider_id: str) -> dict[str, Any]:
+        """Zero-kill hot-switch across sessions after a provider's OAuth auth mode or binding changes."""
+        pid = (provider_id or "").strip()
+        config_revision.bump("provider_pool.set_mode")
+        cache = getattr(self, "_prepared_config_cache", None)
+        if cache is not None:
+            cache.clear()
+        if getattr(self, "_pool_account_override", None) is not None:
+            if not pid or self._pool_account_override.provider_id == pid:
+                self._pool_account_override = None
+        results: list[dict[str, Any]] = []
+        for session in list(self._sessions.values()):
+            proc = getattr(session, "process", None)
+            proc_pid = (
+                getattr(getattr(getattr(proc, "launch", None), "profile", None), "provider", None)
+            )
+            if pid and proc_pid is not None and getattr(proc_pid, "id", None) != pid:
+                continue
+            session.pool_account_override = None
+            session.sticky_pool_account_id = None
+            if session.turn_lock.locked() or session.running_token is not None or session.lifecycle_gate.locked():
+                session.account_rotation_pending = True
+                results.append({"session_key": session.key, "action": "deferred_to_next_turn"})
+                continue
+            async with session.lifecycle_gate:
+                if session.turn_lock.locked() or session.running_token is not None:
+                    session.account_rotation_pending = True
+                    results.append({"session_key": session.key, "action": "deferred_to_next_turn"})
+                elif session.claude.started:
+                    session.account_rotation_pending = False
+                    await session.claude.stop()
+                    session.process = None
+                    results.append({"session_key": session.key, "action": "recycled_idle"})
+                else:
+                    session.account_rotation_pending = False
+                    session.process = None
+                    results.append({"session_key": session.key, "action": "ready_next_turn"})
+        return {"manager_id": self.agent_id, "provider_id": pid, "sessions": results}
 
     async def _record_new_session(self, envelope: MessageEnvelope, origin: dict[str, Any],
                                   previous: str | None, chosen: str | None = None) -> None:

@@ -271,6 +271,14 @@ class ManagerFleet:
             outcomes.append(await agent.rotate_session_account(key))
         return outcomes
 
+    async def rotate_provider_accounts(self, provider_id: str) -> list[dict[str, Any]]:
+        """Trigger zero-kill rotation across all Managers after a provider's OAuth auth mode changes."""
+        outcomes: list[dict[str, Any]] = []
+        for agent in list(self._agents.values()):
+            if hasattr(agent, "rotate_provider_accounts"):
+                outcomes.append(await agent.rotate_provider_accounts(provider_id))
+        return outcomes
+
     def drain_waiting(self) -> dict[str, Any]:
         if admission.enabled():
             def busy(agent: ManagerAgent) -> bool:

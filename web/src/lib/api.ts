@@ -161,13 +161,25 @@ export interface ProviderPoolAccount {
   windows: ProviderPoolWindow[];
 }
 
+export const HOST_LOGIN_ACCOUNT_ID = "__host__";
+export type ProviderOAuthMode = "pool" | "host";
+
+let _cachedProviderPoolModes: Record<string, ProviderOAuthMode> = {};
+
+export function getCachedProviderPoolModes(): Record<string, ProviderOAuthMode> {
+  return { ..._cachedProviderPoolModes };
+}
+
 export async function fetchProviderPoolAccounts(providerId?: string, signal?: AbortSignal): Promise<ProviderPoolAccount[]> {
-  const result = await callV1<{ accounts: ProviderPoolAccount[] }>(
+  const result = await callV1<{ accounts: ProviderPoolAccount[]; modes?: Record<string, ProviderOAuthMode> }>(
     "/api/v1/provider_pool/list",
     providerId ? { provider_id: providerId } : {},
     { signal },
   );
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  if (result.modes && typeof result.modes === "object") {
+    _cachedProviderPoolModes = { ...result.modes };
+  }
   return result.accounts;
 }
 
@@ -341,6 +353,38 @@ export async function fetchProfilePoolBindings(
   );
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result.bindings ?? {};
+}
+
+export async function fetchProviderPoolModes(
+  signal?: AbortSignal,
+): Promise<Record<string, ProviderOAuthMode>> {
+  const result = await callV1<{ modes: Record<string, ProviderOAuthMode> }>(
+    "/api/v1/provider_pool/modes",
+    {},
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  _cachedProviderPoolModes = { ...(result.modes ?? {}) };
+  return result.modes ?? {};
+}
+
+export async function setProviderPoolMode(
+  providerId: string,
+  mode: ProviderOAuthMode,
+): Promise<{ provider_id: string; mode: ProviderOAuthMode; modes: Record<string, ProviderOAuthMode> }> {
+  const result = await callV1<{
+    provider_id: string;
+    mode: ProviderOAuthMode;
+    modes: Record<string, ProviderOAuthMode>;
+  }>("/api/v1/provider_pool/set_mode", {
+    provider_id: providerId,
+    mode,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  if (result.modes && typeof result.modes === "object") {
+    _cachedProviderPoolModes = { ...result.modes };
+  }
+  return result;
 }
 
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */

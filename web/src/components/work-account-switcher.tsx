@@ -15,13 +15,16 @@ import {
   X,
 } from "lucide-react";
 import {
+  HOST_LOGIN_ACCOUNT_ID,
   fetchProviderPoolAccounts,
+  getCachedProviderPoolModes,
   getSessionPoolAccount,
   importHostPoolAccount,
   pinSessionPoolAccount,
   pollPoolOAuthLogin,
   startPoolOAuthLogin,
   type PoolOAuthJobState,
+  type ProviderOAuthMode,
   type ProviderPoolAccount,
 } from "@/lib/api";
 import { useWorkLocale } from "@/lib/i18n";
@@ -264,6 +267,7 @@ export function WorkAccountSwitcher({
 }: WorkAccountSwitcherProps) {
   const { tx } = useWorkLocale();
   const [accounts, setAccounts] = useState<ProviderPoolAccount[] | null>(null);
+  const [providerModes, setProviderModes] = useState<Record<string, ProviderOAuthMode>>({});
   const [pinnedAccountId, setPinnedAccountId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -300,8 +304,10 @@ export function WorkAccountSwitcher({
       if (!live || ctrl.signal.aborted) return;
       if (accountsRes.status === "fulfilled" && Array.isArray(accountsRes.value)) {
         setAccounts(accountsRes.value);
+        setProviderModes(getCachedProviderPoolModes());
       } else {
         setAccounts(null);
+        setProviderModes({});
       }
       if (pinRes.status === "fulfilled" && pinRes.value && typeof pinRes.value === "object") {
         setPinnedAccountId(pinRes.value.account_id ?? null);
@@ -390,14 +396,26 @@ export function WorkAccountSwitcher({
   if (matchingAccounts.length === 0 && !providerId) return null;
 
   const effectiveProviderId = providerId || matchingAccounts[0]?.provider_id || "";
-  const activePinned = matchingAccounts.find((acct) => acct.account_id === pinnedAccountId) ?? null;
-  const rotation = resolvePoolRotationState(matchingAccounts, pinnedAccountId);
-  const health = poolSummaryHealth(matchingAccounts, activePinned);
-  const pillLabel = activePinned ? activePinned.label : tx("自动轮转", "Auto pool");
+  const providerUsesHost = Boolean(effectiveProviderId && providerModes[effectiveProviderId] === "host");
+  const isPinnedHost = pinnedAccountId === HOST_LOGIN_ACCOUNT_ID;
+  const activePinned = isPinnedHost
+    ? null
+    : matchingAccounts.find((acct) => acct.account_id === pinnedAccountId) ?? null;
+  const effectiveHost = isPinnedHost || (!activePinned && providerUsesHost);
+  const rotation = effectiveHost
+    ? resolvePoolRotationState([], null)
+    : resolvePoolRotationState(matchingAccounts, pinnedAccountId);
+  const health: QuotaHealth = effectiveHost ? "healthy" : poolSummaryHealth(matchingAccounts, activePinned);
+  const pillLabel = isPinnedHost || effectiveHost
+    ? tx("本机默认登录", "Host CLI")
+    : activePinned
+      ? activePinned.label
+      : tx("自动轮转", "Auto pool");
   const pillSubtitle = activePinned?.email_hint ? ` · ${activePinned.email_hint}` : "";
   const rotationTooltip = formatPoolRotationTooltip(rotation, tx);
   const showSubtleRotationPill = Boolean(
-    rotation.activeAccount
+    !effectiveHost
+    && rotation.activeAccount
     && (
       rotation.mode === "rotated"
       || (rotation.mode === "pooled" && (rotation.poolSize >= 2 || Boolean(rotation.activeAccount.last_used_at)))
@@ -405,21 +423,33 @@ export function WorkAccountSwitcher({
     ),
   );
 
-  const handleSelectAccount = async (account: ProviderPoolAccount | null) => {
+  const handleSelectAccount = async (account: ProviderPoolAccount | typeof HOST_LOGIN_ACCOUNT_ID | null) => {
     if (busy) return;
     setBusy(true);
     setToast(null);
     try {
-      const nextId = account ? account.account_id : null;
+      const nextId = account === HOST_LOGIN_ACCOUNT_ID ? HOST_LOGIN_ACCOUNT_ID : account ? account.account_id : null;
       const res = await pinSessionPoolAccount(normalizedSessionKey, nextId);
       setPinnedAccountId(res.account_id);
       setOpen(false);
-      const nextLabel = account ? account.label : "自动轮转 (Auto Pool)";
+      const nextLabel =
+        account === HOST_LOGIN_ACCOUNT_ID
+          ? tx("复用本机默认 OAuth 登录 (Host CLI)", "Reuse Host OAuth CLI")
+          : account
+            ? account.label
+            : providerUsesHost
+              ? tx("跟随供应商设置（本机默认登录）", "Follow Provider (Host CLI)")
+              : tx("自动轮转 (Auto Pool)", "Auto Pool");
       setToast({
         kind: "status",
-        text: account
-          ? `已热切换至 ${account.label}，不影响其他运行中会话`
-          : "已切换至自动轮转 (Auto Pool)，不影响其他运行中会话",
+        text:
+          account === HOST_LOGIN_ACCOUNT_ID
+            ? tx("已切换为复用本机默认 OAuth 登录，不影响其他运行中会话", "Switched to host default OAuth CLI login without interrupting other sessions")
+            : account
+              ? tx(`已热切换至 ${account.label}，不影响其他运行中会话`, `Hot-switched to ${account.label} without interrupting other sessions`)
+              : providerUsesHost
+                ? tx("已恢复跟随供应商模式（本机默认登录），不影响其他运行中会话", "Following provider mode (Host CLI) without interrupting other sessions")
+                : tx("已切换至自动轮转 (Auto Pool)，不影响其他运行中会话", "Switched to Auto Pool without interrupting other sessions"),
       });
       onSwitched?.(res.account_id, nextLabel);
     } catch (err) {
@@ -576,18 +606,42 @@ export function WorkAccountSwitcher({
             <button
               type="button"
               role="option"
+              aria-selected={isPinnedHost}
+              disabled={busy}
+              onClick={() => void handleSelectAccount(HOST_LOGIN_ACCOUNT_ID)}
+              className={cn(
+                "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                isPinnedHost ? "bg-primary/10 text-primary" : "text-foreground hover:bg-accent",
+              )}
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium">{tx("复用本机默认 OAuth 登录 (Host CLI)", "Reuse Host OAuth CLI")}</span>
+                <span className="block text-[11px] text-muted-foreground">
+                  {tx("直接复用本机已登录 CLI，不走隔离账号池", "Directly reuse host CLI login without pool snapshots")}
+                </span>
+              </span>
+              {isPinnedHost && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+            </button>
+
+            <button
+              type="button"
+              role="option"
               aria-selected={pinnedAccountId === null}
               disabled={busy}
               onClick={() => void handleSelectAccount(null)}
               className={cn(
-                "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                 pinnedAccountId === null ? "bg-primary/10 text-primary" : "text-foreground hover:bg-accent",
               )}
             >
               <span className="min-w-0 flex-1">
-                <span className="block font-medium">自动轮转 (Auto Pool)</span>
+                <span className="block font-medium">
+                  {providerUsesHost ? tx("跟随供应商设置（本机默认登录）", "Follow Provider (Host CLI)") : tx("自动轮转 (Auto Pool)", "Auto Pool")}
+                </span>
                 <span className="block text-[11px] text-muted-foreground">
-                  按配额健康度与优先级自动选择账号
+                  {providerUsesHost
+                    ? tx("当前供应商默认复用宿主机 CLI 登录", "Provider currently defaults to host CLI login")
+                    : tx("按配额健康度与优先级自动选择账号", "Automatically select healthy accounts by quota and priority")}
                 </span>
               </span>
               {pinnedAccountId === null && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}

@@ -16,6 +16,7 @@ _MUTABLE_STATUS = {"type": "string", "enum": ["active", "paused"]}
 _AUTH_SLOT = {"type": "string", "enum": ["default", "legacy", "unified"]}
 _OAUTH_STATE = {"type": "string", "enum": ["pending", "awaiting_auth", "completed", "failed"]}
 _OAUTH_MODE = {"type": "string", "enum": ["browser", "code"]}
+_PROVIDER_AUTH_MODE = {"type": "string", "enum": ["pool", "host"]}
 _NON_EMPTY_STR = {"type": "string", "minLength": 1}
 
 _OAUTH_POLL_RESULT = _object(
@@ -105,7 +106,14 @@ OPERATIONS = (
         "list",
         "List pooled OAuth login accounts with quota windows and cooldowns; operator only.",
         _object({"provider_id": _STR}, [], closed=True),
-        _object({"accounts": _array(POOL_ACCOUNT)}, closed=True),
+        _object(
+            {
+                "accounts": _array(POOL_ACCOUNT),
+                "modes": {"type": "object", "additionalProperties": _PROVIDER_AUTH_MODE},
+            },
+            ["accounts"],
+            closed=True,
+        ),
         risk="read",
         credential_write=False,
         level=ActionLevel.INSIDE,
@@ -270,6 +278,31 @@ OPERATIONS = (
         credential_write=False,
         level=ActionLevel.INSIDE,
     ),
+    _op(
+        "modes",
+        "List per-provider OAuth credential modes ('host' vs 'pool'); operator only.",
+        _object({}, [], closed=True),
+        _object({"modes": {"type": "object", "additionalProperties": _PROVIDER_AUTH_MODE}}, closed=True),
+        risk="read",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
+    _op(
+        "set_mode",
+        "Set a provider's OAuth credential mode ('host' vs 'pool'); operator only.",
+        _object({"provider_id": _NON_EMPTY_STR, "mode": _PROVIDER_AUTH_MODE}, ["provider_id", "mode"], closed=True),
+        _object(
+            {
+                "provider_id": _STR,
+                "mode": _PROVIDER_AUTH_MODE,
+                "modes": {"type": "object", "additionalProperties": _PROVIDER_AUTH_MODE},
+            },
+            closed=True,
+        ),
+        risk="write",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
@@ -283,7 +316,8 @@ async def run(server, operation, arguments, principal, headers):
     try:
         if action == "list":
             accounts = await account_pool.build_account_views(provider_id=arguments.get("provider_id"))
-            return {"accounts": accounts}
+            modes = await account_pool.load_provider_auth_modes()
+            return {"accounts": accounts, "modes": modes}
 
         if action == "import_host":
             row, imported_from = await account_pool.import_host_credential(
@@ -358,7 +392,7 @@ async def run(server, operation, arguments, principal, headers):
             session_key = arguments["session_key"].strip()
             raw_account_id = arguments.get("account_id")
             account_id = raw_account_id.strip() if isinstance(raw_account_id, str) and raw_account_id.strip() else None
-            if account_id is not None:
+            if account_id is not None and account_id != account_pool.HOST_LOGIN_ACCOUNT_ID:
                 row = await db_pool.get_account(account_id)
                 if row is None:
                     raise PublicOpError(ErrorCode.NOT_FOUND, "pool account not found")
@@ -379,15 +413,39 @@ async def run(server, operation, arguments, principal, headers):
             profile_id = arguments["profile_id"].strip()
             raw_account_id = arguments.get("account_id")
             account_id = raw_account_id.strip() if isinstance(raw_account_id, str) and raw_account_id.strip() else None
-            if account_id is not None:
+            if account_id is not None and account_id != account_pool.HOST_LOGIN_ACCOUNT_ID:
                 row = await db_pool.get_account(account_id)
                 if row is None:
                     raise PublicOpError(ErrorCode.NOT_FOUND, "pool account not found")
             bound = await account_pool.bind_profile_account(profile_id, account_id)
+            managers = getattr(server, "_managers", None)
+            if managers is not None and hasattr(managers, "rotate_provider_accounts"):
+                try:
+                    await managers.rotate_provider_accounts("")
+                except Exception:
+                    pass
             return {"profile_id": profile_id, "account_id": bound}
 
         if action == "profile_bindings":
             return {"bindings": await account_pool.load_profile_bindings()}
+
+        if action == "modes":
+            return {"modes": await account_pool.load_provider_auth_modes()}
+
+        if action == "set_mode":
+            provider_id = arguments["provider_id"].strip()
+            mode = await account_pool.set_provider_auth_mode(provider_id, arguments["mode"])
+            managers = getattr(server, "_managers", None)
+            if managers is not None and hasattr(managers, "rotate_provider_accounts"):
+                try:
+                    await managers.rotate_provider_accounts(provider_id)
+                except Exception:
+                    pass
+            return {
+                "provider_id": provider_id,
+                "mode": mode,
+                "modes": await account_pool.load_provider_auth_modes(),
+            }
 
         # clear_cooldown
         account_id = arguments["account_id"]

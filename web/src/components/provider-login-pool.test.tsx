@@ -575,4 +575,56 @@ describe("ProviderLoginPool", () => {
     expect(container.textContent).toContain("ABCD-12345");
     expect(container.querySelector('input[aria-label="粘贴回调链接或授权码"]')).toBeNull();
   });
+
+  it("allows switching OAuth credential mode between host CLI reuse and isolated account pool", async () => {
+    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let currentMode: "host" | "pool" = "pool";
+    mockV1((path, body) => {
+      calls.push({ path, body });
+      if (path === "/api/v1/provider_pool/list") return { accounts: [], modes: { "prov-agy-login": currentMode } };
+      if (path === "/api/v1/provider_pool/set_mode") {
+        currentMode = body.mode === "host" ? "host" : "pool";
+        return {
+          provider_id: "prov-agy-login",
+          mode: currentMode,
+          modes: { "prov-agy-login": currentMode },
+        };
+      }
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <ProviderLoginPool providerId="prov-agy-login" providerName="agy-login" runtimeType="agy" />,
+      );
+    });
+    await flush();
+
+    const hostBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("复用本机默认登录"),
+    );
+    const poolBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("使用登录账号池"),
+    );
+    expect(hostBtn).toBeTruthy();
+    expect(poolBtn).toBeTruthy();
+    expect(poolBtn!.getAttribute("aria-pressed")).toBe("true");
+    expect(hostBtn!.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      hostBtn!.click();
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.path === "/api/v1/provider_pool/set_mode" &&
+          c.body.provider_id === "prov-agy-login" &&
+          c.body.mode === "host",
+      ),
+    ).toBe(true);
+    expect(hostBtn!.getAttribute("aria-pressed")).toBe("true");
+    expect(poolBtn!.getAttribute("aria-pressed")).toBe("false");
+  });
 });

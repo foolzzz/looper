@@ -1,0 +1,815 @@
+"""Regression tests for OAuth pool host auto-resync, transient refresh cooldown,
+Manager profile fallback, and unstarted employee-task coordinator retry/settlement.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from looper.agents import account_pool, agent_settings, fallback_policy, live_workers
+from looper.agents.bus import MessageBus
+from looper.agents.failures import Failure, FailureCause
+from looper.agents.profile_registry import builtin_resolved_profile
+from looper.agents.tiers.manager import ManagerAgent, ProfileUnavailable
+
+
+def _jwt(payload: dict) -> str:
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).decode().rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"{header}.{body}.sig"
+
+
+def _agy_token_json(
+    *,
+    access_token: str,
+    refresh_token: str | None,
+    expiry: datetime,
+    sub: str = "sub-owner",
+    email: str = "operator@example.com",
+    unified: bool = True,
+) -> str:
+    payload = {
+        "auth_method": "consumer",
+        "unified": unified,
+        "id_token": _jwt({
+            "iss": "https://accounts.google.com",
+            "sub": sub,
+            "email": email,
+            "email_verified": True,
+        }),
+        "token": {
+            "access_token": access_token,
+            "refresh_token": refresh_token or "",
+            "token_type": "Bearer",
+            "expiry": expiry.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        },
+    }
+    return json.dumps(payload)
+
+
+def test_should_accept_refreshed_agy_allows_rotated_refresh_token_for_same_subject():
+    now = datetime.now(timezone.utc)
+    current = account_pool.parse_agy_credential(
+        _agy_token_json(
+            access_token="access-old",
+            refresh_token="refresh-1",
+            expiry=now - timedelta(minutes=1),
+            sub="sub-user",
+            email="user@example.com",
+        )
+    )
+    rotated_same_subject = account_pool.parse_agy_credential(
+        _agy_token_json(
+            access_token="access-new",
+            refresh_token="refresh-2",
+            expiry=now + timedelta(hours=1),
+            sub="sub-user",
+            email="user@example.com",
+        )
+    )
+    rotated_diff_subject = account_pool.parse_agy_credential(
+        _agy_token_json(
+            access_token="access-other",
+            refresh_token="refresh-2",
+            expiry=now + timedelta(hours=1),
+            sub="sub-other",
+            email="other@example.com",
+        )
+    )
+    missing_refresh = account_pool.parse_agy_credential(
+        _agy_token_json(
+            access_token="access-new",
+            refresh_token="",
+            expiry=now + timedelta(hours=1),
+            sub="sub-user",
+            email="user@example.com",
+        )
+    )
+
+    assert current.subject_hash == rotated_same_subject.subject_hash
+    assert account_pool._should_accept_refreshed_agy(current, rotated_same_subject) is True
+    assert account_pool._should_accept_refreshed_agy(current, rotated_diff_subject) is False
+    assert account_pool._should_accept_refreshed_agy(current, missing_refresh) is False
+
+    # Without subject_hash on either side, refresh_token rotation stays refused.
+    no_subject_cur = replace(current, subject_hash="")
+    assert account_pool._should_accept_refreshed_agy(no_subject_cur, rotated_same_subject) is False
+
+
+def test_try_resync_provider_from_host_heals_signed_out_agy_and_ignores_unknown_subject(
+    tmp_path: Path, monkeypatch
+):
+    now = datetime.now(timezone.utc)
+    runtime_root = tmp_path / "runtime"
+    home_dir = tmp_path / "home"
+    account_id = "acct_111122223333"
+    relpath = f"agy/{account_id}"
+    vault_dir = runtime_root / ".local" / "accounts" / relpath
+    vault_dir.mkdir(parents=True)
+
+    old_json = _agy_token_json(
+        access_token="access-expired",
+        refresh_token="refresh-1",
+        expiry=now - timedelta(minutes=5),
+        sub="sub-owner",
+        email="owner@example.com",
+    )
+    fresh_json = _agy_token_json(
+        access_token="access-fresh",
+        refresh_token="refresh-2",
+        expiry=now + timedelta(hours=1),
+        sub="sub-owner",
+        email="owner@example.com",
+    )
+    old_parsed = account_pool.parse_agy_credential(old_json)
+    (vault_dir / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(old_json, encoding="utf-8")
+
+    # Stage host credential file under fake operator_home.
+    host_cli = home_dir / ".gemini" / "antigravity-cli"
+    host_cli.mkdir(parents=True)
+    (host_cli / account_pool.AGY_UNIFIED_SESSION_FILE).write_text("", encoding="utf-8")
+    (host_cli / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(fresh_json, encoding="utf-8")
+
+    state = {
+        "row": {
+            "account_id": account_id,
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "owner@example.com",
+            "email_hint": "owner@example.com",
+            "subject_hash": old_parsed.subject_hash,
+            "auth_slot": "unified",
+            "status": "signed_out",
+            "priority": 100,
+            "storage_relpath": relpath,
+            "last_error": "authentication required",
+        },
+        "cooldown_cleared": False,
+    }
+
+    async def fake_list_accounts(provider_id=None):
+        return [dict(state["row"])] if provider_id in (None, "prov-agy-login") else []
+
+    async def fake_update_account(aid, **kwargs):
+        assert aid == account_id
+        state["row"].update({k: v for k, v in kwargs.items() if v is not None})
+        return dict(state["row"])
+
+    async def fake_get_cooldown(aid, group):
+        return {"account_id": aid, "quota_group": group, "reason": "auth_refresh_retry", "backoff_step": 1}
+
+    async def fake_clear_cooldowns(aid, group=None):
+        state["cooldown_cleared"] = True
+        return 1
+
+    monkeypatch.setattr(account_pool.instructions, "runtime_root", lambda: runtime_root)
+    monkeypatch.setattr(account_pool.Path, "home", classmethod(lambda cls: home_dir))
+    monkeypatch.setattr(account_pool.db_pool, "list_accounts", fake_list_accounts)
+    monkeypatch.setattr(account_pool.db_pool, "update_account", fake_update_account)
+    monkeypatch.setattr(account_pool.db_pool, "get_cooldown", fake_get_cooldown)
+    monkeypatch.setattr(account_pool.db_pool, "clear_cooldowns", fake_clear_cooldowns)
+    account_pool.reset_host_resync_state()
+
+    async def scenario():
+        # 1. Host holds a different subject -> never overwrites or enrolls.
+        stranger_json = _agy_token_json(
+            access_token="access-stranger",
+            refresh_token="refresh-stranger",
+            expiry=now + timedelta(hours=1),
+            sub="sub-stranger",
+            email="stranger@example.com",
+        )
+        (host_cli / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(stranger_json, encoding="utf-8")
+        assert (
+            await account_pool.try_resync_provider_from_host(
+                "prov-agy-login", "agy", force=True, runtime_root=runtime_root, operator_home=home_dir, now=now
+            )
+            is None
+        )
+        assert state["row"]["status"] == "signed_out"
+
+        # 2. Host holds fresh token for matching subject -> pool_launch_problem auto-heals!
+        (host_cli / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(fresh_json, encoding="utf-8")
+        account_pool.reset_host_resync_state()
+        problem = await account_pool.pool_launch_problem("prov-agy-login")
+        assert problem is None
+        assert state["row"]["status"] == "active"
+        assert state["row"]["last_error"] == ""
+        assert state["cooldown_cleared"] is True
+        vault_now = (vault_dir / account_pool.AGY_UNIFIED_TOKEN_FILE).read_text(encoding="utf-8")
+        assert "access-fresh" in vault_now
+
+    asyncio.run(scenario())
+
+
+def test_handle_account_failure_login_transient_cooldown_and_host_resync(tmp_path: Path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    runtime_root = tmp_path / "runtime"
+    home_dir = tmp_path / "home"
+    account_id = "acct_aaaabbbbcccc"
+    relpath = f"agy/{account_id}"
+    vault_dir = runtime_root / ".local" / "accounts" / relpath
+    vault_dir.mkdir(parents=True)
+
+    expired_json = _agy_token_json(
+        access_token="access-expired",
+        refresh_token="refresh-ok",
+        expiry=now - timedelta(minutes=2),
+        sub="sub-owner",
+        email="owner@example.com",
+    )
+    expired_parsed = account_pool.parse_agy_credential(expired_json)
+    (vault_dir / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(expired_json, encoding="utf-8")
+
+    state: dict[str, object] = {
+        "row": {
+            "account_id": account_id,
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "owner@example.com",
+            "email_hint": "owner@example.com",
+            "subject_hash": expired_parsed.subject_hash,
+            "auth_slot": "unified",
+            "status": "active",
+            "priority": 100,
+            "storage_relpath": relpath,
+            "last_error": "",
+        },
+        "cooldown": None,
+    }
+
+    async def fake_list_accounts(provider_id=None):
+        return [dict(state["row"])]  # type: ignore[arg-type]
+
+    async def fake_get_account(aid):
+        return dict(state["row"]) if aid == account_id else None  # type: ignore[arg-type]
+
+    async def fake_update_account(aid, **kwargs):
+        row = state["row"]
+        assert isinstance(row, dict)
+        row.update({k: v for k, v in kwargs.items() if v is not None})
+        return dict(row)
+
+    async def fake_mark_status(aid, status, *, last_error=""):
+        return await fake_update_account(aid, status=status, last_error=last_error)
+
+    async def fake_get_cooldown(aid, group):
+        cd = state["cooldown"]
+        return dict(cd) if isinstance(cd, dict) and cd["quota_group"] == group else None
+
+    async def fake_list_cooldowns(provider_id=None, account_id=None):
+        cd = state["cooldown"]
+        return [dict(cd)] if isinstance(cd, dict) else []
+
+    async def fake_upsert_cooldown(aid, group, **kwargs):
+        state["cooldown"] = {"account_id": aid, "quota_group": group, **kwargs}
+        return dict(state["cooldown"])  # type: ignore[arg-type]
+
+    async def fake_clear_cooldowns(aid, group=None):
+        state["cooldown"] = None
+        return 1
+
+    monkeypatch.setattr(account_pool.instructions, "runtime_root", lambda: runtime_root)
+    monkeypatch.setattr(account_pool.Path, "home", classmethod(lambda cls: home_dir))
+    monkeypatch.setattr(account_pool.db_pool, "list_accounts", fake_list_accounts)
+    monkeypatch.setattr(account_pool.db_pool, "get_account", fake_get_account)
+    monkeypatch.setattr(account_pool.db_pool, "update_account", fake_update_account)
+    monkeypatch.setattr(account_pool.db_pool, "mark_account_status", fake_mark_status)
+    monkeypatch.setattr(account_pool.db_pool, "get_cooldown", fake_get_cooldown)
+    monkeypatch.setattr(account_pool.db_pool, "list_cooldowns", fake_list_cooldowns)
+    monkeypatch.setattr(account_pool.db_pool, "upsert_cooldown", fake_upsert_cooldown)
+    monkeypatch.setattr(account_pool.db_pool, "clear_cooldowns", fake_clear_cooldowns)
+    monkeypatch.setattr(account_pool.db_pool, "list_windows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(account_pool, "hydrate_bindings", AsyncMock())
+    monkeypatch.setattr(account_pool, "_read_macos_keychain_password", lambda *a, **kw: None)
+    account_pool.reset_host_resync_state()
+
+    selection = account_pool.PoolAccountSelection(
+        account_id=account_id,
+        provider_id="prov-agy-login",
+        runtime_type="agy",
+        label="owner@example.com",
+        auth_slot="unified",
+        storage_relpath=relpath,
+        quota_group="gemini",
+    )
+
+    async def scenario():
+        # 1. Transient expired-token refresh failures use temporary cooldown for first 3 attempts.
+        t = now
+        for step in (1, 2, 3):
+            await account_pool.handle_account_failure_and_next(
+                selection,
+                Failure(FailureCause.LOGIN),
+                runtime_root=runtime_root,
+                now=t,
+            )
+            assert state["row"]["status"] == "active"  # type: ignore[index]
+            assert state["cooldown"]["reason"] == "auth_refresh_retry"  # type: ignore[index]
+            assert state["cooldown"]["backoff_step"] == step  # type: ignore[index]
+            t = state["cooldown"]["cooldown_until"] + timedelta(seconds=1)  # type: ignore[index]
+
+        # 2. 4th consecutive failure marks signed_out.
+        await account_pool.handle_account_failure_and_next(
+            selection,
+            Failure(FailureCause.LOGIN),
+            runtime_root=runtime_root,
+            now=t,
+        )
+        assert state["row"]["status"] == "signed_out"  # type: ignore[index]
+
+        # 3. If host now holds a fresh token, handle_account_failure_and_next resyncs immediately and returns selection.
+        host_cli = home_dir / ".gemini" / "antigravity-cli"
+        host_cli.mkdir(parents=True, exist_ok=True)
+        (host_cli / account_pool.AGY_UNIFIED_SESSION_FILE).write_text("", encoding="utf-8")
+        fresh_json = _agy_token_json(
+            access_token="access-resynced",
+            refresh_token="refresh-rotated",
+            expiry=t + timedelta(hours=1),
+            sub="sub-owner",
+            email="owner@example.com",
+        )
+        (host_cli / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(fresh_json, encoding="utf-8")
+        res = await account_pool.handle_account_failure_and_next(
+            selection,
+            Failure(FailureCause.LOGIN),
+            exclude=(account_id,),
+            runtime_root=runtime_root,
+            now=t,
+        )
+        assert res is not None
+        assert res.account_id == account_id
+        assert res.selection_source == "host_resync"
+        assert state["row"]["status"] == "active"  # type: ignore[index]
+
+        # 4. Unexpired rejected token (no newer host token) immediately marks signed_out on first LOGIN error.
+        state["cooldown"] = None
+        await account_pool.handle_account_failure_and_next(
+            selection,
+            Failure(FailureCause.LOGIN),
+            runtime_root=runtime_root,
+            now=t,
+        )
+        assert state["row"]["status"] == "signed_out"  # type: ignore[index]
+
+    asyncio.run(scenario())
+
+
+def test_manager_profile_fallback_walks_chain_and_respects_refuse(monkeypatch):
+    base = builtin_resolved_profile()
+    primary_profile = replace(
+        base,
+        id="agent-primary",
+        name="primary",
+        fallback_profile_id="agent-backup",
+    )
+    backup_profile = replace(
+        base,
+        id="agent-backup",
+        name="backup",
+        fallback_profile_id=None,
+    )
+    primary_no_fb = replace(base, id="agent-solo", name="solo", fallback_profile_id=None)
+
+    primary_settings = agent_settings.AgentSettings(
+        profile=primary_profile,
+        profile_error="all 1 pooled login account(s) for provider 'prov-agy-login' are paused or signed out",
+    )
+    backup_settings = agent_settings.AgentSettings(profile=backup_profile, profile_error=None)
+    solo_settings = agent_settings.AgentSettings(
+        profile=primary_no_fb,
+        profile_error="all 1 pooled login account(s) for provider 'prov-agy-login' are paused or signed out",
+    )
+
+    mgr = object.__new__(ManagerAgent)
+    mgr._log = "manager-test"
+
+    async def scenario():
+        # 1. No fallback configured -> returns None (preserves original ProfileUnavailable behavior).
+        assert await mgr._resolve_manager_profile_fallback(solo_settings) is None
+
+        # 2. Fallback configured and healthy -> returns backup AgentSettings.
+        monkeypatch.setattr(
+            agent_settings,
+            "fallback_settings",
+            AsyncMock(return_value=backup_settings),
+        )
+        resolved = await mgr._resolve_manager_profile_fallback(primary_settings)
+        assert resolved is backup_settings
+
+        # 3. Cross-runtime fallback refused -> raises ProfileUnavailable with refusal message.
+        monkeypatch.setattr(
+            agent_settings,
+            "fallback_settings",
+            AsyncMock(
+                side_effect=fallback_policy.CrossRuntimeFallbackRefused(
+                    {"name": "primary", "runtime": "agy", "provider": "agy-login"},
+                    {"name": "backup", "runtime": "dsh", "provider": "ark"},
+                )
+            ),
+        )
+        with pytest.raises(ProfileUnavailable, match="cross_runtime_fallback_refused"):
+            await mgr._resolve_manager_profile_fallback(primary_settings)
+
+    asyncio.run(scenario())
+
+
+def test_unstarted_employee_task_retries_with_full_requirement_then_fails_cleanly(
+    tmp_path: Path, monkeypatch
+):
+    from looper.db import activity as db_activity, live_workers as db_lw, tasks as db_tasks
+
+    bus = MessageBus(tmp_path)
+    published = []
+    orig_publish = bus.publish
+
+    async def capture_publish(envelope):
+        published.append(envelope)
+        return await orig_publish(envelope)
+
+    bus.publish = capture_publish  # type: ignore[method-assign]
+
+    coord = live_workers.LiveWorkerPool(bus=bus)
+    coord.unstarted_retry_delays = (0.02, 0.02)
+
+    task_row = {
+        "id": "task-unstarted-1",
+        "project_id": "proj-1",
+        "manager_id": "manager-bot",
+        "title": "Incident triage",
+        "name": "Incident triage",
+        "requirement": "Investigate alert ep-123456 and dispatch lanes.",
+        "work_dir": "/tmp/work",
+        "status": "executing",
+        "coordinator_mode": "employee",
+        "coordinator_session_key": "task:web:task-unstarted-1",
+    }
+    dispatches_state: list[dict] = []
+    finished_calls: list[dict] = []
+
+    async def fake_get_task(tid):
+        return dict(task_row) if tid == task_row["id"] else None
+
+    async def fake_list_dispatches(task_id=None, **kwargs):
+        return list(dispatches_state)
+
+    async def fake_finish_task(**kwargs):
+        finished_calls.append(kwargs)
+        task_row["status"] = kwargs["status"]
+        return {"ok": True}
+
+    monkeypatch.setattr(db_tasks, "get_task", fake_get_task)
+    monkeypatch.setattr(db_lw, "list_dispatches", fake_list_dispatches)
+    monkeypatch.setattr(db_activity, "insert_activity", AsyncMock(return_value=1))
+    monkeypatch.setattr(coord, "finish_task", fake_finish_task)
+
+    async def scenario():
+        # Attempt 1 -> schedules retry 1/2 and publishes full requirement on wake.
+        res1 = await coord.handle_unstarted_coordinator_failure(
+            task_row["id"], error="all 1 pooled login account(s) are signed out"
+        )
+        assert res1 == "retry_scheduled"
+        await asyncio.sleep(0.08)
+        assert len(published) == 1
+        env1 = published[0]
+        assert env1.metadata["live_worker_wake"]["reason"] == "task_start_retry"
+        assert "Investigate alert ep-123456 and dispatch lanes." in env1.payload["text"]
+
+        # Attempt 2 -> schedules retry 2/2.
+        res2 = await coord.handle_unstarted_coordinator_failure(
+            task_row["id"], error="still unavailable"
+        )
+        assert res2 == "retry_scheduled"
+        await asyncio.sleep(0.08)
+        assert len(published) == 2
+
+        # Attempt 3 -> retries exhausted, settles task as failed.
+        res3 = await coord.handle_unstarted_coordinator_failure(
+            task_row["id"], error="still unavailable"
+        )
+        assert res3 == "failed"
+        assert len(finished_calls) == 1
+        assert finished_calls[0]["status"] == "failed"
+        assert "Coordinator failed to start after 3 attempts" in finished_calls[0]["summary"]
+
+        # If a worker dispatch already exists, never retries or fails.
+        task_row["status"] = "executing"
+        dispatches_state.append({"id": "lw-1", "state": "working"})
+        res_has = await coord.handle_unstarted_coordinator_failure(task_row["id"], error="err")
+        assert res_has == "has_dispatches"
+
+        await coord.stop_all()
+
+    asyncio.run(scenario())
+
+
+def test_wake_left_running_employee_tasks_sends_full_requirement_when_unstarted(
+    tmp_path: Path, monkeypatch
+):
+    from looper.agents import serve
+    from looper.db import live_workers as db_lw, tasks as db_tasks
+
+    bus = MessageBus(tmp_path)
+    published = []
+    orig_publish = bus.publish
+
+    async def capture_publish(envelope):
+        published.append(envelope)
+        return await orig_publish(envelope)
+
+    bus.publish = capture_publish  # type: ignore[method-assign]
+    coord = live_workers.LiveWorkerPool(bus=bus)
+    wake_calls: list[tuple[str, str]] = []
+
+    async def fake_wake(task_id, *, reason="room", summary=""):
+        wake_calls.append((task_id, reason))
+        return True
+
+    monkeypatch.setattr(coord, "wake_coordinator", fake_wake)
+
+    tasks_by_id = {
+        "task-zero": {
+            "id": "task-zero",
+            "manager_id": "manager-bot",
+            "title": "Unstarted task",
+            "requirement": "Full requirement text for restart recovery.",
+            "work_dir": "/tmp/work",
+            "status": "executing",
+            "coordinator_mode": "employee",
+            "coordinator_session_key": "task:web:task-zero",
+        },
+        "task-started": {
+            "id": "task-started",
+            "manager_id": "manager-bot",
+            "title": "Started task",
+            "requirement": "Already had workers.",
+            "work_dir": "/tmp/work",
+            "status": "executing",
+            "coordinator_mode": "employee",
+            "coordinator_session_key": "task:web:task-started",
+        },
+    }
+
+    async def fake_list_dispatches(task_id=None, **kwargs):
+        return [] if task_id == "task-zero" else [{"id": "lw-existing", "state": "released"}]
+
+    async def fake_get_task(task_id):
+        return tasks_by_id.get(task_id)
+
+    monkeypatch.setattr(db_lw, "list_dispatches", fake_list_dispatches)
+    monkeypatch.setattr(db_tasks, "get_task", fake_get_task)
+
+    async def scenario():
+        await serve.wake_left_running_employee_tasks(coord, ["task-zero", "task-started"])
+        assert len(published) == 1
+        assert published[0].metadata["live_worker_wake"]["reason"] == "server_restart"
+        assert "Full requirement text for restart recovery." in published[0].payload["text"]
+        assert wake_calls == [("task-started", "server_restart")]
+
+    asyncio.run(scenario())
+
+
+def test_provider_auth_mode_host_vs_pool_precedence_and_agent_settings(monkeypatch):
+    from looper.agents.profile_registry import (
+        ApiProtocol,
+        AuthKind,
+        Launcher,
+        ModelSpec,
+        ProviderSpec,
+        ResolvedModel,
+        RuntimeSpec,
+    )
+
+    account_pool.reset_locks()
+    stored: dict[str, str | None] = {}
+
+    async def fake_get_settings(keys, pool=None):
+        return {k: stored[k] for k in keys if k in stored and stored[k] is not None}
+
+    async def fake_put_settings(values, pool=None):
+        stored.update(values)
+
+    async def fake_resolve_oauth(pid):
+        assert pid == "prov-agy-login"
+        return ({"id": pid, "auth": "oauth", "oauth_runtime_type": "agy"}, "agy")
+
+    monkeypatch.setattr(account_pool.db_system_settings, "get_settings", fake_get_settings)
+    monkeypatch.setattr(account_pool.db_system_settings, "put_settings", fake_put_settings)
+    monkeypatch.setattr(account_pool, "_resolve_oauth_provider", fake_resolve_oauth)
+    monkeypatch.setattr(account_pool, "has_pooled_accounts", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        account_pool,
+        "pool_launch_problem",
+        AsyncMock(return_value="all 1 pooled login account(s) are signed out"),
+    )
+
+    provider = ProviderSpec(
+        id="prov-agy-login",
+        name="agy-login",
+        vendor_type="agy-login",
+        auth=AuthKind.OAUTH,
+        oauth_runtime_type="agy",
+        enabled=True,
+    )
+    runtime = RuntimeSpec(
+        id="rt-agy",
+        name="agy",
+        type="agy",
+        executable="/usr/local/bin/agy",
+        capabilities=builtin_resolved_profile().runtime.capabilities,
+        launcher=Launcher.NATIVE,
+    )
+    model = ModelSpec(
+        id="model-1",
+        provider_id="prov-agy-login",
+        name="gemini-4-hydrogen-medium",
+        protocol=ApiProtocol.OPENAI_RESPONSES,
+    )
+    base = builtin_resolved_profile()
+    endpoint = replace(
+        base.resolved_model.endpoint,
+        provider_id="prov-agy-login",
+        protocol=ApiProtocol.OPENAI_RESPONSES,
+    )
+    resolved_profile = replace(
+        base,
+        id="agent-agy",
+        name="agy/test",
+        runtime=runtime,
+        model_id="model-1",
+        resolved_model=ResolvedModel(model=model, provider=provider, endpoint=endpoint),
+        agent_teams=False,
+        fallback_profile_id=None,
+    )
+    monkeypatch.setattr(agent_settings, "profile_problem", lambda *a, **kw: None)
+    monkeypatch.setattr(agent_settings, "_login_problem", AsyncMock(return_value=None))
+    monkeypatch.setattr(account_pool, "unpooled_new_session_problem", AsyncMock(return_value=None))
+    monkeypatch.setattr(agent_settings, "_profile_cost_source", lambda *a, **kw: agent_settings.CostSource.RUNTIME)
+
+    async def scenario():
+        # Default unset mode = pool -> blocked when pooled account is signed out.
+        assert await account_pool.should_use_host_oauth_login("prov-agy-login", "agy") is False
+        checked_pool = await agent_settings._check_profile_settings(
+            agent_settings.AgentSettings(profile=resolved_profile),
+            agent_settings.AgentType.MANAGER,
+        )
+        assert checked_pool.profile_error is not None and "signed out" in checked_pool.profile_error
+
+        # Switch provider to host mode -> bypasses pool_launch_problem and uses host CLI login!
+        assert await account_pool.set_provider_auth_mode("prov-agy-login", "host") == "host"
+        assert await account_pool.should_use_host_oauth_login("prov-agy-login", "agy") is True
+        checked_host = await agent_settings._check_profile_settings(
+            agent_settings.AgentSettings(profile=resolved_profile),
+            agent_settings.AgentType.MANAGER,
+        )
+        assert checked_host.profile_error is None
+        assert checked_host.pool_account is None
+
+        # Explicit session pin to a pooled account overrides provider host mode.
+        await account_pool.pin_session_account("manager:op-1", "acct_111122223333")
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", session_key="manager:op-1", profile_id="agent-agy"
+            )
+            is False
+        )
+        # Switch provider back to pool, but pin session to __host__ -> uses host login!
+        await account_pool.set_provider_auth_mode("prov-agy-login", "pool")
+        await account_pool.pin_session_account("manager:op-1", account_pool.HOST_LOGIN_ACCOUNT_ID)
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", session_key="manager:op-1", profile_id="agent-agy"
+            )
+            is True
+        )
+        # Profile binding to __host__ also forces host login.
+        await account_pool.bind_profile_account("agent-agy", account_pool.HOST_LOGIN_ACCOUNT_ID)
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", profile_id="agent-agy"
+            )
+            is True
+        )
+        account_pool.reset_locks()
+
+    asyncio.run(scenario())
+
+
+def test_agy_link_system_oauth_token_links_unified_artifacts_and_cleans_stale_copies(
+    tmp_path: Path, monkeypatch
+):
+    from looper.agents.runtimes import agy
+
+    fake_home = tmp_path / "home"
+    sys_gemini = fake_home / ".gemini"
+    sys_cli = sys_gemini / "antigravity-cli"
+    sys_cli.mkdir(parents=True)
+    unified_marker = sys_gemini / "antigravity-unified-session"
+    unified_marker.write_text("", encoding="utf-8")
+    install_id = sys_cli / "installation_id"
+    install_id.write_text("inst-abc\n", encoding="utf-8")
+    unified_token = sys_cli / "antigravity-oauth-token-unified"
+    unified_token.write_text('{"token":{"access_token":"host-unified"}}\n', encoding="utf-8")
+
+    monkeypatch.setattr(agy.child_env, "inherited", lambda: {"HOME": str(fake_home)})
+
+    private_home = tmp_path / "private-gemini"
+    (private_home / "antigravity-cli").mkdir(parents=True)
+    # Plant a stale regular copy of legacy token (not present on host -> must be removed!).
+    stale_legacy = private_home / "antigravity-cli" / "antigravity-oauth-token"
+    stale_legacy.write_text('{"access_token":"stale-copy"}\n', encoding="utf-8")
+
+    agy._link_system_oauth_token(private_home)
+
+    assert (private_home / "antigravity-unified-session").is_symlink()
+    assert (private_home / "antigravity-unified-session").resolve() == unified_marker.resolve()
+    assert (private_home / "antigravity-cli" / "installation_id").is_symlink()
+    assert (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").is_symlink()
+    assert (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").resolve() == unified_token.resolve()
+    assert not stale_legacy.exists() and not stale_legacy.is_symlink()
+
+    # Now simulate macOS Keychain mode (host removes file token while keeping unified marker + installation_id).
+    unified_token.unlink()
+    agy._link_system_oauth_token(private_home)
+    assert not (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").is_symlink()
+    assert not (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").exists()
+    assert (private_home / "antigravity-unified-session").is_symlink()
+    assert (private_home / "antigravity-cli" / "installation_id").is_symlink()
+
+
+def test_provider_pool_v1_modes_and_host_sentinel(monkeypatch):
+    from looper.agents.v1_domains import provider_pool as api_pool
+
+    account_pool.reset_locks()
+    stored: dict[str, str | None] = {}
+
+    async def fake_get_settings(keys, pool=None):
+        return {k: stored[k] for k in keys if k in stored and stored[k] is not None}
+
+    async def fake_put_settings(values, pool=None):
+        stored.update(values)
+
+    async def fake_resolve_oauth(pid):
+        return ({"id": pid, "auth": "oauth", "oauth_runtime_type": "agy"}, "agy")
+
+    monkeypatch.setattr(account_pool.db_system_settings, "get_settings", fake_get_settings)
+    monkeypatch.setattr(account_pool.db_system_settings, "put_settings", fake_put_settings)
+    monkeypatch.setattr(account_pool, "_resolve_oauth_provider", fake_resolve_oauth)
+
+    rotated: list[str] = []
+
+    class FakeManagers:
+        async def rotate_provider_accounts(self, pid: str):
+            rotated.append(pid)
+            return []
+
+        async def rotate_session_account(self, skey: str):
+            rotated.append(skey)
+            return []
+
+    server = type("FakeServer", (), {"_managers": FakeManagers(), "_runtime_root": None})()
+    ops_by_id = {op.operation_id: op for op in api_pool.OPERATIONS}
+
+    async def scenario():
+        res_set = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.set_mode"],
+            {"provider_id": "prov-agy-login", "mode": "host"},
+            None,
+            {},
+        )
+        assert res_set == {"provider_id": "prov-agy-login", "mode": "host", "modes": {"prov-agy-login": "host"}}
+        assert "prov-agy-login" in rotated
+
+        res_modes = await api_pool.run(server, ops_by_id["provider_pool.modes"], {}, None, {})
+        assert res_modes == {"modes": {"prov-agy-login": "host"}}
+
+        # __host__ sentinel is accepted by pin_session_account & bind_profile_account without DB lookup.
+        res_pin = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.pin_session_account"],
+            {"session_key": "manager:main", "account_id": "__host__"},
+            None,
+            {},
+        )
+        assert res_pin == {"session_key": "manager:main", "account_id": "__host__"}
+
+        res_bind = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.bind_profile_account"],
+            {"profile_id": "agent-agy", "account_id": "__host__"},
+            None,
+            {},
+        )
+        assert res_bind == {"profile_id": "agent-agy", "account_id": "__host__"}
+        account_pool.reset_locks()
+
+    asyncio.run(scenario())

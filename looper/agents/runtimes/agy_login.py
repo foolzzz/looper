@@ -52,6 +52,11 @@ def note_run_succeeded() -> None:
     _status = LoginStatus(LoginState.LOGGED_IN, "signed in")
 
 
+def reset_observed_status() -> None:
+    global _status
+    _status = None
+
+
 async def login_view(executable: str | None = None) -> dict[str, str | bool]:
     """Server-side view of the most recent definitive outcome for the shared Agy login."""
     from .agy import DEFAULT_EXECUTABLE

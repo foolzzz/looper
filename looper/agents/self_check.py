@@ -367,8 +367,10 @@ async def _pooled_oauth_coverage(runtime_type: str, *, pool: Any = None) -> tupl
     the host machine's single-account login file.
     """
     from ..db.connection import get_pool
+    from . import account_pool
 
     try:
+        await account_pool.hydrate_bindings()
         conn = pool or get_pool()
         rows = await conn.fetch(
             """
@@ -392,7 +394,12 @@ async def _pooled_oauth_coverage(runtime_type: str, *, pool: Any = None) -> tupl
             """,
             provider_ids,
         )
-        by_provider = {r["provider_id"]: int(r["cnt"]) for r in counts}
+        by_provider = {
+            r["provider_id"]: (
+                0 if account_pool.get_provider_auth_mode(r["provider_id"]) == "host" else int(r["cnt"])
+            )
+            for r in counts
+        }
         if all(by_provider.get(pid, 0) > 0 for pid in provider_ids):
             return True, sum(by_provider.values())
         return False, sum(by_provider.values())

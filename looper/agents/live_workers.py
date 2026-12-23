@@ -1072,6 +1072,10 @@ class LiveWorkerPool:
         self._operator_wake_timers: dict[str, asyncio.TimerHandle] = {}
         self._operator_wake_notes: dict[str, list[str]] = {}
         self._operator_wake_reasons: dict[str, str] = {}
+        self._unstarted_retry_timers: dict[str, asyncio.TimerHandle] = {}
+        self._unstarted_retry_attempts: dict[str, int] = {}
+        self._unstarted_retry_tasks: set[asyncio.Task[None]] = set()
+        self.unstarted_retry_delays: tuple[float, ...] = (15.0, 45.0, 120.0)
         self._scheduled_reviews: set[tuple[str, int]] = set()  # (dispatch_id, turn_count) dedup
         self._message_seq: int = 0
         self._reaper_task: asyncio.Task[None] | None = None
@@ -1106,12 +1110,16 @@ class LiveWorkerPool:
             return False
 
     def cancel_pending_wakes(self, task_id: str) -> None:
-        """Cancel any scheduled debounced coordinator wake for ``task_id``."""
+        """Cancel any scheduled debounced coordinator wake or startup retry for ``task_id``."""
         timer = self._operator_wake_timers.pop(task_id, None)
         if timer is not None:
             timer.cancel()
         self._operator_wake_notes.pop(task_id, None)
         self._operator_wake_reasons.pop(task_id, None)
+        retry_timer = self._unstarted_retry_timers.pop(task_id, None)
+        if retry_timer is not None:
+            retry_timer.cancel()
+        self._unstarted_retry_attempts.pop(task_id, None)
 
     def active_worker_runs(self) -> list[dict[str, Any]]:
         """Snapshot currently active task live workers for dashboard overview projections."""
@@ -1629,6 +1637,16 @@ class LiveWorkerPool:
         self._operator_wake_timers.clear()
         self._operator_wake_notes.clear()
         self._operator_wake_reasons.clear()
+        for timer in list(self._unstarted_retry_timers.values()):
+            timer.cancel()
+        self._unstarted_retry_timers.clear()
+        self._unstarted_retry_attempts.clear()
+        for t in list(self._unstarted_retry_tasks):
+            if not t.done():
+                t.cancel()
+        if self._unstarted_retry_tasks:
+            await asyncio.gather(*list(self._unstarted_retry_tasks), return_exceptions=True)
+        self._unstarted_retry_tasks.clear()
         for tasks in list(self._review_tasks.values()):
             for t in list(tasks):
                 if not t.done():
@@ -1741,6 +1759,7 @@ class LiveWorkerPool:
         return await db_live_workers.recover_orphaned_on_startup()
 
     async def on_task_ended(self, task_id: str, *, include_keep_open: bool = False) -> None:
+        self.cancel_pending_wakes(task_id)
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
         seen_ids: set[str] = set()
         for row in dispatches:
@@ -5382,6 +5401,127 @@ class LiveWorkerPool:
         )
         await self._bus.publish(envelope)
         return True
+
+    async def handle_unstarted_coordinator_failure(self, task_id: str, *, error: str) -> str:
+        """Retry an employee-mode task whose initial coordinator wake failed before dispatching any worker.
+
+        Schedules bounded exponential-backoff retries carrying the full task requirement via
+        ``projects._wake_employee_coordinator(..., reason="task_start_retry")``. If every retry still
+        fails with zero worker dispatches, settles the task as ``failed`` so it never hangs in
+        ``executing`` forever.
+        """
+        task = await db_tasks.get_task(task_id)
+        if (
+            task is None
+            or task.get("coordinator_mode") != "employee"
+            or task.get("status") not in ("pending", "executing")
+        ):
+            return "ignored"
+        dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+        if dispatches:
+            self._unstarted_retry_attempts.pop(task_id, None)
+            return "has_dispatches"
+
+        clean_error = (error or "Coordinator failed to start.").strip()
+        delays = tuple(self.unstarted_retry_delays)
+        attempt = self._unstarted_retry_attempts.get(task_id, 0)
+        if attempt < len(delays) and self._bus is not None:
+            delay = max(0.01, float(delays[attempt]))
+            next_attempt = attempt + 1
+            self._unstarted_retry_attempts[task_id] = next_attempt
+            existing_timer = self._unstarted_retry_timers.pop(task_id, None)
+            if existing_timer is not None:
+                existing_timer.cancel()
+            from ..db import activity as db_activity
+
+            await self._record_task_activity(
+                task_id,
+                worker="coordinator",
+                kind="phase",
+                category=db_activity.ActivityCategory.PROGRESS,
+                summary=(
+                    f"Coordinator startup failed ({clean_error[:200]}); "
+                    f"scheduling automatic retry {next_attempt}/{len(delays)} in {delay:.0f}s"
+                )[:500],
+            )
+
+            def _fire() -> None:
+                self._unstarted_retry_timers.pop(task_id, None)
+                try:
+                    t = asyncio.create_task(
+                        self._fire_unstarted_coordinator_retry(
+                            task_id,
+                            attempt=next_attempt,
+                            total_retries=len(delays),
+                            last_error=clean_error,
+                        ),
+                        name=f"live-coord-start-retry:{task_id}:{next_attempt}",
+                    )
+                    self._unstarted_retry_tasks.add(t)
+                    t.add_done_callback(self._unstarted_retry_tasks.discard)
+                except RuntimeError:
+                    pass
+
+            try:
+                loop = asyncio.get_running_loop()
+                self._unstarted_retry_timers[task_id] = loop.call_later(delay, _fire)
+                return "retry_scheduled"
+            except RuntimeError:
+                pass
+
+        self._unstarted_retry_attempts.pop(task_id, None)
+        existing_timer = self._unstarted_retry_timers.pop(task_id, None)
+        if existing_timer is not None:
+            existing_timer.cancel()
+        await self.finish_task(
+            task_id=task_id,
+            status="failed",
+            summary=f"Coordinator failed to start after {len(delays) + 1} attempts: {clean_error[:900]}",
+            skip_pending_review=True,
+            override_consensus=True,
+        )
+        return "failed"
+
+    async def _fire_unstarted_coordinator_retry(
+        self,
+        task_id: str,
+        *,
+        attempt: int,
+        total_retries: int,
+        last_error: str,
+    ) -> None:
+        if self._bus is None:
+            return
+        try:
+            task = await db_tasks.get_task(task_id)
+            if (
+                task is None
+                or task.get("coordinator_mode") != "employee"
+                or task.get("status") not in ("pending", "executing")
+            ):
+                self._unstarted_retry_attempts.pop(task_id, None)
+                return
+            dispatches = await db_live_workers.list_dispatches(task_id=task_id)
+            if dispatches:
+                self._unstarted_retry_attempts.pop(task_id, None)
+                return
+            from . import projects as projects_mod
+
+            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
+            await projects_mod._wake_employee_coordinator(
+                self._bus,
+                task,
+                coord_key=coord_key,
+                reason="task_start_retry",
+                note=(
+                    f"Automatic startup retry {attempt}/{total_retries} after previous coordinator "
+                    f"startup error: {last_error[:300]}"
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("live_workers: unstarted coordinator retry failed for task %s", task_id, exc_info=True)
 
     # --- Direct Workbench Worker Chat (live_worker & specialist targets) ---
 
