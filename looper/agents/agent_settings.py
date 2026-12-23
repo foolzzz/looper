@@ -1034,7 +1034,13 @@ async def _check_profile_settings(
 
         provider = settings.profile.provider
         runtime_type = settings.profile.runtime.type
-        if runtime_type in account_pool.SUPPORTED_RUNTIMES and await account_pool.has_pooled_accounts(provider.id):
+        use_host_login = await account_pool.should_use_host_oauth_login(
+            provider.id,
+            runtime_type,
+            session_key=session_key,
+            profile_id=settings.profile.id,
+        )
+        if runtime_type in account_pool.SUPPORTED_RUNTIMES and not use_host_login:
             problem = await account_pool.pool_launch_problem(provider.id)
             if problem is None and settings.pool_account is None:
                 selected = await account_pool.select_account_for_launch(
@@ -1058,6 +1064,8 @@ async def _check_profile_settings(
                     )
                     problem = f"Agent Profile {settings.profile.name!r} cannot run: {exhausted}"
         else:
+            if settings.pool_account is not None:
+                settings = replace(settings, pool_account=None)
             problem = await _login_problem(settings.profile, wait=wait)
             if problem is None and new_session and settings.profile.provider.auth is AuthKind.OAUTH:
                 high_util = await account_pool.unpooled_new_session_problem(

@@ -84,6 +84,9 @@ _HEX_RE = re.compile(r"^(?:[0-9a-f]{2})+$", re.IGNORECASE)
 
 PROFILE_BINDINGS_SETTING_KEY = "provider_pool.profile_bindings"
 SESSION_PINS_SETTING_KEY = "provider_pool.session_pins"
+AUTH_MODES_SETTING_KEY = "provider_pool.auth_modes"
+VALID_PROVIDER_AUTH_MODES = frozenset({"pool", "host"})
+HOST_LOGIN_ACCOUNT_ID = "__host__"
 STAGING_IDLE_SEC = 24 * 3600
 
 _KEYCHAIN_UNLOCK_JXA = (
@@ -104,9 +107,11 @@ _host_resync_last_attempt: dict[str, float] = {}
 _session_account_pins_lock = threading.Lock()
 _session_account_pins: dict[str, str] = {}
 _profile_account_bindings: dict[str, str] = {}
+_provider_auth_modes: dict[str, str] = {}
 _bindings_hydrated = False
 _bindings_dirty_sessions: set[str] = set()
 _bindings_dirty_profiles: set[str] = set()
+_bindings_dirty_modes: set[str] = set()
 
 
 def reset_host_resync_state() -> None:
@@ -245,8 +250,10 @@ def reset_locks() -> None:
     with _session_account_pins_lock:
         _session_account_pins.clear()
         _profile_account_bindings.clear()
+        _provider_auth_modes.clear()
         _bindings_dirty_sessions.clear()
         _bindings_dirty_profiles.clear()
+        _bindings_dirty_modes.clear()
         _bindings_hydrated = False
     for job in list(_oauth_jobs.values()):
         if job.task is not None and not job.task.done():
@@ -271,7 +278,7 @@ def _parse_binding_map(raw: str | None) -> dict[str, str]:
 
 
 async def hydrate_bindings(*, force: bool = False) -> None:
-    """Load persisted session pins and profile bindings from ``system_settings`` into memory.
+    """Load persisted session pins, profile bindings, and provider auth modes from ``system_settings``.
 
     Safe to call in pure unit tests without a PostgreSQL pool: when the DB pool is unavailable,
     hydration silently keeps the in-memory caches intact.
@@ -280,20 +287,32 @@ async def hydrate_bindings(*, force: bool = False) -> None:
     if _bindings_hydrated and not force:
         return
     try:
-        rows = await db_system_settings.get_settings([PROFILE_BINDINGS_SETTING_KEY, SESSION_PINS_SETTING_KEY])
+        rows = await db_system_settings.get_settings([
+            PROFILE_BINDINGS_SETTING_KEY,
+            SESSION_PINS_SETTING_KEY,
+            AUTH_MODES_SETTING_KEY,
+        ])
     except Exception:
         logger.debug("system_settings unavailable while hydrating provider_pool bindings", exc_info=True)
         return
     persisted_profiles = _parse_binding_map(rows.get(PROFILE_BINDINGS_SETTING_KEY))
     persisted_sessions = _parse_binding_map(rows.get(SESSION_PINS_SETTING_KEY))
+    persisted_modes = {
+        k: v
+        for k, v in _parse_binding_map(rows.get(AUTH_MODES_SETTING_KEY)).items()
+        if v in VALID_PROVIDER_AUTH_MODES
+    }
     with _session_account_pins_lock:
         if force:
             _profile_account_bindings.clear()
             _session_account_pins.clear()
+            _provider_auth_modes.clear()
             _profile_account_bindings.update(persisted_profiles)
             _session_account_pins.update(persisted_sessions)
+            _provider_auth_modes.update(persisted_modes)
             _bindings_dirty_profiles.clear()
             _bindings_dirty_sessions.clear()
+            _bindings_dirty_modes.clear()
         else:
             for k, v in persisted_profiles.items():
                 if k not in _bindings_dirty_profiles:
@@ -301,6 +320,9 @@ async def hydrate_bindings(*, force: bool = False) -> None:
             for k, v in persisted_sessions.items():
                 if k not in _bindings_dirty_sessions:
                     _session_account_pins[k] = v
+            for k, v in persisted_modes.items():
+                if k not in _bindings_dirty_modes:
+                    _provider_auth_modes[k] = v
         _bindings_hydrated = True
 
 
@@ -388,6 +410,85 @@ async def load_pinned_account(session_key: str) -> str | None:
     """Hydrate from ``system_settings`` if needed and return the pinned account id for ``session_key``."""
     await hydrate_bindings()
     return get_pinned_account(session_key)
+
+
+def get_provider_auth_mode(provider_id: str) -> str:
+    """Return cached auth source mode for ``provider_id``: ``'host'`` or ``'pool'`` (default ``'pool'``)."""
+    key = (provider_id or "").strip()
+    if not key:
+        return "pool"
+    with _session_account_pins_lock:
+        mode = _provider_auth_modes.get(key, "pool")
+    return mode if mode in VALID_PROVIDER_AUTH_MODES else "pool"
+
+
+async def load_provider_auth_modes() -> dict[str, str]:
+    """Hydrate from ``system_settings`` if needed and return all persisted ``provider_id -> mode`` entries."""
+    await hydrate_bindings()
+    with _session_account_pins_lock:
+        return dict(_provider_auth_modes)
+
+
+async def set_provider_auth_mode(provider_id: str, mode: str) -> str:
+    """Persist whether ``provider_id`` reuses the host CLI OAuth login (``'host'``) or uses the account pool (``'pool'``)."""
+    key = (provider_id or "").strip()
+    cleaned_mode = (mode or "").strip().lower()
+    if not key:
+        raise AccountPoolError("provider_id must not be empty")
+    if cleaned_mode not in VALID_PROVIDER_AUTH_MODES:
+        raise AccountPoolError(f"mode must be one of {sorted(VALID_PROVIDER_AUTH_MODES)}; got {mode!r}")
+    _, runtime_type = await _resolve_oauth_provider(key)
+    await hydrate_bindings()
+    with _session_account_pins_lock:
+        _bindings_dirty_modes.add(key)
+        _provider_auth_modes[key] = cleaned_mode
+        snapshot = dict(_provider_auth_modes)
+    await _persist_binding_map(AUTH_MODES_SETTING_KEY, snapshot)
+    if runtime_type == "agy" and cleaned_mode == "host":
+        try:
+            from .runtimes import agy_login
+
+            agy_login.reset_observed_status()
+        except Exception:
+            pass
+    logger.info("provider_pool auth mode set: provider=%s runtime=%s mode=%s", key, runtime_type, cleaned_mode)
+    return cleaned_mode
+
+
+async def should_use_host_oauth_login(
+    provider_id: str,
+    runtime_type: str,
+    *,
+    session_key: str | None = None,
+    profile_id: str | None = None,
+) -> bool:
+    """Decide whether a launch should reuse the host CLI's default OAuth login instead of a pooled account.
+
+    Precedence:
+    1. Explicit session pin: ``__host__`` -> host login; specific pooled ``account_id`` -> pool (if pool non-empty).
+    2. Explicit profile binding: ``__host__`` -> host login; specific pooled ``account_id`` -> pool (if pool non-empty).
+    3. Provider-level auth mode: ``'host'`` -> host login (even when pooled accounts exist).
+    4. Default ``'pool'`` mode: use account pool iff ``has_pooled_accounts(provider_id)`` is True.
+    """
+    if runtime_type not in SUPPORTED_RUNTIMES:
+        return True
+    await hydrate_bindings()
+
+    session_pin = get_pinned_account(session_key) if session_key else None
+    if session_pin == HOST_LOGIN_ACCOUNT_ID:
+        return True
+    if session_pin:
+        return not await has_pooled_accounts(provider_id)
+
+    profile_binding = get_profile_account(profile_id) if profile_id else None
+    if profile_binding == HOST_LOGIN_ACCOUNT_ID:
+        return True
+    if profile_binding:
+        return not await has_pooled_accounts(provider_id)
+
+    if get_provider_auth_mode(provider_id) == "host":
+        return True
+    return not await has_pooled_accounts(provider_id)
 
 
 async def _prune_bindings_for_account(account_id: str) -> None:
@@ -2824,6 +2925,10 @@ async def select_account_for_launch(
     )
     sticky_clean = (sticky_account_id or "").strip() or None
     profile_binding = get_profile_account(profile_id) if profile_id else None
+    if session_pin == HOST_LOGIN_ACCOUNT_ID:
+        return None
+    if not session_pin and profile_binding == HOST_LOGIN_ACCOUNT_ID:
+        return None
 
     for _attempt in range(2):
         accounts_by_id = {row["account_id"]: row for row in accounts}

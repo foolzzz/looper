@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Cpu, KeyRound } from "lucide-react";
 import {
+  HOST_LOGIN_ACCOUNT_ID,
   fetchManagerSession,
   fetchProviderPoolAccounts,
+  getCachedProviderPoolModes,
   getSessionPoolAccount,
   pinSessionPoolAccount,
   setManagerSessionProfile,
   type ManagerSessionEffect,
   type ManagerSessionView,
+  type ProviderOAuthMode,
   type ProviderPoolAccount,
 } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
+import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const EFFECT_LABEL: Record<ManagerSessionEffect, string> = {
@@ -33,11 +37,13 @@ export function ComposerProfilePill({
   sessionId?: string;
   disabled?: boolean;
 }) {
+  const { tx } = useWorkLocale();
   const [view, setView] = useState<ManagerSessionView | null>(null);
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>([]);
+  const [providerModes, setProviderModes] = useState<Record<string, ProviderOAuthMode>>({});
   const [pinnedAccountId, setPinnedAccountId] = useState<string | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
   const [pinning, setPinning] = useState(false);
@@ -73,8 +79,10 @@ export function ComposerProfilePill({
       if (!live || ctrl.signal.aborted) return;
       if (accountsRes.status === "fulfilled" && Array.isArray(accountsRes.value)) {
         setPoolAccounts(accountsRes.value);
+        setProviderModes(getCachedProviderPoolModes());
       } else {
         setPoolAccounts([]);
+        setProviderModes({});
       }
       if (pinRes.status === "fulfilled" && pinRes.value && typeof pinRes.value === "object") {
         setPinnedAccountId(pinRes.value.account_id ?? null);
@@ -117,7 +125,17 @@ export function ComposerProfilePill({
           || acct.provider_id === currentProfile.provider,
       )
     : [];
-  const activePinned = matchingAccounts.find((acct) => acct.account_id === pinnedAccountId) ?? null;
+  const effectiveProviderId = matchingAccounts[0]?.provider_id ?? currentProfile?.provider ?? "";
+  const providerUsesHost = Boolean(effectiveProviderId && providerModes[effectiveProviderId] === "host");
+  const isPinnedHost = pinnedAccountId === HOST_LOGIN_ACCOUNT_ID;
+  const activePinned = isPinnedHost
+    ? null
+    : matchingAccounts.find((acct) => acct.account_id === pinnedAccountId) ?? null;
+  const accountPillLabel = isPinnedHost || (!activePinned && providerUsesHost)
+    ? tx("本机默认登录", "Host CLI")
+    : activePinned
+      ? activePinned.label
+      : tx("自动轮转", "Auto pool");
   const label = currentProfile
     ? `${currentProfile.name}${currentProfile.model ? ` · ${currentProfile.model}` : ""}`
     : "跟随全局设置";
@@ -180,7 +198,7 @@ export function ComposerProfilePill({
             className="inline-flex h-7 max-w-[12rem] items-center gap-1 rounded-full border border-border/80 bg-muted/45 px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
           >
             <KeyRound className="h-3 w-3 shrink-0 text-primary/80" aria-hidden="true" />
-            <span className="truncate">{activePinned ? activePinned.label : "自动轮转"}</span>
+            <span className="truncate">{accountPillLabel}</span>
             <ChevronDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
           </button>
 
@@ -191,9 +209,28 @@ export function ComposerProfilePill({
               className="absolute bottom-full left-0 z-30 mb-1.5 w-64 max-w-[85vw] overflow-hidden rounded-xl border border-border bg-card p-1 shadow-xl"
             >
               <div className="px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
-                会话登录账号（固定或自动轮转）
+                {tx("会话登录账号（本机 CLI / 固定 / 自动轮转）", "Session OAuth account (Host CLI / Pinned / Auto)")}
               </div>
               <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={isPinnedHost}
+                  disabled={pinning}
+                  onClick={() => void chooseAccount(HOST_LOGIN_ACCOUNT_ID)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+                    isPinnedHost ? "bg-primary/10 text-primary" : "text-foreground hover:bg-accent",
+                  )}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium">{tx("复用本机默认 OAuth 登录", "Reuse host OAuth CLI")}</span>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {tx("直接复用本机已登录 CLI", "Directly reuse host CLI login")}
+                    </span>
+                  </span>
+                  {isPinnedHost && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                </button>
                 <button
                   type="button"
                   role="option"
@@ -201,13 +238,21 @@ export function ComposerProfilePill({
                   disabled={pinning}
                   onClick={() => void chooseAccount(null)}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                     pinnedAccountId === null ? "bg-primary/10 text-primary" : "text-foreground hover:bg-accent",
                   )}
                 >
                   <span className="min-w-0 flex-1">
-                    <span className="block font-medium">自动轮转</span>
-                    <span className="block text-[11px] text-muted-foreground">按优先级自动选择健康账号</span>
+                    <span className="block font-medium">
+                      {providerUsesHost
+                        ? tx("跟随供应商（本机默认）", "Follow provider (Host CLI)")
+                        : tx("自动轮转", "Auto pool")}
+                    </span>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {providerUsesHost
+                        ? tx("按供应商设置复用本机 CLI", "Follows provider setting for host CLI")
+                        : tx("按优先级自动选择健康账号", "Automatically selects healthy accounts by priority")}
+                    </span>
                   </span>
                   {pinnedAccountId === null && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                 </button>

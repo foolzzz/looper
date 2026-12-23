@@ -575,3 +575,241 @@ def test_wake_left_running_employee_tasks_sends_full_requirement_when_unstarted(
         assert wake_calls == [("task-started", "server_restart")]
 
     asyncio.run(scenario())
+
+
+def test_provider_auth_mode_host_vs_pool_precedence_and_agent_settings(monkeypatch):
+    from looper.agents.profile_registry import (
+        ApiProtocol,
+        AuthKind,
+        Launcher,
+        ModelSpec,
+        ProviderSpec,
+        ResolvedModel,
+        RuntimeSpec,
+    )
+
+    account_pool.reset_locks()
+    stored: dict[str, str | None] = {}
+
+    async def fake_get_settings(keys, pool=None):
+        return {k: stored[k] for k in keys if k in stored and stored[k] is not None}
+
+    async def fake_put_settings(values, pool=None):
+        stored.update(values)
+
+    async def fake_resolve_oauth(pid):
+        assert pid == "prov-agy-login"
+        return ({"id": pid, "auth": "oauth", "oauth_runtime_type": "agy"}, "agy")
+
+    monkeypatch.setattr(account_pool.db_system_settings, "get_settings", fake_get_settings)
+    monkeypatch.setattr(account_pool.db_system_settings, "put_settings", fake_put_settings)
+    monkeypatch.setattr(account_pool, "_resolve_oauth_provider", fake_resolve_oauth)
+    monkeypatch.setattr(account_pool, "has_pooled_accounts", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        account_pool,
+        "pool_launch_problem",
+        AsyncMock(return_value="all 1 pooled login account(s) are signed out"),
+    )
+
+    provider = ProviderSpec(
+        id="prov-agy-login",
+        name="agy-login",
+        vendor_type="agy-login",
+        auth=AuthKind.OAUTH,
+        oauth_runtime_type="agy",
+        enabled=True,
+    )
+    runtime = RuntimeSpec(
+        id="rt-agy",
+        name="agy",
+        type="agy",
+        executable="/usr/local/bin/agy",
+        capabilities=builtin_resolved_profile().runtime.capabilities,
+        launcher=Launcher.NATIVE,
+    )
+    model = ModelSpec(
+        id="model-1",
+        provider_id="prov-agy-login",
+        name="gemini-4-hydrogen-medium",
+        protocol=ApiProtocol.OPENAI_RESPONSES,
+    )
+    base = builtin_resolved_profile()
+    endpoint = replace(
+        base.resolved_model.endpoint,
+        provider_id="prov-agy-login",
+        protocol=ApiProtocol.OPENAI_RESPONSES,
+    )
+    resolved_profile = replace(
+        base,
+        id="agent-agy",
+        name="agy/test",
+        runtime=runtime,
+        model_id="model-1",
+        resolved_model=ResolvedModel(model=model, provider=provider, endpoint=endpoint),
+        agent_teams=False,
+        fallback_profile_id=None,
+    )
+    monkeypatch.setattr(agent_settings, "profile_problem", lambda *a, **kw: None)
+    monkeypatch.setattr(agent_settings, "_login_problem", AsyncMock(return_value=None))
+    monkeypatch.setattr(account_pool, "unpooled_new_session_problem", AsyncMock(return_value=None))
+    monkeypatch.setattr(agent_settings, "_profile_cost_source", lambda *a, **kw: agent_settings.CostSource.RUNTIME)
+
+    async def scenario():
+        # Default unset mode = pool -> blocked when pooled account is signed out.
+        assert await account_pool.should_use_host_oauth_login("prov-agy-login", "agy") is False
+        checked_pool = await agent_settings._check_profile_settings(
+            agent_settings.AgentSettings(profile=resolved_profile),
+            agent_settings.AgentType.MANAGER,
+        )
+        assert checked_pool.profile_error is not None and "signed out" in checked_pool.profile_error
+
+        # Switch provider to host mode -> bypasses pool_launch_problem and uses host CLI login!
+        assert await account_pool.set_provider_auth_mode("prov-agy-login", "host") == "host"
+        assert await account_pool.should_use_host_oauth_login("prov-agy-login", "agy") is True
+        checked_host = await agent_settings._check_profile_settings(
+            agent_settings.AgentSettings(profile=resolved_profile),
+            agent_settings.AgentType.MANAGER,
+        )
+        assert checked_host.profile_error is None
+        assert checked_host.pool_account is None
+
+        # Explicit session pin to a pooled account overrides provider host mode.
+        await account_pool.pin_session_account("manager:op-1", "acct_111122223333")
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", session_key="manager:op-1", profile_id="agent-agy"
+            )
+            is False
+        )
+        # Switch provider back to pool, but pin session to __host__ -> uses host login!
+        await account_pool.set_provider_auth_mode("prov-agy-login", "pool")
+        await account_pool.pin_session_account("manager:op-1", account_pool.HOST_LOGIN_ACCOUNT_ID)
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", session_key="manager:op-1", profile_id="agent-agy"
+            )
+            is True
+        )
+        # Profile binding to __host__ also forces host login.
+        await account_pool.bind_profile_account("agent-agy", account_pool.HOST_LOGIN_ACCOUNT_ID)
+        assert (
+            await account_pool.should_use_host_oauth_login(
+                "prov-agy-login", "agy", profile_id="agent-agy"
+            )
+            is True
+        )
+        account_pool.reset_locks()
+
+    asyncio.run(scenario())
+
+
+def test_agy_link_system_oauth_token_links_unified_artifacts_and_cleans_stale_copies(
+    tmp_path: Path, monkeypatch
+):
+    from looper.agents.runtimes import agy
+
+    fake_home = tmp_path / "home"
+    sys_gemini = fake_home / ".gemini"
+    sys_cli = sys_gemini / "antigravity-cli"
+    sys_cli.mkdir(parents=True)
+    unified_marker = sys_gemini / "antigravity-unified-session"
+    unified_marker.write_text("", encoding="utf-8")
+    install_id = sys_cli / "installation_id"
+    install_id.write_text("inst-abc\n", encoding="utf-8")
+    unified_token = sys_cli / "antigravity-oauth-token-unified"
+    unified_token.write_text('{"token":{"access_token":"host-unified"}}\n', encoding="utf-8")
+
+    monkeypatch.setattr(agy.child_env, "inherited", lambda: {"HOME": str(fake_home)})
+
+    private_home = tmp_path / "private-gemini"
+    (private_home / "antigravity-cli").mkdir(parents=True)
+    # Plant a stale regular copy of legacy token (not present on host -> must be removed!).
+    stale_legacy = private_home / "antigravity-cli" / "antigravity-oauth-token"
+    stale_legacy.write_text('{"access_token":"stale-copy"}\n', encoding="utf-8")
+
+    agy._link_system_oauth_token(private_home)
+
+    assert (private_home / "antigravity-unified-session").is_symlink()
+    assert (private_home / "antigravity-unified-session").resolve() == unified_marker.resolve()
+    assert (private_home / "antigravity-cli" / "installation_id").is_symlink()
+    assert (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").is_symlink()
+    assert (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").resolve() == unified_token.resolve()
+    assert not stale_legacy.exists() and not stale_legacy.is_symlink()
+
+    # Now simulate macOS Keychain mode (host removes file token while keeping unified marker + installation_id).
+    unified_token.unlink()
+    agy._link_system_oauth_token(private_home)
+    assert not (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").is_symlink()
+    assert not (private_home / "antigravity-cli" / "antigravity-oauth-token-unified").exists()
+    assert (private_home / "antigravity-unified-session").is_symlink()
+    assert (private_home / "antigravity-cli" / "installation_id").is_symlink()
+
+
+def test_provider_pool_v1_modes_and_host_sentinel(monkeypatch):
+    from looper.agents.v1_domains import provider_pool as api_pool
+
+    account_pool.reset_locks()
+    stored: dict[str, str | None] = {}
+
+    async def fake_get_settings(keys, pool=None):
+        return {k: stored[k] for k in keys if k in stored and stored[k] is not None}
+
+    async def fake_put_settings(values, pool=None):
+        stored.update(values)
+
+    async def fake_resolve_oauth(pid):
+        return ({"id": pid, "auth": "oauth", "oauth_runtime_type": "agy"}, "agy")
+
+    monkeypatch.setattr(account_pool.db_system_settings, "get_settings", fake_get_settings)
+    monkeypatch.setattr(account_pool.db_system_settings, "put_settings", fake_put_settings)
+    monkeypatch.setattr(account_pool, "_resolve_oauth_provider", fake_resolve_oauth)
+
+    rotated: list[str] = []
+
+    class FakeManagers:
+        async def rotate_provider_accounts(self, pid: str):
+            rotated.append(pid)
+            return []
+
+        async def rotate_session_account(self, skey: str):
+            rotated.append(skey)
+            return []
+
+    server = type("FakeServer", (), {"_managers": FakeManagers(), "_runtime_root": None})()
+    ops_by_id = {op.operation_id: op for op in api_pool.OPERATIONS}
+
+    async def scenario():
+        res_set = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.set_mode"],
+            {"provider_id": "prov-agy-login", "mode": "host"},
+            None,
+            {},
+        )
+        assert res_set == {"provider_id": "prov-agy-login", "mode": "host", "modes": {"prov-agy-login": "host"}}
+        assert "prov-agy-login" in rotated
+
+        res_modes = await api_pool.run(server, ops_by_id["provider_pool.modes"], {}, None, {})
+        assert res_modes == {"modes": {"prov-agy-login": "host"}}
+
+        # __host__ sentinel is accepted by pin_session_account & bind_profile_account without DB lookup.
+        res_pin = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.pin_session_account"],
+            {"session_key": "manager:main", "account_id": "__host__"},
+            None,
+            {},
+        )
+        assert res_pin == {"session_key": "manager:main", "account_id": "__host__"}
+
+        res_bind = await api_pool.run(
+            server,
+            ops_by_id["provider_pool.bind_profile_account"],
+            {"profile_id": "agent-agy", "account_id": "__host__"},
+            None,
+            {},
+        )
+        assert res_bind == {"profile_id": "agent-agy", "account_id": "__host__"}
+        account_pool.reset_locks()
+
+    asyncio.run(scenario())

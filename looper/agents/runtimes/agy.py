@@ -92,6 +92,18 @@ ARGV_TAIL = ("--disable-telemetry",)
 NO_TOOLS_FLAGS = ("--include-default-customizations=false",)
 CONSULT_META_FILE = ".looper-consult.json"
 OAUTH_TOKEN_REL = Path("antigravity-cli") / "antigravity-oauth-token"
+OAUTH_HOST_LINK_RELS: tuple[Path, ...] = (
+    Path("antigravity-unified-session"),
+    Path("antigravity-cli") / "antigravity-oauth-token",
+    Path("antigravity-cli") / "antigravity-oauth-token-unified",
+    Path("antigravity-cli") / "antigravity-oauth-token-unified-session",
+    Path("antigravity-cli") / "installation_id",
+)
+_OAUTH_TOKEN_ONLY_RELS: frozenset[Path] = frozenset({
+    Path("antigravity-cli") / "antigravity-oauth-token",
+    Path("antigravity-cli") / "antigravity-oauth-token-unified",
+    Path("antigravity-cli") / "antigravity-oauth-token-unified-session",
+})
 SETTINGS_REL = Path("antigravity-cli") / "settings.json"
 # Verified on agy 1.5.29: with --include-default-customizations=false and this settings.json in --gemini-dir,
 # workspace read_file, write_file, run_command, and URL/web tools either fail immediately or send
@@ -375,33 +387,44 @@ def _check_session_id(session_id: str) -> str:
 
 
 def _link_system_oauth_token(home: Path) -> None:
-    """Symlink ``<home>/antigravity-cli/antigravity-oauth-token`` to the operator's system login token when present.
+    """Symlink host Agy OAuth login artifacts (legacy and unified) into ``home`` when present.
 
-    Never copies the token (so refresh tokens never fork) and never links any other file from ``~/.gemini``.
+    Never copies tokens (so refresh tokens never fork) and never links operator settings, MCP
+    configs, rules, skills, or conversations from ``~/.gemini``. When a token file is absent on
+    the host (e.g. macOS Login Keychain storage), removes any dangling symlink or leftover copied
+    token file in ``home`` so Agy reads the live host Keychain directly.
     """
     operator_home = Path(child_env.inherited().get("HOME") or Path.home())
     system_gemini = operator_home / ".gemini"
     if os.path.realpath(home) == os.path.realpath(system_gemini):
         return
-    target = (system_gemini / OAUTH_TOKEN_REL).absolute()
     cli_dir = home / "antigravity-cli"
-    link = cli_dir / "antigravity-oauth-token"
-    if target.is_file():
-        if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
-            cli_dir.unlink()
-        cli_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(cli_dir, 0o700)
-        if link.is_symlink() and os.readlink(link) == str(target):
-            return
-        if link.is_symlink() or link.is_file():
-            link.unlink()
-        elif link.is_dir():
-            shutil.rmtree(link)
-        elif link.exists():
-            link.unlink()
-        link.symlink_to(target)
-    elif not cli_dir.is_symlink() and link.is_symlink() and not link.exists():
-        link.unlink()
+    for rel in OAUTH_HOST_LINK_RELS:
+        target = (system_gemini / rel).absolute()
+        link = home / rel
+        if target.is_file():
+            if link.parent == cli_dir:
+                if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
+                    cli_dir.unlink()
+                cli_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(cli_dir, 0o700)
+            if link.is_symlink() and os.readlink(link) == str(target):
+                continue
+            if link.is_symlink() or link.is_file():
+                link.unlink()
+            elif link.is_dir():
+                shutil.rmtree(link)
+            elif link.exists():
+                link.unlink()
+            link.symlink_to(target)
+        else:
+            if link.parent == cli_dir and cli_dir.is_symlink():
+                continue
+            if link.is_symlink():
+                link.unlink()
+            elif rel in _OAUTH_TOKEN_ONLY_RELS and link.is_file():
+                # Stale copied token file would shadow the host's live Keychain login.
+                link.unlink()
 
 
 def _write_empty_mcp_configs(home: Path, *, link_system_token: bool = True) -> None:

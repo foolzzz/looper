@@ -108,6 +108,8 @@ def dashboard(static_dashboard):
                 result = {"open": 0, "acknowledged": 0, "resolved": 0, "active": 0, "latest_active": None}
             elif path == "/api/v1/provider_pool/list":
                 result = {"accounts": []}
+            elif path == "/api/v1/provider_pool/modes":
+                result = {"modes": {}}
             elif path == "/api/v1/events/stream":
                 route.fulfill(
                     status=503,

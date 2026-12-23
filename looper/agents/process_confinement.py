@@ -109,7 +109,13 @@ RUNTIME_ALLOW_DIRS = {
 RUNTIME_ALLOW_FILES = {
     "claude-subscription": (".claude.json",),
     "claude-api-key": (".claude.json",),
-    "agy-login": (".gemini/antigravity-cli/antigravity-oauth-token",),
+    "agy-login": (
+        ".gemini/antigravity-unified-session",
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        ".gemini/antigravity-cli/antigravity-oauth-token-unified-session",
+        ".gemini/antigravity-cli/installation_id",
+    ),
 }
 _PROCESS_RULES = (
     "(deny process-info*)",
