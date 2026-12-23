@@ -67,6 +67,7 @@ const selectClass = "w-full rounded-md border border-input bg-background px-2 py
 const BUILTIN_MODE_HINTS: Record<string, string> = {
   claude: "Claude Code 内置默认基线",
   deepseek: "DSH · DeepSeek-V4.1-Flash",
+  "deepseek-ark": "DSH · Ark DeepSeek（OpenAI 协议）",
   gemini: "Agy · Gemini 4 三档分层（Neon / Carbon / Hydrogen）",
 };
 

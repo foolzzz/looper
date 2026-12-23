@@ -78,6 +78,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_VERSION = dsh.SUPPORTED_VERSION
 ISOLATION_ID = "dsh-acp/v1"
 PROVIDER_ROUTE = dsh.PROVIDER_ID
+OPENAI_PROVIDER_ROUTE = dsh.OPENAI_PROVIDER_ID
 KEY_ENV = dsh.KEY_ENV
 DEFAULT_EXECUTABLE = dsh.DshRuntime.default_executable
 _PACKAGE = dsh._PACKAGE
@@ -219,13 +220,31 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def format_model_config_option(model: str, *, provider_route: str = PROVIDER_ROUTE) -> str:
+def format_model_config_option(
+    model: str,
+    *,
+    provider_route: str = PROVIDER_ROUTE,
+    protocol: ApiProtocol | None = None,
+    base_url: str = "",
+) -> str:
     """Format the ACP ``model`` config option value as compact JSON (no whitespace).
 
     ``dsh-acp`` 0.3.0-rc.4 matches ``JSON.stringify([provider, model])`` verbatim
     in ``AcpModelControl``; any extra spaces cause ``unknown model option``.
     """
-    return json.dumps([provider_route, dsh.MODEL_MAP.get(model, model)], separators=(",", ":"), ensure_ascii=False)
+    eff_proto = (
+        protocol
+        if protocol is not None
+        else (ApiProtocol.OPENAI_CHAT if provider_route == OPENAI_PROVIDER_ROUTE else ApiProtocol.ANTHROPIC_MESSAGES)
+    )
+    wire = dsh.wire_model_for(model, protocol=eff_proto, base_url=base_url)
+    return json.dumps([provider_route, wire], separators=(",", ":"), ensure_ascii=False)
+
+
+def _acp_provider_state_id(provider_id: str, protocol: ApiProtocol) -> str:
+    """Separate on-disk state roots when one provider serves both Anthropic and OpenAI endpoints."""
+    base = provider_id or "default"
+    return base if protocol is ApiProtocol.ANTHROPIC_MESSAGES else f"{base}:{protocol.value}"
 
 
 def permission_mode_for_launch(launch: Launch) -> str:
@@ -242,8 +261,10 @@ def _normalize_catalog_models(
     *,
     extra_model: str | None = None,
     extra_context_window: int | None = None,
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES,
+    base_url: str = "",
 ) -> list[dict[str, Any]]:
-    """Build a deterministic, sorted ``llm-deepseek.models`` list for a provider."""
+    """Build a deterministic, sorted model catalog list for a DSH provider."""
     by_id: dict[str, int | None] = {}
     for entry in catalog:
         if isinstance(entry, Mapping):
@@ -254,14 +275,14 @@ def _normalize_catalog_models(
             window = getattr(entry, "context_window", None)
         if not isinstance(raw_id, str) or not raw_id.strip():
             continue
-        wire = dsh.MODEL_MAP.get(raw_id.strip(), raw_id.strip())
+        wire = dsh.wire_model_for(raw_id.strip(), protocol=protocol, base_url=base_url)
         valid_window = window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None
         existing = by_id.get(wire)
         if existing is None or (valid_window is not None and valid_window > existing):
             by_id[wire] = valid_window
 
     if extra_model and extra_model.strip():
-        wire = dsh.MODEL_MAP.get(extra_model.strip(), extra_model.strip())
+        wire = dsh.wire_model_for(extra_model.strip(), protocol=protocol, base_url=base_url)
         valid_window = (
             extra_context_window
             if isinstance(extra_context_window, int) and not isinstance(extra_context_window, bool) and extra_context_window > 0
@@ -308,18 +329,23 @@ def build_acp_patch(
     permission_mode: str = PERM_FULL,
     default_effort: str = "high",
     provider_route: str = PROVIDER_ROUTE,
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES,
 ) -> list[dict[str, Any]]:
     """Build a deterministic, ``cwd``-free DSH ``--profile acp`` patch list.
 
-    The patch depends only on ``(base_url, models, permission_mode, default_effort)``
+    The patch depends only on ``(base_url, models, permission_mode, default_effort, protocol)``
     and never embeds ``cwd``, ``prompt_file``, ``mcp_servers``, or per-turn model
     selection, enabling Option-A blank ``WarmAcpPool`` sharing across sessions.
-    When ``models`` is ``None``, DSH's built-in model catalog is preserved so one
-    blank warm process serves every standard model without baking model ids into
-    the patch.
+    When ``models`` is ``None`` under ``anthropic-messages``, DSH's built-in model
+    catalog is preserved so one blank warm process serves every standard model
+    without baking model ids into the patch.
     """
     if permission_mode not in VALID_PERMISSION_MODES:
         raise RuntimeUnsupported(f"unsupported DSH ACP permission mode: {permission_mode!r}")
+    if protocol not in (ApiProtocol.ANTHROPIC_MESSAGES, ApiProtocol.OPENAI_CHAT):
+        raise RuntimeUnsupported(f"unsupported DSH ACP protocol: {protocol!r}")
+    if protocol is ApiProtocol.OPENAI_CHAT and provider_route == PROVIDER_ROUTE:
+        provider_route = OPENAI_PROVIDER_ROUTE
     normalized_models: list[dict[str, Any]] | None = None
     default_model: str | None = None
     if models is not None:
@@ -328,9 +354,14 @@ def build_acp_patch(
             raise RuntimeUnsupported("DSH ACP patch requires at least one configured model")
         normalized_models.sort(key=lambda item: str(item["id"]))
         default_model = str(normalized_models[0]["id"])
+    elif protocol is ApiProtocol.OPENAI_CHAT:
+        raise RuntimeUnsupported("DSH ACP OpenAI patch requires at least one configured model")
     effort = default_effort if default_effort in dsh.EFFORT_LEVELS else "high"
 
-    disabled_ids: list[str] = list(ACP_BASE_DISABLED)
+    disabled_ids: list[str] = [
+        ("llm-deepseek" if protocol is ApiProtocol.OPENAI_CHAT and pid == "llm-pi-ai" else pid)
+        for pid in ACP_BASE_DISABLED
+    ]
     if permission_mode == PERM_READ_ONLY:
         disabled_ids.extend(ACP_READ_ONLY_DISABLED)
     elif permission_mode == PERM_PLATFORM_TOOLS:
@@ -344,19 +375,57 @@ def build_acp_patch(
     if permission_mode == PERM_READ_ONLY:
         rows.append({"id": "tool-fs", "config": dict(READ_ONLY_TOOL_FS_CONFIG)})
 
-    llm_config: dict[str, Any] = {
-        "apiKeyEnv": KEY_ENV,
-        "baseURL": base_url,
-        "reasoningEffort": effort,
-    }
-    if normalized_models is not None:
-        llm_config["models"] = normalized_models
-        rows.append({"id": "agent-default-model", "config": {"provider": provider_route, "model": default_model}})
+    if protocol is ApiProtocol.OPENAI_CHAT:
+        assert normalized_models is not None and default_model is not None
+        rows.append(
+            {
+                "id": "agent-default-model",
+                "config": {
+                    "provider": provider_route,
+                    "model": default_model,
+                    "reasoningEffort": effort,
+                },
+            }
+        )
         rows.append({"id": "acp", "config": {"provider": provider_route, "model": default_model}})
+        rows.append(
+            {
+                "id": "llm-pi-ai",
+                "config": {
+                    "providers": {
+                        provider_route: {
+                            "api": "openai-completions",
+                            "apiKeyEnv": KEY_ENV,
+                            "baseURL": base_url,
+                            "displayName": "Looper OpenAI",
+                            "reasoning": effort,
+                            "models": [
+                                dsh.openai_pi_ai_model_entry(
+                                    str(item["id"]),
+                                    context_window=item.get("contextWindow"),
+                                    max_tokens=item.get("maxTokens"),
+                                )
+                                for item in normalized_models
+                            ],
+                        }
+                    }
+                },
+            }
+        )
+    else:
+        llm_config: dict[str, Any] = {
+            "apiKeyEnv": KEY_ENV,
+            "baseURL": base_url,
+            "reasoningEffort": effort,
+        }
+        if normalized_models is not None:
+            llm_config["models"] = normalized_models
+            rows.append({"id": "agent-default-model", "config": {"provider": provider_route, "model": default_model}})
+            rows.append({"id": "acp", "config": {"provider": provider_route, "model": default_model}})
+        rows.append({"id": "llm-deepseek", "config": llm_config})
 
     rows.extend(
         [
-            {"id": "llm-deepseek", "config": llm_config},
             {
                 "id": "sandbox-policy",
                 "config": {
@@ -786,6 +855,7 @@ def parse_resident_command(
     executable = command[0]
     patch_path: Path | None = None
     provider_id: str = "default"
+    provider_route: str = PROVIDER_ROUTE
     state_root: Path | None = None
     permission_mode: str = PERM_FULL
     prompt_file: Path | None = None
@@ -802,6 +872,7 @@ def parse_resident_command(
         if flag in (
             "--patch",
             "--provider-id",
+            "--provider-route",
             "--state-dir",
             "--permission-mode",
             "--prompt-file",
@@ -817,6 +888,8 @@ def parse_resident_command(
                 patch_path = Path(value)
             elif flag == "--provider-id":
                 provider_id = value
+            elif flag == "--provider-route":
+                provider_route = value
             elif flag == "--state-dir":
                 state_root = Path(value)
             elif flag == "--permission-mode":
@@ -857,7 +930,7 @@ def parse_resident_command(
 
     config_options: list[tuple[str, str]] = []
     if model:
-        config_options.append(("model", format_model_config_option(model)))
+        config_options.append(("model", format_model_config_option(model, provider_route=provider_route)))
     if effort:
         config_options.append(("reasoning_effort", effort))
 
@@ -929,12 +1002,14 @@ class DshAcpChannel:
         mcp_config: str | Path | None = None,
         visible_env: Mapping[str, str] | None = None,
         launch: Launch | None = None,
+        provider_route: str = PROVIDER_ROUTE,
     ) -> None:
         self._process = process
         self._cwd = cwd
         self._prompt_file = prompt_file
         self._model = model
         self._api_model = api_model or model
+        self._provider_route = provider_route
         self._effort = effort
         self._mcp_servers = [dict(server) for server in mcp_servers]
         self._mcp_config = mcp_config
@@ -1242,7 +1317,7 @@ class DshAcpChannel:
                     {
                         "sessionId": self._session,
                         "configId": "model",
-                        "value": format_model_config_option(self._api_model),
+                        "value": format_model_config_option(self._api_model, provider_route=self._provider_route),
                     },
                 )
                 await _read_response(req, SESSION_TIMEOUT_SEC)
@@ -1392,11 +1467,15 @@ class DshAcpRuntime(dsh.DshRuntime):
             getattr(provider, "catalog", ()) or (),
             extra_model=policy.model,
             extra_context_window=window,
+            protocol=policy.protocol,
+            base_url=policy.base_url,
         )
         rows = build_acp_patch(
             base_url=policy.base_url,
-            models=None if _uses_builtin_catalog(models) else models,
+            models=None if (policy.protocol is ApiProtocol.ANTHROPIC_MESSAGES and _uses_builtin_catalog(models)) else models,
             permission_mode=permission_mode,
+            provider_route=policy.route,
+            protocol=policy.protocol,
         )
         return write_acp_patch(local_dir, rows)
 
@@ -1451,7 +1530,8 @@ class DshAcpRuntime(dsh.DshRuntime):
         local = Path(prompt_file).absolute().parent.parent
         patch_path = self._patch_for_launch(launch, local, perm_mode)
         prepared_prompt = _write_acp_prompt(local, prompt_file, launch, cwd)
-        state_root = acp_state_root(local, provider.id, perm_mode)
+        state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
+        state_root = acp_state_root(local, state_provider_id, perm_mode)
         ensure_state_dirs(state_root, boundary=local)
 
         mcp_config = getattr(launch.library, "mcp_config", None)
@@ -1462,7 +1542,8 @@ class DshAcpRuntime(dsh.DshRuntime):
             "--patch",
             str(patch_path),
             "--provider-id",
-            provider.id,
+            state_provider_id,
+            *(["--provider-route", policy.route] if policy.route != PROVIDER_ROUTE else []),
             "--state-dir",
             str(state_root),
             "--permission-mode",
@@ -1505,11 +1586,13 @@ class DshAcpRuntime(dsh.DshRuntime):
         self._require_available()
         dsh._require_role_matches_tools(launch)
         provider = launch.profile.provider
+        policy = dsh.validate_provider(provider, launch.model, launch.effort)
         dsh.bind_provider(provider, launch.model, launch.effort)
         perm_mode = permission_mode_for_launch(launch)
         local = Path(prompt_file).absolute().parent.parent
         patch_path = self._patch_for_launch(launch, local, perm_mode)
-        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, provider.id, perm_mode)
+        state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
+        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, state_provider_id, perm_mode)
         ensure_state_dirs(state_root, boundary=state_root if session_dir is not None else local)
         return _acp_env_argv(executable, patch_path, state_root)
 
@@ -1592,7 +1675,8 @@ class DshAcpRuntime(dsh.DshRuntime):
             local = Path(prompt_file).absolute().parent.parent
         else:
             local = (self.runtime_root or instructions.runtime_root()).absolute() / ".local"
-        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, provider.id, perm_mode)
+        state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
+        state_root = Path(session_dir).absolute() if session_dir is not None else acp_state_root(local, state_provider_id, perm_mode)
         visible = {**child_env.inherited(), **dict(launch.env)}
         mcp_config = getattr(launch.library, "mcp_config", None)
         consult_meta = (state_root / CONSULT_META_FILE) if (launch.consult and session_dir is not None) else None
@@ -1613,6 +1697,7 @@ class DshAcpRuntime(dsh.DshRuntime):
             permission_mode=perm_mode,
             resume_session_id=resume_session_id,
             consult_meta=consult_meta,
+            provider_route=policy.route,
         )
 
     def kept_session_dir(self, command: Sequence[str]) -> Path | None:
@@ -1715,21 +1800,29 @@ def _prepare_startup_target(
     catalog: Sequence[Any],
     fallback_model: str,
     permission_mode: str,
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES,
 ) -> tuple[WarmProcessKey, list[str], Path]:
     canonical_exe = _canonical_executable(executable)
-    models = _normalize_catalog_models(catalog, extra_model=fallback_model)
+    models = _normalize_catalog_models(
+        catalog,
+        extra_model=fallback_model,
+        protocol=protocol,
+        base_url=base_url,
+    )
     rows = build_acp_patch(
         base_url=base_url,
-        models=None if _uses_builtin_catalog(models) else models,
+        models=None if (protocol is ApiProtocol.ANTHROPIC_MESSAGES and _uses_builtin_catalog(models)) else models,
         permission_mode=permission_mode,
+        protocol=protocol,
     )
     patch_path = write_acp_patch(local_dir, rows)
-    state_root = acp_state_root(local_dir, provider_id, permission_mode)
+    state_provider_id = _acp_provider_state_id(provider_id, protocol)
+    state_root = acp_state_root(local_dir, state_provider_id, permission_mode)
     ensure_state_dirs(state_root, boundary=local_dir)
     key = warm_process_key(
         executable=canonical_exe,
         patch_path=patch_path,
-        provider_id=provider_id,
+        provider_id=state_provider_id,
         permission_mode=permission_mode,
         dsh_home=state_root / "dsh",
     )
@@ -1769,7 +1862,7 @@ async def prime_startup_warm_pool(
     seen: set[tuple[str, str, str]] = set()
     inherited_ext = dsh._external_environment(child_env.inherited())
     api_key_cache: dict[str, str | None] = {}
-    models_cache: dict[str, list[dict[str, Any]]] = {}
+    models_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     for profile in profiles:
         if not isinstance(profile, Mapping):
@@ -1790,13 +1883,21 @@ async def prime_startup_warm_pool(
             continue
 
         endpoint = profile.get("endpoint") if isinstance(profile.get("endpoint"), Mapping) else None
+        proto_enum: ApiProtocol | None = None
         if endpoint is not None:
-            if endpoint.get("protocol") != ApiProtocol.ANTHROPIC_MESSAGES.value:
-                continue
+            ep_proto = endpoint.get("protocol")
+            if ep_proto == ApiProtocol.ANTHROPIC_MESSAGES.value:
+                proto_enum = ApiProtocol.ANTHROPIC_MESSAGES
+            elif ep_proto == ApiProtocol.OPENAI_CHAT.value:
+                proto_enum = ApiProtocol.OPENAI_CHAT
         else:
             protocols = provider.get("protocols") or ()
-            if ApiProtocol.ANTHROPIC_MESSAGES.value not in protocols:
-                continue
+            if ApiProtocol.ANTHROPIC_MESSAGES.value in protocols:
+                proto_enum = ApiProtocol.ANTHROPIC_MESSAGES
+            elif ApiProtocol.OPENAI_CHAT.value in protocols:
+                proto_enum = ApiProtocol.OPENAI_CHAT
+        if proto_enum is None:
+            continue
 
         provider_id = str(profile.get("provider_id") or provider.get("id") or "").strip()
         if not provider_id:
@@ -1822,11 +1923,16 @@ async def prime_startup_warm_pool(
             continue
         canonical_bin = await asyncio.to_thread(_canonical_executable, which_hit)
 
+        default_base = (
+            dsh.DEFAULT_BASE_URL
+            if proto_enum is ApiProtocol.ANTHROPIC_MESSAGES
+            else dsh.DEFAULT_OPENAI_BASE_URL
+        )
         base_url = str(
             (endpoint.get("base_url") if endpoint is not None else None)
             or provider.get("base_url")
             or ""
-        ).strip() or dsh.DEFAULT_BASE_URL
+        ).strip() or default_base
 
         raw_model = profile.get("model")
         if isinstance(raw_model, Mapping):
@@ -1850,21 +1956,22 @@ async def prime_startup_warm_pool(
                 elif isinstance(item, Mapping):
                     catalog_entries.append(dict(item))
         elif db_profiles is not None:
-            if provider_id not in models_cache:
+            cache_key = (provider_id, proto_enum.value)
+            if cache_key not in models_cache:
                 try:
                     rows = await db_profiles.list_models(provider_id=provider_id)
                 except Exception as exc:
                     logger.debug("DSH ACP startup warm skipped model list for %s: %s", provider_id, exc)
                     rows = []
-                models_cache[provider_id] = [
+                models_cache[cache_key] = [
                     {"name": r["name"], "context_window": r.get("context_window")}
                     for r in rows
                     if isinstance(r, Mapping)
-                    and r.get("protocol") == ApiProtocol.ANTHROPIC_MESSAGES.value
+                    and r.get("protocol") == proto_enum.value
                     and isinstance(r.get("name"), str)
                     and r["name"].strip()
                 ]
-            catalog_entries = list(models_cache[provider_id])
+            catalog_entries = list(models_cache[cache_key])
         if profile_model_entry:
             catalog_entries.extend(profile_model_entry)
         if not catalog_entries and not profile_model:
@@ -1873,14 +1980,15 @@ async def prime_startup_warm_pool(
         provider_env = provider.get("env") if isinstance(provider.get("env"), Mapping) else {}
         proc_env = {
             **inherited_ext,
-            **dsh._external_environment({str(k): str(v) for k, v in provider_env.items()}),
+            **dsh._external_environment(dsh.effective_provider_env(provider_env)),
             KEY_ENV: api_key,
         }
 
+        state_provider_id = _acp_provider_state_id(provider_id, proto_enum)
         for perm_mode in permission_modes:
             if perm_mode not in VALID_PERMISSION_MODES:
                 continue
-            dedup = (canonical_bin, provider_id, perm_mode)
+            dedup = (canonical_bin, state_provider_id, perm_mode)
             if dedup in seen:
                 continue
             seen.add(dedup)
@@ -1894,6 +2002,7 @@ async def prime_startup_warm_pool(
                     catalog=catalog_entries,
                     fallback_model=profile_model,
                     permission_mode=perm_mode,
+                    protocol=proto_enum,
                 )
             except Exception as exc:
                 logger.warning("DSH ACP startup warm preparation failed for %s (%s): %s", provider_id, perm_mode, exc)
@@ -1905,7 +2014,7 @@ async def prime_startup_warm_pool(
                 env=proc_env,
                 cwd=str(runtime_root),
                 prepare=lambda root=state_root: ensure_state_dirs(root),
-                label=f"dsh-acp:{provider_id}:{perm_mode}",
+                label=f"dsh-acp:{state_provider_id}:{perm_mode}",
                 pool=pool,
                 target_count=1,
             )

@@ -85,9 +85,9 @@ def test_registry_exposes_exact_dsh_models_and_replace_refusal():
     from looper.agents.profile_registry import type_view
 
     view = type_view(runtimes.adapter("dsh"))
-    assert view["supported_models"] is None  # any model of a Messages provider, as for the other runtimes
+    assert view["supported_models"] is None  # any model of a Messages or OpenAI Chat provider
     assert view["auth_kinds"] == ["api_key"]
-    assert view["protocols"] == ["anthropic-messages"]
+    assert view["protocols"] == ["anthropic-messages", "openai-chat"]
     assert view["can_replace_system_prompt"] is False
     assert view["replace_system_prompt_refusal"] == runtimes.replace_refusal(runtimes.adapter("dsh"))
     for name, adapter in runtimes.ADAPTERS.items():
@@ -301,7 +301,6 @@ def test_dsh_pairing_and_binding_accept_exact_models_without_reading_a_key(dsh_p
 
 @pytest.mark.parametrize(("changes", "model", "effort"), [
     ({"auth": AuthKind.OAUTH, "oauth_runtime_type": "dsh-policy-test"}, "deepseek-flash", None),
-    ({"protocols": frozenset({ApiProtocol.OPENAI_CHAT})}, "deepseek-flash", None),
     ({"protocols": frozenset({ApiProtocol.OPENAI_RESPONSES})}, "deepseek-flash", None),
     ({}, "", None),
     ({}, "   ", None),
@@ -354,6 +353,51 @@ def test_dsh_uses_protocol_and_model_instead_of_vendor_heuristics(dsh_policy):
     provider = replace(PROVIDER, id="other-vendor", name="Other vendor", base_url="https://other.example/api",
                        protocols=frozenset({ApiProtocol.ANTHROPIC_MESSAGES, ApiProtocol.OPENAI_CHAT}))
     check_pairing(RuntimeSpec("test", "test", dsh_policy.type), provider, "deepseek-v4-pro[1m]")
+
+
+def test_dsh_openai_chat_policy_wire_model_and_stream_usage():
+    from looper.agents.runtimes.dsh import DshStream, OPENAI_PROVIDER_ID, validate_provider, wire_model_for
+
+    ark_provider = replace(
+        PROVIDER,
+        id="ark-provider",
+        name="Ark Agent Plan",
+        base_url="http://127.0.0.1:18322/v1",
+        protocols=frozenset({ApiProtocol.OPENAI_CHAT}),
+        catalog=(CatalogModel("deepseek-v4.1-flash-1214"), CatalogModel("deepseek-v4.1-flash[1m]")),
+    )
+    policy = validate_provider(ark_provider, "deepseek-v4.1-flash-1214", "high")
+    assert policy.protocol is ApiProtocol.OPENAI_CHAT
+    assert policy.route == OPENAI_PROVIDER_ID
+    assert policy.model == "deepseek-v4.1-flash-1214"
+    assert policy.base_url == "http://127.0.0.1:18322/v1"
+
+    # Non-official OpenAI gateways strip only [1m] and preserve gateway model ids verbatim.
+    assert wire_model_for("deepseek-v4.1-flash[1m]", protocol=ApiProtocol.OPENAI_CHAT, base_url="http://127.0.0.1:18322/v1") == "deepseek-v4.1-flash"
+    assert wire_model_for("deepseek-v4.1-flash", protocol=ApiProtocol.OPENAI_CHAT, base_url="https://api.deepseek.com/v1") == "deepseek-flash"
+
+    # OpenAI Chat step usage omits cacheWriteTokens (and cacheReadTokens when 0) yet remains complete.
+    stream = DshStream(model="deepseek-v4.1-flash-1214", root_only=True, protocol=ApiProtocol.OPENAI_CHAT)
+    events = stream.translate({
+        "type": "status", "phase": "step_end", "turn": 1, "step": 1,
+        "usage": {"inputTokens": 49, "outputTokens": 14, "totalTokens": 63},
+    })
+    usage_ev = next(ev for ev in events if ev["type"] == "usage")
+    assert usage_ev["root_usage_complete"] is True
+    assert usage_ev["usage_complete"] is True
+    assert usage_ev["usage"]["input_tokens"] == 49
+    assert usage_ev["usage"]["output_tokens"] == 14
+    assert usage_ev["usage"]["cache_read_tokens"] == 0
+    assert usage_ev["usage"]["cache_creation_tokens"] == 0
+
+    # Malformed cache count still invalidates completeness.
+    bad_stream = DshStream(model="deepseek-v4.1-flash-1214", root_only=True, protocol=ApiProtocol.OPENAI_CHAT)
+    bad_events = bad_stream.translate({
+        "type": "status", "phase": "step_end", "turn": 1, "step": 1,
+        "usage": {"inputTokens": 49, "outputTokens": 14, "cacheReadTokens": "bad"},
+    })
+    bad_usage = next(ev for ev in bad_events if ev["type"] == "usage")
+    assert bad_usage["root_usage_complete"] is False
 
 
 def test_dsh_registration_does_not_change_other_pairings():

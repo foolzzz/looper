@@ -181,9 +181,21 @@ CLAUDE_CODE_ALIASES: Mapping[str, str] = {
 # DeepSeek catalog aliases that resolve to canonical built-in pricing entries.
 DEEPSEEK_MODEL_ALIASES: Mapping[str, str] = {
     "deepseek-v4.1-flash": "deepseek-flash",
+    "deepseek-v4.1-flash-1214": "deepseek-flash",
     "deepseek-v4-flash": "deepseek-flash",
     "deepseek-v4.1-pro": "deepseek-v4-pro",
 }
+_DEEPSEEK_SHORT_DATE = re.compile(r"^(deepseek-v\d+(?:\.\d+)?-(?:flash|pro))-\d{4}$")
+
+
+def _deepseek_alias(base: str) -> str | None:
+    canonical = DEEPSEEK_MODEL_ALIASES.get(base)
+    if canonical is not None:
+        return canonical
+    match = _DEEPSEEK_SHORT_DATE.match(base)
+    if match is not None:
+        return DEEPSEEK_MODEL_ALIASES.get(match.group(1))
+    return None
 _CLAUDE_CODE = "claude-code"  # the Claude Code runtime's type, whose own login a provider may be
 
 _DATE = re.compile(r"-\d{8}$")
@@ -221,7 +233,7 @@ class PriceSnapshot:
         builtin = self.builtin.get(base)
         if builtin is not None:
             return builtin
-        canonical = DEEPSEEK_MODEL_ALIASES.get(base)
+        canonical = _deepseek_alias(base)
         if canonical is not None:
             normalized = self.normalized.get(canonical)
             if normalized is not None:
@@ -259,7 +271,7 @@ def pricer(provider: LegacyProviderSpec | ProviderSpec | ResolvedModel, *,
         if alias in builtin:
             fallback = builtin[alias]
         else:
-            fallback = builtin.get(DEEPSEEK_MODEL_ALIASES.get(alias, ""), ModelPrice())
+            fallback = builtin.get(_deepseek_alias(alias) or "", ModelPrice())
         # A model's one-hour write price is the built-in one: a catalog entry sets only the four.
         price = ModelPrice(**{name: getattr(entry, name) if getattr(entry, name) is not None
                              else getattr(fallback, name) for name in PRICE_FIELDS},

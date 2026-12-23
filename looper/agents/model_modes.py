@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import re
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import asyncpg
@@ -18,11 +20,12 @@ from .model_uses import (
     REGISTRY, Follows, _parse_profile, _stored_overrides, count_overrides, counted_roles, incompatibilities, restricted_session_warning,
 )
 from .runtimes import ADAPTERS, ApiProtocol, VendorType
+from .runtimes.dsh import effective_provider_env as _dsh_effective_provider_env
 from .runtimes.pricing import model_price
 from .ops import ErrorCode, OpError
 from .profile_registry import PRICE_FIELDS, ModelSpec, RegistryError, ResolvedAgentProfile, entry_name, selection_lock
 
-BUILTIN_MODE_KEYS = ("claude", "deepseek", "gemini")
+BUILTIN_MODE_KEYS = ("claude", "deepseek", "deepseek-ark", "gemini")
 SETTABLE = {use.id: use for use in REGISTRY if use.follows is None}
 _SONNET = "agent-claude-code-sonnet-5-5"
 _OPUS = "agent-claude-code-opus"
@@ -40,6 +43,8 @@ _CLAUDE_BY_ROLE = {
 CLAUDE = MappingProxyType({key: _CLAUDE_BY_ROLE.get(use.role.value, _OPUS) for key, use in SETTABLE.items()})
 DEEPSEEK_PROFILE_NAME = "dsh/deepseek-flash"
 DEEPSEEK = MappingProxyType({key: DEEPSEEK_PROFILE_NAME for key in SETTABLE})
+DEEPSEEK_ARK_PROFILE_NAME = "dsh/deepseek-ark"
+DEEPSEEK_ARK = MappingProxyType({key: DEEPSEEK_ARK_PROFILE_NAME for key in SETTABLE})
 _DEEPSEEK_FLASH_NAMES = frozenset({
     "deepseek-flash[1m]", "deepseek-flash",
     "deepseek-v4.1-flash", "deepseek-v4.1-flash[1m]",
@@ -50,7 +55,19 @@ _DEEPSEEK_BACKGROUND_NAMES = frozenset({
     "deepseek-v4.1-flash", "deepseek-v4.1-flash[1m]",
     "deepseek-v4-flash", "deepseek-v4-flash[1m]",
 })
+_DEEPSEEK_ARK_FLASH_RE = re.compile(
+    r"^deepseek-(?:flash|v\d+(?:\.\d+)?-flash)(?:-\d{4,8})?(?:\[1m\])?$"
+)
 _DEEPSEEK_ENDPOINT = "https://api.deepseek.com/anthropic"
+
+
+def _is_deepseek_ark_flash_model(name: Any) -> bool:
+    return isinstance(name, str) and bool(_DEEPSEEK_ARK_FLASH_RE.fullmatch(name))
+
+
+def _is_non_official_deepseek_url(base_url: Any) -> bool:
+    cleaned = str(base_url or "").strip()
+    return bool(cleaned) and (urlsplit(cleaned).hostname or "").lower() != "api.deepseek.com"
 
 GEMINI_NEON_MODEL = "gemini-4-neon-high"
 GEMINI_CARBON_MODEL = "gemini-4-carbon-high"
@@ -206,6 +223,97 @@ def _deepseek_materialization_candidate(
         if not model_price(parsed.resolved_model, parsed.resolved_model.model.name).complete:
             continue
         candidates.append((row, parsed))
+    if len(candidates) != 1:
+        return None
+    model_row, parsed_profile = candidates[0]
+    return _DeepSeekCandidate(runtime_row["id"], model_row["id"], parsed_profile)
+
+
+def _deepseek_ark_reasons(profile: ResolvedAgentProfile, name: str) -> list[str]:
+    resolved = profile.resolved_model
+    model = resolved.model
+    reasons = []
+    if (name != DEEPSEEK_ARK_PROFILE_NAME
+            or profile.runtime.type != "dsh"
+            or model.protocol is not ApiProtocol.OPENAI_CHAT
+            or not _is_non_official_deepseek_url(resolved.endpoint.base_url)
+            or not _is_deepseek_ark_flash_model(model.name)
+            or not (model.background_model is None or _is_deepseek_ark_flash_model(model.background_model))
+            or profile.effort not in (None, "high")
+            or profile.agent_teams):
+        reasons.append("binding_invalid")
+    try:
+        priced = model_price(profile.provider, profile.model).complete
+    except RegistryError:
+        priced = model_price(resolved, model.name).complete
+    if not priced:
+        reasons.append("prices_incomplete")
+    return reasons
+
+
+def _deepseek_ark_materialization_candidate(
+    runtimes: Sequence[Mapping[str, Any]],
+    models: Sequence[Mapping[str, Any]],
+    present: frozenset[str],
+) -> _DeepSeekCandidate | None:
+    native_dsh = [
+        row for row in runtimes
+        if row.get("type") == "dsh" and (row.get("launcher") or "native") == "native"
+    ]
+    runtime_row = next((row for row in native_dsh if row.get("id") == "rt-dsh"), None)
+    if runtime_row is None and len(native_dsh) == 1:
+        runtime_row = native_dsh[0]
+    if runtime_row is None:
+        return None
+    candidates: list[tuple[Mapping[str, Any], ResolvedAgentProfile]] = []
+    for row in models:
+        provider = row.get("provider") or {}
+        endpoint = row.get("endpoint") or {}
+        if (row.get("protocol") != ApiProtocol.OPENAI_CHAT.value
+                or not _is_deepseek_ark_flash_model(row.get("name"))
+                or not (row.get("background_model") is None or _is_deepseek_ark_flash_model(row.get("background_model")))
+                or provider.get("enabled") is not True
+                or provider.get("auth") != "api_key"
+                or provider.get("id") not in present
+                or not _is_non_official_deepseek_url(endpoint.get("base_url"))):
+            continue
+        synthetic_row = {
+            "id": "virtual:dsh/deepseek-ark",
+            "name": DEEPSEEK_ARK_PROFILE_NAME,
+            "model_id": row["id"],
+            "effort": None,
+            "builtin": False,
+            "agent_teams": False,
+            "web_search": True,
+            "custom_prompt": "",
+            "engine_options": {},
+            "fallback_profile_id": None,
+            "runtime_id": runtime_row["id"],
+            "runtime_name": runtime_row["name"],
+            "runtime_type": runtime_row["type"],
+            "runtime_executable": runtime_row.get("executable") or "",
+            "runtime_launcher": runtime_row.get("launcher") or "native",
+            "runtime_version": runtime_row.get("version"),
+            "runtime_capabilities": runtime_row.get("capabilities") or [],
+            "provider_id": provider["id"],
+            "provider_name": provider["name"],
+            "provider": provider,
+            "model": {field: row[field] for field in ModelSpec.__dataclass_fields__ if field in row},
+            "endpoint": endpoint,
+        }
+        parsed = _parse_profile(synthetic_row)
+        if not isinstance(parsed, ResolvedAgentProfile):
+            continue
+        if not model_price(parsed.resolved_model, parsed.resolved_model.model.name).complete:
+            continue
+        candidates.append((row, parsed))
+    if len(candidates) > 1:
+        ark_candidates = [
+            item for item in candidates
+            if "ark" in f"{(item[0].get('provider') or {}).get('name') or ''} {(item[0].get('endpoint') or {}).get('base_url') or ''}".lower()
+        ]
+        if len(ark_candidates) == 1:
+            candidates = ark_candidates
     if len(candidates) != 1:
         return None
     model_row, parsed_profile = candidates[0]
@@ -440,6 +548,10 @@ class Snapshot:
             _deepseek_materialization_candidate(runtimes, models, present)
             if not ids_by_name.get(DEEPSEEK_PROFILE_NAME) else None
         )
+        self.deepseek_ark_candidate = (
+            _deepseek_ark_materialization_candidate(runtimes, models, present)
+            if not ids_by_name.get(DEEPSEEK_ARK_PROFILE_NAME) else None
+        )
         self.gemini_candidate = _gemini_materialization_candidate(
             runtimes, providers, models, ids_by_name, self.profiles,
         )
@@ -447,6 +559,10 @@ class Snapshot:
         for key, name in DEEPSEEK.items():
             ids = ids_by_name.get(name, [])
             deepseek[key] = Assignment(ids[0] if len(ids) == 1 else None, name)
+        deepseek_ark = {}
+        for key, name in DEEPSEEK_ARK.items():
+            ids = ids_by_name.get(name, [])
+            deepseek_ark[key] = Assignment(ids[0] if len(ids) == 1 else None, name)
         gemini = {}
         for key, name in GEMINI.items():
             ids = ids_by_name.get(name, [])
@@ -456,6 +572,7 @@ class Snapshot:
                 key: Assignment(value, self.names.get(value, "")) for key, value in CLAUDE.items()
             }),
             "deepseek": Mode("deepseek", "deepseek", deepseek),
+            "deepseek-ark": Mode("deepseek-ark", "deepseek-ark", deepseek_ark),
             "gemini": Mode("gemini", "gemini", gemini),
         }
 
@@ -472,6 +589,8 @@ class Snapshot:
             return self.profiles.get(assignment.profile_id)
         if mode_key == "deepseek" and self.deepseek_candidate is not None:
             return self.deepseek_candidate.profile
+        if mode_key == "deepseek-ark" and self.deepseek_ark_candidate is not None:
+            return self.deepseek_ark_candidate.profile
         return None
 
     def mode(self, key: str) -> Mode:
@@ -530,6 +649,12 @@ class Snapshot:
                     else:
                         choices = self.ids_by_name.get(assignment.profile_name, [])
                         reasons.append("profile_name_ambiguous" if choices else "profile_missing")
+                elif mode.key == "deepseek-ark":
+                    if self.deepseek_ark_candidate is not None:
+                        profile = self.deepseek_ark_candidate.profile
+                    else:
+                        choices = self.ids_by_name.get(assignment.profile_name, [])
+                        reasons.append("profile_name_ambiguous" if choices else "profile_missing")
                 elif mode.key == "gemini":
                     tier = (self.gemini_candidate.tiers.get(assignment.profile_name)
                             if self.gemini_candidate is not None else None)
@@ -566,13 +691,19 @@ class Snapshot:
                         reasons.extend(_deepseek_reasons(profile, assignment.profile_name))
                     else:
                         reasons.append("binding_invalid")
+                elif mode.key == "deepseek-ark":
+                    if isinstance(profile, ResolvedAgentProfile):
+                        reasons.extend(_deepseek_ark_reasons(profile, assignment.profile_name))
+                    else:
+                        reasons.append("binding_invalid")
                 elif mode.key == "gemini":
                     if isinstance(profile, ResolvedAgentProfile):
                         reasons.extend(_gemini_reasons(profile, assignment.profile_name))
                     else:
                         reasons.append("binding_invalid")
                 if (isinstance(profile, ResolvedAgentProfile) and profile.runtime.type == "dsh"
-                        and ADAPTERS["dsh"].task_manager_launch and profile.resolved_model.provider.env):
+                        and ADAPTERS["dsh"].task_manager_launch
+                        and _dsh_effective_provider_env(profile.resolved_model.provider.env)):
                     reasons.append("provider_env_unsupported")
             if use.follows is None and not use.independent and len(by_role.get(use.role, ())) > 1:
                 reasons.append("shared_role_layer")
@@ -908,34 +1039,49 @@ def _gemini_needs_materialize(state: Snapshot) -> bool:
     )
 
 
+def _deepseek_materialize_target(state: Snapshot, key: str) -> tuple[str, _DeepSeekCandidate | None] | None:
+    if key == "deepseek":
+        return DEEPSEEK_PROFILE_NAME, state.deepseek_candidate
+    if key == "deepseek-ark":
+        return DEEPSEEK_ARK_PROFILE_NAME, state.deepseek_ark_candidate
+    return None
+
+
 async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
     _require_usable(await get_mode(key))
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         mode = state.mode(key)
-        materialize_deepseek = (key == "deepseek" and state.deepseek_candidate is not None
-                                and all(item.profile_id is None for item in mode.assignments.values()))
+        ds_target = _deepseek_materialize_target(state, key)
+        materialize_deepseek = (
+            ds_target is not None
+            and ds_target[1] is not None
+            and all(item.profile_id is None for item in mode.assignments.values())
+        )
         materialize_gemini = key == "gemini" and _gemini_needs_materialize(state)
         if materialize_deepseek:
-            candidate = state.deepseek_candidate
+            assert ds_target is not None and ds_target[1] is not None
+            ds_profile_name, candidate = ds_target
             model_locked = await db.lock_model(conn, candidate.model_id)
             runtime_locked = await conn.fetchval(
                 "SELECT id FROM agent_runtimes WHERE id = $1 FOR KEY SHARE", candidate.runtime_id)
             # Re-read under lock_model/runtime lock: a concurrent profile creation (which does not hold
             # selection_lock) or model/provider edit may have landed before our locks were acquired.
             await conn.fetchval(
-                "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
+                "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", ds_profile_name)
             state = await snapshot(pool=conn)
             mode = state.mode(key)
+            refreshed_target = _deepseek_materialize_target(state, key)
+            refreshed_candidate = refreshed_target[1] if refreshed_target is not None else None
             materialize_deepseek = (
                 model_locked is not None
                 and runtime_locked is not None
-                and state.deepseek_candidate is not None
+                and refreshed_candidate is not None
                 and all(item.profile_id is None for item in mode.assignments.values())
-                and state.deepseek_candidate.model_id == candidate.model_id
-                and state.deepseek_candidate.runtime_id == candidate.runtime_id
+                and refreshed_candidate.model_id == candidate.model_id
+                and refreshed_candidate.runtime_id == candidate.runtime_id
             )
-            if (not materialize_deepseek and state.deepseek_candidate is not None
+            if (not materialize_deepseek and refreshed_candidate is not None
                     and any(item.profile_id is None for item in mode.assignments.values())):
                 raise OpError(
                     ErrorCode.CONFLICT,
@@ -979,12 +1125,14 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
         impact = await _impact(conn, state, mode, view)
         if not acknowledge and _needs_acknowledgement(impact):
             return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
-        if materialize_deepseek and state.deepseek_candidate is not None:
+        active_ds = _deepseek_materialize_target(state, key)
+        if materialize_deepseek and active_ds is not None and active_ds[1] is not None:
+            ds_profile_name, ds_candidate = active_ds
             try:
                 profile_id = await db.insert_profile({
-                    "name": DEEPSEEK_PROFILE_NAME,
-                    "runtime_id": state.deepseek_candidate.runtime_id,
-                    "model_id": state.deepseek_candidate.model_id,
+                    "name": ds_profile_name,
+                    "runtime_id": ds_candidate.runtime_id,
+                    "model_id": ds_candidate.model_id,
                     "effort": None,
                     "agent_teams": False,
                     "web_search": True,
@@ -992,7 +1140,7 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
             except asyncpg.UniqueViolationError:
                 # A concurrent profile creation won the name race after our check: lock and re-read the winner.
                 winner_id = await conn.fetchval(
-                    "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
+                    "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", ds_profile_name)
                 if winner_id is None:
                     raise OpError(
                         ErrorCode.CONFLICT,
@@ -1016,7 +1164,7 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
             assignments = {use_id: profile_ids[profile_name] for use_id, profile_name in GEMINI.items()}
         else:
             assignments = {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE}
-        if key in ("deepseek", "gemini") and any(pid is None for pid in assignments.values()):
+        if key in ("deepseek", "deepseek-ark", "gemini") and any(pid is None for pid in assignments.values()):
             raise OpError(ErrorCode.CONFLICT, f"the {key} model changed concurrently; retry switching modes")
         await _apply_mode_assignments(conn, assignments)
         await _set_active(conn, key)

@@ -89,7 +89,7 @@ def test_update_schema_rejects_identity_before_accessing_database(changes):
 @pytest.mark.parametrize("runtime_type,protocols", [
     ("claude-code", {"anthropic-messages", "openai-chat"}), ("codex", {"openai-responses"}),
     ("omp", {"anthropic-messages", "openai-chat", "openai-responses"}), ("grok", set()),
-    ("pi", {"openai-chat", "openai-responses"}), ("dsh", {"anthropic-messages"})])
+    ("pi", {"openai-chat", "openai-responses"}), ("dsh", {"anthropic-messages", "openai-chat"})])
 def test_service_runtime_filter_obeys_adapter_pairing(runtime_type, protocols, monkeypatch):
     rows = [_row(name="deepseek-flash", protocol=protocol.value) for protocol in service.ApiProtocol]
     monkeypatch.setattr(db, "list_models", AsyncMock(return_value=rows))
@@ -113,7 +113,7 @@ def test_runtime_type_offers_only_its_effort_levels(runtime_type, levels):
     ("pi", "openai-responses", "gpt-6.1-sol", "extreme", "pi effort"),
     ("dsh", "anthropic-messages", "deepseek-flash", "medium", "DSH effort"),
     ("pi", "anthropic-messages", "deepseek-flash", None, "exact protocol"),
-    ("dsh", "openai-chat", "deepseek-flash", None, "exact protocol"),
+    ("dsh", "openai-responses", "deepseek-flash", None, "exact protocol"),
 ])
 def test_config_import_rejects_incompatible_runtime_model_and_effort(
     monkeypatch, runtime_type, protocol, model, effort, error,

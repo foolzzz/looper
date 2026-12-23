@@ -100,7 +100,7 @@ class DshRunnerRuntime(DshRuntime):
             provider = launch.profile.provider
         except RegistryError as exc:
             raise RuntimeUnsupported(str(exc)) from None
-        if provider.env:
+        if dsh.effective_provider_env(provider.env):
             raise RuntimeUnsupported(_PROVIDER_ENV)
         if dsh._web_search(launch):
             raise RuntimeUnsupported("the DSH runner has no web search; unset DSH_ALLOW_WEB_SEARCH or use the CLI path")
@@ -134,6 +134,11 @@ class DshRunnerRuntime(DshRuntime):
     def _descriptor(self, launch: Launch, prompt_path: Path, **fields) -> Descriptor:
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
+        if policy.protocol is not ApiProtocol.ANTHROPIC_MESSAGES:
+            raise RuntimeUnsupported(
+                'the legacy DSH SDK runner supports anthropic-messages only; '
+                'set [runtimes] dsh = "acp" or "cli" for openai-chat'
+            )
         if launch.platform_tools_only:
             # Only Looper's platform tools: no built-in tool (the runner's session then registers none, and its
             # guard refuses any other name) and no directory to read. Only the Manager has such a session.

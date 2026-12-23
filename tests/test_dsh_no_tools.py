@@ -652,3 +652,111 @@ def test_dsh_session_max_tokens_leaves_positive_compaction_budget(tmp_path):
         {"is_error": True, "result": "prompt is too long and maximum context length", "errors": ["network error"]},
         Evidence())
     assert prose_only is None
+
+
+def test_openai_chat_no_tools_patch_bootstrap_gate_and_audit(tmp_path):
+    import shutil
+    import subprocess
+    from looper.agents.agent_settings import AgentSettings
+    from looper.agents.profile_registry import CatalogModel, LegacyProviderSpec
+    from looper.agents.runtimes import ApiProtocol, AuthKind
+    from looper.agents.runtimes.pricing import model_price
+
+    ark_provider = LegacyProviderSpec(
+        "prov-ark", "ark-agent-plan", AuthKind.API_KEY, frozenset({ApiProtocol.OPENAI_CHAT}), None,
+        "http://127.0.0.1:18322/v1", (CatalogModel("deepseek-v4.1-flash-1214", context_window=1_048_576),),
+        env=(("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "786432"),),
+        api_key="sk-ark-toolless",
+    )
+    assert model_price(ark_provider, "deepseek-v4.1-flash-1214").complete
+    profile = resolved_profile(
+        "dsh-ark-advisor", "dsh/deepseek-ark",
+        RuntimeSpec("rt-dsh", "DSH", "dsh", _installation(tmp_path), dsh.DshRuntime().capabilities),
+        ark_provider, "deepseek-v4.1-flash-1214",
+    )
+    launch = Launch(
+        AgentSettings(profile=profile, max_budget_usd=0.012), EMPTY_LIBRARY,
+        role=AgentType.ADVISOR, access=Access.ADVISOR, use_id="advisor",
+    )
+    # Foreign Claude-Code-only preset env vars are ignored (not refused and not injected) by DSH no_tools.
+    child = launch.environment()
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in child
+    rows = dsh._launch_patch(launch, tmp_path)
+    disabled = {row["id"] for row in rows if row.get("disabled") is True}
+    assert "llm-deepseek" in disabled and "llm-pi-ai" not in disabled
+    pi_row = next(row for row in rows if row["id"] == "llm-pi-ai" and "config" in row)
+    model_cfg = pi_row["config"]["providers"][dsh.OPENAI_PROVIDER_ID]["models"][0]
+    assert model_cfg["id"] == "deepseek-v4.1-flash-1214"
+    assert model_cfg["maxTokens"] == 10_000  # 0.012 / 1.20 * 1_000_000
+
+    assert dsh._messages_url(launch) == "http://127.0.0.1:18322/v1/chat/completions"
+    bootstrap_js = dsh._bootstrap_files(_installation(tmp_path), LOOPER_TEXT, launch)["looper-bootstrap.mjs"]
+    assert '"protocol": "openai-chat"' in bootstrap_js
+    assert '"messagesUrl": "http://127.0.0.1:18322/v1/chat/completions"' in bootstrap_js
+    assert '"max_completion_tokens"' in bootstrap_js
+
+    # DshStream accepts OpenAI Chat request audit + usage without cacheWriteTokens.
+    stream = dsh.DshStream(
+        model=launch.model, require_session=True, no_tools=True, root_only=True,
+        protocol=ApiProtocol.OPENAI_CHAT,
+    )
+    for event in [
+        {"type": "session", "sessionId": "s-ark"},
+        {"type": dsh.NO_TOOLS_AUDIT, "seq": 1, "path": "/v1/chat/completions",
+         "model": "deepseek-v4.1-flash-1214",
+         "keys": ["max_completion_tokens", "messages", "model", "reasoning_effort", "store", "stream", "stream_options"]},
+        {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+         "usage": {"inputTokens": 40, "outputTokens": 12, "totalTokens": 52}},
+        {"type": "final", "text": "ok"},
+        {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}},
+    ]:
+        list(stream.translate(event))
+    result = stream._result(0)
+    assert result["is_error"] is False and result["usage_complete"] is True
+
+    # Real Node check of dsh_bootstrap.mjs openai-chat gatedFetch (accepts valid, rejects tools / over-cap / 2nd req).
+    node_script = f"""
+import {{ createBootstrap }} from {json.dumps(Path(dsh.__file__).with_name('dsh_bootstrap.mjs').resolve().as_uri())};
+globalThis[Symbol.for('looper.dsh.providerKey')] = 'sk-ark-toolless';
+globalThis.fetch = async () => ({{ ok: true, status: 200 }});
+const fakeExe = {json.dumps(str(Path(shutil.which('dsh') or _installation(tmp_path))))};
+await createBootstrap({{
+  executable: fakeExe,
+  text: 'System text',
+  noTools: true,
+  protocol: 'openai-chat',
+  messagesUrl: 'http://127.0.0.1:18322/v1/chat/completions',
+  model: 'deepseek-v4.1-flash-1214',
+  requestKeys: {json.dumps(list(dsh.NO_TOOLS_OPENAI_REQUEST_KEYS))},
+  connect: ['127.0.0.1:18322'],
+  maxTokens: 10000,
+}});
+const checkErr = async (fn, substr) => {{
+  try {{ await fn(); throw new Error('expected throw'); }}
+  catch (e) {{ if (!String(e.message).includes(substr)) throw new Error(`unexpected: ${{e.message}}`); }}
+}};
+await checkErr(() => globalThis.fetch('http://127.0.0.1:18322/v1/chat/completions', {{
+  body: JSON.stringify({{ model: 'deepseek-v4.1-flash-1214', messages: [{{ role: 'user', content: 'hi' }}], tools: [] }})
+}}), 'outside the allowed set');
+await checkErr(() => globalThis.fetch('http://127.0.0.1:18322/v1/chat/completions', {{
+  body: JSON.stringify({{ model: 'deepseek-v4.1-flash-1214', messages: [{{ role: 'user', content: 'hi' }}], max_completion_tokens: 99999 }})
+}}), 'more output');
+await globalThis.fetch('http://127.0.0.1:18322/v1/chat/completions', {{
+  body: JSON.stringify({{
+    model: 'deepseek-v4.1-flash-1214',
+    messages: [{{ role: 'system', content: 'sys' }}, {{ role: 'user', content: [{{ type: 'text', text: 'hi' }}] }}],
+    max_completion_tokens: 2048,
+    stream: true,
+    stream_options: {{ include_usage: true }},
+    store: false,
+    reasoning_effort: 'high',
+  }})
+}});
+await checkErr(() => globalThis.fetch('http://127.0.0.1:18322/v1/chat/completions', {{
+  body: JSON.stringify({{ model: 'deepseek-v4.1-flash-1214', messages: [{{ role: 'user', content: 'hi' }}], max_completion_tokens: 100 }})
+}}), 'second request');
+"""
+    if shutil.which("dsh") and shutil.which("node"):
+        done = subprocess.run(["node", "--input-type=module", "-e", node_script], capture_output=True, text=True, timeout=15)
+        assert done.returncode == 0, done.stderr
+        assert '"type":"looper_request_audit"' in done.stdout and '"/v1/chat/completions"' in done.stdout
