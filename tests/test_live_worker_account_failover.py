@@ -404,7 +404,7 @@ def test_restart_and_stop_workers_clean_up_lingering_coordinator_and_in_memory_h
 
         with (
             patch("looper.agents.projects.db_tasks.get_task", new=AsyncMock(return_value=task_row)),
-            patch("looper.agents.projects.db_tasks.update_task_status", new=AsyncMock()),
+            patch("looper.agents.projects.db_tasks.reset_task_for_restart", new=AsyncMock(return_value=True)),
             patch("looper.agents.live_workers.db_live_workers.list_dispatches", new=AsyncMock(return_value=[])),
             patch("looper.agents.live_workers.db_live_workers.update_dispatch", new=AsyncMock(return_value={
                 "id": "lw-orphan", "task_id": "task-rst1", "manager_id": "manager", "work_dir": "/tmp/ws",
