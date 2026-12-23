@@ -65,7 +65,7 @@ async function visibleToolNames(ctx) {
 }
 
 // The required runner is the single startup boundary for Looper's contributions.
-export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null }) {
+export async function createBootstrap({ executable, text, mcp = [], readOnly = false, omissions = [], noTools = false, messagesUrl, model, requestKeys = [], connect = [], maxTokens = null, protocol = 'anthropic-messages' }) {
   // Before the headless packages load. A tool-less run has no key in its environment.
   const providerKey = noTools ? takeProviderKey() : undefined;
   if (noTools && providerKey === undefined) throw new Error('the provider key was not handed off');
@@ -111,7 +111,11 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
     const send = globalThis.fetch;
     let sent = 0;
     globalThis.fetch = async function gatedFetch(input, init) {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : undefined;
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : (input !== null && typeof input === 'object' && typeof input.url === 'string' ? input.url : undefined);
       if (url !== messagesUrl) throw new Error('LOOPER_NO_TOOLS: a request to anything but the configured Messages endpoint');
       let body;
       try { body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined; } catch { body = undefined; }
@@ -128,14 +132,38 @@ export async function createBootstrap({ executable, text, mcp = [], readOnly = f
         // Only the default (five-minute) ephemeral mark, never a lifetime: DSH writes no cache priced by its duration.
         (block.cache_control === undefined || (block.cache_control !== null && typeof block.cache_control === 'object' &&
           Object.keys(block.cache_control).length === 1 && block.cache_control.type === 'ephemeral')));
-      const turn = Array.isArray(body.messages) && body.messages.length === 1 ? body.messages[0] : undefined;
-      if (turn === undefined || turn.role !== 'user' || Object.keys(turn).some(key => !['role', 'content'].includes(key)) ||
-          !(typeof turn.content === 'string' || texts(turn.content)) ||
-          !(typeof body.system === 'string' || texts(body.system))) {
-        throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
-      }
-      if (maxTokens !== null && !(Number.isInteger(body.max_tokens) && body.max_tokens >= 1 && body.max_tokens <= maxTokens)) {
-        throw new Error('LOOPER_NO_TOOLS: a request that asks for more output than the run may pay for');
+      if (protocol === 'openai-chat') {
+        const msgs = Array.isArray(body.messages) ? body.messages : [];
+        if (msgs.length < 1 || msgs.length > 2) {
+          throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
+        }
+        const sysTurn = msgs.length === 2 ? msgs[0] : undefined;
+        const userTurn = msgs[msgs.length - 1];
+        const validTurn = (turn, roles) =>
+          turn !== null && typeof turn === 'object' && !Array.isArray(turn) &&
+          roles.includes(turn.role) && Object.keys(turn).every(key => ['role', 'content'].includes(key)) &&
+          (typeof turn.content === 'string' || texts(turn.content));
+        if ((sysTurn !== undefined && !validTurn(sysTurn, ['system', 'developer'])) || !validTurn(userTurn, ['user'])) {
+          throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
+        }
+        if (maxTokens !== null) {
+          const cap = body.max_completion_tokens ?? body.max_tokens;
+          if (!(Number.isInteger(cap) && cap >= 1 && cap <= maxTokens) ||
+              (body.max_completion_tokens !== undefined && body.max_tokens !== undefined &&
+               body.max_completion_tokens !== body.max_tokens)) {
+            throw new Error('LOOPER_NO_TOOLS: a request that asks for more output than the run may pay for');
+          }
+        }
+      } else {
+        const turn = Array.isArray(body.messages) && body.messages.length === 1 ? body.messages[0] : undefined;
+        if (turn === undefined || turn.role !== 'user' || Object.keys(turn).some(key => !['role', 'content'].includes(key)) ||
+            !(typeof turn.content === 'string' || texts(turn.content)) ||
+            !(typeof body.system === 'string' || texts(body.system))) {
+          throw new Error('LOOPER_NO_TOOLS: a request that is not one user turn of text under a text system prompt');
+        }
+        if (maxTokens !== null && !(Number.isInteger(body.max_tokens) && body.max_tokens >= 1 && body.max_tokens <= maxTokens)) {
+          throw new Error('LOOPER_NO_TOOLS: a request that asks for more output than the run may pay for');
+        }
       }
       if (body.model !== model) throw new Error('LOOPER_NO_TOOLS: a request for another model than the configured one');
       if (sent > 0) throw new Error('LOOPER_NO_TOOLS: a second request');

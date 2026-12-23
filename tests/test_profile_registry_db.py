@@ -231,7 +231,7 @@ def test_dsh_policy_refuses_invalid_profile_create_and_edit(
 
 
 @pytest.mark.parametrize("protocol,base_url", [
-    ("openai-chat", "https://gateway.example"), ("openai-responses", "https://gateway.example"),
+    ("openai-responses", "https://gateway.example"),
     ("anthropic-messages", "ftp://gateway.example"), ("anthropic-messages", "https://"),
 ])
 def test_dsh_policy_refuses_incompatible_endpoints_and_rolls_back_updates(

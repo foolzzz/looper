@@ -1303,6 +1303,79 @@ def test_deepseek_v4_catalog_aliases_normalize_to_dsh_wire_ids(catalog_model: st
     assert dsh_acp._uses_builtin_catalog(normalized) is True
 
 
+def test_dsh_acp_openai_chat_patch_resident_command_and_warm_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import runtimes
+
+    exe = tmp_path / "dsh"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    prompt = tmp_path / ".local" / "prompts" / "sys.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text("System contract", encoding="utf-8")
+
+    # 1. Patch switches to llm-pi-ai (openai-completions) and disables llm-deepseek.
+    rows = build_acp_patch(
+        base_url="http://127.0.0.1:18322/v1",
+        models=[{"id": "deepseek-v4.1-flash-1214", "contextWindow": 1_048_576, "maxTokens": 256_000}],
+        protocol=ApiProtocol.OPENAI_CHAT,
+    )
+    disabled = {row["id"] for row in rows if row.get("disabled") is True}
+    assert "llm-deepseek" in disabled
+    assert "llm-pi-ai" not in disabled
+    by_id = {row["id"]: row["config"] for row in rows if "config" in row}
+    assert by_id["agent-default-model"]["provider"] == dsh_acp.OPENAI_PROVIDER_ROUTE
+    assert by_id["agent-default-model"]["model"] == "deepseek-v4.1-flash-1214"
+    assert by_id["acp"] == {"provider": dsh_acp.OPENAI_PROVIDER_ROUTE, "model": "deepseek-v4.1-flash-1214"}
+    pi_route = by_id["llm-pi-ai"]["providers"][dsh_acp.OPENAI_PROVIDER_ROUTE]
+    assert pi_route["api"] == "openai-completions"
+    assert pi_route["baseURL"] == "http://127.0.0.1:18322/v1"
+    assert pi_route["apiKeyEnv"] == dsh.KEY_ENV
+    assert pi_route["models"][0]["id"] == "deepseek-v4.1-flash-1214"
+
+    # 2. resident_command + parse_resident_command preserve --provider-route looper-openai.
+    provider = LegacyProviderSpec(
+        id="prov-ark",
+        name="ark-agent-plan",
+        auth=AuthKind.API_KEY,
+        protocols=frozenset({ApiProtocol.OPENAI_CHAT}),
+        base_url="http://127.0.0.1:18322/v1",
+        catalog=(CatalogModel("deepseek-v4.1-flash-1214", context_window=1_048_576),),
+        api_key="sk-ark-test",
+    )
+    runtime_spec = RuntimeSpec("rt-dsh", "DSH", "dsh", str(exe), DshAcpRuntime().capabilities)
+    profile = resolved_profile("agent-ark", "dsh/deepseek-ark", runtime_spec, provider, "deepseek-v4.1-flash-1214")
+    adapter = DshAcpRuntime(dsh_bin=exe, runtime_root=tmp_path)
+    monkeypatch.setitem(runtimes.ADAPTERS, "dsh", adapter)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
+    cmd = adapter.resident_command(str(exe), cwd=tmp_path, prompt_file=prompt, launch=launch)
+    assert "--provider-route" in cmd and cmd[cmd.index("--provider-route") + 1] == "looper-openai"
+    spec = parse_resident_command(cmd, label="worker", cwd=str(tmp_path))
+    assert ("model", '["looper-openai","deepseek-v4.1-flash-1214"]') in spec.config_options
+    assert ("reasoning_effort", "high") in spec.config_options
+
+    # 3. prime_startup_warm_pool warms openai-chat DSH profiles with distinct account_key.
+    scheduled_keys: list[tuple[WarmProcessKey, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        dsh_acp,
+        "schedule_initialized_prewarm",
+        lambda key, **kwargs: scheduled_keys.append((key, kwargs)) or asyncio.create_task(asyncio.sleep(0)),
+    )
+    profiles = [
+        {
+            "id": "p-ark-dsh",
+            "model": {"name": "deepseek-v4.1-flash-1214", "context_window": 1_048_576},
+            "runtime_type": "dsh",
+            "runtime_executable": str(exe),
+            "provider_id": "prov-ark",
+            "endpoint": {"protocol": "openai-chat", "base_url": "http://127.0.0.1:18322/v1"},
+            "provider": {"id": "prov-ark", "auth": "api_key", "api_key": "sk-ark-test", "enabled": True, "env": {}},
+        }
+    ]
+    asyncio.run(prime_startup_warm_pool(tmp_path, profiles=profiles, pool=WarmAcpPool(max_total=4)))
+    assert len(scheduled_keys) == 1
+    assert scheduled_keys[0][0].account_key == "prov-ark:openai-chat"
+
+
 def _make_single_model_launch(
     role: AgentType,
     *,
@@ -1492,4 +1565,3 @@ def test_dsh_acp_launch_handles_new_model_and_updated_context_window(tmp_path: P
     }
     assert models_shrunk["custom-model-a"]["contextWindow"] == 131_072
     assert models_shrunk["custom-model-b"]["contextWindow"] == 262_144
-

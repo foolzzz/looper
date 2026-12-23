@@ -313,7 +313,7 @@ def _registry_state(server):
 @pytest.mark.parametrize("runtime, exact_model, compatible, incompatible", [
     ("claude-code", MODEL_NAME, "anthropic-messages", "openai-responses"),
     ("pi", MODEL_NAME, "openai-responses", "anthropic-messages"),
-    ("dsh", "deepseek-flash[1m]", "anthropic-messages", "openai-chat"),
+    ("dsh", "deepseek-flash[1m]", "anthropic-messages", "openai-responses"),
 ])
 def test_incompatible_protocol_cannot_create_profile(dashboard_server, runtime, exact_model, compatible, incompatible):
     """Negative control: the same name on a different protocol must not pair."""

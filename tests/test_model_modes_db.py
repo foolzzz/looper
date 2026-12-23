@@ -11,7 +11,7 @@ def test_save_copy_update_and_delete_preserve_global_profiles(monkeypatch):
         before = await list_uses()
         initial = await model_modes.list_modes()
         assert initial["current_key"] == "claude"
-        assert [m["key"] for m in initial["modes"]] == ["claude", "deepseek", "gemini"]
+        assert [m["key"] for m in initial["modes"]] == ["claude", "deepseek", "deepseek-ark", "gemini"]
         assert all(m["builtin"] for m in initial["modes"])
         assert not initial["modes"][1]["usable"]
         saved = await model_modes.copy_mode("claude", "My Claude")
@@ -1223,5 +1223,77 @@ def test_builtin_gemini_mode_auto_materializes_refreshes_capabilities_and_round_
             "FROM llm_models WHERE provider_id = 'prov-agy-login' AND name = 'gemini-4-neon-high'"
         )
         assert tuple(backfilled) == (0.0, 0.0, 0.0, 0.0)
+
+    run_db(check, monkeypatch)
+
+
+def test_builtin_deepseek_ark_auto_materializes_prefers_ark_and_enforces_strict_mode(monkeypatch):
+    from looper.agents import chat_settings
+    from looper.agents.agent_settings import AgentType, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource, check_choice, run_selection
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_acp import DshAcpRuntime
+
+    acp = DshAcpRuntime()
+    monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "not_required")
+
+    async def check(pool):
+        monkeypatch.setitem(ADAPTERS, "dsh", acp)
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-dsh', 'DSH', 'dsh', 'native', $1)",
+            [item.value for item in acp.capabilities],
+        )
+        # Seed two openai-chat providers (one generic gateway, one Ark with default DeepSeek preset env)
+        # to verify Ark tie-breaking and that foreign CLAUDE_CODE_* preset env vars do not block DSH modes.
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type, env) VALUES "
+            "('prov-generic-gw', 'Generic Gateway', 'api_key', 'custom', '[]'::jsonb), "
+            "('prov-ark-plan', 'ark-agent-plan', 'api_key', 'deepseek', "
+            "'[{\"key\":\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\",\"value\":\"786432\"}]'::jsonb)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) VALUES "
+            "('prov-generic-gw', 'openai-chat', 'https://gw.example.invalid/v1'), "
+            "('prov-ark-plan', 'openai-chat', 'http://127.0.0.1:18322/v1')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, context_window) VALUES "
+            "('model-generic-flash', 'prov-generic-gw', 'openai-chat', 'deepseek-v4.1-flash', 1048576), "
+            "('model-ark-flash', 'prov-ark-plan', 'openai-chat', 'deepseek-v4.1-flash-1214', 1048576)"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_secrets VALUES "
+            "('prov-generic-gw', 'synthetic-key-1'), ('prov-ark-plan', 'synthetic-key-2')"
+        )
+
+        # Preview resolves the unique Ark candidate cleanly without creating any profile yet.
+        preview = await model_modes.get_mode("deepseek-ark")
+        assert preview["builtin"] is True
+        assert preview["usable"] is True
+        assert all(item["reasons"] == [] for item in preview["items"])
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE name = 'dsh/deepseek-ark'") == 0
+
+        # Switching atomically materializes dsh/deepseek-ark bound to model-ark-flash.
+        applied = await model_modes.switch_mode("deepseek-ark", acknowledge=True)
+        assert applied["status"] == "applied"
+        assert applied["mode"]["current"] is True
+        assert applied["mode"]["usable"] is True
+        created = await pool.fetchrow("SELECT id, model_id FROM agent_profiles WHERE name = 'dsh/deepseek-ark'")
+        assert created is not None and created["model_id"] == "model-ark-flash"
+
+        # mode_selection tracks outside-mode choices and enforces strict mode for deepseek-ark.
+        claude_worker = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["worker"], static=True)
+        marker = await run_selection("worker", claude_worker.profile, ChoiceSource.OPERATOR)
+        assert marker is not None
+        assert marker["mode_id"] == "deepseek-ark"
+        assert marker["assigned_profile_id"] == created["id"]
+
+        await model_modes.update_mode("deepseek-ark", strict=True)
+        with pytest.raises(OpError) as strict_err:
+            await check_choice("worker", model_modes.CLAUDE["worker"], ChoiceSource.PLANNER, task_id=None)
+        assert strict_err.value.details["reason"] == "outside_model_mode"
+        assert strict_err.value.details["allowed_profile_ids"] == [created["id"]]
+        await model_modes.update_mode("deepseek-ark", strict=False)
 
     run_db(check, monkeypatch)

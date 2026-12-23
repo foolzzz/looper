@@ -161,3 +161,36 @@ it("renders built-in gemini mode alongside claude and deepseek as read-only and 
   expect(container.textContent).toContain("当前模式 gemini");
   expect(onApplied).toHaveBeenCalledTimes(1);
 });
+
+it("renders built-in deepseek-ark mode hint and switches cleanly", async () => {
+  const deepseekArk = {
+    key: "deepseek-ark", name: "deepseek-ark", builtin: true, usable: true, deviations: [],
+    items: [
+      { use_id: "manager", profile_id: "agent-ark", profile_name: "dsh/deepseek-ark", follows: null, reasons: [] },
+    ],
+  };
+  const onApplied = vi.fn();
+  root = createRoot(container);
+  call.mockResolvedValueOnce({
+    modes: [mode, deepseekArk], current_key: "claude", assignments: {}, matching_keys: [], operator: true,
+  });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={onApplied} />));
+
+  expect(container.textContent).toContain("deepseek-ark");
+  expect(container.textContent).toContain("DSH · Ark DeepSeek（OpenAI 协议）");
+  const arkRow = [...container.querySelectorAll("li")].find((li) => li.querySelector("h3")?.textContent === "deepseek-ark")!;
+  const switchBtn = [...arkRow.querySelectorAll("button")].find((el) => el.textContent === "切换")!;
+  expect(switchBtn.disabled).toBe(false);
+
+  call.mockResolvedValueOnce({ status: "applied", mode: deepseekArk });
+  call.mockResolvedValueOnce({
+    modes: [mode, deepseekArk], current_key: "deepseek-ark", active_key: "deepseek-ark", assignments: {}, matching_keys: [], operator: true,
+  });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => switchBtn.click());
+
+  expect(call).toHaveBeenCalledWith("/api/v1/model_modes/switch", { key: "deepseek-ark" }, { signal: undefined });
+  expect(container.textContent).toContain("当前模式 deepseek-ark");
+  expect(onApplied).toHaveBeenCalledTimes(1);
+});

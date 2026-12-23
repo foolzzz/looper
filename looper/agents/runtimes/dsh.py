@@ -47,8 +47,10 @@ if TYPE_CHECKING:
 
 
 PROVIDER_ID = "deepseek-official"
+OPENAI_PROVIDER_ID = "looper-openai"
 KEY_ENV = "DEEPSEEK_API_KEY"
 DEFAULT_BASE_URL = "https://api.deepseek.com/anthropic"
+DEFAULT_OPENAI_BASE_URL = "https://api.deepseek.com/v1"
 # ``off`` turns the model's reasoning off; empty keeps the default, ``high``.
 EFFORT_LEVELS = ("off", "low", "high", "max")
 # Catalog aliases whose wire id differs. Any other model id is sent unchanged:
@@ -63,6 +65,46 @@ MODEL_MAP = {
     "deepseek-v4.1-pro": "deepseek-v4-pro",
     "deepseek-v4.1-pro[1m]": "deepseek-v4-pro",
 }
+
+
+def wire_model_for(
+    model: str,
+    *,
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES,
+    base_url: str = "",
+) -> str:
+    """Normalize a configured model id for DSH's wire request.
+
+    Anthropic Messages and official ``api.deepseek.com`` endpoints rewrite known
+    DeepSeek catalog aliases via ``MODEL_MAP``. Third-party OpenAI-compatible
+    gateways (such as Ark) receive the configured model id verbatim, stripping
+    only Looper's trailing ``[1m]`` context-window tag if present.
+    """
+    raw = model.strip()
+    host = (urlsplit(base_url).hostname or "").lower() if base_url else ""
+    if protocol is ApiProtocol.ANTHROPIC_MESSAGES or host == "api.deepseek.com":
+        return MODEL_MAP.get(raw, raw)
+    return raw[:-4] if raw.endswith("[1m]") else raw
+
+
+def openai_pi_ai_model_entry(
+    model_id: str,
+    *,
+    context_window: int | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build one ``llm-pi-ai`` OpenAI Chat Completions model descriptor."""
+    entry: dict[str, Any] = {
+        "id": model_id,
+        "input": ["text", "image"],
+        "reasoningEfforts": {"off": None, "low": "low", "high": "high", "max": "max"},
+        "compat": {"supportsReasoningEffort": True, "thinkingFormat": "openai"},
+    }
+    if context_window is not None:
+        entry["contextWindow"] = context_window
+    if max_tokens is not None:
+        entry["maxTokens"] = max_tokens
+    return entry
 
 HOME_LAYOUT_ID = "dsh-home/v1"
 SUPPORTED_VERSION = "0.3.0-rc.4"
@@ -91,6 +133,17 @@ _NO_TOOLS_DROPPED_CONFIG = frozenset({"compaction-basic", "tool-web", "skill-fil
 # The one request of a tool-less run may carry only these top-level fields. The bootstrap checks every request before
 # it is sent (a field outside this set, or `tools`, stops it unsent) and reports it with ``NO_TOOLS_AUDIT``.
 NO_TOOLS_REQUEST_KEYS = ("max_tokens", "messages", "model", "output_config", "stream", "system", "thinking")
+NO_TOOLS_OPENAI_REQUEST_KEYS = (
+    "max_completion_tokens",
+    "max_tokens",
+    "messages",
+    "model",
+    "prompt_cache_key",
+    "reasoning_effort",
+    "store",
+    "stream",
+    "stream_options",
+)
 NO_TOOLS_AUDIT = "looper_request_audit"
 # Variables of the service process a tool-less run does not need: they reach an agent socket, a command or a module
 # path of whatever the checked installation starts.
@@ -158,6 +211,7 @@ class DshStream:
     root_only: bool = False  # Only for a consult or tool-less run launched with auxiliary model calls disabled.
     no_tools: bool = False  # A tool-less run: any tool call is an error, whatever the configuration did.
     secrets: tuple[str, ...] = ()  # Tool-less provider keys. Empty leaves every event byte-identical.
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES
     usage: Usage = field(default_factory=Usage, init=False)
     _steps: set[tuple[int, int]] = field(default_factory=set, init=False)
     _open_steps: set[tuple[int, int] | None] = field(default_factory=set, init=False)
@@ -283,9 +337,28 @@ class DshStream:
         self._open_steps.discard(key)
         reported = raw.get("usage")
         values = reported if isinstance(reported, Mapping) else {}
-        tokens = Usage(**{name: _count(values.get(wire)) for name, wire in _USAGE_FIELDS.items()})
-        complete = (key is not None and raw.get("truncated") is not True
-                    and all(getattr(tokens, name) is not None for name in _USAGE_FIELDS))
+        if self.protocol is ApiProtocol.OPENAI_CHAT:
+            # OpenAI Chat Completions reports no separate cache-write bucket and omits
+            # cacheReadTokens when cached_tokens is 0. Treat absent cache keys as 0 while
+            # still rejecting non-integer values when present.
+            parsed: dict[str, int | None] = {}
+            for name, wire in _USAGE_FIELDS.items():
+                if wire in values:
+                    parsed[name] = _count(values.get(wire))
+                elif name in ("cache_read_tokens", "cache_creation_tokens"):
+                    parsed[name] = 0
+                else:
+                    parsed[name] = None
+            tokens = Usage(**parsed)
+            complete = (
+                key is not None
+                and raw.get("truncated") is not True
+                and all(getattr(tokens, name) is not None for name in _USAGE_FIELDS)
+            )
+        else:
+            tokens = Usage(**{name: _count(values.get(wire)) for name, wire in _USAGE_FIELDS.items()})
+            complete = (key is not None and raw.get("truncated") is not True
+                        and all(getattr(tokens, name) is not None for name in _USAGE_FIELDS))
         # Optional counters remain metadata: reasoning is already in output, retries in step usage.
         if any(name in values and _count(values[name]) is None for name in ("totalTokens", "reasoningTokens")):
             complete = False
@@ -375,9 +448,14 @@ class DshStream:
             return f"a tool-less DSH run must send exactly one audited request, not {len(self._audits)}"
         audit = self._audits[0]
         keys = audit.get("keys")
+        allowed_keys = (
+            NO_TOOLS_OPENAI_REQUEST_KEYS
+            if self.protocol is ApiProtocol.OPENAI_CHAT
+            else NO_TOOLS_REQUEST_KEYS
+        )
         if (set(audit) != {"type", "seq", "path", "keys", "model"} or audit["seq"] != 1
                 or not isinstance(audit["path"], str) or not isinstance(audit["model"], str)
-                or not isinstance(keys, list) or not set(keys) <= set(NO_TOOLS_REQUEST_KEYS)):
+                or not isinstance(keys, list) or not set(keys) <= set(allowed_keys)):
             return "a tool-less DSH run's request audit is not the expected one"
         return None
 
@@ -426,7 +504,7 @@ class DshRuntime(RuntimeAdapter):
     result_shapes = frozenset({ResultShape.MANAGER_TURNS, ResultShape.PLANNER_TURNS,
                                ResultShape.WORK_RUN, ResultShape.REVIEW_RUN, ResultShape.REPLY_TEXT,
                                ResultShape.EXTRACTION})
-    protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
+    protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES, ApiProtocol.OPENAI_CHAT})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
     default_probe_url = DEFAULT_BASE_URL
@@ -648,10 +726,16 @@ class DshRuntime(RuntimeAdapter):
     def parse_process(self, process: asyncio.subprocess.Process, *, model: str | None = None, launch: Launch | None = None
                       ) -> AsyncIterator[dict[str, Any]]:
         assert process.stdout is not None
+        protocol = (
+            validate_provider(launch.profile.provider, launch.model, launch.effort).protocol
+            if launch is not None
+            else ApiProtocol.ANTHROPIC_MESSAGES
+        )
         return DshStream(model=model, process=process, require_session=True,
                          root_only=launch is not None and _root_only(launch),
                          no_tools=launch is not None and launch.no_tools,
-                         secrets=_no_tools_secrets(launch)).events(process.stdout)
+                         secrets=_no_tools_secrets(launch),
+                         protocol=protocol).events(process.stdout)
 
     def tool_summary(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         # Headless may report malformed tool input as a string; never let activity rendering kill the run.
@@ -835,11 +919,16 @@ class ResidentDsh(PerTurnSession):
         source = Path(self._base[self._base.index("--patch") + 1])
         patch = json.loads(source.read_text(encoding="utf-8"))
         model = next(item["config"]["model"] for item in patch if item.get("id") == "agent-default-model")
+        protocol = (
+            ApiProtocol.OPENAI_CHAT
+            if any(item.get("id") == "llm-pi-ai" and "config" in item for item in patch)
+            else ApiProtocol.ANTHROPIC_MESSAGES
+        )
         record = source.with_name("launch-record.json")
         if record.is_file():
             model = json.loads(record.read_text(encoding="utf-8")).get("model") or model
         self._turn_stream = _ResidentStream(model=model, spend=RunSpend(self._price or _unpriced, model, None),
-                                            process=self._process, require_session=True)
+                                            process=self._process, require_session=True, protocol=protocol)
         return self._turn_stream
 
     def turn_usage(self, result_event: dict[str, Any] | None) -> Usage:
@@ -880,8 +969,9 @@ class DshChannel:
 
     def __init__(self, runtime: DshRuntime, process: asyncio.subprocess.Process, *, launch: Launch) -> None:
         self._runtime, self._process = runtime, process
+        protocol = validate_provider(launch.profile.provider, launch.model, launch.effort).protocol
         self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools,
-                                 secrets=_no_tools_secrets(launch))
+                                 secrets=_no_tools_secrets(launch), protocol=protocol)
         self._spend = RunSpend(launch.price, launch.model, launch.max_budget_usd)
         self._session_lock = None
 
@@ -1034,10 +1124,20 @@ def _private_tmp(home: DshHome) -> str:
 # crypto configuration, a certificate store or a proxy changes what the checked installation does, and the
 # installation's own environment (the service process's, which includes any proxy it sets) stays the operator's.
 _TOOL_LESS_ENV = frozenset({"LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "NO_COLOR", "DSH_ALLOW_WEB_SEARCH"})
+_FOREIGN_RUNTIME_ENV_PREFIXES = ("CLAUDE_CODE_",)
+
+
+def effective_provider_env(env: Any) -> dict[str, str]:
+    """Provider env entries applicable to DSH (omits foreign Claude-Code-only preset knobs)."""
+    return {
+        str(k): str(v)
+        for k, v in dict(env or ()).items()
+        if not str(k).startswith(_FOREIGN_RUNTIME_ENV_PREFIXES)
+    }
 
 
 def _require_tool_less_environment(launch: Launch) -> None:
-    names = {*(name for name, _ in launch.env), *dict(launch.profile.provider.env)}
+    names = {*(name for name, _ in launch.env), *effective_provider_env(launch.profile.provider.env)}
     refused = sorted(names - _TOOL_LESS_ENV)
     if refused:
         raise RuntimeUnsupported("a tool-less DSH run takes only these settings and provider variables: "
@@ -1103,15 +1203,60 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     # A tool-less run installs no skill.
     catalog = (DshCatalog() if launch.no_tools
                else materialize(launch.library, launch.profile.runtime.executable or "dsh"))
-    disabled = ("hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-manager", "credentials",
-                "authorization", "deepseek-account", "llm-deepseek-account", "llm-pi-ai", "otel",
-                "session-log-deepseek", "plugin-package-inventory-deepseek", "session-title-llm", "agent-instructions")
+    disabled = (
+        "hmr", "settings", "config-editor", "plugin-manager", "tool-plugin-manager", "credentials",
+        "authorization", "deepseek-account", "llm-deepseek-account",
+        "llm-deepseek" if policy.protocol is ApiProtocol.OPENAI_CHAT else "llm-pi-ai",
+        "otel", "session-log-deepseek", "plugin-package-inventory-deepseek", "session-title-llm",
+        "agent-instructions",
+    )
+    if policy.protocol is ApiProtocol.OPENAI_CHAT:
+        model_row = (
+            "llm-pi-ai",
+            {
+                "providers": {
+                    policy.route: {
+                        "api": "openai-completions",
+                        "apiKeyEnv": KEY_ENV,
+                        "baseURL": policy.base_url,
+                        "displayName": "Looper OpenAI",
+                        "reasoning": policy.effort,
+                        "models": [
+                            openai_pi_ai_model_entry(
+                                policy.model,
+                                context_window=window or None,
+                                max_tokens=None if launch.no_tools else session_max_output_tokens(window),
+                            )
+                        ],
+                    }
+                }
+            },
+        )
+        default_model_cfg: dict[str, Any] = {
+            "provider": policy.route,
+            "model": policy.model,
+            "reasoningEffort": policy.effort,
+        }
+    else:
+        model_row = (
+            "llm-deepseek",
+            {
+                "apiKeyEnv": KEY_ENV,
+                "baseURL": policy.base_url,
+                "reasoningEffort": policy.effort,
+                "models": [
+                    {
+                        "id": policy.model,
+                        **({"contextWindow": window} if window else {}),
+                        **({} if launch.no_tools else {"maxTokens": session_max_output_tokens(window)}),
+                    }
+                ],
+            },
+        )
+        default_model_cfg = {"provider": policy.route, "model": policy.model}
     config = {
-        "agent-default-model": {"provider": policy.route, "model": policy.model},
-        "llm-deepseek": {"apiKeyEnv": KEY_ENV, "baseURL": policy.base_url, "reasoningEffort": policy.effort,
-                         "models": [{"id": policy.model,
-                                     **({"contextWindow": window} if window else {}),
-                                     **({} if launch.no_tools else {"maxTokens": session_max_output_tokens(window)})}]},
+        "agent-default-model": default_model_cfg,
+        model_row[0]: model_row[1],
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(Path(cwd).absolute())},
         "approval": {"policy": "never"},
         "skill-filesystem": {"includeDefaultRoots": False, "customSkillDirs": list(catalog.skill_dirs), "watch": False},
@@ -1144,6 +1289,10 @@ def _tool_less_patch(rows: list[dict[str, Any]], launch: Launch) -> list[dict[st
         for row in rows:
             if row["id"] == "llm-deepseek" and "config" in row:
                 row["config"]["models"][0]["maxTokens"] = limit
+            elif row["id"] == "llm-pi-ai" and "config" in row:
+                for prov_cfg in row["config"].get("providers", {}).values():
+                    if prov_cfg.get("models"):
+                        prov_cfg["models"][0]["maxTokens"] = limit
     return [*rows, *({"id": name, "disabled": True} for name in (*NO_TOOLS_DISABLED, *NO_TOOLS_EPHEMERAL)),
             {"id": "system-prompt", "config": {"includeHarnessIdentity": False, "includeRuntimeContext": False,
                                                "personaPrefix": "", "personaSuffix": ""}}]
@@ -1347,14 +1496,23 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
         raise RuntimeUnsupported("DSH bootstrap requires an installed executable") from None
     module = Path(__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri()
     mcp = _mcp(launch)
+    no_tools_opts: dict[str, Any] = {}
+    if launch.no_tools:
+        policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
+        is_openai = policy.protocol is ApiProtocol.OPENAI_CHAT
+        no_tools_opts = {
+            "noTools": True,
+            "messagesUrl": _messages_url(launch),
+            "model": policy.model,
+            "requestKeys": list(NO_TOOLS_OPENAI_REQUEST_KEYS if is_openai else NO_TOOLS_REQUEST_KEYS),
+            "connect": _connect_places(launch),
+            "maxTokens": _output_limit(launch),
+            **({"protocol": ApiProtocol.OPENAI_CHAT.value} if is_openai else {}),
+        }
     options = json.dumps({"executable": str(anchor), "text": text,
                           "mcp": mcp.servers if mcp else [], "readOnly": launch.read_only,
                           "omissions": mcp.omissions if mcp else [],
-                          **({"noTools": True, "messagesUrl": _messages_url(launch),
-                              "model": validate_provider(launch.profile.provider, launch.model, launch.effort).model,
-                              "requestKeys": list(NO_TOOLS_REQUEST_KEYS),
-                              "connect": _connect_places(launch),
-                              "maxTokens": _output_limit(launch)} if launch.no_tools else {})},
+                          **no_tools_opts},
                          ensure_ascii=False)
     return {"looper-bootstrap.mjs": f"import {{ createBootstrap }} from {json.dumps(module)};\n"
             f"export const {{ name, Config, inject, apply, platformTools, diagnostics }} = "
@@ -1362,9 +1520,12 @@ def _bootstrap_files(executable: str, text: str, launch: Launch) -> dict[str, st
 
 
 def _messages_url(launch: Launch) -> str:
-    """The one URL a tool-less run's request goes to: DSH's Messages path under the configured base URL (its root
-    gets ``/v1`` unless it ends with it already)."""
-    base = validate_provider(launch.profile.provider, launch.model, launch.effort).base_url.rstrip("/")
+    """The one URL a tool-less run's request goes to: DSH's Messages or Chat Completions path under the configured
+    base URL."""
+    policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
+    base = policy.base_url.rstrip("/")
+    if policy.protocol is ApiProtocol.OPENAI_CHAT:
+        return f"{base}/chat/completions"
     return f"{base if urlsplit(base).path.endswith('/v1') else base + '/v1'}/messages"
 
 
@@ -1660,10 +1821,11 @@ def write_home(local: Path, files: Mapping[str, str], *, owner: str | None = Non
 class DshProviderPolicy:
     """Validated overlay inputs; no credentials and no inference of a provider's vendor."""
 
-    route: ClassVar[str] = PROVIDER_ID
     model: str
     effort: str
     base_url: str
+    protocol: ApiProtocol = ApiProtocol.ANTHROPIC_MESSAGES
+    route: str = PROVIDER_ID
 
 
 def validate_provider(provider: ProviderSpec, model: str, effort: str | None = None) -> DshProviderPolicy:
@@ -1672,8 +1834,12 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
 
     if provider.auth is not AuthKind.API_KEY:
         raise RuntimeUnsupported("DSH requires an API key provider")
-    if ApiProtocol.ANTHROPIC_MESSAGES not in provider.protocols:
-        raise RuntimeUnsupported("DSH requires an anthropic-messages provider")
+    if ApiProtocol.ANTHROPIC_MESSAGES in provider.protocols:
+        protocol = ApiProtocol.ANTHROPIC_MESSAGES
+    elif ApiProtocol.OPENAI_CHAT in provider.protocols:
+        protocol = ApiProtocol.OPENAI_CHAT
+    else:
+        raise RuntimeUnsupported("DSH requires an anthropic-messages or openai-chat provider")
     # Check the original catalog name before normalizing: an alias does not
     # grant membership to the corresponding raw model (or vice versa).
     if provider.models and model not in provider.models:
@@ -1690,9 +1856,13 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
         _base_url(provider.base_url)
     except RegistryError as exc:
         raise RuntimeUnsupported(str(exc)) from None
-    # DSH appends the Messages path itself. Preserve explicit gateway roots,
-    # including /v1 and trailing slashes, rather than rewriting a Chat endpoint.
-    return DshProviderPolicy(MODEL_MAP.get(model, model), effort or "high", provider.base_url or DEFAULT_BASE_URL)
+    default_url = DEFAULT_BASE_URL if protocol is ApiProtocol.ANTHROPIC_MESSAGES else DEFAULT_OPENAI_BASE_URL
+    base_url = provider.base_url or default_url
+    route = PROVIDER_ID if protocol is ApiProtocol.ANTHROPIC_MESSAGES else OPENAI_PROVIDER_ID
+    wire_model = wire_model_for(model, protocol=protocol, base_url=base_url)
+    # DSH appends the protocol path itself. Preserve explicit gateway roots,
+    # including /v1 and trailing slashes, rather than rewriting endpoints.
+    return DshProviderPolicy(wire_model, effort or "high", base_url, protocol=protocol, route=route)
 
 
 def bind_provider(provider: ProviderSpec, model: str, effort: str | None = None) -> ProviderBinding:
@@ -1700,4 +1870,4 @@ def bind_provider(provider: ProviderSpec, model: str, effort: str | None = None)
     validate_provider(provider, model, effort)
     if not provider.api_key or not provider.api_key.strip():
         raise RuntimeUnsupported(f"provider {provider.name!r} has no API key: set one in Settings")
-    return ProviderBinding(env=(*_external_environment(dict(provider.env)).items(), (KEY_ENV, provider.api_key)))
+    return ProviderBinding(env=(*_external_environment(effective_provider_env(provider.env)).items(), (KEY_ENV, provider.api_key)))
