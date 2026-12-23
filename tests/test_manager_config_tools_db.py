@@ -335,6 +335,7 @@ def test_agent_profiles_are_created_changed_and_read_back(monkeypatch: pytest.Mo
     ("dsh", "anthropic-messages", "deepseek-flash[1m]", "high"),
     ("dsh", "anthropic-messages", "deepseek-v4-pro", "max"),
     ("dsh", "anthropic-messages", "deepseek-v4-pro[1m]", "max"),
+    ("dsh", "openai-chat", "deepseek-v4.1-flash-1214", "low"),
 ])
 def test_pi_and_dsh_manager_models_profiles_and_config_import_share_pairing_rules(
     monkeypatch, tmp_path, runtime, protocol, model_name, effort,
@@ -351,7 +352,7 @@ def test_pi_and_dsh_manager_models_profiles_and_config_import_share_pairing_rule
                 for p in ("anthropic-messages", "openai-chat", "openai-responses")]}))["provider"]
         model = (await _tool(chat, "looper_models", action="create", provider=provider["provider_id"],
                              name=model_name, protocol=protocol, input_usd_per_mtok=2.5))["model"]
-        incompatible_protocol = "anthropic-messages" if runtime == "pi" else "openai-chat"
+        incompatible_protocol = "anthropic-messages" if runtime == "pi" else "openai-responses"
         wrong_protocol = await _model(model_name, provider["provider_id"], incompatible_protocol)
         unsupported = await _model("unsupported-model", provider["provider_id"], protocol)
         listed = await _tool(chat, "looper_models", action="list", runtime=runtime)
