@@ -856,7 +856,7 @@ async def update_advice_check_profile(
 # delivers again is the run number and body hash checked in code, including when the body is unchanged.
 _RESET_FOR_RESTART = """
         UPDATE tasks
-        SET status = 'pending', phase = 'pending', run_no = run_no + 1,
+        SET status = $2, phase = $3, run_no = run_no + 1,
             error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
             result_summary = NULL, process_record = NULL, delivery = NULL, updated_at = now()
         WHERE id = $1
@@ -868,6 +868,8 @@ async def reset_task_for_restart(
     *,
     keep_steps: bool = False,
     expected_status: str | None = None,
+    status: str = "pending",
+    phase: str = "pending",
     notify: bool = True,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> bool:
@@ -877,6 +879,8 @@ async def reset_task_for_restart(
     choices of Agent Profile and the roles its Planner defined go; continuing its
     plan (``keep_steps``), they stay. ``expected_status`` claims the row only while
     it still has that status, in the caller's transaction when one is already open.
+    ``status`` and ``phase`` default to ``"pending"`` for Planner restarts; employee
+    restarts pass ``status="executing", phase="pending"``.
     ``notify`` runs the task-end listeners; a caller that still holds the row passes
     False and runs them after committing.
     """
@@ -893,9 +897,12 @@ async def reset_task_for_restart(
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
                 if expected_status is None:
-                    result = await conn.execute(_RESET_FOR_RESTART, task_id)
+                    result = await conn.execute(_RESET_FOR_RESTART, task_id, status, phase)
                 else:
-                    result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
+                    result = await conn.execute(
+                        _RESET_FOR_RESTART + " AND status = $4",
+                        task_id, status, phase, expected_status,
+                    )
                 updated = result == "UPDATE 1"
                 if updated and old_run_no is not None:
                     from . import channel_outbox
@@ -949,6 +956,38 @@ async def started_task_ids(*, besides: list[str], pool: asyncpg.Pool | None = No
         "ORDER BY created_at, id", list(besides),
     )
     return [row["id"] for row in rows]
+
+
+async def repair_restarted_active_tasks(
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Clear stale terminal fields left on active tasks (e.g. from pre-fix employee restarts)."""
+    conn = pool or get_pool()
+    result = await conn.execute(
+        """
+        UPDATE tasks
+        SET completed_at = NULL,
+            attempt_ended_at = NULL,
+            error = NULL,
+            fail_kind = NULL,
+            result_summary = NULL,
+            process_record = NULL,
+            delivery = NULL,
+            phase = CASE
+                WHEN phase IN ('completed', 'failed', 'cancelled', 'stopped') THEN 'pending'
+                ELSE phase
+            END,
+            updated_at = now()
+        WHERE status = ANY($1::text[])
+          AND (completed_at IS NOT NULL OR attempt_ended_at IS NOT NULL)
+        """,
+        list(ACTIVE_STATUSES),
+    )
+    if not isinstance(result, str):
+        return 0
+    parts = result.split()
+    return int(parts[-1]) if len(parts) == 2 and parts[0] == "UPDATE" and parts[1].isdigit() else 0
 
 
 async def mark_orphaned_tasks_stopped(

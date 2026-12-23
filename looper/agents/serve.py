@@ -652,8 +652,11 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     other task it was running is marked stopped now."""
     from ..db.live_workers import active_employee_task_ids
     from ..db.plans import resumable_task_ids
-    from ..db.tasks import ACTIVE_STATUSES, mark_orphaned_tasks_stopped, started_task_ids
+    from ..db.tasks import ACTIVE_STATUSES, mark_orphaned_tasks_stopped, repair_restarted_active_tasks, started_task_ids
 
+    repaired = await repair_restarted_active_tasks(pool=pool)
+    if repaired:
+        logger.warning("repaired %d active task(s) with stale terminal fields", repaired)
     resumable = await resumable_task_ids(ACTIVE_STATUSES, pool=pool)
     starting = await started_task_ids(besides=resumable, pool=pool)
     employee = await active_employee_task_ids(ACTIVE_STATUSES, pool=pool)

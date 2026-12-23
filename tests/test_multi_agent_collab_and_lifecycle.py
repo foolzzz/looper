@@ -329,6 +329,7 @@ def test_tasks_left_running_preserves_employee_tasks_and_wakes_them(monkeypatch:
 
     kept_arg: list[str] = []
 
+    monkeypatch.setattr(db_tasks, "repair_restarted_active_tasks", AsyncMock(return_value=0))
     monkeypatch.setattr(db_plans, "resumable_task_ids", AsyncMock(return_value=["t-plan"]))
     monkeypatch.setattr(db_tasks, "started_task_ids", AsyncMock(return_value=["t-pend"]))
     monkeypatch.setattr(db_lw, "active_employee_task_ids", AsyncMock(return_value=["t-emp-1", "t-emp-2"]))
