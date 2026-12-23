@@ -31,6 +31,7 @@ The Manager is the only agent that communicates with users. It:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -1874,9 +1875,116 @@ class ManagerAgent:
                        or (session.claude.started and not getattr(session.claude, "idle", False))
                        for session in self._sessions.values()))  # any session's
 
+    async def _maybe_proactive_cache_compact(self, session: ManagerSession, now: float) -> bool:
+        """Proactively compact or roll over an idle high-context resident session at 90% of 1h prompt-cache TTL."""
+        from .. import prompt_cache_lifecycle, session_continuation
+
+        compacted_set: set[str] | None = getattr(self, "_cache_idle_compacted", None)
+        if compacted_set is None:
+            compacted_set = set()
+            self._cache_idle_compacted = compacted_set
+        last_in = int(getattr(session, "last_turn_input_tokens", 0) or 0)
+        if not session.claude.started or session.retired is not None:
+            return False
+        if not prompt_cache_lifecycle.should_proactively_compact_idle_cache(
+            idle_seconds=now - session.last_activity,
+            last_input_tokens=last_in,
+            already_compacted=(session.key in compacted_set),
+        ):
+            return False
+        if session.lifecycle_gate.locked() or session.turn_lock.locked():
+            return False
+        router_idle = getattr(self._router, "idle", None)
+        if callable(router_idle) and not router_idle(session):
+            return False
+        async with session.lifecycle_gate:
+            if not session.claude.started or session.turn_lock.locked():
+                return False
+            if callable(router_idle) and not router_idle(session):
+                return False
+            compacted_set.add(session.key)
+            if session.claude_runtime.type == "claude-code" and isinstance(session.claude, ResidentClaude):
+                try:
+                    async with asyncio.timeout(45.0):
+                        await session.claude.run_turn("/compact", lambda _ev: None)
+                except Exception as exc:
+                    logger.warning(
+                        "%s: idle prompt-cache /compact failed for %s (%s); stopping resident anyway",
+                        self._log,
+                        session.key,
+                        type(exc).__name__,
+                    )
+                session.state_shown = None
+                session.state_lost = "idle prompt-cache compaction"
+                session.compaction_gen += 1
+                session.diff_turns_since_whole = 0
+                session.last_turn_input_tokens = 0
+                with contextlib.suppress(Exception):
+                    await session.claude.stop()
+            else:
+                # Non-/compact runtimes (ACP/DSH/Codex/Grok): pre-warm a Continuation snapshot and roll over cleanly
+                # so the post-TTL wakeup does not pay full uncached re-prefill on an expired 200k+ session.
+                with contextlib.suppress(Exception):
+                    await session_continuation.build_manager_session_catchup(
+                        self.agent_id,
+                        session.key,
+                        reason="idle high-context session compacted before prompt cache expiry",
+                        runtime_root=self._runtime_root,
+                        link_id=f"cachettl-{session.compaction_gen}",
+                        allow_snapshot_file=True,
+                    )
+                link = {
+                    "link_id": f"lnk-{uuid.uuid4().hex[:10]}",
+                    "runtime": session.claude_runtime.type,
+                    "provider_id": session.session_provider,
+                    "native_session_id": session.session_id,
+                    "replace_reason": "idle_cache_ttl_compaction",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                session.provider_handle_chain = [*session.provider_handle_chain, link][-32:]
+                with contextlib.suppress(Exception):
+                    if session.key == MAIN_SESSION:
+                        await db_agent_sessions.append_provider_handle_link(self.agent_id, link)
+                    else:
+                        await db_manager_sessions.append_provider_handle_link(self.agent_id, session.key, link)
+                session.session_id = None
+                session.session_totals = Usage()
+                session.state_shown = None
+                session.state_lost = "idle prompt-cache compaction"
+                session.compaction_gen += 1
+                session.diff_turns_since_whole = 0
+                session.last_turn_input_tokens = 0
+                session.pending_switch = session_switch.session_lost(
+                    "idle high-context session compacted before prompt cache expiry",
+                    runtime=session.claude_runtime.type,
+                    profile=session.session_profile,
+                )
+                with contextlib.suppress(Exception):
+                    await session.claude.stop()
+                with contextlib.suppress(Exception):
+                    tok = self._current.set(session)
+                    try:
+                        await self._save_session_state()
+                    finally:
+                        self._current.reset(tok)
+            logger.info(
+                "%s: proactive 54m prompt-cache idle compaction completed for %s (prev_tokens=%d)",
+                self._log,
+                session.key,
+                last_in,
+            )
+            router_changed = getattr(self._router, "changed", None)
+            if callable(router_changed):
+                with contextlib.suppress(Exception):
+                    await router_changed()
+            return True
+
     async def try_suspend_idle(self, now: float) -> bool:
         """Close only a provably idle resident, retaining the enabled agent and its complete session state."""
         main = self._sessions[MAIN_SESSION]  # main's: the resident the idle timeout closes
+        if getattr(self, "_running", False) and not getattr(self, "_turned_off", False):
+            for sess in list(self._sessions.values()):
+                await self._maybe_proactive_cache_compact(sess, now)
         await self._router.sweep()  # session routing switched off: the other sessions' idle processes stop
         await self._router.reclaim_idle(now)
         timeout = self._definition.idle_timeout_seconds
@@ -4248,12 +4356,22 @@ class ManagerAgent:
         events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         handling: asyncio.Task[None] | None = None
         session_unsaved = False
+        observed_tool_events: list[dict[str, Any]] = []
+        from .. import session_continuation as _session_continuation
 
         def observe(payload: dict[str, Any]) -> None:
             nonlocal session_unsaved, model_output
             recorder.account(payload)
-            if payload.get("type") == "system" and payload.get("subtype") == "compact_boundary":
+            if _session_continuation.is_compaction_event(payload):
                 self._context_changed("a compaction")
+            if len(observed_tool_events) < 120 and payload.get("type") in ("assistant", "user"):
+                msg_raw = payload.get("message")
+                if isinstance(msg_raw, Mapping) and isinstance(msg_raw.get("content"), list):
+                    if any(
+                        isinstance(b, Mapping) and b.get("type") in ("tool_use", "tool_result")
+                        for b in msg_raw["content"]
+                    ):
+                        observed_tool_events.append(payload)
             # The session is taken at once, not as the event is handled: a stop that cuts the handling short (a
             # slow persistence) still saves it, and the next process resumes it.
             session_id = payload.get("session_id")
@@ -4592,11 +4710,20 @@ class ManagerAgent:
                     raise TurnFailed(reply, f"{found.cls.value}/{found.cause.value}") from None
             raise
 
-        context_overflow = isinstance(self._claude, ReportsContext) and self._claude.context_full
+        reports_overflow = isinstance(self._claude, ReportsContext) and self._claude.context_full
+        wire_overflow = (
+            _session_continuation.is_context_overflow_error(turn.result_event)
+            or _session_continuation.is_context_overflow_error(turn.stderr)
+        )
+        active_sid = getattr(session, "session_id", None) or resuming
+        pre_output_wire_overflow = bool(wire_overflow and active_sid and not model_output and not retried)
+        context_overflow = reports_overflow or pre_output_wire_overflow
         transient_cursor = (launch.runtime.type == "cursor-agent"
                             and cursor_failure(turn.result_event, turn.stderr) is not None)
-        resume_lost = ((bool(resuming) or context_overflow) and not turn.session_started
-                       and not retried and not transient_cursor)
+        resume_lost = (
+            (((bool(resuming) or reports_overflow) and not turn.session_started) or pre_output_wire_overflow)
+            and not retried and not transient_cursor
+        )
         # Decided here, in one place and with nothing awaited since the events were handled: a stop asked until now
         # ends the turn stopped, even when the runtime came back with an answer; from the settle on, a stop is too
         # late (the token has ended).
@@ -4630,14 +4757,24 @@ class ManagerAgent:
             switch = (session_switch.context_full(
                 self._claude.context_tokens, self._claude.context_limit, runtime=session.session_runtime,
                 profile=self._session_profile, provider=self._session_provider)
-                if isinstance(self._claude, ReportsContext) and self._claude.context_full
+                if reports_overflow
                 else session_switch.session_lost(
-                    f"its saved session {resuming} could not be resumed", runtime=launch.runtime.type,
+                    "context window exceeded; rolled over to a fresh session"
+                    if pre_output_wire_overflow
+                    else f"its saved session {resuming} could not be resumed",
+                    runtime=launch.runtime.type,
                     profile=launch.profile.id))
             if context_overflow and session.session_runtime == "api" and session.session_id:
                 await self._switch_session(switch, token.cancel)
             else:
                 await self._claude.stop()
+                if pre_output_wire_overflow and hasattr(session, "provider_handle_chain"):
+                    await self._record_handle_link(
+                        session,
+                        launch,
+                        reason="context_overflow",
+                        prompt_sha=prepared.system_prompt.sha256,
+                    )
                 session.session_id, self._session_totals = None, Usage()  # its totals went with it
                 await self._save_session_state()
                 # A rejected first request may not have stored its predecessor's handoff yet.
@@ -4680,6 +4817,9 @@ class ManagerAgent:
                 self._context_changed("a compaction")
             if turn_in > 0:
                 session.last_turn_input_tokens = turn_in
+                compacted_set = getattr(self, "_cache_idle_compacted", None)
+                if isinstance(compacted_set, set):
+                    compacted_set.discard(getattr(session, "key", MAIN_SESSION))
         self._state_turn_ended(run, seen=replied)
         if replied and not exited and not token.abandoned and hasattr(session, "context_receipts"):
             await self._persist_context_receipts(
@@ -4696,6 +4836,46 @@ class ManagerAgent:
             )),
             usage=turn.usage,
         )
+        if (replied or model_output) and not token.abandoned and hasattr(session, "context_receipts"):
+            from ...db import session_journal as _db_session_journal
+
+            await _db_session_journal.record_turn_to_journal(
+                _db_session_journal.manager_scope(self.agent_id, getattr(session, "key", MAIN_SESSION)),
+                user_text=message,
+                assistant_text=final_text or None,
+                raw_events=observed_tool_events,
+                record_id=recorder.record_id,
+                epoch=0,
+            )
+        # Mid-turn post-tool context overflow cannot safely auto-retry without risking duplicate tool side effects,
+        # so unbrick the session immediately so the next user message starts fresh with Continuation catch-up.
+        if (
+            wire_overflow
+            and not replied
+            and not token.abandoned
+            and getattr(session, "session_id", None)
+            and hasattr(session, "provider_handle_chain")
+        ):
+            logger.warning("%s: mid-turn context overflow on session %s; rotating native handle for next turn",
+                           self._log, getattr(session, "key", MAIN_SESSION))
+            with contextlib.suppress(Exception):
+                await self._claude.stop()
+            await self._record_handle_link(
+                session,
+                launch,
+                reason="context_overflow",
+                prompt_sha=prepared.system_prompt.sha256,
+            )
+            session.session_id, self._session_totals = None, Usage()
+            session.state_shown = None
+            session.state_lost = "context_overflow"
+            self._pending_switch = session_switch.session_lost(
+                "previous turn exceeded context window; starting fresh with continuation",
+                runtime=launch.runtime.type,
+                profile=launch.profile.id,
+            )
+            with contextlib.suppress(Exception):
+                await self._save_session_state()
         await turn_admission.retry_quota_probe(token, recorder, model_output=model_output)
         if settle_on_finish and admission.probing():
             self._settle(token)

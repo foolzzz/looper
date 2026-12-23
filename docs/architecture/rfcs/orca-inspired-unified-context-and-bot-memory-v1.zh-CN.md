@@ -1,6 +1,6 @@
 # RFC / ERD: 统一会话上下文接力、双账本增量同步与 Bot 四层长期记忆架构（Wave 1–3）
 
-> **状态**：已确认（Wave 1 实施中）
+> **状态**：Wave 1 已上线，Wave 2 实施完成（Wave 3 待实施）
 > **范围**：`looper/db`、`looper/agents/tiers/manager*.py`、`looper/agents/live_workers.py`、`looper/agents/runtimes/`、`looper/agents/session_continuation.py`、`looper/agents/playbooks.py`、`looper/agents/vault*.py`、`web/`
 
 ---

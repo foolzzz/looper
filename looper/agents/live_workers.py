@@ -918,6 +918,91 @@ def _remove_worktree_under(live_root: Path, base_repo: str, wt_path: str | Path)
         _git_remove_worktree(base_repo, wt)
 
 
+def capture_worktree_git_snapshot(
+    work_dir: str,
+    base_repo: str | None = None,
+    *,
+    max_bytes: int = 256 * 1024,
+) -> dict[str, Any] | None:
+    """Capture bounded git status, branch/HEAD, and diff from a worktree before cleanup.
+
+    Returns ``None`` when ``work_dir`` is missing, not a git checkout, or completely clean
+    with no uncommitted changes or unmerged commits.
+    """
+    wt_path = Path(work_dir)
+    if not wt_path.is_dir() or not (wt_path / ".git").exists():
+        return None
+    try:
+        br = git_safe.run(
+            work_dir, "rev-parse", "--abbrev-ref", "HEAD",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        branch = br.stdout.strip() if br.returncode == 0 else ""
+        hd = git_safe.run(
+            work_dir, "rev-parse", "--short", "HEAD",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        head = hd.stdout.strip() if hd.returncode == 0 else ""
+        st = git_safe.run(
+            work_dir, "status", "--porcelain",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        status_lines = [line for line in (st.stdout or "").splitlines() if line.strip()] if st.returncode == 0 else []
+        files_changed = [line[3:].strip() for line in status_lines[:80] if len(line) > 3]
+        diff_res = git_safe.run(
+            work_dir, "diff", "--no-ext-diff", "HEAD",
+            capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+        )
+        diff_body = diff_res.stdout if diff_res.returncode == 0 else ""
+        log_lines: list[str] = []
+        if base_repo and Path(base_repo).is_dir():
+            base_hd = git_safe.run(
+                base_repo, "rev-parse", "HEAD",
+                capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+            )
+            if base_hd.returncode == 0 and base_hd.stdout.strip():
+                base_sha = base_hd.stdout.strip()
+                lg = git_safe.run(
+                    work_dir, "log", f"{base_sha}..HEAD", "--oneline", "-n", "10",
+                    capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+                )
+                if lg.returncode == 0:
+                    log_lines = [line.strip() for line in lg.stdout.splitlines() if line.strip()]
+                if not diff_body.strip() and log_lines:
+                    bdiff = git_safe.run(
+                        work_dir, "diff", "--no-ext-diff", f"{base_sha}...HEAD",
+                        capture_output=True, text=True, timeout=5, check=False, stdin=subprocess.DEVNULL,
+                    )
+                    if bdiff.returncode == 0:
+                        diff_body = bdiff.stdout or ""
+    except Exception:
+        logger.debug("could not capture worktree git snapshot for %s", work_dir, exc_info=True)
+        return None
+
+    if not status_lines and not log_lines and not diff_body.strip():
+        return None
+
+    sections: list[str] = [f"branch={branch or 'unknown'} head={head or 'unknown'}"]
+    if status_lines:
+        sections.append("status:\n" + "\n".join(status_lines[:80]))
+    if log_lines:
+        sections.append("commits:\n" + "\n".join(log_lines[:10]))
+    if diff_body.strip():
+        sections.append("diff:\n" + diff_body.strip())
+    combined = "\n\n".join(sections)
+    encoded = combined.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        combined = encoded[:max_bytes].decode("utf-8", errors="ignore") + "\n[Looper: git diff truncated]"
+    return {
+        "branch": branch,
+        "head": head,
+        "status": "\n".join(status_lines[:80]),
+        "commits": log_lines[:10],
+        "files_changed": files_changed,
+        "diff_text": combined,
+    }
+
+
 def inspect_worktree_dirty(work_dir: str, base_repo: str | None = None) -> dict[str, Any]:
     """Inspect a git worktree for uncommitted files or unmerged commits (Decision 2-A).
 
@@ -1782,6 +1867,74 @@ class LiveWorkerPool:
                 if handle.task_id == task_id and did not in seen_ids:
                     await self._release_handle(did, persist=False, cleanup_worktree=True)
 
+    async def _archive_worktree_diff_before_cleanup(
+        self,
+        *,
+        dispatch_id: str,
+        work_dir: str,
+        base_repo: str | None,
+        manager_id: str | None = None,
+        session_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist a bounded pre-cleanup Git diff snapshot into ``session_journal_blobs`` (fail-open)."""
+        try:
+            snap = await asyncio.to_thread(capture_worktree_git_snapshot, work_dir, base_repo)
+        except Exception:
+            return None
+        if snap is None:
+            return None
+        try:
+            from ..db import session_journal as db_session_journal
+
+            summary_lines = [
+                f"Worktree cleanup archive for {dispatch_id} (branch={snap['branch'] or 'unknown'}, head={snap['head'] or 'unknown'})",
+            ]
+            if snap["files_changed"]:
+                summary_lines.append("Files: " + ", ".join(snap["files_changed"][:30]))
+            if snap["commits"]:
+                summary_lines.append("Commits:\n" + "\n".join(snap["commits"][:5]))
+            preview_head = "\n".join(summary_lines)
+            async with asyncio.timeout(1.5):
+                inserted = await db_session_journal.append_items(
+                    db_session_journal.worker_scope(dispatch_id),
+                    [
+                        {
+                            "item_kind": "git_diff",
+                            "preview_text": preview_head,
+                            "full_text": snap["diff_text"],
+                            "payload_json": {
+                                "dispatch_id": dispatch_id,
+                                "branch": snap["branch"],
+                                "head": snap["head"],
+                                "files_changed": snap["files_changed"][:40],
+                            },
+                        }
+                    ],
+                )
+                blob_sha = inserted[0].get("blob_sha256") if inserted else None
+                if manager_id and session_key and blob_sha:
+                    await db_session_journal.append_items(
+                        db_session_journal.manager_scope(manager_id, session_key),
+                        [
+                            {
+                                "item_kind": "git_diff",
+                                "preview_text": preview_head,
+                                "full_text": "",
+                                "blob_sha256": blob_sha,
+                                "payload_json": {
+                                    "dispatch_id": dispatch_id,
+                                    "branch": snap["branch"],
+                                    "head": snap["head"],
+                                    "files_changed": snap["files_changed"][:40],
+                                },
+                            }
+                        ],
+                    )
+            return {"snapshot": snap, "blob_sha256": blob_sha}
+        except Exception:
+            logger.debug("could not archive pre-cleanup worktree git diff for %s", dispatch_id, exc_info=True)
+            return None
+
     async def _cleanup_dispatch_worktree(self, row: Mapping[str, Any]) -> None:
         if row.get("worktree_mode") != "worktree":
             return
@@ -1789,6 +1942,13 @@ class LiveWorkerPool:
         wt_path = row.get("work_dir")
         if not base_repo or not wt_path:
             return
+        await self._archive_worktree_diff_before_cleanup(
+            dispatch_id=str(row.get("id") or ""),
+            work_dir=str(wt_path),
+            base_repo=str(base_repo),
+            manager_id=str(row.get("manager_id") or "") or None,
+            session_key=str(row.get("coordinator_session_key") or "") or None,
+        )
         await asyncio.to_thread(_remove_worktree_under, self._live_root(), str(base_repo), str(wt_path))
 
     # --- Real runtime launcher (RFC 0001 compliant, uses registered worker/reviewer uses) ---
@@ -3417,6 +3577,8 @@ class LiveWorkerPool:
             tool_starts_announced: set[str] = set()
             last_tool_activity_at = 0.0
             last_tool_activity_name = ""
+            journal_raw_events: list[dict[str, Any]] = []
+            from . import session_continuation as _session_continuation
 
             async def _maybe_record_tool_activity(tname: str, label: str) -> None:
                 nonlocal last_tool_activity_at, last_tool_activity_name
@@ -3447,6 +3609,19 @@ class LiveWorkerPool:
 
             async def _on_event(event: dict[str, Any]) -> None:
                 nonlocal streamed_text, streamed_thinking, saw_result_event
+                if _session_continuation.is_compaction_event(event):
+                    handle.compaction_gen += 1
+                    handle.context_receipts.clear()
+                    with contextlib.suppress(Exception):
+                        await db_live_workers.bump_compaction_gen(handle.dispatch_id)
+                if len(journal_raw_events) < 120 and event.get("type") in ("assistant", "user"):
+                    msg_raw = event.get("message")
+                    if isinstance(msg_raw, Mapping) and isinstance(msg_raw.get("content"), list):
+                        if any(
+                            isinstance(b, Mapping) and b.get("type") in ("tool_use", "tool_result")
+                            for b in msg_raw["content"]
+                        ):
+                            journal_raw_events.append(dict(event))
                 etype = str(event.get("type") or "assistant")
                 text = ""
                 ev_kind = "assistant"
@@ -3795,20 +3970,38 @@ class LiveWorkerPool:
                 logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
                 result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
 
-            # Automatic one-shot recovery when resuming a saved worker provider session fails.
-            if (
+            # Automatic one-shot recovery when resuming a saved worker provider session fails
+            # OR when an active worker session hits a context-window overflow error.
+            overflow_lost = bool(
+                result.outcome == "failed"
+                and not result.interrupted
+                and _session_continuation.is_context_overflow_error(result.error or result.summary)
+                and handle.session_spec is not None
+                and (
+                    bool(handle.session_spec.resume_session_id)
+                    or handle.turn_seq > 1
+                    or bool(getattr(handle.session, "session_id", None))
+                )
+            )
+            resume_lost_worker = bool(
                 getattr(result, "session_lost", False)
                 and not result.interrupted
+                and handle.session_spec is not None
+                and handle.session_spec.resume_session_id
+            )
+            if (
+                (resume_lost_worker or overflow_lost)
                 and not handle.fenced
                 and self._handles.get(handle.dispatch_id) is handle
                 and handle.session_spec is not None
-                and handle.session_spec.resume_session_id
             ):
-                lost_sid = handle.session_spec.resume_session_id
+                lost_sid = handle.session_spec.resume_session_id or getattr(handle.session, "session_id", None)
+                replace_reason = "context_overflow" if overflow_lost else "restore_failed"
                 logger.warning(
-                    "live worker %s (%s): saved session %s could not be resumed; rebuilding with continuation catch-up",
+                    "live worker %s (%s): %s on session %s; rebuilding with continuation catch-up",
                     handle.dispatch_id,
                     handle.seat_key,
+                    replace_reason,
                     lost_sid,
                 )
                 with contextlib.suppress(Exception):
@@ -3821,7 +4014,7 @@ class LiveWorkerPool:
                             "link_id": link_id,
                             "runtime": handle.session.runtime_type,
                             "native_session_id": lost_sid,
-                            "replace_reason": "restore_failed",
+                            "replace_reason": replace_reason,
                             "created_at": datetime.now(timezone.utc).isoformat(),
                         },
                     )
@@ -3844,12 +4037,15 @@ class LiveWorkerPool:
                 )
                 try:
                     existing_for_catchup = await db_live_workers.get_dispatch(handle.dispatch_id) or {"id": handle.dispatch_id}
-                    from . import session_continuation
-
-                    bundle = await session_continuation.build_live_worker_catchup(
+                    why_reason = (
+                        f"provider session {lost_sid} exceeded context window"
+                        if overflow_lost
+                        else f"saved provider session {lost_sid} could not be resumed"
+                    )
+                    bundle = await _session_continuation.build_live_worker_catchup(
                         existing_for_catchup,
                         exclude_latest_prompt=current_prompt,
-                        reason=f"saved provider session {lost_sid} could not be resumed",
+                        reason=why_reason,
                         runtime_root=self._runtime_root,
                         link_id=link_id,
                     )
@@ -3863,6 +4059,17 @@ class LiveWorkerPool:
                 except Exception as exc:
                     logger.warning("live worker %s (%s) continuation retry failed", handle.dispatch_id, handle.seat_key, exc_info=True)
                     result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
+
+            if result.outcome == "succeeded" or journal_raw_events:
+                from ..db import session_journal as _db_session_journal
+
+                await _db_session_journal.record_turn_to_journal(
+                    _db_session_journal.worker_scope(handle.dispatch_id),
+                    user_text=current_prompt,
+                    assistant_text=result.summary or None,
+                    raw_events=journal_raw_events,
+                    record_id=llm_record_id,
+                )
 
             if llm_record_id is not None:
                 _flush_pending_deltas_to_trace()
@@ -4343,6 +4550,13 @@ class LiveWorkerPool:
             if self._room_ops is not None:
                 self._room_ops.revoke_run(handle.run_id)
             if cleanup_worktree and handle.worktree_mode == "worktree" and handle.base_repo_dir:
+                await self._archive_worktree_diff_before_cleanup(
+                    dispatch_id=handle.dispatch_id,
+                    work_dir=handle.work_dir,
+                    base_repo=handle.base_repo_dir,
+                    manager_id=handle.manager_id,
+                    session_key=None,
+                )
                 await asyncio.to_thread(
                     _remove_worktree_under, self._live_root(), handle.base_repo_dir, handle.work_dir
                 )

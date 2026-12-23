@@ -38,9 +38,58 @@ from typing import Any
 
 from ..db import bot_sessions as db_bot_sessions
 from ..db import live_workers as db_live_workers
+from ..db import session_journal as db_session_journal
 from ..db.connection import get_pool
 
 logger = logging.getLogger(__name__)
+
+_CONTEXT_OVERFLOW_PATTERNS: tuple[str, ...] = (
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "context window exceeded",
+    "input tokens exceed",
+    "too many tokens",
+    "request too large for model",
+    "exceeds the model's maximum context",
+)
+
+
+def is_compaction_event(payload: Mapping[str, Any] | None) -> bool:
+    """Return True if ``payload`` signals a native or runner-level context compaction boundary."""
+    if not isinstance(payload, Mapping):
+        return False
+    etype = payload.get("type")
+    if etype == "system" and payload.get("subtype") == "compact_boundary":
+        return True
+    if etype == "usage" and payload.get("request_kind") == "compaction":
+        return True
+    return False
+
+
+def is_context_overflow_error(detail: Any) -> bool:
+    """Return True if a runtime error string or ``result`` event indicates context-window overflow."""
+    chunks: list[str] = []
+    if isinstance(detail, str):
+        chunks.append(detail)
+    elif isinstance(detail, Mapping):
+        for key in ("error", "message", "result", "stderr"):
+            val = detail.get(key)
+            if isinstance(val, str) and val:
+                chunks.append(val)
+        errors = detail.get("errors")
+        if isinstance(errors, Sequence) and not isinstance(errors, (str, bytes)):
+            for item in errors:
+                if isinstance(item, str) and item:
+                    chunks.append(item)
+                elif isinstance(item, Mapping):
+                    msg = item.get("message") or item.get("error")
+                    if isinstance(msg, str) and msg:
+                        chunks.append(msg)
+    if not chunks:
+        return False
+    haystack = "\n".join(chunks).lower()
+    return any(pattern in haystack for pattern in _CONTEXT_OVERFLOW_PATTERNS)
 
 MAX_INLINE_CHARS = 36_000
 MAX_PROSE_CHARS = 28_000
@@ -453,6 +502,44 @@ def _extract_tool_pairs_from_events(
     return pairs
 
 
+def _reduce_journal_items(
+    journal_items: Sequence[Mapping[str, Any]],
+) -> tuple[list[TranscriptMessage], list[ToolEvidencePair], list[str]]:
+    """Convert structured ``session_journal_items`` into messages, tool pairs, and git diff notes."""
+    msgs: list[TranscriptMessage] = []
+    tool_pairs: list[ToolEvidencePair] = []
+    git_notes: list[str] = []
+    for pos, item in enumerate(journal_items):
+        kind = str(item.get("item_kind") or "")
+        preview = str(item.get("preview_text") or "")
+        created = str(item.get("created_at") or "")
+        payload = item.get("payload_json")
+        payload_map = payload if isinstance(payload, Mapping) else {}
+        seq_idx = int(item.get("seq") or pos)
+        if kind == "message":
+            role = str(item.get("role") or "user")
+            if preview.strip():
+                msgs.append(TranscriptMessage(seq_idx, role, preview, created))
+        elif kind in ("tool_pair", "tool_result"):
+            tname = str(item.get("tool_name") or "tool")
+            in_preview = str(payload_map.get("input_preview") or "")
+            tool_pairs.append(
+                ToolEvidencePair(
+                    index=seq_idx,
+                    tool_name=tname,
+                    input_preview=in_preview,
+                    output_preview=preview,
+                    is_error=bool(item.get("is_error", False)),
+                )
+            )
+        elif kind == "git_diff":
+            if preview.strip():
+                branch = str(payload_map.get("branch") or "")
+                header = f"Archived worktree git diff ({branch}):" if branch else "Archived worktree git diff:"
+                git_notes.append(f"{header}\n{preview.strip()}")
+    return msgs, tool_pairs, git_notes
+
+
 async def build_manager_session_catchup(
     manager_id: str,
     session_key: str,
@@ -464,6 +551,7 @@ async def build_manager_session_catchup(
     runtime_root: Path | None = None,
     link_id: str | None = None,
     allow_snapshot_file: bool = True,
+    after_seq: int = 0,
     pool: Any = None,
 ) -> ContinuationBundle | None:
     """Reconstruct continuation catch-up for a Manager / Bot session strictly scoped to ``session_key``."""
@@ -471,41 +559,55 @@ async def build_manager_session_catchup(
     aliases = list(db_bot_sessions.chat_thread_aliases_for_session(session_key, legacy_task_id))
     if not aliases:
         return None
+    journal_scope = db_session_journal.manager_scope(manager_id, session_key)
 
-    async def _fetch() -> tuple[list[Any], list[Any], list[dict[str, Any]]]:
-        chat_rows = await conn.fetch(
-            """
-            SELECT role, content, delivery_failure, created_at
-            FROM (
-                SELECT role, content, delivery_failure, created_at, id
-                FROM chat_messages
-                WHERE session_id = ANY($1::text[])
-                ORDER BY created_at DESC, id DESC
-                LIMIT 120
-            ) sub
-            ORDER BY created_at ASC, id ASC
-            """,
-            aliases,
-        )
-        # Recent tool-call/result events from the latest 6 llm_records of this session.
-        event_rows = await conn.fetch(
-            """
-            SELECT e.event
-            FROM llm_record_events e
-            JOIN (
-                SELECT id
-                FROM llm_records
-                WHERE agent_id = $1 AND (session_id = $2 OR session_id = ANY($3::text[]))
-                ORDER BY created_at DESC, id DESC
-                LIMIT 6
-            ) r ON r.id = e.record_id
-            ORDER BY e.record_id ASC, e.seq ASC
-            LIMIT 240
-            """,
-            manager_id,
-            session_key,
-            aliases,
-        )
+    async def _fetch() -> tuple[list[dict[str, Any]], list[Any], list[Any], list[dict[str, Any]]]:
+        journal_items: list[dict[str, Any]] = []
+        try:
+            journal_items = await db_session_journal.list_recent_items(
+                journal_scope,
+                after_seq=after_seq,
+                limit=160,
+                pool=conn,
+            )
+        except Exception:
+            journal_items = []
+        chat_rows: list[Any] = []
+        event_rows: list[Any] = []
+        if not journal_items:
+            chat_rows = list(await conn.fetch(
+                """
+                SELECT role, content, delivery_failure, created_at
+                FROM (
+                    SELECT role, content, delivery_failure, created_at, id
+                    FROM chat_messages
+                    WHERE session_id = ANY($1::text[])
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 120
+                ) sub
+                ORDER BY created_at ASC, id ASC
+                """,
+                aliases,
+            ))
+            # Recent tool-call/result events from the latest 6 llm_records of this session.
+            event_rows = list(await conn.fetch(
+                """
+                SELECT e.event
+                FROM llm_record_events e
+                JOIN (
+                    SELECT id
+                    FROM llm_records
+                    WHERE agent_id = $1 AND (session_id = $2 OR session_id = ANY($3::text[]))
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 6
+                ) r ON r.id = e.record_id
+                ORDER BY e.record_id ASC, e.seq ASC
+                LIMIT 240
+                """,
+                manager_id,
+                session_key,
+                aliases,
+            ))
         dispatches: list[dict[str, Any]] = []
         if legacy_task_id:
             dispatches = await db_live_workers.list_dispatches(task_id=legacy_task_id, pool=conn)
@@ -515,11 +617,11 @@ async def build_manager_session_catchup(
                 coordinator_session_key=session_key,
                 pool=conn,
             )
-        return list(chat_rows), list(event_rows), dispatches
+        return journal_items, chat_rows, event_rows, dispatches
 
     try:
         async with asyncio.timeout(READ_TIMEOUT_SEC):
-            chat_rows, event_rows, dispatches = await _fetch()
+            journal_items, chat_rows, event_rows, dispatches = await _fetch()
     except Exception:
         logger.debug(
             "could not gather continuation context for manager=%s session=%s",
@@ -531,21 +633,26 @@ async def build_manager_session_catchup(
             return assemble_continuation_prompt([], [], handoff=handoff, reason=reason, allow_snapshot_file=False)
         return None
 
-    msgs: list[TranscriptMessage] = []
-    for i, row in enumerate(chat_rows):
-        content = str(row["content"] or "")
-        role = str(row["role"] or "user")
-        created = row["created_at"]
-        stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
-        msgs.append(
-            TranscriptMessage(
-                index=i,
-                role=role,
-                text=content,
-                created_at=stamp,
-                undelivered=bool(row.get("delivery_failure")),
+    git_notes: list[str] = []
+    if journal_items:
+        msgs, tool_pairs, git_notes = _reduce_journal_items(journal_items)
+    else:
+        msgs = []
+        for i, row in enumerate(chat_rows):
+            content = str(row["content"] or "")
+            role = str(row["role"] or "user")
+            created = row["created_at"]
+            stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+            msgs.append(
+                TranscriptMessage(
+                    index=i,
+                    role=role,
+                    text=content,
+                    created_at=stamp,
+                    undelivered=bool(row.get("delivery_failure")),
+                )
             )
-        )
+        tool_pairs = _extract_tool_pairs_from_events(event_rows, start_index=len(msgs) + 10)
     if (
         exclude_latest_user_text
         and msgs
@@ -554,13 +661,14 @@ async def build_manager_session_catchup(
     ):
         msgs.pop()
 
-    tool_pairs = _extract_tool_pairs_from_events(event_rows, start_index=len(msgs) + 10)
+    combined_handoff_parts = [p for p in (handoff.strip() if handoff else "", *git_notes[-2:]) if p]
+    combined_handoff = "\n\n".join(combined_handoff_parts) if combined_handoff_parts else None
     return assemble_continuation_prompt(
         msgs,
         tool_pairs,
         dispatches=dispatches,
         reason=reason,
-        handoff=handoff,
+        handoff=combined_handoff,
         runtime_root=runtime_root,
         session_slug=f"{manager_id}-{session_key}",
         link_id=link_id,
@@ -584,8 +692,22 @@ async def build_live_worker_catchup(
     conn = pool or get_pool()
     worker_chat_sid = f"worker-chat:{dispatch_id}"
     step_id = f"live:{dispatch_id}"
+    journal_scope = db_session_journal.worker_scope(dispatch_id)
+    after_seq = int(dispatch_row.get("context_boundary_seq") or 0)
 
-    async def _fetch() -> tuple[list[Any], list[Any], list[dict[str, Any]]]:
+    async def _fetch() -> tuple[list[dict[str, Any]], list[Any], list[Any], list[dict[str, Any]]]:
+        journal_items: list[dict[str, Any]] = []
+        try:
+            journal_items = await db_session_journal.list_recent_items(
+                journal_scope,
+                after_seq=after_seq,
+                limit=160,
+                pool=conn,
+            )
+        except Exception:
+            journal_items = []
+        if journal_items:
+            return journal_items, [], [], []
         chat_rows = await conn.fetch(
             """
             SELECT role, content, created_at
@@ -627,36 +749,41 @@ async def build_live_worker_catchup(
                 """,
                 rec_ids,
             )
-        return list(chat_rows), list(record_rows), list(event_rows)
+        return [], list(chat_rows), list(record_rows), list(event_rows)
 
     try:
         async with asyncio.timeout(READ_TIMEOUT_SEC):
-            chat_rows, record_rows, event_rows = await _fetch()
+            journal_items, chat_rows, record_rows, event_rows = await _fetch()
     except Exception:
         logger.debug("could not gather live worker continuation for %s", dispatch_id, exc_info=True)
         return None
 
-    msgs: list[TranscriptMessage] = []
-    idx = 0
-    initial_spec = str(dispatch_row.get("spec") or "").strip()
-    if initial_spec and not chat_rows and not record_rows:
-        return None
-    if chat_rows:
-        for row in chat_rows:
-            created = row["created_at"]
-            stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
-            msgs.append(TranscriptMessage(idx, str(row["role"] or "user"), str(row["content"] or ""), stamp))
-            idx += 1
+    git_notes: list[str] = []
+    if journal_items:
+        msgs, tool_pairs, git_notes = _reduce_journal_items(journal_items)
     else:
-        for row in record_rows:
-            created = row["created_at"]
-            stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
-            if row["input_text"]:
-                msgs.append(TranscriptMessage(idx, "user", str(row["input_text"]), stamp))
+        msgs = []
+        idx = 0
+        initial_spec = str(dispatch_row.get("spec") or "").strip()
+        if initial_spec and not chat_rows and not record_rows:
+            return None
+        if chat_rows:
+            for row in chat_rows:
+                created = row["created_at"]
+                stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+                msgs.append(TranscriptMessage(idx, str(row["role"] or "user"), str(row["content"] or ""), stamp))
                 idx += 1
-            if row["output_text"]:
-                msgs.append(TranscriptMessage(idx, "assistant", str(row["output_text"]), stamp))
-                idx += 1
+        else:
+            for row in record_rows:
+                created = row["created_at"]
+                stamp = created.isoformat() if hasattr(created, "isoformat") else str(created or "")
+                if row["input_text"]:
+                    msgs.append(TranscriptMessage(idx, "user", str(row["input_text"]), stamp))
+                    idx += 1
+                if row["output_text"]:
+                    msgs.append(TranscriptMessage(idx, "assistant", str(row["output_text"]), stamp))
+                    idx += 1
+        tool_pairs = _extract_tool_pairs_from_events(event_rows, start_index=idx + 10)
     if (
         exclude_latest_prompt
         and msgs
@@ -672,13 +799,13 @@ async def build_live_worker_catchup(
         handoff_lines.append(f"Last worker summary: {last_summary}")
     if files_modified:
         handoff_lines.append("Files modified so far: " + ", ".join(str(f) for f in files_modified[:40]))
+    handoff_lines.extend(git_notes[-2:])
 
-    tool_pairs = _extract_tool_pairs_from_events(event_rows, start_index=idx + 10)
     return assemble_continuation_prompt(
         msgs,
         tool_pairs,
         reason=reason or "saved worker session could not be resumed",
-        handoff="\n".join(handoff_lines) if handoff_lines else None,
+        handoff="\n\n".join(handoff_lines) if handoff_lines else None,
         runtime_root=runtime_root,
         session_slug=f"worker-{dispatch_id}",
         link_id=link_id,
