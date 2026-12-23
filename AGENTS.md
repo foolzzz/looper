@@ -20,7 +20,10 @@ start:
   RFC whenever a violation is found. Before adding or changing an ACP runtime,
   warm pool, runner prewarm, or live streaming transport, read
   [RFC 0002](rfc/0002-acp-first-and-warm-pool.md) and check every item in its
-  checklist.
+  checklist. Whenever Looper backend/server development finishes, follow
+  [RFC 0003](rfc/0003-async-client-adaptation-workflow.md) to triage native
+  client impact and asynchronously dispatch parallel background subagents for
+  macOS (`desktop/`) and iOS (`mobile/ios/`) adaptation.
 
 ## Work Toward The Requested Outcome
 
@@ -34,9 +37,10 @@ start:
 - **Core first** (plan section 1): deliver the backend, the agent behavior and
   the smallest usable UI. Visual polish and nice-to-have helpers go into the
   plan's non-core todos.
-- Identify the user entry points a change affects: the dashboard, the
-  Telegram and Lark channels, and the CLI. When one needs no change, say why.
-  Missing companion work makes a delivery partial; say so in the pull request.
+- Identify the user entry points a change affects: the dashboard, macOS Desktop
+  (`desktop/`), iOS (`mobile/ios/`), the Telegram and Lark channels, and the
+  CLI. When one needs no change, say why. Missing companion work makes a
+  delivery partial; say so in the pull request.
 - Before you hand over, compare the result with the request. Keep passed,
   failed and untested apart, and update the plan when a stage or todo changes.
 
@@ -141,6 +145,14 @@ Match ceremony to risk and keep feature development pipelined without idling on 
 - **Tier L3 (schema migration, scheduler/security/isolation refactor)**: full
   RFC/ERD review, multi-perspective code review, and isolated fresh-DB
   `looper serve` end-to-end validation before merge.
+- **Post-server async client adaptation ([RFC 0003](rfc/0003-async-client-adaptation-workflow.md))**:
+  after completing and verifying Looper server development (contract frozen),
+  immediately triage native client impact and asynchronously dispatch parallel
+  background subagents — one for macOS Desktop (`desktop/**`) and one for iOS
+  (`mobile/ios/**`) — in isolated worktrees/branches with exact server routes,
+  schemas, SSE events, error codes, and backward-compatibility requirements.
+  Keep server delivery non-blocking and integrate client PRs as each subagent
+  completes its validation gates.
 - **Pipelined release cadence**: feature PRs merge when `CLEAN` with zero
   unresolved review threads and hot-upgrade the local service; release tags and
   desktop app bundles are cut per completed wave while subsequent feature
