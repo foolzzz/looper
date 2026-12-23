@@ -71,7 +71,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bots/memories/list",
         "List 4-tier operational memory documents for a Bot.",
-        "List a Bot's operational memory documents (SOUL.md, MEMORY.md, memory/<topic>.md, memory/archive.md) and its local mirror path. Operator only.",
+        "List 4-tier operational memory documents for a Bot. Includes SOUL.md, MEMORY.md, memory/<topic>.md, memory/archive.md, and the local mirror path. Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,
@@ -97,7 +97,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bots/memories/get",
         "Read one Bot operational memory document and its revision history.",
-        "Read one Bot operational memory document (creating an empty shell view if not yet written) along with recent audit/undo history. Operator only.",
+        "Read one Bot operational memory document and its revision history. Creates an empty shell view if not yet written. Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,
@@ -125,7 +125,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bots/memories/update",
         "Update a Bot operational memory document with optimistic locking and local mirror sync.",
-        "Save a Bot operational memory document (MEMORY.md, memory/<topic>.md, or memory/archive.md), recording history for 1-click Undo and syncing to the local Markdown mirror. Operator only.",
+        "Update a Bot operational memory document with optimistic locking and local mirror sync. Records history for 1-click Undo. Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,
@@ -154,7 +154,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bots/memories/undo",
         "Undo a Bot memory revision or multi-doc Tidy-up batch.",
-        "Revert a single document revision (or restore all documents touched by a Tidy-up batch_id) and sync restored files to the local Markdown mirror. Operator only.",
+        "Undo a Bot memory revision or multi-doc Tidy-up batch. Syncs restored files to the local Markdown mirror. Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,
@@ -182,7 +182,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bots/memories/tidy",
         "Preview or apply a lossless line-hash anchored Tidy-up pass for a Bot's MEMORY.md.",
-        "Run the RFC 0001 no-tools Tidy-up model pass (dry_run defaults to true for safe preview), writing archive/topic files before CAS-updating MEMORY.md. Operator only.",
+        "Preview or apply a lossless line-hash anchored Tidy-up pass for a Bot's MEMORY.md. Uses the RFC 0001 no-tools model pass (dry_run defaults to true). Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,
@@ -214,8 +214,8 @@ OPERATIONS = (
         "bot_memories.converge",
         "POST",
         "/api/v1/bots/memories/converge",
-        "Idempotently converge legacy specialist_memories, memory_lessons, and scratchpad entries into Bot operational memory.",
-        "Non-destructively backfill active legacy memory records into per-Bot 4-tier operational memory and local Markdown mirrors. Operator only.",
+        "Converge legacy specialist memories, lessons, and scratchpad entries into Bot operational memory.",
+        "Converge legacy specialist memories, lessons, and scratchpad entries into Bot operational memory. Idempotent backfill synced to local Markdown mirrors. Operator only.",
         _object(
             {
                 "bot_id": _NON_EMPTY,

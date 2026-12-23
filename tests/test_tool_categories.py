@@ -12,6 +12,7 @@ from looper.agents.ops.ledger import TOOLS as LEDGER_TOOLS
 from looper.agents.ops.reminders import TOOLS as REMINDER_TOOLS
 from looper.agents.ops.skill_proposals import TOOL as SKILL_PROPOSE
 from looper.agents.ops.memory_propose import TOOL as MEMORY_PROPOSE
+from looper.agents.ops.bot_memory_ops import TOOLS as BOT_MEMORY_TOOLS
 from looper.agents.ops.service import CONFIRM_TOOL, MANAGER_TOOLS
 
 
@@ -36,7 +37,7 @@ SUBJECTLESS_ACTIONS = {("looper_settings", action) for action in
 
 
 def test_every_write_action_has_exactly_one_kind_and_reads_have_none():
-    tools = {tool.name: tool for tool in (*MANAGER_TOOLS, *CLIENT_TOOLS, *LEDGER_TOOLS, *REMINDER_TOOLS, SKILL_PROPOSE, MEMORY_PROPOSE)}
+    tools = {tool.name: tool for tool in (*MANAGER_TOOLS, *CLIENT_TOOLS, *LEDGER_TOOLS, *REMINDER_TOOLS, SKILL_PROPOSE, MEMORY_PROPOSE, *BOT_MEMORY_TOOLS)}
     expected = set()
     for name, tool in tools.items():
         # Confirmation executes the original tool, whose category describes the effect.

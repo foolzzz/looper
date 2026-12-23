@@ -541,21 +541,18 @@ class ManagerOps:
         return adjusted
 
     async def _with_memory_tool(self, scope: OpsScope) -> OpsScope:
+        bot_mem_wanted = await bot_memory_tools.enabled_for_bot(scope.manager_id)
         if scope.manager_id != DEFAULT_MANAGER_ID:
             vault_wanted = await manager_vault_for(scope.manager_id) is not None
-            propose_wanted = (
-                await memory_tools.memory_tool()
-                if (vault_wanted or scope.tool_scope is ManagerTools.ALL)
-                else None
-            )
+            propose_wanted = await memory_tools.memory_tool() if vault_wanted else None
             has_vault = all(tool.name in scope.tools for tool in VAULT_READ_TOOLS)
             has_propose = scope.tools.get(memory_tools.TOOL_NAME) is propose_wanted
             has_bot_mem = all(tool.name in scope.tools for tool in bot_memory_tools.TOOLS)
-            if vault_wanted == has_vault and has_propose and has_bot_mem:
+            if vault_wanted == has_vault and has_propose and bot_mem_wanted == has_bot_mem:
                 return scope
             drop_names = {t.name for t in VAULT_READ_TOOLS} | {memory_tools.TOOL_NAME} | bot_memory_tools.TOOL_NAMES
             kept = [tool for tool in scope.tools.values() if tool.name not in drop_names]
-            extras: list[Tool] = list(bot_memory_tools.TOOLS)
+            extras: list[Tool] = list(bot_memory_tools.TOOLS) if bot_mem_wanted else []
             if vault_wanted:
                 extras.extend(VAULT_READ_TOOLS)
             if propose_wanted is not None:
@@ -566,11 +563,11 @@ class ManagerOps:
             return adjusted
         wanted = await memory_tools.memory_tool()
         has_bot_mem = all(tool.name in scope.tools for tool in bot_memory_tools.TOOLS)
-        if wanted is scope.tools.get(memory_tools.TOOL_NAME) and has_bot_mem:
+        if wanted is scope.tools.get(memory_tools.TOOL_NAME) and bot_mem_wanted == has_bot_mem:
             return scope
         drop_names = {memory_tools.TOOL_NAME} | bot_memory_tools.TOOL_NAMES
         kept = [tool for tool in scope.tools.values() if tool.name not in drop_names]
-        extras = [*bot_memory_tools.TOOLS, *((wanted,) if wanted is not None else ())]
+        extras = [*(bot_memory_tools.TOOLS if bot_mem_wanted else ()), *((wanted,) if wanted is not None else ())]
         adjusted = replace(scope, tools=_tool_map([*kept, *extras]))
         if self._scope is scope:
             self._scope = adjusted

@@ -216,6 +216,7 @@ def test_domain_bot_mounts_memory_propose_and_bot_memory_tools(monkeypatch):
     fake_propose_tool = mem_propose.TOOL
     monkeypatch.setattr(ops_service, "manager_vault_for", AsyncMock(return_value=object()))
     monkeypatch.setattr(mem_propose, "memory_tool", AsyncMock(return_value=fake_propose_tool))
+    monkeypatch.setattr(bot_memory_ops, "enabled_for_bot", AsyncMock(return_value=True))
 
     defn = ManagerDefinition(
         id="manager-alarm",
@@ -236,6 +237,14 @@ def test_domain_bot_mounts_memory_propose_and_bot_memory_tools(monkeypatch):
     assert mem_propose.TOOL_NAME in updated.tools
     assert bot_memory_ops.READ_TOOL_NAME in updated.tools
     assert bot_memory_ops.WRITE_TOOL_NAME in updated.tools
+
+    # When bot_memory is not yet populated/enabled and vault is absent, frozen baseline is untouched
+    monkeypatch.setattr(ops_service, "manager_vault_for", AsyncMock(return_value=None))
+    monkeypatch.setattr(bot_memory_ops, "enabled_for_bot", AsyncMock(return_value=False))
+    reverted = asyncio.run(mgr_ops._with_memory_tool(updated))
+    assert mem_propose.TOOL_NAME not in reverted.tools
+    assert bot_memory_ops.READ_TOOL_NAME not in reverted.tools
+    assert bot_memory_ops.WRITE_TOOL_NAME not in reverted.tools
 
 
 def test_learning_proposal_knowledge_note_writes_through_obs_srv(monkeypatch):

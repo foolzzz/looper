@@ -367,7 +367,8 @@ class BotMemoryTidyService:
                 logger.warning("bot memory tidy-up tick deferred", exc_info=True)
             if not self._stopping:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), TICK_SECONDS)
+                    async with asyncio.timeout(TICK_SECONDS):
+                        await self._wake.wait()
 
     async def run_due_once(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         if self.drain is not None and getattr(self.drain, "draining", False):

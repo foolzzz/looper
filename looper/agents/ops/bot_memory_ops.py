@@ -35,6 +35,26 @@ def contract_for(listing: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> 
     return None
 
 
+async def enabled_for_bot(bot_id: str) -> bool:
+    """Return True when Bot operational memory tools should be mounted for ``bot_id``.
+
+    Mounted when ``bot_memory.enabled`` is explicitly enabled in ``system_settings`` OR the Bot
+    already has operational memory documents stored in PostgreSQL. Returns ``False`` when the
+    database pool is uninitialised or empty, keeping fresh default-off Manager baselines unchanged.
+    """
+    from ...db import system_settings
+
+    try:
+        raw = await system_settings.get("bot_memory.enabled")
+        if isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+        clean = guardrails.validate_bot_id(bot_id)
+        docs = await db_bot_memories.list_memories(clean)
+        return bool(docs)
+    except Exception:
+        return False
+
+
 def _session_id_of(call: Call) -> str:
     turn = getattr(call, "turn", None)
     if turn is not None:
