@@ -123,7 +123,7 @@ from ..mid_turn_input import MidTurnInputs
 from ..ops import QuotingBlock, Turn, TurnOrigin, delegate as ops_delegate, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
-from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
+from ..ops import attention_ack as ops_attention_ack, bot_memory_ops as ops_bot_memory, memory_propose as ops_memory
 from ..task_notice import Notice, annotate_long_result, ends_task, web_end_text, web_fact_link
 from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
@@ -1886,9 +1886,16 @@ class ManagerAgent:
         last_in = int(getattr(session, "last_turn_input_tokens", 0) or 0)
         if not session.claude.started or session.retired is not None:
             return False
+        obs_ttl = getattr(session, "observed_cache_ttl_seconds", None)
+        effective_ttl = (
+            float(obs_ttl)
+            if isinstance(obs_ttl, (int, float)) and obs_ttl > 0
+            else prompt_cache_lifecycle.ONE_HOUR_CACHE_TTL_SECONDS
+        )
         if not prompt_cache_lifecycle.should_proactively_compact_idle_cache(
             idle_seconds=now - session.last_activity,
             last_input_tokens=last_in,
+            cache_ttl_seconds=effective_ttl,
             already_compacted=(session.key in compacted_set),
         ):
             return False
@@ -1917,8 +1924,10 @@ class ManagerAgent:
                 session.state_shown = None
                 session.state_lost = "idle prompt-cache compaction"
                 session.compaction_gen += 1
+                session.compaction_gen_dirty = True
                 session.diff_turns_since_whole = 0
                 session.last_turn_input_tokens = 0
+                session.observed_cache_ttl_seconds = None
                 with contextlib.suppress(Exception):
                     await session.claude.stop()
             else:
@@ -1952,8 +1961,10 @@ class ManagerAgent:
                 session.state_shown = None
                 session.state_lost = "idle prompt-cache compaction"
                 session.compaction_gen += 1
+                session.compaction_gen_dirty = True
                 session.diff_turns_since_whole = 0
                 session.last_turn_input_tokens = 0
+                session.observed_cache_ttl_seconds = None
                 session.pending_switch = session_switch.session_lost(
                     "idle high-context session compacted before prompt cache expiry",
                     runtime=session.claude_runtime.type,
@@ -3043,6 +3054,7 @@ class ManagerAgent:
             self._session_routing_on = any(t["name"] == ops_delegate.ROUTE_SESSION_TOOL_NAME for t in tools)
             self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
+            self._bot_memory_contract = ops_bot_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
             self._research = self._research_sources(tools, launch)
             system_prompt = self._composed_prompt(agent_settings)
@@ -3081,6 +3093,7 @@ class ManagerAgent:
                     or getattr(self, "_live_workers_on", False)
                     or any(t["name"] == "looper_skill_propose" for t in tools)
                     or self._memory_contract is not None or self._attention_contract is not None
+                    or getattr(self, "_bot_memory_contract", None) is not None
                     or self.agent_id != DEFAULT_MANAGER_ID):
                 # The MCP tool list is read when the process starts: a changed one restarts it.
                 listing = json.dumps(tools, sort_keys=True) if self.ops is not None else ""
@@ -3398,7 +3411,7 @@ class ManagerAgent:
             self._log_signature_change(prepared)
         # Agy ACP never applies ``systemPrompt`` on ``session/load`` and cannot unload removed MCP servers in place.
         # When either changes on an existing Agy session, mint a fresh handle and ride-along continuation catch-up.
-        session.pending_receipt_patch = {}
+        session.pending_receipt_patch = {"instructions_sha": prepared.system_prompt.sha256[:16]}
         if launch.runtime.type == "agy":
             mcp_names = self._agy_mcp_server_names(launch)
             agy_cursor = {"prompt_sha": prepared.system_prompt.sha256, "mcp_names": mcp_names}
@@ -4220,6 +4233,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+            if (bot_mem := getattr(self, "_bot_memory_contract", None)):
+                contract_name, contract = contract_name + "+BOT_MEMORY_CONTRACT", contract + "\n" + bot_mem
         else:  # a Manager without the switches read has neither
             if getattr(self, "_leads_on", False):
                 contract_name, contract = contract_name + "+LEADS_CONTRACT", contract + "\n" + ops_leads.LEADS_CONTRACT
@@ -4230,6 +4245,8 @@ class ManagerAgent:
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+            if (bot_mem := getattr(self, "_bot_memory_contract", None)):
+                contract_name, contract = contract_name + "+BOT_MEMORY_CONTRACT", contract + "\n" + bot_mem
             if (attention := getattr(self, "_attention_contract", None)):
                 contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
             if getattr(self, "_delegate_on", False):
@@ -4818,8 +4835,18 @@ class ManagerAgent:
             failed = (f"{label} turn did not succeed: {detail}"[:500] if detail else
                       f"{label} turn did not succeed ({result_event.get('subtype') or 'error'})")
         replied = succeeded and failed is None and not over_cap and bool(final_text)
-        # Detect silent compaction on runtimes without explicit compaction events via sharp input-token drop.
+        # Detect silent compaction on runtimes without explicit compaction events via sharp input-token drop,
+        # and sniff effective 5m vs 1h prompt-cache TTL for idle cache compaction scheduling.
         if replied and turn.usage is not None:
+            from .. import prompt_cache_lifecycle as _prompt_cache_lifecycle
+
+            observed_ttl = _prompt_cache_lifecycle.observe_cache_ttl_seconds(
+                turn.usage,
+                result_event,
+                previous_ttl_seconds=getattr(session, "observed_cache_ttl_seconds", None),
+            )
+            if observed_ttl is not None and hasattr(session, "observed_cache_ttl_seconds"):
+                session.observed_cache_ttl_seconds = observed_ttl
             turn_in = (
                 int(getattr(turn.usage, "input_tokens", 0) or 0)
                 + int(getattr(turn.usage, "cache_read_tokens", 0) or 0)
@@ -5283,6 +5310,7 @@ class ManagerAgent:
             self._session_routing_on = any(t["name"] == ops_delegate.ROUTE_SESSION_TOOL_NAME for t in tools)
             self._live_workers_on = any(t["name"] == "looper_worker_start" for t in tools)
             self._memory_contract = ops_memory.contract_for(tools)
+            self._bot_memory_contract = ops_bot_memory.contract_for(tools)
             self._attention_contract = ops_attention_ack.contract_for(tools)
             self._research = self._research_sources(tools, launch)
             system_prompt = self._composed_prompt(agent_settings)
@@ -6354,6 +6382,8 @@ class ManagerAgent:
             self.agent_id,
             project_id=bound_pid,
         )
+        if _ver > 0 and hasattr(session, "pending_receipt_patch"):
+            session.pending_receipt_patch["bot_memory_ver"] = _ver
         if not rendered:
             return []
         return [*rendered.splitlines(), ""]
@@ -6475,7 +6505,8 @@ class ManagerAgent:
         *,
         expected_compaction_gen: int,
     ) -> None:
-        if not session.context_receipts:
+        dirty_gen = bool(getattr(session, "compaction_gen_dirty", False))
+        if not session.context_receipts and not dirty_gen:
             return
         try:
             if session.key == MAIN_SESSION:
@@ -6483,13 +6514,22 @@ class ManagerAgent:
                     self.agent_id,
                     session.context_receipts,
                     expected_compaction_gen=expected_compaction_gen,
+                    replace=dirty_gen,
+                    sync_compaction_gen=dirty_gen,
                 )
             else:
                 await db_manager_sessions.update_context_receipts(
                     self.agent_id,
+                    session.key,
                     session.context_receipts,
                     expected_compaction_gen=expected_compaction_gen,
+                    replace=dirty_gen,
+                    sync_compaction_gen=dirty_gen,
                 )
+            if dirty_gen and hasattr(session, "compaction_gen_dirty"):
+                session.compaction_gen_dirty = False
+        except (TypeError, ValueError, KeyError):
+            logger.warning("%s: invalid context_receipts persistence call for %s", self._log, session.key, exc_info=True)
         except Exception:
             logger.debug("%s: could not persist context_receipts", self._log, exc_info=True)
 
@@ -6664,12 +6704,17 @@ class ManagerAgent:
         session = self._session_now()
         self._state_generation += 1
         session.compaction_gen = int(getattr(session, "compaction_gen", 0) or 0) + 1
+        if hasattr(session, "compaction_gen_dirty"):
+            session.compaction_gen_dirty = True
         session.diff_turns_since_whole = 0
-        # Keep non-ephemeral launch cursor (e.g. Agy prompt/MCP cursor) while clearing turn-injected receipts.
+        # Keep non-ephemeral launch cursors (Agy prompt/MCP cursor and surviving system prompt SHA)
+        # while clearing dynamic turn-injected receipts (playbooks, bot_memory_ver, state_rev).
         existing_receipts = getattr(session, "context_receipts", None)
         preserved = {}
-        if isinstance(existing_receipts, Mapping) and "agy_launch_cursor" in existing_receipts:
-            preserved["agy_launch_cursor"] = existing_receipts["agy_launch_cursor"]
+        if isinstance(existing_receipts, Mapping):
+            for persistent_key in ("agy_launch_cursor", "instructions_sha"):
+                if persistent_key in existing_receipts:
+                    preserved[persistent_key] = existing_receipts[persistent_key]
         if hasattr(session, "context_receipts"):
             session.context_receipts = preserved
         self._state_shown, self._state_lost = None, reason

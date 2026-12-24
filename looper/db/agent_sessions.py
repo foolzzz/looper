@@ -230,13 +230,21 @@ async def update_context_receipts(
     *,
     expected_compaction_gen: int | None = None,
     replace: bool = False,
+    sync_compaction_gen: bool = False,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> bool:
     """Persist compact ``context_receipts`` on ``agent_sessions`` with optional ``compaction_gen`` CAS guard."""
     pool = pool or get_pool()
     payload = json.dumps(dict(receipts), ensure_ascii=False)
     expr = "$2::jsonb" if replace else "COALESCE(context_receipts, '{}'::jsonb) || $2::jsonb"
-    if expected_compaction_gen is not None:
+    if expected_compaction_gen is not None and sync_compaction_gen:
+        status = await pool.execute(
+            f"UPDATE agent_sessions SET context_receipts = {expr}, "
+            "compaction_gen = GREATEST(compaction_gen, $3), updated_at = now() "
+            "WHERE agent_id = $1 AND compaction_gen <= $3",
+            agent_id, payload, int(expected_compaction_gen),
+        )
+    elif expected_compaction_gen is not None:
         status = await pool.execute(
             f"UPDATE agent_sessions SET context_receipts = {expr}, updated_at = now() "
             "WHERE agent_id = $1 AND compaction_gen = $3",
