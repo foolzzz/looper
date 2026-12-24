@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { ChevronDown, ChevronRight, Cpu, Folder, MessageSquare, ShieldCheck, Sparkles, Wrench } from "lucide-react";
-import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
+import { LiveWorkerStateIndicator, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import { isPlainClick } from "@/components/work-row";
 import type { LiveWorkerActivityKind, LiveWorkerSummary } from "@/lib/api-live-workers";
 import type { WorkerTreeNode } from "@/lib/api-sessions";
@@ -244,13 +244,7 @@ function WorkerTreeBranch({
           )}
         >
           <span className="flex min-w-0 items-center gap-1.5">
-            <span
-              className={cn(
-                "h-1.5 w-1.5 shrink-0 rounded-full",
-                liveWorkerStateDotClass(effectiveState as LiveWorkerSummary["state"]),
-              )}
-              aria-hidden="true"
-            />
+            <LiveWorkerStateIndicator state={effectiveState as LiveWorkerSummary["state"]} />
             {node.role_kind === "review" ? (
               <ShieldCheck className="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
             ) : (

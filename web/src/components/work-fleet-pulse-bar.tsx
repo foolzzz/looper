@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, ChevronRight, Zap } from "lucide-react";
+import { AlertCircle, ChevronRight, Loader2, Zap } from "lucide-react";
 import {
   fetchFleetPulse,
   type FleetPulseResponse,
@@ -311,17 +311,22 @@ export function WorkFleetPulseBar({
                 "inline-flex max-w-[20rem] shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 transition-colors pointer-coarse:min-h-11",
                 FOCUS,
                 isRunning
-                  ? "border-success/35 bg-success/10 text-foreground hover:bg-success/15"
+                  ? "border-primary/35 bg-primary/10 text-foreground hover:bg-primary/15"
                   : "border-border/70 bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground",
               )}
             >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "h-1.5 w-1.5 shrink-0 rounded-full",
-                  isRunning ? "bg-success motion-safe:animate-pulse" : "bg-muted-foreground/50",
-                )}
-              />
+              {isRunning ? (
+                <Loader2
+                  aria-hidden="true"
+                  data-fleet-working-spinner=""
+                  className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+                />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                />
+              )}
               <span className="shrink-0 font-medium text-foreground/90">{botLabel}</span>
               <ChevronRight className="h-2.5 w-2.5 shrink-0 opacity-50" aria-hidden="true" />
               <span className="shrink-0 font-mono text-[10.5px]">{worker.seat_key}</span>

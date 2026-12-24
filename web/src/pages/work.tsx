@@ -26,7 +26,7 @@ import { RunTree } from "@/components/run-tree";
 import {
   LiveWorkerPanel,
   LiveWorkerReviewToggle,
-  liveWorkerStateDotClass,
+  LiveWorkerStateIndicator,
   liveWorkerStateLabel,
 } from "@/components/live-worker-panel";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
@@ -2933,10 +2933,7 @@ function WorkPageContent({
                               : "border-border/70 bg-card/60 text-foreground/85 hover:bg-accent hover:text-foreground",
                           )}
                         >
-                          <span
-                            aria-hidden="true"
-                            className={cn("h-1.5 w-1.5 shrink-0 rounded-full", liveWorkerStateDotClass(worker.state))}
-                          />
+                          <LiveWorkerStateIndicator state={worker.state} />
                           <Cpu className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
                           <span className="font-mono">{worker.seat_key}</span>
                           <span aria-hidden="true" className="text-muted-foreground">·</span>

@@ -125,7 +125,12 @@ describe("LiveWorkerPanel", () => {
     await settle();
 
     expect(host.querySelector("[data-live-worker-seat-badge]")?.textContent).toContain("backend@w1");
-    expect(host.querySelector("[data-live-worker-state]")?.textContent).toContain("工作中");
+    const stateBadge = host.querySelector("[data-live-worker-state]");
+    expect(stateBadge?.textContent).toContain("工作中");
+    const workingSpinner = stateBadge?.querySelector('[data-live-worker-spinner="working"]');
+    expect(workingSpinner?.tagName.toLowerCase()).toBe("svg");
+    expect(workingSpinner?.getAttribute("class")).toContain("animate-spin");
+    expect(stateBadge?.querySelector(".bg-success")).toBeNull();
     expect(host.textContent).toContain("双工 Chat");
     expect(host.textContent).toContain("3 轮");
     expect(host.querySelector("[data-live-worker-cache-badge]")?.textContent).toContain("缓存 82%");

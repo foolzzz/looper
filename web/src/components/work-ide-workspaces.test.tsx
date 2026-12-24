@@ -199,7 +199,10 @@ describe("WorkIdeTabBar, WorkFleetPulseBar, and inline worker micro-status", () 
     });
 
     expect(host.querySelector("[data-work-ide-tabbar]")).toBeTruthy();
-    expect(host.querySelector('[data-ide-tab-dot="working"]')?.className).toContain("bg-success");
+    const workingIndicator = host.querySelector('[data-ide-tab-dot="working"]');
+    expect(workingIndicator?.tagName.toLowerCase()).toBe("svg");
+    expect(workingIndicator?.getAttribute("class")).toContain("animate-spin");
+    expect(workingIndicator?.getAttribute("class")).not.toContain("bg-success");
     expect(host.querySelector('[data-ide-tab-dot="needs_you"]')?.className).toContain("bg-warning");
 
     const secondTab = host.querySelector('[data-ide-tab="task/t-1"] button[role="tab"]') as HTMLButtonElement;

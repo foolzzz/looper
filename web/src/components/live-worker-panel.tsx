@@ -248,7 +248,6 @@ export function liveWorkerStateLabel(state: LiveWorkerState, locale: Locale = "z
 export function liveWorkerStateDotClass(state: LiveWorkerState): string {
   switch (state) {
     case "working":
-      return "bg-success";
     case "starting":
       return "bg-primary";
     case "idle":
@@ -262,12 +261,39 @@ export function liveWorkerStateDotClass(state: LiveWorkerState): string {
   }
 }
 
+export function isLiveWorkerWorkingState(state: LiveWorkerState): boolean {
+  return state === "working" || state === "starting";
+}
+
+export function LiveWorkerStateIndicator({
+  state,
+  className,
+}: {
+  state: LiveWorkerState;
+  className?: string;
+}) {
+  if (isLiveWorkerWorkingState(state)) {
+    return (
+      <Loader2
+        aria-hidden="true"
+        data-live-worker-spinner={state}
+        className={cn("h-3 w-3 shrink-0 motion-safe:animate-spin text-primary", className)}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", liveWorkerStateDotClass(state), className)}
+    />
+  );
+}
+
 export function liveWorkerStateBadgeVariant(
   state: LiveWorkerState,
 ): "default" | "secondary" | "success" | "warning" | "destructive" | "outline" {
   switch (state) {
     case "working":
-      return "success";
     case "starting":
       return "default";
     case "idle":
@@ -1048,14 +1074,7 @@ export function LiveWorkerPanel({
               data-live-worker-state={detail.state}
               className="gap-1.5 text-[11px]"
             >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  liveWorkerStateDotClass(detail.state),
-                  detail.state === "working" && "motion-safe:animate-pulse",
-                )}
-              />
+              <LiveWorkerStateIndicator state={detail.state} />
               <span>{liveWorkerStateLabel(detail.state, locale)}</span>
             </Badge>
           </div>

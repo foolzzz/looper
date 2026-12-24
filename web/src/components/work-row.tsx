@@ -14,6 +14,14 @@ import { isArchivableTaskStatus, taskTitle, workStatusLabel, type WorkTask } fro
 const ROW = "flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-lg px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const ACTION_BTN = "flex h-6 w-6 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45";
 
+const RUNNING_TASK_STATUSES = new Set([
+  "running",
+  "assigned",
+  "planning",
+  "executing",
+  "verifying",
+]);
+
 const TASK_STATUS_COLOR: Record<string, string> = {
   draft: "bg-muted-foreground",
   init: "bg-muted-foreground",
@@ -134,7 +142,15 @@ export function WorkTaskLink({
             <span data-gate-question="" title={question} className="w-full min-w-0 truncate text-left text-[11px] leading-tight text-muted-foreground">{question}</span>
           )}
           <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-tight text-muted-foreground">
-            <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${status.color}`} />
+            {RUNNING_TASK_STATUSES.has(statusKey) ? (
+              <Loader2
+                aria-hidden="true"
+                data-task-running-spinner=""
+                className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+              />
+            ) : (
+              <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${status.color}`} />
+            )}
             <span>{status.label}{task.waiting_gates > 0 && ` (${task.waiting_gates})`}</span>
             {task.project_name && <span data-project-label="" className="max-w-full truncate">{task.project_name}</span>}
           </span>

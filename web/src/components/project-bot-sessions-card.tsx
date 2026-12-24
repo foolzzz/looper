@@ -33,7 +33,7 @@ function runtimeDotClass(session: BotSessionItem): string {
     case "needs_you":
       return "bg-warning";
     case "working":
-      return "bg-success";
+      return "bg-primary";
     default:
       return "bg-muted-foreground/60";
   }
@@ -198,10 +198,18 @@ export function ProjectBotSessionsCard({ project }: { project: Project }) {
                         FOCUS,
                       )}
                     >
-                      <span
-                        className={cn("h-2 w-2 shrink-0 rounded-full", runtimeDotClass(sess))}
-                        aria-hidden="true"
-                      />
+                      {sess.lifecycle_state !== "archived" && sess.runtime_state === "working" ? (
+                        <Loader2
+                          className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+                          data-session-working-spinner=""
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span
+                          className={cn("h-2 w-2 shrink-0 rounded-full", runtimeDotClass(sess))}
+                          aria-hidden="true"
+                        />
+                      )}
                       <span className="min-w-0 flex-1 truncate font-medium text-foreground">
                         {sess.title}
                       </span>
