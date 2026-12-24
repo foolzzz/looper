@@ -668,6 +668,8 @@ class _LiveHandle:
     context_receipts: dict[str, Any] = field(default_factory=dict)
     pending_receipt_patch: dict[str, Any] = field(default_factory=dict)
     compaction_gen: int = 0
+    last_bot_memory_markdown: str = ""
+    pending_bot_memory_markdown: str = ""
 
     def record_activity(
         self,
@@ -3279,11 +3281,16 @@ class LiveWorkerPool:
                 latest_memory_markdown=latest_memory_md,
                 latest_bot_memory_ver=bot_memory_ver,
                 latest_bot_memory_markdown=bot_memory_md,
+                prev_bot_memory_markdown=new_handle.last_bot_memory_markdown,
+                bot_id=manager_id,
             )
+            if "bot_memory_ver" in ctx_patch and bot_memory_md:
+                new_handle.pending_bot_memory_markdown = bot_memory_md
         elif bot_memory_md:
             ctx_update = f"<context_update>\n{bot_memory_md}\n</context_update>"
             if bot_memory_ver > 0:
                 ctx_patch["bot_memory_ver"] = bot_memory_ver
+                new_handle.pending_bot_memory_markdown = bot_memory_md
         pb_block, pb_versions = await self._matched_playbooks_for_worker(
             manager_id,
             f"{item['role_key']}\n{effective_charter}\n{item['spec']}",
@@ -3374,6 +3381,8 @@ class LiveWorkerPool:
         latest_memory_markdown: str,
         latest_bot_memory_ver: int = 0,
         latest_bot_memory_markdown: str = "",
+        prev_bot_memory_markdown: str = "",
+        bot_id: str = "manager",
     ) -> tuple[str, dict[str, Any]]:
         parts: list[str] = []
         patch: dict[str, Any] = {}
@@ -3389,8 +3398,22 @@ class LiveWorkerPool:
             patch["memory_version_used"] = latest_memory_ver
         seen_bmver = receipts.get("bot_memory_ver")
         if latest_bot_memory_ver > 0 and latest_bot_memory_ver != seen_bmver and latest_bot_memory_markdown.strip():
-            parts.append(latest_bot_memory_markdown.strip()[:1800])
-            patch["bot_memory_ver"] = latest_bot_memory_ver
+            if prev_bot_memory_markdown and isinstance(seen_bmver, int) and seen_bmver > 0:
+                from . import bot_memory as _bot_memory
+
+                rendered_bm = _bot_memory.render_bot_memory_line_diff(
+                    bot_id,
+                    prev_bot_memory_markdown,
+                    latest_bot_memory_markdown,
+                    prev_ver=seen_bmver,
+                    current_ver=latest_bot_memory_ver,
+                    max_chars=1800,
+                )
+            else:
+                rendered_bm = latest_bot_memory_markdown.strip()[:1800]
+            if rendered_bm:
+                parts.append(rendered_bm)
+                patch["bot_memory_ver"] = latest_bot_memory_ver
         if not parts:
             return "", {}
         return "<context_update>\n" + "\n\n".join(parts)[:4000] + "\n</context_update>", patch
@@ -4254,8 +4277,12 @@ class LiveWorkerPool:
 
                 pending_patch = dict(handle.pending_receipt_patch)
                 handle.pending_receipt_patch = {}
+                pending_bm = handle.pending_bot_memory_markdown
+                handle.pending_bot_memory_markdown = ""
                 if result.outcome == "succeeded" and not result.interrupted and pending_patch:
                     handle.context_receipts.update(pending_patch)
+                    if pending_bm:
+                        handle.last_bot_memory_markdown = pending_bm
                     with contextlib.suppress(Exception):
                         await db_live_workers.update_context_receipts(
                             handle.dispatch_id,

@@ -686,3 +686,57 @@ async def render_bot_memory_section(
     if not combined:
         return "", mem_version
     return guardrails.frame_untrusted_bot_memory(clean_bot, combined)[:max_chars], mem_version
+
+
+def _strip_memory_fence_body(rendered: str) -> list[str]:
+    """Extract inner content lines from a ``frame_untrusted_bot_memory`` block."""
+    lines = (rendered or "").strip().splitlines()
+    if len(lines) >= 4 and lines[0].startswith("### Bot Operational Memory") and lines[-1].startswith("`"):
+        # Skip header line, intro sentence, opening fence, and closing fence.
+        for idx, line in enumerate(lines):
+            if line.startswith("```"):
+                return lines[idx + 1 : -1]
+    return lines
+
+
+def render_bot_memory_line_diff(
+    bot_id: str,
+    prev_rendered: str,
+    current_rendered: str,
+    *,
+    prev_ver: int,
+    current_ver: int,
+    max_chars: int = 1800,
+) -> str:
+    """Render a compact intra-session line-level Added/Removed diff for Bot memory updates.
+
+    Falls back to ``current_rendered[:max_chars]`` when no prior snapshot exists or when the
+    diff is no smaller than sending the full bounded slice.
+    """
+    cur_clean = (current_rendered or "").strip()
+    if not cur_clean:
+        return ""
+    prev_clean = (prev_rendered or "").strip()
+    if not prev_clean:
+        return cur_clean[:max_chars]
+
+    prev_lines = [line for line in _strip_memory_fence_body(prev_clean) if line.strip()]
+    cur_lines = [line for line in _strip_memory_fence_body(cur_clean) if line.strip()]
+    prev_set = set(prev_lines)
+    cur_set = set(cur_lines)
+    added = [line for line in cur_lines if line not in prev_set]
+    removed = [line for line in prev_lines if line not in cur_set]
+    if not added and not removed:
+        return ""
+
+    diff_parts = [f"Bot operational memory updated (v{prev_ver} -> v{current_ver}):"]
+    if added:
+        diff_parts.append("Added:")
+        diff_parts.extend(f"+ {line}" for line in added[:24])
+    if removed:
+        diff_parts.append("Removed:")
+        diff_parts.extend(f"- {line}" for line in removed[:24])
+    framed = guardrails.frame_untrusted_bot_memory(bot_id, "\n".join(diff_parts))
+    if len(framed) >= len(cur_clean) or (len(added) + len(removed) > 24):
+        return cur_clean[:max_chars]
+    return framed[:max_chars]

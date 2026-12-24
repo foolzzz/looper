@@ -146,8 +146,10 @@ class ManagerSession:
     provider_handle_chain: list[dict[str, Any]] = field(default_factory=list)
     context_receipts: dict[str, Any] = field(default_factory=dict)
     compaction_gen: int = 0
+    compaction_gen_dirty: bool = False
     diff_turns_since_whole: int = 0
     last_turn_input_tokens: int = 0
+    observed_cache_ttl_seconds: float | None = None
     last_fleet_lines: list[str] = field(default_factory=list)
     pending_receipt_patch: dict[str, Any] = field(default_factory=dict)
 

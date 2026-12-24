@@ -45,7 +45,8 @@ async def enabled_for_bot(bot_id: str) -> bool:
     from ...db import system_settings
 
     try:
-        raw = await system_settings.get("bot_memory.enabled")
+        stored = await system_settings.get_settings(("bot_memory.enabled",))
+        raw = stored.get("bot_memory.enabled")
         if isinstance(raw, str) and raw.strip().lower() in ("1", "true", "yes", "on"):
             return True
         clean = guardrails.validate_bot_id(bot_id)

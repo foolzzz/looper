@@ -219,6 +219,7 @@ OPERATIONS = (
         _object(
             {
                 "bot_id": _NON_EMPTY,
+                "enable_globally": _BOOL,
             },
             [],
             closed=True,
@@ -372,6 +373,10 @@ async def run(server, operation, arguments, principal, headers):
             )
 
         if op_id == "bot_memories.converge":
+            if arguments.get("enable_globally"):
+                from ...db import system_settings as db_system_settings
+
+                await db_system_settings.put_settings({"bot_memory.enabled": "true"})
             return await bot_memory.converge_legacy_memories(
                 bot_id=arguments.get("bot_id"),
                 runtime_root=runtime_root,

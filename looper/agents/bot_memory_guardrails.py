@@ -36,13 +36,25 @@ TOMBSTONE_LRU_CAP = 256
 SIMILARITY_BLOCK_THRESHOLD = 0.80
 USER_TOKEN_COVERAGE_THRESHOLD = 0.50
 MAX_TIDY_REMOVAL_RATIO = 0.25
+MAX_OPERATOR_CHAT_ADDITIONS = 5
 
 _TOPIC_DOC_RE = re.compile(r"^memory/([a-z0-9][a-z0-9_-]{0,63})\.md$")
 _SAFE_BOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.+)$")
 _PROVENANCE_RE = re.compile(r"(?:·|\|)\s*from:[^\s]+", re.IGNORECASE)
-_ISO_DATE_RE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2})-\d{2}\b")
 _PROTECTED_TAG_RE = re.compile(r"\[protected\]", re.IGNORECASE)
+_OWNER_RULE_RE = re.compile(
+    r"(?:\b(?:rule|prefers|decided)\s*:|\b(?:always|never|must|do not|don't)\b|一律|严禁|禁止|必须|永远不)",
+    re.IGNORECASE,
+)
+_STATUS_PR_RE = re.compile(r"(?:\b(?:PR|MR)\s*)?[#!](\d{2,6})\b", re.IGNORECASE)
+_STATUS_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+_STATUS_ID_RE = re.compile(r"\b(?:task|lw|disp|srun|hb|inc)-[0-9a-f]{6,}\b", re.IGNORECASE)
+_STATUS_CI_RE = re.compile(
+    r"\b(?:ci\s+(?:green|red|passed|failed|pending)|shard\s+\d+/\d+|squash-merged|merged\s+(?:to|into)\s+main|deployed\s+to)\b",
+    re.IGNORECASE,
+)
 _ANCHOR_RE = re.compile(r"^L(\d+)#([0-9a-f]{4})$")
 _BACKTICK_PATH_RE = re.compile(r"`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?:\.[A-Za-z0-9]{1,8})?)`")
 _URL_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
@@ -118,6 +130,66 @@ def line_anchor_hash(line: str) -> str:
 
 def is_protected_line(line: str) -> bool:
     return bool(_PROTECTED_TAG_RE.search(line))
+
+
+def is_owner_rule_line(line: str) -> bool:
+    """Return True for durable operator rules/preferences that must never be auto-stripped as status noise."""
+    return is_protected_line(line) or bool(_OWNER_RULE_RE.search(line))
+
+
+def _transient_status_marker_count(line: str) -> int:
+    """Count distinct transient work-status categories present on one line."""
+    hits = 0
+    if _STATUS_PR_RE.search(line):
+        hits += 1
+    if _STATUS_SHA_RE.search(line):
+        hits += 1
+    if _STATUS_ID_RE.search(line):
+        hits += 1
+    if _STATUS_CI_RE.search(line):
+        hits += 1
+    return hits
+
+
+def partition_transient_status_lines(
+    memory_md: str,
+    *,
+    max_remove_ratio: float = MAX_TIDY_REMOVAL_RATIO,
+) -> tuple[str, dict[str, list[str]], list[dict[str, Any]]]:
+    """Zero-LLM deterministic pass: move dated transient PR/commit/CI status bullets into ``memory/journal-YYYY-MM.md``.
+
+    Never touches headings, undated permanent rules, ``[protected]`` lines, or owner rule/preference lines.
+    Respects ``max_remove_ratio`` so a single pass never strips more than 25% of non-empty lines.
+    """
+    lines = (memory_md or "").splitlines()
+    non_empty_count = sum(1 for line in lines if line.strip())
+    max_removable = max(1, int(non_empty_count * max_remove_ratio)) if non_empty_count else 0
+
+    kept: list[str] = []
+    journal_additions: dict[str, list[str]] = {}
+    actions: list[dict[str, Any]] = []
+    moved = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if (
+            moved < max_removable
+            and stripped
+            and _BULLET_RE.match(stripped)
+            and not is_owner_rule_line(stripped)
+            and (date_m := _ISO_DATE_RE.search(stripped)) is not None
+            and _transient_status_marker_count(stripped) >= 2
+        ):
+            month = date_m.group(1)
+            doc_key = validate_doc_key(f"memory/journal-{month}.md")
+            journal_additions.setdefault(doc_key, []).append(line)
+            actions.append({"op": "journal_migrate", "topic": doc_key, "line": stripped})
+            moved += 1
+            continue
+        kept.append(line)
+
+    trailing = "\n" if (memory_md or "").endswith("\n") else ""
+    return "\n".join(kept) + trailing, journal_additions, actions
 
 
 def is_undated_rule_line(line: str) -> bool:
@@ -523,8 +595,16 @@ def validate_and_apply_tidy_actions(
     actions: Sequence[Mapping[str, Any]],
     *,
     now: datetime,
+    operator_chat_additions: Sequence[Mapping[str, Any]] = (),
+    operator_chat_excerpt: str = "",
+    existing_tombstones: Sequence[Mapping[str, Any]] = (),
 ) -> TidyPlanResult:
-    """Validate and apply ``L12#a3f9`` anchored Tidy-up actions with <=25% removal cap & archive-first output."""
+    """Validate and apply ``L12#a3f9`` anchored Tidy-up actions with <=25% removal cap & archive-first output.
+
+    Optionally validates ``operator_chat_additions`` (``[{"fact": "- ...", "quote_anchor": "..."}]``)
+    against ``operator_chat_excerpt`` using a strict verbatim substring match so missed operator
+    preferences can be captured without hallucination or indirect prompt injection.
+    """
     lines = (content or "").splitlines()
     _, anchors = render_anchored_lines(content)
     non_empty_count = sum(1 for line in lines if line.strip())
@@ -568,6 +648,9 @@ def validate_and_apply_tidy_actions(
         # Never touch headings, [protected] lines, or undated permanent rules.
         if any(is_undated_rule_line(lines[idx]) for idx in resolved_indices):
             skipped_actions.append({"action": dict(raw), "reason": "protected_or_undated_rule"})
+            continue
+        if op in {"retire", "demote"} and any(is_owner_rule_line(lines[idx]) for idx in resolved_indices):
+            skipped_actions.append({"action": dict(raw), "reason": "owner_rule_protected"})
             continue
 
         if op == "merge":
@@ -640,9 +723,60 @@ def validate_and_apply_tidy_actions(
         else:
             new_lines.append(line)
 
+    # Validate optional missed preferences extracted from pure operator direct-chat turns.
+    if operator_chat_additions:
+        norm_excerpt = " ".join(unicodedata.normalize("NFKC", operator_chat_excerpt or "").casefold().split())
+        existing_hashes = {line_hash_16(ln) for ln in new_lines if ln.strip() and not ln.strip().startswith("#")}
+        day_stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        added_count = 0
+        for raw_add in operator_chat_additions:
+            if not isinstance(raw_add, Mapping):
+                continue
+            if added_count >= MAX_OPERATOR_CHAT_ADDITIONS:
+                skipped_actions.append({"action": dict(raw_add), "reason": "exceeds_operator_add_cap"})
+                continue
+            fact_raw = str(raw_add.get("fact") or "").strip()
+            anchor_raw = str(raw_add.get("quote_anchor") or "").strip()
+            if not fact_raw or "\n" in fact_raw:
+                skipped_actions.append({"action": dict(raw_add), "reason": "invalid_operator_fact"})
+                continue
+            norm_anchor = " ".join(unicodedata.normalize("NFKC", anchor_raw).casefold().split())
+            if not norm_excerpt or len(norm_anchor) < 6 or norm_anchor not in norm_excerpt:
+                skipped_actions.append({"action": dict(raw_add), "reason": "missing_quote_anchor_match"})
+                continue
+            bullet = fact_raw if _BULLET_RE.match(fact_raw) else f"- {fact_raw}"
+            try:
+                check_no_secrets(bullet)
+            except BotMemoryGuardrailError:
+                skipped_actions.append({"action": dict(raw_add), "reason": "secret_rejected"})
+                continue
+            clean_bullet = _PROVENANCE_RE.sub("", bullet).strip()
+            h = line_hash_16(clean_bullet)
+            if h in existing_hashes:
+                skipped_actions.append({"action": dict(raw_add), "reason": "duplicate_fact"})
+                continue
+            stamped = f"{clean_bullet} · from:operator-chat@{day_stamp}"
+            if existing_tombstones:
+                kept_after_tomb, intercepted, _ = filter_resurrected_lines(
+                    "",
+                    stamped,
+                    tombstones=existing_tombstones,
+                    actor="tidy_up",
+                    user_turn_text=operator_chat_excerpt,
+                    now=now,
+                )
+                if intercepted or not kept_after_tomb.strip():
+                    skipped_actions.append({"action": dict(raw_add), "reason": "tombstone_blocked"})
+                    continue
+            new_lines.append(stamped)
+            existing_hashes.add(h)
+            added_count += 1
+            applied_actions.append({"op": "add_from_operator_chat", "fact": stamped, "quote_anchor": anchor_raw})
+
     trailing = "\n" if (content or "").endswith("\n") else ""
+    final_md = ("\n".join(new_lines) + trailing)[:MAX_MEMORY_MD_CHARS]
     return TidyPlanResult(
-        new_memory_md="\n".join(new_lines) + trailing,
+        new_memory_md=final_md,
         archive_additions=archive_additions,
         topic_additions=topic_additions,
         new_tombstones=new_tombstones,
