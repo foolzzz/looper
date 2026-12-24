@@ -18,6 +18,77 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.100] - 2026-12-24
+
+### Added
+
+- **Native DSH `openai-chat` protocol (`llm-pi-ai`) and built-in `deepseek-ark` model mode**:
+  - Enabled native OpenAI Chat Completions (`openai-chat` via DSH's `llm-pi-ai` `openai-completions` plugin) in the DSH ACP, headless CLI, WarmAcpPool prewarm, and hardened `no_tools` request-audit paths alongside existing `anthropic-messages` (`llm-deepseek`) support.
+  - Added the read-only built-in `deepseek-ark` model mode (`dsh/deepseek-ark`) targeting non-official OpenAI-compatible DeepSeek Flash endpoints (such as Volcengine Ark / Ark Coding Plan models like `deepseek-v4.1-flash-1214`), with automatic profile materialization on mode switch, strict-mode selection tracking, and built-in DeepSeek Flash pricing resolution for date-stamped DeepSeek v4/v4.1 Flash releases.
+  - Filtered foreign Claude-Code-only (`CLAUDE_CODE_*`) provider preset environment variables out of DSH bindings, `no_tools` allowlist checks, and model-mode compatibility checks so default `deepseek` vendor accounts work out of the box with both `deepseek` and `deepseek-ark` modes.
+
+- **macOS Desktop per-Bot operational memory client**: add typed core API wrappers (`desktop/src/core/bot-memories.ts`) for `/api/v1/bots/memories/{list,get,update,undo,tidy,converge}` with structured `BotMemoryConflictError` optimistic-lock conflict details, graceful `404`/`not_found` fallback against older Looper servers, and `#employee` Bot Memory Studio navigation helpers (`desktop/src/core/session-routing.ts`) aligned with Wave 3 (#2653).
+
+- Per-CLI OAuth credential source selection (`host` to reuse the host machine's default OAuth CLI login vs `pool` to use isolated pooled accounts) via `POST /api/v1/provider_pool/modes` and `POST /api/v1/provider_pool/set_mode`, plus per-Profile and per-Session `__host__` overrides in Settings → LLM Providers and chat session account switchers.
+
+- **iOS Per-Bot 4-tier operational memory**: added `LooperKit` models and `/api/v1/bots/memories/*` client methods (`list`, `get`, `update`, `undo`, `tidy`, `converge`) with optimistic-lock conflict handling and graceful `404` degradation on older servers, plus a SwiftUI `BotMemorySheet` in Manager chat with tier/document switching, optimistic-lock editing, collapsed-by-default guardrail metadata & revision history with 1-click Undo, and Tidy-up preview/apply confirmation.
+
+- **Bot 4-tier operational memory, 6 host guardrails, nightly Tidy-up, and obs-srv proposal write-back (Wave 3)**:
+  - Fixed Domain Bot `looper_memory_propose` mounting and added `obs-srv` `/v1/apply` optimistic-lock write-back support to Diff-gated `learning_proposals.create`/`decide(apply_to_vault=true)`.
+  - Added PostgreSQL migration `2830` (`bot_memories`, `bot_memory_history`), per-Bot 4-tier operational memory (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`, `memory/archive.md`), bidirectional local Markdown mirroring under `~/looper-managers/<bot_id>/`, idempotent convergence of legacy `specialist_memories`/`memory_lessons`/`manager_scratchpad_entries`, and `looper_bot_memory_read`/`looper_bot_memory_write` tools for Bots and Live Workers.
+  - Added 6 deterministic host guardrails (secret blocking & `· from:` provenance, `[protected]` & accidental bulk-deletion auto-restore, zero-LLM disk path existence check, LRU-256 tombstone & `>=0.80` similarity anti-resurrection, fail-closed CAS & 2s sibling-session burst barrier, and RFC 0001 `no_tools` `L12#a3f9` anchored JSON `Tidy-up` with `<=25%` removal cap, archive-first atomic writes, and 1-click Undo).
+  - Added `/api/v1/bots/memories/{list,get,update,undo,tidy,converge}` endpoints and the lazy-loaded Bot Operational Memory editor, history, and 1-click Undo panel in Bot Studio.
+
+- **Unified context continuation and cross-runtime Ride-Along (Wave 1)**:
+  - Added the 3-wave architecture ERD under `docs/architecture/rfcs/orca-inspired-unified-context-and-bot-memory-v1.zh-CN.md`.
+  - Added database migration `2810` (`session_context_receipts_and_lineage`) adding `provider_handle_chain`, `context_boundary_seq`, `context_receipts`, and `compaction_gen` across `manager_sessions`, `agent_sessions`, and `live_worker_dispatches`.
+  - Added `looper.agents.session_continuation` to reconstruct dual-budget (`36k` inline = `28k` prose + `8k` paired tool evidence, Priority-0 anchored, `16 MiB` atomic `0600` spillover snapshot) untrusted-framed continuation briefs on lost resume, cold profile/runtime switches, and Agy prompt/MCP replacements for `OPERATOR`, `WORKSPACE`, `TASK`, and live worker sessions.
+  - Enabled all-runtime incremental `state_view` and Ride-Along delivery on `agy`, `codex`, `dsh`, and `grok` (ACP `compaction_update` mapping, token-drop silent compaction detection, 16-turn periodic refresh fallback, matched `manager_playbooks` injection with 2PC `context_receipts`, bound-project document index, 500ms Active Fleet Pulse, and live worker `<context_update>` knowledge/memory diff ride-along).
+  - Wired project knowledge vault tools into `LiveWorkerPool` (read-only for reviewers) and added opt-in `domain_bot_read` vault access for non-default Domain Bots.
+
+- **Hot/cold PostgreSQL `SessionJournal` and content-addressed blobs (Wave 2)**:
+  - Added database migration `2820` (`session_journal_and_blobs`) creating `session_journal_items` (`(session_scope, epoch, seq)` primary key) and content-addressed `session_journal_blobs` (`sha256` primary key).
+  - Added `looper.db.session_journal` with advisory-locked monotonic sequence allocation, automatic hot/cold payload separation (`<= 2 KiB` inline previews with deduplicated cold blobs up to `256 KiB`), and fail-open turn recording for Manager and Live Worker turns.
+  - Updated `looper.agents.session_continuation` to reconstruct continuation catch-up from `session_journal_items` first (with `context_boundary_seq` filtering and archived `git_diff` handoff context) and fall back seamlessly to legacy `chat_messages` / `llm_record_events`.
+- **Pre-cleanup worktree Git diff archiving**:
+  - `LiveWorkerPool` now captures bounded worktree `git status`, unmerged commits, and `git diff` into `session_journal_blobs` before removing isolated worktrees so diagnostic and code-change context survives worktree teardown.
+- **Proactive 54-minute prompt-cache idle compaction**:
+  - Added `looper.agents.prompt_cache_lifecycle` and wired idle high-context (`>= 200k` tokens) compaction / rollover at 90% of a 1-hour prompt cache TTL (54–58 minutes idle, requiring `>= 2` minutes of warm cache remaining) inside `ManagerAgent.try_suspend_idle`.
+
+- **Context receipt persistence fixes, 5m vs 1h prompt-cache clock sniffing, intra-session Bot memory diffs, and Tidy-up parity**:
+  - Fixed `ManagerAgent._persist_context_receipts` omitting `session.key` when persisting `manager_sessions.context_receipts`, added atomic `sync_compaction_gen` DB synchronization on compaction while preserving `instructions_sha` alongside `agy_launch_cursor`, and fixed `bot_memory_ops.enabled_for_bot` to read `system_settings.get_settings(("bot_memory.enabled",))` (plus `enable_globally` option on `/api/v1/bots/memories/converge` and `BOT_MEMORY_CONTRACT` system-prompt wiring).
+  - Added `observe_cache_ttl_seconds` in `looper/agents/prompt_cache_lifecycle.py` to distinguish Anthropic 5-minute vs 1-hour ephemeral prompt caches and skip proactive 54-minute idle compaction on 5-minute caches.
+  - Added compact line-level `Added`/`Removed` Bot operational memory delta rendering (`render_bot_memory_line_diff`) for reused Live Worker `<context_update>` ride-alongs.
+  - Enhanced RFC 0001 `Tidy-up` with a deterministic zero-LLM transient PR/commit/CI status-line migration pass into `memory/journal-YYYY-MM.md` (sparing owner rules and `[protected]` lines) and optional verbatim `quote_anchor`-verified missed-preference extraction from pure operator direct-chat sessions.
+
+### Fixed
+
+- **DSH ACP one-shot `session_dir` parent creation**: create missing private parent task directories when preparing `session_dir` for one-shot DSH ACP Worker and Reviewer runs.
+
+- Harden DSH ACP state directory boundaries for unresolved symlinked runtime roots (such as macOS `/var` or `/tmp`), fail fast on invalid `ensure_state_dirs` boundaries, and allow per-run DSH `run-sessions` homes and `.local/dsh/acp/patches` files in enforced process confinement.
+
+- **DSH ACP warm-pool key sharing for Live Workers and non-main Manager sessions**: `DshAcpRuntime` now writes `--patch` and `--state-dir` under shared `<runtime_root>/.local/dsh/acp` instead of per-task/per-session prompt directories and remembers the full provider model catalog discovered by `prime_startup_warm_pool`, so 1-model launches across Live Workers and non-main Manager sessions adopt startup-prewarmed ACP processes instead of leaking one-shot warm-init processes.
+- **Event-loop stalls during Manager turn binding writes**: `ManagerOps` now exposes `publish_binding_async` and `clear_binding_async` with per-session serialization and worker-thread atomic file writes, removing synchronous file I/O from Manager turn start, mid-turn input, and cleanup paths.
+
+- **Employee-mode coordinator wake failure recovery**: automatically retry failed automated coordinator wakes (such as `worker_completed`, `worker_failed`, `review_approved`, `server_restart`, `restart`, and `start_over`) whenever no live worker is actively running, preserve full-requirement delivery across restart retries, include `looper_task_finish` reminders on `coordinator_retry` wakes, reset retry counters on successful coordinator turns or worker starts, and settle tasks as `failed` once retries are exhausted so tasks no longer hang indefinitely in `executing`.
+
+- **Employee-mode task restart reset & startup self-healing** (#2652): atomically clear terminal task columns (`completed_at`, `attempt_ended_at`, `error`, `fail_kind`, `result_summary`, `process_record`, `delivery`, terminal `phase`) and increment `run_no` via `reset_task_for_restart` on employee-mode `restart` / `start_over`, and idempotently repair pre-existing active rows with stale terminal timestamps on server startup so restarted tasks stay visible and recover across restarts.
+
+- Symlink host Agy unified OAuth session artifacts (`antigravity-unified-session`, `antigravity-oauth-token-unified`, `antigravity-oauth-token-unified-session`, `installation_id`) in unpooled private `--gemini-dir` homes, remove stale copied token files when the host uses Keychain storage, allow those files in Agy process confinement, and exclude `host`-mode providers from `_pooled_oauth_coverage`.
+- Auto-resync matching-subject pooled OAuth accounts from the host machine's active login when pooled credentials are expired or marked `signed_out`, accept rotated Agy refresh tokens when `subject_hash` matches, and apply bounded temporary cooldown retries instead of immediately marking an account permanently `signed_out` when a transient network error interrupts refreshing an expired access token.
+- Support `fallback_profile_id` chains on `ManagerAgent` turns (clearing stale `pool_account` across hops and honoring `model_uses.cross_runtime_fallback`) so Bot coordinators fail over cleanly when their primary OAuth provider pool is unavailable.
+- Automatically retry unstarted employee-mode tasks whose initial coordinator wake fails before dispatching any worker (with full task requirement preserved) and settle them as `failed` cleanly if all retries fail instead of leaving them stranded in `executing`; pass the full task requirement when waking unstarted employee tasks across server restarts.
+
+- Batched stale-task archival in `workspaces.cleanup_run` via a new `db.task_archive.archive_tasks()` helper so archiving N stale tasks runs in O(1) SQL queries and a single JSON write/savepoint instead of an N+1 per-task query loop.
+
+- **ACP resident idle eviction**: `ManagerAgent.try_suspend_idle`, delayed skill/library reloads, and `SessionRouter.reclaim_idle` now cleanly evict idle ACP sessions (`WORKSPACE`, `TASK`, `OPERATOR`) while keeping `per_chat` `GROUP` sessions un-reclaimed.
+- **Silent fake-success on lost worker resume**: `ClaudeLiveSession`, `AcpLiveSession`, and `ResidentFallbackLiveSession` now flag `session_lost=True` and `outcome="failed"` on failed resume or missing result with non-zero exit, triggering automatic one-shot continuation recovery in `LiveWorkerPool`.
+- **Agy prompt and MCP change propagation**: `ManagerAgent` detects `system_prompt` SHA changes and removed MCP servers on Agy sessions, replaces the native ACP handle cleanly, and carries session continuity via `Continuation`.
+
+- **DSH / runner compaction event recognition and cross-runtime context-overflow self-heal**:
+  - Recognized runner `usage` events with `request_kind == "compaction"` (DSH `compaction-basic` / Pi) alongside `compact_boundary` on both `ManagerAgent` and `LiveWorkerPool` to invalidate stale `state_view` and `context_receipts`.
+  - Detected provider context-window overflow errors across non-Claude runtimes (DSH / ACP / Codex / Grok) on both `ManagerAgent` (pre-output one-shot rollover + mid-turn post-tool session unbricking) and `LiveWorkerPool` (one-shot `Continuation` rollover), preventing sessions from remaining stuck on oversized native handles.
+
 ## [2.15.99] - 2026-12-22
 
 ### Added
