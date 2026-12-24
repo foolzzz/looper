@@ -47,7 +47,7 @@ import { ScheduledBadge } from "@/components/scheduled-badge";
 import { historyHref } from "@/pages/agent-history";
 import {
   liveWorkerStateBadgeVariant,
-  liveWorkerStateDotClass,
+  LiveWorkerStateIndicator,
   liveWorkerStateLabel,
   liveWorkerVerdictLabel,
   liveWorkerVerdictVariant,
@@ -879,14 +879,7 @@ function EmployeeExecutionSummary({
                         : (worker.role_key || tx("执行席位", "Worker"))}
                     </Badge>
                     <Badge variant={liveWorkerStateBadgeVariant(worker.state)} className="gap-1 text-[11px]">
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "h-1.5 w-1.5 rounded-full",
-                          liveWorkerStateDotClass(worker.state),
-                          worker.state === "working" && "motion-safe:animate-pulse",
-                        )}
-                      />
+                      <LiveWorkerStateIndicator state={worker.state} />
                       <span>{liveWorkerStateLabel(worker.state, locale)}</span>
                     </Badge>
                     {worker.review_verdict && (

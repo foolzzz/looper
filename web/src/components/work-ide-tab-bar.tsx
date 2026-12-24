@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Columns2, ExternalLink, FolderOpen, LayoutGrid, Plus, Square, X } from "lucide-react";
+import { Columns2, ExternalLink, FolderOpen, LayoutGrid, Loader2, Plus, Square, X } from "lucide-react";
 import { useDesktopLocalOpener } from "@/lib/desktop-bridge";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -9,7 +9,7 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 
 function tabStatusDotClass(tab: WorkspaceTabItem): string {
   if (tab.runtimeState === "working") {
-    return "bg-success motion-safe:animate-pulse";
+    return "text-primary";
   }
   if (tab.runtimeState === "needs_you") {
     return "bg-warning";
@@ -193,11 +193,19 @@ export function WorkIdeTabBar({
                     FOCUS,
                   )}
                 >
-                  <span
-                    aria-hidden="true"
-                    data-ide-tab-dot={tab.runtimeState ?? (tab.unread ? "unread" : "idle")}
-                    className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tabStatusDotClass(tab))}
-                  />
+                  {tab.runtimeState === "working" ? (
+                    <Loader2
+                      aria-hidden="true"
+                      data-ide-tab-dot="working"
+                      className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+                    />
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      data-ide-tab-dot={tab.runtimeState ?? (tab.unread ? "unread" : "idle")}
+                      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tabStatusDotClass(tab))}
+                    />
+                  )}
                   <span className="max-w-[9rem] truncate font-medium">{tab.title}</span>
                 </button>
                 {hasClose && (

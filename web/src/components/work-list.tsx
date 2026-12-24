@@ -1755,17 +1755,23 @@ function ProjectCrossBotSessionsList({
                     : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
                 )}
               >
-                <span
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    sess.runtime_state === "needs_you"
-                      ? "bg-warning"
-                      : sess.runtime_state === "working"
-                        ? "bg-success"
+                {sess.runtime_state === "working" ? (
+                  <Loader2
+                    aria-hidden="true"
+                    data-session-working-spinner=""
+                    className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+                  />
+                ) : (
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      sess.runtime_state === "needs_you"
+                        ? "bg-warning"
                         : "bg-muted-foreground/55",
-                  )}
-                  aria-hidden="true"
-                />
+                    )}
+                    aria-hidden="true"
+                  />
+                )}
                 <span className="min-w-0 flex-1 truncate">{sess.title}</span>
                 <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
                   {botLabel}

@@ -17,7 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { ImportSessionDialog } from "@/components/import-session-dialog";
-import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
+import { LiveWorkerStateIndicator, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import { isPlainClick } from "@/components/work-row";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -502,6 +502,16 @@ interface TaskWorkersEntry {
   error: string | null;
 }
 
+function isTaskSessionRunning(status: string | null): boolean {
+  return (
+    status === "running"
+    || status === "executing"
+    || status === "planning"
+    || status === "assigned"
+    || status === "verifying"
+  );
+}
+
 function taskSessionStatusDotClass(status: string | null): string {
   switch (status) {
     case "running":
@@ -907,11 +917,19 @@ export function WorkAgentSessions({
                         : "text-foreground/85 hover:bg-accent/75",
                     )}
                   >
-                    <span
-                      aria-hidden="true"
-                      title={statusText || undefined}
-                      className={cn("h-1.5 w-1.5 shrink-0 rounded-full", taskSessionStatusDotClass(ts.taskStatus))}
-                    />
+                    {isTaskSessionRunning(ts.taskStatus) ? (
+                      <Loader2
+                        aria-hidden="true"
+                        data-task-running-spinner=""
+                        className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        title={statusText || undefined}
+                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", taskSessionStatusDotClass(ts.taskStatus))}
+                      />
+                    )}
                     <span className="min-w-0 flex-1 truncate" title={ts.title}>
                       {ts.title}
                     </span>
@@ -1023,13 +1041,7 @@ export function WorkAgentSessions({
                                 : "text-foreground/85 hover:bg-accent/70",
                             )}
                           >
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "h-1.5 w-1.5 shrink-0 rounded-full",
-                                liveWorkerStateDotClass(worker.state),
-                              )}
-                            />
+                            <LiveWorkerStateIndicator state={worker.state} />
                             <Cpu className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
                             <span className="min-w-0 flex-1 truncate font-mono">{worker.seat_key}</span>
                             <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
@@ -1293,10 +1305,15 @@ export function WorkAgentSessions({
             <span className="min-w-0 flex-1 truncate">{displayEmployeeName}</span>
             {employeeBusy && (
               <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                className="inline-flex shrink-0 items-center"
                 title={tx("处理中", "Busy")}
                 aria-label={tx("处理中", "Busy")}
-              />
+              >
+                <Loader2
+                  aria-hidden="true"
+                  className="h-3 w-3 motion-safe:animate-spin text-primary"
+                />
+              </span>
             )}
           </a>
         ) : (
@@ -1399,10 +1416,15 @@ export function WorkAgentSessions({
                         <span className="min-w-0 flex-1 truncate">{emp.name}</span>
                         {emp.busy && (
                           <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                            className="inline-flex shrink-0 items-center"
                             title={tx("处理中", "Busy")}
                             aria-label={tx("处理中", "Busy")}
-                          />
+                          >
+                            <Loader2
+                              aria-hidden="true"
+                              className="h-3 w-3 motion-safe:animate-spin text-primary"
+                            />
+                          </span>
                         )}
                       </button>
                       {isExpandedEmployee && (

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Cpu, ExternalLink, Loader2, Sparkles, X, Zap } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { liveWorkerStateDotClass, liveWorkerStateLabel } from "@/components/live-worker-panel";
+import { LiveWorkerStateIndicator, liveWorkerStateLabel } from "@/components/live-worker-panel";
 import {
   listCollabRequests,
   type EmployeeCollabRequestRecord,
@@ -439,10 +439,7 @@ function DelegationCapsuleCard({ capsule }: { capsule: DelegationReceiptCapsule 
                       data-delegation-worker-seat={w.seat_key}
                       className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-accent"
                     >
-                      <span
-                        aria-hidden="true"
-                        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", liveWorkerStateDotClass(w.state))}
-                      />
+                      <LiveWorkerStateIndicator state={w.state} />
                       <span className="font-mono">{w.seat_key}</span>
                       <span className="text-[10px] text-muted-foreground">
                         {w.role_kind === "review" && w.review_mode === "async"
