@@ -831,6 +831,9 @@ async def load_agent_settings(
     schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
     use_id: str | None = None, session_key: str | None = None,
     new_session: bool = True, sticky_account_id: str | None = None,
+    routing_phase: str | None = None, routing_text: str | None = None,
+    routing_file_count: int = 0, routing_prior_failures: int = 0,
+    routing_has_stack_trace: bool = False, routing_is_readonly: bool = False,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -933,6 +936,42 @@ async def load_agent_settings(
         settings = replace(settings, profile=profile)
     if profile_id is None and (problem := _inherited_processor_problem(AgentType(role), settings)):
         return replace(settings, profile_error=problem)
+    if (
+        not static
+        and profile_id is None
+        and (routing_phase is not None or routing_text is not None)
+    ):
+        from . import smart_routing_engine
+
+        effective_use_id = use_id or AgentType(role).value
+        try:
+            outcome = await smart_routing_engine.resolve_smart_route(
+                smart_routing_engine.RoutingContext(
+                    use_id=effective_use_id,
+                    text=routing_text or "",
+                    project_id=project_id,
+                    task_id=task_id,
+                    phase=routing_phase,
+                    has_stack_trace=routing_has_stack_trace,
+                    file_count=routing_file_count,
+                    prior_failures=routing_prior_failures,
+                    is_readonly_query=routing_is_readonly,
+                    fallback_profile_id=settings.profile.id,
+                ),
+                baseline_profile=settings.profile,
+            )
+            if outcome.routed and outcome.profile_id and outcome.profile_id != settings.profile.id:
+                routed_row = await profile_registry.get_profile(outcome.profile_id)
+                if routed_row is not None:
+                    settings = replace(
+                        settings,
+                        profile=_stored_profile(routed_row),
+                        profile_chosen_by=f"smart_routing:{outcome.tier}:{outcome.reason}",
+                        profile_error=None,
+                        pricing_catalog=(),
+                    )
+        except Exception:
+            logger.warning("smart_routing resolution failed; keeping baseline profile", exc_info=True)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
     extra = filter_supported_kwargs(
