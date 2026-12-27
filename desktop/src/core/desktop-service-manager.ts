@@ -23,6 +23,34 @@ export interface DesktopServiceActionResult {
   error?: string;
 }
 
+export interface DesktopDoctorCheck {
+  id: string;
+  status: string;
+  ok: boolean;
+  detail: string;
+  remediation?: string | null;
+}
+
+export interface DesktopDoctorReport {
+  ok: boolean;
+  label?: string;
+  socket?: string;
+  plistPath?: string;
+  checks: DesktopDoctorCheck[];
+  remediation: string[];
+  error?: string;
+}
+
+export interface DesktopAgentActionResult {
+  ok: boolean;
+  installed?: boolean;
+  loaded?: boolean;
+  restarted?: boolean;
+  ready?: boolean;
+  plistPath?: string;
+  error?: string;
+}
+
 export type SpawnDetachedFn = (
   file: string,
   args: readonly string[],
@@ -93,6 +121,57 @@ export function parseDesktopServiceStatusOutput(
   const msg = (stderr || (error ? error.message : "")).trim();
   return {
     running: false,
+    error: msg || undefined,
+  };
+}
+
+export function parseDesktopDoctorOutput(
+  stdout: string,
+  stderr: string,
+  error: Error | null,
+): DesktopDoctorReport {
+  const trimmed = stdout.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed.ok === "boolean" && Array.isArray(parsed.checks)) {
+        const checks: DesktopDoctorCheck[] = [];
+        for (const item of parsed.checks) {
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            checks.push({
+              id: typeof rec.id === "string" ? rec.id : "unknown",
+              status: typeof rec.status === "string" ? rec.status : "fail",
+              ok: Boolean(rec.ok),
+              detail: typeof rec.detail === "string" ? rec.detail : "",
+              remediation:
+                typeof rec.remediation === "string" || rec.remediation === null
+                  ? (rec.remediation as string | null)
+                  : undefined,
+            });
+          }
+        }
+        const remediation = Array.isArray(parsed.remediation)
+          ? parsed.remediation.filter((x): x is string => typeof x === "string")
+          : [];
+        return {
+          ok: parsed.ok,
+          label: typeof parsed.label === "string" ? parsed.label : undefined,
+          socket: typeof parsed.socket === "string" ? parsed.socket : undefined,
+          plistPath: typeof parsed.plist_path === "string" ? parsed.plist_path : undefined,
+          checks,
+          remediation,
+        };
+      }
+    } catch {
+      // Fall through to plain-text / error handling.
+    }
+  }
+  const msg = (stderr || (error ? error.message : "")).trim();
+  return {
+    ok: false,
+    checks: [],
+    remediation: [],
     error: msg || undefined,
   };
 }
@@ -223,6 +302,61 @@ export class DesktopServiceManager {
       ok,
       running: after.running,
       error: ok ? undefined : (stderr || (err ? err.message : "") || after.error || "停止桌面控制服务失败").trim(),
+    };
+  }
+
+  async doctor(): Promise<DesktopDoctorReport> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "doctor", "--json"]);
+    return parseDesktopDoctorOutput(stdout, stderr, err);
+  }
+
+  async installAgent(opts?: { noLoad?: boolean }): Promise<DesktopAgentActionResult> {
+    const args = ["desktop", "install-agent", "--json"];
+    if (opts?.noLoad) {
+      args.push("--no-load");
+    }
+    const { err, stdout, stderr } = await this.execCli(args);
+    return this.parseAgentActionResult(stdout, stderr, err);
+  }
+
+  async uninstallAgent(): Promise<DesktopAgentActionResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "uninstall-agent", "--json"]);
+    return this.parseAgentActionResult(stdout, stderr, err);
+  }
+
+  async restart(): Promise<DesktopAgentActionResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "restart", "--json"]);
+    return this.parseAgentActionResult(stdout, stderr, err);
+  }
+
+  private parseAgentActionResult(
+    stdout: string,
+    stderr: string,
+    error: Error | null,
+  ): DesktopAgentActionResult {
+    const trimmed = stdout.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof parsed.ok === "boolean") {
+          return {
+            ok: parsed.ok,
+            installed: typeof parsed.installed === "boolean" ? parsed.installed : undefined,
+            loaded: typeof parsed.loaded === "boolean" ? parsed.loaded : undefined,
+            restarted: typeof parsed.restarted === "boolean" ? parsed.restarted : undefined,
+            ready: typeof parsed.ready === "boolean" ? parsed.ready : undefined,
+            plistPath: typeof parsed.plist_path === "string" ? parsed.plist_path : undefined,
+            error: typeof parsed.error === "string" ? parsed.error : undefined,
+          };
+        }
+      } catch {
+        // Fall through to error string.
+      }
+    }
+    const msg = (stderr || (error ? error.message : "")).trim();
+    return {
+      ok: false,
+      error: msg || undefined,
     };
   }
 }

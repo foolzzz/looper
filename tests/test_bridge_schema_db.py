@@ -72,7 +72,7 @@ def test_schema_admission_is_independent_of_database_locale(request, source, loc
                 finally:
                     await conn.close()
             finally:
-                await admin.execute(f'DROP DATABASE "{name}"')
+                await admin.execute(f'DROP DATABASE "{name}"', timeout=60)
         finally:
             await admin.close()
     run(test)

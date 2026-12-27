@@ -24,6 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from .client import DesktopClient
+from .doctor import (
+    install_launch_agent,
+    restart_launch_agent,
+    run_doctor,
+    uninstall_launch_agent,
+)
 from .fake_driver import SimulatedDesktopDriver
 from .lease import MachineLease
 from .macos_driver import MacOSDesktopDriver
@@ -86,7 +92,7 @@ def render_launchd_plist(
 
 
 def run(args: argparse.Namespace) -> int:
-    sub = args.desktop_service_command
+    sub = getattr(args, "desktop_service_command", None) or getattr(args, "desktop_command", None)
     if sub == "print-launchd-plist":
         xml = render_launchd_plist(
             label=args.label,
@@ -102,8 +108,70 @@ def run(args: argparse.Namespace) -> int:
         return _cmd_stop(args)
     if sub == "serve":
         return _cmd_serve(args)
+    if sub == "doctor":
+        return _cmd_doctor(args)
+    if sub == "install-agent":
+        return _cmd_install_agent(args)
+    if sub == "uninstall-agent":
+        return _cmd_uninstall_agent(args)
+    if sub == "restart":
+        return _cmd_restart(args)
     print(f"error: unknown desktop-service command {sub!r}", file=sys.stderr)
     return 2
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
+        plist_path=getattr(args, "plist_path", None),
+    )
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"desktop doctor ({report['label']}): {'OK' if report['ok'] else 'ISSUES FOUND'}")
+        for check in report["checks"]:
+            mark = "PASS" if check["ok"] else ("WARN" if check["status"] == "warn" else "FAIL")
+            print(f"  [{mark}] {check['id']}: {check['detail']}")
+        if report["remediation"]:
+            print("remediation:")
+            for item in report["remediation"]:
+                print(f"  - {item}")
+    return 0 if report["ok"] else 1
+
+
+def _cmd_install_agent(args: argparse.Namespace) -> int:
+    result = install_launch_agent(
+        label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
+        looper_bin=getattr(args, "looper_bin", None),
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        plist_path=getattr(args, "plist_path", None),
+        load=not bool(getattr(args, "no_load", False)),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result["ok"] else 1
+
+
+def _cmd_uninstall_agent(args: argparse.Namespace) -> int:
+    result = uninstall_launch_agent(
+        label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
+        plist_path=getattr(args, "plist_path", None),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result["ok"] else 1
+
+
+def _cmd_restart(args: argparse.Namespace) -> int:
+    result = restart_launch_agent(
+        label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        plist_path=getattr(args, "plist_path", None),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result["ok"] else 1
 
 
 def _cmd_status(args: argparse.Namespace) -> int:

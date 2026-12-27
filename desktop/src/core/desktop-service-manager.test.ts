@@ -3,6 +3,7 @@ import type { SpawnOptions } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   DesktopServiceManager,
+  parseDesktopDoctorOutput,
   parseDesktopServiceStatusOutput,
 } from "./desktop-service-manager";
 
@@ -154,5 +155,72 @@ describe("DesktopServiceManager", () => {
     expect(stopRes).toEqual({ ok: true, running: false });
     expect(killSignal).toBe("SIGTERM");
     expect(execCalls).toContainEqual(["desktop-service", "stop", "--json"]);
+  });
+
+  it("runs doctor, installAgent, uninstallAgent, and restart via execFile", async () => {
+    const execCalls: Array<readonly string[]> = [];
+    const manager = new DesktopServiceManager({
+      env: { LOOPER_BIN: "/bin/looper" },
+      existsFn: (p) => p === "/bin/looper",
+      execFileFn: (_file, args, _opts, cb) => {
+        execCalls.push(args);
+        if (args[1] === "doctor") {
+          cb(
+            null,
+            JSON.stringify({
+              ok: true,
+              label: "com.looper.desktop",
+              socket: "/tmp/desktop.sock",
+              plist_path: "/Users/test/Library/LaunchAgents/com.looper.desktop.plist",
+              checks: [
+                { id: "launch_agent_plist", status: "ok", ok: true, detail: "installed" },
+                { id: "socket_ipc", status: "ok", ok: true, detail: "reachable" },
+              ],
+              remediation: [],
+            }),
+            "",
+          );
+          return;
+        }
+        if (args[1] === "install-agent") {
+          cb(null, JSON.stringify({ ok: true, installed: true, loaded: true, plist_path: "/tmp/a.plist" }), "");
+          return;
+        }
+        if (args[1] === "restart") {
+          cb(null, JSON.stringify({ ok: true, restarted: true, ready: true }), "");
+          return;
+        }
+        if (args[1] === "uninstall-agent") {
+          cb(null, JSON.stringify({ ok: true, plist_path: "/tmp/a.plist" }), "");
+          return;
+        }
+        cb(new Error("unexpected"), "", "");
+      },
+    });
+
+    const report = await manager.doctor();
+    expect(report.ok).toBe(true);
+    expect(report.label).toBe("com.looper.desktop");
+    expect(report.checks).toHaveLength(2);
+
+    const installed = await manager.installAgent();
+    expect(installed).toMatchObject({ ok: true, installed: true, loaded: true, plistPath: "/tmp/a.plist" });
+
+    const restarted = await manager.restart();
+    expect(restarted).toMatchObject({ ok: true, restarted: true, ready: true });
+
+    const uninstalled = await manager.uninstallAgent();
+    expect(uninstalled.ok).toBe(true);
+
+    expect(execCalls).toEqual([
+      ["desktop", "doctor", "--json"],
+      ["desktop", "install-agent", "--json"],
+      ["desktop", "restart", "--json"],
+      ["desktop", "uninstall-agent", "--json"],
+    ]);
+
+    const fallback = parseDesktopDoctorOutput("", "looper missing", new Error("ENOENT"));
+    expect(fallback.ok).toBe(false);
+    expect(fallback.error).toBe("looper missing");
   });
 });

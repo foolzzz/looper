@@ -484,6 +484,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "eval_flywheel.capture", "eval_flywheel.list", "eval_flywheel.run_smoke",
         "no_progress.evaluate",
         "smart_routing.get", "smart_routing.preview", "smart_routing.update",
+        "smart_routing.circuits_list", "smart_routing.circuit_reset", "smart_routing.evaluate_circuits",
         # Live Digital Employee coordinator & duplex LiveWorkerPool: operator-only; coordinator tools are dynamically mounted.
         "live_workers.list", "live_workers.read", "live_workers.start",
         "live_workers.send", "live_workers.stop", "live_workers.set_review",
@@ -524,6 +525,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Event-driven Automations, --precheck zero-token gating, and watch-pr loop (default-off); no Manager tool.
         "automations.create", "automations.list", "automations.get", "automations.update",
         "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr",
+        # M3 Track A intelligence-loop observability, unpriced_runs diagnosis, and eval flywheel export; operator-only.
+        "metrics.intelligence_loop", "metrics.unpriced_runs_diagnose",
+        "eval_flywheel.export_task_case", "eval_flywheel.list_exports",
         # Inline Visuals & Chat-as-Config first-turn Onboarding (default-off); operator-only, no Manager tool.
         "onboarding.settings_get", "onboarding.settings_update", "onboarding.state_get",
         "onboarding.quick_create_bot", "onboarding.generate_soul_draft", "onboarding.apply_soul_draft",

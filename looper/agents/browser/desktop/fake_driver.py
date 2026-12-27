@@ -136,6 +136,9 @@ class SimulatedDesktopDriver:
         self.screenshot_calls: list[dict[str, Any]] = []
         self.act_calls: list[dict[str, Any]] = []
         self.applied_actions: list[dict[str, Any]] = []
+        self.post_to_pid_calls: list[dict[str, Any]] = []
+        self.ax_type_fail_refs: set[str] = set()
+        self.menu_bar_by_bundle: dict[str, list[str]] = {}
         self.released_inputs_count: int = 0
         self._browser_bundles = {normalize_bundle_id(b) for b in BUILTIN_BROWSER_BUNDLE_IDS}
 
@@ -201,6 +204,36 @@ class SimulatedDesktopDriver:
                 "title": str(target.get("title") or ""),
                 "elements": items,
             }
+
+    def get_app_state(
+        self,
+        bundle_id: str,
+        window_id: int | None = None,
+        *,
+        pid: int | None = None,
+        max_depth: int = 6,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
+        del max_depth
+        obs = self.observe(bundle_id, window_id=window_id, pid=pid)
+        norm = normalize_bundle_id(obs["bundle_id"])
+        with self._lock:
+            app_windows = [
+                copy.deepcopy(w)
+                for w in self._windows
+                if normalize_bundle_id(w.get("bundle_id")) == norm
+            ]
+            menu_bar = list(self.menu_bar_by_bundle.get(norm, ["File", "Edit", "View"]))
+        elements = list(obs.get("elements") or [])[:max_nodes]
+        focused = copy.deepcopy(elements[0]) if elements else None
+        return {
+            **obs,
+            "elements": elements,
+            "windows": app_windows,
+            "focused_element": focused,
+            "menu_bar": menu_bar,
+            "frontmost_bundle_id": self.frontmost_bundle_id,
+        }
 
     def reread_element(
         self,
@@ -299,25 +332,34 @@ class SimulatedDesktopDriver:
             if isinstance(ref, str) and ref in self.no_effect_refs:
                 return {"ok": True, "changed": False}
             if act_name == "coordinate_click":
-                return {"ok": True, "changed": True}
+                return {"ok": True, "changed": True, "delivery_path": "foreground_confirmed"}
             for item in self._elements.get(window_id, []):
                 if item.get("ref") == ref:
                     if act_name == "type":
                         item["value"] = str(copied.get("text") or "")
+                        if isinstance(ref, str) and ref in self.ax_type_fail_refs:
+                            self.post_to_pid_calls.append(copy.deepcopy(copied))
+                            return {"ok": True, "changed": True, "delivery_path": "post_to_pid"}
+                        return {"ok": True, "changed": True, "delivery_path": "ax"}
                     elif act_name == "select":
                         item["value"] = str(copied.get("option") or "")
+                        return {"ok": True, "changed": True, "delivery_path": "ax"}
                     elif act_name == "press":
                         key = str(copied.get("key") or "")
                         if key in SAFE_NAVIGATION_KEYS:
                             # Pure key navigation NEVER invokes kAXPressAction / button activation.
                             item["_last_nav_key"] = key
-                            return {"ok": True, "changed": True}
+                            if not allow_foreground:
+                                self.post_to_pid_calls.append(copy.deepcopy(copied))
+                                return {"ok": True, "changed": True, "delivery_path": "post_to_pid"}
+                            return {"ok": True, "changed": True, "delivery_path": "foreground_confirmed"}
                         count = int(item.get("_press_count", 0)) + 1
                         item["_press_count"] = count
                         if item.get("role") == "AXCheckBox":
                             item["value"] = "0" if str(item.get("value") or "0") == "1" else "1"
                         else:
                             item["value"] = f"activated:{count}"
+                        return {"ok": True, "changed": True, "delivery_path": "ax"}
                     elif act_name == "click":
                         count = int(item.get("_press_count", 0)) + 1
                         item["_press_count"] = count
@@ -325,7 +367,8 @@ class SimulatedDesktopDriver:
                             item["value"] = "0" if str(item.get("value") or "0") == "1" else "1"
                         else:
                             item["value"] = f"activated:{count}"
-                    return {"ok": True, "changed": True}
+                        return {"ok": True, "changed": True, "delivery_path": "ax"}
+                    return {"ok": True, "changed": True, "delivery_path": "ax"}
         return {"ok": False, "changed": False}
 
     def release_inputs(self) -> dict[str, Any]:

@@ -92,6 +92,18 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop-service", "status"): CommandScope.REFUSE,
     ("desktop-service", "stop"): CommandScope.REFUSE,
     ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
+    ("desktop-service", "doctor"): CommandScope.REFUSE,
+    ("desktop-service", "install-agent"): CommandScope.REFUSE,
+    ("desktop-service", "uninstall-agent"): CommandScope.REFUSE,
+    ("desktop-service", "restart"): CommandScope.REFUSE,
+    ("desktop", "serve"): CommandScope.REFUSE,
+    ("desktop", "status"): CommandScope.REFUSE,
+    ("desktop", "stop"): CommandScope.REFUSE,
+    ("desktop", "print-launchd-plist"): CommandScope.REFUSE,
+    ("desktop", "doctor"): CommandScope.REFUSE,
+    ("desktop", "install-agent"): CommandScope.REFUSE,
+    ("desktop", "uninstall-agent"): CommandScope.REFUSE,
+    ("desktop", "restart"): CommandScope.REFUSE,
     ("relay", "serve"): CommandScope.REFUSE,
     ("relay", "token-create"): CommandScope.REFUSE,
     ("relay", "list"): CommandScope.REFUSE,
@@ -613,17 +625,7 @@ def _add_browser_parser(commands: argparse._SubParsersAction) -> None:
     cimp.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
 
 
-def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
-    desktop = commands.add_parser(
-        "desktop-service",
-        allow_abbrev=False,
-        help="Run or inspect the standalone Mode C machine-wide desktop service (com.looper.desktop).",
-        description=(
-            "Operate the standalone resident desktop service for Mode C computer-use, independent of "
-            "`looper serve` (designed to run as an Aqua LaunchAgent)."
-        ),
-    )
-    sub = desktop.add_subparsers(dest="desktop_service_command", required=True)
+def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     serve_cmd = sub.add_parser("serve", allow_abbrev=False, help="Run the resident desktop RPC listener.")
     serve_cmd.add_argument("--socket", help="AF_UNIX socket path (default ~/.looper/desktop-service/desktop.sock).")
     serve_cmd.add_argument("--state-dir", help="State and lease directory (default ~/.looper/desktop-service).")
@@ -651,6 +653,78 @@ def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
     plist_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
     plist_cmd.add_argument("--state-dir", help="State directory written into the plist.")
     plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+
+    doctor_cmd = sub.add_parser(
+        "doctor",
+        allow_abbrev=False,
+        help="Run the 7-point health check for the com.looper.desktop Aqua LaunchAgent.",
+    )
+    doctor_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    doctor_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    doctor_cmd.add_argument("--state-dir", help="State and lease directory.")
+    doctor_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
+    doctor_cmd.add_argument("--json", action="store_true", help="Print diagnostics as JSON.")
+
+    install_cmd = sub.add_parser(
+        "install-agent",
+        allow_abbrev=False,
+        help="Install and bootstrap the com.looper.desktop Aqua LaunchAgent.",
+    )
+    install_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    install_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
+    install_cmd.add_argument("--state-dir", help="State directory written into the plist.")
+    install_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+    install_cmd.add_argument("--plist-path", help="Override LaunchAgent plist destination path.")
+    install_cmd.add_argument("--no-load", action="store_true", help="Write the plist without calling launchctl bootstrap.")
+    install_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    uninstall_cmd = sub.add_parser(
+        "uninstall-agent",
+        allow_abbrev=False,
+        help="Unload and remove the com.looper.desktop Aqua LaunchAgent.",
+    )
+    uninstall_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    uninstall_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
+    uninstall_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    restart_cmd = sub.add_parser(
+        "restart",
+        allow_abbrev=False,
+        help="Restart the com.looper.desktop Aqua LaunchAgent via launchctl kickstart.",
+    )
+    restart_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    restart_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    restart_cmd.add_argument("--state-dir", help="State and lease directory.")
+    restart_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
+    restart_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+
+def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
+    desktop_service = commands.add_parser(
+        "desktop-service",
+        allow_abbrev=False,
+        help="Run or inspect the standalone Mode C machine-wide desktop service (com.looper.desktop).",
+        description=(
+            "Operate the standalone resident desktop service for Mode C computer-use, independent of "
+            "`looper serve` (designed to run as an Aqua LaunchAgent)."
+        ),
+    )
+    _populate_desktop_subcommands(
+        desktop_service.add_subparsers(dest="desktop_service_command", required=True)
+    )
+
+    desktop_alias = commands.add_parser(
+        "desktop",
+        allow_abbrev=False,
+        help="Operate and diagnose the Mode C desktop service (com.looper.desktop).",
+        description=(
+            "Operate and diagnose the standalone resident Mode C desktop service "
+            "(doctor, install-agent, uninstall-agent, restart, status, stop, serve)."
+        ),
+    )
+    _populate_desktop_subcommands(
+        desktop_alias.add_subparsers(dest="desktop_command", required=True)
+    )
 
 
 def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
@@ -940,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         from .agents.browser import cli_commands as browser_cli_commands
 
         return browser_cli_commands.run(args)
-    if args.command == "desktop-service":
+    if args.command in ("desktop-service", "desktop"):
         from .agents.browser.desktop import cli_commands as desktop_service_commands
 
         return desktop_service_commands.run(args)
