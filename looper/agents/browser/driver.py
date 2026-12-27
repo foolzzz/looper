@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from .policy import ElementFacts, validate_ref
+from .telemetry import ConsoleEntry, InterceptRule, NetworkEntry, TabTelemetryStore
 
 MAX_TOTAL_TABS = 4
 MAX_SESSION_TABS = 2
 NAVIGATE_TIMEOUT_SECONDS = 30.0
 ACTION_TIMEOUT_SECONDS = 10.0
 HOST_THROTTLE_SECONDS = 1.0
+MAX_FULL_PAGE_HEIGHT_PX = 16_000
 
 # A valid 1x1 transparent PNG used by FakeBrowserDriver.
 _MINIMAL_PNG = base64.b64decode(
@@ -68,7 +70,51 @@ class BrowserDriver(Protocol):
 
     async def extract_text(self, session_key: str, tab_id: str, ref: str | None = None) -> tuple[str, str]: ...
 
-    async def screenshot(self, session_key: str, tab_id: str, ref: str | None = None) -> bytes: ...
+    async def screenshot(
+        self,
+        session_key: str,
+        tab_id: str,
+        ref: str | None = None,
+        *,
+        full_page: bool = False,
+    ) -> bytes: ...
+
+    async def get_console_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        level: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[ConsoleEntry]: ...
+
+    async def get_network_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        status_gte: int | None = None,
+        url_contains: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[NetworkEntry]: ...
+
+    async def set_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule: InterceptRule,
+    ) -> InterceptRule: ...
+
+    async def list_intercept_rules(self, session_key: str, tab_id: str) -> list[InterceptRule]: ...
+
+    async def remove_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule_id: str | None = None,
+    ) -> int: ...
 
     async def click(self, session_key: str, tab_id: str, ref: str) -> NavigationResult: ...
 
@@ -139,9 +185,70 @@ class FakeBrowserDriver:
         self.crash_remaining: int = 0
         self.restarts: int = 0
         self.executed_writes: list[tuple[str, str, object]] = []
+        self.telemetry = TabTelemetryStore()
         self._tabs: dict[str, _FakeTab] = {}
         self._next_tab = 1
         self._tab_lock = asyncio.Lock()
+
+    def emit_console(
+        self,
+        tab_id: str,
+        *,
+        level: str = "log",
+        message_text: str,
+        source_url: str = "",
+        line_number: int | None = None,
+    ) -> ConsoleEntry:
+        """Test helper: append a simulated console entry for ``tab_id``."""
+        return self.telemetry.record_console(
+            tab_id,
+            level=level,
+            message_text=message_text,
+            source_url=source_url,
+            line_number=line_number,
+        )
+
+    def emit_network(
+        self,
+        tab_id: str,
+        *,
+        method: str = "GET",
+        url: str,
+        resource_type: str = "fetch",
+        status_code: int | None = 200,
+        duration_ms: int | None = 12,
+        error_text: str = "",
+        response_mime: str = "application/json",
+        body_preview: str | bytes | None = None,
+        request_headers: Mapping[str, str] | None = None,
+        intercepted_by: str | None = None,
+    ) -> NetworkEntry:
+        """Test helper: append a simulated network entry for ``tab_id`` (evaluating active intercept rules)."""
+        matched = self.telemetry.match_rule(tab_id, url, method)
+        if matched is not None:
+            intercepted_by = matched.rule_id
+            if matched.action == "block":
+                status_code = None
+                error_text = "net::ERR_BLOCKED_BY_CLIENT"
+            elif matched.action == "mock":
+                status_code = matched.status_code
+                response_mime = matched.content_type
+                body_preview = matched.response_body
+            elif matched.action == "delay" and matched.delay_ms:
+                duration_ms = (duration_ms or 0) + matched.delay_ms
+        return self.telemetry.record_network(
+            tab_id,
+            method=method,
+            url=url,
+            resource_type=resource_type,
+            status_code=status_code,
+            duration_ms=duration_ms,
+            error_text=error_text,
+            response_mime=response_mime,
+            body_preview=body_preview,
+            request_headers=request_headers,
+            intercepted_by=intercepted_by,
+        )
 
     def register_page(self, page: FakePage) -> None:
         self.pages[page.url] = page
@@ -214,6 +321,7 @@ class FakeBrowserDriver:
         tab = self._tabs.get(tab_id)
         if tab is not None and tab.session_key == session_key:
             del self._tabs[tab_id]
+            self.telemetry.clear_tab(tab_id)
 
     async def current_url(self, session_key: str, tab_id: str) -> str:
         self._maybe_crash()
@@ -247,13 +355,21 @@ class FakeBrowserDriver:
         tab = self._require_tab(session_key, tab_id)
         if ref is None:
             return tab.url, tab.body_text
-        self._validate_ref(ref)
+        clean_ref = self._validate_ref(ref)
         for index, el in enumerate(tab.elements, start=1):
-            if f"e{index}" == ref or el.ref == ref:
-                return tab.url, tab.element_texts.get(ref, el.name or el.value)
+            if f"e{index}" == clean_ref or el.ref == clean_ref:
+                return tab.url, tab.element_texts.get(clean_ref, el.name or el.value)
         raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
 
-    async def screenshot(self, session_key: str, tab_id: str, ref: str | None = None) -> bytes:
+    async def screenshot(
+        self,
+        session_key: str,
+        tab_id: str,
+        ref: str | None = None,
+        *,
+        full_page: bool = False,
+    ) -> bytes:
+        del full_page
         self._maybe_crash()
         tab = self._require_tab(session_key, tab_id)
         if ref is not None:
@@ -263,10 +379,68 @@ class FakeBrowserDriver:
             raise BrowserDriverError("screenshot_failed", "Simulated screenshot capture failure")
         return _MINIMAL_PNG
 
+    async def get_console_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        level: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[ConsoleEntry]:
+        self._maybe_crash()
+        self._require_tab(session_key, tab_id)
+        return self.telemetry.get_console(tab_id, level=level, since_seq=since_seq, limit=limit)
+
+    async def get_network_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        status_gte: int | None = None,
+        url_contains: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[NetworkEntry]:
+        self._maybe_crash()
+        self._require_tab(session_key, tab_id)
+        return self.telemetry.get_network(
+            tab_id,
+            status_gte=status_gte,
+            url_contains=url_contains,
+            since_seq=since_seq,
+            limit=limit,
+        )
+
+    async def set_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule: InterceptRule,
+    ) -> InterceptRule:
+        self._maybe_crash()
+        self._require_tab(session_key, tab_id)
+        return self.telemetry.set_rule(tab_id, rule)
+
+    async def list_intercept_rules(self, session_key: str, tab_id: str) -> list[InterceptRule]:
+        self._maybe_crash()
+        self._require_tab(session_key, tab_id)
+        return self.telemetry.list_rules(tab_id)
+
+    async def remove_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule_id: str | None = None,
+    ) -> int:
+        self._maybe_crash()
+        self._require_tab(session_key, tab_id)
+        return self.telemetry.remove_rule(tab_id, rule_id)
+
     def _find_element_index(self, tab: _FakeTab, ref: str) -> int:
-        self._validate_ref(ref)
+        clean_ref = self._validate_ref(ref)
         for index, el in enumerate(tab.elements, start=1):
-            if f"e{index}" == ref or el.ref == ref:
+            if f"e{index}" == clean_ref or el.ref == clean_ref:
                 return index - 1
         raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
 
@@ -365,10 +539,12 @@ class FakeBrowserDriver:
         if tab is None or tab.session_key != session_key:
             raise BrowserDriverError("tab_not_found", f"Tab {tab_id!r} does not exist in this session")
         del self._tabs[tab_id]
+        self.telemetry.clear_tab(tab_id)
 
     async def close_session_tabs(self, session_key: str) -> None:
         for tab_id in [tid for tid, tab in self._tabs.items() if tab.session_key == session_key]:
             del self._tabs[tab_id]
+            self.telemetry.clear_tab(tab_id)
 
     async def list_tabs(self, session_key: str) -> list[dict[str, str]]:
         return [
