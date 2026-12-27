@@ -117,6 +117,9 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("provider-pool", "update"): CommandScope.REFUSE,
     ("provider-pool", "clear-cooldown"): CommandScope.REFUSE,
     ("provider-pool", "remove"): CommandScope.REFUSE,
+    ("env", "host"): CommandScope.REFUSE,
+    ("env", "doctor"): CommandScope.REFUSE,
+    ("env", "reap"): CommandScope.REFUSE,
 }
 
 
