@@ -744,5 +744,13 @@
  "incidents.list": "inside",
  "incidents.summary": "inside",
  "incidents.acknowledge": "inside",
- "incidents.resolve": "inside"
+ "incidents.resolve": "inside",
+ "automations.create": "machine",
+ "automations.list": "inside",
+ "automations.get": "inside",
+ "automations.update": "machine",
+ "automations.delete": "inside",
+ "automations.trigger": "machine",
+ "automations.runs_list": "inside",
+ "automations.watch_pr": "inside"
 }
