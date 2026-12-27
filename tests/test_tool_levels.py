@@ -343,6 +343,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "automations.create": MACHINE,  # configures controlled precheck_command scripts on the local machine
     "automations.update": MACHINE,  # updates controlled precheck_command scripts on the local machine
     "automations.trigger": MACHINE,  # executes controlled precheck_command scripts on the local machine
+    "onboarding.apply_soul_draft": MACHINE,  # writes confirmed SOUL.md into Bot operational memory and local mirror
 }
 
 

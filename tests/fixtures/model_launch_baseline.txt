@@ -28,6 +28,8 @@ looper/agents/bot_memory_tidy.py	tidy_with_model	0	model_call.call	memory_retro
 looper/agents/brainstorm.py	_default_moderator_profile_id	0	load_agent_settings	manager
 looper/agents/brainstorm.py	_run_model_turn	0	load_agent_settings	advisor
 looper/agents/brainstorm.py	_run_model_turn	0	model_call.call	advisor
+looper/agents/chat_onboarding.py	generate_soul_draft	0	load_agent_settings	memory_draft
+looper/agents/chat_onboarding.py	generate_soul_draft	0	model_call.call	memory_draft
 looper/agents/chat_router_role.py	run	0	load_agent_settings	chat_router
 looper/agents/chat_router_role.py	run	0	model_call.call	chat_router
 looper/agents/consult.py	ConsultService._consult	0	load_agent_settings	consult

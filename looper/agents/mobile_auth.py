@@ -172,6 +172,12 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "automations.delete",
     "automations.trigger",
     "automations.watch_pr",
+    "onboarding.settings_update",
+    "onboarding.quick_create_bot",
+    "onboarding.generate_soul_draft",
+    "onboarding.apply_soul_draft",
+    "onboarding.dismiss_soul_draft",
+    "onboarding.dismiss_setup_card",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
