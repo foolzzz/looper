@@ -523,7 +523,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "work_items.answer", "work_items.done", "work_items.cancel",
         # Event-driven Automations, --precheck zero-token gating, and watch-pr loop (default-off); no Manager tool.
         "automations.create", "automations.list", "automations.get", "automations.update",
-        "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr"}
+        "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr",
+        # Inline Visuals & Chat-as-Config first-turn Onboarding (default-off); operator-only, no Manager tool.
+        "onboarding.settings_get", "onboarding.settings_update", "onboarding.state_get",
+        "onboarding.quick_create_bot", "onboarding.generate_soul_draft", "onboarding.apply_soul_draft",
+        "onboarding.dismiss_soul_draft", "onboarding.dismiss_setup_card"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
