@@ -47,10 +47,43 @@ import type {
   SessionRouteEventItem,
 } from "../core/session-routing";
 import type { WorktreeAppId } from "../core/worktree-opener";
+import type {
+  WorkItem,
+  WorkItemAnswerInput,
+  WorkItemAnswerResult,
+  WorkItemGetResult,
+  WorkItemListResult,
+  WorkItemMutationResult,
+  WorkItemStatus,
+  WorkItemVia,
+  WorkItemWakeSourceKind,
+} from "../core/work-items";
+import type {
+  AutomationDefinition,
+  AutomationGetResult,
+  AutomationKind,
+  AutomationListResult,
+  AutomationRun,
+  WatchPrCompanion,
+  WatchPrResult,
+} from "../core/automations";
+import type {
+  ContractGatesReadOnlySummary,
+  DecisionLedgerEntry,
+  MergePreapproval,
+  RepoMergePolicy,
+} from "../core/contract-gates";
 
 export type {
   AppQuitPolicy,
+  AutomationDefinition,
+  AutomationGetResult,
+  AutomationKind,
+  AutomationListResult,
+  AutomationRun,
+  ContractGatesReadOnlySummary,
   CreatedManagerSessionResult,
+  DecisionLedgerEntry,
   EngineMode,
   EngineSnapshot,
   FleetPulseSessionItem,
@@ -60,9 +93,22 @@ export type {
   FleetSessionTreeGroup,
   FleetWorkerTreeNode,
   InstallCliSymlinksResult,
+  MergePreapproval,
   ReassignBotResult,
+  RepoMergePolicy,
   RerouteSessionResult,
   SessionRouteEventItem,
+  WatchPrCompanion,
+  WatchPrResult,
+  WorkItem,
+  WorkItemAnswerInput,
+  WorkItemAnswerResult,
+  WorkItemGetResult,
+  WorkItemListResult,
+  WorkItemMutationResult,
+  WorkItemStatus,
+  WorkItemVia,
+  WorkItemWakeSourceKind,
   WorktreeAppId,
 };
 
@@ -245,6 +291,9 @@ export interface ShellStatePayload {
   needsYouCount: number;
   waitingUserGates: ShellGatePreview[];
   waitingUserGatesTotal: number;
+  needsYouWorkItems?: WorkItem[];
+  needsYouWorkItemsTotal?: number;
+  blockedContractGatesCount?: number;
   preferredIdeApp?: WorktreeAppId | null;
   shortcuts?: ShellShortcutsState;
   standaloneEngine?: EngineSnapshot | null;
@@ -436,6 +485,123 @@ contextBridge.exposeInMainWorld("looperShell", {
     option?: string | null;
   }): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("looper-shell:quick-ask-gate-reply", input),
+  listWorkItems: (input?: {
+    status?: WorkItemStatus[];
+    managerId?: string | null;
+    projectId?: string | null;
+    needsYouOnly?: boolean;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<
+    { ok: boolean; error?: string } & WorkItemListResult
+  > => ipcRenderer.invoke("looper-shell:work-items-list", input ?? {}),
+  getWorkItem: (input: {
+    itemId: string;
+    includeEvents?: boolean;
+    includeLinks?: boolean;
+  }): Promise<
+    { ok: boolean; error?: string } & WorkItemGetResult
+  > => ipcRenderer.invoke("looper-shell:work-items-get", input),
+  answerWorkItem: (input: {
+    itemId: string;
+    answers: WorkItemAnswerInput[];
+    expectedVersion?: number | null;
+    nextStatus?: "in_progress" | "done" | "cancelled";
+    via?: WorkItemVia;
+  }): Promise<
+    {
+      ok: boolean;
+      conflict?: boolean;
+      currentVersion?: number | null;
+      currentStatus?: string | null;
+      error?: string;
+    } & WorkItemAnswerResult
+  > => ipcRenderer.invoke("looper-shell:work-items-answer", input),
+  setWorkItemStatus: (input: {
+    itemId: string;
+    status: WorkItemStatus;
+    expectedVersion?: number | null;
+    wakeSourceKind?: WorkItemWakeSourceKind | null;
+    wakeSourceId?: string | null;
+    wakeAt?: string | null;
+    wakeReason?: string;
+    note?: string;
+    reopen?: boolean;
+  }): Promise<
+    {
+      ok: boolean;
+      conflict?: boolean;
+      currentVersion?: number | null;
+      currentStatus?: string | null;
+      error?: string;
+    } & WorkItemMutationResult
+  > => ipcRenderer.invoke("looper-shell:work-items-set-status", input),
+  doneWorkItem: (input: {
+    itemId: string;
+    expectedVersion?: number | null;
+    resolution?: string;
+  }): Promise<
+    {
+      ok: boolean;
+      conflict?: boolean;
+      currentVersion?: number | null;
+      currentStatus?: string | null;
+      error?: string;
+    } & WorkItemMutationResult
+  > => ipcRenderer.invoke("looper-shell:work-items-done", input),
+  cancelWorkItem: (input: {
+    itemId: string;
+    expectedVersion?: number | null;
+    reason?: string;
+  }): Promise<
+    {
+      ok: boolean;
+      conflict?: boolean;
+      currentVersion?: number | null;
+      currentStatus?: string | null;
+      error?: string;
+    } & WorkItemMutationResult
+  > => ipcRenderer.invoke("looper-shell:work-items-cancel", input),
+  listAutomations: (input?: {
+    kind?: AutomationKind;
+    enabled?: boolean;
+    managerId?: string;
+    projectId?: string;
+    limit?: number;
+  }): Promise<
+    { ok: boolean; error?: string } & AutomationListResult
+  > => ipcRenderer.invoke("looper-shell:automations-list", input ?? {}),
+  getAutomation: (input: {
+    automationId: string;
+  }): Promise<
+    { ok: boolean; error?: string } & AutomationGetResult
+  > => ipcRenderer.invoke("looper-shell:automations-get", input),
+  registerWatchPr: (input: {
+    entityRef: string;
+    managerId?: string;
+    projectId?: string | null;
+    name?: string;
+    originDispatchId?: string | null;
+    taskId?: string | null;
+    targetSessionKey?: string | null;
+    workItemId?: string | null;
+    maxFixAttempts?: number;
+    whoCanAsk?: string[];
+    ownerGate?: boolean;
+    prAuthor?: string | null;
+    botAllowlist?: string[];
+    precheckCommand?: string | null;
+    precheckTimeoutSec?: number;
+    precheckWorkDir?: string;
+  }): Promise<
+    { ok: boolean; error?: string } & WatchPrResult
+  > => ipcRenderer.invoke("looper-shell:automations-watch-pr", input),
+  getContractGatesSummary: (input?: {
+    repo?: string;
+    limit?: number;
+  }): Promise<
+    { ok: boolean; error?: string } & ContractGatesReadOnlySummary
+  > => ipcRenderer.invoke("looper-shell:contract-gates-summary", input ?? {}),
   resizeQuickAsk: (height: number): Promise<void> =>
     ipcRenderer.invoke("looper-shell:quick-ask-resize", height),
   captureContextSnap: (): Promise<ContextSnapPayload> =>

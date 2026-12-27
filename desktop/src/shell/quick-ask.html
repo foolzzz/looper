@@ -379,6 +379,42 @@
       .gate-reply-row.reject-mode .gate-reply-input:focus {
         border-color: var(--err);
       }
+      .wi-banner {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid var(--chip-border);
+        background: var(--chip-bg);
+      }
+      .wi-banner.visible {
+        display: flex;
+      }
+      .wi-options {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+      .wi-opt-btn {
+        height: 24px;
+        padding: 0 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+      }
+      .wi-opt-btn.recommended {
+        border-color: var(--accent);
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .wi-opt-btn.selected {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
 
       /* Compact Recent Message Preview */
       .recent-box {
@@ -1095,6 +1131,36 @@
         </div>
       </div>
 
+      <div id="wi-banner" class="wi-banner" role="region" aria-label="Needs You Work Item">
+        <div class="gate-top">
+          <div class="gate-meta">
+            <div class="gate-title-row">
+              <div id="wi-pager" class="gate-pager">
+                <button id="btn-wi-prev" class="icon-sm" type="button" aria-label="Previous item">◀</button>
+                <span id="wi-pager-count" class="gate-pager-count">1/1</span>
+                <button id="btn-wi-next" class="icon-sm" type="button" aria-label="Next item">▶</button>
+              </div>
+              <div id="wi-title" class="gate-title" style="color: var(--accent)"></div>
+            </div>
+            <div id="wi-question" class="gate-question"></div>
+          </div>
+          <div class="gate-actions">
+            <button id="btn-wi-reply-toggle" class="sm" type="button" style="display:none">Custom Reply</button>
+            <button id="btn-wi-open" class="sm" type="button">Open</button>
+          </div>
+        </div>
+        <div id="wi-options" class="wi-options"></div>
+        <div id="wi-reply-row" class="gate-reply-row">
+          <input
+            id="wi-reply-input"
+            class="gate-reply-input"
+            type="text"
+            placeholder="Type your answer and press Enter…"
+          />
+          <button id="btn-wi-reply-send" class="primary sm" type="button">Submit</button>
+        </div>
+      </div>
+
       <div id="stream-meta" class="stream-meta" aria-label="Live stream status">
         <div id="thinking-strip" class="thinking-strip">
           <button id="thinking-toggle" class="thinking-toggle" type="button" aria-expanded="false">
@@ -1158,6 +1224,23 @@
       const btnRouteCorrectCancel = document.getElementById("btn-route-correct-cancel");
       const serverBadge = document.getElementById("server-badge");
       const gateBanner = document.getElementById("gate-banner");
+      const wiBanner = document.getElementById("wi-banner");
+      const wiPager = document.getElementById("wi-pager");
+      const btnWiPrev = document.getElementById("btn-wi-prev");
+      const btnWiNext = document.getElementById("btn-wi-next");
+      const wiPagerCount = document.getElementById("wi-pager-count");
+      const wiTitle = document.getElementById("wi-title");
+      const wiQuestion = document.getElementById("wi-question");
+      const wiOptions = document.getElementById("wi-options");
+      const btnWiReplyToggle = document.getElementById("btn-wi-reply-toggle");
+      const btnWiOpen = document.getElementById("btn-wi-open");
+      const wiReplyRow = document.getElementById("wi-reply-row");
+      const wiReplyInput = document.getElementById("wi-reply-input");
+      const btnWiReplySend = document.getElementById("btn-wi-reply-send");
+      let needsYouWorkItems = [];
+      let activeWorkItemIndex = 0;
+      let wiMultiSelected = new Set();
+      let wiSubmitting = false;
       const gatePagerEl = document.getElementById("gate-pager");
       const btnGatePrev = document.getElementById("btn-gate-prev");
       const gatePagerCountEl = document.getElementById("gate-pager-count");
@@ -1370,6 +1453,7 @@
         btnTask.title = tx("直接创建任务 (Cmd+Shift+Enter)", "Create direct task (Cmd+Shift+Enter)");
         renderTargets();
         renderGateBanner();
+        renderWorkItemBanner();
         renderStreamMeta();
         renderRecentMessages(latestMessages);
         renderLiveWorkersBar();
@@ -3372,11 +3456,150 @@
         }
       }
 
+      function syncNeedsYouWorkItems(items) {
+        const list = Array.isArray(items) ? items : [];
+        const prevItem = needsYouWorkItems[activeWorkItemIndex];
+        needsYouWorkItems = list;
+        if (prevItem) {
+          const foundIdx = list.findIndex((i) => i.itemId === prevItem.itemId);
+          activeWorkItemIndex = foundIdx >= 0 ? foundIdx : 0;
+        } else {
+          activeWorkItemIndex = 0;
+        }
+        wiMultiSelected.clear();
+      }
+
+      function getCurrentWorkItem() {
+        if (!needsYouWorkItems.length) return null;
+        const idx = Math.max(0, Math.min(activeWorkItemIndex, needsYouWorkItems.length - 1));
+        return needsYouWorkItems[idx] || null;
+      }
+
+      function renderWorkItemBanner() {
+        const item = getCurrentWorkItem();
+        if (!item) {
+          wiBanner.classList.remove("visible");
+          wiReplyRow.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+        wiBanner.classList.add("visible");
+        wiBanner.setAttribute("aria-label", tx("待你拍板事项", "Needs You Work Item"));
+        if (needsYouWorkItems.length > 1) {
+          wiPager.classList.add("visible");
+          wiPagerCount.textContent = `${activeWorkItemIndex + 1}/${needsYouWorkItems.length}`;
+        } else {
+          wiPager.classList.remove("visible");
+        }
+        wiTitle.textContent = tx(`待拍板 · ${item.title}`, `Needs You · ${item.title}`);
+        btnWiOpen.textContent = tx("打开", "Open");
+        btnWiReplyToggle.textContent = tx("补充说明", "Custom Reply");
+        wiReplyInput.placeholder = tx("输入你的回复并回车…", "Type your answer and press Enter…");
+        btnWiReplySend.textContent = tx("提交", "Submit");
+
+        const firstAsk = Array.isArray(item.asks) ? item.asks[0] : null;
+        wiQuestion.textContent = firstAsk?.question || item.summary || "";
+        wiOptions.textContent = "";
+
+        if (firstAsk && Array.isArray(firstAsk.options) && firstAsk.options.length > 0) {
+          firstAsk.options.slice(0, 5).forEach((opt, idx) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const isRec = firstAsk.recommendedIndex === idx;
+            const isSel = wiMultiSelected.has(opt.key);
+            btn.className =
+              "wi-opt-btn" +
+              (isRec ? " recommended" : "") +
+              (isSel ? " selected" : "");
+            btn.textContent = isRec ? `★ ${opt.label}` : opt.label;
+            btn.title = opt.description || opt.label;
+            btn.disabled = wiSubmitting;
+            btn.addEventListener("click", () => {
+              if (firstAsk.multiSelect) {
+                if (wiMultiSelected.has(opt.key)) wiMultiSelected.delete(opt.key);
+                else wiMultiSelected.add(opt.key);
+                renderWorkItemBanner();
+              } else {
+                void submitCurrentWorkItemAnswer({
+                  askId: firstAsk.id,
+                  selected: [opt.key],
+                });
+              }
+            });
+            wiOptions.appendChild(btn);
+          });
+          if (firstAsk.multiSelect) {
+            const submitMulti = document.createElement("button");
+            submitMulti.type = "button";
+            submitMulti.className = "primary sm";
+            submitMulti.textContent = tx("提交已选", "Submit Selected");
+            submitMulti.disabled = wiSubmitting || wiMultiSelected.size === 0;
+            submitMulti.addEventListener("click", () => {
+              void submitCurrentWorkItemAnswer({
+                askId: firstAsk.id,
+                selected: Array.from(wiMultiSelected),
+              });
+            });
+            wiOptions.appendChild(submitMulti);
+          }
+        }
+
+        const allowFreeText = firstAsk ? firstAsk.allowFreeText !== false : true;
+        btnWiReplyToggle.style.display = allowFreeText ? "inline-flex" : "none";
+        if (allowFreeText && (!firstAsk || !firstAsk.options || firstAsk.options.length === 0)) {
+          wiReplyRow.classList.add("visible");
+        }
+        scheduleResize();
+      }
+
+      async function submitCurrentWorkItemAnswer(answer) {
+        const item = getCurrentWorkItem();
+        if (!item || wiSubmitting) return;
+        wiSubmitting = true;
+        renderWorkItemBanner();
+        setStatus(tx("正在提交决定…", "Submitting answer…"));
+        try {
+          const res = await api.answerWorkItem({
+            itemId: item.itemId,
+            answers: [answer],
+            expectedVersion: item.version,
+            via: "desktop",
+          });
+          if (res && res.ok && res.supported !== false) {
+            needsYouWorkItems = needsYouWorkItems.filter((w) => w.itemId !== item.itemId);
+            activeWorkItemIndex = Math.min(activeWorkItemIndex, Math.max(0, needsYouWorkItems.length - 1));
+            wiMultiSelected.clear();
+            wiReplyInput.value = "";
+            wiReplyRow.classList.remove("visible");
+            setStatus(tx("已提交决定并唤醒处理", "Decision submitted"));
+          } else if (res && res.conflict) {
+            setStatus(
+              tx("该事项已被其他端更新，已刷新最新状态", "Item changed elsewhere — refreshed"),
+              true,
+            );
+            void refreshContext();
+          } else {
+            setStatus(
+              (res && res.error) || tx("提交失败，请重试", "Failed to submit answer"),
+              true,
+            );
+          }
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : tx("提交失败", "Submit failed"), true);
+        } finally {
+          wiSubmitting = false;
+          renderWorkItemBanner();
+        }
+      }
+
       async function refreshContext() {
         try {
-          const [targetsRes, gatesRes] = await Promise.all([
+          const [targetsRes, gatesRes, workItemsRes] = await Promise.all([
             api.getQuickAskTargets(),
             api.getQuickAskPendingGates(),
+            typeof api.listWorkItems === "function"
+              ? api.listWorkItems({ needsYouOnly: true, limit: 10 }).catch(() => null)
+              : Promise.resolve(null),
           ]);
           if (targetsRes && Array.isArray(targetsRes.targets) && targetsRes.targets.length > 0) {
             targets = targetsRes.targets;
@@ -3385,6 +3608,10 @@
           if (gatesRes && Array.isArray(gatesRes.gates)) {
             syncPendingGates(gatesRes.gates, gatesRes.total);
             renderGateBanner();
+          }
+          if (workItemsRes && workItemsRes.ok && workItemsRes.supported) {
+            syncNeedsYouWorkItems(workItemsRes.items);
+            renderWorkItemBanner();
           }
           await loadRecentForCurrentTarget();
         } catch {
@@ -3405,11 +3632,15 @@
         if (Array.isArray(s.waitingUserGates)) {
           syncPendingGates(s.waitingUserGates, s.waitingUserGatesTotal);
         }
+        if (Array.isArray(s.needsYouWorkItems)) {
+          syncNeedsYouWorkItems(s.needsYouWorkItems);
+        }
         if (s.locale === "zh" || s.locale === "en") {
           currentLocale = s.locale;
           applyLocaleStrings();
         } else {
           renderGateBanner();
+          renderWorkItemBanner();
         }
       }
 
@@ -3848,6 +4079,52 @@
       btnGatePrev.addEventListener("click", () => switchActiveGate(-1));
       btnGateNext.addEventListener("click", () => switchActiveGate(1));
 
+      btnWiPrev.addEventListener("click", () => {
+        if (needsYouWorkItems.length <= 1) return;
+        activeWorkItemIndex =
+          (activeWorkItemIndex - 1 + needsYouWorkItems.length) % needsYouWorkItems.length;
+        wiMultiSelected.clear();
+        renderWorkItemBanner();
+      });
+      btnWiNext.addEventListener("click", () => {
+        if (needsYouWorkItems.length <= 1) return;
+        activeWorkItemIndex = (activeWorkItemIndex + 1) % needsYouWorkItems.length;
+        wiMultiSelected.clear();
+        renderWorkItemBanner();
+      });
+      btnWiOpen.addEventListener("click", () => {
+        const current = getCurrentWorkItem();
+        const hash = current ? `#work?work_item=${encodeURIComponent(current.itemId)}` : "#work";
+        stopWatchReply(false);
+        void api.openMainRoute(hash);
+        void api.closeQuickAsk();
+      });
+      btnWiReplyToggle.addEventListener("click", () => {
+        wiReplyRow.classList.toggle("visible");
+        if (wiReplyRow.classList.contains("visible")) {
+          wiReplyInput.focus();
+        }
+        scheduleResize();
+      });
+      const sendWiFreeText = () => {
+        const current = getCurrentWorkItem();
+        const text = wiReplyInput.value.trim();
+        if (!current || !text) return;
+        const firstAsk = Array.isArray(current.asks) ? current.asks[0] : null;
+        if (!firstAsk) return;
+        void submitCurrentWorkItemAnswer({
+          askId: firstAsk.id,
+          freeText: text,
+        });
+      };
+      btnWiReplySend.addEventListener("click", sendWiFreeText);
+      wiReplyInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          sendWiFreeText();
+        }
+      });
+
       btnGateOpen.addEventListener("click", () => {
         const current = getCurrentGate();
         const hash = current ? `#tasks/${encodeURIComponent(current.taskId)}` : "#gates";
@@ -4054,7 +4331,12 @@
         });
       }
       if (typeof api.onRealtimeEvent === "function") {
-        api.onRealtimeEvent(handleRealtimeEvent);
+        api.onRealtimeEvent((ev) => {
+          handleRealtimeEvent(ev);
+          if (ev && (ev.type === "work_item.updated" || ev.type === "work_item.needs_you")) {
+            void refreshContext();
+          }
+        });
       }
       if (typeof api.onQuickAskReplyEvent === "function") {
         api.onQuickAskReplyEvent(handleQuickAskReplyStreamEvent);

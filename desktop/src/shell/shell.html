@@ -281,6 +281,8 @@
           <span style="color: var(--muted)" aria-hidden="true">▾</span>
         </button>
         <button id="pill-attention" class="pill attention" style="display:none" title="Open Pending Gates"></button>
+        <button id="pill-needs-you" class="pill attention" style="display:none" title="Open Needs You Work Items"></button>
+        <button id="pill-contract-blocked" class="pill attention" style="display:none" title="Open Blocked Contract Gates"></button>
         <button id="btn-fleet-menu" class="fleet-popover-btn" aria-haspopup="menu" style="display:none" title="Live Fleet & Active Sessions">
           <span id="fleet-menu-label">⚡ 0</span>
           <span style="opacity:0.7" aria-hidden="true">▾</span>
@@ -315,6 +317,8 @@
       const btnNewWorkspace = document.getElementById("btn-new-workspace");
       const runningEl = document.getElementById("pill-running");
       const attentionEl = document.getElementById("pill-attention");
+      const needsYouEl = document.getElementById("pill-needs-you");
+      const contractBlockedEl = document.getElementById("pill-contract-blocked");
       const quotaEl = document.getElementById("pill-quota");
       const btnServer = document.getElementById("btn-server");
       const quickAskGroup = document.getElementById("quick-ask-group");
@@ -712,6 +716,36 @@
           } else {
             attentionEl.style.display = "none";
           }
+          const needsYouWorkItemsTotal =
+            typeof state.needsYouWorkItemsTotal === "number" ? state.needsYouWorkItemsTotal : 0;
+          if (needsYouWorkItemsTotal > 0) {
+            needsYouEl.style.display = "inline-flex";
+            needsYouEl.textContent = isZh
+              ? `待拍板 ${needsYouWorkItemsTotal}`
+              : `Needs You ${needsYouWorkItemsTotal}`;
+            needsYouEl.title = isZh
+              ? `${needsYouWorkItemsTotal} 项待你拍板（点击快速处理）`
+              : `${needsYouWorkItemsTotal} item${needsYouWorkItemsTotal === 1 ? "" : "s"} need your decision (click to answer)`;
+            needsYouEl.setAttribute("aria-label", needsYouEl.title);
+          } else {
+            needsYouEl.style.display = "none";
+          }
+          const blockedContractGatesCount =
+            typeof state.blockedContractGatesCount === "number"
+              ? state.blockedContractGatesCount
+              : 0;
+          if (blockedContractGatesCount > 0) {
+            contractBlockedEl.style.display = "inline-flex";
+            contractBlockedEl.textContent = isZh
+              ? `⛔ 门禁拦截 ${blockedContractGatesCount}`
+              : `⛔ Blocked ${blockedContractGatesCount}`;
+            contractBlockedEl.title = isZh
+              ? `${blockedContractGatesCount} 项代码级契约门禁拦截（点击查看）`
+              : `${blockedContractGatesCount} blocked contract gate${blockedContractGatesCount === 1 ? "" : "s"} (click to inspect)`;
+            contractBlockedEl.setAttribute("aria-label", contractBlockedEl.title);
+          } else {
+            contractBlockedEl.style.display = "none";
+          }
           const topPool = state.summary.poolProviders && state.summary.poolProviders[0];
           if (topPool) {
             const pct = topPool.highestUtilizationPct != null ? ` ${topPool.highestUtilizationPct}%` : "";
@@ -724,6 +758,8 @@
           runningEl.style.display = "inline-flex";
           runningEl.textContent = isZh ? "已离线" : "Offline";
           attentionEl.style.display = "none";
+          needsYouEl.style.display = "none";
+          contractBlockedEl.style.display = "none";
           quotaEl.style.display = "none";
         }
         renderFleetStrip();
@@ -757,6 +793,17 @@
       });
       attentionEl.addEventListener("click", () => {
         void api.openWorkspaceHash("#gates");
+      });
+      needsYouEl.addEventListener("click", (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (typeof api.openFleetPopover === "function") {
+          void api.openFleetPopover({ x: Math.round(rect.left), y: Math.round(rect.bottom + 6) });
+        } else {
+          void api.openQuickAsk();
+        }
+      });
+      contractBlockedEl.addEventListener("click", () => {
+        void api.openWorkspaceHash("#work");
       });
       btnService.addEventListener("click", (e) => {
         const rect = e.currentTarget.getBoundingClientRect();

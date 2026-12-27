@@ -13,6 +13,10 @@ export const TRAY_REFRESH_TOPICS = new Set<string>([
   "system.changed",
   "resync_required",
   "activity",
+  "work_item.updated",
+  "work_item.needs_you",
+  "automation.run_updated",
+  "contract_gate.blocked",
 ]);
 
 export const RENDERER_FORWARD_TOPICS = new Set<string>([
@@ -20,6 +24,10 @@ export const RENDERER_FORWARD_TOPICS = new Set<string>([
   "live_worker.state",
   "room.message",
   "resync_required",
+  "work_item.updated",
+  "work_item.needs_you",
+  "automation.run_updated",
+  "contract_gate.blocked",
 ]);
 
 export const FLEET_PULSE_TOPICS = new Set<string>([
@@ -28,7 +36,43 @@ export const FLEET_PULSE_TOPICS = new Set<string>([
   "gate.changed",
   "task.changed",
   "resync_required",
+  "work_item.updated",
+  "work_item.needs_you",
+  "contract_gate.blocked",
 ]);
+
+export interface WorkItemUpdatedEventPayload {
+  itemId: string;
+  status: string;
+  version: number;
+  managerId: string;
+  title: string;
+  needsYouCount: number;
+}
+
+export interface WorkItemNeedsYouEventPayload {
+  itemId: string;
+  title: string;
+  managerId: string;
+  asksCount: number;
+  needsYouSince: string | null;
+}
+
+export interface AutomationRunUpdatedEventPayload {
+  automationId: string;
+  runId: string;
+  status: string;
+  subjectKey: string;
+  foldedCount: number;
+}
+
+export interface ContractGateBlockedEventPayload {
+  packageId: string;
+  repo: string;
+  gateDecision: string;
+  gateReasons: string[];
+  workItemId: string | null;
+}
 
 export interface SseFrame {
   id: string | null;
@@ -258,6 +302,85 @@ export function shouldForwardEventToRenderers(eventType: string): boolean {
 
 export function isFleetPulseTopic(eventType: string): boolean {
   return FLEET_PULSE_TOPICS.has(eventType);
+}
+
+function readEventString(data: Record<string, unknown>, key: string): string {
+  const val = data[key];
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function readEventInt(data: Record<string, unknown>, key: string, fallback = 0): number {
+  const val = data[key];
+  return typeof val === "number" && Number.isFinite(val) ? Math.floor(val) : fallback;
+}
+
+export function parseWorkItemUpdatedEvent(
+  event: DesktopRealtimeEvent,
+): WorkItemUpdatedEventPayload | null {
+  if (event.type !== "work_item.updated") return null;
+  const itemId = readEventString(event.data, "item_id");
+  if (!itemId) return null;
+  return {
+    itemId,
+    status: readEventString(event.data, "status") || "planned",
+    version: Math.max(1, readEventInt(event.data, "version", 1)),
+    managerId: readEventString(event.data, "manager_id") || "manager",
+    title: readEventString(event.data, "title") || itemId,
+    needsYouCount: Math.max(0, readEventInt(event.data, "needs_you_count", 0)),
+  };
+}
+
+export function parseWorkItemNeedsYouEvent(
+  event: DesktopRealtimeEvent,
+): WorkItemNeedsYouEventPayload | null {
+  if (event.type !== "work_item.needs_you") return null;
+  const itemId = readEventString(event.data, "item_id");
+  if (!itemId) return null;
+  const since = readEventString(event.data, "needs_you_since");
+  return {
+    itemId,
+    title: readEventString(event.data, "title") || itemId,
+    managerId: readEventString(event.data, "manager_id") || "manager",
+    asksCount: Math.max(0, readEventInt(event.data, "asks_count", 0)),
+    needsYouSince: since || null,
+  };
+}
+
+export function parseAutomationRunUpdatedEvent(
+  event: DesktopRealtimeEvent,
+): AutomationRunUpdatedEventPayload | null {
+  if (event.type !== "automation.run_updated") return null;
+  const automationId = readEventString(event.data, "automation_id");
+  const runId = readEventString(event.data, "run_id");
+  if (!automationId || !runId) return null;
+  return {
+    automationId,
+    runId,
+    status: readEventString(event.data, "status") || "running",
+    subjectKey: readEventString(event.data, "subject_key"),
+    foldedCount: Math.max(0, readEventInt(event.data, "folded_count", 0)),
+  };
+}
+
+export function parseContractGateBlockedEvent(
+  event: DesktopRealtimeEvent,
+): ContractGateBlockedEventPayload | null {
+  if (event.type !== "contract_gate.blocked") return null;
+  const packageId = readEventString(event.data, "package_id");
+  const repo = readEventString(event.data, "repo");
+  if (!packageId && !repo) return null;
+  const rawReasons = Array.isArray(event.data.gate_reasons) ? event.data.gate_reasons : [];
+  const gateReasons = rawReasons.filter(
+    (r): r is string => typeof r === "string" && r.trim().length > 0,
+  );
+  const workItemId = readEventString(event.data, "work_item_id") || null;
+  return {
+    packageId: packageId || repo,
+    repo: repo || "repository",
+    gateDecision: readEventString(event.data, "gate_decision") || "blocked",
+    gateReasons,
+    workItemId,
+  };
 }
 
 export function buildSseStreamUrl(baseUrl: string, topics?: string[]): string {

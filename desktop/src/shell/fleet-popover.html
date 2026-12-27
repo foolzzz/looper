@@ -407,6 +407,75 @@
       .footer-status.ok {
         color: var(--ok);
       }
+      .needs-you-section {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 8px 6px;
+        border-bottom: 1px solid var(--border);
+        background: var(--warn-bg);
+        flex-shrink: 0;
+        max-height: 210px;
+        overflow-y: auto;
+      }
+      .needs-you-section.visible {
+        display: flex;
+      }
+      .needs-you-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--warn);
+      }
+      .needs-you-card {
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--card);
+        padding: 7px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .needs-you-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .needs-you-title {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--fg);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .needs-you-question {
+        font-size: 11px;
+        color: var(--muted);
+        line-height: 1.38;
+      }
+      .needs-you-options {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .needs-you-opt-btn {
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 999px;
+        font-size: 10.5px;
+      }
+      .needs-you-opt-btn.recommended {
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        color: var(--accent);
+        font-weight: 600;
+      }
     </style>
   </head>
   <body>
@@ -422,6 +491,7 @@
         </div>
       </div>
 
+      <div id="needs-you-section" class="needs-you-section" role="region" aria-label="Needs You Work Items"></div>
       <div id="tree-scroll" class="tree-scroll" role="tree" aria-label="Bot sessions and workers"></div>
 
       <div class="footer">
@@ -437,6 +507,7 @@
       const btnIdeCycle = document.getElementById("btn-ide-cycle");
       const btnNewSession = document.getElementById("btn-new-session");
       const treeScrollEl = document.getElementById("tree-scroll");
+      const needsYouSectionEl = document.getElementById("needs-you-section");
       const footerStatusEl = document.getElementById("footer-status");
       const footerHintEl = document.getElementById("footer-hint");
 
@@ -446,6 +517,8 @@
 
       let locale = "en";
       let latestPulse = null;
+      let latestNeedsYouWorkItems = [];
+      let answeringWorkItemIds = new Set();
       let isLocalServer = false;
       let installedApps = [];
       let preferredIdeApp = null;
@@ -1081,6 +1154,151 @@
         }
       });
 
+      function renderNeedsYouSection() {
+        needsYouSectionEl.textContent = "";
+        const items = Array.isArray(latestNeedsYouWorkItems) ? latestNeedsYouWorkItems : [];
+        if (items.length === 0) {
+          needsYouSectionEl.classList.remove("visible");
+          return;
+        }
+        needsYouSectionEl.classList.add("visible");
+        needsYouSectionEl.setAttribute("aria-label", tx("待你拍板事项", "Needs You Work Items"));
+
+        const hdr = document.createElement("div");
+        hdr.className = "needs-you-header";
+        hdr.textContent = tx(`▲ 待你拍板 (${items.length})`, `▲ Needs You (${items.length})`);
+        needsYouSectionEl.appendChild(hdr);
+
+        for (const item of items.slice(0, 4)) {
+          const card = document.createElement("div");
+          card.className = "needs-you-card";
+
+          const top = document.createElement("div");
+          top.className = "needs-you-title-row";
+          const title = document.createElement("span");
+          title.className = "needs-you-title";
+          title.textContent = item.title;
+          title.title = item.title;
+          top.appendChild(title);
+
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "icon-btn";
+          openBtn.textContent = "↗";
+          openBtn.title = tx("在工作台打开", "Open in Workbench");
+          openBtn.setAttribute("aria-label", openBtn.title);
+          openBtn.addEventListener("click", () => {
+            void api.openWorkspaceHash(`#work?work_item=${encodeURIComponent(item.itemId)}`, {
+              popout: false,
+            });
+            void api.closeFleetPopover();
+          });
+          top.appendChild(openBtn);
+          card.appendChild(top);
+
+          const firstAsk = Array.isArray(item.asks) ? item.asks[0] : null;
+          if (firstAsk && firstAsk.question) {
+            const q = document.createElement("div");
+            q.className = "needs-you-question";
+            q.textContent = firstAsk.question;
+            card.appendChild(q);
+          }
+
+          const isBusy = answeringWorkItemIds.has(item.itemId);
+          if (
+            firstAsk &&
+            Array.isArray(firstAsk.options) &&
+            firstAsk.options.length > 0 &&
+            item.asks.length === 1 &&
+            !firstAsk.multiSelect
+          ) {
+            const optsRow = document.createElement("div");
+            optsRow.className = "needs-you-options";
+            firstAsk.options.slice(0, 4).forEach((opt, idx) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              const isRec = firstAsk.recommendedIndex === idx;
+              btn.className = "needs-you-opt-btn" + (isRec ? " recommended" : "");
+              btn.textContent = isRec ? `★ ${opt.label}` : opt.label;
+              btn.title = opt.description || opt.label;
+              btn.disabled = isBusy;
+              btn.addEventListener("click", () => {
+                void submitWorkItemOptionAnswer(item, firstAsk.id, opt.key);
+              });
+              optsRow.appendChild(btn);
+            });
+            card.appendChild(optsRow);
+          } else {
+            const optsRow = document.createElement("div");
+            optsRow.className = "needs-you-options";
+            const qaBtn = document.createElement("button");
+            qaBtn.type = "button";
+            qaBtn.className = "needs-you-opt-btn recommended";
+            qaBtn.textContent = tx("在快速提问中回答", "Answer in Quick Ask");
+            qaBtn.disabled = isBusy;
+            qaBtn.addEventListener("click", () => {
+              void api.openQuickAsk();
+              void api.closeFleetPopover();
+            });
+            optsRow.appendChild(qaBtn);
+            card.appendChild(optsRow);
+          }
+
+          needsYouSectionEl.appendChild(card);
+        }
+      }
+
+      async function submitWorkItemOptionAnswer(item, askId, selectedKey) {
+        if (!item || answeringWorkItemIds.has(item.itemId)) return;
+        answeringWorkItemIds.add(item.itemId);
+        renderNeedsYouSection();
+        setFooterStatus(tx("正在提交决定…", "Submitting decision…"), "");
+        try {
+          const res = await api.answerWorkItem({
+            itemId: item.itemId,
+            answers: [{ askId, selected: [selectedKey] }],
+            expectedVersion: item.version,
+            via: "desktop",
+          });
+          if (res && res.ok && res.supported !== false) {
+            latestNeedsYouWorkItems = latestNeedsYouWorkItems.filter((w) => w.itemId !== item.itemId);
+            setFooterStatus(tx("已提交决定并唤醒处理", "Decision submitted"), "ok");
+          } else if (res && res.conflict) {
+            setFooterStatus(
+              tx("事项已在别处更新，正在刷新…", "Updated elsewhere, refreshing…"),
+              "error",
+            );
+            void refreshNeedsYouWorkItems();
+          } else {
+            setFooterStatus(
+              (res && res.error) || tx("提交失败，请重试", "Failed to submit answer"),
+              "error",
+            );
+          }
+        } catch (err) {
+          setFooterStatus(
+            err instanceof Error ? err.message : tx("提交失败", "Submit failed"),
+            "error",
+          );
+        } finally {
+          answeringWorkItemIds.delete(item.itemId);
+          renderNeedsYouSection();
+        }
+      }
+
+      function refreshNeedsYouWorkItems() {
+        if (typeof api.listWorkItems !== "function") return Promise.resolve();
+        return api
+          .listWorkItems({ needsYouOnly: true, limit: 10 })
+          .then((res) => {
+            if (res && res.ok && res.supported) {
+              latestNeedsYouWorkItems = Array.isArray(res.items) ? res.items : [];
+              renderNeedsYouSection();
+            }
+          })
+          .catch(() => {});
+      }
+
       function applyState(s) {
         if (!s) return;
         if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
@@ -1088,6 +1306,9 @@
         }
         if (s.locale === "zh" || s.locale === "en") {
           locale = s.locale;
+        }
+        if (Array.isArray(s.needsYouWorkItems)) {
+          latestNeedsYouWorkItems = s.needsYouWorkItems;
         }
         if (s.preferredIdeApp) {
           preferredIdeApp = s.preferredIdeApp;
@@ -1105,11 +1326,13 @@
         }
         document.title = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
         renderIdeSelector();
+        renderNeedsYouSection();
         renderTree();
       }
 
       api.getState().then(applyState).catch(() => {});
       refreshWorktreeApps();
+      void refreshNeedsYouWorkItems();
       api.getFleetPulse().then((pulse) => {
         if (pulse) {
           latestPulse = pulse;
@@ -1121,6 +1344,13 @@
         latestPulse = pulse;
         renderTree();
       });
+      if (typeof api.onRealtimeEvent === "function") {
+        api.onRealtimeEvent((ev) => {
+          if (ev && (ev.type === "work_item.updated" || ev.type === "work_item.needs_you")) {
+            void refreshNeedsYouWorkItems();
+          }
+        });
+      }
     </script>
   </body>
 </html>
