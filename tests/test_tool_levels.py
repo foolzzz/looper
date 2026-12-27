@@ -317,6 +317,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "browser.cookie_import_save": MACHINE,  # persists 0o600 per-domain cookie sets under the runtime data directory
     "browser.cookie_import_list": MACHINE,  # reads redacted per-domain cookie metadata from the runtime data directory
     "browser.cookie_import_clear": MACHINE,  # deletes stored Mode A cookie files from the runtime data directory
+    "browser.cookie_import_chrome": MACHINE,  # imports domain-scoped cookies from a read-only local Chrome DB copy
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing

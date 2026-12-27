@@ -27,6 +27,7 @@ from .policy import (
     evaluate_policy,
     extract_host,
     resolve_href,
+    url_matches_expected,
     validate_post_redirect,
     validate_ref,
     validate_url,
@@ -35,9 +36,13 @@ from .snapshot import (
     PageSnapshot,
     build_snapshot,
     compute_snapshot_delta,
+    fence_console_entries,
+    fence_network_entries,
     fence_web_content,
     redact_arguments,
 )
+from .telemetry import validate_intercept_rule
+from .verifier import run_verification
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +469,16 @@ class BrowserRuntime:
                 return await self._interact(caller, session, profile, tool, arguments)
             if tool == "browser_close":
                 return await self._close_tab(caller, session, profile, arguments)
+            if tool in ("browser_console", "browser_network", "browser_intercept", "browser_verify_page"):
+                if not browser_settings.embedded_enabled():
+                    return _err("browser_embedded_disabled", "Embedded browser telemetry/verify capability is turned off")
+                if tool == "browser_console":
+                    return await self._console(caller, session, profile, arguments)
+                if tool == "browser_network":
+                    return await self._network(caller, session, profile, arguments)
+                if tool == "browser_intercept":
+                    return await self._intercept(caller, session, profile, arguments)
+                return await self._verify_page(caller, session, profile, arguments)
             return _err("invalid_tool", f"Unknown browser tool: {tool!r}")
 
     def list_pending_confirmations(self) -> list[dict[str, Any]]:
@@ -920,8 +935,9 @@ class BrowserRuntime:
         session.tab_urls[tab_id] = live_url
         url = live_url
 
+        full_page = bool(arguments.get("full_page", False))
         try:
-            png_bytes = await driver.screenshot(session.owner_key, tab_id, ref=ref)
+            png_bytes = await driver.screenshot(session.owner_key, tab_id, ref=ref, full_page=full_page)
         except BrowserDriverError as exc:
             await self._finish_audit(session, action_id, result=exc.code, started_monotonic=started)
             return _err(exc.code, exc.message, action_id=action_id)
@@ -1018,41 +1034,70 @@ class BrowserRuntime:
                     f"Key {key!r} is not in the allowed key whitelist",
                 )
 
-        # Validate every supplied element ref up front before touching the driver or audit log.
+        # Validate and normalize every supplied element ref up front before touching the driver or audit log.
+        norm_args: dict[str, Any] = dict(arguments)
         if tool in ("browser_click", "browser_select"):
             try:
-                validate_ref(arguments.get("ref"))
+                norm_args["ref"] = validate_ref(arguments.get("ref"))
             except ValueError as exc:
                 return _err("invalid_ref", str(exc))
         elif tool == "browser_fill":
             raw_fields = arguments.get("fields")
             if not isinstance(raw_fields, list):
                 return _err("invalid", "fields must be a list of {ref, value} objects")
+            normalized_fields: list[dict[str, Any]] = []
             for item in raw_fields:
                 if not isinstance(item, Mapping):
                     return _err("invalid", "Each entry in fields must be an object with ref and value")
                 try:
-                    validate_ref(item.get("ref"))
+                    clean_ref = validate_ref(item.get("ref"))
                 except ValueError as exc:
                     return _err("invalid_ref", str(exc))
+                normalized_fields.append({**item, "ref": clean_ref})
+            norm_args["fields"] = normalized_fields
             submit_ref_raw = arguments.get("submit")
             if submit_ref_raw is not None and submit_ref_raw != "":
                 try:
-                    validate_ref(submit_ref_raw)
+                    norm_args["submit"] = validate_ref(submit_ref_raw)
                 except ValueError as exc:
                     return _err("invalid_ref", str(exc))
         elif tool == "browser_press":
             raw_press_ref = arguments.get("ref")
             if raw_press_ref is not None and raw_press_ref != "":
                 try:
-                    validate_ref(raw_press_ref)
+                    norm_args["ref"] = validate_ref(raw_press_ref)
                 except ValueError as exc:
                     return _err("invalid_ref", str(exc))
+
+        arguments = norm_args
+
+        # Pre-write expect_url guard: abort before snapshot/write if the tab drifted away from expected URL.
+        expect_url = arguments.get("expect_url")
+        if isinstance(expect_url, str) and expect_url.strip():
+            try:
+                live_url = await self._get_driver().current_url(session.owner_key, tab_id)
+            except BrowserDriverError as exc:
+                return _err(exc.code, exc.message)
+            if not url_matches_expected(live_url, expect_url):
+                return _err(
+                    "url_mismatch",
+                    f"Refusing {tool}: current URL {live_url!r} does not match expected {expect_url!r}",
+                    expected_url=expect_url,
+                    actual_url=live_url,
+                )
 
         # Always ensure a fresh, post-redirect-verified snapshot BEFORE redaction, policy, and audit.
         snap, snap_err = await self._ensure_fresh_snapshot(session, profile, tab_id)
         if snap_err is not None or snap is None:
             return snap_err or _err("tab_not_found", f"Tab {tab_id!r} could not be snapshotted")
+
+        if isinstance(expect_url, str) and expect_url.strip() and not url_matches_expected(snap.url, expect_url):
+            return _err(
+                "url_mismatch",
+                f"Refusing {tool}: current URL {snap.url!r} does not match expected {expect_url!r}",
+                expected_url=expect_url,
+                actual_url=snap.url,
+            )
 
         elements_by_ref = snap.element_map()
         tab_url = snap.url
@@ -1700,6 +1745,148 @@ class BrowserRuntime:
             "effect": decision.effect.value,
             "screenshots": screenshots,
         })
+
+    async def _console(
+        self,
+        caller: BrowserCaller,
+        session: _ActiveSession,
+        profile: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        tab_id = str(arguments.get("tab") or "")
+        level = arguments.get("level")
+        since_seq = int(arguments.get("since_seq") or 0)
+        limit = int(arguments.get("limit") or 200)
+        try:
+            entries = await self._get_driver().get_console_entries(
+                session.owner_key, tab_id, level=level, since_seq=since_seq, limit=limit
+            )
+            url = await self._get_driver().current_url(session.owner_key, tab_id)
+        except BrowserDriverError as exc:
+            return _err(exc.code, exc.message)
+        fenced, truncated = fence_console_entries(entries, url=url)
+        return _ok({
+            "tab": tab_id,
+            "url": url,
+            "count": len(entries),
+            "truncated": truncated,
+            "content": fenced,
+            "entries": [e.to_dict() for e in entries],
+        })
+
+    async def _network(
+        self,
+        caller: BrowserCaller,
+        session: _ActiveSession,
+        profile: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        tab_id = str(arguments.get("tab") or "")
+        status_gte = arguments.get("status_gte")
+        url_contains = arguments.get("url_contains")
+        since_seq = int(arguments.get("since_seq") or 0)
+        limit = int(arguments.get("limit") or 200)
+        try:
+            entries = await self._get_driver().get_network_entries(
+                session.owner_key,
+                tab_id,
+                status_gte=int(status_gte) if status_gte is not None else None,
+                url_contains=str(url_contains) if url_contains else None,
+                since_seq=since_seq,
+                limit=limit,
+            )
+            url = await self._get_driver().current_url(session.owner_key, tab_id)
+        except BrowserDriverError as exc:
+            return _err(exc.code, exc.message)
+        fenced, truncated = fence_network_entries(entries, url=url)
+        return _ok({
+            "tab": tab_id,
+            "url": url,
+            "count": len(entries),
+            "truncated": truncated,
+            "content": fenced,
+            "entries": [e.to_dict() for e in entries],
+        })
+
+    async def _intercept(
+        self,
+        caller: BrowserCaller,
+        session: _ActiveSession,
+        profile: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        tab_id = str(arguments.get("tab") or "")
+        op = str(arguments.get("operation") or "list").strip().lower()
+        driver = self._get_driver()
+        if op == "list":
+            try:
+                rules = await driver.list_intercept_rules(session.owner_key, tab_id)
+            except BrowserDriverError as exc:
+                return _err(exc.code, exc.message)
+            return _ok({"tab": tab_id, "rules": [r.to_dict() for r in rules]})
+        if caller.read_only:
+            return _err("write_not_allowed", "Read-only browser role cannot modify intercept rules")
+        if op == "remove":
+            rule_id = arguments.get("rule_id")
+            try:
+                removed = await driver.remove_intercept_rule(
+                    session.owner_key, tab_id, str(rule_id) if rule_id else None
+                )
+            except BrowserDriverError as exc:
+                return _err(exc.code, exc.message)
+            return _ok({"tab": tab_id, "removed": removed})
+        if op == "set":
+            try:
+                rule = validate_intercept_rule(
+                    tab_id=tab_id,
+                    url_pattern=str(arguments.get("url_pattern") or ""),
+                    action=str(arguments.get("action") or ""),
+                    method_filter=arguments.get("method_filter"),
+                    status_code=arguments.get("status_code"),
+                    content_type=str(arguments.get("content_type") or "application/json"),
+                    response_body=str(arguments.get("response_body") or ""),
+                    delay_ms=arguments.get("delay_ms"),
+                    enabled=bool(arguments.get("enabled", True)),
+                    rule_id=arguments.get("rule_id"),
+                    allowed_hosts=profile["allowed_hosts"],
+                    login_url=profile.get("login_url"),
+                    login_hosts=profile.get("login_hosts") or (),
+                    enforce_allowlist=True,
+                )
+                saved = await driver.set_intercept_rule(session.owner_key, tab_id, rule)
+            except ValueError as exc:
+                return _err("invalid", str(exc))
+            except BrowserDriverError as exc:
+                return _err(exc.code, exc.message)
+            return _ok({"tab": tab_id, "rule": saved.to_dict()})
+        return _err("invalid", f"Unknown intercept operation: {op!r}")
+
+    async def _verify_page(
+        self,
+        caller: BrowserCaller,
+        session: _ActiveSession,
+        profile: Mapping[str, Any],
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        tab_id = str(arguments.get("tab") or "")
+        target_url = str(arguments.get("url") or session.tab_urls.get(tab_id) or "")
+        if not target_url:
+            return _err("invalid_url", "Target url is required for browser_verify_page")
+        return await run_verification(
+            driver=self._get_driver(),
+            session_key=session.owner_key,
+            tab_id=tab_id,
+            target_url=target_url,
+            runtime_root=self._runtime_root,
+            worktree_key=str(arguments.get("worktree_key") or "default"),
+            task_id=caller.task_id,
+            allowed_hosts=profile["allowed_hosts"],
+            external_web=bool(profile["external_web"]),
+            expect_no_console_errors=bool(arguments.get("expect_no_console_errors", True)),
+            expect_no_5xx=bool(arguments.get("expect_no_5xx", True)),
+            full_page=bool(arguments.get("full_page", True)),
+            persist_db=False,
+        )
 
     async def _close_tab(
         self,
