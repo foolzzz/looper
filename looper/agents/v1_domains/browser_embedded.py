@@ -681,13 +681,24 @@ async def run(server, operation, arguments, principal, headers):
         allowed_domains = list(arguments["allowed_domains"])
         chrome_profile = arguments.get("chrome_profile")
         try:
-            return await asyncio.to_thread(
-                browser_chrome_cookie_reader.import_from_chrome,
+            imported = await browser_chrome_cookie_reader.import_chrome_cookies_async(
+                allowed_domains,
                 profile_id=profile_id,
-                allowed_domains=allowed_domains,
-                chrome_profile=chrome_profile,
+                chrome_profile=chrome_profile or "Default",
                 runtime_root=root,
             )
+            return {
+                "profile_id": str(imported.get("profile_id") or profile_id),
+                "domains": [
+                    {
+                        "domain": str(item["domain"]),
+                        "count": int(item["count"]),
+                        "cookie_names": list(item.get("cookie_names", ())),
+                    }
+                    for item in imported.get("domains", ())
+                ],
+                "total_cookies": int(imported.get("total_cookies") or 0),
+            }
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
         except Exception as exc:

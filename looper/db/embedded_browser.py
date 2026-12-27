@@ -1,4 +1,4 @@
-"""Database storage helpers for Embedded Browser Control Plane (migration 2870).
+"""Database storage helpers for Embedded Browser Control Plane (migration 2875).
 
 Pure DB layer (never imports ``looper.agents``). Persists embedded browser tabs,
 captured console/network telemetry entries, tab-scoped intercept rules, and

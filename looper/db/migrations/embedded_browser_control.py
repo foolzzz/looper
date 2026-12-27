@@ -1,11 +1,11 @@
-"""Add embedded browser control plane, telemetry, intercept, and verification tables (migration 2870)."""
+"""Add embedded browser control plane, telemetry, intercept, and verification tables (migration 2875)."""
 
 from __future__ import annotations
 
 import asyncpg
 
 name = "embedded_browser_control"
-order = pending_order = 2870
+order = pending_order = 2875
 
 _TABLES = (
     "embedded_browser_tabs",

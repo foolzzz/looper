@@ -1,4 +1,4 @@
-"""PostgreSQL integration tests for Migration 2870 and ``looper.db.embedded_browser``."""
+"""PostgreSQL integration tests for Migration 2875 and ``looper.db.embedded_browser``."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from tests.db_support import DSN, run_db
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 
-def test_migration_2870_pending_apply_and_crud() -> None:
+def test_migration_2875_pending_apply_and_crud() -> None:
     async def scenario(pool: asyncpg.Pool) -> None:
         async with pool.acquire() as conn:
             assert await embedded_browser_control.pending(conn) is False
