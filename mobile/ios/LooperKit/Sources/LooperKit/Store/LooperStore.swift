@@ -152,6 +152,7 @@ public final class LooperStore {
     public var selectedWorkbenchManagerFilter: String? = nil
 
     public var highlightedGateId: String?
+    public var highlightedWorkItemId: String?
     public var highlightedClientRequestId: String?
     public var highlightedDesktopApprovalId: String?
     public var highlightedTaskId: String?
@@ -204,6 +205,13 @@ public final class LooperStore {
     public private(set) var specialistsSupported: Bool = true
     public private(set) var taskCollaborationByTaskId: [String: TaskCollaborationScorecard] = [:]
     public private(set) var liveRoomMessagesByTaskId: [String: [LiveWorkerRoomMessage]] = [:]
+    public private(set) var workItems: [WorkItem] = []
+    public private(set) var workItemsSupported: Bool = true
+    public private(set) var isLoadingWorkItems: Bool = false
+    public private(set) var automations: [AutomationSummary] = []
+    public private(set) var automationsSupported: Bool = true
+    public private(set) var contractGateDecisions: [ContractGateSummary] = []
+    public private(set) var contractGatesSupported: Bool = true
     public private(set) var sseResyncRevision: Int = 0
     public private(set) var taskChangedRevision: Int = 0
 
@@ -221,6 +229,9 @@ public final class LooperStore {
     private var directPromotionTask: Task<Void, Never>?
     private var activityRefreshTask: Task<Void, Never>?
     private var fleetPulseRefreshTask: Task<Void, Never>?
+    private var workItemsRefreshTask: Task<Void, Never>?
+    private var automationsRefreshTask: Task<Void, Never>?
+    private var contractGatesRefreshTask: Task<Void, Never>?
     private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
@@ -506,11 +517,21 @@ public final class LooperStore {
         return chatSessionId == "mobile-main" ? "Main Session" : chatSessionId
     }
 
+    public var needsYouWorkItems: [WorkItem] {
+        guard workItemsSupported else { return [] }
+        return workItems.filter { $0.parsedStatus == .needsYou }
+    }
+
+    public var activeWorkItems: [WorkItem] {
+        guard workItemsSupported else { return [] }
+        return workItems.filter { !$0.parsedStatus.isTerminal }
+    }
+
     public var inboxBadgeCount: Int {
         let baseCount = (snapshot?.pendingGates.count ?? 0) + (snapshot?.pendingClientRequests.count ?? 0)
         let holdCount = max(pendingCostHolds.count, snapshot?.costHoldTasks.count ?? 0)
         let desktopCount = max(pendingDesktopApprovals.count, snapshot?.pendingDesktopApprovalsCount ?? 0)
-        return baseCount + holdCount + desktopCount
+        return baseCount + holdCount + desktopCount + needsYouWorkItems.count
     }
 
     public var canStopActiveTurn: Bool {
@@ -607,9 +628,22 @@ public final class LooperStore {
                 .value?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             highlightedTaskId = nil
+            highlightedWorkItemId = nil
             highlightedClientRequestId = nil
             highlightedDesktopApprovalId = nil
             highlightedGateId = pathSegments.first ?? (queryGateId?.isEmpty == false ? queryGateId : nil)
+            selectedTab = .inbox
+            return true
+        case "work_item", "work_items", "work-item", "work-items":
+            let queryItemId = components.queryItems?
+                .first(where: { $0.name == "id" || $0.name == "item_id" })?
+                .value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            highlightedTaskId = nil
+            highlightedGateId = nil
+            highlightedClientRequestId = nil
+            highlightedDesktopApprovalId = nil
+            highlightedWorkItemId = pathSegments.first ?? (queryItemId?.isEmpty == false ? queryItemId : nil)
             selectedTab = .inbox
             return true
         default:
@@ -1211,9 +1245,18 @@ public final class LooperStore {
                             self.activityRefreshTask = nil
                             self.fleetPulseRefreshTask?.cancel()
                             self.fleetPulseRefreshTask = nil
+                            self.workItemsRefreshTask?.cancel()
+                            self.workItemsRefreshTask = nil
+                            self.automationsRefreshTask?.cancel()
+                            self.automationsRefreshTask = nil
+                            self.contractGatesRefreshTask?.cancel()
+                            self.contractGatesRefreshTask = nil
                             await self.refreshBootstrap()
                             if self.fleetPulseSupported {
                                 await self.refreshFleetPulse()
+                            }
+                            if self.workItemsSupported {
+                                await self.refreshWorkItems()
                             }
                         case .event(let event):
                             didReceiveEvent = true
@@ -1288,6 +1331,63 @@ public final class LooperStore {
         activityRefreshTask = nil
         fleetPulseRefreshTask?.cancel()
         fleetPulseRefreshTask = nil
+        workItemsRefreshTask?.cancel()
+        workItemsRefreshTask = nil
+        automationsRefreshTask?.cancel()
+        automationsRefreshTask = nil
+        contractGatesRefreshTask?.cancel()
+        contractGatesRefreshTask = nil
+    }
+
+    private func scheduleWorkItemsRefresh(for serverId: UUID) {
+        guard workItemsSupported else { return }
+        workItemsRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        workItemsRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshWorkItems()
+        }
+    }
+
+    private func scheduleAutomationsRefresh(for serverId: UUID) {
+        guard automationsSupported else { return }
+        automationsRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        automationsRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshAutomations()
+        }
+    }
+
+    private func scheduleContractGatesRefresh(for serverId: UUID) {
+        guard contractGatesSupported else { return }
+        contractGatesRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        contractGatesRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshContractGateDecisions()
+        }
     }
 
     private func scheduleFleetPulseRefresh(for serverId: UUID) {
@@ -1359,6 +1459,25 @@ public final class LooperStore {
                 Task { [weak self] in
                     guard let self, self.activeServerId == resolvedServerId else { return }
                     await self.refreshInboxExtras()
+                }
+            }
+        case .workItemUpdated, .workItemNeedsYou:
+            if let resolvedServerId {
+                workItemsSupported = true
+                scheduleWorkItemsRefresh(for: resolvedServerId)
+                scheduleActivityRefresh(for: resolvedServerId)
+            }
+        case .automationRunUpdated:
+            if let resolvedServerId {
+                automationsSupported = true
+                scheduleAutomationsRefresh(for: resolvedServerId)
+            }
+        case .contractGateBlocked:
+            if let resolvedServerId {
+                contractGatesSupported = true
+                scheduleContractGatesRefresh(for: resolvedServerId)
+                if workItemsSupported {
+                    scheduleWorkItemsRefresh(for: resolvedServerId)
                 }
             }
         case .unknown:
@@ -1669,6 +1788,7 @@ public final class LooperStore {
 
         // Clear stale highlights before applying the new route.
         highlightedGateId = nil
+        highlightedWorkItemId = nil
         highlightedClientRequestId = nil
         highlightedDesktopApprovalId = nil
         highlightedTaskId = nil
@@ -1677,6 +1797,10 @@ public final class LooperStore {
         case .gate(let id):
             selectedTab = .inbox
             highlightedGateId = id
+        case .workItem(let id):
+            selectedTab = .inbox
+            highlightedWorkItemId = id
+            await refreshWorkItems()
         case .clientRequest(let id):
             selectedTab = .inbox
             highlightedClientRequestId = id
@@ -1712,7 +1836,9 @@ public final class LooperStore {
         }
         pendingDesktopApprovals.removeAll { $0.id == entityId }
         pendingCostHolds.removeAll { String($0.holdId) == entityId || $0.scopeRef == entityId }
+        workItems.removeAll { $0.itemId == entityId }
         if highlightedGateId == entityId { highlightedGateId = nil }
+        if highlightedWorkItemId == entityId { highlightedWorkItemId = nil }
         if highlightedClientRequestId == entityId { highlightedClientRequestId = nil }
         if highlightedDesktopApprovalId == entityId { highlightedDesktopApprovalId = nil }
     }
@@ -2939,6 +3065,9 @@ public final class LooperStore {
             }
         }
         rebuildWorkbenchTasks()
+        await refreshWorkItems()
+        await refreshAutomations()
+        await refreshContractGateDecisions()
     }
 
     /// Loads and caches collaboration request details for a delegation receipt capsule.
@@ -3169,6 +3298,285 @@ public final class LooperStore {
             if activeServerId == server.id { handleAPIError(error) }
         } catch {
             // Non-fatal.
+        }
+
+        // Unified M1 Work Items (degrades silently on older servers or disabled switches).
+        await refreshWorkItems()
+    }
+
+    // MARK: - M1 Work Items, Automations & Contract Gates
+
+    public func refreshWorkItems(needsYouOnly: Bool = false, limit: Int = 50) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        isLoadingWorkItems = true
+        defer {
+            if activeServerId == serverId {
+                isLoadingWorkItems = false
+            }
+        }
+
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.listWorkItems(
+                statuses: nil,
+                managerId: nil,
+                projectId: nil,
+                needsYouOnly: needsYouOnly ? true : nil,
+                limit: limit,
+                cursor: nil
+            )
+            guard activeServerId == serverId else { return }
+            workItemsSupported = result.supported
+            workItems = result.supported ? result.items : []
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId {
+                    workItemsSupported = false
+                    workItems = []
+                }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+            }
+        } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
+            if activeServerId == serverId {
+                workItemsSupported = false
+                workItems = []
+            }
+        } catch {
+            // Non-fatal: preserve cached workItems without disrupting Inbox/Workbench.
+        }
+    }
+
+    public func getWorkItemDetail(
+        itemId: String,
+        includeEvents: Bool = true,
+        includeLinks: Bool = true
+    ) async throws -> WorkItemGetResult {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let result = try await client.getWorkItem(
+            itemId: itemId,
+            includeEvents: includeEvents,
+            includeLinks: includeLinks
+        )
+        if activeServerId == serverId, let refreshed = result.item {
+            upsertLocalWorkItem(refreshed)
+        }
+        return result
+    }
+
+    @discardableResult
+    public func answerWorkItem(
+        _ item: WorkItem,
+        answers: [WorkItemAnswer],
+        nextStatus: String? = nil
+    ) async -> Result<WorkItemAnswerResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let request = WorkItemAnswerRequest(
+            itemId: item.itemId,
+            answers: answers,
+            expectedVersion: item.version,
+            nextStatus: nextStatus,
+            via: "ios"
+        )
+        do {
+            let result = try await client.answerWorkItem(request)
+            guard activeServerId == serverId else { return .success(result) }
+            upsertLocalWorkItem(result.item)
+            if highlightedWorkItemId == item.itemId {
+                highlightedWorkItemId = nil
+            }
+            lastErrorMessage = nil
+            return .success(result)
+        } catch let error as LooperAPIError {
+            guard activeServerId == serverId else { return .failure(error) }
+            if case .workItemConflict = error {
+                // Let the decision card render an inline conflict & one-tap reload prompt.
+                return .failure(error)
+            }
+            handleAPIError(error)
+            return .failure(error)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    @discardableResult
+    public func completeWorkItem(
+        _ item: WorkItem,
+        resolution: String? = nil
+    ) async -> Result<WorkItemMutationResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.doneWorkItem(
+                itemId: item.itemId,
+                expectedVersion: item.version,
+                resolution: resolution
+            )
+            guard activeServerId == serverId else { return .success(result) }
+            upsertLocalWorkItem(result.item)
+            if highlightedWorkItemId == item.itemId {
+                highlightedWorkItemId = nil
+            }
+            lastErrorMessage = nil
+            return .success(result)
+        } catch let error as LooperAPIError {
+            guard activeServerId == serverId else { return .failure(error) }
+            if case .workItemConflict = error {
+                return .failure(error)
+            }
+            handleAPIError(error)
+            return .failure(error)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    @discardableResult
+    public func cancelWorkItem(
+        _ item: WorkItem,
+        reason: String? = nil
+    ) async -> Result<WorkItemMutationResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.cancelWorkItem(
+                itemId: item.itemId,
+                expectedVersion: item.version,
+                reason: reason
+            )
+            guard activeServerId == serverId else { return .success(result) }
+            upsertLocalWorkItem(result.item)
+            if highlightedWorkItemId == item.itemId {
+                highlightedWorkItemId = nil
+            }
+            lastErrorMessage = nil
+            return .success(result)
+        } catch let error as LooperAPIError {
+            guard activeServerId == serverId else { return .failure(error) }
+            if case .workItemConflict = error {
+                return .failure(error)
+            }
+            handleAPIError(error)
+            return .failure(error)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    public func refreshAutomations(limit: Int = 50) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.listAutomations(
+                kind: nil,
+                enabled: nil,
+                managerId: nil,
+                projectId: nil,
+                limit: limit
+            )
+            guard activeServerId == serverId else { return }
+            automationsSupported = result.supported
+            automations = result.supported ? result.automations : []
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId {
+                    automationsSupported = false
+                    automations = []
+                }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+            }
+        } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
+            if activeServerId == serverId {
+                automationsSupported = false
+                automations = []
+            }
+        } catch {
+            // Non-fatal.
+        }
+    }
+
+    public func refreshContractGateDecisions(limit: Int = 50) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.listContractGateDecisions(
+                managerId: nil,
+                actionClass: nil,
+                basisKind: nil,
+                demotedOnly: nil,
+                limit: limit
+            )
+            guard activeServerId == serverId else { return }
+            contractGatesSupported = result.supported
+            contractGateDecisions = result.supported ? result.decisions : []
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId {
+                    contractGatesSupported = false
+                    contractGateDecisions = []
+                }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+            }
+        } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
+            if activeServerId == serverId {
+                contractGatesSupported = false
+                contractGateDecisions = []
+            }
+        } catch {
+            // Non-fatal.
+        }
+    }
+
+    private func upsertLocalWorkItem(_ updated: WorkItem) {
+        if let idx = workItems.firstIndex(where: { $0.itemId == updated.itemId }) {
+            workItems[idx] = updated
+        } else {
+            workItems.insert(updated, at: 0)
         }
     }
 
@@ -3494,10 +3902,18 @@ public final class LooperStore {
         specialists = []
         specialistsSupported = true
         taskCollaborationByTaskId = [:]
+        workItems = []
+        workItemsSupported = true
+        isLoadingWorkItems = false
+        automations = []
+        automationsSupported = true
+        contractGateDecisions = []
+        contractGatesSupported = true
         messages = []
         lastEventId = nil
         lastErrorMessage = nil
         highlightedGateId = nil
+        highlightedWorkItemId = nil
         highlightedClientRequestId = nil
         highlightedDesktopApprovalId = nil
         highlightedTaskId = nil

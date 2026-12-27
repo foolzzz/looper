@@ -127,6 +127,7 @@ public struct PushNotificationDecisionRouter: Sendable {
         appendUnique(entityId)
         appendUnique(collapseId)
         appendUnique("gate:\(entityId)")
+        appendUnique("work_item:\(entityId)")
         appendUnique("desktop:\(entityId)")
         appendUnique("cost_hold:\(entityId)")
         appendUnique("client_confirm:\(entityId)")

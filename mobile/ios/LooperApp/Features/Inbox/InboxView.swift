@@ -5,6 +5,7 @@ import SwiftUI
 /// Client Confirmation Requests, and Cost Holds with thumb-zone actions.
 struct InboxView: View {
     @Bindable var store: LooperStore
+    @State private var selectedWorkItem: WorkItem?
 
     private var activeErrorMessage: String? {
         if let message = store.lastErrorMessage, !message.isEmpty {
@@ -17,6 +18,9 @@ struct InboxView: View {
     }
 
     private var hasAnyInboxItems: Bool {
+        if store.workItemsSupported && !store.needsYouWorkItems.isEmpty {
+            return true
+        }
         if let snapshot = store.snapshot, snapshot.totalInboxCount > 0 {
             return true
         }
@@ -54,6 +58,25 @@ struct InboxView: View {
                                     }
                                     .padding(12)
                                     .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                                }
+
+                                if store.workItemsSupported && !store.needsYouWorkItems.isEmpty {
+                                    sectionHeader(
+                                        store.tx("待你决策 · Work Items", "Needs You · Work Items"),
+                                        count: store.needsYouWorkItems.count
+                                    )
+                                    ForEach(store.needsYouWorkItems) { item in
+                                        NeedsYouWorkItemCard(
+                                            item: item,
+                                            store: store,
+                                            isReadOnly: store.activeServer?.scope.allowsWrites == false,
+                                            isHighlighted: store.highlightedWorkItemId == item.itemId,
+                                            onOpenDetail: {
+                                                selectedWorkItem = item
+                                            }
+                                        )
+                                        .id("workitem-\(item.itemId)")
+                                    }
                                 }
 
                                 if !store.pendingDesktopApprovals.isEmpty {
@@ -192,6 +215,11 @@ struct InboxView: View {
                                 withAnimation { proxy.scrollTo("desktop-\(desktopId)", anchor: .top) }
                             }
                         }
+                        .onChange(of: store.highlightedWorkItemId) { _, itemId in
+                            if let itemId {
+                                withAnimation { proxy.scrollTo("workitem-\(itemId)", anchor: .top) }
+                            }
+                        }
                     }
                 } else if case .hostOffline(let slug, let message) = store.connectionState {
                     ScrollView {
@@ -272,6 +300,9 @@ struct InboxView: View {
                 }
             }
             .navigationTitle(store.tx("待你处理", "Needs You"))
+            .sheet(item: $selectedWorkItem) { item in
+                WorkItemDetailSheet(initialItem: item, store: store)
+            }
             .task(id: store.activeServerId) {
                 await store.refreshInboxExtras()
             }
