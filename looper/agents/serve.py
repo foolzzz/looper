@@ -66,6 +66,7 @@ from .drain import DrainPhase, DrainScope, DrainState
 from .wait_service import WaitService
 from .ledger_reconciler import LedgerReconciler
 from .entity_watch_poller import EntityWatchPoller
+from .work_items_sweeper import WorkItemWakeSweeper
 from .automations import AutomationEngine
 from .source_service import SourceService, own_bot_app_ids
 from .intent_push import IntentPushService
@@ -1354,6 +1355,7 @@ async def _run_agent_system_watched(
     intent_rule_service = intent_push_service = reminder_service = None
     idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
     entity_watch_poller: EntityWatchPoller | None = None
+    work_items_sweeper: WorkItemWakeSweeper | None = None
     automation_engine: AutomationEngine | None = None
     lazy_starters: list[asyncio.Task[Any]] = []
     explorers = consults = end_explorers = proxy_checks = channel_checks = None
@@ -1435,6 +1437,7 @@ async def _run_agent_system_watched(
         await stop_component(morning_brief_service)
         await stop_component(ledger_reconciler)
         await stop_component(entity_watch_poller)
+        await stop_component(work_items_sweeper)
         await stop_component(automation_engine)
         await stop_component(gate_courier)
         task_containers.install(None)
@@ -1507,6 +1510,8 @@ async def _run_agent_system_watched(
                 await memory_writer.stop()
             if entity_watch_poller is not None:
                 await entity_watch_poller.stop()
+            if work_items_sweeper is not None:
+                await work_items_sweeper.stop()
             if automation_engine is not None:
                 await automation_engine.stop()
             if http_server is not None:
@@ -2118,6 +2123,12 @@ async def _run_agent_system_watched(
             http_server._source_service = source_service
             http_server._memory_drafter = memory_drafter
             http_server._entity_watch_poller = entity_watch_poller
+            work_items_sweeper = WorkItemWakeSweeper(
+                broadcaster=broadcaster,
+                live_workers=live_workers,
+                bus=bus,
+            )
+            http_server._work_items_sweeper = work_items_sweeper
             http_server._automation_engine = automation_engine
         fence.http_server = http_server
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
@@ -2312,6 +2323,8 @@ async def _run_agent_system_watched(
         check_starting()
         entity_watch_poller.start()
         automation_engine.start()
+        check_starting()
+        work_items_sweeper.start()
         check_starting()
 
         scheme = "https" if (tls_config is not None and tls_config.ssl_context is not None) else "http"

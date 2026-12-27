@@ -517,6 +517,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "contract_gates.preapproval_create", "contract_gates.preapproval_revoke",
         "contract_gates.preapproval_list", "contract_gates.package_submit",
         "contract_gates.evaluate_merge", "contract_gates.decisions_list",
+        # Unified Work Items ledger, Needs You decision cards, and Waiting wakeups (M1 Track A); no Manager tool while default-off.
+        "work_items.create", "work_items.list", "work_items.get", "work_items.update",
+        "work_items.comment", "work_items.link", "work_items.set_status",
+        "work_items.answer", "work_items.done", "work_items.cancel",
         # Event-driven Automations, --precheck zero-token gating, and watch-pr loop (default-off); no Manager tool.
         "automations.create", "automations.list", "automations.get", "automations.update",
         "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr"}

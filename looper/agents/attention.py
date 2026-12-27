@@ -135,9 +135,85 @@ def _gate_item(row: Mapping[str, Any]) -> dict[str, Any]:
                  step=row["gate"]["step"], questions=row["agenda_open"])
 
 
+async def _work_items_enabled() -> bool:
+    try:
+        from . import work_items as work_items_service
+        return await work_items_service.enabled()
+    except Exception:
+        return False
+
+
+async def _covered_work_item_sources() -> set[tuple[str, str]]:
+    try:
+        from ..db import work_items as db_work_items
+        return await db_work_items.active_needs_you_sources()
+    except Exception:
+        logger.debug("attention: failed to load covered work_item sources", exc_info=True)
+        return set()
+
+
+def _work_item_attention_item(row: Mapping[str, Any]) -> dict[str, Any]:
+    since_raw = row.get("needs_you_since") or row.get("updated_at")
+    since = None
+    if isinstance(since_raw, datetime):
+        since = since_raw
+    elif isinstance(since_raw, str) and since_raw:
+        try:
+            since = datetime.fromisoformat(since_raw)
+        except ValueError:
+            since = None
+    return _item(
+        f"work_item:{row['item_id']}",
+        str(row["title"]),
+        context=str(row.get("manager_id") or "manager"),
+        since=since,
+        href=f"#work?item={row['item_id']}",
+        ref=str(row["item_id"]),
+        status=str(row["status"]),
+        priority=str(row.get("priority") or "normal"),
+        source_kind=row.get("source_kind"),
+        source_ref=row.get("source_ref"),
+        asks_count=len(row.get("asks") or []),
+    )
+
+
+async def _work_items_section() -> dict[str, Any] | None:
+    if not await _work_items_enabled():
+        return None
+    try:
+        from ..db import work_items as db_work_items
+        listed = await db_work_items.list_items(needs_you_only=True, limit=SHOWN)
+        items = [_work_item_attention_item(row) for row in listed["items"]]
+        return {
+            "kind": "work_items",
+            "state": "ok",
+            "count": int(listed["total"]),
+            "items": items[:SHOWN],
+            "error": None,
+            "acknowledged_count": 0,
+            "acknowledged": [],
+        }
+    except Exception as exc:
+        logger.exception("needs-you: could not read work_items")
+        return {
+            "kind": "work_items",
+            "state": "error",
+            "count": 0,
+            "items": [],
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "acknowledged_count": 0,
+            "acknowledged": [],
+        }
+
+
 async def _gates(_: Any) -> Read:
     listed = await gate_service.list_gates({"state": "open", "waiting_on": "user", "limit": str(SHOWN)})
-    return [_gate_item(row) for row in listed["gates"]], listed["total"]
+    rows = [row for row in listed["gates"] if row.get("task", {}).get("status") != "stopped"]
+    if await _work_items_enabled():
+        covered = await _covered_work_item_sources()
+        rows = [row for row in rows if ("user_gate", str(row["gate"]["step_id"])) not in covered]
+    dropped = len(listed["gates"]) - len(rows)
+    return [_gate_item(row) for row in rows], max(0, listed["total"] - dropped)
 
 
 async def _confirmation_items(managers: Any) -> list[dict[str, Any]] | None:
@@ -263,6 +339,12 @@ async def _ledger(_: Any, limit: int = SHOWN) -> Read:
     if not await db_ledger.enabled():
         return NotRead.OFF
     rows, count = await store.ledger_waiting(limit)
+    if await _work_items_enabled():
+        covered = await _covered_work_item_sources()
+        filtered = [row for row in rows if ("ledger", db_ledger.format_id(row["id"])) not in covered]
+        dropped = len(rows) - len(filtered)
+        rows = filtered
+        count = max(0, count - dropped)
     return [_ledger_item(row) for row in rows], count
 
 
@@ -458,7 +540,13 @@ async def _earliest_gates(_: Any) -> dict[str, Any] | None:
     # The list page is newest-opened first and capped. The card's earliest is the oldest user-waiting gate.
     rows = await db_user_gates.list_gates(state="open")
     waiting = [gate_service._listed_view(row) for row in rows]
-    waiting = [row for row in waiting if row["gate"]["waiting_on"] == "user"]
+    waiting = [
+        row for row in waiting
+        if row["gate"]["waiting_on"] == "user" and row.get("task", {}).get("status") != "stopped"
+    ]
+    if await _work_items_enabled():
+        covered = await _covered_work_item_sources()
+        waiting = [row for row in waiting if ("user_gate", str(row["gate"]["step_id"])) not in covered]
     return _oldest([_gate_item(row) for row in waiting])
 
 
@@ -646,6 +734,9 @@ async def collect(*, managers: Any = None) -> dict[str, Any]:
         sections.append({"kind": kind, "state": "ok", "count": read["count"], "items": read["pending"][:SHOWN],
                          "error": None, "acknowledged_count": len(read["acknowledged"]),
                          "acknowledged": read["acknowledged"][:SHOWN]})
+    wi_section = await _work_items_section()
+    if wi_section is not None:
+        sections.append(wi_section)
     return {"read_at": now, "total": sum(s["count"] for s in sections if s["state"] == "ok"), "sections": sections}
 
 
@@ -662,7 +753,8 @@ _TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的�
            "logins": "登录失效", "intents": "待处理的意图", "ledger": "账本里等你的事",
            "deliveries": "可能没送到的消息", "cost": "花费等你决定",
            "failure_holds": "运行失败等你处理", "reminders": "未确认送达的提醒", "vault_commits": "知识库提交受阻",
-           "task_manager_refs": "任务管家改了别的分支或标签", "host_holds": "重活在等宿主机恢复"}
+           "task_manager_refs": "任务管家改了别的分支或标签", "host_holds": "重活在等宿主机恢复",
+           "work_items": "等你拍板的事项"}
 # A task Manager turn refused for the repository's git directory, by ``RepositoryRefused`` reason.
 _REF_REFUSALS = {"ref_symlink": "任务管家这一轮被拒绝：仓库的 git 目录里有符号链接",
                  "ref_hardlink": "任务管家这一轮被拒绝：仓库的 git 目录里有硬链接文件",
@@ -759,6 +851,8 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
         return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"
                 + (f"，已等 {waited}" if waited else "")
                 + "）；可用 host_admission.release 立即放行")
+    if kind == "work_items":
+        return f"- {item['ref']} {title}" + (f"（已等 {waited}）" if waited else "")
     if kind == "deliveries" and facts["source"] == "catchup":
         return f"- {_DELIVERY_SOURCES['catchup']}：{title}。{_plain(facts['fix'])}"
     if kind == "deliveries" and facts["source"] == "message_stream":

@@ -13,7 +13,7 @@ from ..ops.service import _plain
 _ITEM = _object({"key": _STR, "title": _STR, "context": _STR, "since": _NULL_STR, "href": _NULL_STR,
                  "ref": _NULL_STR, "facts": _OBJ}, closed=True)
 _ACKED_ITEM = _object({**_ITEM["properties"], "acknowledged_at": _STR, "via": _STR}, closed=True)
-_SECTION = _object({"kind": {"type": "string", "enum": list(attention.KINDS)},
+_SECTION = _object({"kind": {"type": "string", "enum": [*attention.KINDS, "work_items"]},
                     "state": {"type": "string", "enum": ["ok", "error", "unknown"]}, "count": _INT,
                     "items": _array(_ITEM), "error": _NULL_STR, "acknowledged_count": _INT,
                     "acknowledged": _array(_ACKED_ITEM)}, closed=True)
