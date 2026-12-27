@@ -79,6 +79,55 @@ export interface DesktopTerminalOpenResult {
   error?: string;
 }
 
+export interface EmbeddedBrowserTabSummary {
+  tabId: string;
+  worktreeKey: string;
+  sessionKey?: string;
+  profileId: string;
+  partitionName: string;
+  url: string;
+  title: string;
+  state: "open" | "closed";
+  humanControl: boolean;
+  crashed: boolean;
+}
+
+export type EmbeddedBrowserTabEvent =
+  | { type: "tab-opened"; tab: EmbeddedBrowserTabSummary }
+  | { type: "tab-closed"; tabId: string; worktreeKey: string }
+  | { type: "navigated"; tabId: string; url: string; title: string }
+  | { type: "human-control-changed"; tabId: string; active: boolean }
+  | { type: "crashed"; tabId: string; reason: string }
+  | { type: "cookies-updated"; profileId: string; domains: string[] };
+
+export interface EmbeddedBrowserBridge {
+  listTabs(worktreeKey?: string): Promise<EmbeddedBrowserTabSummary[]>;
+  openTab(req: {
+    worktreeKey: string;
+    sessionKey?: string;
+    profileId?: string;
+    url: string;
+  }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }>;
+  closeTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
+  navigate(tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
+  syncBounds(req: {
+    tabId: string;
+    bounds: { x: number; y: number; width: number; height: number };
+    visible: boolean;
+  }): Promise<{ ok: boolean }>;
+  setHumanControl(tabId: string, active: boolean): Promise<{ ok: boolean }>;
+  importChromeCookies(req: {
+    profileId: string;
+    allowedDomains: string[];
+    chromeProfile?: string;
+  }): Promise<{
+    ok: boolean;
+    domains?: Array<{ domain: string; count: number; cookieNames: string[] }>;
+    error?: string;
+  }>;
+  onTabEvent(cb: (ev: EmbeddedBrowserTabEvent) => void): () => void;
+}
+
 contextBridge.exposeInMainWorld("looperDesktop", {
   isDesktop: true as const,
   getContext: (): Promise<DesktopBridgeContext> =>
@@ -144,4 +193,41 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       return () => ipcRenderer.removeListener("looper-desktop:terminal-exit", listener);
     },
   },
+  embeddedBrowser: {
+    listTabs: (worktreeKey?: string): Promise<EmbeddedBrowserTabSummary[]> =>
+      ipcRenderer.invoke("looper-desktop:browser-list-tabs", worktreeKey),
+    openTab: (req: {
+      worktreeKey: string;
+      sessionKey?: string;
+      profileId?: string;
+      url: string;
+    }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-open-tab", req),
+    closeTab: (tabId: string): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-close-tab", tabId),
+    navigate: (tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-navigate", tabId, url),
+    syncBounds: (req: {
+      tabId: string;
+      bounds: { x: number; y: number; width: number; height: number };
+      visible: boolean;
+    }): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke("looper-desktop:browser-sync-bounds", req),
+    setHumanControl: (tabId: string, active: boolean): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke("looper-desktop:browser-set-human-control", tabId, active),
+    importChromeCookies: (req: {
+      profileId: string;
+      allowedDomains: string[];
+      chromeProfile?: string;
+    }): Promise<{
+      ok: boolean;
+      domains?: Array<{ domain: string; count: number; cookieNames: string[] }>;
+      error?: string;
+    }> => ipcRenderer.invoke("looper-desktop:browser-import-chrome-cookies", req),
+    onTabEvent: (cb: (ev: EmbeddedBrowserTabEvent) => void): (() => void) => {
+      const listener = (_ev: unknown, payload: EmbeddedBrowserTabEvent) => cb(payload);
+      ipcRenderer.on("looper-desktop:browser-tab-event", listener);
+      return () => ipcRenderer.removeListener("looper-desktop:browser-tab-event", listener);
+    },
+  } satisfies EmbeddedBrowserBridge,
 });
