@@ -116,15 +116,32 @@ def dropped_env(launch: Any) -> tuple[str, ...]:
 
 def credential_warning(environment: Mapping[str, str]) -> str | None:
     """A warning for a direct session whose environment (the service's or an Agent Profile's) holds a long-lived
-    model-provider credential: the CLI needs it, and the sandboxed Bash can print it. Names only, never values."""
-    import re
+    model-provider credential: the CLI needs it, and the sandboxed Bash can print it. Names only, never values.
 
-    names = sorted(name for name, kind in RUNTIME_ENV_CLASS.items()
-                   if kind == "keep" and re.search(r"(KEY|TOKEN)$", name) and environment.get(name))
+    Short-lived Host Credential Broker tokens (``lcb_*``) are not long-lived provider keys and do not trigger
+    this warning.
+    """
+    import re
+    from .credential_broker.leases import is_broker_token
+
+    names = sorted(
+        name for name, kind in RUNTIME_ENV_CLASS.items()
+        if kind == "keep"
+        and re.search(r"(KEY|TOKEN)$", name)
+        and (val := environment.get(name))
+        and not is_broker_token(val)
+    )
     if not names:
         return None
     return (f"the direct session's environment holds {', '.join(names)}, which the sandboxed Bash can read; prefer a "
             "subscription login or a short-lived token over a long-lived key in the service environment or the profile's env")
+
+
+def broker_allowed_domains(broker_port: int) -> tuple[str, ...]:
+    """Narrow ``network.strictAllowlist`` to the host Credential Broker loopback endpoint only."""
+    if not isinstance(broker_port, int) or isinstance(broker_port, bool) or not (1 <= broker_port <= 65535):
+        raise ValueError(f"invalid broker_port: {broker_port!r}")
+    return (f"127.0.0.1:{broker_port}",)
 
 
 def tool_allowed(name: str, servers: Iterable[str]) -> bool:

@@ -176,6 +176,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "automations.trigger",
     "automations.watch_pr",
     "eval_flywheel.export_task_case",
+    "credential_broker.revoke_lease",
+    "credential_broker.update_config",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

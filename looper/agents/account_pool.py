@@ -3262,3 +3262,141 @@ async def build_account_views(
             "windows": windows_by_acct.get(acct_id, []),
         })
     return views
+
+
+def _read_access_token_from_vault_sync(
+    runtime_type: str,
+    auth_slot: str,
+    storage_relpath: str,
+    runtime_root: Path,
+) -> str | None:
+    """Read only the current OAuth access_token from an isolated host vault slot."""
+    vault_dir = resolve_account_dir(runtime_root, storage_relpath)
+    if not vault_dir.is_dir():
+        return None
+    if runtime_type == "claude-code":
+        cred_path = vault_dir / CLAUDE_CREDENTIALS_FILE
+        if not cred_path.is_file():
+            return None
+        parsed = _parse_claude_credentials(cred_path.read_text(encoding="utf-8"))
+        return parsed.access_token or None
+    if runtime_type in ("codex", "grok"):
+        filename = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+        cred_path = vault_dir / filename
+        if not cred_path.is_file():
+            return None
+        parsed = _parse_codex_family_credentials(runtime_type, cred_path.read_text(encoding="utf-8"))
+        return parsed.access_token or None
+    if runtime_type == "agy":
+        candidates = (
+            (AGY_UNIFIED_TOKEN_FILE, AGY_LEGACY_TOKEN_FILE)
+            if auth_slot == "unified"
+            else (AGY_LEGACY_TOKEN_FILE, AGY_UNIFIED_TOKEN_FILE)
+        )
+        for fname in candidates:
+            cred_path = vault_dir / fname
+            if cred_path.is_file():
+                parsed = _parse_agy_credentials(cred_path.read_text(encoding="utf-8"), auth_slot=auth_slot)
+                if parsed.access_token:
+                    return parsed.access_token
+    return None
+
+
+async def read_account_access_token_for_broker(
+    account_id: str,
+    *,
+    runtime_type: str,
+    runtime_root: Path | None = None,
+) -> str | None:
+    """Host-only callback for Credential Broker to read a pooled OAuth access token."""
+    row = await db_pool.get_account(account_id)
+    if row is None or row.get("status") != "active":
+        return None
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    try:
+        return await asyncio.to_thread(
+            _read_access_token_from_vault_sync,
+            runtime_type or row["runtime_type"],
+            row.get("auth_slot") or "default",
+            row["storage_relpath"],
+            root,
+        )
+    except Exception:
+        logger.debug("credential_broker failed to read vault access token for %s", account_id, exc_info=True)
+        return None
+
+
+async def refresh_account_token_for_broker(
+    account_id: str,
+    *,
+    provider_id: str,
+    runtime_type: str,
+    runtime_root: Path | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Single-flight host-side OAuth refresh callback invoked by Credential Broker on 401."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    current_time = now or datetime.now(timezone.utc)
+    async with _refresh_lock(account_id):
+        try:
+            await try_resync_provider_from_host(
+                provider_id,
+                runtime_type,
+                force=True,
+                runtime_root=root,
+                now=current_time,
+            )
+        except Exception:
+            logger.debug("credential_broker host resync failed for %s", account_id, exc_info=True)
+        return await read_account_access_token_for_broker(
+            account_id,
+            runtime_type=runtime_type,
+            runtime_root=root,
+        )
+
+
+async def rotate_account_on_rate_limit_for_broker(
+    provider_id: str,
+    *,
+    runtime_type: str,
+    failed_account_id: str | None = None,
+    runtime_root: Path | None = None,
+    now: datetime | None = None,
+) -> tuple[str, str] | None:
+    """Host-side 429 account rotation callback invoked by Credential Broker."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    current_time = now or datetime.now(timezone.utc)
+    exclude: set[str] = set()
+    if failed_account_id:
+        exclude.add(failed_account_id)
+        async with _failover_lock(provider_id, failed_account_id, "all"):
+            try:
+                await db_pool.upsert_cooldown(
+                    failed_account_id,
+                    "all",
+                    reason="broker_rate_limit_429",
+                    cooldown_until=current_time + timedelta(minutes=BACKOFF_MINUTES[0]),
+                    until_known=False,
+                    backoff_step=1,
+                )
+            except Exception:
+                logger.debug("credential_broker failed to record 429 cooldown for %s", failed_account_id, exc_info=True)
+
+    next_sel = await select_account_for_launch(
+        provider_id,
+        runtime_type,
+        None,
+        exclude=exclude,
+        now=current_time,
+    )
+    if next_sel is None:
+        return None
+    token = await read_account_access_token_for_broker(
+        next_sel.account_id,
+        runtime_type=runtime_type,
+        runtime_root=root,
+    )
+    if not token:
+        return None
+    return next_sel.account_id, token
+

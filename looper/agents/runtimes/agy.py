@@ -998,6 +998,12 @@ class AgyRuntime(RuntimeAdapter):
                     env.pop(key, None)
             env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
             env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        from .. import credential_broker
+
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        if broker_route is not None:
+            env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+            return credential_broker.apply_broker_env(env, runtime_type=self.type, route=broker_route)
         return env
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:

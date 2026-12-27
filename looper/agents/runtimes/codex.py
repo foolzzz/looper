@@ -279,15 +279,24 @@ class CodexRuntime(RuntimeAdapter):
         binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         env = {**{k: v for k, v in child_env.inherited().items() if k not in binding.unset}, **dict(launch.env),
                **dict(binding.env)}
-        return ttadk.environment(env) if launch.profile.runtime.launcher is Launcher.TTADK else env
+        env = ttadk.environment(env) if launch.profile.runtime.launcher is Launcher.TTADK else env
+        from .. import credential_broker
+
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        if broker_route is not None:
+            return credential_broker.apply_broker_env(env, runtime_type=self.type, route=broker_route)
+        return env
 
     def _program(self, executable: str, launch: Launch) -> list[str]:
         return ttadk.prefix(executable, "codex") if launch.profile.runtime.launcher is Launcher.TTADK else [executable]
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch) -> list[str]:
+        from .. import credential_broker
+
         local = _local_dir(prompt_file)
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
         login = None
-        if launch.profile.provider.auth is AuthKind.OAUTH:
+        if launch.profile.provider.auth is AuthKind.OAUTH and broker_route is None:
             pool_acct = getattr(launch, "pool_account", None)
             if pool_acct is not None:
                 login = pool_acct.account_dir(local.parent) / self.home.login.LOGIN_FILE

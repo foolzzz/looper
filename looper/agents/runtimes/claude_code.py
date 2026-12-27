@@ -416,6 +416,11 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             if official_endpoint(launch.llmrec.upstream):
                 env.setdefault("ENABLE_TOOL_SEARCH", "true")
             no_proxy(env)
+        from .. import credential_broker
+
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        if broker_route is not None:
+            return credential_broker.apply_broker_env(env, runtime_type=self.type, route=broker_route)
         return env
 
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:

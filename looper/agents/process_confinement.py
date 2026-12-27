@@ -158,6 +158,7 @@ class ConfinementRequest:
     looper_http_port: int | None = None
     client_file: Path | None = None
     xdg_config_home: Path | None = None
+    broker_active: bool = False
     dotenv_path: Path | None = None
     shell_sandbox: bool = False
     docker_host: str | None = None
@@ -716,8 +717,14 @@ def _rules(request: ConfinementRequest) -> _Rules:
     work = _seed(request.work_dir)
     ops = _seed(request.ops_path or (request.runtime_root / "ops"))
     auth = request.auth or ""
-    oauth_keychain = (KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY and auth in OAUTH_KEYCHAIN_AUTHS)
-    holes = set(RUNTIME_ALLOW_DIRS.get(auth, ()))
+    # When the Host Credential Broker is active, OAuth credentials stay on the host
+    # and the child process no longer needs Keychain or OAuth credential file holes.
+    oauth_keychain = (
+        not request.broker_active
+        and KEYCHAIN_POLICY is KeychainPolicy.OAUTH_RUNTIMES_ONLY
+        and auth in OAUTH_KEYCHAIN_AUTHS
+    )
+    holes = set() if request.broker_active else set(RUNTIME_ALLOW_DIRS.get(auth, ()))
     if oauth_keychain:
         holes.add("Library/Keychains")
     protected: list[str] = [ops]
@@ -750,10 +757,11 @@ def _rules(request: ConfinementRequest) -> _Rules:
         protected.append(_seed(request.vault_token_file))
     protected.extend(_seed(path) for path in request.extra_denials)
     auth_files = [_seed(path) for path in request.auth_read_files]
-    if request.login_file is not None:
-        auth_files.append(_seed(request.login_file))
-    auth_files.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_FILES.get(auth, ()))
-    auth_dirs = [_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_DIRS.get(auth, ())]
+    if not request.broker_active:
+        if request.login_file is not None:
+            auth_files.append(_seed(request.login_file))
+        auth_files.extend(_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_FILES.get(auth, ()))
+    auth_dirs = [] if request.broker_active else [_seed(Path(home) / relative) for relative in RUNTIME_ALLOW_DIRS.get(auth, ())]
     if oauth_keychain:
         auth_dirs.append(_seed(Path(home) / "Library" / "Keychains"))
     exceptions = (*auth_dirs, *auth_files)

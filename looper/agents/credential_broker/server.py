@@ -1,0 +1,595 @@
+"""Host Credential Broker dual-listener proxy (UDS + Loopback HTTP).
+
+Uses ``h11`` and ``httpx.AsyncClient(follow_redirects=False)`` for zero-buffering
+streaming SSE forwarding, DNS-rebinding Host validation, SSRF protection, and
+pre-first-byte 401/429 credential refresh and account rotation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import secrets
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import h11
+import httpx
+
+from .leases import BrokerLease, LeaseStore, LeaseVerificationError
+from .upstream import (
+    SSRFBlockedError,
+    UpstreamCredential,
+    UpstreamCredentialResolver,
+    build_upstream_target,
+    inject_upstream_auth_headers,
+    strip_inbound_auth_headers,
+)
+
+logger = logging.getLogger(__name__)
+
+BROKER_DIR_REL = Path(".local") / "broker"
+BROKER_SOCK_NAME = "broker.sock"
+BROKER_META_NAME = "broker.json"
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+_ROUTE_PREFIX_RE = re.compile(r"^/r/(cbl_[0-9a-f]{12})(/.*)?$")
+_RESP_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+})
+
+
+def _prepare_broker_dir(broker_dir: Path) -> None:
+    broker_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(broker_dir, 0o700)
+
+
+def _write_meta_atomic(meta_path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = meta_path.parent / f".{meta_path.name}.{secrets.token_hex(4)}.tmp"
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, encoded)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, meta_path)
+    os.chmod(meta_path, 0o600)
+
+
+def _unlink_if_exists(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _chmod_socket(sock_path: Path) -> None:
+    os.chmod(sock_path, 0o600)
+
+
+def _extract_token(headers: list[tuple[bytes, bytes]]) -> str | None:
+    """Extract the broker session token from ``x-api-key`` or ``Authorization: Bearer``."""
+    for key, value in headers:
+        lower = key.lower()
+        if lower == b"x-api-key":
+            raw = value.decode("latin-1").strip()
+            if raw:
+                return raw
+        elif lower == b"authorization":
+            raw = value.decode("latin-1").strip()
+            if raw.lower().startswith("bearer "):
+                token = raw[7:].strip()
+                if token:
+                    return token
+        elif lower == b"x-broker-token":
+            raw = value.decode("latin-1").strip()
+            if raw:
+                return raw
+    return None
+
+
+def _extract_host_header(headers: list[tuple[bytes, bytes]]) -> str:
+    for key, value in headers:
+        if key.lower() == b"host":
+            return value.decode("latin-1").strip().lower()
+    return ""
+
+
+def _valid_loopback_host(host_header: str, port: int) -> bool:
+    if not host_header:
+        return False
+    allowed = {
+        "127.0.0.1",
+        "localhost",
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+    }
+    return host_header in allowed
+
+
+def _parse_route_target(raw_target: str) -> tuple[str | None, str]:
+    """Split optional ``/r/<lease_id>`` prefix from ``raw_target`` (preserving query string)."""
+    path_part, sep, query_part = raw_target.partition("?")
+    match = _ROUTE_PREFIX_RE.match(path_part)
+    if not match:
+        return None, raw_target
+    lease_id = match.group(1)
+    rest = match.group(2) or "/"
+    return lease_id, f"{rest}{sep}{query_part}" if sep else rest
+
+
+class HostCredentialBrokerServer:
+    """Host-side Credential Broker HTTP/UDS streaming proxy."""
+
+    def __init__(
+        self,
+        runtime_root: str | Path,
+        *,
+        lease_store: LeaseStore | None = None,
+        resolver: UpstreamCredentialResolver | None = None,
+        listen_mode: str = "both",
+        port: int = 0,
+        uds_path: str | Path | None = None,
+        allow_loopback_upstream: bool = False,
+        connect_timeout_s: float = 10.0,
+        read_timeout_s: float | None = None,
+    ) -> None:
+        self.runtime_root = Path(runtime_root)
+        self.broker_dir = self.runtime_root / BROKER_DIR_REL
+        self.lease_store = lease_store or LeaseStore()
+        self.resolver = resolver or UpstreamCredentialResolver()
+        self.listen_mode = listen_mode
+        self.port = int(port)
+        self._explicit_uds_path = Path(uds_path) if uds_path is not None else None
+        self.uds_path: Path | None = None
+        self.allow_loopback_upstream = allow_loopback_upstream
+        self.connect_timeout_s = connect_timeout_s
+        self.read_timeout_s = read_timeout_s
+
+        self._tcp_server: asyncio.Server | None = None
+        self._uds_server: asyncio.Server | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._handlers: set[asyncio.Task[None]] = set()
+        self._started = False
+        self._stats: dict[str, int] = {
+            "requests_total": 0,
+            "requests_proxied": 0,
+            "requests_rejected": 0,
+            "oauth_refreshes": 0,
+            "account_rotations": 0,
+            "ssrf_blocked": 0,
+        }
+
+    @property
+    def running(self) -> bool:
+        return self._started
+
+    @property
+    def loopback_url(self) -> str | None:
+        if self._tcp_server is None or self.port <= 0:
+            return None
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def stats(self) -> dict[str, int]:
+        return dict(self._stats)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "running": self._started,
+            "listen_mode": self.listen_mode,
+            "loopback_url": self.loopback_url,
+            "uds_path": str(self.uds_path) if self.uds_path is not None else None,
+            "active_leases": self.lease_store.active_count(),
+            "stats": self.stats,
+        }
+
+    async def start(self) -> dict[str, Any]:
+        """Start configured UDS and/or Loopback HTTP listeners."""
+        if self._started:
+            return self.status_snapshot()
+        await asyncio.to_thread(_prepare_broker_dir, self.broker_dir)
+        self._client = httpx.AsyncClient(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=httpx.Timeout(
+                self.read_timeout_s,
+                connect=self.connect_timeout_s,
+                write=60.0,
+                pool=10.0,
+            ),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
+        )
+        self._client.headers.clear()
+
+        try:
+            if self.listen_mode in ("both", "loopback"):
+                self._tcp_server = await asyncio.start_server(
+                    lambda r, w: self._spawn_handler(r, w, is_uds=False),
+                    "127.0.0.1",
+                    self.port,
+                )
+                sock = self._tcp_server.sockets[0]
+                self.port = int(sock.getsockname()[1])
+
+            if self.listen_mode in ("both", "uds"):
+                target_sock = self._explicit_uds_path or (self.broker_dir / BROKER_SOCK_NAME)
+                await asyncio.to_thread(_unlink_if_exists, target_sock)
+                if len(str(target_sock).encode("utf-8")) <= 100:
+                    await asyncio.to_thread(_prepare_broker_dir, target_sock.parent)
+                    self._uds_server = await asyncio.start_unix_server(
+                        lambda r, w: self._spawn_handler(r, w, is_uds=True),
+                        path=str(target_sock),
+                    )
+                    await asyncio.to_thread(_chmod_socket, target_sock)
+                    self.uds_path = target_sock
+                else:
+                    logger.warning(
+                        "Skipping UDS listener because socket path exceeds AF_UNIX length limit: %s",
+                        target_sock,
+                    )
+
+            meta = {
+                "pid": os.getpid(),
+                "listen_mode": self.listen_mode,
+                "port": self.port if self._tcp_server is not None else None,
+                "loopback_url": self.loopback_url,
+                "uds_path": str(self.uds_path) if self.uds_path is not None else None,
+            }
+            await asyncio.to_thread(_write_meta_atomic, self.broker_dir / BROKER_META_NAME, meta)
+            self._started = True
+        except BaseException:
+            await self.close()
+            raise
+        return self.status_snapshot()
+
+    async def close(self, grace_s: float = 5.0) -> None:
+        """Stop listeners, cancel in-flight handlers after grace, and clean up socket file."""
+        self._started = False
+        if self._tcp_server is not None:
+            self._tcp_server.close()
+            self._tcp_server = None
+        if self._uds_server is not None:
+            self._uds_server.close()
+            self._uds_server = None
+        if self._handlers:
+            done, pending = await asyncio.wait(self._handlers, timeout=grace_s)
+            del done
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+        if self.uds_path is not None:
+            await asyncio.to_thread(_unlink_if_exists, self.uds_path)
+            self.uds_path = None
+        await asyncio.to_thread(_unlink_if_exists, self.broker_dir / BROKER_META_NAME)
+
+    def _spawn_handler(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        is_uds: bool,
+    ) -> None:
+        task = asyncio.create_task(self._handle_connection(reader, writer, is_uds=is_uds))
+        self._handlers.add(task)
+        task.add_done_callback(self._handlers.discard)
+
+    async def _send_json_error(
+        self,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        status_code: int,
+        error_code: str,
+        message: str,
+    ) -> None:
+        body = json.dumps(
+            {"error": {"code": error_code, "message": message}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+            (b"connection", b"close"),
+            (b"cache-control", b"no-store"),
+        ]
+        writer.write(conn.send(h11.Response(status_code=status_code, headers=headers)))
+        writer.write(conn.send(h11.Data(data=body)))
+        writer.write(conn.send(h11.EndOfMessage()))
+        await writer.drain()
+
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        is_uds: bool,
+    ) -> None:
+        conn = h11.Connection(h11.SERVER)
+        try:
+            req_event: h11.Request | None = None
+            body_chunks: list[bytes] = []
+            body_size = 0
+            while True:
+                event = conn.next_event()
+                if event is h11.NEED_DATA:
+                    try:
+                        async with asyncio.timeout(30.0):
+                            data = await reader.read(65536)
+                    except TimeoutError:
+                        return
+                    if not data:
+                        return
+                    conn.receive_data(data)
+                    continue
+                if isinstance(event, h11.Request):
+                    req_event = event
+                elif isinstance(event, h11.Data):
+                    body_size += len(event.data)
+                    if body_size > MAX_REQUEST_BODY_BYTES:
+                        self._stats["requests_rejected"] += 1
+                        await self._send_json_error(
+                            conn, writer, 413, "request_too_large", "Request body exceeds broker limit"
+                        )
+                        return
+                    body_chunks.append(bytes(event.data))
+                elif isinstance(event, h11.EndOfMessage):
+                    break
+                elif isinstance(event, h11.ConnectionClosed):
+                    return
+
+            if req_event is None:
+                return
+
+            self._stats["requests_total"] += 1
+            method = req_event.method.decode("ascii", errors="replace").upper()
+            raw_target = req_event.target.decode("latin-1")
+            req_headers = [(bytes(k), bytes(v)) for k, v in req_event.headers]
+            host_header = _extract_host_header(req_headers)
+
+            # DNS rebinding guard on Loopback TCP connections.
+            if not is_uds and not _valid_loopback_host(host_header, self.port):
+                self._stats["requests_rejected"] += 1
+                await self.lease_store.record_audit(
+                    "rejected_scope_violation",
+                    detail={"reason": "invalid_host_header", "host": host_header[:128]},
+                )
+                await self._send_json_error(
+                    conn, writer, 403, "broker_host_rejected", "Disallowed Host header for loopback broker"
+                )
+                return
+
+            # Health probe endpoint (never returns secrets or lease tokens).
+            if method == "GET" and raw_target.split("?", 1)[0] == "/healthz":
+                payload = json.dumps(
+                    {"ok": True, "active_leases": self.lease_store.active_count()},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                writer.write(
+                    conn.send(
+                        h11.Response(
+                            status_code=200,
+                            headers=[
+                                (b"content-type", b"application/json"),
+                                (b"content-length", str(len(payload)).encode("ascii")),
+                                (b"connection", b"close"),
+                                (b"cache-control", b"no-store"),
+                            ],
+                        )
+                    )
+                )
+                writer.write(conn.send(h11.Data(data=payload)))
+                writer.write(conn.send(h11.EndOfMessage()))
+                await writer.drain()
+                return
+
+            route_lease_id, upstream_path = _parse_route_target(raw_target)
+            token = _extract_token(req_headers)
+            try:
+                lease = await self.lease_store.verify_request(
+                    token,
+                    path=upstream_path,
+                    route_lease_id=route_lease_id,
+                )
+            except LeaseVerificationError as exc:
+                self._stats["requests_rejected"] += 1
+                await self._send_json_error(conn, writer, exc.status_code, exc.error_code, exc.message)
+                return
+
+            try:
+                target_url = build_upstream_target(
+                    lease.upstream_base_url,
+                    upstream_path,
+                    allowed_host=lease.allowed_upstream_host,
+                    allow_loopback=self.allow_loopback_upstream,
+                )
+            except SSRFBlockedError as exc:
+                self._stats["requests_rejected"] += 1
+                self._stats["ssrf_blocked"] += 1
+                await self.lease_store.record_audit(
+                    "rejected_ssrf_blocked",
+                    lease_id=lease.lease_id,
+                    run_id=lease.run_id,
+                    provider_id=lease.provider_id,
+                    detail={"reason": exc.reason},
+                )
+                await self._send_json_error(conn, writer, 403, "broker_ssrf_blocked", exc.detail)
+                return
+
+            credential = await self.resolver.resolve(lease)
+            if credential is None:
+                self._stats["requests_rejected"] += 1
+                await self._send_json_error(
+                    conn,
+                    writer,
+                    503,
+                    "broker_credential_unavailable",
+                    "Host credential is unavailable for this lease",
+                )
+                return
+
+            cleaned_headers = strip_inbound_auth_headers(req_headers)
+            body = b"".join(body_chunks)
+            await self._proxy_with_retry(
+                conn=conn,
+                writer=writer,
+                lease=lease,
+                method=method,
+                target_url=target_url,
+                cleaned_headers=cleaned_headers,
+                body=body,
+                credential=credential,
+            )
+        except (ConnectionResetError, BrokenPipeError, h11.RemoteProtocolError):
+            pass
+        except Exception:
+            logger.debug("Credential broker connection handler error", exc_info=True)
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _proxy_with_retry(
+        self,
+        *,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        lease: BrokerLease,
+        method: str,
+        target_url: str,
+        cleaned_headers: list[tuple[bytes, bytes]],
+        body: bytes,
+        credential: UpstreamCredential,
+    ) -> None:
+        assert self._client is not None
+        active_cred = credential
+        retried = False
+
+        while True:
+            out_headers = inject_upstream_auth_headers(
+                cleaned_headers,
+                runtime_type=lease.runtime_type,
+                protocol=lease.protocol,
+                credential=active_cred,
+                upstream_base_url=lease.upstream_base_url,
+            )
+            try:
+                async with self._client.stream(
+                    method,
+                    target_url,
+                    headers=out_headers,
+                    content=body,
+                ) as upstream_resp:
+                    status = upstream_resp.status_code
+
+                    # Block any upstream 3xx redirect (prevents SSRF redirect chains).
+                    if 300 <= status < 400 and "location" in upstream_resp.headers:
+                        self._stats["requests_rejected"] += 1
+                        self._stats["ssrf_blocked"] += 1
+                        await self.lease_store.record_audit(
+                            "rejected_ssrf_blocked",
+                            lease_id=lease.lease_id,
+                            run_id=lease.run_id,
+                            provider_id=lease.provider_id,
+                            detail={"reason": "upstream_redirect_blocked", "status": status},
+                        )
+                        await self._send_json_error(
+                            conn,
+                            writer,
+                            403,
+                            "broker_ssrf_blocked",
+                            "Upstream HTTP redirects are blocked by the credential broker",
+                        )
+                        return
+
+                    # Pre-first-byte 401 OAuth refresh retry (once).
+                    if status == 401 and not retried and active_cred.auth_kind == "oauth":
+                        refreshed = await self.resolver.refresh_on_unauthorized(lease, active_cred)
+                        if refreshed is not None:
+                            retried = True
+                            active_cred = refreshed
+                            self._stats["oauth_refreshes"] += 1
+                            await self.lease_store.record_audit(
+                                "oauth_refreshed",
+                                lease_id=lease.lease_id,
+                                run_id=lease.run_id,
+                                provider_id=lease.provider_id,
+                                detail={"account_id": refreshed.account_id or ""},
+                            )
+                            continue
+
+                    # Pre-first-byte 429 multi-account pool rotation retry (once).
+                    if status == 429 and not retried:
+                        rotated = await self.resolver.rotate_on_rate_limit(lease, active_cred)
+                        if rotated is not None:
+                            retried = True
+                            active_cred = rotated
+                            self._stats["account_rotations"] += 1
+                            await self.lease_store.record_audit(
+                                "account_rotated",
+                                lease_id=lease.lease_id,
+                                run_id=lease.run_id,
+                                provider_id=lease.provider_id,
+                                detail={"account_id": rotated.account_id or ""},
+                            )
+                            continue
+
+                    # Stream response headers & raw body chunks with zero buffering.
+                    self._stats["requests_proxied"] += 1
+                    await self.lease_store.record_usage(lease)
+
+                    resp_headers: list[tuple[bytes, bytes]] = []
+                    has_content_type_sse = False
+                    for raw_k, raw_v in upstream_resp.headers.raw:
+                        lower_k = raw_k.decode("latin-1").lower()
+                        if lower_k in _RESP_HOP_HEADERS or lower_k == "content-length":
+                            continue
+                        if lower_k == "content-type" and b"text/event-stream" in raw_v.lower():
+                            has_content_type_sse = True
+                        resp_headers.append((raw_k, raw_v))
+                    resp_headers.append((b"transfer-encoding", b"chunked"))
+                    resp_headers.append((b"x-accel-buffering", b"no"))
+                    if has_content_type_sse:
+                        resp_headers.append((b"cache-control", b"no-cache"))
+                    resp_headers.append((b"connection", b"close"))
+
+                    writer.write(conn.send(h11.Response(status_code=status, headers=resp_headers)))
+                    await writer.drain()
+
+                    async for chunk in upstream_resp.aiter_raw(chunk_size=None):
+                        if not chunk:
+                            continue
+                        if writer.is_closing():
+                            return
+                        writer.write(conn.send(h11.Data(data=chunk)))
+                        await writer.drain()
+
+                    writer.write(conn.send(h11.EndOfMessage()))
+                    await writer.drain()
+                    return
+            except httpx.HTTPError as exc:
+                self._stats["requests_rejected"] += 1
+                await self._send_json_error(
+                    conn,
+                    writer,
+                    502,
+                    "broker_upstream_error",
+                    f"Upstream request failed: {type(exc).__name__}",
+                )
+                return

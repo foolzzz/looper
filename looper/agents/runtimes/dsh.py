@@ -1720,6 +1720,18 @@ def _launch_environment(launch: Launch) -> dict[str, str]:
         env.pop(KEY_ENV, None)
         env.pop("NODE_OPTIONS", None)
         env["NODE_OPTIONS"] = _tool_less_node_options()
+    from .. import credential_broker
+
+    broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type="dsh")
+    if broker_route is not None:
+        policy = validate_provider(launch.profile.provider, launch.model, launch.effort)
+        env.pop("NODE_OPTIONS", None)
+        return credential_broker.apply_broker_env(
+            env,
+            runtime_type="dsh",
+            route=broker_route,
+            protocol=policy.protocol.value,
+        )
     return env
 
 
