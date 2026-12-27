@@ -12,7 +12,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+import asyncio
+import logging
 
 from .leases import (
     BROKER_TOKEN_PREFIX,
@@ -89,6 +92,16 @@ _ACTIVE_BROKER_ROUTE: ContextVar[BrokerRoute | None] = ContextVar(
     default=None,
 )
 _GLOBAL_BROKER: HostCredentialBrokerServer | None = None
+_GLOBAL_BROKER_LOCK: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+logger = logging.getLogger(__name__)
+
+
+def _broker_lock() -> asyncio.Lock:
+    global _GLOBAL_BROKER_LOCK
+    loop = asyncio.get_running_loop()
+    if _GLOBAL_BROKER_LOCK is None or _GLOBAL_BROKER_LOCK[0] is not loop:
+        _GLOBAL_BROKER_LOCK = (loop, asyncio.Lock())
+    return _GLOBAL_BROKER_LOCK[1]
 
 
 def get_global_broker() -> HostCredentialBrokerServer | None:
@@ -100,6 +113,57 @@ def set_global_broker(server: HostCredentialBrokerServer | None) -> None:
     """Register or clear the active Host Credential Broker server instance."""
     global _GLOBAL_BROKER
     _GLOBAL_BROKER = server
+
+
+async def stop_global_broker() -> None:
+    """Stop and unregister the active in-process Host Credential Broker server."""
+    async with _broker_lock():
+        broker = _GLOBAL_BROKER
+        set_global_broker(None)
+        if broker is not None:
+            await broker.close()
+
+
+async def sync_global_broker(
+    runtime_root: str | Path,
+    *,
+    config: dict[str, Any] | None = None,
+) -> HostCredentialBrokerServer | None:
+    """Start, reconfigure, or stop the in-process Host Credential Broker from DB config."""
+    from ...db import credential_broker as db_broker
+
+    effective = config if config is not None else await db_broker.get_config()
+    enabled = bool(effective.get("enabled", False))
+    listen_mode = str(effective.get("listen_mode") or "both")
+
+    async with _broker_lock():
+        current = _GLOBAL_BROKER
+        if not enabled:
+            if current is not None:
+                set_global_broker(None)
+                await current.close()
+            return None
+
+        if current is not None and current.running and current.listen_mode == listen_mode:
+            return current
+
+        if current is not None:
+            set_global_broker(None)
+            await current.close()
+
+        server = HostCredentialBrokerServer(
+            runtime_root=runtime_root,
+            listen_mode=listen_mode,
+        )
+        await server.start()
+        set_global_broker(server)
+        logger.info(
+            "Host Credential Broker started (listen_mode=%s, loopback_url=%s, uds_path=%s)",
+            listen_mode,
+            server.loopback_url,
+            server.uds_path,
+        )
+        return server
 
 
 @contextmanager
@@ -239,7 +303,9 @@ __all__ = [
     "path_allowed_for_runtime",
     "resolve_route_for_launch",
     "set_global_broker",
+    "stop_global_broker",
     "strip_inbound_auth_headers",
+    "sync_global_broker",
     "use_broker_route",
     "validate_upstream_url",
 ]

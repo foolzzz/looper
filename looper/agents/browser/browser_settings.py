@@ -29,12 +29,15 @@ RETENTION_DAYS_KEY = "browser.retention_days"
 DEFAULT_RETENTION_DAYS = 7
 MAX_RETENTION_DAYS = 3650  # ten years, the same ceiling as schedule-run retention
 
-_FIELDS = ("enabled", "user_chrome", "desktop", "retention_days")
-_BOOL_FIELDS = ("enabled", "user_chrome", "desktop")
+_FIELDS = ("enabled", "user_chrome", "desktop", "embedded", "annotations", "desktop_background_v2", "retention_days")
+_BOOL_FIELDS = ("enabled", "user_chrome", "desktop", "embedded", "annotations", "desktop_background_v2")
 _KEY_FOR_FIELD = {
     "enabled": ENABLED_KEY,
     "user_chrome": USER_CHROME_KEY,
     "desktop": DESKTOP_KEY,
+    "embedded": EMBEDDED_KEY,
+    "annotations": ANNOTATIONS_ENABLED_KEY,
+    "desktop_background_v2": DESKTOP_BACKGROUND_V2_KEY,
     "retention_days": RETENTION_DAYS_KEY,
 }
 
@@ -164,6 +167,9 @@ def view() -> dict[str, Any]:
         "enabled": _enabled,
         "user_chrome": _user_chrome,
         "desktop": _desktop,
+        "embedded": _embedded,
+        "annotations": _annotations_enabled,
+        "desktop_background_v2": _desktop_background_v2,
         "retention_days": _retention_days,
     }
 
@@ -212,7 +218,7 @@ async def update(changes: Mapping[str, Any]) -> dict[str, Any]:
             )
     await db_settings.put_settings(rows)
 
-    global _user_chrome, _desktop, _retention_days
+    global _user_chrome, _desktop, _embedded, _annotations_enabled, _desktop_background_v2, _retention_days
     if "enabled" in changes:
         set_enabled(False if changes["enabled"] is None else changes["enabled"])
     if "user_chrome" in changes:
@@ -221,6 +227,18 @@ async def update(changes: Mapping[str, Any]) -> dict[str, Any]:
         )
     if "desktop" in changes:
         _desktop = False if changes["desktop"] is None else changes["desktop"]
+    if "embedded" in changes:
+        _embedded = False if changes["embedded"] is None else changes["embedded"]
+    if "annotations" in changes:
+        _annotations_enabled = (
+            False if changes["annotations"] is None else changes["annotations"]
+        )
+    if "desktop_background_v2" in changes:
+        _desktop_background_v2 = (
+            False
+            if changes["desktop_background_v2"] is None
+            else changes["desktop_background_v2"]
+        )
     if "retention_days" in changes:
         _retention_days = (
             DEFAULT_RETENTION_DAYS

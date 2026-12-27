@@ -1462,6 +1462,11 @@ async def _run_agent_system_watched(
         await stop_component(work_items_sweeper)
         await stop_component(automation_engine)
         await stop_component(gate_courier)
+        try:
+            from . import credential_broker as _credential_broker
+            await _credential_broker.stop_global_broker()
+        except Exception:
+            logger.warning("credential broker shutdown failed", exc_info=True)
         task_containers.install(None)
         await stop_component(container_steward)
         await stop_component(scheduler)
@@ -2368,6 +2373,12 @@ async def _run_agent_system_watched(
         automation_engine.start()
         check_starting()
         work_items_sweeper.start()
+        check_starting()
+        try:
+            from . import credential_broker as _credential_broker
+            await _credential_broker.sync_global_broker(runtime_root)
+        except Exception:
+            logger.warning("credential broker startup sync failed", exc_info=True)
         check_starting()
 
         scheme = "https" if (tls_config is not None and tls_config.ssl_context is not None) else "http"

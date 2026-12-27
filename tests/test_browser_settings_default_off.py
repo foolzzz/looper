@@ -33,6 +33,9 @@ DEFAULTS = {
     "enabled": False,
     "user_chrome": False,
     "desktop": False,
+    "embedded": False,
+    "annotations": False,
+    "desktop_background_v2": False,
     "retention_days": browser_settings.DEFAULT_RETENTION_DAYS,
 }
 
@@ -42,6 +45,9 @@ def _defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(browser_settings, "_enabled", False)
     monkeypatch.setattr(browser_settings, "_user_chrome", False)
     monkeypatch.setattr(browser_settings, "_desktop", False)
+    monkeypatch.setattr(browser_settings, "_embedded", False)
+    monkeypatch.setattr(browser_settings, "_annotations_enabled", False)
+    monkeypatch.setattr(browser_settings, "_desktop_background_v2", False)
     monkeypatch.setattr(
         browser_settings, "_retention_days", browser_settings.DEFAULT_RETENTION_DAYS
     )
@@ -194,6 +200,9 @@ def test_chat_settings_load_applies_the_stored_rows(
             "enabled": True,
             "user_chrome": False,
             "desktop": True,
+            "embedded": False,
+            "annotations": False,
+            "desktop_background_v2": False,
             "retention_days": 30,
         }
         stored[browser_settings.RETENTION_DAYS_KEY] = "not-a-number"
@@ -219,6 +228,9 @@ def test_update_persists_each_field_and_null_deletes_the_row(
             "enabled": True,
             "user_chrome": False,
             "desktop": False,
+            "embedded": False,
+            "annotations": False,
+            "desktop_background_v2": False,
             "retention_days": 30,
         }
         assert stored == {
@@ -238,6 +250,9 @@ def test_update_persists_each_field_and_null_deletes_the_row(
             "enabled": False,
             "user_chrome": True,
             "desktop": False,
+            "embedded": False,
+            "annotations": False,
+            "desktop_background_v2": False,
             "retention_days": 7,
         }
         assert browser_settings.ENABLED_KEY not in stored
@@ -391,6 +406,9 @@ def test_settings_round_trip_through_postgresql(
             "enabled": True,
             "user_chrome": False,
             "desktop": True,
+            "embedded": False,
+            "annotations": False,
+            "desktop_background_v2": False,
             "retention_days": 21,
         }
         await browser_settings.update({"enabled": None, "retention_days": None})
@@ -639,3 +657,46 @@ def test_openapi_document_is_switch_gated_by_browser_enabled(off: str) -> None:
     _apply_switches(None if off == "no row" else "false")
     assert _openapi_document() == off_document
     assert api_v1.find("POST", "/api/v1/browser/settings_get") is None
+
+
+def test_embedded_annotations_and_background_v2_update_and_load(
+    _stored: tuple[dict[str, str], list[dict[str, str | None]]],
+) -> None:
+    stored, _writes = _stored
+
+    async def check() -> None:
+        view = await browser_settings.update(
+            {
+                "enabled": True,
+                "embedded": True,
+                "annotations": True,
+                "desktop_background_v2": True,
+            }
+        )
+        assert view["embedded"] is True
+        assert view["annotations"] is True
+        assert view["desktop_background_v2"] is True
+        assert stored[browser_settings.EMBEDDED_KEY] == "true"
+        assert stored[browser_settings.ANNOTATIONS_ENABLED_KEY] == "true"
+        assert stored[browser_settings.DESKTOP_BACKGROUND_V2_KEY] == "true"
+
+        browser_settings.apply_stored({})
+        assert browser_settings.embedded_enabled() is False
+        assert browser_settings.annotations_enabled() is False
+        assert browser_settings.desktop_background_v2_enabled() is False
+
+        await chat_settings.load()
+        assert browser_settings.embedded_enabled() is True
+        assert browser_settings.annotations_enabled() is True
+        assert browser_settings.desktop_background_v2_enabled() is True
+
+        await browser_settings.update(
+            {"embedded": None, "annotations": None, "desktop_background_v2": None}
+        )
+        assert browser_settings.EMBEDDED_KEY not in stored
+        assert browser_settings.ANNOTATIONS_ENABLED_KEY not in stored
+        assert browser_settings.DESKTOP_BACKGROUND_V2_KEY not in stored
+
+    import asyncio
+
+    asyncio.run(check())
