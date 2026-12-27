@@ -23,7 +23,11 @@ REFUSE = [
     ("serve", None, []), ("doctor", None, []), ("config", "init-ops", []),
     ("auth", "set-password", []), ("auth", "clear-password", []), ("auth", "sign-out-everywhere", []), ("auth", "show-password", []),
     *(("service", sub, []) for sub in ("install", "probe", "restart", "upgrade", "status", "uninstall")),
-    *(("desktop-service", sub, []) for sub in ("serve", "status", "stop", "print-launchd-plist")),
+    *(
+        (cmd, sub, [])
+        for cmd in ("desktop", "desktop-service")
+        for sub in ("serve", "status", "stop", "print-launchd-plist", "doctor", "install-agent", "uninstall-agent", "restart")
+    ),
     ("relay", "serve", []),
     ("relay", "token-create", ["--slug", "alice-mac"]),
     ("relay", "list", []),
@@ -135,8 +139,12 @@ def test_scope_refusals(monkeypatch, capsys, dispatches, command, sub, extra, al
     elif command == "version":
         assert output.out.startswith("looper ")
     else:
-        target = {"set-password": "auth-set", "clear-password": "auth-clear",
-                  "sign-out-everywhere": "auth-sign-out", "show-password": "auth-show"}[sub] if command == "auth" else command
+        target = (
+            {"set-password": "auth-set", "clear-password": "auth-clear",
+             "sign-out-everywhere": "auth-sign-out", "show-password": "auth-show"}[sub]
+            if command == "auth"
+            else ("desktop-service" if command == "desktop" else command)
+        )
         dispatches[target].assert_called_once()
         assert sum(mock.call_count for mock in dispatches.values()) == 1
 
