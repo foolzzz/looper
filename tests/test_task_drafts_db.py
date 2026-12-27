@@ -527,7 +527,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr",
         # M3 Track A intelligence-loop observability, unpriced_runs diagnosis, and eval flywheel export; operator-only.
         "metrics.intelligence_loop", "metrics.unpriced_runs_diagnose",
-        "eval_flywheel.export_task_case", "eval_flywheel.list_exports"}
+        "eval_flywheel.export_task_case", "eval_flywheel.list_exports",
+        # Inline Visuals & Chat-as-Config first-turn Onboarding (default-off); operator-only, no Manager tool.
+        "onboarding.settings_get", "onboarding.settings_update", "onboarding.state_get",
+        "onboarding.quick_create_bot", "onboarding.generate_soul_draft", "onboarding.apply_soul_draft",
+        "onboarding.dismiss_soul_draft", "onboarding.dismiss_setup_card"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

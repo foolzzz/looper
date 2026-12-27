@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { createPortal } from "react-dom";
 import { GitFork } from "lucide-react";
 import { Markdown, type MarkdownArtifactRef } from "@/components/markdown";
+import { InlineVisualCard } from "@/components/inline-visual-card";
 import { VirtualizedFeedList } from "@/components/virtualized-feed";
 import {
   WorkDelegationCapsules,
@@ -266,6 +267,7 @@ export interface WorkMessageRowProps {
   onFork?: (message: WorkPaneMessage) => void;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   messageArtifacts?: ArtifactVersion[];
+  inlineVisualsEnabled?: boolean;
 }
 
 export const WorkMessageRow = memo(
@@ -274,6 +276,7 @@ export const WorkMessageRow = memo(
     onFork,
     onOpenArtifact,
     messageArtifacts,
+    inlineVisualsEnabled = false,
   }: WorkMessageRowProps) {
     const known = message.role === "user" || message.role === "assistant";
     const showFork = Boolean(onFork && known && !message.streaming);
@@ -303,9 +306,24 @@ export const WorkMessageRow = memo(
           {message.role === "assistant" ? (
             <>
               {assistantBody && (
-                <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
+                <Markdown
+                  onOpenArtifact={onOpenArtifact}
+                  messageArtifacts={messageArtifacts}
+                  inlineVisualsEnabled={inlineVisualsEnabled}
+                >
                   {assistantBody}
                 </Markdown>
+              )}
+              {inlineVisualsEnabled && message.inlineVisuals && message.inlineVisuals.length > 0 && (
+                <div className="space-y-2">
+                  {message.inlineVisuals.map((visual) => (
+                    <InlineVisualCard
+                      key={visual.visualId}
+                      spec={visual}
+                      onOpenArtifact={onOpenArtifact}
+                    />
+                  ))}
+                </div>
               )}
               <WorkDelegationCapsules capsules={assistantCapsules} />
               <WorkRouteCapsules blocks={routeBlocks} />
@@ -345,7 +363,9 @@ export const WorkMessageRow = memo(
     && prev.message.steerState === next.message.steerState
     && prev.onFork === next.onFork
     && prev.onOpenArtifact === next.onOpenArtifact
-    && prev.messageArtifacts === next.messageArtifacts,
+    && prev.messageArtifacts === next.messageArtifacts
+    && prev.inlineVisualsEnabled === next.inlineVisualsEnabled
+    && prev.message.inlineVisuals === next.message.inlineVisuals,
 );
 
 /** Work's single time-ordered stream. It shares the page's detail and owns only activity reads. */
@@ -353,7 +373,7 @@ export function WorkSinceAway() {
   return <p role="separator" className="my-3 border-t border-border pt-2 text-center text-xs text-muted-foreground">你离开之后</p>;
 }
 
-export function WorkActivityFeed({ identity, messages, task, onGateChanged, liveWorkers, records = [], dividerBefore, onOpenArtifact, artifactsByMessage, scrollElement = null }: {
+export function WorkActivityFeed({ identity, messages, task, onGateChanged, liveWorkers, records = [], dividerBefore, onOpenArtifact, artifactsByMessage, inlineVisualsEnabled = false, scrollElement = null }: {
   identity: WorkIdentity;
   messages: WorkPaneMessage[];
   task?: TaskDetail;
@@ -363,6 +383,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, live
   dividerBefore?: string | null;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   artifactsByMessage?: Map<string, ArtifactVersion[]>;
+  inlineVisualsEnabled?: boolean;
   scrollElement?: HTMLDivElement | null;
 }) {
   const store = useWorkConversationStore();
@@ -532,6 +553,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, live
           message={row.message}
           onOpenArtifact={onOpenArtifact}
           messageArtifacts={artifactsByMessage?.get(row.message.id)}
+          inlineVisualsEnabled={inlineVisualsEnabled}
         />
       ) : row.source === "task-event" ? criticalTaskEvent ? (
           <div
