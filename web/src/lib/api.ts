@@ -6774,7 +6774,7 @@ export async function runExecutionHostDoctor(params: {
     "/api/v1/execution_hosts/doctor",
     params,
   );
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  if ("impact" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
 
