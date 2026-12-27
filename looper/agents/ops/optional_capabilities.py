@@ -68,19 +68,19 @@ async def browser_settings_update(changes: Mapping[str, Any]) -> dict[str, Any]:
 def all_browser_tool_names() -> frozenset[str]:
     from ..browser import tools as browser_tools
 
-    return browser_tools.ALL_TOOL_NAMES
+    return browser_tools.ALL_KNOWN_TOOL_NAMES
 
 
 def is_browser_tool(name: str) -> bool:
     from ..browser import tools as browser_tools
 
-    return name in browser_tools.ALL_TOOL_NAMES
+    return name in browser_tools.ALL_KNOWN_TOOL_NAMES
 
 
 def is_browser_write_tool(name: str) -> bool:
     from ..browser import tools as browser_tools
 
-    return name in browser_tools.WRITE_TOOL_NAMES
+    return name in (browser_tools.WRITE_TOOL_NAMES | browser_tools.EMBEDDED_WRITE_TOOL_NAMES)
 
 
 def all_desktop_tool_names() -> frozenset[str]:
@@ -397,7 +397,7 @@ async def run_task_browser_tool(
     allowed_tools = browser_tools.tools_for_role("reviewer" if effective_read_only else role)
     tool = next((item for item in allowed_tools if item.name == name), None)
     if tool is None:
-        if name in browser_tools.ALL_TOOL_NAMES:
+        if name in browser_tools.ALL_KNOWN_TOOL_NAMES:
             raise OpError(
                 ErrorCode.FORBIDDEN,
                 f"{name} is a write browser tool and is not available to {role} (read-only browser access).",
