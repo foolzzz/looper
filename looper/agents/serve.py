@@ -805,6 +805,7 @@ async def note_proven_exit(left: LeftRunning, streams_paused_seconds: float) -> 
 # How long a shutdown may take before the server exits without finishing it: under the configured 30 s service budget
 # between SIGTERM and SIGKILL. The next start ends what it leaves (the agents' processes, their runs' records).
 SHUTDOWN_DEADLINE_SEC = 15.0
+DB_UNAVAILABLE_HARD_STOP_SEC = 60.0
 
 
 class ShutdownMode(StrEnum):
@@ -950,6 +951,27 @@ class Fence:
 
     def _lost_proven(self) -> bool:
         return self._lost and self.lease is not None and self.lease.loss_kind is not LossKind.UNCONFIRMED
+
+    def enforce_db_unavailable_hard_stop(
+        self,
+        unavailable_seconds: float,
+        *,
+        reason: str = "database unavailable past hard-stop threshold",
+        threshold_seconds: float = DB_UNAVAILABLE_HARD_STOP_SEC,
+    ) -> bool:
+        """Fence and initiate bounded exit-75 shutdown when DB unavailability exceeds the hard-stop bound."""
+        if self._lost or self._restarting:
+            return False
+        if unavailable_seconds < threshold_seconds:
+            return False
+        logger.error(
+            "database unavailable for %.1fs (threshold %.1fs): triggering bounded hard stop (exit %d)",
+            unavailable_seconds,
+            threshold_seconds,
+            EXIT_LOCK_LOST,
+        )
+        self.lost(reason)
+        return True
 
     def exit(self, code: int) -> None:
         # Loss wins even when a normal shutdown's deadline or second signal fires first.
@@ -1899,6 +1921,25 @@ async def _run_agent_system_watched(
                 worker_pool._finished_before_start = (
                     getattr(worker_pool, "_finished_before_start", 0) + scan.finished_before_start
                 )
+            from . import step_receipts
+            step_receipts.set_replay_observer(worker_pool.record_replayed_receipt)
+            if ownership is not None:
+                ownership.callback(step_receipts.set_replay_observer, None)
+            try:
+                pending_receipts = await step_receipts.list_pending_for_startup(
+                    task_ids=list(left_running.resumable) if left_running.resumable else None,
+                    pool=pool,
+                )
+                if pending_receipts:
+                    logger.info(
+                        "found %d persisted step result receipt(s) awaiting transactional replay at startup",
+                        len(pending_receipts),
+                    )
+                purged = await step_receipts.purge_expired(pool=pool)
+                if purged:
+                    logger.info("purged %d expired applied step result receipt(s)", purged)
+            except Exception:
+                logger.warning("step result receipt startup check failed", exc_info=True)
             if lease is not None:
                 task_router.adopter = worker_pool.adopt
             fence.worker_pool = worker_pool

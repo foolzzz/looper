@@ -26,18 +26,21 @@ logger = logging.getLogger(__name__)
 _QUARANTINE_KEEP = 20
 _QUARANTINE_FILE_BYTES = 64 * 1024
 HANDOFF = "handoff.json"
+HANDOFF_FORMAT = 2
 
 
 def write_handoff(runtime_root: Path, *, epoch: int, detached: Sequence[str], finishing: Sequence[str],
-                  other: Mapping[str, Sequence[str]]) -> None:
+                  other: Mapping[str, Sequence[str]],
+                  persisted_receipts: Sequence[str] = ()) -> None:
     """Persist the actual detach outcomes of a planned shutdown so upgrade accounting reconciles cleanly."""
     runs = runtime_root / RUNS_DIR
     runs.mkdir(parents=True, exist_ok=True)
     payload = {
-        "format": 1,
+        "format": HANDOFF_FORMAT,
         "epoch": epoch,
         "detached": list(detached),
         "finishing": list(finishing),
+        "persisted_receipts": list(dict.fromkeys(str(rid) for rid in persisted_receipts if rid)),
         "other": {str(k): list(v) for k, v in other.items() if v},
     }
     try:
@@ -47,11 +50,15 @@ def write_handoff(runtime_root: Path, *, epoch: int, detached: Sequence[str], fi
 
 
 def read_handoff(runtime_root: Path) -> dict[str, Any] | None:
-    """Read the last planned shutdown's detach summary, or None when absent/invalid."""
+    """Read the last planned shutdown's detach summary (v1 or v2), or None when absent/invalid."""
     data = read_json(runtime_root / RUNS_DIR / HANDOFF)
-    if not isinstance(data, dict) or data.get("format") != 1:
+    if not isinstance(data, dict) or data.get("format") not in (1, HANDOFF_FORMAT):
         return None
     if not isinstance(data.get("detached"), list) or not isinstance(data.get("finishing"), list):
+        return None
+    if data.get("format") == 1:
+        data = {**data, "persisted_receipts": []}
+    elif not isinstance(data.get("persisted_receipts"), list):
         return None
     return data
 

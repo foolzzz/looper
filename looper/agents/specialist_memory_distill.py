@@ -242,6 +242,12 @@ class DistillJobOutcome:
     failure: str | None = None
     reason: str = ""
     record_id: int | None = None
+    retired: bool = False
+
+
+# Automatic background distillation into legacy ``specialist_memories`` is retired in M4 Track A;
+# operational memory now lives in the 4-tier ``bot_memories`` store (migration 2830).
+LEGACY_SPECIALIST_MEMORY_WRITE_RETIRED = True
 
 
 # ---------------------------------------------------------------------------
@@ -1204,6 +1210,7 @@ class SpecialistMemoryDistillService:
         max_queue_size: int = DEFAULT_QUEUE_MAXSIZE,
         claude_bin: str = "claude",
         backend: model_call.Backend | None = None,
+        allow_legacy_write: bool = False,
     ) -> None:
         self._runtime_root = runtime_root
         self._pool = pool
@@ -1211,6 +1218,7 @@ class SpecialistMemoryDistillService:
         self._commit_fn = commit_fn or commit_distilled_memory
         self._claude_bin = claude_bin
         self._backend = backend
+        self._allow_legacy_write = bool(allow_legacy_write)
         self._queue: asyncio.Queue[DistillJob] = asyncio.Queue(maxsize=max(1, max_queue_size))
         self._pending_dispatches: set[str] = set()
         self._seen_dispatches: set[str] = set()
@@ -1257,7 +1265,13 @@ class SpecialistMemoryDistillService:
             self._seen_dispatches.discard(oldest)
 
     def enqueue(self, job: DistillJob) -> bool:
-        """Enqueue a distillation job without blocking. Deduplicates by ``dispatch_id``."""
+        """Enqueue a distillation job without blocking. Deduplicates by ``dispatch_id``.
+
+        Retired by default (M4 Track A): returns False without enqueuing legacy
+        ``specialist_memories`` writes unless ``allow_legacy_write=True``.
+        """
+        if not self._allow_legacy_write:
+            return False
         if self._stopping or job.mode == "off":
             return False
         dedupe_id = job.dedupe_id
@@ -1296,6 +1310,8 @@ class SpecialistMemoryDistillService:
 
     async def process_job(self, job: DistillJob) -> DistillJobOutcome:
         """Execute one distillation job end-to-end: model -> path verify -> guard -> CAS commit."""
+        if not self._allow_legacy_write:
+            return DistillJobOutcome(status="skipped", reason="retired_to_bot_memory", retired=True)
         if job.mode == "off":
             return DistillJobOutcome(status="skipped", reason="mode_off")
 

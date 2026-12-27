@@ -3710,21 +3710,73 @@ class PlannerAgent:
 
             result = worker_result(result, step.result, step.retries + 1)
         step.result = _preserve_step_metadata(step.result, result)
-        if blocked := result.get("prompt_blocked"):
-            step.status = "failed"
-            await self._save(plan, step)
-            raise TurnBlocked(**blocked)
         missed = result.get("missed_input")
         if isinstance(missed, list):
             step.missed_messages.extend(text for text in missed if isinstance(text, str))
-        await self._capture_project_learnings(plan, step, result.get("learnings"), "Worker")
+        blocked = result.get("prompt_blocked")
         succeeded = result.get("status") == "completed"
         summary = str(result.get("summary") or result.get("error") or result.get("status") or "")
-        await self._activity(
-            "text" if succeeded else "error",
-            summary[:200] if succeeded else _clip_ends(summary, 200),
-            worker=step.worker_id,
-        category=db_activity.ActivityCategory.PROGRESS)
+        activity_kind = "text" if succeeded else "error"
+        activity_summary = summary[:200] if succeeded else _clip_ends(summary, 200)
+        receipt_id = result.get("receipt_id") if isinstance(result.get("receipt_id"), str) else None
+        applied_via_receipt = False
+        if receipt_id:
+            from .. import step_receipts
+            from ...db.connection import PoolNotInitializedError
+            from ...db.step_result_receipts import ApplyOutcome
+
+            if await step_receipts.is_enabled():
+                prev_status = step.status
+                step.status = "failed" if blocked else "deciding"
+
+                async def _apply_work_tx(conn, _receipt):
+                    await db_plans.write(conn, self._task_id, steps=[_step_row(step)])
+                    await db_activity.insert_activity(
+                        task_id=self._task_id,
+                        worker=step.worker_id or self.agent_id,
+                        kind=activity_kind,
+                        category=db_activity.ActivityCategory.PROGRESS,
+                        summary=activity_summary,
+                        pool=conn,
+                    )
+
+                try:
+                    outcome, _ = await step_receipts.apply_receipt_atomically(
+                        receipt_id,
+                        epoch=0,
+                        apply_fn=_apply_work_tx,
+                    )
+                except PoolNotInitializedError:
+                    step.status = prev_status
+                except Exception:
+                    step.status = prev_status
+                    raise
+                else:
+                    if outcome in (ApplyOutcome.ALREADY_APPLIED, ApplyOutcome.REJECTED):
+                        step.status = prev_status
+                        logger.info(
+                            "planner %s skipped %s work receipt %s for step %s",
+                            self.agent_id, outcome.value, receipt_id, step.step_id,
+                        )
+                        return
+                    if outcome is ApplyOutcome.APPLIED:
+                        applied_via_receipt = True
+                    else:
+                        step.status = prev_status
+
+        if blocked:
+            if not applied_via_receipt:
+                step.status = "failed"
+                await self._save(plan, step)
+            raise TurnBlocked(**blocked)
+        await self._capture_project_learnings(plan, step, result.get("learnings"), "Worker")
+        if not applied_via_receipt:
+            await self._activity(
+                activity_kind,
+                activity_summary,
+                worker=step.worker_id,
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
         context = DecisionContext(
             step=step.label, result=ResultKind.WORK, succeeded=succeeded,
             review_required=self._needs_review(step), retries=step.retries,
@@ -4038,11 +4090,55 @@ class PlannerAgent:
         step.result = {**(step.result or {}), "verify_passed": passed, "verify_findings": findings,
                        "verify_summary": summary,
                        "verify_learnings": journal.reported_learnings(result.get("learnings"))}
-        await self._activity(
-            "text" if passed else "error",
-            f"Verify {'passed' if passed else 'failed'}: {summary[:150] if passed else _clip_ends(summary, 200)}",
-            worker=step.reviewer_id,
-        category=db_activity.ActivityCategory.PROGRESS)
+        verify_activity_kind = "text" if passed else "error"
+        verify_activity_summary = (
+            f"Verify {'passed' if passed else 'failed'}: "
+            f"{summary[:150] if passed else _clip_ends(summary, 200)}"
+        )
+        receipt_id = result.get("receipt_id") if isinstance(result.get("receipt_id"), str) else None
+        applied_via_receipt = False
+        if receipt_id:
+            from .. import step_receipts
+            from ...db.connection import PoolNotInitializedError
+            from ...db.step_result_receipts import ApplyOutcome
+
+            if await step_receipts.is_enabled():
+                async def _apply_verify_tx(conn, _receipt):
+                    await db_plans.write(conn, self._task_id, steps=[_step_row(step)])
+                    await db_activity.insert_activity(
+                        task_id=self._task_id,
+                        worker=step.reviewer_id or self.agent_id,
+                        kind=verify_activity_kind,
+                        category=db_activity.ActivityCategory.PROGRESS,
+                        summary=verify_activity_summary,
+                        pool=conn,
+                    )
+
+                try:
+                    outcome, _ = await step_receipts.apply_receipt_atomically(
+                        receipt_id,
+                        epoch=0,
+                        apply_fn=_apply_verify_tx,
+                    )
+                except PoolNotInitializedError:
+                    pass
+                else:
+                    if outcome in (ApplyOutcome.ALREADY_APPLIED, ApplyOutcome.REJECTED):
+                        logger.info(
+                            "planner %s skipped %s verify receipt %s for step %s",
+                            self.agent_id, outcome.value, receipt_id, step.step_id,
+                        )
+                        return
+                    if outcome is ApplyOutcome.APPLIED:
+                        applied_via_receipt = True
+
+        if not applied_via_receipt:
+            await self._activity(
+                verify_activity_kind,
+                verify_activity_summary,
+                worker=step.reviewer_id,
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
         if passed and step.review_roles:
             # The built-in Reviewer passed it: its review roles review it too, in order, before any decision.
             step.review_stage, step.review_position = ReviewStage.ROLE, 0
@@ -5492,13 +5588,49 @@ class PlannerAgent:
                        if (step.worker_id if status == "dispatched" else
                            step.reviewer_id if status == "completed" else None) == ended_run_id]
         repeat = []
+        replayed_receipts: list[tuple[PlanStep, MessageEnvelope, bool]] = []
         adopted = 0
+        from .. import step_receipts
+        from ...db.connection import PoolNotInitializedError
+
+        receipts_enabled = await step_receipts.is_enabled()
         for step, status in cut_off:
             if step.status != status:
                 continue
             run_id = step.worker_id if status == "dispatched" else step.reviewer_id if status == "completed" else None
             if run_id in self._adopted_runs:
                 continue  # expiry of another run can resume this Planner again
+            if receipts_enabled and run_id:
+                is_verify_step = status == "completed" or bool(step.reviews)
+                result_kind = "verify_result" if is_verify_step else "work_result"
+                try:
+                    receipt = await step_receipts.get_receipt_by_run(run_id, result_kind)
+                except PoolNotInitializedError:
+                    receipt = None
+                except Exception:
+                    logger.warning(
+                        "planner %s could not query step receipt for run=%s", self.agent_id, run_id, exc_info=True
+                    )
+                    receipt = None
+                if receipt is not None:
+                    if receipt.apply_state == "persisted":
+                        replay_payload = {
+                            "task_id": step.step_id,
+                            "plan_id": plan.plan_id,
+                            **receipt.payload_json,
+                            "receipt_id": receipt.receipt_id,
+                        }
+                        replay_envelope = MessageEnvelope.create(
+                            source=worker_address(run_id),
+                            target=self.agent_address,
+                            message_type=MessageType.VERIFY_RESULT if is_verify_step else MessageType.WORK_RESULT,
+                            payload=replay_payload,
+                            correlation_id=plan.correlation_id,
+                        )
+                        replayed_receipts.append((step, replay_envelope, is_verify_step))
+                        continue
+                    if receipt.apply_state == "applied" and step.status != status:
+                        continue
             if self._adopter is not None and run_id:
                 role = AgentType.WORKER if status == "dispatched" and not step.reviews else AgentType.REVIEWER
                 result = await self._adopter(run_id, RunHold(self._task_id, step.step_id, role))
@@ -5552,6 +5684,16 @@ class PlannerAgent:
                 await self._decide(plan, step, context,
                     self._review_report(step, result) if review else self._work_report(step, result),
                     record_verification=False)
+            for step, replay_envelope, is_verify_step in replayed_receipts:
+                if plan.status not in _LIVE:
+                    return
+                if plan.step(step.step_id) is not step or step.status in ("verified", "skipped", "failed"):
+                    continue
+                if is_verify_step:
+                    await self._handle_verify_result(replay_envelope)
+                else:
+                    await self._handle_work_result(replay_envelope)
+                step_receipts.notify_receipt_replayed(1)
             for step, status in repeat:
                 if plan.status not in _LIVE:
                     return

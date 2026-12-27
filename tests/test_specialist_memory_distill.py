@@ -807,6 +807,7 @@ def test_distill_service_queue_dedup_path_verify_guard_and_shutdown(tmp_path: Pa
             pool=pool,
             distill_fn=fake_distill,
             max_queue_size=4,
+            allow_legacy_write=True,
         )
         await svc.start()
         assert svc.is_running() is True
@@ -890,7 +891,9 @@ def test_distill_service_bounded_queue_drops_when_full_and_cancels_cleanly() -> 
                 value=DistillReply(sections=normalize_sections({}), diff_summary="done"),
             )
 
-        svc = SpecialistMemoryDistillService(distill_fn=blocking_distill, max_queue_size=1)
+        svc = SpecialistMemoryDistillService(
+            distill_fn=blocking_distill, max_queue_size=1, allow_legacy_write=True,
+        )
         await svc.start()
 
         j1 = DistillJob("spec-1", "draft", 0, DistillInput("spec-1", {}, source_dispatch_id="d1"))
