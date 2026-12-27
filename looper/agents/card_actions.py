@@ -53,13 +53,18 @@ ANSWER_SECONDS = 2.5
 # from when the channel got it; past it the press is refused and nothing is claimed, however the checks end.
 AUTHORIZE_SECONDS = 1.5
 GATE_CARD_TTL = timedelta(days=7)
+WORK_ITEM_CARD_TTL = timedelta(days=7)
 # At most this many open questions, and options each, get buttons; the rest are answered by replying.
 GATE_ITEMS, GATE_OPTIONS = 3, 5
 OPTION_LABEL_CHARS = 30
 
 HANDLED = "已处理"
 STALE = "已失效，请看最新的消息"
-NOT_ALLOWED = {"confirmation": "只有发起人能确认", "gate": "只有发起人能回答"}
+NOT_ALLOWED = {
+    "confirmation": "只有发起人能确认",
+    "gate": "只有发起人能回答",
+    "work_item_needs_you": "只有发起人能回答",
+}
 ELSEWHERE = "这张卡片只能在发出它的会话里操作"
 TURNED_OFF = "按钮已关闭，请打字回复"
 RECEIVED = "已收到，正在处理"
@@ -474,6 +479,279 @@ async def press_gate(row: dict[str, Any], event: Press, choice: str, *, bus: Any
     line = receipt(await task_name(task_id), label, end=end, kept=posted["delivered"] == "kept")
     chosen = "" if end else f"你选了：{data['option']}。"
     return Answer(line, "success", card=card.settled(f"✅ {chosen}{line}"))
+
+
+# --- Work Items (Needs You) ---
+
+
+def _work_item_digest(item: Mapping[str, Any]) -> str:
+    """Bind a Work Item Needs You card to its version, title, and structured asks."""
+    return digest([
+        int(item.get("version") or 1),
+        str(item.get("title") or ""),
+        [
+            [
+                ask.get("id"),
+                ask.get("question"),
+                [
+                    [opt.get("key"), opt.get("label")]
+                    for opt in (ask.get("options") or [])
+                    if isinstance(opt, Mapping)
+                ],
+                ask.get("recommended_index"),
+            ]
+            for ask in (item.get("asks") or [])
+            if isinstance(ask, Mapping)
+        ],
+    ])
+
+
+def _render_work_item_card_text(item: Mapping[str, Any], asks: Sequence[Mapping[str, Any]]) -> str:
+    """Render human-readable card markdown for a Needs You Work Item (no internal IDs/SHAs)."""
+    lines: list[str] = [f"**{str(item.get('title') or '').strip()}**"]
+    summary = str(item.get("summary") or "").strip()
+    if summary:
+        lines.append(summary)
+    for idx, ask in enumerate(asks[:GATE_ITEMS], 1):
+        question = str(ask.get("question") or "").strip()
+        if not question:
+            continue
+        prefix = f"{idx}. " if len(asks) > 1 else ""
+        lines.append(f"{prefix}{question}")
+        rec_idx = ask.get("recommended_index")
+        for opt_idx, opt in enumerate((ask.get("options") or [])[:GATE_OPTIONS]):
+            if not isinstance(opt, Mapping):
+                continue
+            opt_label = str(opt.get("label") or opt.get("key") or "").strip()
+            opt_desc = str(opt.get("description") or "").strip()
+            rec_tag = "（推荐）" if isinstance(rec_idx, int) and rec_idx == opt_idx else ""
+            if opt_desc:
+                lines.append(f"  - {opt_label}{rec_tag}：{opt_desc}")
+            else:
+                lines.append(f"  - {opt_label}{rec_tag}")
+    return "\n".join(lines)
+
+
+async def work_item_needs_you_card(
+    item: Mapping[str, Any],
+    channel_id: str,
+    target_id: str,
+    *,
+    mention: str | None = None,
+    group: bool = False,
+    text: str | None = None,
+    pool: Any = None,
+) -> Card | None:
+    """Build and persist an interactive Needs You card for a Work Item.
+
+    Returns ``None`` when card buttons are disabled (default-off guard), the channel does not
+    support buttons, the item is not in ``needs_you`` status, or no structured options exist.
+    Button values carry only ``<token>:<ask_id>:<option_key>``.
+    """
+    if item.get("status") != "needs_you" or not has_buttons(channel_id) or not await enabled(db=pool):
+        return None
+    asks = [ask for ask in (item.get("asks") or []) if isinstance(ask, Mapping)]
+    if not asks:
+        return None
+
+    token = new_token()
+    choices: dict[str, dict[str, str]] = {}
+    buttons: list[Button] = []
+    shown_asks = asks[:GATE_ITEMS]
+    multi_ask = len(shown_asks) > 1
+
+    for ask_idx, ask in enumerate(shown_asks, 1):
+        ask_id = str(ask.get("id") or "").strip()
+        if not ask_id:
+            continue
+        rec_idx = ask.get("recommended_index")
+        raw_options = [opt for opt in (ask.get("options") or []) if isinstance(opt, Mapping)]
+        for opt_idx, opt in enumerate(raw_options[:GATE_OPTIONS]):
+            opt_key = str(opt.get("key") or "").strip()
+            if not opt_key:
+                continue
+            raw_label = str(opt.get("label") or opt_key).strip()
+            is_recommended = isinstance(rec_idx, int) and rec_idx == opt_idx
+            suffix = "（推荐）" if is_recommended else ""
+            max_base = max(4, OPTION_LABEL_CHARS - len(suffix) - (3 if multi_ask else 0))
+            base = _clip(raw_label, max_base)
+            label = f"{ask_idx}. {base}{suffix}" if multi_ask else f"{base}{suffix}"
+            choice = f"{ask_id}:{opt_key}"
+            style = "primary" if is_recommended else "default"
+            buttons.append(Button(label, value(token, choice), style))
+            choices[choice] = {
+                "ask_id": ask_id,
+                "option_key": opt_key,
+                "option_label": raw_label,
+            }
+
+    if not buttons:
+        return None
+
+    card_text = text if text is not None else _render_work_item_card_text(item, shown_asks)
+    card = Card(card_text, tuple(buttons), mention if group else None)
+    is_group = group or target_id.startswith("-")
+    allowed = [mention] if mention else ([] if is_group else [target_id])
+    item_id = str(item["item_id"])
+    expected_version = int(item.get("version") or 1)
+    await db_cards.create(
+        token=token,
+        kind="work_item_needs_you",
+        subject=item_id,
+        digest=_work_item_digest(item),
+        payload={
+            "item_id": item_id,
+            "expected_version": expected_version,
+            "choices": choices,
+            "group": is_group,
+            "card": card.to_dict(),
+        },
+        manager_id=item.get("manager_id"),
+        channel_id=channel_id,
+        chat=target_id,
+        allowed=allowed,
+        ttl=WORK_ITEM_CARD_TTL,
+        pool=pool,
+    )
+    return card
+
+
+def _build_card_answers(
+    asks: Sequence[Mapping[str, Any]],
+    selected_ask_id: str,
+    selected_option_key: str,
+) -> list[dict[str, Any]] | None:
+    """Build a complete ``answers[]`` list from a single button press.
+
+    For single-ask items this submits the clicked option directly. For multi-ask items,
+    any other ask defaults to its recommended (or first) option; returns ``None`` if another
+    ask has no selectable options and therefore requires typed/web input.
+    """
+    answers: list[dict[str, Any]] = []
+    for ask in asks:
+        if not isinstance(ask, Mapping):
+            continue
+        ask_id = str(ask.get("id") or "").strip()
+        if not ask_id:
+            continue
+        if ask_id == selected_ask_id:
+            answers.append({"ask_id": ask_id, "selected": [selected_option_key]})
+            continue
+        opts = [opt for opt in (ask.get("options") or []) if isinstance(opt, Mapping) and opt.get("key")]
+        if not opts:
+            return None
+        rec_idx = ask.get("recommended_index")
+        chosen_opt = opts[rec_idx] if isinstance(rec_idx, int) and 0 <= rec_idx < len(opts) else opts[0]
+        answers.append({"ask_id": ask_id, "selected": [str(chosen_opt["key"])]})
+    return answers or None
+
+
+async def press_work_item_needs_you(
+    row: dict[str, Any],
+    event: Press,
+    choice: str,
+    *,
+    broadcaster: Any = None,
+    live_workers: Any = None,
+    bus: Any = None,
+    pool: Any = None,
+) -> Answer:
+    """Handle a ``work_item_needs_you`` card press with optimistic lock check and idempotent claim."""
+    from ..db import work_items as db_work_items
+    from . import work_items as work_items_service
+    from . import work_items_validator as validator
+    from .message import is_lark
+
+    payload, token = row["payload"], row["token"]
+    card = Card.from_dict(payload.get("card") or {})
+    item_id = str(payload.get("item_id") or row.get("subject") or "")
+    expected_version = payload.get("expected_version")
+    choice_info = (payload.get("choices") or {}).get(choice)
+    if not item_id or not isinstance(choice_info, Mapping):
+        return Answer(HANDLED, card=card.settled(HANDLED))
+
+    try:
+        fetched = await db_work_items.get_item(item_id, pool=pool)
+    except db_work_items.WorkItemNotFound:
+        await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="stale", pool=pool)
+        return Answer("这个事项已经不在等你了", "warning", card=card.settled("这个事项已经不在等你了。"))
+
+    current = fetched["item"]
+    if current.get("status") != "needs_you":
+        await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="stale", pool=pool)
+        return Answer("这个事项已经不在等你了", "warning", card=card.settled("这个事项已经不在等你了。"))
+
+    if (expected_version is not None and int(current.get("version") or 0) != int(expected_version)) or (
+        _work_item_digest(current) != row["digest"]
+    ):
+        await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="stale", pool=pool)
+        return Answer(STALE, "warning", card=card.settled("事项已更新，这张卡片已失效。"))
+
+    answers = _build_card_answers(
+        current.get("asks") or [],
+        str(choice_info["ask_id"]),
+        str(choice_info["option_key"]),
+    )
+    if answers is None:
+        return Answer("仍有需要文字补充的问题，请在工作台回复", "warning")
+
+    # Atomically claim the card before mutating the work item so concurrent double-clicks are idempotent.
+    claimed = await db_cards.claim(token, by=event.presser, via="button", choice=choice, outcome="running", pool=pool)
+    if claimed is None:
+        return Answer(HANDLED, card=card.settled(HANDLED))
+
+    parsed = parse_channel_id(row["channel_id"])
+    channel = parsed.channel_type if parsed is not None else ""
+    via = "lark" if is_lark(channel) else ("telegram" if channel == "telegram" else "api")
+    chosen_label = str(choice_info.get("option_label") or choice_info.get("option_key") or "")
+
+    try:
+        _updated_item, _event_row, woke = await work_items_service.answer_work_item(
+            item_id,
+            answers,
+            expected_version=int(expected_version) if expected_version is not None else int(current["version"]),
+            via=via,
+            actor_kind="user",
+            actor_id=f"{via}:{event.presser}",
+            broadcaster=broadcaster,
+            live_workers=live_workers,
+            bus=bus,
+            pool=pool,
+        )
+    except (db_work_items.WorkItemConflict, db_work_items.WorkItemNotFound):
+        await db_cards.finish(token, "stale", pool=pool)
+        return Answer(STALE, "warning", card=card.settled("事项已更新，这张卡片已失效。"))
+    except (validator.NeedsYouValidationError, db_work_items.WorkItemValidationError, ValueError) as exc:
+        await db_cards.finish(token, "error", pool=pool)
+        return Answer(f"提交失败：{exc}", "error", card=card.settled(f"❌ 提交失败：{exc}"))
+
+    await db_cards.finish(token, "ok", pool=pool)
+    status_note = "已唤醒继续执行。" if woke else "已提交并继续推进。"
+    toast = f"已提交：{chosen_label}" if chosen_label else "已提交"
+    return Answer(toast, "success", card=card.settled(f"✅ 你选了：{chosen_label}。{status_note}"))
+
+
+def install_work_item_needs_you(
+    *,
+    broadcaster: Any = None,
+    live_workers: Any = None,
+    bus: Any = None,
+) -> None:
+    """Install the ``work_item_needs_you`` card press handler with optional runtime dependencies."""
+    async def _handle(row: dict[str, Any], event: Press, choice: str) -> Answer:
+        return await press_work_item_needs_you(
+            row,
+            event,
+            choice,
+            broadcaster=broadcaster,
+            live_workers=live_workers,
+            bus=bus,
+        )
+
+    install("work_item_needs_you", _handle)
+
+
+_handlers.setdefault("work_item_needs_you", press_work_item_needs_you)
 
 
 # --- How the channels show a card ---

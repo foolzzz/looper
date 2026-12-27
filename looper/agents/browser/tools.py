@@ -45,7 +45,19 @@ WRITE_TOOL_NAMES = frozenset({
     "browser_press",
 })
 
+EMBEDDED_READ_ONLY_TOOL_NAMES = frozenset({
+    "browser_console",
+    "browser_network",
+    "browser_verify_page",
+})
+
+EMBEDDED_WRITE_TOOL_NAMES = frozenset({
+    "browser_intercept",
+})
+
 ALL_TOOL_NAMES = READ_ONLY_TOOL_NAMES | WRITE_TOOL_NAMES
+EMBEDDED_ALL_TOOL_NAMES = EMBEDDED_READ_ONLY_TOOL_NAMES | EMBEDDED_WRITE_TOOL_NAMES
+ALL_KNOWN_TOOL_NAMES = ALL_TOOL_NAMES | EMBEDDED_ALL_TOOL_NAMES
 
 _runtime_singleton: BrowserRuntime | None = None
 _runtime_root_bound: Path | None = None
@@ -133,6 +145,14 @@ _PURPOSE_PROP = {
     "maxLength": 500,
     "description": "Short explanation shown to the operator during confirmation (never changes policy).",
 }
+_EXPECT_URL_PROP = {
+    "type": "string",
+    "maxLength": 4096,
+    "description": (
+        "Optional URL, prefix, or glob guard. If the tab navigated elsewhere before execution, "
+        "the write is aborted with code='url_mismatch'."
+    ),
+}
 
 ALL_TOOLS: tuple[Tool, ...] = (
     _tool(
@@ -211,6 +231,10 @@ ALL_TOOLS: tuple[Tool, ...] = (
             "properties": {
                 "tab": _TAB_PROP,
                 "ref": _REF_PROP,
+                "full_page": {
+                    "type": "boolean",
+                    "description": "Capture full scrollable page height (capped at 16000px; default false).",
+                },
             },
         },
         Risk.READ,
@@ -240,6 +264,7 @@ ALL_TOOLS: tuple[Tool, ...] = (
             "properties": {
                 "tab": _TAB_PROP,
                 "ref": _REF_PROP,
+                "expect_url": _EXPECT_URL_PROP,
                 "purpose": _PURPOSE_PROP,
             },
         },
@@ -268,6 +293,7 @@ ALL_TOOLS: tuple[Tool, ...] = (
                     },
                 },
                 "submit": {"type": ["string", "null"], "pattern": REF_PATTERN},
+                "expect_url": _EXPECT_URL_PROP,
                 "purpose": _PURPOSE_PROP,
             },
         },
@@ -285,6 +311,7 @@ ALL_TOOLS: tuple[Tool, ...] = (
                 "tab": _TAB_PROP,
                 "ref": _REF_PROP,
                 "value": {"type": "string"},
+                "expect_url": _EXPECT_URL_PROP,
                 "purpose": _PURPOSE_PROP,
             },
         },
@@ -302,6 +329,7 @@ ALL_TOOLS: tuple[Tool, ...] = (
                 "tab": _TAB_PROP,
                 "key": {"type": "string", "enum": sorted(ALLOWED_PRESS_KEYS)},
                 "ref": _REF_PROP,
+                "expect_url": _EXPECT_URL_PROP,
                 "purpose": _PURPOSE_PROP,
             },
         },
@@ -332,18 +360,102 @@ ALL_TOOLS: tuple[Tool, ...] = (
     ),
 )
 
+EMBEDDED_TOOLS: tuple[Tool, ...] = (
+    _tool(
+        "browser_console",
+        "List captured browser console and uncaught pageerror messages for a tab, wrapped in an untrusted web fence."
+        + _UNTRUSTED_NOTE,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tab"],
+            "properties": {
+                "tab": _TAB_PROP,
+                "level": {"type": "string", "enum": ["all", "debug", "log", "info", "warn", "error", "pageerror"]},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+        },
+        Risk.READ,
+    ),
+    _tool(
+        "browser_network",
+        "List captured browser network requests/responses (redacted headers and error previews), wrapped in an "
+        "untrusted web fence." + _UNTRUSTED_NOTE,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tab"],
+            "properties": {
+                "tab": _TAB_PROP,
+                "status_gte": {"type": "integer", "minimum": 100, "maximum": 599},
+                "url_contains": {"type": "string", "maxLength": 256},
+                "since_seq": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+        },
+        Risk.READ,
+    ),
+    _tool(
+        "browser_intercept",
+        "Add, list, or remove tab-scoped network intercept rules (mock/block/delay) on allowlisted non-SSO hosts.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tab", "operation"],
+            "properties": {
+                "tab": _TAB_PROP,
+                "operation": {"type": "string", "enum": ["set", "list", "remove"]},
+                "rule_id": {"type": "string", "maxLength": 64},
+                "url_pattern": {"type": "string", "minLength": 1, "maxLength": 512},
+                "method_filter": {"type": "string", "maxLength": 16},
+                "action": {"type": "string", "enum": ["mock", "block", "delay"]},
+                "status_code": {"type": "integer", "minimum": 100, "maximum": 599},
+                "content_type": {"type": "string", "maxLength": 128},
+                "response_body": {"type": "string", "maxLength": 65536},
+                "delay_ms": {"type": "integer", "minimum": 1, "maximum": 10000},
+                "enabled": {"type": "boolean"},
+            },
+        },
+        Risk.WRITE,
+    ),
+    _tool(
+        "browser_verify_page",
+        "Run full-stack page self-verification (AX snapshot + console errors + network 5xx + full-page screenshot) "
+        "and persist 0o600 evidence artifacts." + _UNTRUSTED_NOTE,
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["tab", "url"],
+            "properties": {
+                "tab": _TAB_PROP,
+                "url": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "worktree_key": {"type": "string", "maxLength": 256},
+                "expect_no_console_errors": {"type": "boolean"},
+                "expect_no_5xx": {"type": "boolean"},
+                "full_page": {"type": "boolean"},
+            },
+        },
+        Risk.READ,
+    ),
+)
+
+EMBEDDED_READ_ONLY_TOOLS: tuple[Tool, ...] = tuple(
+    tool for tool in EMBEDDED_TOOLS if tool.name in EMBEDDED_READ_ONLY_TOOL_NAMES
+)
 READ_ONLY_TOOLS: tuple[Tool, ...] = tuple(tool for tool in ALL_TOOLS if tool.name in READ_ONLY_TOOL_NAMES)
-BY_NAME: Mapping[str, Tool] = {tool.name: tool for tool in ALL_TOOLS}
+BY_NAME: Mapping[str, Tool] = {tool.name: tool for tool in (*ALL_TOOLS, *EMBEDDED_TOOLS)}
 
 
 def tools_for_role(role: str) -> tuple[Tool, ...]:
     """Return the browser tools allowed for ``role`` (read-only for planner/reviewer, RFC D18)."""
     if not browser_settings.enabled():
         return ()
+    include_embedded = browser_settings.embedded_enabled()
     if role in ("planner", "reviewer"):
-        return READ_ONLY_TOOLS
+        return (*READ_ONLY_TOOLS, *EMBEDDED_READ_ONLY_TOOLS) if include_embedded else READ_ONLY_TOOLS
     if role in ("manager", "worker", "task_manager"):
-        return ALL_TOOLS
+        return (*ALL_TOOLS, *EMBEDDED_TOOLS) if include_embedded else ALL_TOOLS
     return ()
 
 

@@ -18,6 +18,39 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-27
+
+### Fixed
+
+- Unified working/running status indicators across the Work sidebar, IDE workspace tabs, Fleet Pulse bar, live worker pills/badges/trees, and project Bot session cards to render a spinning loader instead of a green dot, keeping green dots strictly for completed tasks, red dots for failed tasks, and gray dots for unstarted/idle items.
+
+- **Dangling stopped-task user gates in Attention**: excluded open gates belonging to `stopped` parent tasks from `attention` pending counts so stopped tasks do not leave stale pending alerts.
+
+### Added
+
+- **Unified Work Items ledger, human-readable Needs You validator, and mandatory Waiting wakeups (Migration 2840)**: added `work_items`, `work_item_events`, and `work_item_links` tables with optimistic locking (`version`), deterministic `Needs You` machine-leak validation (`asks[]` / `answers[]`), mandatory `waiting` wake-source binding with 72-hour fallback via `WorkItemWakeSweeper`, bidirectional `Attention` / `UserGate` / `CompletionLedger` deduplication (gated behind default-off `work_items.enabled`), and `/api/v1/work_items/*` endpoints.
+
+- **Event-driven Automations, zero-token `--precheck` gating, and `watch-pr / watch-mr` orchestration**: added migration `2850` (`automations` and `automation_runs`), unified automation execution with controlled `--precheck` scripts (non-zero/timeout skips with zero LLM tokens), database-enforced `subject_key` active run coalescing, one-shot `once` deadline wakeups (default 7 days), out-of-the-box `watch-pr` original-worker routing (`LiveWorkerPool.send_to_worker`) with a 2-attempt circuit breaker and code-level sender allowlisting (`who_can_ask` / `owner_gate`), and `/api/v1/automations/*` endpoints (gated off by default via `automations.enabled = false`).
+
+- **Code-level Contract Gates and DecisionLedger (Migration 2860)**: added `repo_merge_policies`, `merge_preapprovals`, `change_packages`, and `decision_ledger` tables with deterministic Python enforcement (`executed_ci_jobs_count <= 0` fake-green CI block, `review_clean` / open threads block, mandatory `needs_you` escalation for `security_relevant`, `behaviour_change`, and `protected_paths`, automatic `preapproval` invalidation on path traversal or out-of-scope changes, and automatic one-tier autonomy demotion when `basis_kind == 'none'`), exposed via `/api/v1/contract_gates/*` with `contract_gates.enabled = false` default-off guard.
+
+- **macOS Desktop M1 adaptation**: Added typed Desktop clients and IPC bridges for unified Work Items (`/api/v1/work_items/*` with HTTP 409 optimistic-lock conflict handling and HTTP 403/404 graceful degradation), event-driven Automations (`/api/v1/automations/*` including `watch_pr`), and read-only Contract Gates summaries (`/api/v1/contract_gates/*`). Integrated `work_item.updated`, `work_item.needs_you`, `automation.run_updated`, and `contract_gate.blocked` SSE events with Menu Bar tray/Live Fleet Strip badges, click-through native OS notifications, and bilingual (`zh`/`en`) 1-click Needs You decision cards in Fleet Popover and Quick Ask.
+
+- **iOS M1 Work Items, Needs You Decision Cards, Event Automations & Contract Gate Ledger (`mobile/ios/`)**:
+  - Added Swift 6 `Sendable & Codable` models (`WorkItem`, `WorkItemAsk`, `WorkItemAskOption`, `WorkItemAnswer`, `WorkItemEvent`, `WorkItemLink`, `WorkItemConflict`, `AutomationSummary`, `ContractGateSummary`) and `/api/v1/work_items/*` (`list`/`get`/`answer`/`done`/`cancel`), `/api/v1/automations/list`, and `/api/v1/contract_gates/decisions_list` client methods in `LooperKit` with typed `409 Conflict` handling and silent `403`/`404` degradation for older or feature-disabled servers.
+  - Added SSE decoding and debounced `LooperStore` refresh support for `work_item.updated`, `work_item.needs_you`, `automation.run_updated`, and `contract_gate.blocked`, plus `work_item_needs_you` APNs / `looper://work_item/<id>` deep-link routing.
+  - Added bilingual (`zh`/`en`), accessible, light/dark SwiftUI `NeedsYouWorkItemCard`, `WorkItemDetailSheet`, `WorkItemCompactRow`, and collapsed-by-default `AutomationsAndGatesSection` views in `InboxView` and `WorkbenchView`.
+
+- **Web Workbench & Lark interactive cards for M1 Work Items, Automations, and Contract Gates**:
+  - Added `work_item_needs_you` interactive card rendering and callback handling in `looper/agents/card_actions.py` with structured `asks[]` options, recommended primary button, optimistic-lock version verification, idempotent claim protection, and default-off guard.
+  - Added lazy-loaded Web UI components (`WorkItemsDrawer`, `NeedsYouCard`, `AutomationsPanel`, and `ContractGatesPanel`) with `zh`/`en` localization, light/dark theme tokens, optimistic locking, and graceful 403/404 degradation without adding startup requests.
+  - Subscribed to `work_item.updated`, `work_item.needs_you`, `automation.run_updated`, and `contract_gate.blocked` SSE topics in `RealtimeHub` and `GlobalAttentionPill`.
+
+- **Embedded shared browser tab & domain-scoped Chrome cookie importer (M2 Track A)**:
+  - Added Electron `EmbeddedBrowserManager` (`desktop/src/core/embedded-browser-manager.ts`) managing sandboxed `WebContentsView` instances with per-profile isolated partitions (`persist:looper-browser-<profileId>`), hardened `webPreferences`, window-open URL filtering, human takeover detection, crash isolation, and domain-scoped cookie injection, exposed via `window.looperDesktop.embeddedBrowser`.
+  - Added read-only domain-scoped Chrome cookie reader (`looper/agents/browser_chrome_cookie_reader.py`) that copies the SQLite database to a private `0o700` temp directory, filters by explicit non-wildcard `allowed_domains` in SQL, decrypts macOS `v10`/`v11` cookies in memory without touching running Chrome windows, and persists via `browser_cookie_import` without echoing raw cookie values.
+  - Added `EmbeddedBrowserPane` (`web/src/components/embedded-browser-pane.tsx`) supporting native Electron bounds sync and on-demand Web frame-stream fallback (0 idle requests when inactive), wired behind the default-off `browser.embedded.enabled` setting and `"browser"` inspector tab in `WorkSplitPane`.
+
 ## [2.15.100] - 2026-12-24
 
 ### Added

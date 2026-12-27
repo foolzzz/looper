@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .policy import ElementFacts
+from .policy import ElementFacts, validate_ref
 
 MAX_SNAPSHOT_CHARS = 20_000
 REDACTED = "[redacted]"
@@ -105,8 +105,12 @@ class PageSnapshot:
     truncated: bool
 
     def by_ref(self, ref: str) -> ElementFacts | None:
+        try:
+            canonical = validate_ref(ref)
+        except ValueError:
+            canonical = ref
         for element in self.elements:
-            if element.ref == ref:
+            if element.ref == canonical:
                 return element
         return None
 
@@ -166,6 +170,88 @@ def fence_web_content(
         "[/UNTRUSTED WEB CONTENT]"
     )
     return fenced, truncated
+
+
+def normalize_ref(ref: object) -> str:
+    """Normalize ``@eN`` or ``eN`` to canonical ``eN``."""
+    return validate_ref(ref)
+
+
+def format_semantic_ref(ref: str) -> str:
+    """Format a canonical ``eN`` ref as ``@eN``."""
+    return f"@{validate_ref(ref)}"
+
+
+def fence_console_entries(
+    entries: Sequence[Any],
+    *,
+    url: str,
+    captured_at: str | None = None,
+    max_chars: int | None = None,
+) -> tuple[str, bool]:
+    """Format and wrap browser console entries in an escape-safe untrusted web content fence."""
+    lines: list[str] = []
+    for entry in entries:
+        if isinstance(entry, Mapping):
+            seq = entry.get("seq", 0)
+            level = entry.get("level", "log")
+            msg = entry.get("message_text", "")
+            src = entry.get("source_url", "")
+            line_no = entry.get("line_number")
+        else:
+            seq = getattr(entry, "seq", 0)
+            level = getattr(entry, "level", "log")
+            msg = getattr(entry, "message_text", "")
+            src = getattr(entry, "source_url", "")
+            line_no = getattr(entry, "line_number", None)
+        loc = f" ({src}:{line_no})" if src and line_no is not None else (f" ({src})" if src else "")
+        lines.append(f"#{seq} [{level}]{loc} {msg}")
+    body = "\n".join(lines) if lines else "(no console entries)"
+    return fence_web_content(body, url=url, captured_at=captured_at, max_chars=max_chars)
+
+
+def fence_network_entries(
+    entries: Sequence[Any],
+    *,
+    url: str,
+    captured_at: str | None = None,
+    max_chars: int | None = None,
+) -> tuple[str, bool]:
+    """Format and wrap browser network entries (errors/body previews) in an untrusted web content fence."""
+    lines: list[str] = []
+    for entry in entries:
+        if isinstance(entry, Mapping):
+            seq = entry.get("seq", 0)
+            method = entry.get("method", "GET")
+            req_url = entry.get("url", "")
+            status = entry.get("status_code")
+            duration = entry.get("duration_ms")
+            err = entry.get("error_text", "")
+            preview = entry.get("body_preview", "")
+            intercepted = entry.get("intercepted_by")
+        else:
+            seq = getattr(entry, "seq", 0)
+            method = getattr(entry, "method", "GET")
+            req_url = getattr(entry, "url", "")
+            status = getattr(entry, "status_code", None)
+            duration = getattr(entry, "duration_ms", None)
+            err = getattr(entry, "error_text", "")
+            preview = getattr(entry, "body_preview", "")
+            intercepted = getattr(entry, "intercepted_by", None)
+        parts = [f"#{seq}", str(method), str(req_url)]
+        if status is not None:
+            parts.append(f"status={status}")
+        if duration is not None:
+            parts.append(f"{duration}ms")
+        if intercepted:
+            parts.append(f"intercepted_by={intercepted}")
+        if err:
+            parts.append(f"error={err}")
+        if preview:
+            parts.append(f"body={preview}")
+        lines.append(" ".join(parts))
+    body = "\n".join(lines) if lines else "(no network entries)"
+    return fence_web_content(body, url=url, captured_at=captured_at, max_chars=max_chars)
 
 
 def compute_snapshot_delta(

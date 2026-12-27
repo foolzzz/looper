@@ -8,6 +8,7 @@ effect classification or policy evaluation.
 
 from __future__ import annotations
 
+import fnmatch
 import urllib.parse
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -15,20 +16,35 @@ from enum import StrEnum
 
 from ..action_levels import ActionLevel
 
-REF_PATTERN = r"^e[1-9][0-9]*$"
+REF_PATTERN = r"^@?e[1-9][0-9]*$"
 _REF_RE = None  # compiled lazily below
 
 
 def validate_ref(ref: object) -> str:
-    """Validate a snapshot element reference against ``^e[1-9][0-9]*$``."""
+    """Validate a snapshot element reference against ``^@?e[1-9][0-9]*$`` and return canonical ``eN``."""
     global _REF_RE
     if _REF_RE is None:
         import re
 
         _REF_RE = re.compile(REF_PATTERN)
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
-        raise ValueError(f"invalid element ref {ref!r}; expected format e1, e2, ...")
-    return ref
+        raise ValueError(f"invalid element ref {ref!r}; expected format @e1 or e1")
+    return ref[1:] if ref.startswith("@") else ref
+
+
+def url_matches_expected(actual_url: str, expected_url: str) -> bool:
+    """Return True when ``actual_url`` matches ``expected_url`` (exact, prefix, or glob pattern)."""
+    if not isinstance(expected_url, str) or not isinstance(actual_url, str):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in expected_url):
+        return False
+    expected = expected_url.strip()
+    actual = actual_url.strip()
+    if not expected or not actual:
+        return False
+    if "*" in expected or "?" in expected:
+        return fnmatch.fnmatchcase(actual, expected)
+    return actual == expected or actual.startswith(expected)
 
 DISALLOWED_SCHEMES = frozenset({
     "javascript",
@@ -326,7 +342,16 @@ def classify_effect(
     Note: model-provided ``purpose`` is intentionally omitted from this signature
     and can never alter the computed effect.
     """
-    if tool in ("browser_status", "browser_close", "browser_snapshot", "browser_extract_text", "browser_screenshot"):
+    if tool in (
+        "browser_status",
+        "browser_close",
+        "browser_snapshot",
+        "browser_extract_text",
+        "browser_screenshot",
+        "browser_console",
+        "browser_network",
+        "browser_verify_page",
+    ):
         return ActionEffect.READ
 
     if tool in ("browser_open", "browser_navigate"):

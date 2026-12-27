@@ -28,6 +28,7 @@ from typing import Any
 from .driver import (
     ACTION_TIMEOUT_SECONDS,
     HOST_THROTTLE_SECONDS,
+    MAX_FULL_PAGE_HEIGHT_PX,
     MAX_SESSION_TABS,
     MAX_TOTAL_TABS,
     NAVIGATE_TIMEOUT_SECONDS,
@@ -36,6 +37,7 @@ from .driver import (
     RawSnapshot,
 )
 from .policy import ElementFacts, extract_host, validate_ref
+from .telemetry import ConsoleEntry, InterceptRule, NetworkEntry, TabTelemetryStore, is_text_mime
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +220,9 @@ class _ManagedTab:
     title: str = ""
     elements: tuple[ElementFacts, ...] = field(default_factory=tuple)
     ref_attr: str = ""
+    route_installed: bool = False
+    request_starts: dict[int, float] = field(default_factory=dict)
+    intercepted_requests: dict[int, str] = field(default_factory=dict)
 
 
 class PlaywrightBrowserDriver:
@@ -255,8 +260,140 @@ class PlaywrightBrowserDriver:
         self._next_tab = 1
         self._restarts = 0
         self._last_host_nav: dict[str, float] = {}
+        self._telemetry = TabTelemetryStore()
+        self._telemetry_tasks: set[asyncio.Task[None]] = set()
         self._start_lock = asyncio.Lock()
         self._tab_lock = asyncio.Lock()
+
+    def _attach_telemetry(self, tab: _ManagedTab) -> None:
+        """Attach native console, pageerror, request, response, and requestfailed listeners."""
+        page = tab.page
+        tab_id = tab.tab_id
+
+        def _on_console(msg: Any) -> None:
+            try:
+                loc = getattr(msg, "location", None) or {}
+                src = str(loc.get("url") or "") if isinstance(loc, dict) else ""
+                line_no = loc.get("lineNumber") if isinstance(loc, dict) else None
+                self._telemetry.record_console(
+                    tab_id,
+                    level=str(getattr(msg, "type", "log") or "log"),
+                    message_text=str(getattr(msg, "text", "") or ""),
+                    source_url=src,
+                    line_number=int(line_no) if isinstance(line_no, int) else None,
+                )
+            except Exception:
+                logger.debug("Ignoring console telemetry error on %s", tab_id, exc_info=True)
+
+        def _on_pageerror(err: Any) -> None:
+            try:
+                self._telemetry.record_console(
+                    tab_id,
+                    level="pageerror",
+                    message_text=str(err),
+                )
+            except Exception:
+                logger.debug("Ignoring pageerror telemetry error on %s", tab_id, exc_info=True)
+
+        def _on_request(req: Any) -> None:
+            try:
+                tab.request_starts[id(req)] = time.monotonic()
+            except Exception:
+                pass
+
+        async def _record_response_async(resp: Any) -> None:
+            try:
+                req = getattr(resp, "request", None)
+                started = tab.request_starts.pop(id(req), None) if req is not None else None
+                duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
+                intercepted_by = tab.intercepted_requests.pop(id(req), None) if req is not None else None
+                status = int(getattr(resp, "status", 0) or 0) or None
+                headers = getattr(resp, "headers", None) or {}
+                mime = str(headers.get("content-type", "") or "") if isinstance(headers, dict) else ""
+                body_preview: str | None = None
+                if status is not None and status >= 400 and is_text_mime(mime):
+                    try:
+                        async with asyncio.timeout(2.0):
+                            body_preview = await resp.text()
+                    except Exception:
+                        body_preview = ""
+                req_headers = getattr(req, "headers", None) if req is not None else None
+                self._telemetry.record_network(
+                    tab_id,
+                    method=str(getattr(req, "method", "GET") or "GET") if req is not None else "GET",
+                    url=str(getattr(resp, "url", "") or ""),
+                    resource_type=str(getattr(req, "resource_type", "fetch") or "fetch") if req is not None else "fetch",
+                    status_code=status,
+                    duration_ms=duration_ms,
+                    response_mime=mime,
+                    body_preview=body_preview,
+                    request_headers=req_headers if isinstance(req_headers, dict) else None,
+                    intercepted_by=intercepted_by,
+                )
+            except Exception:
+                logger.debug("Ignoring network response telemetry error on %s", tab_id, exc_info=True)
+
+        def _on_response(resp: Any) -> None:
+            task = asyncio.create_task(_record_response_async(resp))
+            self._telemetry_tasks.add(task)
+            task.add_done_callback(self._telemetry_tasks.discard)
+
+        def _on_requestfailed(req: Any) -> None:
+            try:
+                started = tab.request_starts.pop(id(req), None)
+                duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
+                intercepted_by = tab.intercepted_requests.pop(id(req), None)
+                req_headers = getattr(req, "headers", None)
+                self._telemetry.record_network(
+                    tab_id,
+                    method=str(getattr(req, "method", "GET") or "GET"),
+                    url=str(getattr(req, "url", "") or ""),
+                    resource_type=str(getattr(req, "resource_type", "fetch") or "fetch"),
+                    status_code=None,
+                    duration_ms=duration_ms,
+                    error_text=str(getattr(req, "failure", "") or "request_failed"),
+                    request_headers=req_headers if isinstance(req_headers, dict) else None,
+                    intercepted_by=intercepted_by,
+                )
+            except Exception:
+                logger.debug("Ignoring requestfailed telemetry error on %s", tab_id, exc_info=True)
+
+        page.on("console", _on_console)
+        page.on("pageerror", _on_pageerror)
+        page.on("request", _on_request)
+        page.on("response", _on_response)
+        page.on("requestfailed", _on_requestfailed)
+
+    async def _ensure_route_handler(self, tab: _ManagedTab) -> None:
+        if tab.route_installed:
+            return
+        tab_id = tab.tab_id
+
+        async def _route_handler(route: Any) -> None:
+            req = route.request
+            rule = self._telemetry.match_rule(tab_id, str(req.url), str(req.method))
+            if rule is None:
+                await route.continue_()
+                return
+            tab.intercepted_requests[id(req)] = rule.rule_id
+            if rule.action == "block":
+                await route.abort()
+                return
+            if rule.action == "delay" and rule.delay_ms:
+                await asyncio.sleep(rule.delay_ms / 1000.0)
+                await route.continue_()
+                return
+            if rule.action == "mock":
+                await route.fulfill(
+                    status=rule.status_code or 200,
+                    content_type=rule.content_type or "application/json",
+                    body=rule.response_body,
+                )
+                return
+            await route.continue_()
+
+        await tab.page.route("**/*", _route_handler)
+        tab.route_installed = True
 
     @property
     def profile_dir(self) -> Path:
@@ -318,6 +455,9 @@ class PlaywrightBrowserDriver:
         for task in list(self._popup_tasks):
             task.cancel()
         self._popup_tasks.clear()
+        for task in list(self._telemetry_tasks):
+            task.cancel()
+        self._telemetry_tasks.clear()
         ctx, pw = self._context, self._playwright
         self._context = None
         self._playwright = None
@@ -460,13 +600,15 @@ class PlaywrightBrowserDriver:
             async with self._tab_lock:
                 tab_id = f"tab-{self._next_tab}"
                 self._next_tab += 1
-                self._tabs[tab_id] = _ManagedTab(
+                managed = _ManagedTab(
                     tab_id=tab_id,
                     session_key=session_key,
                     page=page,
                     url=final_url,
                     title=title,
                 )
+                self._tabs[tab_id] = managed
+                self._attach_telemetry(managed)
             return NavigationResult(tab_id=tab_id, url=final_url, title=title, status_code=status)
         finally:
             async with self._tab_lock:
@@ -496,6 +638,7 @@ class PlaywrightBrowserDriver:
         if tab is None or tab.session_key != session_key:
             return
         self._managed_pages.discard(tab.page)
+        self._telemetry.clear_tab(tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
                 await tab.page.close()
@@ -589,13 +732,36 @@ class PlaywrightBrowserDriver:
             raise
         return tab.url, str(text or "")
 
-    async def screenshot(self, session_key: str, tab_id: str, ref: str | None = None) -> bytes:
+    async def screenshot(
+        self,
+        session_key: str,
+        tab_id: str,
+        ref: str | None = None,
+        *,
+        full_page: bool = False,
+    ) -> bytes:
         tab = self._require_tab(session_key, tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
                 mask = [tab.page.locator(_MASK_SELECTOR)]
                 if ref is None:
-                    data = await tab.page.screenshot(type="png", mask=mask)
+                    if full_page:
+                        dims = await tab.page.evaluate(
+                            "() => ({ w: Math.max(document.documentElement.scrollWidth, window.innerWidth || 1280), "
+                            "h: Math.max(document.documentElement.scrollHeight, window.innerHeight || 720) })"
+                        )
+                        height = int(dims.get("h") or 720) if isinstance(dims, dict) else 720
+                        width = int(dims.get("w") or 1280) if isinstance(dims, dict) else 1280
+                        if height > MAX_FULL_PAGE_HEIGHT_PX:
+                            data = await tab.page.screenshot(
+                                type="png",
+                                mask=mask,
+                                clip={"x": 0, "y": 0, "width": width, "height": MAX_FULL_PAGE_HEIGHT_PX},
+                            )
+                        else:
+                            data = await tab.page.screenshot(type="png", mask=mask, full_page=True)
+                    else:
+                        data = await tab.page.screenshot(type="png", mask=mask)
                 else:
                     locator = await self._locate_verified(tab, ref)
                     data = await locator.screenshot(type="png", mask=mask)
@@ -603,6 +769,65 @@ class PlaywrightBrowserDriver:
             await self._handle_driver_exception(exc)
             raise
         return bytes(data)
+
+    async def get_console_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        level: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[ConsoleEntry]:
+        self._require_tab(session_key, tab_id)
+        return self._telemetry.get_console(tab_id, level=level, since_seq=since_seq, limit=limit)
+
+    async def get_network_entries(
+        self,
+        session_key: str,
+        tab_id: str,
+        *,
+        status_gte: int | None = None,
+        url_contains: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[NetworkEntry]:
+        self._require_tab(session_key, tab_id)
+        return self._telemetry.get_network(
+            tab_id,
+            status_gte=status_gte,
+            url_contains=url_contains,
+            since_seq=since_seq,
+            limit=limit,
+        )
+
+    async def set_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule: InterceptRule,
+    ) -> InterceptRule:
+        tab = self._require_tab(session_key, tab_id)
+        try:
+            async with asyncio.timeout(self._action_timeout):
+                await self._ensure_route_handler(tab)
+        except Exception as exc:
+            await self._handle_driver_exception(exc)
+            raise
+        return self._telemetry.set_rule(tab_id, rule)
+
+    async def list_intercept_rules(self, session_key: str, tab_id: str) -> list[InterceptRule]:
+        self._require_tab(session_key, tab_id)
+        return self._telemetry.list_rules(tab_id)
+
+    async def remove_intercept_rule(
+        self,
+        session_key: str,
+        tab_id: str,
+        rule_id: str | None = None,
+    ) -> int:
+        self._require_tab(session_key, tab_id)
+        return self._telemetry.remove_rule(tab_id, rule_id)
 
     async def click(self, session_key: str, tab_id: str, ref: str) -> NavigationResult:
         tab = self._require_tab(session_key, tab_id)
@@ -676,6 +901,7 @@ class PlaywrightBrowserDriver:
         tab = self._require_tab(session_key, tab_id)
         del self._tabs[tab_id]
         self._managed_pages.discard(tab.page)
+        self._telemetry.clear_tab(tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
                 await tab.page.close()
