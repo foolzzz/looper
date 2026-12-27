@@ -6,6 +6,8 @@ tokens, session tokens, or token hashes.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .. import credential_broker
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _BOOL, _INT, _NULL_STR, _STR
@@ -168,8 +170,9 @@ OPERATIONS = (
 
 
 async def run(server, operation, arguments, principal, headers):
-    del server, principal, headers
+    del principal, headers
     action = operation.operation_id.rsplit(".", 1)[1]
+    runtime_root = getattr(server, "_runtime_root", None) or (Path.home() / ".looper")
     try:
         if action == "status":
             config = await db_broker.get_config()
@@ -224,6 +227,7 @@ async def run(server, operation, arguments, principal, headers):
                 default_ttl_seconds=arguments.get("default_ttl_seconds"),
                 listen_mode=arguments.get("listen_mode"),
             )
+            await credential_broker.sync_global_broker(runtime_root, config=config)
             return {"config": config}
     except ValueError as exc:
         raise PublicOpError(ErrorCode.INVALID, str(exc)) from None
