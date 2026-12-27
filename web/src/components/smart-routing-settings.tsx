@@ -13,7 +13,7 @@ import {
   type RoutingCircuitRecord,
   type SmartRoutingConfig,
 } from "@/lib/api-smart-routing";
-import { listProfiles, type AgentProfile } from "@/lib/api";
+import { fetchProfilesList, type AgentProfile } from "@/lib/api";
 import { useLocale } from "@/lib/i18n";
 
 const SELECT =
@@ -35,16 +35,16 @@ export function SmartRoutingSettingsSection() {
     setLoading(true);
     setError(null);
     try {
-      const [cfg, profs, circ] = await Promise.all([
+      const [cfg, profRes, circ] = await Promise.all([
         fetchSmartRoutingConfig(signal),
-        listProfiles(signal).catch(() => [] as AgentProfile[]),
+        fetchProfilesList(signal).catch(() => ({ profiles: [] as AgentProfile[] })),
         listRoutingCircuits({ limit: 20 }, signal).catch(() => ({ circuits: [], total: 0 })),
       ]);
       if (signal?.aborted) return;
       if (cfg && typeof cfg.enabled === "boolean" && cfg.phase_policy && cfg.circuit_breaker) {
         setConfig(cfg);
       }
-      setProfiles(Array.isArray(profs) ? profs : []);
+      setProfiles(Array.isArray(profRes?.profiles) ? profRes.profiles : []);
       setCircuits(Array.isArray(circ?.circuits) ? circ.circuits : []);
     } catch (err) {
       if (signal?.aborted) return;
@@ -195,7 +195,7 @@ export function SmartRoutingSettingsSection() {
                     >
                       <option value="">{tx("未绑定（沿用基线）", "Unset (use baseline)")}</option>
                       {profiles.map((profile) => (
-                        <option key={profile.id} value={profile.id}>
+                        <option key={profile.profile_id} value={profile.profile_id}>
                           {profile.name}
                         </option>
                       ))}

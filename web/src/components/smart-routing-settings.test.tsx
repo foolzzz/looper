@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   updateSmartRoutingConfig: vi.fn(),
   listRoutingCircuits: vi.fn(),
   resetRoutingCircuit: vi.fn(),
-  listProfiles: vi.fn(),
+  fetchProfilesList: vi.fn(),
 }));
 
 vi.mock("@/lib/api-smart-routing", () => ({
@@ -20,7 +20,7 @@ vi.mock("@/lib/api-smart-routing", () => ({
 }));
 
 vi.mock("@/lib/api", () => ({
-  listProfiles: mocks.listProfiles,
+  fetchProfilesList: mocks.fetchProfilesList,
 }));
 
 vi.mock("@/lib/i18n", () => ({
@@ -83,10 +83,12 @@ const DEFAULT_CONFIG = {
 describe("SmartRoutingSettingsSection", () => {
   it("renders default disabled state and saves updated rollout", async () => {
     mocks.fetchSmartRoutingConfig.mockResolvedValue(DEFAULT_CONFIG);
-    mocks.listProfiles.mockResolvedValue([
-      { id: "prof-fast", name: "Fast Profile" },
-      { id: "prof-deep", name: "Deep Profile" },
-    ]);
+    mocks.fetchProfilesList.mockResolvedValue({
+      profiles: [
+        { profile_id: "prof-fast", name: "Fast Profile" },
+        { profile_id: "prof-deep", name: "Deep Profile" },
+      ],
+    });
     mocks.listRoutingCircuits.mockResolvedValue({ circuits: [], total: 0 });
     mocks.updateSmartRoutingConfig.mockResolvedValue({
       ...DEFAULT_CONFIG,
@@ -142,7 +144,7 @@ describe("SmartRoutingSettingsSection", () => {
     };
 
     mocks.fetchSmartRoutingConfig.mockResolvedValue({ ...DEFAULT_CONFIG, enabled: true, rollout_percent: 25 });
-    mocks.listProfiles.mockResolvedValue([]);
+    mocks.fetchProfilesList.mockResolvedValue({ profiles: [] });
     mocks.listRoutingCircuits.mockResolvedValue({ circuits: [activeCircuit], total: 1 });
     mocks.resetRoutingCircuit.mockResolvedValue({
       circuit: { ...activeCircuit, state: "half_open" },
