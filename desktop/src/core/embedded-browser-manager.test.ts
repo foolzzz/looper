@@ -1,0 +1,293 @@
+import { describe, expect, it } from "vitest";
+import {
+  EmbeddedBrowserManager,
+  type EmbeddedBrowserBounds,
+  type EmbeddedBrowserHardenedWebPreferences,
+  type EmbeddedBrowserTabEvent,
+  type ManagedHostWindow,
+  type ManagedPartitionSession,
+  type ManagedWebContentsView,
+  normalizeAllowedDomain,
+  partitionNameForProfile,
+  sanitizeProfileId,
+  validateNavigationUrl,
+} from "./embedded-browser-manager";
+
+interface FakeViewRecord {
+  prefs: EmbeddedBrowserHardenedWebPreferences;
+  view: ManagedWebContentsView;
+  boundsHistory: EmbeddedBrowserBounds[];
+  visibleHistory: boolean[];
+  loadedUrls: string[];
+  reloads: number;
+  closed: boolean;
+  windowOpenHandler?: (details: { url: string }) => { action: "allow" | "deny" };
+  listeners: Map<string, Array<(...args: unknown[]) => void>>;
+  emit(event: string, ...args: unknown[]): void;
+}
+
+interface FakeSessionRecord {
+  partitionName: string;
+  session: ManagedPartitionSession;
+  cookies: Array<{ url: string; name: string; value: string; domain?: string; path?: string }>;
+  permissionHandler?: (
+    wc: unknown,
+    permission: string,
+    cb: (granted: boolean) => void,
+  ) => void;
+}
+
+function createHarness(options?: { allowedHosts?: string[]; chromeHeightOffset?: number }) {
+  const views: FakeViewRecord[] = [];
+  const sessions = new Map<string, FakeSessionRecord>();
+  const attachedViews = new Set<ManagedWebContentsView>();
+  const events: EmbeddedBrowserTabEvent[] = [];
+
+  const hostWindow: ManagedHostWindow = {
+    isDestroyed: () => false,
+    contentView: {
+      addChildView: (v) => {
+        attachedViews.add(v);
+      },
+      removeChildView: (v) => {
+        attachedViews.delete(v);
+      },
+    },
+  };
+
+  const getSessionForPartition = (partitionName: string): ManagedPartitionSession => {
+    let rec = sessions.get(partitionName);
+    if (!rec) {
+      const cookies: FakeSessionRecord["cookies"] = [];
+      const session: ManagedPartitionSession = {
+        cookies: {
+          set: async (details) => {
+            cookies.push({
+              url: details.url,
+              name: details.name,
+              value: details.value,
+              domain: details.domain,
+              path: details.path,
+            });
+          },
+          get: async (filter) =>
+            cookies
+              .filter((c) => {
+                if (!filter.domain) return true;
+                const host = (c.domain ?? new URL(c.url).hostname).replace(/^\./, "");
+                return host === filter.domain;
+              })
+              .map((c) => ({ name: c.name, domain: c.domain ?? new URL(c.url).hostname, path: c.path })),
+          remove: async (_url, name) => {
+            const idx = cookies.findIndex((c) => c.name === name);
+            if (idx >= 0) cookies.splice(idx, 1);
+          },
+        },
+        setPermissionRequestHandler: (handler) => {
+          rec!.permissionHandler = handler;
+        },
+      };
+      rec = { partitionName, session, cookies };
+      sessions.set(partitionName, rec);
+    }
+    return rec.session;
+  };
+
+  const manager = new EmbeddedBrowserManager({
+    chromeHeightOffset: options?.chromeHeightOffset ?? 36,
+    allowedHosts: options?.allowedHosts,
+    getHostWindow: () => hostWindow,
+    getSessionForPartition,
+    onTabEvent: (ev) => events.push(ev),
+    createView: (prefs) => {
+      const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      const rec: FakeViewRecord = {
+        prefs,
+        boundsHistory: [],
+        visibleHistory: [],
+        loadedUrls: [],
+        reloads: 0,
+        closed: false,
+        listeners,
+        emit: (event, ...args) => {
+          for (const fn of listeners.get(event) ?? []) fn(...args);
+        },
+        view: {
+          setBounds: (b) => rec.boundsHistory.push(b),
+          setVisible: (v) => rec.visibleHistory.push(v),
+          webContents: {
+            isDestroyed: () => rec.closed,
+            close: () => {
+              rec.closed = true;
+            },
+            loadURL: async (url) => {
+              rec.loadedUrls.push(url);
+            },
+            reload: () => {
+              rec.reloads += 1;
+            },
+            getURL: () => rec.loadedUrls[rec.loadedUrls.length - 1] ?? "",
+            getTitle: () => "Example Page",
+            setWindowOpenHandler: (handler) => {
+              rec.windowOpenHandler = handler;
+            },
+            on: (event, listener) => {
+              const list = listeners.get(event) ?? [];
+              list.push(listener);
+              listeners.set(event, list);
+            },
+          },
+        },
+      };
+      views.push(rec);
+      return rec.view;
+    },
+  });
+
+  return { manager, views, sessions, attachedViews, events };
+}
+
+describe("EmbeddedBrowserManager", () => {
+  it("isolates partitions per profile and enforces hardened sandbox webPreferences", async () => {
+    const { manager, views, sessions } = createHarness();
+
+    const t1 = await manager.openTab({
+      worktreeKey: "wt-1",
+      profileId: "default",
+      url: "https://app.example.test/home",
+    });
+    const t2 = await manager.openTab({
+      worktreeKey: "wt-1",
+      profileId: "staging",
+      url: "http://localhost:3000/dashboard",
+    });
+
+    expect(t1.ok).toBe(true);
+    expect(t2.ok).toBe(true);
+    expect(t1.tab?.partitionName).toBe("persist:looper-browser-default");
+    expect(t2.tab?.partitionName).toBe("persist:looper-browser-staging");
+    expect(t1.tab?.partitionName).not.toBe(t2.tab?.partitionName);
+    expect(t1.tab?.partitionName).not.toContain("persist:looper-local");
+
+    for (const rec of views) {
+      expect(rec.prefs.contextIsolation).toBe(true);
+      expect(rec.prefs.nodeIntegration).toBe(false);
+      expect(rec.prefs.sandbox).toBe(true);
+      expect(rec.prefs.webSecurity).toBe(true);
+      expect(rec.prefs.allowRunningInsecureContent).toBe(false);
+      expect("preload" in rec.prefs).toBe(false);
+    }
+
+    // Verify camera/geolocation/notifications permissions are denied by default.
+    const defaultSession = sessions.get("persist:looper-browser-default")!;
+    let granted = true;
+    defaultSession.permissionHandler?.(null, "camera", (ok) => {
+      granted = ok;
+    });
+    expect(granted).toBe(false);
+  });
+
+  it("blocks dangerous schemes in navigation and setWindowOpenHandler while opening valid child tabs", async () => {
+    const { manager, views } = createHarness();
+
+    expect(validateNavigationUrl("file:///etc/passwd").ok).toBe(false);
+    expect(validateNavigationUrl("javascript:alert(1)").ok).toBe(false);
+    expect(validateNavigationUrl("chrome://settings").ok).toBe(false);
+    expect(validateNavigationUrl("http://evil.example.test").ok).toBe(false);
+    expect(validateNavigationUrl("http://127.0.0.1:8080/health").ok).toBe(true);
+
+    const res = await manager.openTab({
+      worktreeKey: "wt-2",
+      url: "https://docs.example.test",
+    });
+    expect(res.ok).toBe(true);
+
+    const handler = views[0].windowOpenHandler!;
+    expect(handler({ url: "javascript:alert(1)" })).toEqual({ action: "deny" });
+    expect(manager.listTabs("wt-2")).toHaveLength(1);
+
+    // Valid https link opens as a controlled child tab in the same worktree/profile while denying native popup.
+    expect(handler({ url: "https://docs.example.test/guide" })).toEqual({ action: "deny" });
+    await Promise.resolve();
+    expect(manager.listTabs("wt-2")).toHaveLength(2);
+  });
+
+  it("syncs bounds with CHROME_HEIGHT offset and switches visibility cleanly", async () => {
+    const { manager, views, attachedViews } = createHarness({ chromeHeightOffset: 36 });
+    const t1 = await manager.openTab({ worktreeKey: "wt-1", url: "https://a.example.test" });
+    const t2 = await manager.openTab({ worktreeKey: "wt-1", url: "https://b.example.test" });
+
+    manager.syncBounds({
+      tabId: t1.tab!.tabId,
+      bounds: { x: 420, y: 80, width: 600, height: 500 },
+      visible: true,
+    });
+    expect(attachedViews.has(views[0].view)).toBe(true);
+    expect(views[0].boundsHistory[0]).toEqual({ x: 420, y: 116, width: 600, height: 500 });
+
+    // Showing tab 2 automatically detaches tab 1 from the host slot.
+    manager.syncBounds({
+      tabId: t2.tab!.tabId,
+      bounds: { x: 420, y: 80, width: 600, height: 500 },
+      visible: true,
+    });
+    expect(attachedViews.has(views[0].view)).toBe(false);
+    expect(attachedViews.has(views[1].view)).toBe(true);
+
+    manager.hideAll();
+    expect(attachedViews.size).toBe(0);
+  });
+
+  it("detects human takeover on user input, allows handback, and isolates renderer crashes", async () => {
+    const { manager, views, events } = createHarness();
+    const res = await manager.openTab({ worktreeKey: "wt-3", url: "https://app.example.test" });
+    const tabId = res.tab!.tabId;
+
+    views[0].emit("before-input-event", {}, { type: "mouseDown" });
+    expect(manager.listTabs("wt-3")[0].humanControl).toBe(true);
+    expect(events.some((e) => e.type === "human-control-changed" && e.active)).toBe(true);
+
+    manager.setHumanControl(tabId, false);
+    expect(manager.listTabs("wt-3")[0].humanControl).toBe(false);
+
+    views[0].emit("render-process-gone", {}, { reason: "crashed" });
+    expect(manager.listTabs("wt-3")[0].crashed).toBe(true);
+    expect(events.some((e) => e.type === "crashed" && e.tabId === tabId)).toBe(true);
+
+    manager.reloadTab(tabId);
+    expect(views[0].reloads).toBe(1);
+    expect(manager.listTabs("wt-3")[0].crashed).toBe(false);
+  });
+
+  it("enforces domain allowlist on cookie injection with 100% cross-profile and cross-site isolation", async () => {
+    const { manager, sessions } = createHarness();
+    const secretVal = "top-secret-cookie-value-xyz";
+
+    const result = await manager.injectDomainCookies("staging", ["app.example.test"], [
+      { name: "sid", value: secretVal, domain: ".app.example.test", path: "/", secure: true, httpOnly: true },
+      { name: "evil", value: "evil-val", domain: "other.example.test", path: "/", secure: true, httpOnly: true },
+    ]);
+
+    expect(result.ok).toBe(true);
+    expect(result.skippedCount).toBe(1);
+    expect(result.domains).toEqual([{ domain: "app.example.test", count: 1, cookieNames: ["sid"] }]);
+    expect(JSON.stringify(result)).not.toContain(secretVal);
+
+    const stagingSession = sessions.get("persist:looper-browser-staging")!;
+    expect(stagingSession.cookies).toHaveLength(1);
+    expect(stagingSession.cookies[0].name).toBe("sid");
+    expect(sessions.has("persist:looper-browser-default")).toBe(false);
+
+    const cleared = await manager.clearDomainCookies("staging", "app.example.test");
+    expect(cleared).toEqual({ ok: true, removedCount: 1 });
+    expect(stagingSession.cookies).toHaveLength(0);
+  });
+
+  it("validates profile IDs and rejects wildcard domains", () => {
+    expect(sanitizeProfileId(undefined)).toBe("default");
+    expect(partitionNameForProfile("Local_Dev-1")).toBe("persist:looper-browser-local_dev-1");
+    expect(() => sanitizeProfileId("../bad")).toThrow();
+    expect(() => normalizeAllowedDomain("*.example.test")).toThrow();
+    expect(() => normalizeAllowedDomain("*")).toThrow();
+  });
+});
