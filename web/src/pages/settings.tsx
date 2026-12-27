@@ -26,6 +26,8 @@ import { RuntimesSection } from "@/components/runtime-cards";
 import { AcpReviewerSettingsSection } from "@/components/acp-reviewer-settings";
 import { DshPluginsSection } from "@/components/dsh-plugins";
 import { SchedulerSection } from "@/components/scheduler-settings";
+import { AutomationsPanel } from "@/components/automations-panel";
+import { ContractGatesPanel } from "@/components/contract-gates-panel";
 import { MemorySettingsSection } from "@/components/memory-settings";
 import { VaultSettingsSection } from "@/components/vault-settings";
 import { SecuritySettingsSection } from "@/components/security-settings";
@@ -302,6 +304,7 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
         <SecuritySettingsSection />
         <ProcessConfinementSettings />
+        <ContractGatesPanel />
       </>)}
       {page === "browser" && <BrowserSettingsSection />}
       {page === "cost" && (
@@ -310,7 +313,12 @@ export function SettingsPage({ sub }: { sub: string }) {
           <CostGuardSettingsSection />
         </div>
       )}
-      {page === "scheduler" && <SchedulerSection />}
+      {page === "scheduler" && (
+        <div className="space-y-6">
+          <SchedulerSection />
+          <AutomationsPanel />
+        </div>
+      )}
       {page === "vault" && <><VaultSettingsSection /><MemorySettingsSection /></>}
       {page === "recording" && <LlmrecSettingsSection />}
       {page === "gateway" && <GatewaySettingsSection />}

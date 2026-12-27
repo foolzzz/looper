@@ -13,6 +13,8 @@ const ATTENTION_TOPICS = [
   "schedule.changed",
   "intent.changed",
   "ledger.changed",
+  "work_item.updated",
+  "work_item.needs_you",
 ] as const;
 
 interface GlobalAttentionPillProps {
