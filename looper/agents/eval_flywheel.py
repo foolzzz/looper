@@ -7,6 +7,8 @@ and runs deterministic regex/substring contract smoke suites with zero LLM cost.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import uuid
@@ -19,8 +21,16 @@ from typing import Any, Literal
 from . import file_io
 from .log_redaction import redact, redact_diagnostic, strip_ansi
 
-SourceKind = Literal["correction", "task_rework", "incident"]
-VALID_SOURCE_KINDS: tuple[SourceKind, ...] = ("correction", "task_rework", "incident")
+SourceKind = Literal["correction", "task_rework", "incident", "routing_circuit_break"]
+VALID_SOURCE_KINDS: tuple[SourceKind, ...] = (
+    "correction",
+    "task_rework",
+    "incident",
+    "routing_circuit_break",
+)
+TargetMode = Literal["local_only", "repo_evals"]
+VALID_TARGET_MODES: tuple[TargetMode, ...] = ("local_only", "repo_evals")
+REPO_FLYWHEEL_REL_DIR = Path("evals") / "prompt_regression" / "flywheel_cases"
 
 FLYWHEEL_REL_DIR = Path(".local") / "eval_flywheel"
 DEFAULT_LIST_LIMIT = 100
@@ -43,10 +53,36 @@ _LOCAL_ABS_PATH_RE = re.compile(
     r"|[A-Za-z]:\\Users\\[^\\\s\"'<>)\]]+(?:\\[^\s\"'<>)\]]*)?)"
 )
 _HAS_REGEX_OPERATOR_RE = re.compile(r"(?:\\[dDwWsSbB]|\.\*|\.\+|\(\?:|\|(?=\S)|\^|\$)")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_INTERNAL_DOMAIN_RE = re.compile(
+    r"\b(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:internal|corp|intranet|lan|localdomain)\b(?:/[^\s\"'<>)\]]*)?",
+    re.IGNORECASE,
+)
+_EXTRA_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|Cookie:\s*[^\r\n;]{4,}"
+    r"|Set-Cookie:\s*[^\r\n;]{4,}"
+    r"|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END\s+[A-Z0-9 ]*PRIVATE KEY-----"
+    r"|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16}|looper_dev_[A-Za-z0-9_-]{8,})\b)",
+    re.IGNORECASE,
+)
+
+# Public-repo privacy gate patterns used both before writing repo_evals exports and by CI.
+PRIVACY_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("local_abs_path", _LOCAL_ABS_PATH_RE),
+    ("bearer_or_secret", _EXTRA_SECRET_RE),
+    ("email_address", _EMAIL_RE),
+    ("internal_domain", _INTERNAL_DOMAIN_RE),
+)
 
 
 class EvalFlywheelError(ValueError):
     """Base validation or storage error for eval flywheel operations."""
+
+
+class RedactionFailedError(EvalFlywheelError):
+    """Raised fail-closed when redacted export content still matches a privacy red-line pattern."""
 
 
 class CaseNotFoundError(EvalFlywheelError):
@@ -58,6 +94,38 @@ def _sanitize_text(text: str) -> str:
     cleaned = redact_diagnostic(redact(cleaned))
     cleaned = _LOCAL_ABS_PATH_RE.sub("<local-path>", cleaned)
     return cleaned
+
+
+def deep_sanitize_text(text: str) -> str:
+    """Multi-stage redaction pipeline for task/circuit-break exports."""
+    cleaned = _sanitize_text(text)
+    cleaned = _EXTRA_SECRET_RE.sub("<redacted-secret>", cleaned)
+    cleaned = _EMAIL_RE.sub("<redacted-email>", cleaned)
+    cleaned = _INTERNAL_DOMAIN_RE.sub("<redacted-internal-host>", cleaned)
+    return cleaned
+
+
+def scan_privacy_violations(text: str) -> list[str]:
+    """Return rule names for any public-repo privacy red-line pattern still present in ``text``."""
+    violations: list[str] = []
+    for label, pattern in PRIVACY_VIOLATION_PATTERNS:
+        if pattern.search(text):
+            violations.append(label)
+    return violations
+
+
+def assert_public_safe_payload(payload: Mapping[str, Any]) -> str:
+    """Serialize ``payload`` deterministically and fail-closed if any privacy pattern remains.
+
+    Returns the sha256 hex digest of the canonical redacted JSON.
+    """
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    violations = scan_privacy_violations(serialized)
+    if violations:
+        raise RedactionFailedError(
+            f"redaction_failed: payload still matches privacy rules: {', '.join(violations)}"
+        )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _validate_case_id(raw: str | None) -> str:
@@ -385,4 +453,221 @@ async def run_smoke_suite(
         "failed": failed_count,
         "pass_rate": pass_rate,
         "results": results,
+    }
+
+
+def _write_repo_case_nofollow_sync(repo_root: Path, case_id: str, payload: Mapping[str, Any]) -> Path:
+    """Write a redacted case JSON under ``<repo_root>/evals/prompt_regression/flywheel_cases/`` with O_NOFOLLOW."""
+    root = repo_root.resolve()
+    if not root.is_dir():
+        raise EvalFlywheelError("repo_root does not exist or is not a directory")
+    current = root
+    for part in REPO_FLYWHEEL_REL_DIR.parts:
+        nxt = current / part
+        if nxt.is_symlink():
+            raise EvalFlywheelError(f"refusing symlink in repo evals path: {part}")
+        if not nxt.exists():
+            nxt.mkdir(parents=False, exist_ok=True)
+        current = nxt
+    resolved_dir = current.resolve()
+    try:
+        resolved_dir.relative_to(root)
+    except ValueError as exc:
+        raise EvalFlywheelError("repo evals directory escapes repo_root") from exc
+
+    target = resolved_dir / f"{case_id}.json"
+    if target.is_symlink():
+        raise EvalFlywheelError(f"refusing symlink target for repo eval case {case_id}")
+    if target.resolve(strict=False).parent != resolved_dir:
+        raise EvalFlywheelError(f"repo eval case path escapes flywheel_cases directory: {case_id}")
+
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+    except BaseException:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _build_task_excerpt(ctx: Mapping[str, Any]) -> tuple[str, str, list[str], list[str]]:
+    task_id = str(ctx.get("task_id") or "")
+    status = str(ctx.get("status") or "unknown")
+    req = deep_sanitize_text(str(ctx.get("requirement") or "")).strip()[:600]
+    err = deep_sanitize_text(str(ctx.get("error") or "")).strip()[:400]
+    summary = deep_sanitize_text(str(ctx.get("result_summary") or "")).strip()[:400]
+    attempts = list(ctx.get("attempts") or ())
+    rework_lines: list[str] = []
+    failure_kinds: list[str] = []
+    for att in attempts:
+        attempt_no = int(att.get("attempt") or 1)
+        fkind = att.get("failure_kind")
+        if attempt_no >= 2 or fkind or att.get("decision") in {"retry", "fail", "replan"}:
+            rework_lines.append(
+                f"- step={att.get('step_key')} attempt={attempt_no} trigger={att.get('trigger')} "
+                f"run={att.get('run_outcome')} review={att.get('review_outcome')} "
+                f"decision={att.get('decision')} failure={fkind or 'none'}"
+            )
+        if fkind and str(fkind) not in failure_kinds:
+            failure_kinds.append(str(fkind))
+
+    lines = [
+        f"Task: {task_id} (status={status})",
+        f"Goal: {req or '(empty)'}",
+    ]
+    if err:
+        lines.append(f"Error: {err}")
+    if summary:
+        lines.append(f"Summary: {summary}")
+    if rework_lines:
+        lines.append("Rework / Failed Attempts:")
+        lines.extend(rework_lines[:12])
+
+    excerpt = "\n".join(lines)[:MAX_PROMPT_EXCERPT_CHARS]
+    title = deep_sanitize_text(f"Task rework regression ({task_id}): {req[:80] or status}")[:MAX_TITLE_CHARS]
+    default_expected = ["verify"]
+    default_forbidden = [f"failure_kind={failure_kinds[0]}"] if failure_kinds else ["Unhandled exception"]
+    return title, excerpt, default_expected, default_forbidden
+
+
+def _build_circuit_break_excerpt(cb: Mapping[str, Any]) -> tuple[str, str, list[str], list[str]]:
+    break_id = str(cb.get("break_id") or "")
+    reason = str(cb.get("trigger_reason") or "retry_rate_regression")
+    project_id = str(cb.get("project_id") or "__global__")
+    use_id = str(cb.get("use_id") or "worker")
+    from_prof = str(cb.get("from_profile_id") or "")
+    fb_prof = str(cb.get("fallback_profile_id") or "")
+    sample_tasks = list(cb.get("sample_task_ids") or ())
+
+    lines = [
+        f"Circuit Break: {break_id} (project={project_id}, use={use_id})",
+        f"Trigger: {reason} (from={from_prof} -> fallback={fb_prof})",
+        f"Retry rate: routed={cb.get('routed_retry_rate')} vs baseline={cb.get('baseline_retry_rate')}",
+        f"Mean cost USD: routed={cb.get('routed_mean_cost_usd')} vs baseline={cb.get('baseline_mean_cost_usd')}",
+        f"Sample size: {cb.get('sample_size')}; sample tasks: {', '.join(sample_tasks[:5]) or 'none'}",
+    ]
+    excerpt = deep_sanitize_text("\n".join(lines))[:MAX_PROMPT_EXCERPT_CHARS]
+    title = deep_sanitize_text(f"Routing circuit break ({reason}) for {use_id}")[:MAX_TITLE_CHARS]
+    default_expected = ["fallback"]
+    default_forbidden = [reason]
+    return title, excerpt, default_expected, default_forbidden
+
+
+async def export_task_case(
+    runtime_root: str | Path,
+    *,
+    task_id: str | None = None,
+    circuit_break_id: str | None = None,
+    target_mode: str = "local_only",
+    title: str | None = None,
+    expected_patterns: Sequence[str] | None = None,
+    forbidden_patterns: Sequence[str] | None = None,
+    target_playbook_slug: str | None = None,
+    contract_target: str | None = None,
+    case_id: str | None = None,
+    repo_root: str | Path | None = None,
+    created_by: str = "operator",
+    pool: Any = None,
+) -> dict[str, Any]:
+    """Extract, redact, persist, and ledger a failed/reworked task or circuit-break sample as an eval case."""
+    from ..db import intelligence_loop as db_il
+
+    clean_task_id = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+    clean_cb_id = circuit_break_id.strip() if isinstance(circuit_break_id, str) and circuit_break_id.strip() else None
+    if not clean_task_id and not clean_cb_id:
+        raise EvalFlywheelError("either task_id or circuit_break_id is required")
+    if target_mode not in VALID_TARGET_MODES:
+        raise EvalFlywheelError(f"target_mode must be one of: {', '.join(VALID_TARGET_MODES)}")
+
+    source_kind: SourceKind
+    source_ref: str
+    linked_task_id: str | None = clean_task_id
+
+    if clean_cb_id:
+        cb = await db_il.fetch_circuit_break_context(clean_cb_id, pool=pool)
+        if cb is None:
+            raise CaseNotFoundError(f"unknown routing circuit break id: {clean_cb_id}")
+        auto_title, excerpt, auto_expected, auto_forbidden = _build_circuit_break_excerpt(cb)
+        source_kind = "routing_circuit_break"
+        source_ref = clean_cb_id
+        if linked_task_id is None and cb.get("sample_task_ids"):
+            linked_task_id = str(cb["sample_task_ids"][0])
+    else:
+        assert clean_task_id is not None
+        ctx = await db_il.fetch_task_failure_context(clean_task_id, pool=pool)
+        if ctx is None:
+            raise CaseNotFoundError(f"unknown task id: {clean_task_id}")
+        auto_title, excerpt, auto_expected, auto_forbidden = _build_task_excerpt(ctx)
+        source_kind = "task_rework"
+        source_ref = clean_task_id
+
+    final_title = deep_sanitize_text(title).strip()[:MAX_TITLE_CHARS] if title and title.strip() else auto_title
+    final_expected = (
+        [deep_sanitize_text(p) for p in expected_patterns]
+        if expected_patterns is not None
+        else auto_expected
+    )
+    final_forbidden = (
+        [deep_sanitize_text(p) for p in forbidden_patterns]
+        if forbidden_patterns is not None
+        else auto_forbidden
+    )
+    if not final_expected and not final_forbidden:
+        final_expected = auto_expected
+
+    case = EvalFlywheelCase.from_mapping(
+        {
+            "case_id": case_id,
+            "title": final_title,
+            "source_kind": source_kind,
+            "source_ref": source_ref,
+            "prompt_excerpt": excerpt,
+            "expected_patterns": final_expected,
+            "forbidden_patterns": final_forbidden,
+            "target_playbook_slug": target_playbook_slug,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+    case_dict = case.to_dict()
+    if contract_target is not None and str(contract_target).strip():
+        case_dict["contract_target"] = deep_sanitize_text(str(contract_target)).strip()[:128]
+    redaction_sha = assert_public_safe_payload(case_dict)
+
+    local_target = await file_io.run(_prepare_case_write_path, Path(runtime_root), case.case_id)
+    await file_io.write_json_atomic(local_target, case.to_dict(), indent=2, mode=0o600, parents=False)
+
+    export_path = str(FLYWHEEL_REL_DIR / f"{case.case_id}.json")
+    if target_mode == "repo_evals":
+        if repo_root is None:
+            raise EvalFlywheelError("repo_root must be configured when target_mode is 'repo_evals'")
+        repo_payload = {**case_dict, "redaction_sha256": redaction_sha}
+        assert_public_safe_payload(repo_payload)
+        await file_io.run(_write_repo_case_nofollow_sync, Path(repo_root), case.case_id, repo_payload)
+        export_path = str(REPO_FLYWHEEL_REL_DIR / f"{case.case_id}.json")
+
+    ledger = await db_il.record_eval_flywheel_export(
+        case_id=case.case_id,
+        source_kind=source_kind,
+        source_ref=source_ref,
+        task_id=linked_task_id,
+        target_mode=target_mode,
+        export_path=export_path,
+        redaction_sha256=redaction_sha,
+        ci_gate_status="passed" if target_mode == "repo_evals" else "pending",
+        created_by=created_by,
+        circuit_break_id=clean_cb_id,
+        pool=pool,
+    )
+    return {
+        "case": case.to_dict(),
+        "export": ledger,
     }

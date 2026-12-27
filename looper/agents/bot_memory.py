@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db import bot_memories as db_bot_memories
+from ..db import intelligence_loop as db_intelligence_loop
 from . import bot_memory_guardrails as guardrails
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,42 @@ TOPIC_INDEX_MAX_CHARS = 800
 PROMPT_QUERY_TIMEOUT_SEC = 0.5
 _ENV_MIRROR_DIR = "LOOPER_BOT_MEMORY_DIR"
 _PROJECT_TAG_RE = re.compile(r"\[project:([^\]]+)\]", re.IGNORECASE)
+
+
+async def _emit_telemetry_fail_open(
+    bot_id: str,
+    event_kind: str,
+    *,
+    doc_key: str = "",
+    tier: str = "",
+    session_key: str | None = None,
+    guardrail_code: str | None = None,
+    outcome: str = "ok",
+    injected_chars: int = 0,
+    batch_id: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+    created_at: datetime | None = None,
+    pool: Any = None,
+) -> None:
+    """Best-effort bounded telemetry write that never blocks or fails the primary memory path."""
+    try:
+        async with asyncio.timeout(PROMPT_QUERY_TIMEOUT_SEC):
+            await db_intelligence_loop.record_bot_memory_telemetry(
+                bot_id,
+                event_kind,
+                doc_key=doc_key,
+                tier=tier,
+                session_key=session_key,
+                guardrail_code=guardrail_code,
+                outcome=outcome,
+                injected_chars=injected_chars,
+                batch_id=batch_id,
+                meta=meta,
+                created_at=created_at,
+                pool=pool,
+            )
+    except Exception:
+        logger.debug("bot_memory: fail-open telemetry skipped (%s/%s)", bot_id, event_kind, exc_info=True)
 
 
 def resolve_bot_memory_root(runtime_root: Path | None = None) -> Path:
@@ -235,19 +272,49 @@ async def write_bot_memory(
         )
 
     # Guardrail 1a: secret rejection before any mutation.
-    guardrails.check_no_secrets(content)
+    try:
+        guardrails.check_no_secrets(content)
+    except guardrails.BotMemoryGuardrailError:
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "guardrail_event",
+            doc_key=clean_key,
+            tier=guardrails.doc_tier(clean_key),
+            session_key=source_session,
+            guardrail_code="secret_detected",
+            outcome="blocked",
+            created_at=ts,
+            pool=pool,
+        )
+        raise
 
     existing = await db_bot_memories.get_memory(clean_bot, clean_key, pool=pool)
 
     # Guardrail 5: fail-closed concurrent write & 2s sibling burst barrier.
-    guardrails.check_concurrent_write_guard(
-        existing,
-        actor=actor,
-        source_session=source_session,
-        expected_version=expected_version,
-        expected_sha256=expected_sha256,
-        now=ts,
-    )
+    try:
+        guardrails.check_concurrent_write_guard(
+            existing,
+            actor=actor,
+            source_session=source_session,
+            expected_version=expected_version,
+            expected_sha256=expected_sha256,
+            now=ts,
+        )
+    except db_bot_memories.BotMemoryConflict as exc:
+        code = "burst_barrier_blocked" if exc.code == "sibling_burst_barrier" else "concurrent_conflict"
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "guardrail_event",
+            doc_key=clean_key,
+            tier=guardrails.doc_tier(clean_key),
+            session_key=source_session,
+            guardrail_code=code,
+            outcome="blocked",
+            meta={"conflict_code": exc.code},
+            created_at=ts,
+            pool=pool,
+        )
+        raise
 
     old_content = str(existing["content"]) if existing is not None else ""
     existing_tombstones = list(existing.get("tombstones") or ()) if existing is not None else []
@@ -343,6 +410,46 @@ async def write_bot_memory(
         await write_mirror_file(clean_bot, clean_key, saved["content"], runtime_root=runtime_root)
     except OSError:
         logger.debug("bot_memory: failed to mirror %s/%s", clean_bot, clean_key, exc_info=True)
+
+    # Fail-open telemetry: record deterministic guardrail events and operator overrides within 24h.
+    doc_tier_val = guardrails.doc_tier(clean_key)
+    for ev in events:
+        raw_code = str(ev.get("guardrail") or "")
+        if not raw_code:
+            continue
+        outcome_val = "restored" if "restored" in raw_code else ("blocked" if "blocked" in raw_code else "ok")
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "guardrail_event",
+            doc_key=clean_key,
+            tier=doc_tier_val,
+            session_key=source_session,
+            guardrail_code=raw_code,
+            outcome=outcome_val,
+            meta=ev,
+            created_at=ts,
+            pool=pool,
+        )
+    if actor == "operator" and not events:
+        try:
+            async with asyncio.timeout(PROMPT_QUERY_TIMEOUT_SEC):
+                recent_gr = await db_intelligence_loop.recent_guardrail_event_for_doc(
+                    clean_bot, clean_key, within_hours=24, now=ts, pool=pool
+                )
+            if recent_gr is not None:
+                await _emit_telemetry_fail_open(
+                    clean_bot,
+                    "false_positive_override",
+                    doc_key=clean_key,
+                    tier=doc_tier_val,
+                    guardrail_code=recent_gr.get("guardrail_code"),
+                    outcome="ok",
+                    meta={"overridden_event_id": recent_gr.get("event_id"), "reason": reason},
+                    created_at=ts,
+                    pool=pool,
+                )
+        except Exception:
+            logger.debug("bot_memory: fail-open override check skipped for %s/%s", clean_bot, clean_key, exc_info=True)
     return saved, events
 
 
@@ -373,6 +480,38 @@ async def undo_bot_memory(
             await write_mirror_file(clean_bot, doc["doc_key"], doc["content"], runtime_root=runtime_root)
         except OSError:
             logger.debug("bot_memory: failed to mirror undone %s/%s", clean_bot, doc["doc_key"], exc_info=True)
+    effective_batch = undone_batch or batch_id
+    if effective_batch:
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "tidy_undo",
+            doc_key=clean_key or guardrails.MEMORY_DOC,
+            tier=guardrails.doc_tier(clean_key or guardrails.MEMORY_DOC),
+            outcome="undone",
+            batch_id=effective_batch,
+            meta={"restored_count": len(restored), "actor": actor, "reason": reason},
+            pool=pool,
+        )
+    elif actor == "operator" and restored:
+        target_key = clean_key or restored[0]["doc_key"]
+        try:
+            async with asyncio.timeout(PROMPT_QUERY_TIMEOUT_SEC):
+                recent_gr = await db_intelligence_loop.recent_guardrail_event_for_doc(
+                    clean_bot, target_key, within_hours=24, pool=pool
+                )
+            if recent_gr is not None:
+                await _emit_telemetry_fail_open(
+                    clean_bot,
+                    "false_positive_override",
+                    doc_key=target_key,
+                    tier=guardrails.doc_tier(target_key),
+                    guardrail_code=recent_gr.get("guardrail_code"),
+                    outcome="undone",
+                    meta={"overridden_event_id": recent_gr.get("event_id"), "reason": reason},
+                    pool=pool,
+                )
+        except Exception:
+            logger.debug("bot_memory: fail-open undo override check skipped", exc_info=True)
     return restored, undone_batch
 
 
@@ -653,6 +792,15 @@ async def render_bot_memory_section(
         return "", 0
 
     if not docs:
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "prompt_inject",
+            doc_key=guardrails.MEMORY_DOC,
+            tier="tier2_hot_memory",
+            outcome="miss",
+            injected_chars=0,
+            pool=pool,
+        )
         return "", 0
 
     by_key = {d["doc_key"]: d for d in docs}
@@ -669,8 +817,13 @@ async def render_bot_memory_section(
         if d["doc_key"].startswith("memory/") and d["doc_key"] != guardrails.ARCHIVE_DOC and d["chars"] > 0
     ]
     parts: list[str] = []
+    active_tiers: list[str] = []
+    soul_doc = by_key.get(guardrails.SOUL_DOC)
+    if soul_doc and int(soul_doc.get("chars") or 0) > 0:
+        active_tiers.append("tier1_soul")
     if mem_body:
         parts.append(mem_body)
+        active_tiers.append("tier2_hot_memory")
     if topic_docs:
         topic_lines = [
             f"- `{d['doc_key']}` (v{d['version']}, {d['chars']} chars)"
@@ -681,11 +834,35 @@ async def render_bot_memory_section(
             + "\n".join(topic_lines)
         )[:TOPIC_INDEX_MAX_CHARS]
         parts.append(topic_block)
+        active_tiers.append("tier3_topic")
+    archive_doc = by_key.get(guardrails.ARCHIVE_DOC)
+    if archive_doc and int(archive_doc.get("chars") or 0) > 0:
+        active_tiers.append("tier4_archive")
 
     combined = "\n\n".join(parts).strip()
     if not combined:
+        await _emit_telemetry_fail_open(
+            clean_bot,
+            "prompt_inject",
+            doc_key=guardrails.MEMORY_DOC,
+            tier="tier2_hot_memory",
+            outcome="miss",
+            injected_chars=0,
+            pool=pool,
+        )
         return "", mem_version
-    return guardrails.frame_untrusted_bot_memory(clean_bot, combined)[:max_chars], mem_version
+    rendered = guardrails.frame_untrusted_bot_memory(clean_bot, combined)[:max_chars]
+    await _emit_telemetry_fail_open(
+        clean_bot,
+        "prompt_inject",
+        doc_key=guardrails.MEMORY_DOC,
+        tier=active_tiers[0] if active_tiers else "tier2_hot_memory",
+        outcome="hit",
+        injected_chars=len(rendered),
+        meta={"tiers": active_tiers, "memory_version": mem_version},
+        pool=pool,
+    )
+    return rendered, mem_version
 
 
 def _strip_memory_fence_body(rendered: str) -> list[str]:

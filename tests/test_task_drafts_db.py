@@ -523,7 +523,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "work_items.answer", "work_items.done", "work_items.cancel",
         # Event-driven Automations, --precheck zero-token gating, and watch-pr loop (default-off); no Manager tool.
         "automations.create", "automations.list", "automations.get", "automations.update",
-        "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr"}
+        "automations.delete", "automations.trigger", "automations.runs_list", "automations.watch_pr",
+        # M3 Track A intelligence-loop observability, unpriced_runs diagnosis, and eval flywheel export; operator-only.
+        "metrics.intelligence_loop", "metrics.unpriced_runs_diagnose",
+        "eval_flywheel.export_task_case", "eval_flywheel.list_exports"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

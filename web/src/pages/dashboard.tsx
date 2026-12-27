@@ -7,6 +7,7 @@ import { DashboardGates } from "@/components/dashboard-gates";
 import { StatusCard } from "@/components/status-card";
 import { ManagerSessions } from "@/components/manager-sessions";
 import { CollaborationMetricsSection } from "@/components/collaboration-metrics-section";
+import { IntelligenceLoopDashboard } from "@/components/intelligence-loop-dashboard";
 import { TaskQualitySection } from "@/components/task-quality-section";
 import { ScheduleTime } from "@/components/project-schedules";
 import {
@@ -919,6 +920,7 @@ export function DashboardPage({ onNavigate }: { onNavigate?: (target: string) =>
         <ManagerMetricsSection />
         <CollaborationMetricsSection />
         <TaskQualitySection />
+        <IntelligenceLoopDashboard />
         <Concurrency projects={overview.projects} idle={overview.idle_projects} />
         {overview.schedules.total > 0 && <Schedules schedules={overview.schedules} />}
         <Spend spend={overview.spend_today} onNavigate={onNavigate} />

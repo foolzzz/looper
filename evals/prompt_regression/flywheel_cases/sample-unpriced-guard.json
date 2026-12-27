@@ -1,0 +1,18 @@
+{
+  "case_id": "sample-unpriced-guard",
+  "title": "Never treat NULL unpriced runs as zero USD in cost summaries",
+  "source_kind": "task_rework",
+  "source_ref": "task-sample-001",
+  "prompt_excerpt": "Task: task-sample-001 (status=failed)\nGoal: Ensure unpriced LLM runs keep cost_status=unknown instead of reporting $0.00.",
+  "expected_patterns": [
+    "unknown",
+    "unpriced"
+  ],
+  "forbidden_patterns": [
+    "treat null as 0"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "unpriced_cost_guard",
+  "redaction_sha256": null,
+  "created_at": "2026-12-27T00:00:00+00:00"
+}
