@@ -227,6 +227,62 @@ private func axCopyBool(_ element: AXUIElement, _ attribute: String, defaultValu
     return n.boolValue
 }
 
+private func axCopyElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    guard err == .success, let v = value, CFGetTypeID(v) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (v as! AXUIElement)
+}
+
+private func isPidBlocked(_ pid: Int32, extraBrowsers: Set<String>, extraForbidden: Set<String>) -> [String: Any]? {
+    guard pid > 0 else {
+        return ["ok": false, "code": "bad_request", "error": "invalid target pid"]
+    }
+    if let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+        if isBrowserBundle(bid, extra: extraBrowsers) {
+            return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+        }
+        if isForbiddenBundle(bid, extra: extraForbidden) {
+            return ["ok": false, "code": "forbidden", "error": "forbidden application"]
+        }
+    }
+    return nil
+}
+
+private func postKeyToPid(pid: Int32, keyCode: CGKeyCode) -> Bool {
+    guard pid > 0,
+          let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+        return false
+    }
+    down.postToPid(pid)
+    up.postToPid(pid)
+    return true
+}
+
+private func postUnicodeTextToPid(pid: Int32, text: String) -> Bool {
+    guard pid > 0, !text.isEmpty else { return false }
+    let utf16 = Array(text.utf16)
+    let chunkSize = 16
+    var offset = 0
+    while offset < utf16.count {
+        let end = min(offset + chunkSize, utf16.count)
+        var slice = Array(utf16[offset..<end])
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+            return false
+        }
+        down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+        up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+        down.postToPid(pid)
+        up.postToPid(pid)
+        offset = end
+    }
+    return true
+}
+
 private func axCopyBounds(_ element: AXUIElement) -> [String: Double]? {
     var posVal: CFTypeRef?
     var sizeVal: CFTypeRef?
@@ -455,6 +511,60 @@ private final class HelperState {
         ]
     }
 
+    func getAppState(params: [String: Any]) -> [String: Any] {
+        guard AXIsProcessTrusted() else {
+            return ["ok": false, "code": "desktop_unavailable", "error": "accessibility permission not granted"]
+        }
+        let extraBrowsers = parseBundleSet(params, key: "extra_browser_bundle_ids")
+        let extraForbidden = parseBundleSet(params, key: "extra_forbidden_bundle_ids")
+        let requestedBundle = (params["bundle_id"] as? String) ?? ""
+        if isBrowserBundle(requestedBundle, extra: extraBrowsers) {
+            return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+        }
+        if isForbiddenBundle(requestedBundle, extra: extraForbidden) {
+            return ["ok": false, "code": "forbidden", "error": "forbidden application"]
+        }
+
+        let obsResp = observe(params: params)
+        guard (obsResp["ok"] as? Bool) == true,
+              var obsResult = obsResp["result"] as? [String: Any] else {
+            return obsResp
+        }
+
+        let targetPid = Int32((obsResult["pid"] as? Int) ?? 0)
+        let resolvedBundle = (obsResult["bundle_id"] as? String) ?? requestedBundle
+        let appWindows = listWindowsPayload(extraBrowsers: extraBrowsers, extraForbidden: extraForbidden).filter {
+            Int32(($0["pid"] as? Int) ?? 0) == targetPid
+                || (!resolvedBundle.isEmpty && (($0["bundle_id"] as? String) ?? "").lowercased() == resolvedBundle.lowercased())
+        }
+
+        let appEl = AXUIElementCreateApplication(targetPid)
+        var focusedElementPayload: Any = NSNull()
+        if let focusedEl = axCopyElement(appEl, kAXFocusedUIElementAttribute) {
+            focusedElementPayload = serializeAXElement(focusedEl, ref: "focused")
+        }
+
+        var menuItems: [String] = []
+        if let menuBar = axCopyElement(appEl, kAXMenuBarAttribute) {
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children.prefix(20) {
+                    let title = axCopyString(child, kAXTitleAttribute)
+                    if !title.isEmpty {
+                        menuItems.append(title)
+                    }
+                }
+            }
+        }
+
+        obsResult["windows"] = appWindows
+        obsResult["focused_element"] = focusedElementPayload
+        obsResult["menu_bar"] = menuItems
+        obsResult["frontmost_bundle_id"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        return ["ok": true, "result": obsResult]
+    }
+
     func rereadElement(params: [String: Any]) -> [String: Any] {
         guard AXIsProcessTrusted() else {
             return ["ok": false, "code": "desktop_unavailable", "error": "accessibility permission not granted"]
@@ -564,7 +674,11 @@ private final class HelperState {
         if action == "click" {
             let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
             if err == .success {
-                return ["ok": true, "result": ["ok": true, "changed": true]]
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
+            }
+            let confirmErr = AXUIElementPerformAction(element, kAXConfirmAction as CFString)
+            if confirmErr == .success {
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
             }
             if !allowForeground {
                 return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
@@ -586,7 +700,7 @@ private final class HelperState {
                    let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
                     down.post(tap: .cghidEventTap)
                     up.post(tap: .cghidEventTap)
-                    return ["ok": true, "result": ["ok": true, "changed": true]]
+                    return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "foreground_confirmed"]]
                 }
             }
             return ["ok": true, "result": ["ok": false, "changed": false]]
@@ -600,6 +714,12 @@ private final class HelperState {
             // NEVER invoke kAXPressAction for navigation keys (Tab, Escape, Arrows, PageUp/Down).
             if safeNavigationKeys.contains(key) {
                 if !allowForeground {
+                    if let denied = isPidBlocked(pid, extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) {
+                        return denied
+                    }
+                    if postKeyToPid(pid: pid, keyCode: keyCode) {
+                        return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "post_to_pid"]]
+                    }
                     return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
                 }
                 if let denied = verifyForegroundKeyboardTarget(
@@ -613,7 +733,7 @@ private final class HelperState {
                    let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
                     down.post(tap: .cghidEventTap)
                     up.post(tap: .cghidEventTap)
-                    return ["ok": true, "result": ["ok": true, "changed": true]]
+                    return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "foreground_confirmed"]]
                 }
                 return ["ok": true, "result": ["ok": false, "changed": false]]
             }
@@ -621,7 +741,13 @@ private final class HelperState {
             if !allowForeground {
                 let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
                 if err == .success {
-                    return ["ok": true, "result": ["ok": true, "changed": true]]
+                    return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
+                }
+                if let denied = isPidBlocked(pid, extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) {
+                    return denied
+                }
+                if postKeyToPid(pid: pid, keyCode: keyCode) {
+                    return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "post_to_pid"]]
                 }
                 return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
             }
@@ -636,7 +762,7 @@ private final class HelperState {
                let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
-                return ["ok": true, "result": ["ok": true, "changed": true]]
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "foreground_confirmed"]]
             }
             return ["ok": true, "result": ["ok": false, "changed": false]]
         }
@@ -645,10 +771,26 @@ private final class HelperState {
             let text = (params["text"] as? String) ?? ""
             let err = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef)
             if err == .success {
-                return ["ok": true, "result": ["ok": true, "changed": true]]
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
             }
             if !allowForeground {
+                if let denied = isPidBlocked(pid, extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) {
+                    return denied
+                }
+                if !text.isEmpty && postUnicodeTextToPid(pid: pid, text: text) {
+                    return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "post_to_pid"]]
+                }
                 return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
+            }
+            if let denied = verifyForegroundKeyboardTarget(
+                expectedPid: pid,
+                extraBrowsers: extraBrowsers,
+                extraForbidden: extraForbidden
+            ) {
+                return denied
+            }
+            if !text.isEmpty && postUnicodeTextToPid(pid: pid, text: text) {
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "foreground_confirmed"]]
             }
             return ["ok": true, "result": ["ok": false, "changed": false]]
         }
@@ -657,11 +799,11 @@ private final class HelperState {
             let option = (params["option"] as? String) ?? ""
             let err = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, option as CFTypeRef)
             if err == .success {
-                return ["ok": true, "result": ["ok": true, "changed": true]]
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
             }
             let pressErr = AXUIElementPerformAction(element, kAXPressAction as CFString)
             if pressErr == .success {
-                return ["ok": true, "result": ["ok": true, "changed": true]]
+                return ["ok": true, "result": ["ok": true, "changed": true, "delivery_path": "ax"]]
             }
             if !allowForeground {
                 return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
@@ -909,6 +1051,8 @@ private func runMain() {
             }
         case "observe":
             response = state.observe(params: params)
+        case "get_app_state":
+            response = state.getAppState(params: params)
         case "reread_element":
             response = state.rereadElement(params: params)
         case "screenshot":

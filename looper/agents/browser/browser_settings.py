@@ -23,6 +23,7 @@ ENABLED_KEY = "browser.enabled"
 USER_CHROME_KEY = "browser.user_chrome"
 DESKTOP_KEY = "browser.desktop"
 ANNOTATIONS_ENABLED_KEY = "browser.annotations.enabled"
+DESKTOP_BACKGROUND_V2_KEY = "browser.desktop.background_v2.enabled"
 EMBEDDED_KEY = "browser.embedded.enabled"
 RETENTION_DAYS_KEY = "browser.retention_days"
 DEFAULT_RETENTION_DAYS = 7
@@ -41,6 +42,7 @@ _enabled = False
 _user_chrome = False
 _desktop = False
 _annotations_enabled = False
+_desktop_background_v2 = False
 _embedded = False
 _retention_days = DEFAULT_RETENTION_DAYS
 _generation = 0  # counts the times the master switch was turned off: state queued before that is stale
@@ -66,6 +68,16 @@ def set_annotations_enabled(value: bool) -> None:
     """Apply the page annotations switch in memory only."""
     global _annotations_enabled
     _annotations_enabled = bool(value)
+
+
+def desktop_background_v2_enabled() -> bool:
+    return _desktop_background_v2
+
+
+def set_desktop_background_v2_enabled(value: bool) -> None:
+    """Apply the Mode C background v2 switch in memory (default off)."""
+    global _desktop_background_v2
+    _desktop_background_v2 = bool(value)
 
 
 def embedded_enabled() -> bool:
@@ -128,11 +140,12 @@ def _parse_retention_days(raw: str | None) -> int:
 
 def apply_stored(stored: Mapping[str, str]) -> None:
     """Apply the rows read from ``system_settings``; absent keys and unknown values stay off/default."""
-    global _user_chrome, _desktop, _annotations_enabled, _embedded, _retention_days
+    global _user_chrome, _desktop, _annotations_enabled, _desktop_background_v2, _embedded, _retention_days
     set_enabled(_stored_switch(stored.get(ENABLED_KEY)))
     _user_chrome = _stored_switch(stored.get(USER_CHROME_KEY))
     _desktop = _stored_switch(stored.get(DESKTOP_KEY))
     _annotations_enabled = _stored_switch(stored.get(ANNOTATIONS_ENABLED_KEY))
+    _desktop_background_v2 = _stored_switch(stored.get(DESKTOP_BACKGROUND_V2_KEY))
     _embedded = _stored_switch(stored.get(EMBEDDED_KEY))
     _retention_days = _parse_retention_days(stored.get(RETENTION_DAYS_KEY))
 
