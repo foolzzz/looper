@@ -513,6 +513,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Per-Bot 4-tier operational memory, bidirectional mirror, RFC 0001 Tidy-up, 1-click Undo & convergence; operator-only.
         "bot_memories.list", "bot_memories.get", "bot_memories.update",
         "bot_memories.undo", "bot_memories.tidy", "bot_memories.converge",
+        # Host Credential Broker (M4 Track B, #2294): operator-only status, lease listing, revocation & default-off toggle.
+        "credential_broker.status", "credential_broker.list_leases",
+        "credential_broker.revoke_lease", "credential_broker.update_config",
         # Code-level merge contract gates and decision ledger (default off); operator-only, no Manager tool.
         "contract_gates.policy_get", "contract_gates.policy_set",
         "contract_gates.preapproval_create", "contract_gates.preapproval_revoke",

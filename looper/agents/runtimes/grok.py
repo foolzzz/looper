@@ -245,13 +245,7 @@ class GrokRuntime(RuntimeAdapter):
         command."""
         binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         visible = {**child_env.inherited(), **dict(launch.env)}
-        env = {**_grok_env(visible), **dict(binding.env), **dict(FIXED_ENV)}
-        from .. import credential_broker
-
-        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
-        if broker_route is not None:
-            return credential_broker.apply_broker_env(env, runtime_type=self.type, route=broker_route)
-        return env
+        return {**_grok_env(visible), **dict(binding.env), **dict(FIXED_ENV)}
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch, max_turns: int) -> list[str]:
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
