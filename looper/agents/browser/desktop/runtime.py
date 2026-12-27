@@ -24,9 +24,11 @@ from .. import browser_settings
 from .cli_commands import default_socket_path
 from .policy import REDACTED_VALUE
 from .tools import (
+    ALL_DESKTOP_TOOL_SPECS,
+    ALL_DESKTOP_TOOL_SPECS_BY_NAME,
+    DESKTOP_BACKGROUND_V2_TOOL_NAMES,
     DESKTOP_TOOL_NAMES,
     DESKTOP_TOOL_SPECS,
-    DESKTOP_TOOL_SPECS_BY_NAME,
     DesktopCaller,
     DesktopSession,
     DesktopToolRunner,
@@ -42,12 +44,12 @@ _DESKTOP_REFUSAL = (
 )
 
 DESKTOP_READ_TOOL_NAMES: frozenset[str] = frozenset(
-    spec.name for spec in DESKTOP_TOOL_SPECS if spec.kind == "read"
+    spec.name for spec in ALL_DESKTOP_TOOL_SPECS if spec.kind == "read"
 )
 DESKTOP_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
-    spec.name for spec in DESKTOP_TOOL_SPECS if spec.kind == "write"
+    spec.name for spec in ALL_DESKTOP_TOOL_SPECS if spec.kind == "write"
 )
-DESKTOP_ALL_TOOL_NAMES: frozenset[str] = DESKTOP_TOOL_NAMES
+DESKTOP_ALL_TOOL_NAMES: frozenset[str] = DESKTOP_TOOL_NAMES | DESKTOP_BACKGROUND_V2_TOOL_NAMES
 DESKTOP_FORBIDDEN_TOOL_NAMES: frozenset[str] = frozenset({"desktop_confirm", "desktop_grant_decide"})
 
 
@@ -170,8 +172,10 @@ class DesktopRuntimeManager:
         """Execute one model-callable Mode C desktop tool off the event loop."""
         if not is_desktop_allowed(caller):
             raise OpError(ErrorCode.FORBIDDEN, _DESKTOP_REFUSAL)
-        if tool_name not in DESKTOP_TOOL_SPECS_BY_NAME:
+        if tool_name not in ALL_DESKTOP_TOOL_SPECS_BY_NAME:
             raise OpError(ErrorCode.FORBIDDEN, f"tool {tool_name!r} is not callable by agents")
+        if tool_name in DESKTOP_BACKGROUND_V2_TOOL_NAMES and not browser_settings.desktop_background_v2_enabled():
+            raise OpError(ErrorCode.FORBIDDEN, f"tool {tool_name!r} requires browser.desktop.background_v2.enabled")
 
         await self._drain_lifecycle(owner_key)
         lock = self._lock_for(owner_key)
@@ -366,6 +370,7 @@ class DesktopRuntimeManager:
 _runtime_singleton: DesktopRuntimeManager | None = None
 _socket_path_override: Path | None = None
 _manager_tools_cache: tuple[Tool, ...] | None = None
+_manager_tools_v2_cache: tuple[Tool, ...] | None = None
 _manager_tools_by_name_cache: Mapping[str, Tool] | None = None
 
 
@@ -460,10 +465,10 @@ def _make_manager_handler(tool_name: str):
     return _handler
 
 
-def _ensure_tools_built() -> tuple[tuple[Tool, ...], Mapping[str, Tool]]:
-    global _manager_tools_cache, _manager_tools_by_name_cache
-    if _manager_tools_cache is None or _manager_tools_by_name_cache is None:
-        built = tuple(
+def _ensure_tools_built() -> tuple[tuple[Tool, ...], tuple[Tool, ...], Mapping[str, Tool]]:
+    global _manager_tools_cache, _manager_tools_v2_cache, _manager_tools_by_name_cache
+    if _manager_tools_cache is None or _manager_tools_v2_cache is None or _manager_tools_by_name_cache is None:
+        base = tuple(
             RestrictedTool(
                 name=spec.name,
                 description=spec.description,
@@ -475,15 +480,28 @@ def _ensure_tools_built() -> tuple[tuple[Tool, ...], Mapping[str, Tool]]:
             )
             for spec in DESKTOP_TOOL_SPECS
         )
-        _manager_tools_cache = built
-        _manager_tools_by_name_cache = {tool.name: tool for tool in built}
-    return _manager_tools_cache, _manager_tools_by_name_cache
+        v2 = tuple(
+            RestrictedTool(
+                name=spec.name,
+                description=spec.description,
+                schema=dict(spec.parameters),
+                risk=Risk.READ if spec.kind == "read" else Risk.WRITE,
+                run=_make_manager_handler(spec.name),
+                audience=Audience.OPERATOR,
+                refusal=_DESKTOP_REFUSAL,
+            )
+            for spec in ALL_DESKTOP_TOOL_SPECS
+        )
+        _manager_tools_cache = base
+        _manager_tools_v2_cache = v2
+        _manager_tools_by_name_cache = {tool.name: tool for tool in v2}
+    return _manager_tools_cache, _manager_tools_v2_cache, _manager_tools_by_name_cache
 
 
 def all_desktop_tools() -> tuple[Tool, ...]:
-    """Return cached ``ops.Tool`` adapters for all 11 model-callable Mode C desktop tools."""
-    tools, _ = _ensure_tools_built()
-    return tools
+    """Return cached ``ops.Tool`` adapters for the active Mode C desktop tool set."""
+    base, v2, _ = _ensure_tools_built()
+    return v2 if browser_settings.desktop_background_v2_enabled() else base
 
 
 def manager_desktop_tools() -> tuple[Tool, ...]:
@@ -494,7 +512,7 @@ def manager_desktop_tools() -> tuple[Tool, ...]:
 
 
 def manager_desktop_tool(name: str) -> Tool | None:
-    _, by_name = _ensure_tools_built()
+    _, _, by_name = _ensure_tools_built()
     return by_name.get(name)
 
 

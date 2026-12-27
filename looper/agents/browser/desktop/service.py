@@ -171,6 +171,7 @@ class _SessionState:
     action_seq: int = 0
     paused_for_takeover: bool = False
     stopped: threading.Event = field(default_factory=threading.Event)
+    last_app_state_elements: dict[tuple[str, int], dict[str, dict[str, Any]]] = field(default_factory=dict)
 
 
 def mask_png_rects(png_bytes: bytes, rects: Iterable[Mapping[str, Any]]) -> bytes:
@@ -782,6 +783,12 @@ class DesktopService:
         if body.get("resume") is True:
             state.paused_for_takeover = False
 
+        mode = body.get("mode")
+        if mode == "app_state":
+            return self._handle_get_app_state(state, body)
+        if mode == "wait":
+            return self._handle_wait(state, body)
+
         if body.get("list_windows") is True:
             windows = self.driver.list_windows(extra_browser_bundle_ids=self._extra_browsers)
             sanitized = []
@@ -915,6 +922,369 @@ class DesktopService:
             "secure_field_count": len(obs.secure_rects),
             "active_indicator": ACTIVE_INDICATOR,
         }
+
+    def _validate_read_target(
+        self,
+        state: _SessionState,
+        bundle_id: Any,
+        *,
+        tool_name: str,
+    ) -> tuple[str, dict[str, Any]] | None:
+        if not isinstance(bundle_id, str) or not bundle_id.strip():
+            return "forbidden", {"reason": "bundle_id_required"}
+        if self.policy.is_browser_bundle(bundle_id):
+            self._best_effort_audit(
+                session_id=state.session_id,
+                seq=self._next_seq(state),
+                tool=tool_name,
+                arguments={"bundle_id": bundle_id},
+                target={"bundle_id": bundle_id},
+                kind="read",
+                effect=ActionEffect.READ.value,
+                decision="refused",
+                result="browser_app",
+                screenshots=[],
+            )
+            return "browser_app", {
+                "excluded": True,
+                "bundle_id": bundle_id,
+                "summary": "A browser window is present; browser contents are excluded from Mode C desktop access.",
+            }
+        if self.policy.is_forbidden_bundle(bundle_id):
+            self._best_effort_audit(
+                session_id=state.session_id,
+                seq=self._next_seq(state),
+                tool=tool_name,
+                arguments={"bundle_id": bundle_id},
+                target={"bundle_id": bundle_id},
+                kind="read",
+                effect=ActionEffect.READ.value,
+                decision="refused",
+                result="forbidden",
+                screenshots=[],
+            )
+            return "forbidden", {"reason": "forbidden_app", "bundle_id": bundle_id}
+        if not self.policy.has_read_grant(state.session_id, bundle_id):
+            return "forbidden", {"reason": "read_grant_required", "bundle_id": bundle_id}
+        health = self.driver.health()
+        if not health.get("accessibility_trusted", True):
+            return "desktop_unavailable", {"reason": "accessibility_not_trusted", "health": health}
+        return None
+
+    def _handle_get_app_state(self, state: _SessionState, body: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        bundle_id = body.get("bundle_id")
+        if denied := self._validate_read_target(state, bundle_id, tool_name="desktop.get_app_state"):
+            return denied
+        assert isinstance(bundle_id, str)
+
+        window_id = body.get("window_id")
+        resolved_wid = int(window_id) if isinstance(window_id, int) and not isinstance(window_id, bool) else None
+        raw_depth = body.get("max_depth", 6)
+        raw_nodes = body.get("max_nodes", 200)
+        max_depth = max(1, min(12, int(raw_depth))) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 6
+        max_nodes = max(1, min(500, int(raw_nodes))) if isinstance(raw_nodes, int) and not isinstance(raw_nodes, bool) else 200
+
+        try:
+            getter = getattr(self.driver, "get_app_state", None)
+            if callable(getter):
+                raw = getter(bundle_id, resolved_wid, max_depth=max_depth, max_nodes=max_nodes)
+            else:
+                raw = self.driver.observe(bundle_id, resolved_wid)
+        except Exception as exc:
+            return "no_effect", {"reason": "observe_failed", "detail": exc.__class__.__name__}
+
+        resolved_bundle = str(raw.get("bundle_id") or bundle_id)
+        if self.policy.is_browser_bundle(resolved_bundle):
+            return "browser_app", {
+                "excluded": True,
+                "bundle_id": resolved_bundle,
+                "summary": "A browser window is present; browser contents are excluded from Mode C desktop access.",
+            }
+        if self.policy.is_forbidden_bundle(resolved_bundle):
+            return "forbidden", {"reason": "forbidden_app", "bundle_id": resolved_bundle}
+
+        obs = self.policy.create_observation(
+            session_id=state.session_id,
+            bundle_id=resolved_bundle,
+            pid=int(raw.get("pid", 0)),
+            window_id=int(raw.get("window_id", 0)),
+            title=str(raw.get("title") or ""),
+            raw_elements=raw.get("elements") or (),
+        )
+        current_elements = {el.ref: el.to_dict() for el in obs.elements_by_ref.values()}
+        delta_key = (normalize_bundle_id(obs.bundle_id), obs.window_id)
+        prev_elements = state.last_app_state_elements.get(delta_key)
+        delta = _compute_element_delta(prev_elements, current_elements)
+        state.last_app_state_elements[delta_key] = current_elements
+
+        focused_raw = raw.get("focused_element")
+        focused_safe: dict[str, Any] | None = None
+        if isinstance(focused_raw, Mapping):
+            is_sec = bool(focused_raw.get("is_secure")) or str(focused_raw.get("role") or "") == "AXSecureTextField"
+            focused_safe = {
+                "ref": str(focused_raw.get("ref") or "focused"),
+                "role": str(focused_raw.get("role") or "AXUnknown"),
+                "title": str(focused_raw.get("title") or ""),
+                "description": str(focused_raw.get("description") or ""),
+                "value": REDACTED_VALUE if is_sec else str(focused_raw.get("value") or ""),
+                "is_secure": is_sec,
+                "enabled": bool(focused_raw.get("enabled", True)),
+            }
+
+        raw_windows = raw.get("windows")
+        safe_windows: list[dict[str, Any]] = []
+        if isinstance(raw_windows, list):
+            for win in raw_windows:
+                if not isinstance(win, Mapping):
+                    continue
+                bid = str(win.get("bundle_id") or resolved_bundle)
+                if self.policy.is_browser_bundle(bid) or self.policy.is_forbidden_bundle(bid):
+                    continue
+                safe_windows.append({
+                    "window_id": int(win.get("window_id", 0)),
+                    "pid": int(win.get("pid", obs.pid)),
+                    "bundle_id": bid,
+                    "title": str(win.get("title") or ""),
+                    "bounds": dict(win.get("bounds") or {}),
+                    "layer": int(win.get("layer", 0)),
+                })
+
+        menu_bar = [str(item) for item in (raw.get("menu_bar") or []) if isinstance(item, str)][:20]
+
+        seq = self._next_seq(state)
+        if not self._write_audit_fail_closed(
+            session_id=state.session_id,
+            seq=seq,
+            tool="desktop.get_app_state",
+            arguments={"bundle_id": resolved_bundle, "window_id": obs.window_id},
+            target={"bundle_id": resolved_bundle, "window_id": obs.window_id, "title": obs.title},
+            kind="read",
+            effect=ActionEffect.READ.value,
+            decision="allowed",
+            result="ok",
+            screenshots=[],
+        ):
+            return "audit_unavailable", {"reason": "audit_write_failed"}
+        self._touch(state)
+        return "ok", {
+            "observation_id": obs.observation_id,
+            "bundle_id": obs.bundle_id,
+            "pid": obs.pid,
+            "window_id": obs.window_id,
+            "title": obs.title,
+            "snapshot_hash": obs.snapshot_hash,
+            "elements": list(current_elements.values()),
+            "windows": safe_windows,
+            "focused_element": focused_safe,
+            "menu_bar": menu_bar,
+            "delta": delta,
+            "secure_field_count": len(obs.secure_rects),
+            "active_indicator": ACTIVE_INDICATOR,
+        }
+
+    def _handle_wait(self, state: _SessionState, body: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        bundle_id = body.get("bundle_id")
+        if denied := self._validate_read_target(state, bundle_id, tool_name="desktop.wait"):
+            return denied
+        assert isinstance(bundle_id, str)
+
+        condition = body.get("condition")
+        if condition not in {"text_appears", "element_appears", "element_gone", "window_appears"}:
+            return "bad_request", {"reason": "invalid_condition"}
+
+        query = body.get("query")
+        if not isinstance(query, Mapping):
+            return "bad_request", {"reason": "query_required"}
+        q_text = query.get("text")
+        q_role = query.get("role")
+        q_name = query.get("name")
+        if q_text is not None and not isinstance(q_text, str):
+            return "bad_request", {"reason": "invalid_query_text"}
+        if q_role is not None and not isinstance(q_role, str):
+            return "bad_request", {"reason": "invalid_query_role"}
+        if q_name is not None and not isinstance(q_name, str):
+            return "bad_request", {"reason": "invalid_query_name"}
+        if condition != "window_appears" and not any(
+            isinstance(v, str) and v.strip() for v in (q_text, q_role, q_name)
+        ):
+            return "bad_request", {"reason": "query_empty"}
+
+        raw_timeout_ms = body.get("timeout_ms", 5000)
+        if isinstance(raw_timeout_ms, bool) or not isinstance(raw_timeout_ms, (int, float)):
+            return "bad_request", {"reason": "invalid_timeout_ms"}
+        timeout_ms = int(raw_timeout_ms)
+        if not 50 <= timeout_ms <= 30000:
+            return "bad_request", {"reason": "timeout_ms_out_of_range"}
+
+        raw_poll_ms = body.get("poll_interval_ms", 250)
+        if isinstance(raw_poll_ms, bool) or not isinstance(raw_poll_ms, (int, float)):
+            return "bad_request", {"reason": "invalid_poll_interval_ms"}
+        poll_interval_ms = max(20, min(2000, int(raw_poll_ms)))
+
+        window_id = body.get("window_id")
+        resolved_wid = int(window_id) if isinstance(window_id, int) and not isinstance(window_id, bool) else None
+
+        started = time.monotonic()
+        deadline = started + (timeout_ms / 1000.0)
+        polls = 0
+
+        while True:
+            if state.stopped.is_set():
+                return "forbidden", {"reason": "session_revoked"}
+            polls += 1
+            if condition == "window_appears":
+                windows = self.driver.list_windows(extra_browser_bundle_ids=self._extra_browsers)
+                norm = normalize_bundle_id(bundle_id)
+                matched_win = None
+                for win in windows:
+                    if normalize_bundle_id(win.get("bundle_id")) != norm:
+                        continue
+                    if resolved_wid is not None and int(win.get("window_id", -1)) != resolved_wid:
+                        continue
+                    win_title = str(win.get("title") or "")
+                    if q_text and q_text.lower() not in win_title.lower():
+                        continue
+                    if q_name and q_name.lower() not in win_title.lower():
+                        continue
+                    matched_win = win
+                    break
+                if matched_win is not None:
+                    win_id = int(matched_win.get("window_id", 0))
+                    try:
+                        raw = self.driver.observe(bundle_id, win_id)
+                    except Exception:
+                        raw = {
+                            "bundle_id": str(matched_win.get("bundle_id") or bundle_id),
+                            "pid": int(matched_win.get("pid", 0)),
+                            "window_id": win_id,
+                            "title": str(matched_win.get("title") or ""),
+                            "elements": [],
+                        }
+                    obs = self.policy.create_observation(
+                        session_id=state.session_id,
+                        bundle_id=str(raw.get("bundle_id") or bundle_id),
+                        pid=int(raw.get("pid", 0)),
+                        window_id=int(raw.get("window_id", win_id)),
+                        title=str(raw.get("title") or ""),
+                        raw_elements=raw.get("elements") or (),
+                    )
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    seq = self._next_seq(state)
+                    if not self._write_audit_fail_closed(
+                        session_id=state.session_id,
+                        seq=seq,
+                        tool="desktop.wait",
+                        arguments={"bundle_id": obs.bundle_id, "condition": condition, "timeout_ms": timeout_ms},
+                        target={"bundle_id": obs.bundle_id, "window_id": obs.window_id},
+                        kind="read",
+                        effect=ActionEffect.READ.value,
+                        decision="allowed",
+                        result="ok",
+                        screenshots=[],
+                        duration_ms=elapsed_ms,
+                    ):
+                        return "audit_unavailable", {"reason": "audit_write_failed"}
+                    self._touch(state)
+                    return "ok", {
+                        "matched": True,
+                        "condition": condition,
+                        "observation_id": obs.observation_id,
+                        "bundle_id": obs.bundle_id,
+                        "window_id": obs.window_id,
+                        "title": obs.title,
+                        "matched_ref": None,
+                        "elements": [el.to_dict() for el in obs.elements_by_ref.values()],
+                        "elapsed_ms": elapsed_ms,
+                        "polls": polls,
+                        "active_indicator": ACTIVE_INDICATOR,
+                    }
+            else:
+                raw_obs: dict[str, Any] | None = None
+                try:
+                    raw_obs = self.driver.observe(bundle_id, resolved_wid)
+                except Exception:
+                    raw_obs = None
+                if raw_obs is not None:
+                    obs = self.policy.create_observation(
+                        session_id=state.session_id,
+                        bundle_id=str(raw_obs.get("bundle_id") or bundle_id),
+                        pid=int(raw_obs.get("pid", 0)),
+                        window_id=int(raw_obs.get("window_id", 0)),
+                        title=str(raw_obs.get("title") or ""),
+                        raw_elements=raw_obs.get("elements") or (),
+                    )
+                    elements = [el.to_dict() for el in obs.elements_by_ref.values()]
+                    matched_el = _find_matching_element(
+                        elements,
+                        window_title=obs.title,
+                        condition=condition,
+                        text=q_text,
+                        role=q_role,
+                        name=q_name,
+                    )
+                    satisfied = (matched_el is None) if condition == "element_gone" else (matched_el is not None)
+                    if satisfied:
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        seq = self._next_seq(state)
+                        if not self._write_audit_fail_closed(
+                            session_id=state.session_id,
+                            seq=seq,
+                            tool="desktop.wait",
+                            arguments={"bundle_id": obs.bundle_id, "condition": condition, "timeout_ms": timeout_ms},
+                            target={"bundle_id": obs.bundle_id, "window_id": obs.window_id},
+                            kind="read",
+                            effect=ActionEffect.READ.value,
+                            decision="allowed",
+                            result="ok",
+                            screenshots=[],
+                            duration_ms=elapsed_ms,
+                        ):
+                            return "audit_unavailable", {"reason": "audit_write_failed"}
+                        self._touch(state)
+                        return "ok", {
+                            "matched": True,
+                            "condition": condition,
+                            "observation_id": obs.observation_id,
+                            "bundle_id": obs.bundle_id,
+                            "window_id": obs.window_id,
+                            "title": obs.title,
+                            "matched_ref": None if matched_el is None else matched_el.get("ref"),
+                            "matched_element": matched_el,
+                            "elements": elements,
+                            "elapsed_ms": elapsed_ms,
+                            "polls": polls,
+                            "active_indicator": ACTIVE_INDICATOR,
+                        }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                self._best_effort_audit(
+                    session_id=state.session_id,
+                    seq=self._next_seq(state),
+                    tool="desktop.wait",
+                    arguments={"bundle_id": bundle_id, "condition": condition, "timeout_ms": timeout_ms},
+                    target={"bundle_id": bundle_id, "window_id": resolved_wid},
+                    kind="read",
+                    effect=ActionEffect.READ.value,
+                    decision="allowed",
+                    result="wait_timeout",
+                    screenshots=[],
+                    duration_ms=elapsed_ms,
+                )
+                self._touch(state)
+                return "ok", {
+                    "reason": "wait_timeout",
+                    "matched": False,
+                    "condition": condition,
+                    "bundle_id": bundle_id,
+                    "elapsed_ms": elapsed_ms,
+                    "polls": polls,
+                    "active_indicator": ACTIVE_INDICATOR,
+                }
+            # Interruptible sleep: SIGUSR1 / emergency stop wakes this immediately (< 200ms).
+            if state.stopped.wait(timeout=min(poll_interval_ms / 1000.0, remaining)):
+                return "forbidden", {"reason": "session_revoked"}
 
     def _collect_excluded_windows(
         self,
@@ -1448,6 +1818,10 @@ class DesktopService:
             return "audit_unavailable", {"reason": "after_screenshot_failed"}
 
         result_code = "ok" if (driver_result.get("ok", True) and changed) else "no_effect"
+        delivery_path = str(
+            driver_result.get("delivery_path")
+            or ("foreground_confirmed" if allow_foreground else "ax")
+        )
         audit_ok = self._write_audit_fail_closed(
             session_id=state.session_id,
             seq=seq,
@@ -1460,6 +1834,7 @@ class DesktopService:
                 "ref": ref,
                 "turn_id": turn_id,
                 "allow_foreground": allow_foreground,
+                "delivery_path": delivery_path,
                 **redacted_params,
             },
             target={
@@ -1484,6 +1859,7 @@ class DesktopService:
         return result_code, {
             "effect": effect.value,
             "changed": changed,
+            "delivery_path": delivery_path,
             "redacted": is_secure,
             "bundle_id": obs.bundle_id,
             "window_id": obs.window_id,
@@ -1594,3 +1970,62 @@ def _element_state_changed(
         "selected",
     )
     return any(before.get(k) != after.get(k) for k in keys)
+
+
+def _compute_element_delta(
+    previous: Mapping[str, Mapping[str, Any]] | None,
+    current: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    if previous is None:
+        return {
+            "initial": True,
+            "has_changes": True,
+            "added_refs": sorted(current.keys()),
+            "changed_refs": [],
+            "removed_refs": [],
+        }
+    added = sorted(ref for ref in current if ref not in previous)
+    removed = sorted(ref for ref in previous if ref not in current)
+    changed = sorted(
+        ref for ref in current if ref in previous and _element_state_changed(previous[ref], current[ref])
+    )
+    return {
+        "initial": False,
+        "has_changes": bool(added or removed or changed),
+        "added_refs": added,
+        "changed_refs": changed,
+        "removed_refs": removed,
+    }
+
+
+def _find_matching_element(
+    elements: Iterable[Mapping[str, Any]],
+    *,
+    window_title: str,
+    condition: str,
+    text: str | None,
+    role: str | None,
+    name: str | None,
+) -> dict[str, Any] | None:
+    text_needle = text.strip().lower() if isinstance(text, str) and text.strip() else None
+    role_needle = role.strip().lower() if isinstance(role, str) and role.strip() else None
+    name_needle = name.strip().lower() if isinstance(name, str) and name.strip() else None
+
+    if condition == "text_appears" and text_needle and text_needle in window_title.lower() and not role_needle and not name_needle:
+        return {"ref": None, "role": "AXWindow", "title": window_title}
+
+    for el in elements:
+        el_role = str(el.get("role") or "")
+        el_title = str(el.get("title") or "")
+        el_desc = str(el.get("description") or "")
+        el_val = "" if el.get("is_secure") else str(el.get("value") or "")
+        haystack = f"{el_title}\n{el_desc}\n{el_val}".lower()
+
+        if role_needle and el_role.lower() != role_needle:
+            continue
+        if name_needle and name_needle not in el_title.lower() and name_needle not in el_desc.lower():
+            continue
+        if text_needle and text_needle not in haystack:
+            continue
+        return dict(el)
+    return None

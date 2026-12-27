@@ -1,0 +1,599 @@
+"""Diagnostics and Aqua LaunchAgent lifecycle helpers for ``looper desktop``.
+
+Provides:
+- ``run_doctor``: non-intrusive 7-point health check covering LaunchAgent plist,
+  ``launchctl`` service state, Unix socket IPC reachability & latency, helper binary
+  code-signature identity, macOS Accessibility (AX) permission, Screen Recording
+  permission, and machine-wide exclusive lease state;
+- ``install_launch_agent`` / ``uninstall_launch_agent`` / ``restart_launch_agent``:
+  deterministic macOS Aqua GUI LaunchAgent management via ``launchctl bootstrap``,
+  ``bootout``, and ``kickstart -k`` (zero shell interpolation).
+"""
+
+from __future__ import annotations
+
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from .client import DesktopClient
+from .lease import MachineLease
+from .macos_driver import (
+    HELPER_BINARY_NAME,
+    HELPER_BUNDLE_ID,
+    default_helper_bundle_path,
+    inspect_code_signature,
+)
+
+DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
+
+CommandRunner = Callable[[Sequence[str], float], tuple[int, str, str]]
+ClientFactory = Callable[[Path], DesktopClient]
+
+_PID_RE = re.compile(r"\bpid\s*=\s*(\d+)")
+_STATE_RE = re.compile(r"\bstate\s*=\s*([A-Za-z0-9_-]+)")
+
+
+def default_launch_agent_path(label: str = DEFAULT_DESKTOP_LABEL) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def _default_run_cmd(argv: Sequence[str], timeout_s: float = 10.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except OSError as exc:
+        return 127, "", str(exc)
+    except subprocess.SubprocessError as exc:
+        return 124, "", str(exc)
+
+
+def _write_atomic_plist(path: Path, xml: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        raw = xml.encode("utf-8")
+        written = 0
+        while written < len(raw):
+            n = os.write(fd, raw[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+
+
+def _check_launch_agent_plist(plist_path: Path, *, expected_label: str) -> dict[str, Any]:
+    if not plist_path.exists() or plist_path.is_symlink():
+        return {
+            "id": "launch_agent_plist",
+            "status": "fail",
+            "ok": False,
+            "path": str(plist_path),
+            "detail": "LaunchAgent plist is not installed",
+            "remediation": "Run `looper desktop install-agent` to install the Aqua LaunchAgent.",
+        }
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+    except Exception as exc:
+        return {
+            "id": "launch_agent_plist",
+            "status": "fail",
+            "ok": False,
+            "path": str(plist_path),
+            "detail": f"LaunchAgent plist could not be parsed: {exc}",
+            "remediation": "Run `looper desktop install-agent` to regenerate the LaunchAgent plist.",
+        }
+    session_type = data.get("LimitLoadToSessionType")
+    label = data.get("Label")
+    ok = session_type == "Aqua" and label == expected_label
+    return {
+        "id": "launch_agent_plist",
+        "status": "ok" if ok else "fail",
+        "ok": ok,
+        "path": str(plist_path),
+        "label": label,
+        "session_type": session_type,
+        "detail": (
+            "Aqua LaunchAgent plist installed"
+            if ok
+            else f"Expected Label={expected_label!r} and LimitLoadToSessionType='Aqua' (got {label!r}, {session_type!r})"
+        ),
+        "remediation": None if ok else "Run `looper desktop install-agent` to repair the Aqua LaunchAgent plist.",
+    }
+
+
+def _check_launchctl_service(
+    *,
+    label: str,
+    uid: int,
+    platform: str,
+    run_cmd: CommandRunner,
+) -> dict[str, Any]:
+    target = f"gui/{uid}/{label}"
+    if platform != "darwin":
+        return {
+            "id": "launchctl_service",
+            "status": "warn",
+            "ok": False,
+            "target": target,
+            "running": False,
+            "pid": None,
+            "detail": f"launchctl is macOS-only (current platform: {platform})",
+            "remediation": None,
+        }
+    rc, stdout, stderr = run_cmd(["launchctl", "print", target], 5.0)
+    if rc != 0:
+        return {
+            "id": "launchctl_service",
+            "status": "fail",
+            "ok": False,
+            "target": target,
+            "running": False,
+            "pid": None,
+            "detail": (stderr or stdout or "LaunchAgent is not loaded").strip()[:240],
+            "remediation": "Run `looper desktop install-agent` or `looper desktop restart`.",
+        }
+    pid_match = _PID_RE.search(stdout)
+    state_match = _STATE_RE.search(stdout)
+    pid = int(pid_match.group(1)) if pid_match else None
+    state = state_match.group(1) if state_match else ("running" if pid else "loaded")
+    running = pid is not None or state == "running"
+    return {
+        "id": "launchctl_service",
+        "status": "ok" if running else "warn",
+        "ok": running,
+        "target": target,
+        "running": running,
+        "state": state,
+        "pid": pid,
+        "detail": f"LaunchAgent {state}" + (f" (pid={pid})" if pid is not None else ""),
+        "remediation": None if running else "Run `looper desktop restart` to start the LaunchAgent.",
+    }
+
+
+def _probe_socket_ipc(
+    socket_path: Path,
+    *,
+    client_factory: ClientFactory,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    started = time.monotonic()
+    client = client_factory(socket_path)
+    opened = client.open_session()
+    health_body: dict[str, Any] = {}
+    if opened.code == "ok":
+        try:
+            health = client.request("health")
+            if health.code == "ok":
+                health_body = dict(health.body)
+        finally:
+            client.request("stop")
+        latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+        return (
+            {
+                "id": "socket_ipc",
+                "status": "ok",
+                "ok": True,
+                "socket": str(socket_path),
+                "reachable": True,
+                "code": "ok",
+                "latency_ms": latency_ms,
+                "detail": f"Socket reachable ({latency_ms} ms)",
+                "remediation": None,
+            },
+            health_body,
+        )
+
+    latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+    is_busy = opened.code.startswith("in use by ")
+    return (
+        {
+            "id": "socket_ipc",
+            "status": "ok" if is_busy else "fail",
+            "ok": is_busy,
+            "socket": str(socket_path),
+            "reachable": is_busy,
+            "code": opened.code,
+            "holder_session_id": opened.body.get("holder_session_id"),
+            "latency_ms": latency_ms,
+            "detail": (
+                f"Socket reachable (active session: {opened.code})"
+                if is_busy
+                else f"Socket unreachable ({opened.code})"
+            ),
+            "remediation": None if is_busy else "Start the service with `looper desktop restart` or `looper desktop serve`.",
+        },
+        health_body,
+    )
+
+
+def _check_helper_signature(
+    state_dir: Path,
+    *,
+    helper_bundle_path: Path | None,
+    expected_bundle_id: str,
+    signature_inspector: Callable[[Path], dict[str, Any]],
+) -> dict[str, Any]:
+    bundle_candidate = helper_bundle_path if helper_bundle_path is not None else default_helper_bundle_path()
+    bin_candidate = state_dir / "bin" / HELPER_BINARY_NAME
+    target = bundle_candidate if bundle_candidate.exists() else bin_candidate
+    info = signature_inspector(target)
+    exists = bool(info.get("exists"))
+    signed = bool(info.get("signed"))
+    identifier = info.get("identifier")
+    id_matches = identifier == expected_bundle_id
+    ok = exists and signed and id_matches
+    if not exists:
+        detail = f"Helper binary not built yet ({target})"
+        remediation = "Run `looper desktop restart` or trigger a helper build to compile and sign the helper."
+    elif not signed:
+        detail = f"Helper binary is unsigned ({target})"
+        remediation = "Re-sign the helper via `looper desktop install-agent` (set LOOPER_DESKTOP_SIGN_IDENTITY for a developer cert)."
+    elif not id_matches:
+        detail = f"Helper identifier mismatch: expected {expected_bundle_id!r}, got {identifier!r}"
+        remediation = "Re-sign the helper with identifier com.looper.desktop via `looper desktop install-agent`."
+    else:
+        detail = f"Signed helper verified ({identifier}, authority={info.get('authority') or 'adhoc'})"
+        remediation = None
+    return {
+        "id": "helper_signature",
+        "status": "ok" if ok else "warn" if exists else "fail",
+        "ok": ok,
+        "path": str(target),
+        "exists": exists,
+        "signed": signed,
+        "identifier": identifier,
+        "authority": info.get("authority"),
+        "cdhash": info.get("cdhash"),
+        "sha256": info.get("sha256"),
+        "detail": detail,
+        "remediation": remediation,
+    }
+
+
+def _check_tcc_permission(
+    *,
+    check_id: str,
+    label: str,
+    trusted: bool | None,
+    settings_pane: str,
+) -> dict[str, Any]:
+    if trusted is True:
+        return {
+            "id": check_id,
+            "status": "ok",
+            "ok": True,
+            "trusted": True,
+            "detail": f"{label} permission granted",
+            "remediation": None,
+        }
+    if trusted is False:
+        return {
+            "id": check_id,
+            "status": "fail",
+            "ok": False,
+            "trusted": False,
+            "detail": f"{label} permission not granted",
+            "remediation": f"Grant {label} to com.looper.desktop in System Settings > Privacy & Security > {settings_pane}.",
+        }
+    return {
+        "id": check_id,
+        "status": "warn",
+        "ok": False,
+        "trusted": None,
+        "detail": f"{label} permission unknown (desktop service unreachable)",
+        "remediation": "Start the desktop service first, then re-run `looper desktop doctor`.",
+    }
+
+
+def _check_machine_lease(state_dir: Path, *, ipc_check: dict[str, Any]) -> dict[str, Any]:
+    lease = MachineLease(state_dir)
+    current = lease.current()
+    if current is not None:
+        return {
+            "id": "machine_lease",
+            "status": "ok",
+            "ok": True,
+            "state": "held",
+            "holder_session_id": current.session_id,
+            "owner": current.owner,
+            "expires_at": current.expires_at,
+            "detail": f"Exclusive lease currently held by {current.session_id}",
+            "remediation": "Run `looper desktop stop` to revoke the active lease if stuck.",
+        }
+    holder = ipc_check.get("holder_session_id")
+    if holder:
+        return {
+            "id": "machine_lease",
+            "status": "ok",
+            "ok": True,
+            "state": "held",
+            "holder_session_id": holder,
+            "detail": f"Exclusive lease currently held by {holder}",
+            "remediation": "Run `looper desktop stop` to revoke the active lease if stuck.",
+        }
+    return {
+        "id": "machine_lease",
+        "status": "ok",
+        "ok": True,
+        "state": "idle",
+        "holder_session_id": None,
+        "detail": "Machine lease is idle (available)",
+        "remediation": None,
+    }
+
+
+def run_doctor(
+    *,
+    socket_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    label: str = DEFAULT_DESKTOP_LABEL,
+    plist_path: str | Path | None = None,
+    helper_bundle_path: str | Path | None = None,
+    uid: int | None = None,
+    platform: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+    client_factory: ClientFactory | None = None,
+    signature_inspector: Callable[[Path], dict[str, Any]] = inspect_code_signature,
+) -> dict[str, Any]:
+    """Run the 7-point non-intrusive diagnostic check for ``com.looper.desktop``."""
+    from .cli_commands import default_socket_path, default_state_dir
+
+    resolved_state = Path(state_dir).expanduser() if state_dir else default_state_dir()
+    resolved_socket = Path(socket_path).expanduser() if socket_path else (
+        (resolved_state / "desktop.sock") if state_dir else default_socket_path()
+    )
+    resolved_plist = Path(plist_path).expanduser() if plist_path else default_launch_agent_path(label)
+    resolved_bundle = Path(helper_bundle_path).expanduser() if helper_bundle_path else None
+    resolved_uid = os.getuid() if uid is None else int(uid)
+    resolved_platform = sys.platform if platform is None else platform
+    factory = client_factory or (lambda p: DesktopClient(p, timeouts={"session.open": 1.5, "health": 2.0, "stop": 1.5}))
+
+    plist_check = _check_launch_agent_plist(resolved_plist, expected_label=label)
+    launchctl_check = _check_launchctl_service(
+        label=label,
+        uid=resolved_uid,
+        platform=resolved_platform,
+        run_cmd=run_cmd,
+    )
+    ipc_check, health_body = _probe_socket_ipc(resolved_socket, client_factory=factory)
+    sig_check = _check_helper_signature(
+        resolved_state,
+        helper_bundle_path=resolved_bundle,
+        expected_bundle_id=HELPER_BUNDLE_ID,
+        signature_inspector=signature_inspector,
+    )
+    ax_trusted = health_body.get("accessibility_trusted") if isinstance(health_body.get("accessibility_trusted"), bool) else None
+    screen_trusted = (
+        health_body.get("screen_recording_trusted")
+        if isinstance(health_body.get("screen_recording_trusted"), bool)
+        else None
+    )
+    ax_check = _check_tcc_permission(
+        check_id="accessibility_permission",
+        label="Accessibility (AX)",
+        trusted=ax_trusted,
+        settings_pane="Accessibility",
+    )
+    screen_check = _check_tcc_permission(
+        check_id="screen_recording_permission",
+        label="Screen Recording",
+        trusted=screen_trusted,
+        settings_pane="Screen & System Audio Recording",
+    )
+    lease_check = _check_machine_lease(resolved_state, ipc_check=ipc_check)
+
+    checks = [
+        plist_check,
+        launchctl_check,
+        ipc_check,
+        sig_check,
+        ax_check,
+        screen_check,
+        lease_check,
+    ]
+    remediations = [c["remediation"] for c in checks if not c["ok"] and c.get("remediation")]
+    all_ok = all(bool(c["ok"]) for c in checks)
+    return {
+        "ok": all_ok,
+        "label": label,
+        "platform": resolved_platform,
+        "socket": str(resolved_socket),
+        "state_dir": str(resolved_state),
+        "plist_path": str(resolved_plist),
+        "checks": checks,
+        "remediation": remediations,
+    }
+
+
+def install_launch_agent(
+    *,
+    label: str = DEFAULT_DESKTOP_LABEL,
+    looper_bin: str | Path | None = None,
+    socket_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    plist_path: str | Path | None = None,
+    uid: int | None = None,
+    load: bool = True,
+    platform: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+) -> dict[str, Any]:
+    """Install the Aqua GUI LaunchAgent plist and bootstrap it via ``launchctl``."""
+    from .cli_commands import default_state_dir, render_launchd_plist
+
+    resolved_state = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
+    resolved_socket = (
+        Path(socket_path).expanduser().resolve() if socket_path else (resolved_state / "desktop.sock")
+    )
+    resolved_logs = resolved_state / "logs"
+    resolved_plist = Path(plist_path).expanduser() if plist_path else default_launch_agent_path(label)
+    resolved_uid = os.getuid() if uid is None else int(uid)
+    resolved_platform = sys.platform if platform is None else platform
+
+    resolved_state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(resolved_state, 0o700)
+    resolved_logs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(resolved_logs, 0o700)
+
+    xml = render_launchd_plist(
+        label=label,
+        looper_bin=looper_bin,
+        socket_path=resolved_socket,
+        state_dir=resolved_state,
+        log_dir=resolved_logs,
+    )
+    _write_atomic_plist(resolved_plist, xml)
+
+    loaded = False
+    error: str | None = None
+    if load and resolved_platform == "darwin":
+        domain = f"gui/{resolved_uid}"
+        run_cmd(["launchctl", "bootout", f"{domain}/{label}"], 5.0)
+        rc, stdout, stderr = run_cmd(["launchctl", "bootstrap", domain, str(resolved_plist)], 10.0)
+        if rc == 0:
+            loaded = True
+        else:
+            error = (stderr or stdout or f"launchctl bootstrap failed ({rc})").strip()
+    elif load and resolved_platform != "darwin":
+        error = f"launchctl bootstrap skipped on non-darwin platform ({resolved_platform})"
+
+    return {
+        "ok": error is None or not load,
+        "installed": True,
+        "loaded": loaded,
+        "label": label,
+        "plist_path": str(resolved_plist),
+        "socket": str(resolved_socket),
+        "state_dir": str(resolved_state),
+        "error": error,
+    }
+
+
+def uninstall_launch_agent(
+    *,
+    label: str = DEFAULT_DESKTOP_LABEL,
+    plist_path: str | Path | None = None,
+    uid: int | None = None,
+    platform: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+) -> dict[str, Any]:
+    """Unload the Aqua LaunchAgent via ``launchctl bootout`` and remove its plist."""
+    resolved_plist = Path(plist_path).expanduser() if plist_path else default_launch_agent_path(label)
+    resolved_uid = os.getuid() if uid is None else int(uid)
+    resolved_platform = sys.platform if platform is None else platform
+
+    booted_out = False
+    if resolved_platform == "darwin":
+        rc, _stdout, _stderr = run_cmd(["launchctl", "bootout", f"gui/{resolved_uid}/{label}"], 10.0)
+        booted_out = rc == 0
+
+    removed = False
+    if resolved_plist.exists() or resolved_plist.is_symlink():
+        resolved_plist.unlink(missing_ok=True)
+        removed = True
+
+    return {
+        "ok": True,
+        "label": label,
+        "plist_path": str(resolved_plist),
+        "booted_out": booted_out,
+        "plist_removed": removed,
+    }
+
+
+def restart_launch_agent(
+    *,
+    label: str = DEFAULT_DESKTOP_LABEL,
+    socket_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    plist_path: str | Path | None = None,
+    uid: int | None = None,
+    wait_ready_s: float = 2.0,
+    platform: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+    client_factory: ClientFactory | None = None,
+) -> dict[str, Any]:
+    """Restart the Aqua LaunchAgent via ``launchctl kickstart -k`` and wait for socket readiness."""
+    from .cli_commands import default_socket_path, default_state_dir
+
+    resolved_state = Path(state_dir).expanduser() if state_dir else default_state_dir()
+    resolved_socket = Path(socket_path).expanduser() if socket_path else (
+        (resolved_state / "desktop.sock") if state_dir else default_socket_path()
+    )
+    resolved_plist = Path(plist_path).expanduser() if plist_path else default_launch_agent_path(label)
+    resolved_uid = os.getuid() if uid is None else int(uid)
+    resolved_platform = sys.platform if platform is None else platform
+    factory = client_factory or (lambda p: DesktopClient(p, timeouts={"session.open": 0.5, "stop": 0.5}))
+
+    if resolved_platform != "darwin":
+        return {
+            "ok": False,
+            "label": label,
+            "restarted": False,
+            "ready": False,
+            "error": f"launchctl restart requires darwin (current: {resolved_platform})",
+        }
+
+    domain = f"gui/{resolved_uid}"
+    target = f"{domain}/{label}"
+    rc, stdout, stderr = run_cmd(["launchctl", "kickstart", "-k", target], 10.0)
+    if rc != 0 and resolved_plist.is_file():
+        rc, stdout, stderr = run_cmd(["launchctl", "bootstrap", domain, str(resolved_plist)], 10.0)
+    if rc != 0:
+        return {
+            "ok": False,
+            "label": label,
+            "restarted": False,
+            "ready": False,
+            "error": (stderr or stdout or f"launchctl kickstart failed ({rc})").strip(),
+        }
+
+    deadline = time.monotonic() + max(0.0, float(wait_ready_s))
+    ready = False
+    while True:
+        client = factory(resolved_socket)
+        opened = client.open_session()
+        if opened.code == "ok":
+            client.request("stop")
+            ready = True
+            break
+        if opened.code.startswith("in use by "):
+            ready = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+
+    return {
+        "ok": ready,
+        "label": label,
+        "restarted": True,
+        "ready": ready,
+        "socket": str(resolved_socket),
+        "error": None if ready else "LaunchAgent restarted but desktop socket did not become ready in time",
+    }
