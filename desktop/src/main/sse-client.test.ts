@@ -7,6 +7,11 @@ import {
   SseFrameParser,
   buildSseStreamUrl,
   computeSseBackoffMs,
+  isFleetPulseTopic,
+  parseAutomationRunUpdatedEvent,
+  parseContractGateBlockedEvent,
+  parseWorkItemNeedsYouEvent,
+  parseWorkItemUpdatedEvent,
   shouldForwardEventToRenderers,
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
@@ -111,6 +116,108 @@ describe("SseFrameParser and topic helpers", () => {
     expect(shouldForwardEventToRenderers("room.message")).toBe(true);
     expect(shouldForwardEventToRenderers("resync_required")).toBe(true);
     expect(shouldForwardEventToRenderers("system.changed")).toBe(false);
+
+    // M1 real-time topics
+    for (const topic of [
+      "work_item.updated",
+      "work_item.needs_you",
+      "automation.run_updated",
+      "contract_gate.blocked",
+    ]) {
+      expect(shouldRefreshTrayForEvent(topic)).toBe(true);
+      expect(shouldForwardEventToRenderers(topic)).toBe(true);
+    }
+    expect(isFleetPulseTopic("work_item.updated")).toBe(true);
+    expect(isFleetPulseTopic("work_item.needs_you")).toBe(true);
+    expect(isFleetPulseTopic("contract_gate.blocked")).toBe(true);
+  });
+
+  it("parses work_item, automation, and contract_gate SSE payloads", () => {
+    expect(
+      parseWorkItemUpdatedEvent({
+        type: "work_item.updated",
+        event: "work_item.updated",
+        id: "ep1:1",
+        data: {
+          item_id: "wi_123",
+          status: "in_progress",
+          version: 4,
+          manager_id: "manager",
+          title: "Fix release",
+          needs_you_count: 2,
+        },
+      }),
+    ).toEqual({
+      itemId: "wi_123",
+      status: "in_progress",
+      version: 4,
+      managerId: "manager",
+      title: "Fix release",
+      needsYouCount: 2,
+    });
+
+    expect(
+      parseWorkItemNeedsYouEvent({
+        type: "work_item.needs_you",
+        event: "work_item.needs_you",
+        id: "ep1:2",
+        data: {
+          item_id: "wi_456",
+          title: "Approve rollout",
+          manager_id: "manager",
+          asks_count: 1,
+          needs_you_since: "2026-12-27T01:00:00Z",
+        },
+      }),
+    ).toEqual({
+      itemId: "wi_456",
+      title: "Approve rollout",
+      managerId: "manager",
+      asksCount: 1,
+      needsYouSince: "2026-12-27T01:00:00Z",
+    });
+
+    expect(
+      parseAutomationRunUpdatedEvent({
+        type: "automation.run_updated",
+        event: "automation.run_updated",
+        id: "ep1:3",
+        data: {
+          automation_id: "aut_1",
+          run_id: "run_9",
+          status: "skipped_precheck",
+          subject_key: "pr:foolzzz/looper#2661",
+          folded_count: 3,
+        },
+      }),
+    ).toEqual({
+      automationId: "aut_1",
+      runId: "run_9",
+      status: "skipped_precheck",
+      subjectKey: "pr:foolzzz/looper#2661",
+      foldedCount: 3,
+    });
+
+    expect(
+      parseContractGateBlockedEvent({
+        type: "contract_gate.blocked",
+        event: "contract_gate.blocked",
+        id: "ep1:4",
+        data: {
+          package_id: "pkg_1",
+          repo: "foolzzz/looper",
+          gate_decision: "blocked",
+          gate_reasons: ["protected_path_touched"],
+          work_item_id: "wi_456",
+        },
+      }),
+    ).toEqual({
+      packageId: "pkg_1",
+      repo: "foolzzz/looper",
+      gateDecision: "blocked",
+      gateReasons: ["protected_path_touched"],
+      workItemId: "wi_456",
+    });
   });
 });
 

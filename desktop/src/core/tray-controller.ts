@@ -11,6 +11,7 @@ import {
   formatWorkerSeatLabel,
 } from "./fleet-pulse";
 import type { WorktreeAppId } from "./worktree-opener";
+import type { WorkItem } from "./work-items";
 
 export interface TrayGateAgendaItem {
   id?: string;
@@ -115,6 +116,11 @@ export interface TrayStatusInput {
   attentionTotal: number | null;
   waitingUserGates: TrayGateItem[];
   waitingUserGatesTotal: number;
+  /** Pending Needs You Work Items (M1 unified ledger). */
+  needsYouWorkItems?: WorkItem[];
+  needsYouWorkItemsTotal?: number;
+  /** Number of recently blocked code-level contract gates. */
+  blockedContractGatesCount?: number;
   runningTasks?: TrayRunningTaskItem[];
   /** Active Bot Sessions from Fleet Pulse (grouped recursively with activeWorkers). */
   activeSessions?: FleetPulseSessionItem[];
@@ -168,6 +174,13 @@ export type TrayMenuAction =
       option: string | null;
     }
   | { type: "open-gate"; taskId: string; step: string; hash: string }
+  | {
+      type: "answer-work-item";
+      itemId: string;
+      askId: string;
+      selectedKey: string;
+      expectedVersion: number;
+    }
   | { type: "stop-task"; taskId: string }
   | { type: "switch-server"; serverId: string }
   | { type: "open-pair-dialog" }
@@ -482,17 +495,24 @@ export function extractTrayGateItem(row: RawGateListRow): TrayGateItem | null {
 
 export function computeNeedsYouCount(input: Pick<
   TrayStatusInput,
-  "reachable" | "attentionTotal" | "waitingUserGatesTotal" | "attentionTasksCount"
+  | "reachable"
+  | "attentionTotal"
+  | "waitingUserGatesTotal"
+  | "attentionTasksCount"
+  | "needsYouWorkItemsTotal"
+  | "blockedContractGatesCount"
 >): number {
   if (!input.reachable) {
     return 0;
   }
   const waitingGates = Math.max(0, Math.round(input.waitingUserGatesTotal || 0));
-  if (typeof input.attentionTotal === "number" && Number.isFinite(input.attentionTotal)) {
-    return Math.max(0, Math.round(input.attentionTotal), waitingGates);
-  }
-  const attentionTasks = Math.max(0, Math.round(input.attentionTasksCount || 0));
-  return Math.max(waitingGates, attentionTasks);
+  const workItemsCount = Math.max(0, Math.round(input.needsYouWorkItemsTotal || 0));
+  const blockedGatesCount = Math.max(0, Math.round(input.blockedContractGatesCount || 0));
+  const baseCount =
+    typeof input.attentionTotal === "number" && Number.isFinite(input.attentionTotal)
+      ? Math.max(0, Math.round(input.attentionTotal), waitingGates, workItemsCount)
+      : Math.max(waitingGates, workItemsCount, Math.max(0, Math.round(input.attentionTasksCount || 0)));
+  return baseCount + blockedGatesCount;
 }
 
 /**
@@ -620,6 +640,77 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
         ? tx("待确认门禁: 0", "Pending Gates: 0")
         : tx("待确认门禁: 不可用", "Pending Gates: unavailable"),
       enabled: false,
+    });
+  }
+
+  // Actionable Needs You Work Items section (M1)
+  const topWorkItems =
+    input.reachable && Array.isArray(input.needsYouWorkItems)
+      ? input.needsYouWorkItems.slice(0, 4)
+      : [];
+  const workItemsTotal = Math.max(
+    Math.max(0, Math.round(input.needsYouWorkItemsTotal || 0)),
+    topWorkItems.length,
+  );
+  if (input.reachable && topWorkItems.length > 0) {
+    items.push({ type: "separator" });
+    items.push({
+      label: tx(`待你拍板 (${workItemsTotal})`, `Needs You (${workItemsTotal})`),
+      enabled: false,
+    });
+    for (const wi of topWorkItems) {
+      const firstAsk = wi.asks[0];
+      const submenu: TrayMenuNode[] = [];
+      if (firstAsk?.question) {
+        submenu.push({ label: truncateLabel(firstAsk.question, 64), enabled: false });
+        submenu.push({ type: "separator" });
+      }
+      if (firstAsk && wi.asks.length === 1 && !firstAsk.multiSelect && firstAsk.options.length > 0) {
+        for (let idx = 0; idx < firstAsk.options.slice(0, 4).length; idx++) {
+          const opt = firstAsk.options[idx];
+          const isRec = firstAsk.recommendedIndex === idx;
+          const labelPrefix = isRec ? "★ " : "";
+          submenu.push({
+            label: truncateLabel(`${labelPrefix}${opt.label}`, 40),
+            action: {
+              type: "answer-work-item",
+              itemId: wi.itemId,
+              askId: firstAsk.id,
+              selectedKey: opt.key,
+              expectedVersion: wi.version,
+            },
+          });
+        }
+        submenu.push({ type: "separator" });
+      }
+      submenu.push({
+        label: tx("在快速提问中处理…", "Handle in Quick Ask…"),
+        action: { type: "open-quick-ask" },
+      });
+      submenu.push({
+        label: tx("在工作台打开", "Open in Workbench"),
+        action: {
+          type: "open-workbench",
+          hash: `#work?work_item=${encodeURIComponent(wi.itemId)}`,
+        },
+      });
+      items.push({
+        label: truncateLabel(`▲ ${wi.title}`, 52),
+        submenu,
+      });
+    }
+  }
+
+  const blockedContractGatesCount = input.reachable
+    ? Math.max(0, Math.round(input.blockedContractGatesCount || 0))
+    : 0;
+  if (blockedContractGatesCount > 0) {
+    items.push({
+      label: tx(
+        `⛔ 契约门禁拦截: ${blockedContractGatesCount}`,
+        `⛔ Blocked Contract Gates: ${blockedContractGatesCount}`,
+      ),
+      action: { type: "open-workbench", hash: "#work" },
     });
   }
 

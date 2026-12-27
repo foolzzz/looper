@@ -745,7 +745,14 @@ export class FleetPulseStore {
     if (!ev || typeof ev.type !== "string") {
       return { shouldResync: false };
     }
-    if (ev.type === "gate.changed" || ev.type === "task.changed" || ev.type === "resync_required") {
+    if (
+      ev.type === "gate.changed" ||
+      ev.type === "task.changed" ||
+      ev.type === "resync_required" ||
+      ev.type === "work_item.updated" ||
+      ev.type === "work_item.needs_you" ||
+      ev.type === "contract_gate.blocked"
+    ) {
       return { shouldResync: true };
     }
     if (ev.type === "live_worker.state") {
