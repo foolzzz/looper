@@ -2322,6 +2322,7 @@ public struct TestPushResponse: Codable, Sendable, Equatable {
 
 public enum PushNotificationDestination: Sendable, Equatable, Hashable {
     case gate(id: String)
+    case workItem(id: String)
     case clientRequest(id: String)
     case desktopApproval(id: String)
     case task(id: String)
@@ -2355,6 +2356,10 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
 
     public static func gate(id: String, deviceId: String? = nil) -> PushNotificationRoute {
         PushNotificationRoute(destination: .gate(id: id), deviceId: deviceId, eventKind: "gate_opened", entityId: id)
+    }
+
+    public static func workItem(id: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .workItem(id: id), deviceId: deviceId, eventKind: "work_item_needs_you", entityId: id)
     }
 
     public static func clientRequest(id: String, deviceId: String? = nil) -> PushNotificationRoute {
@@ -2416,6 +2421,15 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
             guard let entityId else { return nil }
             return PushNotificationRoute(
                 destination: .gate(id: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId,
+                collapseId: collapseId
+            )
+        case "work_item_needs_you", "work_item":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .workItem(id: entityId),
                 deviceId: deviceId,
                 eventKind: rawKind,
                 entityId: entityId,
