@@ -336,6 +336,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "bot_memories.undo": MACHINE,  # reverts Bot operational memory revision/batch and syncs local Markdown mirror
     "bot_memories.tidy": MACHINE,  # runs lossless anchored Tidy-up and syncs local Markdown mirror
     "bot_memories.converge": MACHINE,  # backfills legacy memories into Bot operational memory and mirrors to disk
+    "contract_gates.policy_set": OPERATOR,  # operator-only repo merge gate policy update
+    "contract_gates.preapproval_create": OPERATOR,  # operator-only merge preapproval envelope grant
+    "contract_gates.preapproval_revoke": OPERATOR,  # operator-only merge preapproval revocation
     "automations.create": MACHINE,  # configures controlled precheck_command scripts on the local machine
     "automations.update": MACHINE,  # updates controlled precheck_command scripts on the local machine
     "automations.trigger": MACHINE,  # executes controlled precheck_command scripts on the local machine
