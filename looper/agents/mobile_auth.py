@@ -153,6 +153,14 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "contract_gates.preapproval_revoke",
     "contract_gates.package_submit",
     "contract_gates.evaluate_merge",
+    "work_items.create",
+    "work_items.update",
+    "work_items.comment",
+    "work_items.link",
+    "work_items.set_status",
+    "work_items.answer",
+    "work_items.done",
+    "work_items.cancel",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
