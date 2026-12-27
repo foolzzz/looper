@@ -58,7 +58,8 @@ class DesktopClient:
         return response
 
     def request(self, kind: str, body: Mapping | None = None, *, nonce: str | None = None,
-                session_id: str | None = None, capability: str | None = None) -> Response:
+                session_id: str | None = None, capability: str | None = None,
+                timeout: float | None = None) -> Response:
         """Send one request. ``act``, ``grant``, ``revoke`` and ``stop`` are never retried."""
         if kind == "session.open":
             raise ContractError("bad_request", "use open_session")
@@ -66,18 +67,24 @@ class DesktopClient:
             raise ContractError("bad_request", "write timeout")
         sid = self.session_id if session_id is None else session_id
         cap = self.capability if capability is None else capability
-        return self._call(kind, dict(body or {}), nonce=nonce, session_id=sid, capability=cap)
+        effective_timeout = timeout
+        if effective_timeout is None and kind == "observe" and isinstance(body, Mapping) and body.get("mode") == "wait":
+            raw_ms = body.get("timeout_ms")
+            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms > 0:
+                effective_timeout = min(60.0, max(self.timeouts[kind], float(raw_ms) / 1000.0 + 5.0))
+        return self._call(kind, dict(body or {}), nonce=nonce, session_id=sid, capability=cap, timeout=effective_timeout)
 
     def _call(self, kind: str, body: Mapping, *, nonce: str | None, session_id: str | None,
-              capability: str | None) -> Response:
+              capability: str | None, timeout: float | None = None) -> Response:
         token = nonce if nonce is not None else secrets.token_urlsafe(16)
         try:
             payload = encode_request(kind, token, body, session_id=session_id, capability=capability)
             parse_request(loads(payload))
         except ContractError as exc:
             return Response(exc.code, exc.message, {}, token if isinstance(token, str) else "", kind)
+        deadline = self.timeouts[kind] if timeout is None else float(timeout)
         try:
-            return self._exchange(kind, payload, self.timeouts[kind])
+            return self._exchange(kind, payload, deadline)
         except TimeoutError:
             return Response("timeout", "timed out", {}, token, kind)
 

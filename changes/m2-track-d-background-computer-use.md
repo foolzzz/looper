@@ -1,0 +1,6 @@
+### Added
+
+- **Mode C background Computer Use & `looper desktop doctor`**:
+  - Added signed helper bundle packaging (`LooperDesktopHelper.app` with `CFBundleIdentifier = com.looper.desktop`) and `looper desktop` CLI commands (`doctor`, `install-agent`, `uninstall-agent`, `restart`) with 7-point diagnostics covering Aqua LaunchAgent plist, `launchctl`, Unix socket IPC latency, helper code signature, Accessibility & Screen Recording permissions, and machine lease state.
+  - Added non-focus-stealing background primitives in the macOS Swift AX helper and `DesktopService`: consolidated `get_app_state` (with incremental element deltas and untrusted fencing), process-targeted `CGEvent.postToPid` delivery for navigation keys and non-AX text inputs without stealing focus or moving the cursor, and interruptible single-RPC `wait` (`text_appears`, `element_appears`, `element_gone`, `window_appears`) with sub-200ms emergency-stop abort.
+  - Added default-off gate `browser.desktop.background_v2.enabled` for `desktop_get_app_state` and `desktop_wait` with explicit L1 CLI/API → L2 Embedded Browser → L3 Mode C tool priority contract, plus Electron `DesktopServiceManager` integration for `doctor` and LaunchAgent lifecycle actions.
