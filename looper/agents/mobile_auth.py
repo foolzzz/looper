@@ -161,6 +161,11 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "work_items.answer",
     "work_items.done",
     "work_items.cancel",
+    "automations.create",
+    "automations.update",
+    "automations.delete",
+    "automations.trigger",
+    "automations.watch_pr",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

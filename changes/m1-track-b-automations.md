@@ -1,0 +1,3 @@
+### Added
+
+- **Event-driven Automations, zero-token `--precheck` gating, and `watch-pr / watch-mr` orchestration**: added migration `2850` (`automations` and `automation_runs`), unified automation execution with controlled `--precheck` scripts (non-zero/timeout skips with zero LLM tokens), database-enforced `subject_key` active run coalescing, one-shot `once` deadline wakeups (default 7 days), out-of-the-box `watch-pr` original-worker routing (`LiveWorkerPool.send_to_worker`) with a 2-attempt circuit breaker and code-level sender allowlisting (`who_can_ask` / `owner_gate`), and `/api/v1/automations/*` endpoints (gated off by default via `automations.enabled = false`).

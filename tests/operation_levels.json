@@ -762,5 +762,13 @@
  "work_items.link": "inside",
  "work_items.list": "inside",
  "work_items.set_status": "inside",
- "work_items.update": "inside"
+ "work_items.update": "inside",
+ "automations.create": "machine",
+ "automations.list": "inside",
+ "automations.get": "inside",
+ "automations.update": "machine",
+ "automations.delete": "inside",
+ "automations.trigger": "machine",
+ "automations.runs_list": "inside",
+ "automations.watch_pr": "inside"
 }

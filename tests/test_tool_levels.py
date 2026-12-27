@@ -339,6 +339,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "contract_gates.policy_set": OPERATOR,  # operator-only repo merge gate policy update
     "contract_gates.preapproval_create": OPERATOR,  # operator-only merge preapproval envelope grant
     "contract_gates.preapproval_revoke": OPERATOR,  # operator-only merge preapproval revocation
+    "automations.create": MACHINE,  # configures controlled precheck_command scripts on the local machine
+    "automations.update": MACHINE,  # updates controlled precheck_command scripts on the local machine
+    "automations.trigger": MACHINE,  # executes controlled precheck_command scripts on the local machine
 }
 
 

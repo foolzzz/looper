@@ -67,6 +67,7 @@ from .wait_service import WaitService
 from .ledger_reconciler import LedgerReconciler
 from .entity_watch_poller import EntityWatchPoller
 from .work_items_sweeper import WorkItemWakeSweeper
+from .automations import AutomationEngine
 from .source_service import SourceService, own_bot_app_ids
 from .intent_push import IntentPushService
 from . import intent_recognition
@@ -1355,6 +1356,7 @@ async def _run_agent_system_watched(
     idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
     entity_watch_poller: EntityWatchPoller | None = None
     work_items_sweeper: WorkItemWakeSweeper | None = None
+    automation_engine: AutomationEngine | None = None
     lazy_starters: list[asyncio.Task[Any]] = []
     explorers = consults = end_explorers = proxy_checks = channel_checks = None
 
@@ -1436,6 +1438,7 @@ async def _run_agent_system_watched(
         await stop_component(ledger_reconciler)
         await stop_component(entity_watch_poller)
         await stop_component(work_items_sweeper)
+        await stop_component(automation_engine)
         await stop_component(gate_courier)
         task_containers.install(None)
         await stop_component(container_steward)
@@ -1509,6 +1512,8 @@ async def _run_agent_system_watched(
                 await entity_watch_poller.stop()
             if work_items_sweeper is not None:
                 await work_items_sweeper.stop()
+            if automation_engine is not None:
+                await automation_engine.stop()
             if http_server is not None:
                 await http_server.stop()
         finally:
@@ -1880,6 +1885,7 @@ async def _run_agent_system_watched(
             reminder_service = ReminderService(registry, drain=drain)
             ledger_reconciler = LedgerReconciler()
             entity_watch_poller = EntityWatchPoller.from_env()
+            automation_engine = AutomationEngine(broadcaster=broadcaster)
             supervisor.register(task_router)
 
             worker_config = WorkerConfig(claude_bin=claude_bin)
@@ -2123,6 +2129,7 @@ async def _run_agent_system_watched(
                 bus=bus,
             )
             http_server._work_items_sweeper = work_items_sweeper
+            http_server._automation_engine = automation_engine
         fence.http_server = http_server
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
@@ -2315,6 +2322,7 @@ async def _run_agent_system_watched(
         await gate_courier.start()
         check_starting()
         entity_watch_poller.start()
+        automation_engine.start()
         check_starting()
         work_items_sweeper.start()
         check_starting()
