@@ -3,6 +3,7 @@ import type { SpawnOptions } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   DesktopServiceManager,
+  parseDesktopDoctorOutput,
   parseDesktopServiceStatusOutput,
 } from "./desktop-service-manager";
 
@@ -154,5 +155,99 @@ describe("DesktopServiceManager", () => {
     expect(stopRes).toEqual({ ok: true, running: false });
     expect(killSignal).toBe("SIGTERM");
     expect(execCalls).toContainEqual(["desktop-service", "stop", "--json"]);
+  });
+
+  it("parses doctor JSON reports and handles malformed/error output", () => {
+    const okReport = parseDesktopDoctorOutput(
+      JSON.stringify({
+        ok: true,
+        platform: "darwin",
+        label: "com.looper.desktop",
+        socket: "/tmp/desktop.sock",
+        checks: [
+          { name: "launch_agent_plist", status: "ok", detail: "installed", remediation: null },
+          { name: "accessibility_permission", status: "warn", detail: "missing", remediation: "Grant AX" },
+        ],
+      }),
+      "",
+      null,
+    );
+    expect(okReport.ok).toBe(true);
+    expect(okReport.checks).toHaveLength(2);
+    expect(okReport.checks[1]).toEqual({
+      name: "accessibility_permission",
+      status: "warn",
+      detail: "missing",
+      remediation: "Grant AX",
+    });
+
+    const errReport = parseDesktopDoctorOutput("", "command failed", new Error("ENOENT"));
+    expect(errReport.ok).toBe(false);
+    expect(errReport.checks).toEqual([]);
+    expect(errReport.error).toBe("command failed");
+  });
+
+  it("invokes doctor, installAgent, uninstallAgent, and restart via looper desktop CLI", async () => {
+    const execCalls: Array<readonly string[]> = [];
+    const manager = new DesktopServiceManager({
+      env: { LOOPER_BIN: "/opt/looper/bin/looper" },
+      existsFn: (p) => p === "/opt/looper/bin/looper",
+      execFileFn: (_file, args, _opts, cb) => {
+        execCalls.push(args);
+        if (args[0] === "desktop" && args[1] === "doctor") {
+          cb(
+            null,
+            JSON.stringify({
+              ok: true,
+              label: "com.looper.desktop",
+              checks: [{ name: "socket_reachable", status: "ok", detail: "ok", remediation: null }],
+            }),
+            "",
+          );
+          return;
+        }
+        if (args[0] === "desktop" && args[1] === "install-agent") {
+          cb(null, JSON.stringify({ ok: true, installed: true, plist_path: "/tmp/com.looper.desktop.plist" }), "");
+          return;
+        }
+        if (args[0] === "desktop" && args[1] === "uninstall-agent") {
+          cb(null, JSON.stringify({ ok: true, uninstalled: true }), "");
+          return;
+        }
+        if (args[0] === "desktop" && args[1] === "restart") {
+          cb(null, JSON.stringify({ ok: true, restarted: true, socket_ready: true, ready_latency_ms: 145.5 }), "");
+          return;
+        }
+        cb(null, JSON.stringify({ running: true, code: "ok" }), "");
+      },
+    });
+
+    const doc = await manager.doctor();
+    expect(doc.ok).toBe(true);
+    expect(doc.checks[0]?.name).toBe("socket_reachable");
+
+    const installed = await manager.installAgent();
+    expect(installed).toEqual({
+      ok: true,
+      running: true,
+      plistPath: "/tmp/com.looper.desktop.plist",
+      error: undefined,
+    });
+
+    const restarted = await manager.restart();
+    expect(restarted).toEqual({
+      ok: true,
+      running: true,
+      readyLatencyMs: 145.5,
+      error: undefined,
+    });
+
+    const uninstalled = await manager.uninstallAgent();
+    expect(uninstalled.ok).toBe(true);
+
+    expect(execCalls).toContainEqual(["desktop", "doctor", "--json"]);
+    expect(execCalls).toContainEqual(["desktop", "install-agent", "--json"]);
+    expect(execCalls).toContainEqual(["desktop", "restart", "--json"]);
+    expect(execCalls).toContainEqual(["desktop", "uninstall-agent", "--json"]);
   });
 });

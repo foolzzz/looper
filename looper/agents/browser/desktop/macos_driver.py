@@ -14,7 +14,9 @@ import collections
 import hashlib
 import json
 import os
+import plistlib
 import select
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,7 +28,14 @@ from typing import Any
 HELPER_SOURCE = Path(__file__).resolve().parent / "native" / "macos_ax_helper.swift"
 HELPER_BINARY_NAME = "looper-desktop-helper"
 HELPER_HASH_NAME = "looper-desktop-helper.sha256"
+DEFAULT_HELPER_APP_BUNDLE_ID = "com.looper.desktop"
+HELPER_APP_NAME = "LooperDesktopHelper.app"
 DEFAULT_IPC_TIMEOUT_S = 15.0
+
+
+def default_helper_app_dir() -> Path:
+    """Stable macOS application bundle location for TCC-persistent helper signing."""
+    return Path.home() / "Library" / "Application Support" / "Looper" / HELPER_APP_NAME
 
 
 class DesktopUnavailableError(RuntimeError):
@@ -150,6 +159,146 @@ def compile_macos_helper(
     os.replace(tmp_binary, binary)
     _write_atomic_text(hash_file, digest + "\n", mode=0o600)
     return binary
+
+
+def package_signed_helper_app(
+    state_dir: str | Path,
+    *,
+    app_dir: str | Path | None = None,
+    bundle_id: str = DEFAULT_HELPER_APP_BUNDLE_ID,
+    sign_identity: str | None = None,
+    source_path: Path = HELPER_SOURCE,
+    swiftc: str = "/usr/bin/swiftc",
+    codesign: str = "/usr/bin/codesign",
+    force: bool = False,
+    timeout_s: float = 120.0,
+) -> dict[str, Any]:
+    """Package the compiled Swift helper into a stable signed ``.app`` bundle for macOS TCC persistence."""
+    binary = compile_macos_helper(
+        state_dir,
+        source_path=source_path,
+        swiftc=swiftc,
+        force=force,
+        timeout_s=timeout_s,
+    )
+    resolved_app = Path(app_dir).expanduser() if app_dir is not None else default_helper_app_dir()
+    if resolved_app.is_symlink():
+        raise DesktopUnavailableError(f"refusing symlink helper app_dir: {resolved_app}")
+
+    contents_dir = resolved_app / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    macos_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    target_bin = macos_dir / HELPER_BINARY_NAME
+    if target_bin.is_symlink():
+        target_bin.unlink(missing_ok=True)
+    tmp_bin = macos_dir / f".{HELPER_BINARY_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    shutil.copy2(binary, tmp_bin)
+    os.chmod(tmp_bin, 0o755)
+    os.replace(tmp_bin, target_bin)
+
+    info_plist: dict[str, Any] = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": HELPER_BINARY_NAME,
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "LooperDesktopHelper",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "LSBackgroundOnly": True,
+        "LSUIElement": True,
+    }
+    plist_xml = plistlib.dumps(info_plist, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
+    _write_atomic_text(contents_dir / "Info.plist", plist_xml, mode=0o644)
+
+    identity = (
+        sign_identity.strip()
+        if isinstance(sign_identity, str) and sign_identity.strip()
+        else os.environ.get("LOOPER_DESKTOP_SIGN_IDENTITY", "").strip() or "-"
+    )
+    signed = False
+    sign_error: str | None = None
+    if Path(codesign).exists():
+        cmd = [codesign, "--force", "--sign", identity, "--identifier", bundle_id, str(resolved_app)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, check=False)
+            signed = proc.returncode == 0
+            if not signed:
+                sign_error = (proc.stderr or proc.stdout or "").strip()[:300]
+        except (OSError, subprocess.SubprocessError) as exc:
+            sign_error = str(exc)
+
+    binary_sha256 = hashlib.sha256(target_bin.read_bytes()).hexdigest()
+    return {
+        "app_path": str(resolved_app),
+        "executable_path": str(target_bin),
+        "bundle_id": bundle_id,
+        "signed": signed,
+        "sign_identity": identity,
+        "binary_sha256": binary_sha256,
+        "source_sha256": helper_source_sha256(source_path),
+        "sign_error": sign_error,
+    }
+
+
+def inspect_helper_signature(
+    target_path: str | Path,
+    *,
+    codesign: str = "/usr/bin/codesign",
+) -> dict[str, Any]:
+    """Inspect binary/bundle presence, SHA-256 digest, and macOS code signature metadata."""
+    path = Path(target_path).expanduser()
+    exists = path.exists() and not path.is_symlink()
+    result: dict[str, Any] = {
+        "path": str(path),
+        "exists": exists,
+        "signed": False,
+        "identifier": None,
+        "authority": [],
+        "sha256": None,
+    }
+    if not exists:
+        return result
+
+    bin_path = path / "Contents" / "MacOS" / HELPER_BINARY_NAME if path.is_dir() else path
+    if bin_path.is_file() and not bin_path.is_symlink():
+        try:
+            result["sha256"] = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        except OSError:
+            pass
+    info_plist_path = path / "Contents" / "Info.plist" if path.is_dir() else None
+    if info_plist_path is not None and info_plist_path.is_file():
+        try:
+            plist_data = plistlib.loads(info_plist_path.read_bytes())
+            if isinstance(plist_data.get("CFBundleIdentifier"), str):
+                result["plist_bundle_id"] = plist_data["CFBundleIdentifier"]
+        except Exception:
+            pass
+
+    if sys.platform == "darwin" and Path(codesign).exists():
+        try:
+            proc = subprocess.run(
+                [codesign, "-dv", "--verbose=2", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+            if proc.returncode == 0:
+                result["signed"] = True
+            authorities: list[str] = []
+            for line in combined.splitlines():
+                if line.startswith("Identifier="):
+                    result["identifier"] = line.split("=", 1)[1].strip()
+                elif line.startswith("Authority="):
+                    authorities.append(line.split("=", 1)[1].strip())
+                elif line.startswith("Signature="):
+                    result["signature_type"] = line.split("=", 1)[1].strip()
+            result["authority"] = authorities
+        except (OSError, subprocess.SubprocessError) as exc:
+            result["error"] = str(exc)
+    return result
 
 
 def _drain_stderr(stream: Any, ring: collections.deque[str]) -> None:
@@ -400,6 +549,27 @@ class MacOSDesktopDriver:
         if pid is not None:
             params["pid"] = int(pid)
         return self._call("observe", params)
+
+    def get_app_state(
+        self,
+        bundle_id: str,
+        window_id: int | None = None,
+        *,
+        pid: int | None = None,
+        max_depth: int = 6,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "bundle_id": bundle_id,
+            "max_depth": int(max_depth),
+            "max_nodes": int(max_nodes),
+            "extra_browser_bundle_ids": list(self.extra_browser_bundle_ids),
+        }
+        if window_id is not None:
+            params["window_id"] = int(window_id)
+        if pid is not None:
+            params["pid"] = int(pid)
+        return self._call("get_app_state", params)
 
     def reread_element(
         self,

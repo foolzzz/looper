@@ -24,12 +24,18 @@ from pathlib import Path
 from typing import Any
 
 from .client import DesktopClient
+from .doctor import (
+    DEFAULT_DESKTOP_LABEL,
+    DEFAULT_RESTART_READY_TIMEOUT_S,
+    install_launch_agent,
+    restart_launch_agent,
+    run_doctor,
+    uninstall_launch_agent,
+)
 from .fake_driver import SimulatedDesktopDriver
 from .lease import MachineLease
 from .macos_driver import MacOSDesktopDriver
 from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopService
-
-DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
 
 
 def default_state_dir() -> Path:
@@ -102,6 +108,14 @@ def run(args: argparse.Namespace) -> int:
         return _cmd_stop(args)
     if sub == "serve":
         return _cmd_serve(args)
+    if sub == "doctor":
+        return _cmd_doctor(args)
+    if sub == "install-agent":
+        return _cmd_install_agent(args)
+    if sub == "uninstall-agent":
+        return _cmd_uninstall_agent(args)
+    if sub == "restart":
+        return _cmd_restart(args)
     print(f"error: unknown desktop-service command {sub!r}", file=sys.stderr)
     return 2
 
@@ -260,6 +274,68 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         if has_usr1 and prev_usr1 is not None:
             signal.signal(signal.SIGUSR1, prev_usr1)
     return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(
+        label=getattr(args, "label", None) or DEFAULT_DESKTOP_LABEL,
+        plist_path=getattr(args, "plist_path", None),
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        app_dir=getattr(args, "app_dir", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"label: {report['label']}  ok: {report['ok']}")
+        for check in report["checks"]:
+            line = f"[{check['status'].upper():4s}] {check['name']}: {check['detail']}"
+            print(line)
+            if check.get("remediation"):
+                print(f"       fix: {check['remediation']}")
+    return 0 if report["ok"] else 1
+
+
+def _cmd_install_agent(args: argparse.Namespace) -> int:
+    label = getattr(args, "label", None) or DEFAULT_DESKTOP_LABEL
+    xml = render_launchd_plist(
+        label=label,
+        looper_bin=getattr(args, "looper_bin", None),
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+    )
+    result = install_launch_agent(
+        plist_xml=xml,
+        label=label,
+        plist_path=getattr(args, "plist_path", None),
+        state_dir=getattr(args, "state_dir", None),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_uninstall_agent(args: argparse.Namespace) -> int:
+    label = getattr(args, "label", None) or DEFAULT_DESKTOP_LABEL
+    result = uninstall_launch_agent(
+        label=label,
+        plist_path=getattr(args, "plist_path", None),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_restart(args: argparse.Namespace) -> int:
+    label = getattr(args, "label", None) or DEFAULT_DESKTOP_LABEL
+    timeout = getattr(args, "timeout", None)
+    result = restart_launch_agent(
+        label=label,
+        plist_path=getattr(args, "plist_path", None),
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        ready_timeout_s=DEFAULT_RESTART_READY_TIMEOUT_S if timeout is None else float(timeout),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result.get("ok") else 1
 
 
 def _print_output(payload: dict[str, Any], *, as_json: bool) -> None:

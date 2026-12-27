@@ -77,10 +77,22 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("msgflow", "leads-backfill"): CommandScope.REFUSE,
     ("msgflow", "why"): CommandScope.REFUSE,
     ("decisions", "replay"): CommandScope.REFUSE,
+    ("desktop", "doctor"): CommandScope.REFUSE,
+    ("desktop", "install-agent"): CommandScope.REFUSE,
+    ("desktop", "print-launchd-plist"): CommandScope.REFUSE,
+    ("desktop", "restart"): CommandScope.REFUSE,
+    ("desktop", "serve"): CommandScope.REFUSE,
+    ("desktop", "status"): CommandScope.REFUSE,
+    ("desktop", "stop"): CommandScope.REFUSE,
+    ("desktop", "uninstall-agent"): CommandScope.REFUSE,
+    ("desktop-service", "doctor"): CommandScope.REFUSE,
+    ("desktop-service", "install-agent"): CommandScope.REFUSE,
+    ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
+    ("desktop-service", "restart"): CommandScope.REFUSE,
     ("desktop-service", "serve"): CommandScope.REFUSE,
     ("desktop-service", "status"): CommandScope.REFUSE,
     ("desktop-service", "stop"): CommandScope.REFUSE,
-    ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
+    ("desktop-service", "uninstall-agent"): CommandScope.REFUSE,
     ("relay", "serve"): CommandScope.REFUSE,
     ("relay", "token-create"): CommandScope.REFUSE,
     ("relay", "list"): CommandScope.REFUSE,
@@ -505,6 +517,7 @@ def _add_location_flags(command: argparse.ArgumentParser) -> None:
 def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
     desktop = commands.add_parser(
         "desktop-service",
+        aliases=["desktop"],
         allow_abbrev=False,
         help="Run or inspect the standalone Mode C machine-wide desktop service (com.looper.desktop).",
         description=(
@@ -540,6 +553,51 @@ def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
     plist_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
     plist_cmd.add_argument("--state-dir", help="State directory written into the plist.")
     plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+
+    doctor_cmd = sub.add_parser(
+        "doctor",
+        allow_abbrev=False,
+        help="Run 7-point diagnostics for the Aqua LaunchAgent, socket, helper signature, TCC permissions, and lease.",
+    )
+    doctor_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    doctor_cmd.add_argument("--plist-path", help="Path to LaunchAgent plist.")
+    doctor_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    doctor_cmd.add_argument("--state-dir", help="State and lease directory.")
+    doctor_cmd.add_argument("--app-dir", help="Path to LooperDesktopHelper.app bundle.")
+    doctor_cmd.add_argument("--json", action="store_true", help="Print diagnostics as JSON.")
+
+    install_cmd = sub.add_parser(
+        "install-agent",
+        allow_abbrev=False,
+        help="Install and bootstrap the com.looper.desktop Aqua LaunchAgent.",
+    )
+    install_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    install_cmd.add_argument("--plist-path", help="Destination plist path.")
+    install_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
+    install_cmd.add_argument("--state-dir", help="State directory written into the plist.")
+    install_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+    install_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    uninstall_cmd = sub.add_parser(
+        "uninstall-agent",
+        allow_abbrev=False,
+        help="Bootout and remove the com.looper.desktop Aqua LaunchAgent plist.",
+    )
+    uninstall_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    uninstall_cmd.add_argument("--plist-path", help="Path to LaunchAgent plist.")
+    uninstall_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    restart_cmd = sub.add_parser(
+        "restart",
+        allow_abbrev=False,
+        help="Restart the com.looper.desktop Aqua LaunchAgent and wait for socket readiness.",
+    )
+    restart_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    restart_cmd.add_argument("--plist-path", help="Path to LaunchAgent plist.")
+    restart_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    restart_cmd.add_argument("--state-dir", help="State directory.")
+    restart_cmd.add_argument("--timeout", type=float, default=2.0, help="Seconds to wait for socket readiness (default 2.0).")
+    restart_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
 
 
 def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
@@ -825,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
         return _init_ops(args)
     if args.command == "service":
         return _service(args)
-    if args.command == "desktop-service":
+    if args.command in ("desktop-service", "desktop"):
         from .agents.browser.desktop import cli_commands as desktop_service_commands
 
         return desktop_service_commands.run(args)

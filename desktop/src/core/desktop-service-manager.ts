@@ -20,6 +20,24 @@ export interface DesktopServiceStatus {
 export interface DesktopServiceActionResult {
   ok: boolean;
   running: boolean;
+  plistPath?: string;
+  readyLatencyMs?: number;
+  error?: string;
+}
+
+export interface DesktopDoctorCheck {
+  name: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  remediation?: string | null;
+}
+
+export interface DesktopDoctorReport {
+  ok: boolean;
+  platform?: string;
+  label?: string;
+  socket?: string;
+  checks: DesktopDoctorCheck[];
   error?: string;
 }
 
@@ -94,6 +112,56 @@ export function parseDesktopServiceStatusOutput(
   return {
     running: false,
     error: msg || undefined,
+  };
+}
+
+export function parseDesktopDoctorOutput(
+  stdout: string,
+  stderr: string,
+  error: Error | null,
+): DesktopDoctorReport {
+  const trimmed = stdout.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed.ok === "boolean" && Array.isArray(parsed.checks)) {
+        const checks: DesktopDoctorCheck[] = [];
+        for (const item of parsed.checks) {
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const rawStatus = rec.status;
+            const status =
+              rawStatus === "ok" || rawStatus === "warn" || rawStatus === "fail"
+                ? rawStatus
+                : "fail";
+            checks.push({
+              name: typeof rec.name === "string" ? rec.name : "unknown",
+              status,
+              detail: typeof rec.detail === "string" ? rec.detail : "",
+              remediation:
+                typeof rec.remediation === "string" || rec.remediation === null
+                  ? (rec.remediation as string | null)
+                  : undefined,
+            });
+          }
+        }
+        return {
+          ok: parsed.ok,
+          platform: typeof parsed.platform === "string" ? parsed.platform : undefined,
+          label: typeof parsed.label === "string" ? parsed.label : undefined,
+          socket: typeof parsed.socket === "string" ? parsed.socket : undefined,
+          checks,
+        };
+      }
+    } catch {
+      // Fall through to error return.
+    }
+  }
+  const msg = (stderr || (error ? error.message : "")).trim();
+  return {
+    ok: false,
+    checks: [],
+    error: msg || "desktop doctor failed",
   };
 }
 
@@ -223,6 +291,85 @@ export class DesktopServiceManager {
       ok,
       running: after.running,
       error: ok ? undefined : (stderr || (err ? err.message : "") || after.error || "停止桌面控制服务失败").trim(),
+    };
+  }
+
+  async doctor(): Promise<DesktopDoctorReport> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "doctor", "--json"]);
+    return parseDesktopDoctorOutput(stdout, stderr, err);
+  }
+
+  async installAgent(): Promise<DesktopServiceActionResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "install-agent", "--json"]);
+    let parsed: Record<string, unknown> | null = null;
+    if (stdout.trim()) {
+      try {
+        parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    const ok = parsed ? parsed.ok === true : !err;
+    const plistPath = parsed && typeof parsed.plist_path === "string" ? parsed.plist_path : undefined;
+    const status = await this.status();
+    const errMsg =
+      (parsed && typeof parsed.error === "string" ? parsed.error : "") ||
+      stderr ||
+      (err ? err.message : "");
+    return {
+      ok,
+      running: status.running,
+      plistPath,
+      error: ok ? undefined : errMsg.trim() || "安装桌面控制 LaunchAgent 失败",
+    };
+  }
+
+  async uninstallAgent(): Promise<DesktopServiceActionResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "uninstall-agent", "--json"]);
+    let parsed: Record<string, unknown> | null = null;
+    if (stdout.trim()) {
+      try {
+        parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    const ok = parsed ? parsed.ok === true : !err;
+    const status = await this.status();
+    const errMsg =
+      (parsed && typeof parsed.error === "string" ? parsed.error : "") ||
+      stderr ||
+      (err ? err.message : "");
+    return {
+      ok,
+      running: status.running,
+      error: ok ? undefined : errMsg.trim() || "卸载桌面控制 LaunchAgent 失败",
+    };
+  }
+
+  async restart(): Promise<DesktopServiceActionResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "restart", "--json"]);
+    let parsed: Record<string, unknown> | null = null;
+    if (stdout.trim()) {
+      try {
+        parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    const ok = parsed ? parsed.ok === true : !err;
+    const socketReady = parsed ? parsed.socket_ready === true : ok;
+    const readyLatencyMs =
+      parsed && typeof parsed.ready_latency_ms === "number" ? parsed.ready_latency_ms : undefined;
+    const errMsg =
+      (parsed && typeof parsed.error === "string" ? parsed.error : "") ||
+      stderr ||
+      (err ? err.message : "");
+    return {
+      ok,
+      running: socketReady,
+      readyLatencyMs,
+      error: ok ? undefined : errMsg.trim() || "重启桌面控制服务失败",
     };
   }
 }
