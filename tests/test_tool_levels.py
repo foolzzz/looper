@@ -343,6 +343,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "automations.create": MACHINE,  # configures controlled precheck_command scripts on the local machine
     "automations.update": MACHINE,  # updates controlled precheck_command scripts on the local machine
     "automations.trigger": MACHINE,  # executes controlled precheck_command scripts on the local machine
+    "eval_flywheel.export_task_case": MACHINE,  # writes redacted regression cases to local .local/eval_flywheel or repo evals
 }
 
 

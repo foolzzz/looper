@@ -172,6 +172,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "automations.delete",
     "automations.trigger",
     "automations.watch_pr",
+    "eval_flywheel.export_task_case",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

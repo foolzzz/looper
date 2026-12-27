@@ -260,6 +260,21 @@ async def tidy_with_model(
     return await model_call.call(request, parse=_extract_json_object, backend=backend)
 
 
+def _count_tidy_actions(actions: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "merge": 0,
+        "retire": 0,
+        "demote": 0,
+        "journal_migrate": 0,
+        "operator_chat_add": 0,
+    }
+    for act in actions:
+        op = str(act.get("op") or "").strip().lower()
+        if op in counts:
+            counts[op] += 1
+    return counts
+
+
 async def run_bot_tidy(
     bot_id: str,
     *,
@@ -279,6 +294,17 @@ async def run_bot_tidy(
     await bot_memory.reconcile_bot_mirror(clean_bot, runtime_root=runtime_root, pool=pool)
     mem_doc = await db_bot_memories.get_memory(clean_bot, guardrails.MEMORY_DOC, pool=pool)
     if mem_doc is None or not str(mem_doc.get("content") or "").strip():
+        if not dry_run:
+            await bot_memory._emit_telemetry_fail_open(
+                clean_bot,
+                "tidy_run",
+                doc_key=guardrails.MEMORY_DOC,
+                tier="tier2_hot_memory",
+                outcome="skipped",
+                meta={"reason": "empty_memory"},
+                created_at=ts,
+                pool=pool,
+            )
         return {
             "bot_id": clean_bot,
             "dry_run": dry_run,
@@ -300,6 +326,17 @@ async def run_bot_tidy(
 
     below_model_threshold = (not force and non_empty < MIN_LINES_FOR_TIDY and len(content) < MIN_CHARS_FOR_TIDY)
     if below_model_threshold and not journal_actions and not operator_chat_excerpt:
+        if not dry_run:
+            await bot_memory._emit_telemetry_fail_open(
+                clean_bot,
+                "tidy_run",
+                doc_key=guardrails.MEMORY_DOC,
+                tier="tier2_hot_memory",
+                outcome="skipped",
+                meta={"reason": "below_threshold"},
+                created_at=ts,
+                pool=pool,
+            )
         return {
             "bot_id": clean_bot,
             "dry_run": dry_run,
@@ -339,6 +376,17 @@ async def run_bot_tidy(
         )
         if isinstance(done, model_call.CallFailed):
             if not journal_actions:
+                if not dry_run:
+                    await bot_memory._emit_telemetry_fail_open(
+                        clean_bot,
+                        "tidy_run",
+                        doc_key=guardrails.MEMORY_DOC,
+                        tier="tier2_hot_memory",
+                        outcome="error",
+                        meta={"reason": f"model_failed:{done.reason}"},
+                        created_at=ts,
+                        pool=pool,
+                    )
                 return {
                     "bot_id": clean_bot,
                     "dry_run": dry_run,
@@ -386,6 +434,17 @@ async def run_bot_tidy(
             )
 
     if dry_run or not plan.applied_actions:
+        if not dry_run:
+            await bot_memory._emit_telemetry_fail_open(
+                clean_bot,
+                "tidy_run",
+                doc_key=guardrails.MEMORY_DOC,
+                tier="tier2_hot_memory",
+                outcome="skipped",
+                meta={"reason": "no_changes"},
+                created_at=ts,
+                pool=pool,
+            )
         return {
             "bot_id": clean_bot,
             "dry_run": dry_run,
@@ -462,6 +521,22 @@ async def run_bot_tidy(
             await bot_memory.write_mirror_file(clean_bot, doc["doc_key"], doc["content"], runtime_root=runtime_root)
         except OSError:
             logger.debug("bot_memory_tidy: mirror write failed for %s/%s", clean_bot, doc["doc_key"], exc_info=True)
+
+    await bot_memory._emit_telemetry_fail_open(
+        clean_bot,
+        "tidy_run",
+        doc_key=guardrails.MEMORY_DOC,
+        tier="tier2_hot_memory",
+        outcome="applied",
+        batch_id=batch_id,
+        meta={
+            "action_counts": _count_tidy_actions(plan.applied_actions),
+            "removed_lines": plan.removed_line_count,
+            "skipped_count": len(plan.skipped_actions),
+        },
+        created_at=ts,
+        pool=pool,
+    )
 
     return {
         "bot_id": clean_bot,
