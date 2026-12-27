@@ -733,7 +733,7 @@ async def load() -> bool:
             session_routing.MAX_RESIDENT_TOTAL_KEY, session_routing.IDLE_RECLAIM_KEY,
             receipts_settings.ENABLED_KEY,
             browser_settings.ENABLED_KEY, browser_settings.USER_CHROME_KEY, browser_settings.DESKTOP_KEY,
-            browser_settings.RETENTION_DAYS_KEY,
+            browser_settings.ANNOTATIONS_ENABLED_KEY, browser_settings.RETENTION_DAYS_KEY,
             *("channels.outbound." + key for key in OUTBOUND_DEFAULTS),
             MORNING_BRIEF_ENABLED_KEY, MORNING_BRIEF_TIME_KEY, MORNING_BRIEF_CUTOFF_KEY,
             MORNING_BRIEF_TASK_SECTIONS_KEY,

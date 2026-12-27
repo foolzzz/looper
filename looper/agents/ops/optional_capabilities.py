@@ -38,9 +38,16 @@ def desktop_v1_enabled() -> bool:
     return browser_settings.enabled() and browser_settings.desktop_enabled()
 
 
-def v1_state_key() -> tuple[bool, bool]:
+def browser_annotations_v1_enabled() -> bool:
+    """Return True only when both ``browser.enabled`` and ``browser.annotations.enabled`` are on."""
+    from ..browser import browser_settings
+
+    return browser_settings.enabled() and browser_settings.annotations_enabled()
+
+
+def v1_state_key() -> tuple[bool, bool, bool]:
     """Cache key for switch-gated v1 operations and OpenAPI document generation."""
-    return (browser_v1_enabled(), desktop_v1_enabled())
+    return (browser_v1_enabled(), desktop_v1_enabled(), browser_annotations_v1_enabled())
 
 
 def browser_settings_view() -> dict[str, Any]:
