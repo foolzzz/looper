@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, ListChecks, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -34,6 +34,7 @@ import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
 import { WorkBrainstormModal } from "@/components/work-brainstorm-modal";
+import { WorkItemsDrawer } from "@/components/work-items-drawer";
 import { WorkQuickSquadModal } from "@/components/work-quick-squad-modal";
 import { WorkRoomPanel } from "@/components/work-room-panel";
 import {
@@ -522,6 +523,13 @@ function WorkPageContent({
   const [switcher, setSwitcher] = useState(false);
   const [quickSquadOpen, setQuickSquadOpen] = useState(false);
   const [brainstormOpen, setBrainstormOpen] = useState(false);
+  const [workItemsOpen, setWorkItemsOpen] = useState(false);
+
+  useEffect(() => {
+    const onOpenWorkItems = () => setWorkItemsOpen(true);
+    window.addEventListener("looper:open-work-items", onOpenWorkItems);
+    return () => window.removeEventListener("looper:open-work-items", onOpenWorkItems);
+  }, []);
   const [finder, setFinder] = useState(true);
   const [drawers, setDrawers] = useState<Drawer[]>([]);
   const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
@@ -2410,6 +2418,16 @@ function WorkPageContent({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setWorkItemsOpen(true)}
+                    aria-label={tx("工作事项", "Work Items")}
+                    title={tx("工作事项", "Work Items")}
+                    data-open-work-items=""
+                    className={cn(ICON_BTN, workItemsOpen && ICON_BTN_ACTIVE)}
+                  >
+                    <ListChecks className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setBrainstormOpen(true)}
                     aria-label={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
                     title={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
@@ -3350,6 +3368,10 @@ function WorkPageContent({
           setBrainstormOpen(false);
           openTask(newTaskId);
         }}
+      />
+      <WorkItemsDrawer
+        open={workItemsOpen}
+        onClose={() => setWorkItemsOpen(false)}
       />
       <WorkShortcutsHelpDialog
         open={shortcutsHelpOpen}

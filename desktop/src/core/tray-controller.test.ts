@@ -606,4 +606,94 @@ describe("tray-controller", () => {
     expect(sessNode?.submenu?.some((s) => s.label?.includes("↳ @desktop: ⚙ Running vitest (20s)"))).toBe(true);
     expect(sessNode?.submenu?.some((s) => s.label?.includes("└─ @packager: ◌ Inspecting bundle (10s)"))).toBe(true);
   });
+
+  it("surfaces Needs You Work Items with 1-click answer actions and Blocked Contract Gates in zh and en", () => {
+    const sampleWorkItem = {
+      itemId: "wi_a1b2c3d4e5f6",
+      title: "Approve canary rollout",
+      summary: "",
+      status: "needs_you" as const,
+      priority: "high" as const,
+      managerId: "manager",
+      projectId: null,
+      sessionKey: null,
+      workerDispatchId: null,
+      sourceKind: "watch_pr",
+      sourceRef: "w_1",
+      asks: [
+        {
+          id: "q1",
+          question: "Ship canary to 10% traffic?",
+          options: [
+            { key: "ship", label: "Ship now", description: null },
+            { key: "hold", label: "Hold", description: null },
+          ],
+          recommendedIndex: 0,
+          multiSelect: false,
+          allowFreeText: true,
+        },
+      ],
+      answers: [],
+      needsYouSince: "2026-12-27T01:00:00Z",
+      wakeSourceKind: null,
+      wakeSourceId: null,
+      wakeAt: null,
+      wakeReason: "",
+      wakeFiredAt: null,
+      version: 3,
+      createdBy: "system",
+      createdAt: "2026-12-27T00:00:00Z",
+      updatedAt: "2026-12-27T01:00:00Z",
+      closedAt: null,
+    };
+
+    const en = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      needsYouWorkItems: [sampleWorkItem],
+      needsYouWorkItemsTotal: 1,
+      blockedContractGatesCount: 2,
+      locale: "en",
+    });
+
+    expect(en.needsYouCount).toBe(3);
+    expect(en.hasAttention).toBe(true);
+    expect(en.iconVariant).toBe("attention");
+    expect(en.title).toBe(" 3");
+    expect(en.items.some((i) => i.label === "Needs You (1)")).toBe(true);
+    expect(en.items.some((i) => i.label === "⛔ Blocked Contract Gates: 2")).toBe(true);
+    const wiNode = en.items.find((i) => i.label === "▲ Approve canary rollout");
+    expect(wiNode?.submenu?.some((s) => s.label === "★ Ship now" && s.action?.type === "answer-work-item")).toBe(
+      true,
+    );
+
+    const zh = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      needsYouWorkItems: [sampleWorkItem],
+      needsYouWorkItemsTotal: 1,
+      blockedContractGatesCount: 1,
+      locale: "zh",
+    });
+
+    expect(zh.needsYouCount).toBe(2);
+    expect(zh.items.some((i) => i.label === "待你拍板 (1)")).toBe(true);
+    expect(zh.items.some((i) => i.label === "⛔ 契约门禁拦截: 1")).toBe(true);
+  });
 });

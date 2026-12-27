@@ -117,6 +117,13 @@ import {
 } from "../core/worktree-opener";
 import { DesktopTerminalManager } from "../core/terminal-manager";
 import { DesktopServiceManager } from "../core/desktop-service-manager";
+import {
+  EmbeddedBrowserManager,
+  type EmbeddedBrowserCookieRecord,
+  type EmbeddedBrowserOpenRequest,
+  type EmbeddedBrowserSyncBoundsRequest,
+  normalizeAllowedDomain,
+} from "../core/embedded-browser-manager";
 import { checkForUpdates, isTrustedReleaseUrl } from "../core/update-checker";
 import {
   type DesktopLocale,
@@ -144,10 +151,34 @@ import {
   type DesktopRealtimeEvent,
   MainSseClient,
   isFleetPulseTopic,
+  parseContractGateBlockedEvent,
+  parseWorkItemNeedsYouEvent,
+  parseWorkItemUpdatedEvent,
   shouldForwardEventToRenderers,
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
 } from "./sse-client";
+import {
+  type WorkItem,
+  type WorkItemAnswerInput,
+  type WorkItemStatus,
+  type WorkItemVia,
+  type WorkItemWakeSourceKind,
+  WorkItemConflictError,
+  answerWorkItem,
+  cancelWorkItem,
+  doneWorkItem,
+  getWorkItem,
+  listWorkItems,
+  setWorkItemStatus,
+} from "../core/work-items";
+import {
+  type AutomationKind,
+  getAutomation,
+  listAutomations,
+  registerWatchPrAutomation,
+} from "../core/automations";
+import { fetchContractGatesSummary } from "../core/contract-gates";
 import {
   type FleetPulseSnapshot,
   FleetPulseStore,
@@ -241,6 +272,7 @@ let lastShortcutsWindowClosedAt = 0;
 let fleetPopoverWindow: BrowserWindow | null = null;
 let lastFleetPopoverClosedAt = 0;
 let sharedTerminalManager: DesktopTerminalManager | null = null;
+let embeddedBrowserManager: EmbeddedBrowserManager | null = null;
 let tray: Tray | null = null;
 let serverStore: ServerStore | null = null;
 let shortcutManager: GlobalShortcutManager | null = null;
@@ -294,6 +326,19 @@ let latestSummary: ServerLiveSummary = {
 };
 let latestWaitingUserGates: TrayGateItem[] = [];
 let latestWaitingUserGatesTotal = 0;
+let latestNeedsYouWorkItems: WorkItem[] = [];
+let latestNeedsYouWorkItemsTotal = 0;
+const latestBlockedContractGates = new Map<
+  string,
+  {
+    packageId: string;
+    repo: string;
+    gateDecision: string;
+    gateReasons: string[];
+    workItemId: string | null;
+    receivedAt: number;
+  }
+>();
 let latestRunningTasks: TrayRunningTaskItem[] = [];
 const latestConsensusConcernsByTask = new Map<string, number>();
 let lastRunningTasksMap = new Map<string, TrayRunningTaskItem>();
@@ -1127,6 +1172,8 @@ function getCurrentNeedsYouCount(): number {
     attentionTotal: latestAttentionTotal,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
     attentionTasksCount: latestSummary.attentionTasks,
+    needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
+    blockedContractGatesCount: latestBlockedContractGates.size,
   });
 }
 
@@ -1154,6 +1201,9 @@ function buildShellState() {
     needsYouCount: getCurrentNeedsYouCount(),
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    needsYouWorkItems: latestNeedsYouWorkItems,
+    needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
+    blockedContractGatesCount: latestBlockedContractGates.size,
     preferredIdeApp: preferredIdeApp ?? null,
     shortcuts: shortcutManager?.getState(),
     standaloneEngine: standaloneEngine?.getSnapshot() ?? null,
@@ -1436,9 +1486,92 @@ function forwardRealtimeEventToRenderers(event: DesktopRealtimeEvent): void {
   ) {
     quickAskWindow.webContents.send("looper-shell:realtime-event", event);
   }
+  if (
+    fleetPopoverWindow &&
+    !fleetPopoverWindow.isDestroyed() &&
+    !fleetPopoverWindow.webContents.isDestroyed()
+  ) {
+    fleetPopoverWindow.webContents.send("looper-shell:realtime-event", event);
+  }
   for (const win of popOutWindows) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send("looper-desktop:realtime-event", event);
+    }
+  }
+}
+
+function handleM1RealtimeEvent(ev: DesktopRealtimeEvent): void {
+  const server = serverStore ? getActiveServer() : null;
+  const serverDisplayName = server
+    ? localizeServerDisplayName(server.name, currentLocale)
+    : "Looper";
+
+  if (ev.type === "work_item.updated") {
+    const parsed = parseWorkItemUpdatedEvent(ev);
+    if (parsed) {
+      latestNeedsYouWorkItemsTotal = parsed.needsYouCount;
+      if (process.platform === "darwin" && app.dock) {
+        const nextCount = getCurrentNeedsYouCount();
+        app.dock.setBadge(latestSummary.reachable && nextCount > 0 ? String(nextCount) : "");
+      }
+      broadcastShellState();
+    }
+    return;
+  }
+
+  if (ev.type === "work_item.needs_you") {
+    const parsed = parseWorkItemNeedsYouEvent(ev);
+    if (parsed) {
+      latestNeedsYouWorkItemsTotal = Math.max(latestNeedsYouWorkItemsTotal, 1);
+      if (process.platform === "darwin" && app.dock) {
+        const nextCount = getCurrentNeedsYouCount();
+        app.dock.setBadge(latestSummary.reachable && nextCount > 0 ? String(nextCount) : "");
+      }
+      broadcastShellState();
+      const targetHash = `#work?work_item=${encodeURIComponent(parsed.itemId)}`;
+      dispatchQuietAwareNotification({
+        title: `Looper · ${serverDisplayName}`,
+        body: tx(
+          `待你拍板：${parsed.title}`,
+          `Needs You: ${parsed.title}`,
+        ),
+        eventKind: "work_item",
+        targetHash,
+      });
+    }
+    return;
+  }
+
+  if (ev.type === "contract_gate.blocked") {
+    const parsed = parseContractGateBlockedEvent(ev);
+    if (parsed) {
+      latestBlockedContractGates.set(parsed.packageId, {
+        ...parsed,
+        receivedAt: Date.now(),
+      });
+      if (latestBlockedContractGates.size > 20) {
+        const oldestKey = latestBlockedContractGates.keys().next().value;
+        if (oldestKey) latestBlockedContractGates.delete(oldestKey);
+      }
+      if (process.platform === "darwin" && app.dock) {
+        const nextCount = getCurrentNeedsYouCount();
+        app.dock.setBadge(latestSummary.reachable && nextCount > 0 ? String(nextCount) : "");
+      }
+      broadcastShellState();
+      const reasonText =
+        parsed.gateReasons.length > 0 ? ` — ${parsed.gateReasons[0]}` : "";
+      const targetHash = parsed.workItemId
+        ? `#work?work_item=${encodeURIComponent(parsed.workItemId)}`
+        : "#work";
+      dispatchQuietAwareNotification({
+        title: `Looper · ${serverDisplayName}`,
+        body: tx(
+          `契约门禁拦截 (${parsed.repo})${reasonText}`,
+          `Contract gate blocked (${parsed.repo})${reasonText}`,
+        ),
+        eventKind: "contract_gate",
+        targetHash,
+      });
     }
   }
 }
@@ -1465,6 +1598,7 @@ function ensureMainSseClientStarted(resetCursor = false): void {
         }
       },
       onEvent: (ev) => {
+        handleM1RealtimeEvent(ev);
         if (isFleetPulseTopic(ev.type)) {
           const { shouldResync } = fleetPulseStore.ingestEvent(ev);
           if (shouldResync) {
@@ -1681,7 +1815,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   latestSummary = summary;
 
   if (summary.reachable) {
-    const [gatesResult, attentionCount, runningTasks, fleetPulse] = await Promise.all([
+    const [gatesResult, attentionCount, runningTasks, fleetPulse, workItemsRes] = await Promise.all([
       fetchWaitingUserGates({
         baseUrl,
         bearerToken,
@@ -1697,11 +1831,19 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
       }),
       fetchRunningTasksForTray(auth, 8),
       fetchFleetPulseSnapshot({ ...auth, limit: 30 }),
+      listWorkItems({ ...auth, needsYouOnly: true, limit: 10 }).catch(() => ({
+        supported: false,
+        items: [] as WorkItem[],
+        total: 0,
+        nextCursor: null,
+      })),
     ]);
     latestWaitingUserGates = gatesResult.gates;
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
     latestRunningTasks = runningTasks;
+    latestNeedsYouWorkItems = workItemsRes.supported ? workItemsRes.items : [];
+    latestNeedsYouWorkItemsTotal = workItemsRes.supported ? workItemsRes.total : 0;
     if (fleetPulse) {
       fleetPulseStore.applySnapshot(fleetPulse);
     }
@@ -1715,6 +1857,9 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
     latestWaitingUserGates = [];
     latestWaitingUserGatesTotal = 0;
     latestAttentionTotal = null;
+    latestNeedsYouWorkItems = [];
+    latestNeedsYouWorkItemsTotal = 0;
+    latestBlockedContractGates.clear();
     latestRunningTasks = [];
     latestConsensusConcernsByTask.clear();
     fleetPulseStore.setOffline();
@@ -2762,6 +2907,23 @@ function executeTrayAction(action: TrayMenuAction): void {
     case "open-gate":
       navigateMainWindowToHash(action.hash);
       return;
+    case "answer-work-item":
+      void (async () => {
+        try {
+          const auth = await getActiveServerAuthParams();
+          await answerWorkItem({
+            ...auth,
+            itemId: action.itemId,
+            answers: [{ askId: action.askId, selected: [action.selectedKey] }],
+            expectedVersion: action.expectedVersion,
+            via: "desktop",
+          });
+          await pollSummaryNow();
+        } catch {
+          navigateMainWindowToHash(`#work?work_item=${encodeURIComponent(action.itemId)}`);
+        }
+      })();
+      return;
     case "approve-gate":
       void (async () => {
         try {
@@ -2927,6 +3089,9 @@ function updateTrayMenu(): void {
     attentionTotal: latestAttentionTotal,
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    needsYouWorkItems: latestNeedsYouWorkItems,
+    needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
+    blockedContractGatesCount: latestBlockedContractGates.size,
     runningTasks: runningTasksWithConsensus,
     activeSessions: fleetSnap.activeSessions,
     activeWorkers: fleetSnap.activeWorkers,
@@ -3264,6 +3429,8 @@ function createMainWindow(): void {
     }
   });
   mainWindow.on("closed", () => {
+    embeddedBrowserManager?.dispose();
+    embeddedBrowserManager = null;
     throttlingManager.unregister("main-workspace");
     throttlingManager.unregister("main-chrome");
     mainWindow = null;
@@ -4174,6 +4341,358 @@ function registerIpcHandlers(): void {
     },
   );
   ipcMain.handle(
+    "looper-shell:work-items-list",
+    async (
+      event,
+      input?: {
+        status?: WorkItemStatus[];
+        managerId?: string | null;
+        projectId?: string | null;
+        needsYouOnly?: boolean;
+        limit?: number;
+        cursor?: string | null;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-list");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await listWorkItems({ ...auth, ...(input ?? {}) });
+        if (input?.needsYouOnly && res.supported) {
+          latestNeedsYouWorkItems = res.items;
+          latestNeedsYouWorkItemsTotal = res.total;
+          broadcastShellState();
+        }
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          items: [] as WorkItem[],
+          total: 0,
+          nextCursor: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:work-items-get",
+    async (
+      event,
+      input: { itemId: string; includeEvents?: boolean; includeLinks?: boolean },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-get");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await getWorkItem({ ...auth, ...input });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          item: null,
+          events: [],
+          links: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:work-items-answer",
+    async (
+      event,
+      input: {
+        itemId: string;
+        answers: WorkItemAnswerInput[];
+        expectedVersion?: number | null;
+        nextStatus?: "in_progress" | "done" | "cancelled";
+        via?: WorkItemVia;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-answer");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await answerWorkItem({
+          ...auth,
+          ...input,
+          via: input.via ?? "desktop",
+        });
+        void pollSummaryNow();
+        return { ok: true, ...res };
+      } catch (err) {
+        if (err instanceof WorkItemConflictError) {
+          void pollSummaryNow();
+          return {
+            ok: false,
+            supported: true,
+            item: null,
+            event: null,
+            woke: false,
+            conflict: true,
+            currentVersion: err.currentVersion,
+            currentStatus: err.currentStatus,
+            error: err.message,
+          };
+        }
+        return {
+          ok: false,
+          supported: true,
+          item: null,
+          event: null,
+          woke: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:work-items-set-status",
+    async (
+      event,
+      input: {
+        itemId: string;
+        status: WorkItemStatus;
+        expectedVersion?: number | null;
+        wakeSourceKind?: WorkItemWakeSourceKind | null;
+        wakeSourceId?: string | null;
+        wakeAt?: string | null;
+        wakeReason?: string;
+        note?: string;
+        reopen?: boolean;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-set-status");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await setWorkItemStatus({ ...auth, ...input });
+        void pollSummaryNow();
+        return { ok: true, ...res };
+      } catch (err) {
+        if (err instanceof WorkItemConflictError) {
+          void pollSummaryNow();
+          return {
+            ok: false,
+            supported: true,
+            item: null,
+            event: null,
+            conflict: true,
+            currentVersion: err.currentVersion,
+            currentStatus: err.currentStatus,
+            error: err.message,
+          };
+        }
+        return {
+          ok: false,
+          supported: true,
+          item: null,
+          event: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:work-items-done",
+    async (
+      event,
+      input: { itemId: string; expectedVersion?: number | null; resolution?: string },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-done");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await doneWorkItem({ ...auth, ...input });
+        void pollSummaryNow();
+        return { ok: true, ...res };
+      } catch (err) {
+        if (err instanceof WorkItemConflictError) {
+          void pollSummaryNow();
+          return {
+            ok: false,
+            supported: true,
+            item: null,
+            event: null,
+            conflict: true,
+            currentVersion: err.currentVersion,
+            currentStatus: err.currentStatus,
+            error: err.message,
+          };
+        }
+        return {
+          ok: false,
+          supported: true,
+          item: null,
+          event: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:work-items-cancel",
+    async (
+      event,
+      input: { itemId: string; expectedVersion?: number | null; reason?: string },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:work-items-cancel");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await cancelWorkItem({ ...auth, ...input });
+        void pollSummaryNow();
+        return { ok: true, ...res };
+      } catch (err) {
+        if (err instanceof WorkItemConflictError) {
+          void pollSummaryNow();
+          return {
+            ok: false,
+            supported: true,
+            item: null,
+            event: null,
+            conflict: true,
+            currentVersion: err.currentVersion,
+            currentStatus: err.currentStatus,
+            error: err.message,
+          };
+        }
+        return {
+          ok: false,
+          supported: true,
+          item: null,
+          event: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:automations-list",
+    async (
+      event,
+      input?: {
+        kind?: AutomationKind;
+        enabled?: boolean;
+        managerId?: string;
+        projectId?: string;
+        limit?: number;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:automations-list");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await listAutomations({ ...auth, ...(input ?? {}) });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          automations: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:automations-get",
+    async (event, input: { automationId: string }) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:automations-get");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await getAutomation({ ...auth, automationId: input.automationId });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          automation: null,
+          runs: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:automations-watch-pr",
+    async (
+      event,
+      input: {
+        entityRef: string;
+        managerId?: string;
+        projectId?: string | null;
+        name?: string;
+        originDispatchId?: string | null;
+        taskId?: string | null;
+        targetSessionKey?: string | null;
+        workItemId?: string | null;
+        maxFixAttempts?: number;
+        whoCanAsk?: string[];
+        ownerGate?: boolean;
+        prAuthor?: string | null;
+        botAllowlist?: string[];
+        precheckCommand?: string | null;
+        precheckTimeoutSec?: number;
+        precheckWorkDir?: string;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:automations-watch-pr");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await registerWatchPrAutomation({ ...auth, ...input });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          automation: null,
+          watch: null,
+          created: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:contract-gates-summary",
+    async (event, input?: { repo?: string; limit?: number }) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:contract-gates-summary");
+      }
+      try {
+        const auth = await getActiveServerAuthParams();
+        const res = await fetchContractGatesSummary({ ...auth, ...(input ?? {}) });
+        return { ok: true, ...res };
+      } catch (err) {
+        return {
+          ok: false,
+          supported: true,
+          policy: null,
+          activePreapprovals: [],
+          recentDecisions: [],
+          blockedDecisionsCount: 0,
+          demotedDecisionsCount: 0,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  ipcMain.handle(
     "looper-shell:quick-ask-create-task",
     async (
       _event,
@@ -4760,6 +5279,134 @@ function registerIpcHandlers(): void {
     updateTrayMenu();
     return res;
   });
+
+  // Track A embedded shared browser — strictly gated to Local Looper server workspace views.
+  const ensureEmbeddedBrowserManager = (): EmbeddedBrowserManager => {
+    if (!embeddedBrowserManager) {
+      embeddedBrowserManager = new EmbeddedBrowserManager({
+        chromeHeightOffset: CHROME_HEIGHT,
+        getHostWindow: () =>
+          mainWindow
+            ? {
+                isDestroyed: () => !mainWindow || mainWindow.isDestroyed(),
+                contentView: {
+                  addChildView: (view) => mainWindow?.contentView.addChildView(view as WebContentsView),
+                  removeChildView: (view) =>
+                    mainWindow?.contentView.removeChildView(view as WebContentsView),
+                },
+              }
+            : null,
+        getSessionForPartition: (partitionName) => session.fromPartition(partitionName),
+        createView: (webPreferences) => new WebContentsView({ webPreferences }),
+        onTabEvent: (ev) => {
+          if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+            workspaceView.webContents.send("looper-desktop:browser-tab-event", ev);
+          }
+        },
+      });
+    }
+    return embeddedBrowserManager;
+  };
+
+  ipcMain.handle("looper-desktop:browser-list-tabs", (event, worktreeKey?: string) => {
+    if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+      return [];
+    }
+    if (!embeddedBrowserManager) return [];
+    return embeddedBrowserManager.listTabs(typeof worktreeKey === "string" ? worktreeKey : undefined);
+  });
+
+  ipcMain.handle(
+    "looper-desktop:browser-open-tab",
+    async (event, req: EmbeddedBrowserOpenRequest) => {
+      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+        return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
+      }
+      return ensureEmbeddedBrowserManager().openTab(req);
+    },
+  );
+
+  ipcMain.handle("looper-desktop:browser-close-tab", (event, tabId: string) => {
+    if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+      return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
+    }
+    if (!embeddedBrowserManager) return { ok: false, error: "No active embedded browser tabs" };
+    return embeddedBrowserManager.closeTab(tabId);
+  });
+
+  ipcMain.handle(
+    "looper-desktop:browser-navigate",
+    async (event, tabId: string, url: string) => {
+      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+        return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
+      }
+      if (!embeddedBrowserManager) return { ok: false, error: "No active embedded browser tabs" };
+      return embeddedBrowserManager.navigate(tabId, url);
+    },
+  );
+
+  ipcMain.handle(
+    "looper-desktop:browser-sync-bounds",
+    (event, req: EmbeddedBrowserSyncBoundsRequest) => {
+      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+        return { ok: false };
+      }
+      if (!embeddedBrowserManager) return { ok: false };
+      return embeddedBrowserManager.syncBounds(req);
+    },
+  );
+
+  ipcMain.handle(
+    "looper-desktop:browser-set-human-control",
+    (event, tabId: string, active: boolean) => {
+      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+        return { ok: false };
+      }
+      if (!embeddedBrowserManager) return { ok: false };
+      return embeddedBrowserManager.setHumanControl(tabId, Boolean(active));
+    },
+  );
+
+  ipcMain.handle(
+    "looper-desktop:browser-import-chrome-cookies",
+    async (
+      event,
+      req: { profileId: string; allowedDomains: string[]; chromeProfile?: string },
+    ) => {
+      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
+        return { ok: false, error: "Chrome cookie import is only available on the Local Looper server" };
+      }
+      try {
+        const normalizedDomains = (Array.isArray(req?.allowedDomains) ? req.allowedDomains : []).map((d) =>
+          normalizeAllowedDomain(String(d)),
+        );
+        if (normalizedDomains.length === 0) {
+          return { ok: false, error: "allowedDomains must contain at least one explicit domain" };
+        }
+        const runtimeRoot = resolveRuntimeRoot();
+        const cookiesDir = path.join(runtimeRoot, "browser", "cookies");
+        const collected: EmbeddedBrowserCookieRecord[] = [];
+        for (const domain of normalizedDomains) {
+          const cookieFile = path.join(cookiesDir, `${domain}.json`);
+          if (!fs.existsSync(cookieFile)) continue;
+          const raw = JSON.parse(fs.readFileSync(cookieFile, "utf-8")) as {
+            cookies?: EmbeddedBrowserCookieRecord[];
+          };
+          if (Array.isArray(raw.cookies)) {
+            collected.push(...raw.cookies);
+          }
+        }
+        const injected = await ensureEmbeddedBrowserManager().injectDomainCookies(
+          req.profileId || "default",
+          normalizedDomains,
+          collected,
+        );
+        return { ok: injected.ok, domains: injected.domains };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
 }
 
 function extractPairingUriFromArgv(argv: string[]): string | null {

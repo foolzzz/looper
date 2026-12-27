@@ -31,6 +31,7 @@ const TITLES: Record<AttentionKind, string> = {
   cost: "花费等你决定",
   vault_commits: "知识库提交受阻",
   task_manager_refs: "任务管家改了别的分支或标签",
+  work_items: "等你拍板的事项",
 };
 
 const ALERTS: Record<string, string> = {
@@ -111,6 +112,13 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
         text(facts.fix)), badges: [] };
     case "vault_commits":
       return { line: parts(context, text(facts.reason), text(facts.branch), text(facts.worktree)), badges: ["受阻"] };
+    case "work_items": {
+      const asksCount = count(facts.asks_count);
+      return {
+        line: parts(context, asksCount > 0 && `${asksCount} 个待决策问题`),
+        badges: facts.priority === "urgent" ? ["紧急"] : facts.priority === "high" ? ["高优先级"] : [],
+      };
+    }
     case "task_manager_refs":
       if (text(facts.reason) === "repository_extension")
         return { line: parts(context, "从仓库配置里删掉或改正后再发消息",

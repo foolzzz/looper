@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, Layers, MessagesSquare, Monitor, Network, PanelLeft, X } from "lucide-react";
+import { Columns2, Columns3, Compass, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, Layers, MessagesSquare, Monitor, Network, PanelLeft, X } from "lucide-react";
+import { EmbeddedBrowserPane } from "@/components/embedded-browser-pane";
 import { WorkComputerUsePanel } from "@/components/work-computer-use-panel";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export type WorkSplitInspectorTab = "trace" | "diff" | "files" | "preview" | "git_pr" | "room" | "artifacts" | "computer";
+export type WorkSplitInspectorTab = "trace" | "diff" | "files" | "preview" | "browser" | "git_pr" | "room" | "artifacts" | "computer";
 export type WorkSplitColumns = 2 | 3;
 
 export interface PersistedWorkSplitState {
@@ -29,7 +30,7 @@ const MIN_SECONDARY_RATIO = 20;
 const MAX_SECONDARY_RATIO = 42;
 const DEFAULT_SECONDARY_RATIO = 30;
 const MIN_MIDDLE_RATIO = 22;
-const VALID_TABS = new Set<WorkSplitInspectorTab>(["trace", "diff", "files", "preview", "git_pr", "room", "artifacts", "computer"]);
+const VALID_TABS = new Set<WorkSplitInspectorTab>(["trace", "diff", "files", "preview", "browser", "git_pr", "room", "artifacts", "computer"]);
 
 export function defaultSecondaryInspectorTab(primary: WorkSplitInspectorTab): WorkSplitInspectorTab {
   return primary === "diff" ? "files" : "diff";
@@ -227,6 +228,7 @@ const TABS: { id: WorkSplitInspectorTab; zh: string; en: string; icon: typeof Fi
   { id: "files", zh: "文件与产物", en: "Files", icon: FolderTree },
   { id: "artifacts", zh: "画布产物", en: "Artifacts", icon: Layers },
   { id: "preview", zh: "实时预览", en: "Preview", icon: Globe },
+  { id: "browser", zh: "内置浏览器", en: "Browser", icon: Compass },
   { id: "git_pr", zh: "Git & PR", en: "Git & PR", icon: GitPullRequest },
   { id: "room", zh: "协作室", en: "Room", icon: MessagesSquare },
   { id: "computer", zh: "画面实况", en: "Computer Use", icon: Monitor },
@@ -247,6 +249,7 @@ export function WorkSplitPane({
   renderRight,
   initialRatio = DEFAULT_RATIO,
   tabBadges,
+  embeddedBrowserEnabled = false,
 }: {
   taskId?: string;
   contextKey?: string;
@@ -257,6 +260,7 @@ export function WorkSplitPane({
   renderRight: (tab: WorkSplitInspectorTab) => ReactNode;
   initialRatio?: number;
   tabBadges?: Partial<Record<WorkSplitInspectorTab, number>>;
+  embeddedBrowserEnabled?: boolean;
 }) {
   const { tx } = useWorkLocale();
   const persistenceKey = contextKey
@@ -366,12 +370,19 @@ export function WorkSplitPane({
     onClose();
   }, [persistenceKey, onClose]);
 
+  const visibleTabs = TABS.filter(
+    (tab) => tab.id !== "browser" || embeddedBrowserEnabled || activeTab === "browser" || secondaryTab === "browser",
+  );
+
   const renderInspectorTab = useCallback((tab: WorkSplitInspectorTab) => {
     if (tab === "computer") {
       return <WorkComputerUsePanel taskId={taskId} />;
     }
+    if (tab === "browser") {
+      return <EmbeddedBrowserPane worktreeKey={persistenceKey || taskId || "default"} taskId={taskId} />;
+    }
     return renderRight(tab);
-  }, [renderRight, taskId]);
+  }, [persistenceKey, renderRight, taskId]);
 
   const effectiveLeftRatio = columns === 3
     ? Math.min(ratio, Math.max(MIN_RATIO, 100 - secondaryRatio - MIN_MIDDLE_RATIO))
@@ -463,7 +474,7 @@ export function WorkSplitPane({
               <Columns2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             )}
             <div role="tablist" aria-label={tx("检查器视图", "Inspector views")} className="inline-flex shrink-0 rounded-md border border-border/80 bg-background/80 p-0.5">
-              {TABS.map((tab) => {
+              {visibleTabs.map((tab) => {
                 const Icon = tab.icon;
                 const selected = activeTab === tab.id;
                 const badgeCount = tabBadges?.[tab.id] ?? 0;
@@ -646,7 +657,7 @@ export function WorkSplitPane({
                 aria-label={tx("副检查器视图", "Secondary inspector views")}
                 className="inline-flex min-w-0 overflow-x-auto rounded-md border border-border/80 bg-background/80 p-0.5"
               >
-                {TABS.map((tab) => {
+                {visibleTabs.map((tab) => {
                   const Icon = tab.icon;
                   const selected = secondaryTab === tab.id;
                   const badgeCount = tabBadges?.[tab.id] ?? 0;

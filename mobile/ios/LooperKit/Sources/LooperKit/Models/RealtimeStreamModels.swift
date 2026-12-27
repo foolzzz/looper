@@ -527,6 +527,10 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
     case scheduleChanged
     case systemChanged
     case activity
+    case workItemUpdated(WorkItemUpdatedEvent)
+    case workItemNeedsYou(WorkItemNeedsYouEvent)
+    case automationRunUpdated(AutomationRunUpdatedEvent)
+    case contractGateBlocked(ContractGateBlockedEvent)
     case unknown(String)
 
     public static func decode(from sseEvent: SSEEvent) -> ServerRealtimeEvent {
@@ -579,6 +583,18 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
             return .systemChanged
         case "activity":
             return .activity
+        case "work_item.updated":
+            let decoded = (try? sseEvent.decodeJSON(WorkItemUpdatedEvent.self)) ?? WorkItemUpdatedEvent()
+            return .workItemUpdated(decoded)
+        case "work_item.needs_you":
+            let decoded = (try? sseEvent.decodeJSON(WorkItemNeedsYouEvent.self)) ?? WorkItemNeedsYouEvent()
+            return .workItemNeedsYou(decoded)
+        case "automation.run_updated":
+            let decoded = (try? sseEvent.decodeJSON(AutomationRunUpdatedEvent.self)) ?? AutomationRunUpdatedEvent()
+            return .automationRunUpdated(decoded)
+        case "contract_gate.blocked":
+            let decoded = (try? sseEvent.decodeJSON(ContractGateBlockedEvent.self)) ?? ContractGateBlockedEvent()
+            return .contractGateBlocked(decoded)
         default:
             return .unknown(topic)
         }

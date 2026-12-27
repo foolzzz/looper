@@ -10,6 +10,7 @@ import UIKit
 struct WorkbenchView: View {
     @Bindable var store: LooperStore
     @State private var selectedTask: TaskSummary?
+    @State private var selectedWorkItem: WorkItem?
     @State private var selectedSpecialist: WorkerSpecialist?
     @State private var selectedFleetWorker: LiveWorkerSummary?
     @State private var isSpecialistsExpanded = false
@@ -45,6 +46,15 @@ struct WorkbenchView: View {
             return message
         }
         return nil
+    }
+
+    private var filteredWorkItems: [WorkItem] {
+        guard store.workItemsSupported else { return [] }
+        let items = store.activeWorkItems
+        guard let empId = store.selectedWorkbenchManagerFilter else {
+            return items
+        }
+        return items.filter { $0.managerId == empId }
     }
 
     private var filteredTasks: [TaskSummary] {
@@ -215,7 +225,7 @@ struct WorkbenchView: View {
 
     private var isConnectedOrLoaded: Bool {
         if store.activeServer == nil { return false }
-        if !store.workbenchTasks.isEmpty || !store.activeBots.isEmpty || store.fleetPulse != nil {
+        if !store.workbenchTasks.isEmpty || !store.activeBots.isEmpty || store.fleetPulse != nil || !store.activeWorkItems.isEmpty {
             return true
         }
         return store.connectionState == .connected || store.snapshot != nil
@@ -324,6 +334,9 @@ struct WorkbenchView: View {
                 }
             }) { task in
                 TaskWorkspaceDetailView(task: task, store: store)
+            }
+            .sheet(item: $selectedWorkItem) { item in
+                WorkItemDetailSheet(initialItem: item, store: store)
             }
             .sheet(item: $selectedSpecialist) { specialist in
                 SpecialistDirectChatSheet(initialSpecialist: specialist, store: store)
@@ -483,7 +496,7 @@ struct WorkbenchView: View {
 
     @ViewBuilder
     private var workbenchTaskListContent: some View {
-        if filteredTasks.isEmpty && fleetPulseSessionTrees.isEmpty {
+        if filteredTasks.isEmpty && fleetPulseSessionTrees.isEmpty && filteredWorkItems.isEmpty {
             ScrollView {
                 VStack(spacing: 16) {
                     if let error = activeErrorMessage {
@@ -544,6 +557,36 @@ struct WorkbenchView: View {
                     }
                 }
 
+                if !filteredWorkItems.isEmpty {
+                    Section {
+                        ForEach(filteredWorkItems) { item in
+                            Button {
+                                LooperHaptics.impactLight()
+                                selectedWorkItem = item
+                            } label: {
+                                WorkItemCompactRow(item: item, store: store)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checklist")
+                                .font(.caption2)
+                                .foregroundStyle(LooperTheme.accent)
+                            Text(store.tx("工作项 · Work Items", "Work Items"))
+                            Spacer()
+                            let needsYouCount = filteredWorkItems.filter { $0.parsedStatus == .needsYou }.count
+                            Text(
+                                needsYouCount > 0
+                                    ? store.tx("\(needsYouCount) 待决 · 共 \(filteredWorkItems.count)", "\(needsYouCount) needs you · \(filteredWorkItems.count)")
+                                    : "\(filteredWorkItems.count)"
+                            )
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(needsYouCount > 0 ? LooperTheme.warning : .secondary)
+                        }
+                    }
+                }
+
                 // Live Fleet Pulse Recursive Bot Session -> Worker Tree
                 ForEach(groupedFleetPulseTrees) { group in
                     Section {
@@ -580,6 +623,8 @@ struct WorkbenchView: View {
                         }
                     }
                 }
+
+                AutomationsAndGatesSection(store: store)
 
                 if !filteredTasks.isEmpty {
                     switch store.workbenchGroupingMode {

@@ -22,6 +22,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case tunnelOffline(slug: String?)
     case fileConflict(currentSha256: String?, message: String)
     case botMemoryConflict(BotMemoryConflict)
+    case workItemConflict(WorkItemConflict)
     case worktreeDirty(WorktreeDirtyConflict)
     case apiError(code: String, message: String, statusCode: Int)
     case needsConfirmation(confirmationId: String, impact: String)
@@ -40,6 +41,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     /// Extracts a typed `BotMemoryConflict` when this error is `.botMemoryConflict`.
     public var botMemoryConflict: BotMemoryConflict? {
         if case .botMemoryConflict(let conflict) = self {
+            return conflict
+        }
+        return nil
+    }
+
+    /// Extracts a typed `WorkItemConflict` when this error is `.workItemConflict`.
+    public var workItemConflict: WorkItemConflict? {
+        if case .workItemConflict(let conflict) = self {
             return conflict
         }
         return nil
@@ -128,6 +137,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
                 return "Bot memory changed concurrently (current version v\(version)). Reload the latest version before saving."
             }
             return "Bot memory changed concurrently. Reload the latest version before saving."
+        case .workItemConflict(let conflict):
+            if !conflict.message.isEmpty {
+                return conflict.message
+            }
+            if let version = conflict.currentVersion {
+                return "Work item changed concurrently (current version v\(version)). Refresh and try again."
+            }
+            return "Work item changed concurrently. Refresh and try again."
         case .worktreeDirty(let conflict):
             return conflict.message.isEmpty
                 ? "Direct-chat worktree has uncommitted changes or unmerged commits."
@@ -323,6 +340,46 @@ public protocol LooperClientProtocol: Sendable {
     func undoBotMemory(_ request: BotMemoryUndoRequest) async throws -> BotMemoryUndoResult
     func tidyBotMemory(botId: String, dryRun: Bool?, force: Bool?) async throws -> BotMemoryTidyResult
     func convergeBotMemories(botId: String?) async throws -> BotMemoryConvergeResult
+
+    func listWorkItems(
+        statuses: [String]?,
+        managerId: String?,
+        projectId: String?,
+        needsYouOnly: Bool?,
+        limit: Int?,
+        cursor: String?
+    ) async throws -> WorkItemsListResult
+    func getWorkItem(
+        itemId: String,
+        includeEvents: Bool?,
+        includeLinks: Bool?
+    ) async throws -> WorkItemGetResult
+    func answerWorkItem(_ request: WorkItemAnswerRequest) async throws -> WorkItemAnswerResult
+    func doneWorkItem(
+        itemId: String,
+        expectedVersion: Int?,
+        resolution: String?
+    ) async throws -> WorkItemMutationResult
+    func cancelWorkItem(
+        itemId: String,
+        expectedVersion: Int?,
+        reason: String?
+    ) async throws -> WorkItemMutationResult
+    func listAutomations(
+        kind: String?,
+        enabled: Bool?,
+        managerId: String?,
+        projectId: String?,
+        limit: Int?
+    ) async throws -> AutomationsListResult
+    func listContractGateDecisions(
+        managerId: String?,
+        actionClass: String?,
+        basisKind: String?,
+        demotedOnly: Bool?,
+        limit: Int?
+    ) async throws -> ContractGateDecisionsListResult
+
     func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -651,6 +708,65 @@ public extension LooperClientProtocol {
 
     func convergeBotMemories(botId: String? = nil) async throws -> BotMemoryConvergeResult {
         BotMemoryConvergeResult.unsupported()
+    }
+
+    func listWorkItems(
+        statuses: [String]? = nil,
+        managerId: String? = nil,
+        projectId: String? = nil,
+        needsYouOnly: Bool? = nil,
+        limit: Int? = nil,
+        cursor: String? = nil
+    ) async throws -> WorkItemsListResult {
+        WorkItemsListResult.unsupported()
+    }
+
+    func getWorkItem(
+        itemId: String,
+        includeEvents: Bool? = nil,
+        includeLinks: Bool? = nil
+    ) async throws -> WorkItemGetResult {
+        WorkItemGetResult.unsupported()
+    }
+
+    func answerWorkItem(_ request: WorkItemAnswerRequest) async throws -> WorkItemAnswerResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func doneWorkItem(
+        itemId: String,
+        expectedVersion: Int? = nil,
+        resolution: String? = nil
+    ) async throws -> WorkItemMutationResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func cancelWorkItem(
+        itemId: String,
+        expectedVersion: Int? = nil,
+        reason: String? = nil
+    ) async throws -> WorkItemMutationResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func listAutomations(
+        kind: String? = nil,
+        enabled: Bool? = nil,
+        managerId: String? = nil,
+        projectId: String? = nil,
+        limit: Int? = nil
+    ) async throws -> AutomationsListResult {
+        AutomationsListResult.unsupported()
+    }
+
+    func listContractGateDecisions(
+        managerId: String? = nil,
+        actionClass: String? = nil,
+        basisKind: String? = nil,
+        demotedOnly: Bool? = nil,
+        limit: Int? = nil
+    ) async throws -> ContractGateDecisionsListResult {
+        ContractGateDecisionsListResult.unsupported()
     }
 
     func sendOperatorChat(
@@ -1885,6 +2001,215 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         }
     }
 
+    // MARK: - M1 Work Items, Automations & Contract Gates
+
+    public func listWorkItems(
+        statuses: [String]? = nil,
+        managerId: String? = nil,
+        projectId: String? = nil,
+        needsYouOnly: Bool? = nil,
+        limit: Int? = nil,
+        cursor: String? = nil
+    ) async throws -> WorkItemsListResult {
+        struct Payload: Encodable {
+            let status: [String]?
+            let manager_id: String?
+            let project_id: String?
+            let needs_you_only: Bool?
+            let limit: Int?
+            let cursor: String?
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedCursor = cursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 100) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/work_items/list",
+            body: Payload(
+                status: (statuses?.isEmpty == false) ? statuses : nil,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                project_id: (cleanedProject?.isEmpty == false) ? cleanedProject : nil,
+                needs_you_only: needsYouOnly,
+                limit: clampedLimit,
+                cursor: (cleanedCursor?.isEmpty == false) ? cleanedCursor : nil
+            )
+        )
+        do {
+            return try await execute(request, expecting: WorkItemsListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return WorkItemsListResult.unsupported()
+        }
+    }
+
+    public func getWorkItem(
+        itemId: String,
+        includeEvents: Bool? = nil,
+        includeLinks: Bool? = nil
+    ) async throws -> WorkItemGetResult {
+        struct Payload: Encodable {
+            let item_id: String
+            let include_events: Bool?
+            let include_links: Bool?
+        }
+        let cleanedId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/work_items/get",
+            body: Payload(
+                item_id: cleanedId,
+                include_events: includeEvents,
+                include_links: includeLinks
+            )
+        )
+        do {
+            return try await execute(request, expecting: WorkItemGetResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return WorkItemGetResult.unsupported()
+        }
+    }
+
+    public func answerWorkItem(_ requestBody: WorkItemAnswerRequest) async throws -> WorkItemAnswerResult {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/work_items/answer",
+            body: requestBody
+        )
+        do {
+            return try await execute(request, expecting: WorkItemAnswerResult.self)
+        } catch let apiError as LooperAPIError {
+            throw Self.normalizeWorkItemConflict(apiError)
+        }
+    }
+
+    public func doneWorkItem(
+        itemId: String,
+        expectedVersion: Int? = nil,
+        resolution: String? = nil
+    ) async throws -> WorkItemMutationResult {
+        struct Payload: Encodable {
+            let item_id: String
+            let expected_version: Int?
+            let resolution: String?
+        }
+        let cleanedId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedResolution = resolution?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/work_items/done",
+            body: Payload(
+                item_id: cleanedId,
+                expected_version: expectedVersion,
+                resolution: (cleanedResolution?.isEmpty == false) ? cleanedResolution : nil
+            )
+        )
+        do {
+            return try await execute(request, expecting: WorkItemMutationResult.self)
+        } catch let apiError as LooperAPIError {
+            throw Self.normalizeWorkItemConflict(apiError)
+        }
+    }
+
+    public func cancelWorkItem(
+        itemId: String,
+        expectedVersion: Int? = nil,
+        reason: String? = nil
+    ) async throws -> WorkItemMutationResult {
+        struct Payload: Encodable {
+            let item_id: String
+            let expected_version: Int?
+            let reason: String?
+        }
+        let cleanedId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/work_items/cancel",
+            body: Payload(
+                item_id: cleanedId,
+                expected_version: expectedVersion,
+                reason: (cleanedReason?.isEmpty == false) ? cleanedReason : nil
+            )
+        )
+        do {
+            return try await execute(request, expecting: WorkItemMutationResult.self)
+        } catch let apiError as LooperAPIError {
+            throw Self.normalizeWorkItemConflict(apiError)
+        }
+    }
+
+    public func listAutomations(
+        kind: String? = nil,
+        enabled: Bool? = nil,
+        managerId: String? = nil,
+        projectId: String? = nil,
+        limit: Int? = nil
+    ) async throws -> AutomationsListResult {
+        struct Payload: Encodable {
+            let kind: String?
+            let enabled: Bool?
+            let manager_id: String?
+            let project_id: String?
+            let limit: Int?
+        }
+        let cleanedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedProject = projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 200) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/automations/list",
+            body: Payload(
+                kind: (cleanedKind?.isEmpty == false) ? cleanedKind : nil,
+                enabled: enabled,
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                project_id: (cleanedProject?.isEmpty == false) ? cleanedProject : nil,
+                limit: clampedLimit
+            )
+        )
+        do {
+            return try await execute(request, expecting: AutomationsListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return AutomationsListResult.unsupported()
+        }
+    }
+
+    public func listContractGateDecisions(
+        managerId: String? = nil,
+        actionClass: String? = nil,
+        basisKind: String? = nil,
+        demotedOnly: Bool? = nil,
+        limit: Int? = nil
+    ) async throws -> ContractGateDecisionsListResult {
+        struct Payload: Encodable {
+            let manager_id: String?
+            let action_class: String?
+            let basis_kind: String?
+            let demoted_only: Bool?
+            let limit: Int?
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedAction = actionClass?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedBasis = basisKind?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 200) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/contract_gates/decisions_list",
+            body: Payload(
+                manager_id: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                action_class: (cleanedAction?.isEmpty == false) ? cleanedAction : nil,
+                basis_kind: (cleanedBasis?.isEmpty == false) ? cleanedBasis : nil,
+                demoted_only: demotedOnly,
+                limit: clampedLimit
+            )
+        )
+        do {
+            return try await execute(request, expecting: ContractGateDecisionsListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return ContractGateDecisionsListResult.unsupported()
+        }
+    }
+
     public func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -1962,9 +2287,62 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case .httpError(let statusCode, _):
             return statusCode == 404
         case .apiError(let code, _, let statusCode):
-            return statusCode == 404 || code == "not_found"
+            return statusCode == 404 || code == "not_found" || code == "unknown_operation"
         default:
             return false
+        }
+    }
+
+    private static func isNotFoundOrForbiddenError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .forbidden:
+            return true
+        case .httpError(let statusCode, _):
+            return statusCode == 404 || statusCode == 403
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404
+                || statusCode == 403
+                || code == "not_found"
+                || code == "unknown_operation"
+                || code == "forbidden"
+        default:
+            return false
+        }
+    }
+
+    private static func normalizeWorkItemConflict(_ error: LooperAPIError) -> LooperAPIError {
+        switch error {
+        case .workItemConflict:
+            return error
+        case .botMemoryConflict(let conflict):
+            return .workItemConflict(
+                WorkItemConflict(
+                    reason: conflict.reason,
+                    currentVersion: conflict.currentVersion,
+                    currentStatus: nil,
+                    message: conflict.message
+                )
+            )
+        case .fileConflict(let state, let message):
+            return .workItemConflict(
+                WorkItemConflict(
+                    reason: "conflict",
+                    currentVersion: nil,
+                    currentStatus: state,
+                    message: message
+                )
+            )
+        case .apiError(let code, let message, let statusCode) where statusCode == 409:
+            return .workItemConflict(
+                WorkItemConflict(
+                    reason: code,
+                    currentVersion: nil,
+                    currentStatus: nil,
+                    message: message
+                )
+            )
+        default:
+            return error
         }
     }
 
@@ -2408,6 +2786,17 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     dirtyFiles: details?.dirtyFiles ?? [],
                     unmergedCommits: details?.unmergedCommits ?? [],
                     worktreePath: details?.worktreePath ?? "",
+                    message: message
+                )
+            )
+        }
+
+        if statusCode == 409 && details?.currentVersion != nil && normalizedState != nil && details?.currentSha256 == nil && details?.lastWriter == nil {
+            return .workItemConflict(
+                WorkItemConflict(
+                    reason: normalizedReason ?? code,
+                    currentVersion: details?.currentVersion,
+                    currentStatus: normalizedState,
                     message: message
                 )
             )
