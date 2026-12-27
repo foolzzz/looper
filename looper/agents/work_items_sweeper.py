@@ -108,6 +108,15 @@ class WorkItemWakeSweeper:
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                async with asyncio.timeout(self._interval):
+                    await self._stop_event.wait()
+            except TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+            if self._stop_event.is_set():
+                break
+            try:
                 async with asyncio.timeout(SWEEP_TIMEOUT_SECONDS):
                     await self.sweep_once()
             except asyncio.CancelledError:
@@ -116,11 +125,3 @@ class WorkItemWakeSweeper:
                 logger.warning("work_items_sweeper: sweep pass timed out after %.1fs", SWEEP_TIMEOUT_SECONDS)
             except Exception:
                 logger.exception("work_items_sweeper: sweep pass failed")
-
-            try:
-                async with asyncio.timeout(self._interval):
-                    await self._stop_event.wait()
-            except TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                raise
