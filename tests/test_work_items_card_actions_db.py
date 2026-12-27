@@ -62,7 +62,7 @@ def test_work_item_needs_you_card_end_to_end_db(monkeypatch: pytest.MonkeyPatch)
         refreshed = (await db_work_items.get_item(item["item_id"], pool=pool))["item"]
         assert refreshed["status"] == "in_progress"
         assert refreshed["version"] == item["version"] + 1
-        assert refreshed["answers"] == [{"ask_id": "q1", "selected": ["canary"], "free_text": ""}]
+        assert refreshed["answers"] == [{"ask_id": "q1", "selected": ["canary"]}]
 
         # Duplicate click returns HANDLED idempotently.
         dup = await card_actions.press(card_actions.Press(BOT, ASKER, card.buttons[0].value, chat=ASKER))
