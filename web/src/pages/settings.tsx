@@ -20,6 +20,7 @@ import { WebhooksSettingsSection } from "@/components/webhooks-settings";
 import { ConfigTransferCard } from "@/components/config-transfer";
 import { ManagersSection } from "@/components/managers-settings";
 import { ModelUsesSection } from "@/components/model-uses";
+import { SmartRoutingSettingsSection } from "@/components/smart-routing-settings";
 import { ProvidersSection } from "@/components/provider-settings";
 import { RolesSection } from "@/components/role-settings";
 import { RuntimesSection } from "@/components/runtime-cards";
@@ -283,7 +284,12 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "providers" && <><EngineSettingsSection /><ProvidersSection adding={inner === "new"} /></>}
       {page === "runtimes" && <><AcpReviewerSettingsSection /><RuntimesSection /><DshPluginsSection /></>}
       {page === AGENT_PROFILE.slug && <AgentProfilesSection />}
-      {page === "models" && <ModelUsesSection />}
+      {page === "models" && (
+        <div className="space-y-6">
+          <ModelUsesSection />
+          <SmartRoutingSettingsSection />
+        </div>
+      )}
       {page === "roles" && <RolesSection sub={inner} />}
       {page === "workflows" && <WorkflowsSection />}
       {page === "managers" && <ManagersSection />}

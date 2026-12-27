@@ -565,12 +565,12 @@ def test_v1_domain_operations_mobile_auth_and_end_to_end_dispatch(
     async def run_handlers() -> None:
         # 1. smart_routing.get default (disabled)
         cfg = await domain.run(fake_server, op_by_id["smart_routing.get"], {}, api_v1.OPERATOR, {})
-        assert cfg == {
-            "enabled": False,
-            "fast_profile_id": None,
-            "standard_profile_id": None,
-            "deep_profile_id": None,
-        }
+        assert cfg == smart_routing.SmartRoutingConfig().to_dict()
+        assert cfg["enabled"] is False
+        assert cfg["rollout_percent"] == 0
+        assert cfg["fast_profile_id"] is None
+        assert cfg["standard_profile_id"] is None
+        assert cfg["deep_profile_id"] is None
         api_v1.validate_arguments(op_by_id["smart_routing.get"].result, cfg)
 
         # 2. smart_routing.update rejects empty payload & unknown profile
