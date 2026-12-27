@@ -35,6 +35,10 @@ export const REALTIME_TOPICS = [
   "desktop_approval.changed",
   "system.changed",
   "task.activity",
+  "work_item.updated",
+  "work_item.needs_you",
+  "automation.run_updated",
+  "contract_gate.blocked",
 ] as const;
 
 export type RealtimeTopic = (typeof REALTIME_TOPICS)[number];

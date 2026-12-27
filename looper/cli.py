@@ -77,6 +77,17 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("msgflow", "leads-backfill"): CommandScope.REFUSE,
     ("msgflow", "why"): CommandScope.REFUSE,
     ("decisions", "replay"): CommandScope.REFUSE,
+    ("browser", "open"): CommandScope.REFUSE,
+    ("browser", "tabs"): CommandScope.REFUSE,
+    ("browser", "snapshot"): CommandScope.REFUSE,
+    ("browser", "click"): CommandScope.REFUSE,
+    ("browser", "fill"): CommandScope.REFUSE,
+    ("browser", "screenshot"): CommandScope.REFUSE,
+    ("browser", "console"): CommandScope.REFUSE,
+    ("browser", "network"): CommandScope.REFUSE,
+    ("browser", "intercept"): CommandScope.REFUSE,
+    ("browser", "verify"): CommandScope.REFUSE,
+    ("browser", "cookies"): CommandScope.REFUSE,
     ("desktop-service", "serve"): CommandScope.REFUSE,
     ("desktop-service", "status"): CommandScope.REFUSE,
     ("desktop-service", "stop"): CommandScope.REFUSE,
@@ -232,6 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_location_flags(init_ops)
     _add_service_parser(commands)
+    _add_browser_parser(commands)
     _add_desktop_service_parser(commands)
     _add_relay_parser(commands)
     _add_provider_pool_parser(commands)
@@ -500,6 +512,105 @@ def _add_decisions_parser(commands: argparse._SubParsersAction) -> None:
 def _add_location_flags(command: argparse.ArgumentParser) -> None:
     command.add_argument("--runtime-root", help="The state directory (default ~/.looper).")
     command.add_argument("--config", help="The ops file (default <runtime root>/ops/server.toml).")
+
+
+def _add_browser_parser(commands: argparse._SubParsersAction) -> None:
+    browser = commands.add_parser(
+        "browser",
+        allow_abbrev=False,
+        help="Operate the unified embedded browser control plane (tabs, snapshots, console, network, intercept, verify).",
+    )
+    browser.add_argument("--server", help="Looper server base URL (default http://127.0.0.1:8767).")
+    _add_location_flags(browser)
+    sub = browser.add_subparsers(dest="browser_command", required=True)
+
+    open_cmd = sub.add_parser("open", allow_abbrev=False, help="Open an embedded browser tab at an allowed URL.")
+    open_cmd.add_argument("url", help="Target URL to open.")
+    open_cmd.add_argument("--worktree", default="default", help="Worktree key to bind this tab to.")
+    open_cmd.add_argument("--profile", default="default", help="Isolated browser profile ID.")
+    open_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    tabs_cmd = sub.add_parser("tabs", allow_abbrev=False, help="List embedded browser tabs.")
+    tabs_cmd.add_argument("--worktree", help="Filter by worktree key.")
+    tabs_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    snap_cmd = sub.add_parser("snapshot", allow_abbrev=False, help="Capture an @eN accessibility snapshot.")
+    snap_cmd.add_argument("tab", help="Tab ID.")
+    snap_cmd.add_argument("--delta", action="store_true", help="Return compact line-level delta when unchanged URL.")
+    snap_cmd.add_argument("--max-chars", type=int, help="Maximum characters to return.")
+    snap_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    click_cmd = sub.add_parser("click", allow_abbrev=False, help="Click an @eN element ref.")
+    click_cmd.add_argument("tab", help="Tab ID.")
+    click_cmd.add_argument("ref", help="Element ref (@eN or eN).")
+    click_cmd.add_argument("--expect-url", help="Abort with url_mismatch if tab navigated away from this URL/glob.")
+    click_cmd.add_argument("--purpose", help="Short operator-facing purpose description.")
+    click_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    fill_cmd = sub.add_parser("fill", allow_abbrev=False, help="Fill form fields by @eN ref.")
+    fill_cmd.add_argument("tab", help="Tab ID.")
+    fill_cmd.add_argument("--field", action="append", required=True, help="Field assignment in @eN=value format.")
+    fill_cmd.add_argument("--submit", help="Optional submit button ref (@eM).")
+    fill_cmd.add_argument("--expect-url", help="Abort with url_mismatch if tab navigated away from this URL/glob.")
+    fill_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    shot_cmd = sub.add_parser("screenshot", allow_abbrev=False, help="Capture a password-masked screenshot.")
+    shot_cmd.add_argument("tab", help="Tab ID.")
+    shot_cmd.add_argument("--full-page", action="store_true", help="Capture full scrollable page height.")
+    shot_cmd.add_argument("--ref", help="Optional element ref (@eN).")
+    shot_cmd.add_argument("--out", help="Write PNG output to this path.")
+    shot_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    console_cmd = sub.add_parser("console", allow_abbrev=False, help="Read captured console entries for a tab.")
+    console_cmd.add_argument("tab", help="Tab ID.")
+    console_cmd.add_argument("--level", choices=["all", "debug", "log", "info", "warn", "error", "pageerror"], default="all")
+    console_cmd.add_argument("--since", type=int, default=0, help="Only entries with seq > since.")
+    console_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    net_cmd = sub.add_parser("network", allow_abbrev=False, help="Read captured network entries for a tab.")
+    net_cmd.add_argument("tab", help="Tab ID.")
+    net_cmd.add_argument("--status-gte", type=int, help="Filter to status >= N or failed requests.")
+    net_cmd.add_argument("--url-contains", help="Filter to URLs containing substring.")
+    net_cmd.add_argument("--since", type=int, default=0, help="Only entries with seq > since.")
+    net_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    intercept_cmd = sub.add_parser("intercept", allow_abbrev=False, help="Manage tab-scoped network intercept rules.")
+    isub = intercept_cmd.add_subparsers(dest="intercept_command", required=True)
+    iadd = isub.add_parser("add", allow_abbrev=False, help="Add a mock/block/delay intercept rule.")
+    iadd.add_argument("tab", help="Tab ID.")
+    iadd.add_argument("url_pattern", help="Explicit-host URL or glob pattern.")
+    iadd.add_argument("--action", choices=["mock", "block", "delay"], required=True)
+    iadd.add_argument("--method", help="Optional HTTP method filter.")
+    iadd.add_argument("--status", type=int, help="HTTP status code for mock action.")
+    iadd.add_argument("--content-type", default="application/json", help="Content-Type for mock action.")
+    iadd.add_argument("--body", default="", help="Response body for mock action.")
+    iadd.add_argument("--delay-ms", type=int, help="Delay in ms (1..10000) for delay action.")
+    iadd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    ilist = isub.add_parser("list", allow_abbrev=False, help="List active intercept rules.")
+    ilist.add_argument("tab", help="Tab ID.")
+    ilist.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    irem = isub.add_parser("remove", allow_abbrev=False, help="Remove one or all intercept rules on a tab.")
+    irem.add_argument("tab", help="Tab ID.")
+    irem.add_argument("--rule-id", help="Specific rule ID to remove (omit to clear all).")
+    irem.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    verify_cmd = sub.add_parser("verify", allow_abbrev=False, help="Run full-stack page self-verification.")
+    verify_cmd.add_argument("tab", help="Tab ID.")
+    verify_cmd.add_argument("--url", required=True, help="Target URL to verify.")
+    verify_cmd.add_argument("--expect-no-console-errors", action="store_true", default=True)
+    verify_cmd.add_argument("--expect-no-5xx", action="store_true", default=True)
+    verify_cmd.add_argument("--full-page", action="store_true", help="Capture full-page screenshot evidence.")
+    verify_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    cookies_cmd = sub.add_parser("cookies", allow_abbrev=False, help="Manage domain-scoped browser cookies.")
+    csub = cookies_cmd.add_subparsers(dest="cookies_command", required=True)
+    cimp = csub.add_parser("import-chrome", allow_abbrev=False, help="Import domain-scoped cookies from local Chrome.")
+    cimp.add_argument("--profile", default="default", help="Target isolated browser profile ID.")
+    cimp.add_argument("--domain", action="append", required=True, help="Explicit non-wildcard domain to import.")
+    cimp.add_argument("--chrome-profile", help="Optional Chrome profile directory name (e.g. Default).")
+    cimp.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
 
 
 def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
@@ -825,6 +936,10 @@ def main(argv: list[str] | None = None) -> int:
         return _init_ops(args)
     if args.command == "service":
         return _service(args)
+    if args.command == "browser":
+        from .agents.browser import cli_commands as browser_cli_commands
+
+        return browser_cli_commands.run(args)
     if args.command == "desktop-service":
         from .agents.browser.desktop import cli_commands as desktop_service_commands
 

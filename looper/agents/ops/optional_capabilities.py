@@ -38,6 +38,13 @@ def desktop_v1_enabled() -> bool:
     return browser_settings.enabled() and browser_settings.desktop_enabled()
 
 
+def embedded_browser_v1_enabled() -> bool:
+    """Return True only when both ``browser.enabled`` and ``browser.embedded.enabled`` are on."""
+    from ..browser import browser_settings
+
+    return browser_settings.enabled() and browser_settings.embedded_enabled()
+
+
 def browser_annotations_v1_enabled() -> bool:
     """Return True only when both ``browser.enabled`` and ``browser.annotations.enabled`` are on."""
     from ..browser import browser_settings
@@ -45,9 +52,14 @@ def browser_annotations_v1_enabled() -> bool:
     return browser_settings.enabled() and browser_settings.annotations_enabled()
 
 
-def v1_state_key() -> tuple[bool, bool, bool]:
+def v1_state_key() -> tuple[bool, bool, bool, bool]:
     """Cache key for switch-gated v1 operations and OpenAPI document generation."""
-    return (browser_v1_enabled(), desktop_v1_enabled(), browser_annotations_v1_enabled())
+    return (
+        browser_v1_enabled(),
+        desktop_v1_enabled(),
+        embedded_browser_v1_enabled(),
+        browser_annotations_v1_enabled(),
+    )
 
 
 def browser_settings_view() -> dict[str, Any]:
@@ -68,19 +80,19 @@ async def browser_settings_update(changes: Mapping[str, Any]) -> dict[str, Any]:
 def all_browser_tool_names() -> frozenset[str]:
     from ..browser import tools as browser_tools
 
-    return browser_tools.ALL_TOOL_NAMES
+    return browser_tools.ALL_KNOWN_TOOL_NAMES
 
 
 def is_browser_tool(name: str) -> bool:
     from ..browser import tools as browser_tools
 
-    return name in browser_tools.ALL_TOOL_NAMES
+    return name in browser_tools.ALL_KNOWN_TOOL_NAMES
 
 
 def is_browser_write_tool(name: str) -> bool:
     from ..browser import tools as browser_tools
 
-    return name in browser_tools.WRITE_TOOL_NAMES
+    return name in (browser_tools.WRITE_TOOL_NAMES | browser_tools.EMBEDDED_WRITE_TOOL_NAMES)
 
 
 def all_desktop_tool_names() -> frozenset[str]:
@@ -122,11 +134,12 @@ def browser_needs_outbound_check(name: str, arguments: Mapping[str, Any]) -> boo
 
 def browser_untrusted_content_from_result(name: str, result: Any) -> str | None:
     """Extract untrusted web or desktop content returned by read/screenshot tools so the turn is marked tainted."""
-    if name in ("browser_snapshot", "browser_extract_text"):
+    if name in ("browser_snapshot", "browser_extract_text", "browser_console", "browser_network", "browser_verify_page"):
         if isinstance(result, Mapping) and result.get("ok") is True:
-            content = result.get("content")
-            if isinstance(content, str) and content:
-                return content
+            for key in ("content", "fenced_content", "fenced_snapshot"):
+                content = result.get(key)
+                if isinstance(content, str) and content:
+                    return content
         return None
     if name in ("desktop_list_windows", "desktop_snapshot"):
         if isinstance(result, Mapping) and result.get("status") == "ok":
@@ -172,7 +185,7 @@ def manager_browser_tools() -> tuple[Tool, ...]:
 
     if not browser_settings.enabled():
         return ()
-    return browser_tools.ALL_TOOLS
+    return browser_tools.tools_for_role("manager")
 
 
 def manager_browser_tool(name: str) -> Tool | None:
@@ -393,10 +406,10 @@ async def run_task_browser_tool(
         )
 
     effective_read_only = read_only or role in ("planner", "reviewer")
-    allowed_tools = browser_tools.READ_ONLY_TOOLS if effective_read_only else browser_tools.ALL_TOOLS
+    allowed_tools = browser_tools.tools_for_role("reviewer" if effective_read_only else role)
     tool = next((item for item in allowed_tools if item.name == name), None)
     if tool is None:
-        if name in browser_tools.ALL_TOOL_NAMES:
+        if name in browser_tools.ALL_KNOWN_TOOL_NAMES:
             raise OpError(
                 ErrorCode.FORBIDDEN,
                 f"{name} is a write browser tool and is not available to {role} (read-only browser access).",
