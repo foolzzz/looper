@@ -35,6 +35,8 @@ from ..db import workspace_env as db_workspace_env
 from . import workspace_hooks
 
 SSH_HOST_PATTERN = re.compile(r"^[a-zA-Z0-9._@-]{1,128}$")
+CONTAINER_IMAGE_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$")
+VALID_CONTAINER_RUNTIMES = frozenset({"docker", "podman"})
 SSH_CONNECT_TIMEOUT_SECONDS = 10
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 120
 MAX_REMOTE_WORKDIR_CHARS = 512
@@ -83,6 +85,22 @@ def validate_remote_workdir(workdir: str) -> str:
         raise EnvProviderError(f"remote_workdir exceeds {MAX_REMOTE_WORKDIR_CHARS} characters")
     if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
         raise EnvProviderError("remote_workdir cannot contain control characters")
+    return cleaned
+
+
+def validate_container_image(image: str) -> str:
+    """Validate an OCI container image reference strictly (blocks option/shell injection)."""
+    if not isinstance(image, str):
+        raise EnvProviderError("container_image must be a string")
+    cleaned = image.strip()
+    if not cleaned:
+        raise EnvProviderError("container_image is required for container_runner")
+    if cleaned.startswith("-"):
+        raise EnvProviderError("container_image cannot start with '-'")
+    if not CONTAINER_IMAGE_PATTERN.fullmatch(cleaned):
+        raise EnvProviderError(
+            "container_image contains invalid characters; allowed: alphanumeric, '.', '_', '/', ':', '@', '-'"
+        )
     return cleaned
 
 
@@ -569,9 +587,187 @@ class ShellRecipeDriver:
         )
 
 
+class ContainerRunnerDriver:
+    """OCI container runner driver (Docker / Podman) using direct argv exec."""
+
+    kind = "container_runner"
+
+    @staticmethod
+    def _runtime_bin(config: Mapping[str, Any]) -> str:
+        raw = str(config.get("container_runtime") or "docker").strip().lower()
+        if raw not in VALID_CONTAINER_RUNTIMES:
+            raise EnvProviderError(f"unsupported container_runtime: {raw!r} (expected docker or podman)")
+        return raw
+
+    @staticmethod
+    def _container_name(instance_id: str) -> str:
+        safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", str(instance_id or "env"))[:48]
+        return f"looper-{safe}"
+
+    async def _run_argv(self, argv: list[str], *, timeout_seconds: int) -> ProvisionResult:
+        started = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            duration_ms = max(0, int((time.monotonic() - started) * 1000))
+            return ProvisionResult(ok=False, error=f"failed to launch {argv[0]}: {exc}", duration_ms=duration_ms)
+
+        timed_out = False
+        try:
+            async with asyncio.timeout(max(1.0, float(timeout_seconds))):
+                out_bytes, err_bytes = await proc.communicate()
+        except TimeoutError:
+            timed_out = True
+            out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        stdout = workspace_hooks._truncate(out_bytes.decode("utf-8", errors="replace"))
+        stderr = workspace_hooks._truncate(err_bytes.decode("utf-8", errors="replace"))
+        if timed_out:
+            return ProvisionResult(
+                ok=False,
+                stdout=stdout,
+                stderr=stderr,
+                error=f"{argv[0]} command timed out after {timeout_seconds}s",
+                duration_ms=duration_ms,
+            )
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()[:300]
+            return ProvisionResult(
+                ok=False,
+                stdout=stdout,
+                stderr=stderr,
+                error=f"{argv[0]} exited with code {proc.returncode}" + (f": {detail}" if detail else ""),
+                duration_ms=duration_ms,
+            )
+        return ProvisionResult(ok=True, stdout=stdout, stderr=stderr, duration_ms=duration_ms)
+
+    async def provision(
+        self,
+        config: Mapping[str, Any],
+        *,
+        instance_id: str,
+        project_id: str,
+        task_id: str | None = None,
+        project_work_dir: str = "",
+    ) -> ProvisionResult:
+        runtime = self._runtime_bin(config)
+        image = validate_container_image(str(config.get("container_image") or ""))
+        workdir = validate_remote_workdir(str(config.get("remote_workdir") or "/workspace")) or "/workspace"
+        cname = self._container_name(instance_id)
+        argv = [
+            runtime,
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            cname,
+            "-w",
+            workdir,
+            "--label",
+            f"looper.instance_id={instance_id}",
+            "--label",
+            f"looper.project_id={project_id}",
+            image,
+            "sleep",
+            "infinity",
+        ]
+        res = await self._run_argv(argv, timeout_seconds=_timeout_from_config(config))
+        meta: dict[str, Any] = {
+            "mode": "container_runner",
+            "container_runtime": runtime,
+            "container_name": cname,
+            "container_image": image,
+            "remote_workdir": workdir,
+        }
+        if res.ok and res.stdout.strip():
+            meta["container_id"] = res.stdout.strip().splitlines()[-1].strip()
+        return ProvisionResult(
+            ok=res.ok,
+            endpoint_meta=meta,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error=res.error,
+            duration_ms=res.duration_ms,
+        )
+
+    async def resume(
+        self,
+        config: Mapping[str, Any],
+        *,
+        instance_id: str,
+        project_id: str,
+        task_id: str | None = None,
+        endpoint_meta: Mapping[str, Any] | None = None,
+        project_work_dir: str = "",
+    ) -> ProvisionResult:
+        runtime = self._runtime_bin(config)
+        cname = str((endpoint_meta or {}).get("container_name") or self._container_name(instance_id))
+        res = await self._run_argv([runtime, "unpause", cname], timeout_seconds=_timeout_from_config(config))
+        return ProvisionResult(
+            ok=res.ok,
+            endpoint_meta=dict(endpoint_meta or {"mode": "container_runner", "container_name": cname}),
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error=res.error,
+            duration_ms=res.duration_ms,
+        )
+
+    async def suspend(
+        self,
+        config: Mapping[str, Any],
+        *,
+        instance_id: str,
+        project_id: str,
+        task_id: str | None = None,
+        endpoint_meta: Mapping[str, Any] | None = None,
+        project_work_dir: str = "",
+    ) -> ProvisionResult:
+        runtime = self._runtime_bin(config)
+        cname = str((endpoint_meta or {}).get("container_name") or self._container_name(instance_id))
+        res = await self._run_argv([runtime, "pause", cname], timeout_seconds=_timeout_from_config(config))
+        return ProvisionResult(
+            ok=res.ok,
+            endpoint_meta=dict(endpoint_meta or {"mode": "container_runner", "container_name": cname}),
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error=res.error,
+            duration_ms=res.duration_ms,
+        )
+
+    async def destroy(
+        self,
+        config: Mapping[str, Any],
+        *,
+        instance_id: str,
+        project_id: str,
+        task_id: str | None = None,
+        endpoint_meta: Mapping[str, Any] | None = None,
+        project_work_dir: str = "",
+    ) -> ProvisionResult:
+        runtime = self._runtime_bin(config)
+        cname = str((endpoint_meta or {}).get("container_name") or self._container_name(instance_id))
+        res = await self._run_argv([runtime, "rm", "-f", cname], timeout_seconds=_timeout_from_config(config))
+        return ProvisionResult(
+            ok=res.ok,
+            endpoint_meta=dict(endpoint_meta or {"mode": "container_runner", "container_name": cname}),
+            stdout=res.stdout,
+            stderr=res.stderr,
+            error=res.error,
+            duration_ms=res.duration_ms,
+        )
+
+
 _DRIVERS: dict[str, EnvironmentProviderDriver] = {
     "local": LocalDriver(),
     "ssh_devbox": SshDevboxDriver(),
+    "container_runner": ContainerRunnerDriver(),
     "recipe": ShellRecipeDriver(),
 }
 
@@ -772,4 +968,141 @@ async def reap_instance(
         "stdout": result.stdout,
         "stderr": result.stderr,
         "error": result.error,
+    }
+
+
+async def provision_and_setup_with_auto_cleanup(
+    project_id: str,
+    *,
+    task_id: str | None = None,
+    host_id: str | None = None,
+    owner_run_id: str | None = None,
+    broker_lease_id: str | None = None,
+    lease_ttl_seconds: int = 3600,
+    config: Mapping[str, Any] | None = None,
+    project_work_dir: str = "",
+    setup_fn=None,
+    teardown_fn=None,
+    pool=None,
+    driver_override: EnvironmentProviderDriver | None = None,
+) -> dict[str, Any]:
+    """Provision an environment instance, register its lease, run setup, and auto-reap on failure.
+
+    If ``setup_fn`` fails or raises, automatically runs ``teardown_fn`` (never masking
+    the original setup error), reaps the instance through ``destroying -> destroyed``,
+    and records a ``setup_failed_auto_cleanup`` entry in ``workspace_env_reap_audit``.
+    """
+    from ..db import execution_hosts as db_execution_hosts
+
+    prov = await provision_instance(
+        project_id,
+        task_id=task_id,
+        config=config,
+        project_work_dir=project_work_dir,
+        pool=pool,
+        driver_override=driver_override,
+    )
+    instance = prov.get("instance")
+    if instance is None:
+        return {**prov, "setup_ok": False, "auto_reaped": False}
+
+    instance_id = instance["instance_id"]
+    await db_execution_hosts.upsert_instance_lease(
+        instance_id,
+        host_id=host_id,
+        owner_run_id=owner_run_id,
+        broker_lease_id=broker_lease_id,
+        ttl_seconds=lease_ttl_seconds,
+        auto_reap_on_failure=True,
+        pool=pool,
+    )
+
+    if not prov["ok"]:
+        started = time.monotonic()
+        reap_res = await reap_instance(
+            instance_id,
+            config=config,
+            project_work_dir=project_work_dir,
+            pool=pool,
+            driver_override=driver_override,
+        )
+        duration_ms = max(0, int((time.monotonic() - started) * 1000))
+        await db_execution_hosts.record_reap_audit(
+            instance_id=instance_id,
+            host_id=host_id,
+            trigger_reason="setup_failed_auto_cleanup",
+            outcome="destroyed" if reap_res["ok"] else "failed",
+            duration_ms=duration_ms,
+            error_summary=reap_res.get("error") or prov.get("error") or "",
+            pool=pool,
+        )
+        return {
+            **prov,
+            "instance": reap_res.get("instance") or instance,
+            "setup_ok": False,
+            "auto_reaped": bool(reap_res["ok"]),
+        }
+
+    if setup_fn is None:
+        return {**prov, "setup_ok": True, "auto_reaped": False}
+
+    setup_error = ""
+    setup_ok = True
+    try:
+        setup_res = await setup_fn(instance)
+        if hasattr(setup_res, "ok"):
+            setup_ok = bool(setup_res.ok)
+            if not setup_ok:
+                detail = (getattr(setup_res, "stderr", "") or getattr(setup_res, "stdout", "")).strip()[:300]
+                if getattr(setup_res, "timed_out", False):
+                    setup_error = f"setup_command timed out" + (f": {detail}" if detail else "")
+                else:
+                    setup_error = f"setup_command failed (exit={getattr(setup_res, 'exit_code', None)})" + (
+                        f": {detail}" if detail else ""
+                    )
+        elif isinstance(setup_res, Mapping) and "ok" in setup_res:
+            setup_ok = bool(setup_res["ok"])
+            if not setup_ok:
+                setup_error = str(setup_res.get("error") or "setup failed")
+    except Exception as exc:
+        setup_ok = False
+        setup_error = str(exc) or exc.__class__.__name__
+
+    if setup_ok:
+        return {**prov, "setup_ok": True, "auto_reaped": False}
+
+    # Auto-cleanup: attempt teardown_fn without masking setup_error, then reap instance.
+    if teardown_fn is not None:
+        try:
+            await teardown_fn(instance)
+        except Exception:
+            pass
+
+    started = time.monotonic()
+    reap_res = await reap_instance(
+        instance_id,
+        config=config,
+        project_work_dir=project_work_dir,
+        pool=pool,
+        driver_override=driver_override,
+    )
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    await db_execution_hosts.record_reap_audit(
+        instance_id=instance_id,
+        host_id=host_id,
+        trigger_reason="setup_failed_auto_cleanup",
+        outcome="destroyed" if reap_res["ok"] else "failed",
+        duration_ms=duration_ms,
+        error_summary=setup_error if reap_res["ok"] else (reap_res.get("error") or setup_error),
+        pool=pool,
+    )
+    return {
+        "ok": False,
+        "instance": reap_res.get("instance") or instance,
+        "stdout": prov.get("stdout", ""),
+        "stderr": prov.get("stderr", ""),
+        "error": setup_error,
+        "duration_ms": prov.get("duration_ms", 0),
+        "setup_ok": False,
+        "auto_reaped": bool(reap_res["ok"]),
     }

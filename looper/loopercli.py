@@ -2649,11 +2649,36 @@ def _create_title(requirement: str) -> str:
     return prefix.rstrip() + "…"
 
 
+def _validate_on_host(on_host: str | None, ctx: Context) -> str | None:
+    """Validate ``--on <host>`` against ``/api/v1/execution_hosts/list`` before task creation."""
+    if not on_host or not str(on_host).strip():
+        return None
+    target = str(on_host).strip()
+    if target.lower() == "local":
+        return "local"
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/execution_hosts/list", {})
+    if status != 200 or answer.get("status") != "ok":
+        raise CliError(f"failed to resolve execution host {target!r}: server returned HTTP {status}")
+    result = answer.get("result") or {}
+    hosts = result.get("hosts") or []
+    matched = next((h for h in hosts if h.get("name") == target or h.get("host_id") == target), None)
+    if matched is None:
+        raise CliError(f"execution host not found: {target!r} (register via `looper env host add {target} ...`)")
+    if not matched.get("enabled", True):
+        raise CliError(f"execution host {target!r} is disabled")
+    if matched.get("host_kind") != "local" and not result.get("remote_execution_enabled"):
+        raise CliError(
+            f"remote execution on {target!r} is disabled (remote_execution.enabled is false)"
+        )
+    return str(matched["name"])
+
+
 def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     start: Generated | None = args._start_operation
     if args.start_after and start is None:
         raise UsageError("this Looper version has no task_control.start operation; upgrade the service")
+    resolved_host = _validate_on_host(getattr(args, "on_host", None), ctx)
     body = request_body(args, operation)
     if not isinstance(body.get("project"), str) or not body["project"].strip():
         raise UsageError("--project NAME is required: an existing project or a new one to create", args._usage)
@@ -2665,8 +2690,12 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     task_id = result.get("task_id") if isinstance(result, dict) else None
     if answer.get("status") == "ok" and (not isinstance(task_id, str) or not task_id.strip()):
         raise CliError("the create response has no task id; cannot identify the new task")
+    if answer.get("status") == "ok" and resolved_host and isinstance(result, dict):
+        result["execution_host"] = resolved_host
     if answer.get("status") == "ok" and not ctx.as_json:
         print(task_id, flush=True)
+        if resolved_host:
+            print(f"execution_host: {resolved_host}", flush=True)
         if not args.start_after:
             print(f"ready; start it with: loopercli start {task_id}")
             return EXIT_OK
@@ -2752,6 +2781,8 @@ def _add_aliases(commands: Any, found: Mapping[tuple[str, str], Generated], take
         }, omit=("start",))  # --start below creates, then starts with task_control.start
         sub.add_argument("--start", dest="start_after", action="store_true",
                          help="start the new task after successful creation")
+        sub.add_argument("--on", dest="on_host", metavar="HOST",
+                         help="target execution host name (local or registered execution host)")
         sub.set_defaults(_run=_run_create, _start_operation=found.get(("task-control", "start")),
                          _usage=sub.format_usage())
     if (sub := alias("list", ("tasks", "list"), "List tasks (the options of tasks list)")) is not None:

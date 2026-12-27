@@ -6676,6 +6676,122 @@ export async function reapWorkspaceEnvInstance(
   return result;
 }
 
+export type ExecutionHostKind = "local" | "ssh_devbox" | "container_runner" | "recipe";
+export type ExecutionHostDoctorStatus = "unknown" | "pass" | "warn" | "fail";
+
+export interface ExecutionHost {
+  host_id: string;
+  name: string;
+  host_kind: ExecutionHostKind;
+  ssh_host: string;
+  remote_workdir: string;
+  container_image: string;
+  recipe_config_json: Record<string, unknown>;
+  broker_tunnel_required: boolean;
+  max_concurrent_runs: number;
+  enabled: boolean;
+  last_doctor_status: ExecutionHostDoctorStatus;
+  last_doctor_at: string | null;
+  last_doctor_json: Record<string, unknown>;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ExecutionHostDoctorCheck {
+  check_id: string;
+  status: "pass" | "warn" | "fail";
+  summary: string;
+  fix_hint: string;
+  details: Record<string, unknown>;
+  duration_ms: number;
+}
+
+export interface ExecutionHostDoctorReport {
+  host_id: string | null;
+  host_name: string;
+  host_kind: ExecutionHostKind;
+  status: "pass" | "warn" | "fail";
+  duration_ms: number;
+  checks: ExecutionHostDoctorCheck[];
+}
+
+export interface ExecutionHostReapReport {
+  dry_run: boolean;
+  scanned: number;
+  reaped: number;
+  failed: number;
+  skipped: number;
+  escalated: number;
+  candidates: Record<string, unknown>[];
+  results: Record<string, unknown>[];
+}
+
+export async function listExecutionHosts(params: {
+  enabled_only?: boolean;
+  host_kind?: ExecutionHostKind;
+} = {}): Promise<{ remote_execution_enabled: boolean; hosts: ExecutionHost[] }> {
+  const result = await callV1<{ remote_execution_enabled: boolean; hosts: ExecutionHost[] }>(
+    "/api/v1/execution_hosts/list",
+    params,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function upsertExecutionHost(params: {
+  name: string;
+  host_kind: ExecutionHostKind;
+  ssh_host?: string;
+  remote_workdir?: string;
+  container_image?: string;
+  broker_tunnel_required?: boolean;
+  max_concurrent_runs?: number;
+  enabled?: boolean;
+}): Promise<ExecutionHost> {
+  const result = await callV1<{ host: ExecutionHost }>(
+    "/api/v1/execution_hosts/upsert",
+    params,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.host;
+}
+
+export async function deleteExecutionHost(host: string): Promise<boolean> {
+  const result = await callV1<{ deleted: boolean }>(
+    "/api/v1/execution_hosts/delete",
+    { host },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.deleted;
+}
+
+export async function runExecutionHostDoctor(params: {
+  host?: string;
+  project_id?: string;
+  persist?: boolean;
+} = {}): Promise<ExecutionHostDoctorReport> {
+  const result = await callV1<ExecutionHostDoctorReport>(
+    "/api/v1/execution_hosts/doctor",
+    params,
+  );
+  if ("impact" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function reapExecutionHostOrphans(params: {
+  host?: string;
+  stale_minutes?: number;
+  dry_run?: boolean;
+  force?: boolean;
+} = {}): Promise<ExecutionHostReapReport> {
+  const result = await callV1<ExecutionHostReapReport>(
+    "/api/v1/execution_hosts/reap_orphans",
+    params,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 export interface TaskFileEntry {
   path: string;
   kind: "file" | "dir";

@@ -117,6 +117,9 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("provider-pool", "update"): CommandScope.REFUSE,
     ("provider-pool", "clear-cooldown"): CommandScope.REFUSE,
     ("provider-pool", "remove"): CommandScope.REFUSE,
+    ("env", "host"): CommandScope.REFUSE,
+    ("env", "doctor"): CommandScope.REFUSE,
+    ("env", "reap"): CommandScope.REFUSE,
 }
 
 
@@ -259,6 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_desktop_service_parser(commands)
     _add_relay_parser(commands)
     _add_provider_pool_parser(commands)
+    _add_env_parser(commands)
     _add_msgflow_parser(commands)
     _add_ledger_parser(commands)
     _add_leads_parser(commands)
@@ -873,6 +877,215 @@ def _add_provider_pool_parser(commands: argparse._SubParsersAction) -> None:
     _add_location_flags(remove_cmd)
 
 
+def _add_env_parser(commands: argparse._SubParsersAction) -> None:
+    env_cmd = commands.add_parser(
+        "env",
+        allow_abbrev=False,
+        help="Manage remote execution hosts, run `looper env doctor`, and reap orphan instances.",
+        description=(
+            "Register named execution hosts (local, ssh_devbox, container_runner, recipe), "
+            "run 6-point remote environment diagnostics, and clean up orphaned workspace instances."
+        ),
+    )
+    sub = env_cmd.add_subparsers(dest="env_command", required=True)
+
+    host_cmd = sub.add_parser("host", allow_abbrev=False, help="Register, list, or remove named execution hosts.")
+    host_sub = host_cmd.add_subparsers(dest="env_host_command", required=True)
+
+    host_add = host_sub.add_parser("add", allow_abbrev=False, help="Register or update a named execution host.")
+    host_add.add_argument("name", help="Unique host name used with `--on <name>`.")
+    host_add.add_argument(
+        "--kind",
+        required=True,
+        choices=("local", "ssh_devbox", "container_runner", "recipe"),
+        help="Execution host driver kind.",
+    )
+    host_add.add_argument("--ssh-host", default="", help="SSH destination (user@host or SSH alias).")
+    host_add.add_argument("--remote-workdir", default="", help="Default remote working directory.")
+    host_add.add_argument("--container-image", default="", help="OCI container image for container_runner.")
+    host_add.add_argument("--max-concurrent-runs", type=int, default=4, help="Max concurrent runs (1..64).")
+    host_add.add_argument(
+        "--no-broker-tunnel",
+        action="store_true",
+        help="Do not require a Credential Broker tunnel (local hosts only recommended).",
+    )
+    host_add.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(host_add)
+
+    host_list = host_sub.add_parser("list", allow_abbrev=False, help="List registered execution hosts.")
+    host_list.add_argument(
+        "--kind",
+        choices=("local", "ssh_devbox", "container_runner", "recipe"),
+        help="Optional filter by host_kind.",
+    )
+    host_list.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(host_list)
+
+    host_rm = host_sub.add_parser("remove", allow_abbrev=False, help="Remove a registered execution host.")
+    host_rm.add_argument("name", help="Execution host name or host_id.")
+    host_rm.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(host_rm)
+
+    doc_cmd = sub.add_parser(
+        "doctor",
+        allow_abbrev=False,
+        help="Run 6-point diagnostics (SSH, toolchain, Broker tunnel, disk, hooks, orphans).",
+    )
+    doc_cmd.add_argument("--host", default="local", help="Target host name or host_id (default: local).")
+    doc_cmd.add_argument("--project", help="Optional project ID to validate workspace hooks.")
+    doc_cmd.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    _add_location_flags(doc_cmd)
+
+    reap_cmd = sub.add_parser(
+        "reap",
+        allow_abbrev=False,
+        help="Scan and reap orphaned remote workspace environment instances.",
+    )
+    reap_cmd.add_argument("--host", help="Optional host name or host_id filter.")
+    reap_cmd.add_argument("--all", dest="reap_all", action="store_true", help="Scan all hosts.")
+    reap_cmd.add_argument("--stale-minutes", type=int, default=60, help="Stale age threshold in minutes (default 60).")
+    reap_cmd.add_argument("--dry-run", action="store_true", help="Report orphan candidates without destroying them.")
+    reap_cmd.add_argument("--force", action="store_true", help="Bypass retry backoff and reap immediately.")
+    reap_cmd.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    _add_location_flags(reap_cmd)
+
+
+def _run_env_command(args: argparse.Namespace) -> int:
+    import asyncio
+    from . import ops_config
+    from .db import connection, execution_hosts as db_execution_hosts, projects as db_projects
+    from .agents import env_doctor, env_provider, env_reaper, remote_exec
+
+    async def _execute() -> int:
+        root, _warning = ops_config.runtime_root(getattr(args, "runtime_root", None))
+        loaded = ops_config.load(
+            ops_config.Flags(runtime_root=str(root), config=getattr(args, "config", None))
+        )
+        dsn = loaded.database_url
+        if not dsn:
+            print("error: database.url is not configured; run `looper config init-ops` first", file=sys.stderr)
+            return 1
+        await connection.init_pool(dsn)
+        try:
+            as_json = bool(getattr(args, "json", False))
+            if args.env_command == "host":
+                if args.env_host_command == "add":
+                    if args.kind == "ssh_devbox" or args.ssh_host:
+                        env_provider.validate_ssh_host(args.ssh_host)
+                    if args.kind == "container_runner":
+                        env_provider.validate_container_image(args.container_image)
+                    if args.remote_workdir:
+                        env_provider.validate_remote_workdir(args.remote_workdir)
+                    saved = await db_execution_hosts.upsert_host(
+                        name=args.name,
+                        host_kind=args.kind,
+                        ssh_host=args.ssh_host,
+                        remote_workdir=args.remote_workdir,
+                        container_image=args.container_image,
+                        broker_tunnel_required=not bool(args.no_broker_tunnel),
+                        max_concurrent_runs=int(args.max_concurrent_runs),
+                    )
+                    if as_json:
+                        print(json.dumps({"ok": True, "host": saved}, indent=2, ensure_ascii=False))
+                    else:
+                        print(f"Registered execution host {saved['name']} ({saved['host_id']}, kind={saved['host_kind']}).")
+                    return 0
+
+                if args.env_host_command == "list":
+                    hosts = await db_execution_hosts.list_hosts(host_kind=args.kind)
+                    remote_enabled = await db_execution_hosts.is_remote_execution_enabled()
+                    if as_json:
+                        print(
+                            json.dumps(
+                                {"ok": True, "remote_execution_enabled": remote_enabled, "hosts": hosts},
+                                indent=2,
+                                ensure_ascii=False,
+                            )
+                        )
+                    else:
+                        print(f"remote_execution.enabled = {str(remote_enabled).lower()}")
+                        if not hosts:
+                            print("No execution hosts registered.")
+                        for h in hosts:
+                            target = h["ssh_host"] or h["container_image"] or h["remote_workdir"] or "-"
+                            print(
+                                f"- {h['name']} ({h['host_id']}) kind={h['host_kind']} "
+                                f"target={target} doctor={h['last_doctor_status']}"
+                            )
+                    return 0
+
+                # remove
+                deleted = await db_execution_hosts.delete_host(args.name)
+                if not deleted:
+                    print(f"error: execution host not found: {args.name}", file=sys.stderr)
+                    return 1
+                if as_json:
+                    print(json.dumps({"ok": True, "deleted": True, "name": args.name}, indent=2))
+                else:
+                    print(f"Removed execution host {args.name}.")
+                return 0
+
+            if args.env_command == "doctor":
+                project_work_dir = None
+                if args.project:
+                    proj = await db_projects.get_project(args.project)
+                    if proj is None:
+                        print(f"error: project not found: {args.project}", file=sys.stderr)
+                        return 1
+                    project_work_dir = str(proj.get("work_dir") or "")
+                report = await env_doctor.run_env_doctor(
+                    host_ref=args.host,
+                    project_id=args.project,
+                    project_work_dir=project_work_dir,
+                    persist=True,
+                )
+                if as_json:
+                    print(json.dumps(report, indent=2, ensure_ascii=False))
+                else:
+                    print(
+                        f"looper env doctor [{report['host_name']} / {report['host_kind']}]: "
+                        f"{report['status'].upper()} ({report['duration_ms']}ms)"
+                    )
+                    for chk in report["checks"]:
+                        print(f"  [{chk['status'].upper():4s}] {chk['check_id']}: {chk['summary']}")
+                        if chk.get("fix_hint"):
+                            print(f"         fix: {chk['fix_hint']}")
+                return 0 if report["status"] != "fail" else 1
+
+            # reap
+            host_id = None
+            if args.host and not getattr(args, "reap_all", False):
+                host_row = await db_execution_hosts.get_host(args.host)
+                if host_row is None:
+                    print(f"error: execution host not found: {args.host}", file=sys.stderr)
+                    return 1
+                host_id = host_row["host_id"]
+            report = await env_reaper.reap_orphan_instances(
+                host_id=host_id,
+                stale_minutes=args.stale_minutes,
+                trigger_reason="operator_manual",
+                dry_run=bool(args.dry_run),
+                force=bool(args.force),
+            )
+            if as_json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                mode = "DRY-RUN" if report["dry_run"] else "REAP"
+                print(
+                    f"looper env reap ({mode}): scanned={report['scanned']} "
+                    f"reaped={report['reaped']} failed={report['failed']} "
+                    f"skipped={report['skipped']} escalated={report['escalated']}"
+                )
+            return 0 if report["failed"] == 0 else 1
+        except (env_provider.EnvProviderError, remote_exec.RemoteExecutionError, remote_exec.RemoteHostNotFoundError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            await connection.close_pool()
+
+    return asyncio.run(_execute())
+
+
 def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     service = commands.add_parser(
         "service",
@@ -1026,6 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
         from .agents import pool_cli
 
         return pool_cli.run(args)
+    if args.command == "env":
+        return _run_env_command(args)
     if args.command == "msgflow":
         from .agents import msgflow_commands
 

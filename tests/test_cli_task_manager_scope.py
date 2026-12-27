@@ -55,6 +55,9 @@ REFUSE = [
     ("provider-pool", "update", ["acct-1"]),
     ("provider-pool", "clear-cooldown", ["acct-1"]),
     ("provider-pool", "remove", ["acct-1"]),
+    ("env", "host", ["list"]),
+    ("env", "doctor", []),
+    ("env", "reap", ["--dry-run"]),
     ("claude-code", "install", []), ("claude-code", "uninstall", []),
     ("ledger", "add", ["--kind", "pending", "--title", "A task"]),
     ("ledger", "close", ["L-1"]), ("ledger", "confirm", ["L-1"]),
@@ -109,6 +112,7 @@ def dispatches(monkeypatch, tmp_path):
         "desktop-service": "looper.agents.browser.desktop.cli_commands.run",
         "relay": "looper.relay.cli_commands.run",
         "provider-pool": "looper.agents.pool_cli.run",
+        "env": "looper.cli._run_env_command",
         "profile": "looper.agents.profile_commands.show", "claude-code": "looper.agents.claude_code_entry.run",
         "mcp-server": "looper.agents.mcp_server.main",
         **{name: f"looper.agents.{module}_commands.run" for name, module in (

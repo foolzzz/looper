@@ -21,9 +21,13 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import io
 import os
+import re
+import shlex
 import signal
 import stat
+import tarfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -31,6 +35,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
+
+from .bot_memory_guardrails import BotMemoryGuardrailError, check_no_secrets
 
 MAX_YAML_BYTES = 32 * 1024
 MAX_COPY_FILES = 32
@@ -41,6 +47,16 @@ MIN_HOOK_TIMEOUT_SECONDS = 5
 MAX_HOOK_TIMEOUT_SECONDS = 1800
 _KILL_GRACE_SECONDS = 2.0
 _COPY_CHUNK_BYTES = 64 * 1024
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+SENSITIVE_COPY_FILENAMES: frozenset[str] = frozenset({
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".npmrc",
+    ".pypirc",
+})
 
 REPO_YAML_CANDIDATES: tuple[str, ...] = (".looper/workspace.yaml", "looper-workspace.yaml")
 
@@ -570,4 +586,262 @@ async def run_teardown(
             "LOOPER_PROJECT_ID": str(project_id),
             "LOOPER_TASK_ID": str(task_id),
         },
+    )
+
+
+def _normalized_tar_mode(st_mode: int) -> int:
+    """Restrict synced file modes to safe ``0o600``, ``0o644``, or ``0o755``."""
+    perms = st_mode & 0o777
+    if perms & 0o100:
+        return 0o755
+    if (perms & 0o077) == 0:
+        return 0o600
+    return 0o644
+
+
+def build_safe_copy_tar_bytes(
+    project_dir: str | Path,
+    rel_paths: Sequence[str],
+    *,
+    strict_no_secrets: bool = True,
+) -> tuple[bytes, CopyReport, list[str]]:
+    """Build a bounded, symlink-free, secret-screened POSIX tar archive for remote sync.
+
+    Enforces the same 32-file / 10 MiB / ``O_NOFOLLOW`` / no-traversal rules as
+    ``copy_workspace_files``. When ``strict_no_secrets`` is true, any text file
+    matching ``check_no_secrets()`` is refused so callers cannot accidentally
+    bypass Host Credential Broker isolation via ``copy_files``.
+    """
+    if len(rel_paths) > MAX_COPY_FILES:
+        raise WorkspaceHookError(f"copy_files exceeds maximum of {MAX_COPY_FILES} files")
+
+    normalized_paths = [validate_relative_copy_path(p) for p in rel_paths]
+    if not normalized_paths:
+        return b"", CopyReport(copied=(), skipped=(), total_bytes=0), []
+
+    src_root = Path(project_dir).resolve()
+    if not src_root.is_dir():
+        raise WorkspaceHookError(f"project directory does not exist: {project_dir}")
+
+    copied: list[str] = []
+    skipped: list[str] = []
+    warnings: list[str] = []
+    total_bytes = 0
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for rel in dict.fromkeys(normalized_paths):
+            parts = PurePosixPath(rel).parts
+            basename = parts[-1]
+            if basename in SENSITIVE_COPY_FILENAMES:
+                warnings.append(f"sensitive filename in copy_files: {rel}")
+
+            src_path = _ensure_no_symlink_components(src_root, parts, check_leaf=True)
+            try:
+                src_fd = os.open(str(src_path), os.O_RDONLY | nofollow)
+            except FileNotFoundError:
+                skipped.append(rel)
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise WorkspaceHookError(f"refusing symlink source file: {rel}") from None
+                raise WorkspaceHookError(f"cannot open source file {rel}: {exc}") from None
+
+            try:
+                st = os.fstat(src_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise WorkspaceHookError(f"refusing non-regular source file: {rel}")
+                if total_bytes + st.st_size > MAX_COPY_TOTAL_BYTES:
+                    raise WorkspaceHookError(
+                        f"copy_files total size exceeds {MAX_COPY_TOTAL_BYTES} byte limit at {rel}"
+                    )
+                chunks: list[bytes] = []
+                read_this_file = 0
+                while True:
+                    chunk = os.read(src_fd, _COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    read_this_file += len(chunk)
+                    if total_bytes + read_this_file > MAX_COPY_TOTAL_BYTES:
+                        raise WorkspaceHookError(
+                            f"copy_files total size exceeds {MAX_COPY_TOTAL_BYTES} byte limit at {rel}"
+                        )
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+            finally:
+                os.close(src_fd)
+
+            if strict_no_secrets:
+                try:
+                    decoded = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = ""
+                if decoded:
+                    try:
+                        check_no_secrets(decoded)
+                    except BotMemoryGuardrailError:
+                        raise WorkspaceHookError(
+                            f"refusing to sync {rel!r}: plaintext secret or provider API key detected"
+                        ) from None
+
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = _normalized_tar_mode(st.st_mode)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mtime = int(st.st_mtime)
+            tf.addfile(info, io.BytesIO(data))
+            total_bytes += len(data)
+            copied.append(rel)
+
+    return buf.getvalue(), CopyReport(copied=tuple(copied), skipped=tuple(skipped), total_bytes=total_bytes), warnings
+
+
+async def sync_workspace_files_remote(
+    project_dir: str | Path,
+    ssh_host: str,
+    remote_workdir: str,
+    rel_paths: Sequence[str],
+    *,
+    strict_no_secrets: bool = True,
+    timeout_seconds: int = DEFAULT_HOOK_TIMEOUT_SECONDS,
+) -> tuple[CopyReport, list[str]]:
+    """Stream validated ``copy_files`` to a remote SSH host over a tar pipe (zero temp files)."""
+    from .env_provider import SSH_CONNECT_TIMEOUT_SECONDS, validate_remote_workdir, validate_ssh_host
+
+    validated_host = validate_ssh_host(ssh_host)
+    validated_dir = validate_remote_workdir(remote_workdir)
+    if not validated_dir:
+        raise WorkspaceHookError("remote_workdir is required for remote file sync")
+
+    tar_bytes, report, warnings = await asyncio.to_thread(
+        build_safe_copy_tar_bytes,
+        project_dir,
+        rel_paths,
+        strict_no_secrets=strict_no_secrets,
+    )
+    if not report.copied:
+        return report, warnings
+
+    quoted_dir = shlex.quote(validated_dir)
+    remote_cmd = (
+        f"mkdir -p -- {quoted_dir} && "
+        f"tar --no-same-owner --no-same-permissions -xf - -C {quoted_dir}"
+    )
+    argv = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
+        validated_host,
+        remote_cmd,
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        async with asyncio.timeout(max(1.0, float(timeout_seconds))):
+            out_bytes, err_bytes = await proc.communicate(tar_bytes)
+    except TimeoutError:
+        timed_out = True
+        out_bytes, err_bytes = await _terminate_subprocess_group(proc)
+
+    if timed_out:
+        raise WorkspaceHookError(f"remote copy_files sync timed out after {timeout_seconds}s")
+    if proc.returncode != 0:
+        detail = _truncate((err_bytes or out_bytes).decode("utf-8", errors="replace")).strip()[:300]
+        raise WorkspaceHookError(
+            f"remote copy_files sync failed (exit={proc.returncode})" + (f": {detail}" if detail else "")
+        )
+    return report, warnings
+
+
+def build_remote_setsid_command(
+    remote_workdir: str,
+    command: str,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> str:
+    """Wrap a hook command for remote execution inside a dedicated session/process group."""
+    exports: list[str] = []
+    if extra_env:
+        for key, value in extra_env.items():
+            k = str(key)
+            if not _ENV_KEY_RE.fullmatch(k):
+                raise WorkspaceHookError(f"invalid remote hook env var name: {k!r}")
+            exports.append(f"export {k}={shlex.quote(str(value))}")
+    prefix = ("; ".join(exports) + "; ") if exports else ""
+    cd_part = f"cd -- {shlex.quote(remote_workdir)} && " if remote_workdir else ""
+    inner = f"{prefix}{cd_part}{command}"
+    return (
+        f"if command -v setsid >/dev/null 2>&1; then "
+        f"exec setsid /bin/sh -c {shlex.quote(inner)}; "
+        f"else exec /bin/sh -c {shlex.quote(inner)}; fi"
+    )
+
+
+async def run_remote_hook_command(
+    ssh_host: str,
+    remote_workdir: str,
+    command: str,
+    *,
+    timeout_seconds: int = DEFAULT_HOOK_TIMEOUT_SECONDS,
+    extra_env: Mapping[str, str] | None = None,
+) -> HookResult:
+    """Execute a hook command on a remote SSH host inside its own process group with strict timeout."""
+    from .env_provider import SSH_CONNECT_TIMEOUT_SECONDS, validate_remote_workdir, validate_ssh_host
+
+    cmd = (command or "").strip()
+    if not cmd:
+        return HookResult(ok=True, exit_code=0, stdout="", stderr="", timed_out=False, duration_ms=0)
+
+    validated_host = validate_ssh_host(ssh_host)
+    validated_dir = validate_remote_workdir(remote_workdir)
+    remote_script = build_remote_setsid_command(validated_dir, cmd, extra_env=extra_env)
+    argv = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
+        validated_host,
+        remote_script,
+    ]
+    started = time.monotonic()
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        async with asyncio.timeout(max(0.1, float(timeout_seconds))):
+            out_bytes, err_bytes = await proc.communicate()
+    except TimeoutError:
+        timed_out = True
+        out_bytes, err_bytes = await _terminate_subprocess_group(proc)
+
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    stdout = _truncate(out_bytes.decode("utf-8", errors="replace"))
+    stderr = _truncate(err_bytes.decode("utf-8", errors="replace"))
+    exit_code = None if timed_out else proc.returncode
+    ok = (not timed_out) and (exit_code == 0)
+    return HookResult(
+        ok=ok,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=timed_out,
+        duration_ms=duration_ms,
     )

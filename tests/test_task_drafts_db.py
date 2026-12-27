@@ -516,6 +516,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Host Credential Broker (M4 Track B, #2294): operator-only status, lease listing, revocation & default-off toggle.
         "credential_broker.status", "credential_broker.list_leases",
         "credential_broker.revoke_lease", "credential_broker.update_config",
+        # Remote execution hosts, env doctor, and orphan reaper (M4 Track C): operator-only, no Manager tool.
+        "execution_hosts.list", "execution_hosts.upsert", "execution_hosts.delete",
+        "execution_hosts.doctor", "execution_hosts.reap_orphans",
         # Code-level merge contract gates and decision ledger (default off); operator-only, no Manager tool.
         "contract_gates.policy_get", "contract_gates.policy_set",
         "contract_gates.preapproval_create", "contract_gates.preapproval_revoke",
