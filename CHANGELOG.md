@@ -18,6 +18,22 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.16.1] - 2026-12-27
+
+### Added
+
+- **M2 Track B — Embedded browser control plane, `@eN` AX Snapshot perception, and full-stack self-verification protocol (Migration `2875`)**:
+  - Added Migration `2875` (`embedded_browser_control`) with `embedded_browser_tabs`, `browser_console_entries`, `browser_network_entries`, `browser_intercept_rules`, and `browser_verification_runs`, plus pure-DB storage helpers in `looper/db/embedded_browser.py`.
+  - Added native `console` and `network` telemetry capture with secret/query/header redaction, bounded 500-entry ring buffers, tab-scoped request interception (`mock`/`block`/`delay` with SSO host prohibition and automatic cleanup on tab close), `full_page` screenshots, `@eN` semantic ref normalization, `expect_url` pre-write drift guard (`url_mismatch`), and 100% escape-safe `untrusted fence` coverage.
+  - Added full-stack page self-verification (`browser_verify_page` / `/api/v1/browser/verify_run` / `looper browser verify`) with deterministic Pass/Fail verdicts and `0o600` evidence persistence, dual-backend `EmbeddedBrowserRouter`, unified `looper browser` CLI, and default-off `browser.embedded.enabled` gating.
+
+- **Page element annotations backend (M2 Track C, Migration 2880)**: added `browser_tab_annotations` persistence, `0o600` crop screenshot storage, escape-safe untrusted web content fencing for page metadata/excerpts, atomic consumption with Worker/session-queue injection, and default-off `/api/v1/browser/annotation_*` operator endpoints gated by `browser.enabled` + `browser.annotations.enabled`.
+
+- **Mode C background Computer Use & `looper desktop doctor`**:
+  - Added signed helper bundle packaging (`LooperDesktopHelper.app` with `CFBundleIdentifier = com.looper.desktop`) and `looper desktop` CLI commands (`doctor`, `install-agent`, `uninstall-agent`, `restart`) with 7-point diagnostics covering Aqua LaunchAgent plist, `launchctl`, Unix socket IPC latency, helper code signature, Accessibility & Screen Recording permissions, and machine lease state.
+  - Added non-focus-stealing background primitives in the macOS Swift AX helper and `DesktopService`: consolidated `get_app_state` (with incremental element deltas and untrusted fencing), process-targeted `CGEvent.postToPid` delivery for navigation keys and non-AX text inputs without stealing focus or moving the cursor, and interruptible single-RPC `wait` (`text_appears`, `element_appears`, `element_gone`, `window_appears`) with sub-200ms emergency-stop abort.
+  - Added default-off gate `browser.desktop.background_v2.enabled` for `desktop_get_app_state` and `desktop_wait` with explicit L1 CLI/API → L2 Embedded Browser → L3 Mode C tool priority contract, plus Electron `DesktopServiceManager` integration for `doctor` and LaunchAgent lifecycle actions.
+
 ## [2.16.0] - 2026-12-27
 
 ### Fixed
