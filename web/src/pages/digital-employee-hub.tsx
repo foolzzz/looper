@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { CatalogCard } from "@/components/catalog-card";
+import { BotQuickOnboardingModal } from "@/components/bot-quick-onboarding-modal";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import {
   DigitalEmployeeBindingsPanel,
@@ -68,6 +69,7 @@ import {
   type LearningProposalRecord,
   type LearningTargetKind,
 } from "@/lib/api-digital-employees";
+import { fetchOnboardingSettings } from "@/lib/api-chat-onboarding";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
@@ -627,7 +629,29 @@ export function DigitalEmployeeHubPage({
   const [lastEmployeeTab, setLastEmployeeTab] = useState<EmployeeScopedTab>("studio");
   const [lastConfigTab, setLastConfigTab] = useState<Exclude<EmployeeScopedTab, "soul">>("studio");
   const [creatingNew, setCreatingNew] = useState(false);
+  const [chatOnboardingEnabled, setChatOnboardingEnabled] = useState(false);
+  const [useAdvancedCreateForm, setUseAdvancedCreateForm] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
+
+  useEffect(() => {
+    if (!creatingNew) {
+      setUseAdvancedCreateForm(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    let alive = true;
+    void fetchOnboardingSettings(ctrl.signal)
+      .then((flags) => {
+        if (alive) setChatOnboardingEnabled(Boolean(flags.chat_onboarding_enabled));
+      })
+      .catch(() => {
+        if (alive) setChatOnboardingEnabled(false);
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [creatingNew]);
   const [exampleKey, setExampleKey] = useState(0);
   const [focusSection, setFocusSection] = useState<string | null>(null);
   const [focusStudioTab, setFocusStudioTab] = useState<"playbooks" | "watches" | null>(null);
@@ -1314,7 +1338,26 @@ export function DigitalEmployeeHubPage({
               </div>
             )}
             {/* Inline Create New Digital Employee Panel */}
-            {creatingNew && (
+            {creatingNew && chatOnboardingEnabled && !useAdvancedCreateForm && (
+              <BotQuickOnboardingModal
+                onCreated={(newId, workHash) => {
+                  setCreatingNew(false);
+                  setUseAdvancedCreateForm(false);
+                  void loadManagers().then(() => {
+                    selectEmployee(newId);
+                    if (typeof window !== "undefined" && workHash) {
+                      window.location.hash = workHash;
+                    }
+                  });
+                }}
+                onSwitchToAdvanced={() => setUseAdvancedCreateForm(true)}
+                onClose={() => {
+                  setCreatingNew(false);
+                  setUseAdvancedCreateForm(false);
+                }}
+              />
+            )}
+            {creatingNew && (!chatOnboardingEnabled || useAdvancedCreateForm) && (
               <Card data-employee-create-panel="" className="space-y-4 border-primary/30 p-4 sm:p-5">
                 <div className="flex items-center justify-between gap-2">
                   <div>

@@ -4,12 +4,15 @@ import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import type { ComposerMentionItem } from "@/components/composer-autocomplete";
 import { ComposerProfilePill } from "@/components/composer-profile-pill";
 import type { MarkdownArtifactRef } from "@/components/markdown";
+import { InlineSetupCardList, InlineSoulDraftCard } from "@/components/inline-onboarding-card";
 import { CliSessionRelayBar } from "@/components/import-session-dialog";
 import { SelectionQuoteButton } from "@/components/selection-quote-button";
 import { VirtualizedFeedList } from "@/components/virtualized-feed";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
 import { extractArtifactsFromMessages, type ArtifactCollection } from "@/lib/artifacts";
+import { fetchBotOnboardingState, type BotOnboardingStateView } from "@/lib/api-chat-onboarding";
+import type { InlineVisualSpec } from "@/lib/inline-visuals";
 import {
   fetchChatMessages,
   fetchChatTargets,
@@ -73,6 +76,7 @@ export interface WorkPaneMessage {
   streaming?: boolean;
   outcome?: string;
   steerState?: SteerState;
+  inlineVisuals?: InlineVisualSpec[];
 }
 
 /** The task row the page already loaded. Availability does not read `group`. */
@@ -139,6 +143,10 @@ export interface WorkConversationProps {
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   /** Notifies the parent workspace whenever the conversation's extracted artifact catalog changes. */
   onArtifactsChange?: (collection: ArtifactCollection) => void;
+  /** Optional override for ui.inline_visuals.enabled (defaults to lazy server read / false). */
+  inlineVisualsEnabled?: boolean;
+  /** Optional preloaded onboarding state (SOUL.md draft + inline Setup cards). */
+  onboardingState?: BotOnboardingStateView | null;
 }
 
 export const WORK_COMPOSER_COPY: ComposerCopy = {
@@ -799,6 +807,39 @@ export function WorkConversation(props: WorkConversationProps) {
     }
   }, [expandedToolId, shownLiveTools]);
   const loaded = history === "ready" || history === "empty";
+  const managerBotId = identity.kind === "manager" ? (identity.managerId?.trim() || "manager") : "";
+  const [remoteOnboarding, setRemoteOnboarding] = useState<BotOnboardingStateView | null>(null);
+  const shouldFetchOnboarding = Boolean(
+    !missing
+    && loaded
+    && identity.kind === "manager"
+    && managerBotId
+    && props.onboardingState === undefined
+    && props.inlineVisualsEnabled === undefined,
+  );
+  useEffect(() => {
+    if (!shouldFetchOnboarding) return;
+    const ctrl = new AbortController();
+    let alive = true;
+    void fetchBotOnboardingState(managerBotId, undefined, ctrl.signal)
+      .then((res) => {
+        if (alive) setRemoteOnboarding(res);
+      })
+      .catch(() => {
+        // Default-off and silent on unavailable endpoints or unmocked test harnesses.
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [shouldFetchOnboarding, managerBotId]);
+
+  const effectiveOnboarding = props.onboardingState !== undefined ? props.onboardingState : remoteOnboarding;
+  const effectiveInlineVisuals = props.inlineVisualsEnabled ?? effectiveOnboarding?.inline_visuals_enabled ?? false;
+  const showOnboardingCards = Boolean(
+    identity.kind === "manager" && effectiveOnboarding?.chat_onboarding_enabled,
+  );
+
   const trackArtifacts = Boolean(!missing && (props.onOpenArtifact || props.onArtifactsChange));
   const artifactCollection = useMemo(
     () => (trackArtifacts ? extractArtifactsFromMessages(shown) : null),
@@ -880,6 +921,7 @@ export function WorkConversation(props: WorkConversationProps) {
             dividerBefore={position.divider}
             onOpenArtifact={props.onOpenArtifact}
             artifactsByMessage={artifactCollection?.byMessage}
+            inlineVisualsEnabled={effectiveInlineVisuals}
             scrollElement={viewportEl}
           />
         ) : (history !== "error" || shown.length > 0) && (
@@ -901,9 +943,40 @@ export function WorkConversation(props: WorkConversationProps) {
                   onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
                   onOpenArtifact={props.onOpenArtifact}
                   messageArtifacts={artifactCollection?.byMessage.get(message.id)}
+                  inlineVisualsEnabled={effectiveInlineVisuals}
                 />
               </div>
             )}
+          />
+        )}
+        {showOnboardingCards && effectiveOnboarding?.soul_draft && (
+          <InlineSoulDraftCard
+            draft={effectiveOnboarding.soul_draft}
+            readOnly={!canSend}
+            onApplied={() =>
+              setRemoteOnboarding((prev) =>
+                prev ? { ...prev, onboarding_state: "completed", soul_draft: null } : prev,
+              )
+            }
+            onDismissed={() =>
+              setRemoteOnboarding((prev) =>
+                prev ? { ...prev, onboarding_state: "dismissed", soul_draft: null } : prev,
+              )
+            }
+          />
+        )}
+        {showOnboardingCards && effectiveOnboarding && effectiveOnboarding.setup_cards.length > 0 && (
+          <InlineSetupCardList
+            botId={effectiveOnboarding.bot_id}
+            cards={effectiveOnboarding.setup_cards}
+            readOnly={!canSend}
+            onDismissed={(cardId) =>
+              setRemoteOnboarding((prev) =>
+                prev
+                  ? { ...prev, setup_cards: prev.setup_cards.filter((c) => c.card_id !== cardId) }
+                  : prev,
+              )
+            }
           />
         )}
         </div>

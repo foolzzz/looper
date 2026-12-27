@@ -3,11 +3,18 @@ import { Layers } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { InsideLink, RemoteLink, useInsideLink } from "@/components/remote-link";
+import { InlineVisualCard } from "@/components/inline-visual-card";
 import {
   extractArtifactsFromMarkdown,
   type ArtifactKind,
   type ArtifactVersion,
 } from "@/lib/artifacts";
+import {
+  parseInlineVisualDirective,
+  parseInlineVisualFenceHeader,
+  renderBuiltInVisualTemplate,
+  type InlineVisualSpec,
+} from "@/lib/inline-visuals";
 import { useWorkLocale } from "@/lib/i18n";
 
 export interface MarkdownArtifactRef {
@@ -19,6 +26,7 @@ export interface MarkdownArtifactRef {
 
 export type MarkdownBlockKind =
   | "fence"
+  | "visual-directive"
   | "heading"
   | "table"
   | "blockquote"
@@ -33,6 +41,7 @@ export interface MarkdownBlock {
   unclosedFence?: boolean;
   fenceBody?: string;
   tableBodyRows?: number;
+  visualSpec?: InlineVisualSpec;
 }
 
 function ImageLabel({ src, alt }: { src?: string | Blob; alt?: string }) {
@@ -198,13 +207,47 @@ export function splitMarkdownTopLevelBlocks(markdown: string): MarkdownBlock[] {
       const raw = slice.join("\n");
       const bodyLines = closed ? slice.slice(1, -1) : slice.slice(1);
       const content = closed ? raw : `${raw}\n${fence.char.repeat(fence.len)}`;
+      const fenceBody = bodyLines.join("\n").trim();
+      const openMatch = line.match(FENCE_OPEN_RE);
+      const visualHeader = openMatch ? parseInlineVisualFenceHeader(openMatch[2] ?? "") : null;
+      const visualSpec: InlineVisualSpec | undefined = visualHeader
+        ? {
+            visualId: visualHeader.visualId || `vis-fence-${blocks.length}`,
+            kind: visualHeader.kind,
+            title: visualHeader.title,
+            html:
+              fenceBody ||
+              (visualHeader.template
+                ? renderBuiltInVisualTemplate(visualHeader.template, visualHeader.title, visualHeader.kind, visualHeader.data)
+                : ""),
+            template: visualHeader.template,
+            data: visualHeader.data,
+            initialHeight: visualHeader.height,
+            source: "fence",
+            unclosed: !closed,
+          }
+        : undefined;
       blocks.push({
         kind: "fence",
         raw,
         content,
         unclosedFence: !closed,
-        fenceBody: bodyLines.join("\n").trim(),
+        fenceBody,
+        visualSpec,
       });
+      continue;
+    }
+
+    // 1b. Single-line ::looper-visual{...} directive
+    const visualDirective = parseInlineVisualDirective(line);
+    if (visualDirective) {
+      blocks.push({
+        kind: "visual-directive",
+        raw: line,
+        content: line,
+        visualSpec: visualDirective,
+      });
+      i += 1;
       continue;
     }
 
@@ -431,6 +474,8 @@ function matchBlockArtifacts(
 interface MarkdownBlockViewProps {
   content: string;
   artifact: BlockArtifactBinding | null;
+  visualSpec?: InlineVisualSpec;
+  inlineVisualsEnabled?: boolean;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   fallbackComponents?: Components;
 }
@@ -439,9 +484,14 @@ const MarkdownBlockView = memo(
   function MarkdownBlockView({
     content,
     artifact,
+    visualSpec,
+    inlineVisualsEnabled,
     onOpenArtifact,
     fallbackComponents,
   }: MarkdownBlockViewProps) {
+    if (inlineVisualsEnabled && visualSpec) {
+      return <InlineVisualCard spec={visualSpec} onOpenArtifact={onOpenArtifact} />;
+    }
     if (fallbackComponents) {
       return (
         <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={fallbackComponents}>
@@ -471,6 +521,10 @@ const MarkdownBlockView = memo(
   },
   (prev, next) =>
     prev.content === next.content
+    && prev.inlineVisualsEnabled === next.inlineVisualsEnabled
+    && prev.visualSpec?.visualId === next.visualSpec?.visualId
+    && prev.visualSpec?.html === next.visualSpec?.html
+    && prev.visualSpec?.unclosed === next.visualSpec?.unclosed
     && prev.fallbackComponents === next.fallbackComponents
     && prev.onOpenArtifact === next.onOpenArtifact
     && prev.artifact?.sourceKind === next.artifact?.sourceKind
@@ -490,10 +544,12 @@ export const Markdown = memo(function Markdown({
   children,
   onOpenArtifact,
   messageArtifacts,
+  inlineVisualsEnabled = false,
 }: {
   children: string;
   onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
   messageArtifacts?: ArtifactVersion[];
+  inlineVisualsEnabled?: boolean;
 }) {
   const onOpenArtifactRef = useRef(onOpenArtifact);
   onOpenArtifactRef.current = onOpenArtifact;
@@ -605,6 +661,8 @@ export const Markdown = memo(function Markdown({
           key={index}
           content={block.content}
           artifact={blockArtifacts[index] ?? null}
+          visualSpec={block.visualSpec}
+          inlineVisualsEnabled={inlineVisualsEnabled}
           onOpenArtifact={hasArtifactHandler ? stableOpenArtifact : undefined}
           fallbackComponents={isSingleFallbackWithArtifacts ? fallbackComponents : undefined}
         />
