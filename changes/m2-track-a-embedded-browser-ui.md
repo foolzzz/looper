@@ -1,0 +1,6 @@
+### Added
+
+- **Embedded shared browser tab & domain-scoped Chrome cookie importer (M2 Track A)**:
+  - Added Electron `EmbeddedBrowserManager` (`desktop/src/core/embedded-browser-manager.ts`) managing sandboxed `WebContentsView` instances with per-profile isolated partitions (`persist:looper-browser-<profileId>`), hardened `webPreferences`, window-open URL filtering, human takeover detection, crash isolation, and domain-scoped cookie injection, exposed via `window.looperDesktop.embeddedBrowser`.
+  - Added read-only domain-scoped Chrome cookie reader (`looper/agents/browser_chrome_cookie_reader.py`) that copies the SQLite database to a private `0o700` temp directory, filters by explicit non-wildcard `allowed_domains` in SQL, decrypts macOS `v10`/`v11` cookies in memory without touching running Chrome windows, and persists via `browser_cookie_import` without echoing raw cookie values.
+  - Added `EmbeddedBrowserPane` (`web/src/components/embedded-browser-pane.tsx`) supporting native Electron bounds sync and on-demand Web frame-stream fallback (0 idle requests when inactive), wired behind the default-off `browser.embedded.enabled` setting and `"browser"` inspector tab in `WorkSplitPane`.
