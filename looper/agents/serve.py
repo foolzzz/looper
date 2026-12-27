@@ -1922,9 +1922,11 @@ async def _run_agent_system_watched(
                     getattr(worker_pool, "_finished_before_start", 0) + scan.finished_before_start
                 )
             from . import step_receipts
-            step_receipts.set_replay_observer(worker_pool.record_replayed_receipt)
-            if ownership is not None:
-                ownership.callback(step_receipts.set_replay_observer, None)
+            replay_observer = getattr(worker_pool, "record_replayed_receipt", None)
+            if callable(replay_observer):
+                step_receipts.set_replay_observer(replay_observer)
+                if ownership is not None:
+                    ownership.callback(step_receipts.set_replay_observer, None)
             try:
                 pending_receipts = await step_receipts.list_pending_for_startup(
                     task_ids=list(left_running.resumable) if left_running.resumable else None,
