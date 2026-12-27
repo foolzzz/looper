@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from ..db import intelligence_loop as db_il
-from ..db import metrics as db_metrics
 from . import eval_flywheel, metrics
 from .bot_memory import PROMPT_MAX_CHARS
 from .log_redaction import redact, redact_diagnostic, strip_ansi
@@ -592,7 +591,7 @@ async def compute_intelligence_loop(
         candidates,
     ) = await asyncio.gather(
         metrics.compute(clean_days, metrics.Filters(project=project_id), now=end, pool=pool),
-        db_metrics.task_rows(start, end, project_id, None, None, pool=pool),
+        db_il.completed_task_cost_rows(start, end, project_id=project_id, pool=pool),
         diagnose_unpriced_runs(clean_days, project_id=project_id, now=end, pool=pool),
         db_il.bot_memory_telemetry_rows(start, end, bot_id=bot_id, pool=pool),
         db_il.routing_health_summary(start, end, project_id=project_id, pool=pool),

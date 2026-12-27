@@ -571,6 +571,35 @@ async def fetch_circuit_break_context(
     return item
 
 
+async def completed_task_cost_rows(
+    since: datetime,
+    until: datetime,
+    *,
+    project_id: str | None = None,
+    pool: Database | None = None,
+) -> list[dict[str, Any]]:
+    """Read each task's latest outcome row ended in ``[since, until)`` for cost-per-completed-task summary."""
+    db = pool or get_pool()
+    rows = await db.fetch(
+        """
+        WITH ended AS (
+            SELECT o.task_id, o.run_no, o.outcome, o.provider_priced_usd, o.equivalent_usd, o.unpriced_runs,
+                   row_number() OVER (PARTITION BY o.task_id ORDER BY o.run_no DESC) = 1 AS last
+            FROM task_outcomes o
+            JOIN tasks t ON t.id = o.task_id
+            WHERE o.ended_at >= $1 AND o.ended_at < $2
+              AND ($3::text IS NULL OR t.project_id = $3)
+        )
+        SELECT task_id, run_no, outcome, provider_priced_usd, equivalent_usd, unpriced_runs, last
+        FROM ended
+        """,
+        since,
+        until,
+        project_id,
+    )
+    return [dict(row) for row in rows]
+
+
 async def list_failure_rework_candidates(
     since: datetime,
     until: datetime,
