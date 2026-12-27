@@ -1479,6 +1479,8 @@ class WorkerPool:
         self._candidate_locks: dict[str, asyncio.Lock] = {}
         self._candidates_at_start = self._adopted_at_start = 0
         self._finished_before_start = 0
+        self._replayed_receipts_at_start = 0
+        self._persisted_receipt_runs: list[str] = []
         self._ending_candidates: set[str] = set()
         self._ended_at_start: Counter[kept_dirs.Reason] = Counter()
         self._failed_after_start: Counter[AdoptFailure] = Counter()
@@ -1568,6 +1570,10 @@ class WorkerPool:
         self._candidates_at_start = len(self._candidates)
         self._candidate_locks = {run_id: asyncio.Lock() for run_id in self._candidates}
 
+    def record_replayed_receipt(self, count: int = 1) -> None:
+        if count > 0:
+            self._replayed_receipts_at_start += int(count)
+
     def keeper_status(self) -> dict | None:
         if self._keeper is None:
             return None
@@ -1577,7 +1583,9 @@ class WorkerPool:
                 "pending": len(self._candidates),
                 "ended_at_start": {reason.value: n for reason, n in self._ended_at_start.items()},
                 "failed_after_start": {reason.value: n for reason, n in self._failed_after_start.items()},
-                **({"finished_before_start": self._finished_before_start} if self._finished_before_start else {})}
+                **({"finished_before_start": self._finished_before_start} if self._finished_before_start else {}),
+                **({"replayed_receipts_at_start": self._replayed_receipts_at_start}
+                   if self._replayed_receipts_at_start else {})}
 
     def holds_keeper(self, run_id: str) -> bool:
         wp = self._active.get(run_id)
@@ -1778,6 +1786,7 @@ class WorkerPool:
                 detached=grouped.get(DetachKind.DETACHED, ()),
                 finishing=grouped.get(DetachKind.FINISHING, ()),
                 other=other,
+                persisted_receipts=list(self._persisted_receipt_runs),
             )
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped
@@ -2560,24 +2569,63 @@ class WorkerPool:
             if signal is not None:
                 wp.result = {**(wp.result or {}), "engine_run": signal}
             result_type = MessageType.VERIFY_RESULT if is_verify else MessageType.WORK_RESULT
+            result_payload: dict[str, Any] = {
+                "task_id": task_id,
+                "plan_id": plan_id,
+                **(wp.result or {}),
+            }
+            receipt_persisted = True
+            receipt_task_id = parent_task_id or task_id
+            if receipt_task_id and task_id:
+                from .. import step_receipts
+                from ...db.connection import PoolNotInitializedError
+
+                result_kind = "verify_result" if is_verify else "work_result"
+                record_id = None
+                if isinstance(signal, Mapping) and isinstance(signal.get("record_id"), int):
+                    record_id = signal["record_id"]
+                try:
+                    receipt = await step_receipts.persist_step_result(
+                        run_id=worker_id,
+                        task_id=receipt_task_id,
+                        step_id=task_id,
+                        result_kind=result_kind,
+                        payload=result_payload,
+                        record_id=record_id,
+                        producer_epoch=self._keeper.epoch if self._keeper is not None else 0,
+                    )
+                    if receipt is not None:
+                        result_payload["receipt_id"] = receipt.receipt_id
+                        if worker_id not in self._persisted_receipt_runs:
+                            self._persisted_receipt_runs.append(worker_id)
+                            if len(self._persisted_receipt_runs) > 256:
+                                del self._persisted_receipt_runs[:-256]
+                except PoolNotInitializedError:
+                    pass
+                except Exception:
+                    receipt_persisted = False
+                    logger.exception(
+                        "failed to persist step result receipt for run=%s task=%s step=%s; retaining keeper dir",
+                        worker_id, receipt_task_id, task_id,
+                    )
             await self._bus.publish(MessageEnvelope.create(
                 source=worker_address(worker_id),
                 # Reply to the dispatching per-task Planner (planner-<task_id>).
                 target=reply.target,
                 message_type=result_type,
-                payload={
-                    "task_id": task_id,
-                    "plan_id": plan_id,
-                    **(wp.result or {}),
-                },
+                payload=result_payload,
                 correlation_id=reply.correlation_id,
                 metadata=reply.metadata,
             ))
         finally:
             self._engine_runs.pop(worker_id, None)
             # _execute has waited for or ended the run before its logs can be released.
+            # Never delete the keeper directory if persisting the terminal receipt failed.
             if isinstance(wp.handle, KeptRun) and wp.handle.state is not KeptRunState.DETACHED:
-                await asyncio.to_thread(wp.handle.release)
+                if locals().get("receipt_persisted", True):
+                    await asyncio.to_thread(wp.handle.release)
+                else:
+                    wp.handle.fence()
 
     @contextlib.asynccontextmanager
     async def _record_run(self, worker_id: str, recorder: ClaudeRunRecorder) -> AsyncIterator[None]:

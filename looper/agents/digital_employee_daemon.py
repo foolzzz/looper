@@ -347,13 +347,19 @@ async def run_scratchpad_tidy_sweep(
     }
 
 
+# Automatic periodic writes back into legacy ``manager_scratchpad_entries`` are retired in M4 Track A;
+# operational memory upkeep is owned by ``bot_memory_tidy.py`` on the 4-tier ``bot_memories`` store.
+LEGACY_SCRATCHPAD_TIDY_RETIRED = True
+
+
 class DigitalEmployeeMaintenanceDaemon:
     """Periodic coordinator for autonomous Digital Employee upkeep.
 
-    Holds independent monotonic timers for the 15-minute Work-Ledger SLA
-    patrol and the 24-hour zero-tool scratchpad Tidy-up. Runs independently of
-    ``ledger.enabled()`` and isolates DB/sweep failures so callers (such as
-    ``LedgerReconciler._loop``) are never disrupted.
+    Holds the monotonic timer for the 15-minute Work-Ledger SLA patrol. Legacy
+    ``manager_scratchpad_entries`` periodic tidy-up is retired by default
+    (``legacy_scratchpad_tidy=False``) in favor of ``bot_memory_tidy.py``.
+    Runs independently of ``ledger.enabled()`` and isolates DB/sweep failures so
+    callers (such as ``LedgerReconciler._loop``) are never disrupted.
     """
 
     def __init__(
@@ -365,6 +371,7 @@ class DigitalEmployeeMaintenanceDaemon:
         max_active_scratchpad: int = trust_graduation.DEFAULT_SCRATCHPAD_MAX_ACTIVE,
         stale_days: int = trust_graduation.DEFAULT_SCRATCHPAD_STALE_DAYS,
         sweep_timeout: float = DEFAULT_SWEEP_TIMEOUT_SECONDS,
+        legacy_scratchpad_tidy: bool = False,
     ) -> None:
         if heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
@@ -378,6 +385,7 @@ class DigitalEmployeeMaintenanceDaemon:
         self.max_active_scratchpad = int(max_active_scratchpad)
         self.stale_days = int(stale_days)
         self.sweep_timeout = float(sweep_timeout)
+        self.legacy_scratchpad_tidy = bool(legacy_scratchpad_tidy)
         self._last_heartbeat_mono: float | None = None
         self._last_tidy_mono: float | None = None
         self._heartbeat_fingerprints: dict[str, frozenset[str]] = {}
@@ -418,7 +426,7 @@ class DigitalEmployeeMaintenanceDaemon:
                     exc_info=True,
                 )
 
-        if (
+        if self.legacy_scratchpad_tidy and (
             self._last_tidy_mono is None
             or (now_mono - self._last_tidy_mono) >= self.tidy_interval
         ):

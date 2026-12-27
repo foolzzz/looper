@@ -738,7 +738,9 @@ def test_distill_service_persists_true_source_dispatch_id_not_dedupe_key() -> No
         )
 
     async def _run() -> None:
-        svc = distill_mod.SpecialistMemoryDistillService(distill_fn=fake_distill, commit_fn=fake_commit)
+        svc = distill_mod.SpecialistMemoryDistillService(
+            distill_fn=fake_distill, commit_fn=fake_commit, allow_legacy_write=True,
+        )
         job = distill_mod.DistillJob(
             specialist_id="spec-1",
             mode="auto",

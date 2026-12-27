@@ -2390,13 +2390,22 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             report["stop_seconds"] = round(stop_finished - gap_started, 3)
             stopped = True
             handoff_reconciled = False
+            persisted_receipts_before_stop = 0
             if turns_drain:
                 handoff = kept_dirs.read_handoff(root)
                 kept_dirs.clear_handoff(root)
                 if handoff is not None:
-                    detached_count = len(handoff.get("detached") or ())
-                    finishing_count = len(handoff.get("finishing") or ())
+                    detached_runs = list(handoff.get("detached") or ())
+                    finishing_runs = list(handoff.get("finishing") or ())
+                    persisted_runs = list(handoff.get("persisted_receipts") or ())
+                    detached_count = len(detached_runs)
+                    finishing_set = set(finishing_runs) | set(persisted_runs)
+                    finishing_set -= set(detached_runs)
+                    finishing_count = len(finishing_set)
+                    persisted_receipts_before_stop = len(set(persisted_runs) - set(detached_runs))
                     unkept_other = sum(len(v) for v in (handoff.get("other") or {}).values())
+                    if persisted_receipts_before_stop > 0:
+                        report["persisted_receipts_before_stop"] = persisted_receipts_before_stop
                     if unkept_other == 0:
                         finished_before_stop = max(finishing_count, max(0, report["kept_before"] - detached_count))
                         if finished_before_stop > 0:
@@ -2443,15 +2452,19 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 report["failed_after_start"] = keepers.get("failed_after_start", {})
                 report["ended_at_start"] = keepers.get("ended_at_start", {})
                 finished_before_start = keepers.get("finished_before_start", 0)
+                replayed_receipts = keepers.get("replayed_receipts_at_start", 0)
                 if finished_before_start:
                     report["finished_before_start"] = finished_before_start
+                if replayed_receipts:
+                    report["replayed_receipts"] = replayed_receipts
                 # When handoff already reconciled kept_before down to detached_count, do not subtract
                 # finished_before_start a second time (a finishing run that left a completed dir was already excluded).
                 expected_adopted = (
                     report["kept_before"] if handoff_reconciled
-                    else max(0, report["kept_before"] - finished_before_start)
+                    else max(0, report["kept_before"] - finished_before_start - persisted_receipts_before_stop)
                 )
-                if (report["adopted"] < expected_adopted or any(report["failed_after_start"].values())
+                accounted = report["adopted"] + replayed_receipts
+                if (accounted < expected_adopted or any(report["failed_after_start"].values())
                         or any(report["ended_at_start"].values())):
                     report["alerts"] = [{"level": "P1", "message":
                         f"adopted {report['adopted']} of {report['kept_before']} kept runs"}]

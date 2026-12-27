@@ -382,7 +382,7 @@ def test_daemon_independent_timer_gating(monkeypatch):
     monkeypatch.setattr(daemon_mod, "run_heartbeat_sweep", _fake_hb)
     monkeypatch.setattr(daemon_mod, "run_scratchpad_tidy_sweep", _fake_tidy)
 
-    daemon = daemon_mod.DigitalEmployeeMaintenanceDaemon()
+    daemon = daemon_mod.DigitalEmployeeMaintenanceDaemon(legacy_scratchpad_tidy=True)
     assert daemon.heartbeat_interval == 900.0
     assert daemon.tidy_interval == 86400.0
 
@@ -455,7 +455,7 @@ def test_daemon_isolates_heartbeat_error_so_tidy_still_runs(monkeypatch):
     monkeypatch.setattr(daemon_mod, "run_heartbeat_sweep", _failing_hb)
     monkeypatch.setattr(daemon_mod, "run_scratchpad_tidy_sweep", _ok_tidy)
 
-    daemon = daemon_mod.DigitalEmployeeMaintenanceDaemon()
+    daemon = daemon_mod.DigitalEmployeeMaintenanceDaemon(legacy_scratchpad_tidy=True)
     res = _run(daemon.run_if_due(0.0))
     assert res["heartbeat"] is None
     assert res["scratchpad_tidy"]["compacted"] == 1
