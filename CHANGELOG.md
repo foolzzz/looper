@@ -18,6 +18,31 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.16.2] - 2026-12-27
+
+### Added
+
+- **Intelligence-loop observability, 4-cause `unpriced_runs` diagnosis, and failure-to-eval flywheel (Migration 2890)**:
+  - Added Migration `2890` (`intelligence_loop_observability`) creating `bot_memory_telemetry_events`, `eval_flywheel_exports`, and `routing_circuit_breaks` with zero-sequence deterministic primary keys and full bridge-upgrade parity.
+  - Added operator-only endpoints and CLI commands `metrics.intelligence_loop` (`/api/v1/metrics/intelligence_loop`), `metrics.unpriced_runs_diagnose` (`/api/v1/metrics/unpriced_runs_diagnose`), `eval_flywheel.export_task_case` (`/api/v1/eval_flywheel/export_task_case`), and `eval_flywheel.list_exports` (`/api/v1/eval_flywheel/list_exports`).
+  - Added fail-open bounded telemetry hooks in Bot operational memory and 3am Tidy-up for 4-tier memory hit rate, 6 deterministic guardrails, operator false-positive override rate, and Tidy-up undo rate.
+  - Added a deterministic zero-LLM CI gate (`tests/test_eval_flywheel_ci_gate.py`) and schema (`evals/prompt_regression/flywheel_cases/schema.json`) enforcing schema conformance and public-repo privacy red-lines on exported regression cases.
+  - Added a lazy-loaded Intelligence Loop Observability panel to the Dashboard with collapsible 4-cause `unpriced_runs` diagnosis and 1-click redacted eval case export.
+
+- **Smart routing canary rollout & anti-cost-inversion circuit breaker (RFC 0001)**:
+  extended `smart_routing` with per-project opt-in, sticky canary rollout
+  percentages, hard deep-tier phase locks (planning, diagnosis, final review,
+  retries, and stack traces never downgrade), `cross_runtime_fallback` boundary
+  enforcement, and an anti-cost-inversion circuit breaker (`circuits_list`,
+  `circuit_reset`, `evaluate_circuits`) that falls back to the strong Agent
+  Profile on retry/first-pass regression or known-cost inversion and records
+  top rework tasks as pending eval negative-sample leads. Default-off with zero
+  behavior change until explicitly enabled.
+
+- **Inline Visuals CSP sandbox & Chat-as-Config first-turn Onboarding (M3 Track C)**:
+  - Added strict zero-network CSP sandbox rendering (`InlineVisualCard`, `sandbox="allow-scripts"`, `connect-src 'none'`, host light/dark `--lv-*` token sync via `postMessage`, nonce-authenticated `[120, 720]`px height clamping, and streaming skeleton placeholders) for `looper-visual` fenced blocks, `::looper-visual{...}` directives, and `metadata.inline_visuals[]`, default-off gated behind `ui.inline_visuals.enabled`.
+  - Added low-friction 1-step Bot creation (`BotQuickOnboardingModal`, with full advanced form escape hatch), RFC 0001-compliant `memory_draft` incremental `SOUL.md` draft synthesis with operator confirmation/edit diff cards (`InlineSoulDraftCard`), and deterministic inline Connect / Setup guidance cards (`InlineSetupCardList`) with read-only write-control hiding, default-off gated behind `onboarding.chat_config.enabled`.
+
 ## [2.16.1] - 2026-12-27
 
 ### Added
