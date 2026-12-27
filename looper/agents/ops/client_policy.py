@@ -169,6 +169,15 @@ _LATER_PLAIN = {
     # built-in system incidents ledger
     "incidents.acknowledge": "a system incident's acknowledgement state",
     "incidents.resolve": "a system incident's resolution state",
+    # unified work items ledger and needs-you decision cards
+    "work_items.create": "a unified work item",
+    "work_items.update": "a unified work item",
+    "work_items.comment": "a work item's event log",
+    "work_items.link": "a work item's polymorphic links",
+    "work_items.set_status": "a work item's lifecycle status",
+    "work_items.answer": "a needs-you work item's human decision",
+    "work_items.done": "a work item's completion state",
+    "work_items.cancel": "a work item's cancellation state",
 }
 
 POLICY: Mapping[str, Rule] = MappingProxyType({

@@ -511,7 +511,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "fleet.pulse",
         # Per-Bot 4-tier operational memory, bidirectional mirror, RFC 0001 Tidy-up, 1-click Undo & convergence; operator-only.
         "bot_memories.list", "bot_memories.get", "bot_memories.update",
-        "bot_memories.undo", "bot_memories.tidy", "bot_memories.converge"}
+        "bot_memories.undo", "bot_memories.tidy", "bot_memories.converge",
+        # Unified Work Items ledger, Needs You decision cards, and Waiting wakeups (M1 Track A); no Manager tool while default-off.
+        "work_items.create", "work_items.list", "work_items.get", "work_items.update",
+        "work_items.comment", "work_items.link", "work_items.set_status",
+        "work_items.answer", "work_items.done", "work_items.cancel"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
