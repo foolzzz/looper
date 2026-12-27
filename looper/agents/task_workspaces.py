@@ -1129,6 +1129,29 @@ async def _load_task_workspace_env(task_id: str, *, pool: Any = None) -> tuple[s
     return project_id, await _load_workspace_env(project_id, pool=pool)
 
 
+async def resolve_task_execution_target(
+    task: Mapping[str, Any],
+    *,
+    on_host: str | None = None,
+    project_default_host_id: str | None = None,
+    require_enabled: bool = True,
+    require_broker: bool = True,
+    pool: Any = None,
+):
+    """Resolve the execution host for a task via ``--on <host>`` / task / project / local priority."""
+    from . import remote_exec
+
+    task_host = str(task.get("execution_host") or task.get("execution_host_id") or "").strip() or None
+    return await remote_exec.resolve_execution_host(
+        on_host=on_host,
+        task_host_id=task_host,
+        project_default_host_id=project_default_host_id,
+        require_enabled=require_enabled,
+        require_broker=require_broker,
+        pool=pool,
+    )
+
+
 @git_safe.attributed
 async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence[str], note: Note,
                   create_branch: bool = True, workspace_env: Mapping[str, Any] | None = None) -> str:

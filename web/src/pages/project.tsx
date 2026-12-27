@@ -13,6 +13,7 @@ import { ProjectSchedulesSection } from "@/components/project-schedules";
 import { ProjectSkillsSection } from "@/components/project-skills";
 import { ProjectSettingsForm } from "@/components/project-settings";
 import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
+import { ExecutionHostsPanel } from "@/components/execution-hosts-panel";
 import { ProjectWorkspaceGroupCard } from "@/components/project-workspace-group-card";
 import { TabStrip } from "@/components/tab-strip";
 import { TokenSpendAnalytics } from "@/components/token-spend-analytics";
@@ -921,6 +922,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
             />
             <ProjectWorkspaceGroupCard projectId={project.project_id} primaryWorkDir={project.work_dir} />
             <ProjectWorkspaceEnvCard projectId={project.project_id} />
+            <ExecutionHostsPanel projectId={project.project_id} />
           </div>
         )}
       </div>

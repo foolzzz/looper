@@ -325,6 +325,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
     "credential_broker.revoke_lease": MACHINE,  # revokes active host credential broker session leases
     "credential_broker.update_config": MACHINE,  # updates host credential broker toggle, TTL, and listener mode
+    "execution_hosts.upsert": MACHINE,  # registers or updates named SSH/container/recipe remote execution hosts
+    "execution_hosts.delete": MACHINE,  # removes a registered remote execution host when no active instances remain
+    "execution_hosts.reap_orphans": MACHINE,  # scans and destroys orphaned remote workspace environment instances
     "workspace_groups.set": MACHINE,  # validates local git repositories and stores companion workspace group config
     "workspace_groups.provision_task_worktrees": MACHINE,  # atomically creates aligned local git worktrees across repos
     "workspace_groups.cleanup_task_worktrees": MACHINE,  # removes local task git worktrees across companion repos
