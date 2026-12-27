@@ -1,3 +1,0 @@
-### Added
-
-- **Code-level Contract Gates and DecisionLedger (Migration 2860)**: added `repo_merge_policies`, `merge_preapprovals`, `change_packages`, and `decision_ledger` tables with deterministic Python enforcement (`executed_ci_jobs_count <= 0` fake-green CI block, `review_clean` / open threads block, mandatory `needs_you` escalation for `security_relevant`, `behaviour_change`, and `protected_paths`, automatic `preapproval` invalidation on path traversal or out-of-scope changes, and automatic one-tier autonomy demotion when `basis_kind == 'none'`), exposed via `/api/v1/contract_gates/*` with `contract_gates.enabled = false` default-off guard.
