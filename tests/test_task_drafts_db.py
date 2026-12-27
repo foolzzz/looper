@@ -484,6 +484,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "eval_flywheel.capture", "eval_flywheel.list", "eval_flywheel.run_smoke",
         "no_progress.evaluate",
         "smart_routing.get", "smart_routing.preview", "smart_routing.update",
+        "smart_routing.circuits_list", "smart_routing.circuit_reset", "smart_routing.evaluate_circuits",
         # Live Digital Employee coordinator & duplex LiveWorkerPool: operator-only; coordinator tools are dynamically mounted.
         "live_workers.list", "live_workers.read", "live_workers.start",
         "live_workers.send", "live_workers.stop", "live_workers.set_review",
