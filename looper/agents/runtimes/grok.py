@@ -254,9 +254,14 @@ class GrokRuntime(RuntimeAdapter):
         if launch.system_prompt_mode is SystemPromptMode.REPLACE:
             agent = "---\nname: looper\ndescription: Looper agent\nprompt_mode: full\n---\n\n" + rules
             rules = ""
+        from .. import credential_broker
+
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
         pool_acct = getattr(launch, "pool_account", None)
         config = config_toml(launch, shell_home=_shell_home(local))
-        if pool_acct is not None:
+        if broker_route is not None:
+            home = write_home(local, config, rules, login=None, agent=agent)
+        elif pool_acct is not None:
             home = write_pool_home(local, config, rules, pool_account=pool_acct, agent=agent)
         else:
             home = write_home(local, config, rules, login=grok_login.login_file(), agent=agent)

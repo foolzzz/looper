@@ -182,6 +182,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "onboarding.apply_soul_draft",
     "onboarding.dismiss_soul_draft",
     "onboarding.dismiss_setup_card",
+    "credential_broker.revoke_lease",
+    "credential_broker.update_config",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

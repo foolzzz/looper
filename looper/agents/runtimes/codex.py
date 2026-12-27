@@ -902,6 +902,11 @@ def write_home(local: Path, config: str, agents: str, *, login: Path | None = No
     once; Codex keeps its own state there too. With ``login`` (the operator's login file), its ``auth.json`` is a
     link to it (``codex_login.link_login``). Pooled account logins under ``.local/accounts`` stage an isolated
     private copy under ``pool-runs/<account_id>/<stage_id>``. Writing a new one removes the idle ones."""
+    from .. import credential_broker
+
+    broker_route = credential_broker.current_broker_route()
+    if broker_route is not None and broker_route.runtime_type == home.runtime:
+        login = None
     if login is not None:
         pool_dir = _pooled_account_dir(local, login)
         if pool_dir is not None:

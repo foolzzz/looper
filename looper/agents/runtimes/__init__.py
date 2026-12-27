@@ -660,7 +660,22 @@ class RuntimeAdapter(ABC):
 
         @functools.wraps(own)
         def environment(self: RuntimeAdapter, launch: Launch) -> dict[str, str]:
-            return child_env.without_vault(own(self, launch))
+            env = child_env.without_vault(own(self, launch))
+            from .. import credential_broker
+
+            broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+            if broker_route is not None:
+                if self.type == "dsh":
+                    env.pop("NODE_OPTIONS", None)
+                elif self.type == "agy":
+                    env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+                return credential_broker.apply_broker_env(
+                    env,
+                    runtime_type=self.type,
+                    route=broker_route,
+                    protocol=broker_route.protocol,
+                )
+            return env
 
         environment.vault_free = True  # type: ignore[attr-defined]
         cls.environment = environment  # type: ignore[method-assign]
