@@ -18,6 +18,34 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-27
+
+### Fixed
+
+- **Zero-downtime hot upgrades with active steps (#2277)**: added migration `2900` (`step_result_receipts`) and a transactional `at-least-once persist, at-most-once apply` receipt protocol so terminal worker and reviewer results persist to PostgreSQL before releasing keeper directories, apply atomically with step state and initial progress activity, replay automatically on control-plane startup, and reconcile cleanly in `handoff.json` v2 upgrade accounting.
+- **Dead-path retirement for legacy memory writes**: retired automatic background writes into legacy `specialist_memories` and `manager_scratchpad_entries` in favor of the 4-tier `bot_memories` store while preserving all legacy tables and read-only convergence paths.
+
+### Added
+
+- **Host Credential Broker credential isolation (`Refs #2294`, Migration `2910`)**:
+  added a host-side Unix Domain Socket (`0600`) and loopback HTTP Credential
+  Broker (`looper/agents/credential_broker/`) that issues short-lived,
+  scope-bound `lcb_*` session leases keyed by `(run_id, session_key, provider_id)`,
+  injects real upstream API keys / OAuth access tokens on the host with
+  zero-buffering SSE streaming passthrough across Claude Code, Codex, DSH, Agy,
+  and Grok runtimes, supports host-side single-flight OAuth 401 refresh and 429
+  multi-account rotation, tightens OS sandbox and Keychain confinement when
+  enabled, and exposes operator-only `/api/v1/credential_broker/*` endpoints.
+  Defaults to `credential_broker.enabled = false` for zero behavior drift when
+  disabled.
+
+- **Remote Execution Hosts & `--on <host>` Dispatch (Migration `2920`)**:
+  - Added `execution_hosts`, `workspace_env_instance_leases`, and `workspace_env_reap_audit` tables via Migration `2920` (`remote_execution_hosts`), supporting `local`, `ssh_devbox`, `container_runner`, and `recipe` execution targets behind the default-off `remote_execution.enabled = false` guard.
+  - Added `looper/agents/remote_exec.py` with deterministic `--on <host>` target resolution, Fail-Closed enforcement requiring Track B's Host Credential Broker (`remote_requires_credential_broker`), and direct-exec SSH reverse tunnels (`-R`) ensuring zero plaintext provider keys are copied to remote hosts.
+  - Added `looper/agents/env_doctor.py` and `looper env doctor` for 6-point remote diagnostics (`ssh_connectivity`, `remote_toolchain`, `broker_tunnel_e2e`, `remote_disk_and_quota`, `hooks_and_sandbox_preflight`, `orphan_instance_audit`).
+  - Added remote `tar`-stream safe `copy_files` sync (enforcing 32-file / 10 MiB / `O_NOFOLLOW` / `check_no_secrets` guardrails), remote `setsid` hook execution with process-group cleanup, setup-failure auto-cleanup, and the background `EnvOrphanReaper` with exponential backoff retry and P1 incident escalation.
+  - Added operator-only `/api/v1/execution_hosts/{list,upsert,delete,doctor,reap_orphans}` endpoints, `looper env host/doctor/reap` CLI commands, `--on <host>` support in `loopercli create`, and the lazy-loaded `ExecutionHostsPanel` in Project Settings.
+
 ## [2.16.2] - 2026-12-27
 
 ### Added
