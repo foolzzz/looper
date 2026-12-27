@@ -121,6 +121,7 @@ OPERATIONS = (
         _object({"repo": _NON_EMPTY}, ["repo"], closed=True),
         _object({"policy": REPO_MERGE_POLICY_VIEW}, closed=True),
         risk="read",
+        operator_only=True,
         level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -203,6 +204,7 @@ OPERATIONS = (
         ),
         _object({"preapprovals": _array(MERGE_PREAPPROVAL_VIEW)}, closed=True),
         risk="read",
+        operator_only=True,
         level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -235,6 +237,7 @@ OPERATIONS = (
         ),
         _object({"package": CHANGE_PACKAGE_VIEW}, closed=True),
         risk="write",
+        operator_only=True,
         level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -265,6 +268,7 @@ OPERATIONS = (
             closed=True,
         ),
         risk="write",
+        operator_only=True,
         level=ActionLevel.INSIDE,
     ),
     Operation(
@@ -286,6 +290,7 @@ OPERATIONS = (
         ),
         _object({"decisions": _array(DECISION_LEDGER_VIEW)}, closed=True),
         risk="read",
+        operator_only=True,
         level=ActionLevel.INSIDE,
     ),
 )
