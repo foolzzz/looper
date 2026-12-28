@@ -303,14 +303,14 @@ def test_manager_persist_context_receipts_passes_session_key_and_preserves_instr
 
 
 def test_real_pg_manager_sessions_receipts_and_bot_memory_global_enable(tmp_path: Path, monkeypatch):
-    dsn = os.environ.get("LOOPER_TEST_DATABASE_URL")
-    if not dsn:
+    from tests.db_support import DSN, fresh_schema
+
+    if not DSN:
         pytest.skip("LOOPER_TEST_DATABASE_URL not set")
 
     async def _run() -> None:
-        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
-        monkeypatch.setattr(connection, "_pool", pool)
-        try:
+        async with fresh_schema(max_size=4) as pool:
+            monkeypatch.setattr(connection, "_pool", pool)
             async with pool.acquire() as conn:
                 await conn.execute(
                     """
@@ -398,7 +398,5 @@ def test_real_pg_manager_sessions_receipts_and_bot_memory_global_enable(tmp_path
             # Cleanup
             await db_system_settings.put_settings({"bot_memory.enabled": None}, pool=pool)
             await pool.execute("DELETE FROM manager_sessions WHERE manager_id = 'manager-w4-test'")
-        finally:
-            await pool.close()
 
     asyncio.run(_run())
