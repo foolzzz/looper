@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self'"
     />
     <title>Quick Ask Looper</title>
     <style>
@@ -471,6 +471,68 @@
         overflow: visible;
         text-overflow: unset;
         word-break: break-word;
+      }
+      .qa-visual-card {
+        margin-top: 6px;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        background: var(--input-bg);
+        overflow: hidden;
+      }
+      .qa-visual-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+        font-size: 11px;
+      }
+      .qa-visual-title-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .qa-visual-title {
+        font-weight: 600;
+        color: var(--fg);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .qa-visual-kind {
+        font-size: 9.5px;
+        padding: 1px 5px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+        flex-shrink: 0;
+      }
+      .qa-visual-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .qa-visual-btn {
+        height: 20px;
+        padding: 0 6px;
+        border-radius: 5px;
+        font-size: 10px;
+      }
+      .qa-visual-frame {
+        display: block;
+        width: 100%;
+        border: 0;
+        background: transparent;
+      }
+      .qa-visual-skeleton {
+        padding: 12px 10px;
+        font-size: 11px;
+        color: var(--muted);
       }
 
       /* Live Streaming Thinking & Tool Activity Strip */
@@ -2150,8 +2212,114 @@
         scheduleResize();
       }
 
+      const visualFrameRegistry = new Map();
+      const collapsedVisualIds = new Set();
+
+      window.addEventListener("message", (ev) => {
+        if (typeof api.parseSafeVisualResizeEvent !== "function") return;
+        for (const [token, iframe] of visualFrameRegistry.entries()) {
+          const nextHeight = api.parseSafeVisualResizeEvent(ev.data, token);
+          if (nextHeight !== null && iframe && iframe.isConnected) {
+            iframe.style.height = `${nextHeight}px`;
+            scheduleResize();
+            break;
+          }
+        }
+      });
+
+      function syncVisualFramesTheme(theme) {
+        const resolved = theme === "light" ? "light" : "dark";
+        for (const [token, iframe] of visualFrameRegistry.entries()) {
+          try {
+            iframe?.contentWindow?.postMessage(
+              { type: "looper-visual:theme", token, theme: resolved },
+              "*",
+            );
+          } catch {
+            // Ignore detached frames.
+          }
+        }
+      }
+
+      function renderInlineVisualCard(block) {
+        const card = document.createElement("div");
+        card.className = "qa-visual-card";
+
+        const head = document.createElement("div");
+        head.className = "qa-visual-head";
+
+        const titleWrap = document.createElement("span");
+        titleWrap.className = "qa-visual-title-wrap";
+        const titleEl = document.createElement("span");
+        titleEl.className = "qa-visual-title";
+        titleEl.textContent = block.title || tx("可视化卡片", "Inline Visual");
+        const kindEl = document.createElement("span");
+        kindEl.className = "qa-visual-kind";
+        kindEl.textContent = block.kind || "html";
+        titleWrap.appendChild(titleEl);
+        titleWrap.appendChild(kindEl);
+
+        const actions = document.createElement("span");
+        actions.className = "qa-visual-actions";
+
+        const isCollapsed = collapsedVisualIds.has(block.visualId);
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "qa-visual-btn";
+        toggleBtn.textContent = isCollapsed ? tx("展开", "Expand") : tx("折叠", "Collapse");
+        toggleBtn.addEventListener("click", () => {
+          if (collapsedVisualIds.has(block.visualId)) {
+            collapsedVisualIds.delete(block.visualId);
+          } else {
+            collapsedVisualIds.add(block.visualId);
+          }
+          renderRecentMessages(latestMessages);
+        });
+        actions.appendChild(toggleBtn);
+
+        const openMainBtn = document.createElement("button");
+        openMainBtn.type = "button";
+        openMainBtn.className = "qa-visual-btn";
+        openMainBtn.textContent = tx("主工作台打开", "Open in Workbench");
+        openMainBtn.addEventListener("click", () => {
+          void api.openMainRoute("#work");
+        });
+        actions.appendChild(openMainBtn);
+
+        head.appendChild(titleWrap);
+        head.appendChild(actions);
+        card.appendChild(head);
+
+        if (!isCollapsed) {
+          if (block.unclosed) {
+            const skel = document.createElement("div");
+            skel.className = "qa-visual-skeleton";
+            skel.textContent = tx("正在生成可视化内容…", "Rendering visual content…");
+            card.appendChild(skel);
+          } else if (typeof api.buildSafeShellVisualSrcDoc === "function") {
+            const token = `qav_${Math.random().toString(36).slice(2, 12)}`;
+            const currentTheme =
+              document.documentElement.dataset.theme === "light" ? "light" : "dark";
+            const iframe = document.createElement("iframe");
+            iframe.className = "qa-visual-frame";
+            iframe.setAttribute("sandbox", "allow-scripts");
+            iframe.setAttribute("referrerpolicy", "no-referrer");
+            iframe.title = block.title || "Inline Visual";
+            iframe.style.height = `${block.initialHeight || 220}px`;
+            iframe.srcdoc = api.buildSafeShellVisualSrcDoc(
+              { title: block.title, html: block.html },
+              { theme: currentTheme, token },
+            );
+            visualFrameRegistry.set(token, iframe);
+            card.appendChild(iframe);
+          }
+        }
+        return card;
+      }
+
       function renderRecentMessages(messages) {
         latestMessages = Array.isArray(messages) ? messages : [];
+        visualFrameRegistry.clear();
         recentBox.textContent = "";
         if (latestMessages.length === 0) {
           recentBox.classList.remove("visible");
@@ -2168,13 +2336,24 @@
           roleEl.className = "recent-role" + (isUser ? " user" : "");
           roleEl.textContent = isUser ? tx("你", "You") : tx("智能体", "Agent");
 
+          const rawContent = String(msg.content || "");
+          const extracted =
+            !isUser && typeof api.extractInlineVisualBlocks === "function"
+              ? api.extractInlineVisualBlocks(rawContent)
+              : { cleanText: rawContent, blocks: [] };
+
           const textEl = document.createElement("span");
           textEl.className = "recent-text";
-          textEl.textContent = String(msg.content || "").replace(/\s+/g, " ").trim();
+          textEl.textContent = extracted.cleanText.replace(/\s+/g, " ").trim()
+            || (extracted.blocks.length > 0 ? tx("已生成可视化卡片", "Generated inline visual") : "");
 
           row.appendChild(roleEl);
           row.appendChild(textEl);
           recentBox.appendChild(row);
+
+          for (const block of extracted.blocks) {
+            recentBox.appendChild(renderInlineVisualCard(block));
+          }
         }
         recentBox.classList.add("visible");
         recentBox.scrollTop = recentBox.scrollHeight;
@@ -3624,6 +3803,7 @@
         if (!s) return;
         if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
           document.documentElement.dataset.theme = s.resolvedTheme;
+          syncVisualFramesTheme(s.resolvedTheme);
         }
         if (s.activeServer) {
           activeServerRawName = s.activeServer.name || s.activeServer.url;

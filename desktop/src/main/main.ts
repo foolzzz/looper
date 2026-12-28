@@ -43,6 +43,11 @@ import {
   sendQuickAskMessage,
 } from "../core/local-auth";
 import { registerDesktopDoctorIpc } from "./ipc-desktop-doctor";
+import { resolveSystemSettingsUrl } from "../core/desktop-service-manager";
+import {
+  createIntelligenceHealthCache,
+  fetchIntelligenceHealthSummary,
+} from "../core/intelligence-health";
 import {
   type LocalServiceAction,
   resolveServeLogPath,
@@ -3278,6 +3283,15 @@ function setupApplicationMenu(): void {
         },
         { type: "separator" },
         {
+          label: tx("智能闭环观测", "Intelligence Loop"),
+          click: () => navigateMainWindowToHash("#dashboard"),
+        },
+        {
+          label: tx("Mode C 桌面体检", "Mode C Desktop Doctor"),
+          click: () => navigateMainWindowToHash("#settings/browser"),
+        },
+        { type: "separator" },
+        {
           label: "语言 / Language",
           submenu: buildLanguageSubmenu(),
         },
@@ -3702,7 +3716,52 @@ function registerIpcHandlers(): void {
   ipcMain.handle("looper-shell:open-main-route", (_event, hash?: string) => {
     navigateMainWindowToHash(hash);
   });
+  const intelligenceHealthCache = createIntelligenceHealthCache(15_000);
   ipcMain.handle("looper-shell:get-fleet-pulse", () => fleetPulseStore.getSnapshot());
+  ipcMain.handle("looper-shell:intelligence-health", async (event, forceRefresh?: boolean) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:intelligence-health");
+    }
+    const active = getActiveServer();
+    return intelligenceHealthCache.get(
+      active.id,
+      async () => {
+        const auth = await getActiveServerAuthParams();
+        return fetchIntelligenceHealthSummary(auth, {
+          days: 7,
+          timeoutMs: 3_500,
+          isLocalServer: active.kind === "local",
+          localDoctorFn: () => desktopServiceManager.doctor(),
+        });
+      },
+      Boolean(forceRefresh),
+    );
+  });
+  ipcMain.handle("looper-shell:open-system-settings", async (event, pane: unknown) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:open-system-settings");
+    }
+    const active = getActiveServer();
+    if (active.kind !== "local") {
+      return { ok: false, error: "Desktop service is only available on the Local Looper server" };
+    }
+    if (typeof pane !== "string") {
+      return { ok: false, error: "unsupported_settings_pane" };
+    }
+    const targetUrl = resolveSystemSettingsUrl(pane);
+    if (!targetUrl) {
+      return { ok: false, error: "unsupported_settings_pane" };
+    }
+    try {
+      await shell.openExternal(targetUrl);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
   ipcMain.handle(
     "looper-shell:open-workspace-hash",
     async (
