@@ -18,6 +18,21 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.17.2] - 2026-12-28
+
+### Added
+
+- **Browser verification evidence gate (Migration 2930)**: extended `looper/agents/browser/verifier.py` with declarative DOM/AX assertions (`text_present`, `text_absent`, `role_name_present`, `url_matches`, `element_count_gte`) and schema v1 `browser_verification_evidence`; wired server-side authoritative evidence backfill and path-scoped merge gate checks (`require_browser_verification`, `browser_verification_paths`, Console Error == 0, Network 5xx == 0, freshness window) into `ChangePackage` evaluation while keeping non-browser repositories 100% default-off compatible; added `browser.verify_get`, Worker acceptance evidence summary collection, and `--assert-text` / `--attach-package` options on `looper browser verify`.
+
+- **Shared Embedded Browser & Page Element Annotations UX**: completed the Desktop/Web end-to-end annotation loop with Electron `WebContentsView` Shadow DOM element/region picking, +24px cropped previews with password-input redaction, Web fallback Canvas picking, `PageAnnotationOverlay` composer, collapsible `PageAnnotationDrawer`, `browser.annotation_updated` SSE real-time sync, debounced Worker-completion auto-refresh (suppressed during human takeover or annotating), and domain-prefilled Chrome cookie import management.
+
+- **Mode C 7-point `desktop doctor` visual checklist and one-click macOS permission guide**: Added the read-only `/api/v1/browser/desktop_doctor` endpoint (switch-gated behind `browser.desktop`), Electron IPC bridges (`doctor`, `installAgent`, `restart`, and strictly allowlisted `openSystemSettings` for Accessibility and Screen Recording), and the bilingual `DesktopDoctorChecklist` component inside the Computer Use inspector with auto-recheck on window focus return and zero-noise collapse when all 7 checks pass.
+- **Repeatable read-only Mode C smoke suite (`looper desktop smoke`)**: Added `looper/agents/browser/desktop/smoke.py`, CLI `looper desktop smoke [--json] [--target-bundle ...]`, and `tests/test_desktop_mode_c_smoke.py` covering honest skipping when prerequisites are missing, target policy validation, zero foreground focus steals, browser hard-exclusion, background AX read-only observation, and `<200ms` emergency stop lease/capability revocation.
+
+### Fixed
+
+- **Embedded Browser Web Frame Rendering**: aligned `EmbeddedBrowserPane` frame decoding with the backend `browser.embedded_frame` `{ image_base64, media_type }` payload and wired missing Desktop preload IPC methods (`reloadTab`, `clearDomainCookies`, `startElementPicker`, `cancelElementPicker`).
+
 ## [2.17.1] - 2026-12-28
 
 ### Fixed
