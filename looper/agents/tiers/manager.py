@@ -472,7 +472,7 @@ PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
     "cross_manager_handoff", "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
-    "restricted_profile", "outbound_review", "llmrec_attach",
+    "restricted_profile", "outbound_review", "llmrec_attach", "credential_broker",
     "shell_sandbox", "system_prompt_file", "build_user_message", "session_budget",
     "claude_command", "tool_listing", "switch_session", "claude_stop", "resident_admission", "resume_brief", "recorder_start", "claude_start", "recorder_finish",
     "recorder_annotate", "publish_binding",
@@ -3020,10 +3020,13 @@ class ManagerAgent:
                             access=Access.PLATFORM_TOOLS if restricted else None)
             from .. import credential_broker
 
-            launch = await credential_broker.attach_broker_route(
-                launch,
-                run_id=f"{self.agent_id}:{self._session_now().key}",
-                session_key=self._session_now().key,
+            launch = await token.step(
+                "credential_broker",
+                credential_broker.attach_broker_route(
+                    launch,
+                    run_id=f"{self.agent_id}:{self._session_now().key}",
+                    session_key=self._session_now().key,
+                ),
             )
             if scope is not None and scope.mode not in launch.runtime.launch_modes:
                 from .. import chat_scope_metrics
