@@ -380,6 +380,19 @@ public protocol LooperClientProtocol: Sendable {
         limit: Int?
     ) async throws -> ContractGateDecisionsListResult
 
+    func fetchIntelligenceLoop(days: Int) async -> OptionalCapabilityResult<IntelligenceLoopSnapshot>
+    func fetchDesktopDoctor() async -> OptionalCapabilityResult<DesktopDoctorSnapshot>
+    func fetchEmbeddedBrowserTabs(taskId: String?) async -> OptionalCapabilityResult<[EmbeddedBrowserTabSummary]>
+    func fetchBrowserAnnotations(
+        taskId: String,
+        tabId: String?,
+        limit: Int
+    ) async -> OptionalCapabilityResult<[BrowserAnnotationSummary]>
+    func fetchLatestBrowserVerification(
+        taskId: String,
+        tabId: String?
+    ) async -> OptionalCapabilityResult<BrowserVerificationSummary?>
+
     func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -757,6 +770,33 @@ public extension LooperClientProtocol {
         limit: Int? = nil
     ) async throws -> AutomationsListResult {
         AutomationsListResult.unsupported()
+    }
+
+    func fetchIntelligenceLoop(days: Int = 7) async -> OptionalCapabilityResult<IntelligenceLoopSnapshot> {
+        .unsupported
+    }
+
+    func fetchDesktopDoctor() async -> OptionalCapabilityResult<DesktopDoctorSnapshot> {
+        .unsupported
+    }
+
+    func fetchEmbeddedBrowserTabs(taskId: String? = nil) async -> OptionalCapabilityResult<[EmbeddedBrowserTabSummary]> {
+        .unsupported
+    }
+
+    func fetchBrowserAnnotations(
+        taskId: String,
+        tabId: String? = nil,
+        limit: Int = 20
+    ) async -> OptionalCapabilityResult<[BrowserAnnotationSummary]> {
+        .unsupported
+    }
+
+    func fetchLatestBrowserVerification(
+        taskId: String,
+        tabId: String? = nil
+    ) async -> OptionalCapabilityResult<BrowserVerificationSummary?> {
+        .unsupported
     }
 
     func listContractGateDecisions(
@@ -2290,6 +2330,155 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             return statusCode == 404 || code == "not_found" || code == "unknown_operation"
         default:
             return false
+        }
+    }
+
+    private static func isNotFoundOrUnsupportedError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .forbidden:
+            return true
+        case .httpError(let statusCode, _):
+            return statusCode == 404 || statusCode == 501 || statusCode == 403
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404
+                || statusCode == 501
+                || statusCode == 403
+                || code == "not_found"
+                || code == "unknown_operation"
+                || code == "unsupported"
+                || code == "forbidden"
+        default:
+            return false
+        }
+    }
+
+    // MARK: - N4 Client Parity (Intelligence Loop, Mode C Doctor & Browser Summaries)
+
+    public func fetchIntelligenceLoop(days: Int = 7) async -> OptionalCapabilityResult<IntelligenceLoopSnapshot> {
+        struct Payload: Encodable {
+            let days: Int
+        }
+        let clampedDays = min(max(days, 1), 90)
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/metrics/intelligence_loop",
+                body: Payload(days: clampedDays)
+            )
+            let snapshot = try await execute(request, expecting: IntelligenceLoopSnapshot.self)
+            return .available(snapshot)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func fetchDesktopDoctor() async -> OptionalCapabilityResult<DesktopDoctorSnapshot> {
+        struct EmptyPayload: Encodable {}
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/desktop_doctor",
+                body: EmptyPayload()
+            )
+            let snapshot = try await execute(request, expecting: DesktopDoctorSnapshot.self)
+            return .available(snapshot)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func fetchEmbeddedBrowserTabs(
+        taskId: String? = nil
+    ) async -> OptionalCapabilityResult<[EmbeddedBrowserTabSummary]> {
+        struct Payload: Encodable {
+            let limit: Int
+        }
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/embedded_tabs_list",
+                body: Payload(limit: 100)
+            )
+            let envelope = try await execute(request, expecting: EmbeddedBrowserTabsListEnvelope.self)
+            let cleanedTaskId = taskId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if cleanedTaskId.isEmpty {
+                return .available(envelope.tabs)
+            }
+            let filtered = envelope.tabs.filter { $0.taskId == cleanedTaskId }
+            return .available(filtered)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func fetchBrowserAnnotations(
+        taskId: String,
+        tabId: String? = nil,
+        limit: Int = 20
+    ) async -> OptionalCapabilityResult<[BrowserAnnotationSummary]> {
+        struct Payload: Encodable {
+            let tab_id: String?
+            let limit: Int
+        }
+        let cleanedTabId = tabId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = min(max(limit, 1), 200)
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/annotation_list",
+                body: Payload(
+                    tab_id: (cleanedTabId?.isEmpty == false) ? cleanedTabId : nil,
+                    limit: clampedLimit
+                )
+            )
+            let envelope = try await execute(request, expecting: BrowserAnnotationsListEnvelope.self)
+            return .available(envelope.annotations)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func fetchLatestBrowserVerification(
+        taskId: String,
+        tabId: String? = nil
+    ) async -> OptionalCapabilityResult<BrowserVerificationSummary?> {
+        struct Payload: Encodable {
+            let tab_id: String?
+            let limit: Int
+        }
+        let cleanedTabId = tabId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTaskId = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/verify_list",
+                body: Payload(
+                    tab_id: (cleanedTabId?.isEmpty == false) ? cleanedTabId : nil,
+                    limit: 20
+                )
+            )
+            let envelope = try await execute(request, expecting: BrowserVerificationListEnvelope.self)
+            let latest: BrowserVerificationSummary?
+            if let cleanedTabId, !cleanedTabId.isEmpty {
+                latest = envelope.runs.first
+            } else if !cleanedTaskId.isEmpty {
+                latest = envelope.runs.first(where: { $0.taskId == cleanedTaskId })
+            } else {
+                latest = envelope.runs.first
+            }
+            return .available(latest)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
         }
     }
 

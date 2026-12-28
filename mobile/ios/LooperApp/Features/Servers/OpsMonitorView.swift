@@ -53,6 +53,12 @@ struct OpsMonitorView: View {
                 .listRowBackground(Color.clear)
             }
 
+            // MARK: Intelligence Loop
+            intelligenceLoopSection
+
+            // MARK: Mode C Desktop Doctor
+            desktopDoctorSection
+
             // MARK: Provider Pool
             Section("Provider Pool · Quota & Failover") {
                 if store.providerPoolAccounts.isEmpty {
@@ -98,7 +104,11 @@ struct OpsMonitorView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     LooperHaptics.impactLight()
-                    Task { await store.refreshOpsMonitor() }
+                    Task {
+                        async let ops: Void = store.refreshOpsMonitor()
+                        async let intel: Void = store.refreshOpsIntelligenceAndDoctor()
+                        _ = await (ops, intel)
+                    }
                 } label: {
                     if store.isLoadingOpsMonitor {
                         ProgressView().controlSize(.small)
@@ -111,10 +121,161 @@ struct OpsMonitorView: View {
             }
         }
         .task {
-            await store.refreshOpsMonitor()
+            async let ops: Void = store.refreshOpsMonitor()
+            async let intel: Void = store.refreshOpsIntelligenceAndDoctor()
+            _ = await (ops, intel)
         }
         .refreshable {
-            await store.refreshOpsMonitor()
+            async let ops: Void = store.refreshOpsMonitor()
+            async let intel: Void = store.refreshOpsIntelligenceAndDoctor()
+            _ = await (ops, intel)
+        }
+    }
+
+    @ViewBuilder
+    private var intelligenceLoopSection: some View {
+        Section(store.tx("智能闭环 · Intelligence Loop", "Intelligence Loop")) {
+            switch store.intelligenceLoopState {
+            case .available(let il):
+                let firstPassText = il.taskQuality.firstPassRate.map { String(format: "%.1f%%", $0 * 100) } ?? "—"
+                let costText = il.taskQuality.costPerCompletedTaskUsd.map { String(format: "$%.2f", $0) } ?? "—"
+                let costSubtitle = il.taskQuality.unpricedRunsTotal > 0
+                    ? store.tx("\(il.taskQuality.unpricedRunsTotal) 未计价", "\(il.taskQuality.unpricedRunsTotal) unpriced")
+                    : il.taskQuality.costStatus
+                let memText = il.botMemory.hitRate.map { String(format: "%.1f%%", $0 * 100) } ?? "—"
+                let openCircuits = il.smartRoutingHealth.activeOpenCircuits
+
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        OpsMetricCard(
+                            title: store.tx("一次通过率", "First-Pass"),
+                            value: firstPassText,
+                            subtitle: store.tx("近 \(il.days) 天", "Last \(il.days)d"),
+                            tint: LooperTheme.info
+                        )
+                        OpsMetricCard(
+                            title: store.tx("单任务花费", "Cost / Task"),
+                            value: costText,
+                            subtitle: costSubtitle,
+                            tint: il.taskQuality.unpricedRunsTotal > 0 ? LooperTheme.warning : LooperTheme.success
+                        )
+                    }
+                    HStack(spacing: 10) {
+                        OpsMetricCard(
+                            title: store.tx("熔断器", "Circuits"),
+                            value: "\(openCircuits)",
+                            subtitle: openCircuits > 0 ? store.tx("熔断开启", "Open") : store.tx("正常", "Healthy"),
+                            tint: openCircuits > 0 ? LooperTheme.warning : LooperTheme.success
+                        )
+                        OpsMetricCard(
+                            title: store.tx("Bot 记忆命中", "Bot Memory"),
+                            value: memText,
+                            subtitle: store.tx("护栏 \(il.botMemory.guardrailBlockedTotal)", "Guardrails \(il.botMemory.guardrailBlockedTotal)"),
+                            tint: LooperTheme.accent
+                        )
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                .listRowBackground(Color.clear)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(store.tx("智能闭环观测指标", "Intelligence loop metrics"))
+            case .unsupported:
+                Text(store.tx("当前服务端未启用智能闭环统计（需 Looper v2.17+）。", "Intelligence loop metrics unavailable on this server (requires Looper v2.17+)."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .failed(let message):
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .none:
+                if store.isLoadingOpsMonitor {
+                    Text(store.tx("正在加载智能闭环统计…", "Loading intelligence loop metrics..."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var desktopDoctorSection: some View {
+        Section(store.tx("Mode C 桌面体检", "Mode C Desktop Doctor")) {
+            switch store.desktopDoctorState {
+            case .available(let doctor):
+                DisclosureGroup {
+                    ForEach(doctor.checks) { check in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: check.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(check.ok ? LooperTheme.success : LooperTheme.warning)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(doctorCheckTitle(check.id))
+                                    .font(.caption.weight(.semibold))
+                                if !check.detail.isEmpty {
+                                    Text(check.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if !check.ok, let remediation = check.remediation, !remediation.isEmpty {
+                                    Text(remediation)
+                                        .font(.caption2)
+                                        .foregroundStyle(LooperTheme.warning)
+                                }
+                            }
+                            Spacer()
+                            StatusPill(
+                                check.ok ? store.tx("正常", "OK") : store.tx("需处理", "Fix"),
+                                color: check.ok ? LooperTheme.success : LooperTheme.warning
+                            )
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(store.tx("7 点本地桌面诊断", "7-Point Desktop Diagnostics"))
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        StatusPill(
+                            "\(doctor.passedCount)/\(doctor.totalCount)",
+                            color: doctor.ok ? LooperTheme.success : LooperTheme.warning
+                        )
+                    }
+                    .accessibilityLabel(
+                        store.tx(
+                            "Mode C 桌面体检：\(doctor.passedCount) / \(doctor.totalCount) 通过",
+                            "Mode C Desktop Doctor: \(doctor.passedCount) of \(doctor.totalCount) passed"
+                        )
+                    )
+                }
+            case .unsupported:
+                Text(store.tx("仅 macOS 本地宿主启用 Mode C 桌面服务时可用。", "Available only when Mode C desktop service is enabled on a macOS host."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .failed(let message):
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            case .none:
+                if store.isLoadingOpsMonitor {
+                    Text(store.tx("正在检查 Mode C 桌面体检…", "Checking Mode C desktop doctor..."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func doctorCheckTitle(_ id: String) -> String {
+        switch id {
+        case "launchagent": return store.tx("LaunchAgent 驻留", "LaunchAgent")
+        case "socket_ipc": return store.tx("IPC 通信通道", "IPC Socket")
+        case "accessibility": return store.tx("辅助功能权限", "Accessibility")
+        case "screen_recording": return store.tx("屏幕录制权限", "Screen Recording")
+        case "code_sign": return store.tx("代码签名", "Code Signing")
+        case "lease_state": return store.tx("独占租约状态", "Lease State")
+        case "daemon_process": return store.tx("守护进程", "Daemon Process")
+        default: return id
         }
     }
 }
