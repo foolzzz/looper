@@ -117,13 +117,8 @@ import {
 } from "../core/worktree-opener";
 import { DesktopTerminalManager } from "../core/terminal-manager";
 import { DesktopServiceManager } from "../core/desktop-service-manager";
-import {
-  EmbeddedBrowserManager,
-  type EmbeddedBrowserCookieRecord,
-  type EmbeddedBrowserOpenRequest,
-  type EmbeddedBrowserSyncBoundsRequest,
-  normalizeAllowedDomain,
-} from "../core/embedded-browser-manager";
+import { EmbeddedBrowserManager } from "../core/embedded-browser-manager";
+import { registerEmbeddedBrowserIpc } from "./ipc-embedded-browser";
 import { checkForUpdates, isTrustedReleaseUrl } from "../core/update-checker";
 import {
   type DesktopLocale,
@@ -5308,105 +5303,14 @@ function registerIpcHandlers(): void {
     return embeddedBrowserManager;
   };
 
-  ipcMain.handle("looper-desktop:browser-list-tabs", (event, worktreeKey?: string) => {
-    if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-      return [];
-    }
-    if (!embeddedBrowserManager) return [];
-    return embeddedBrowserManager.listTabs(typeof worktreeKey === "string" ? worktreeKey : undefined);
+  registerEmbeddedBrowserIpc({
+    ipcMain,
+    isAuthorizedWorkspaceSender,
+    isLocalServer: () => getActiveServer().kind === "local",
+    getManager: () => embeddedBrowserManager,
+    ensureManager: ensureEmbeddedBrowserManager,
+    resolveRuntimeRoot,
   });
-
-  ipcMain.handle(
-    "looper-desktop:browser-open-tab",
-    async (event, req: EmbeddedBrowserOpenRequest) => {
-      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-        return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
-      }
-      return ensureEmbeddedBrowserManager().openTab(req);
-    },
-  );
-
-  ipcMain.handle("looper-desktop:browser-close-tab", (event, tabId: string) => {
-    if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-      return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
-    }
-    if (!embeddedBrowserManager) return { ok: false, error: "No active embedded browser tabs" };
-    return embeddedBrowserManager.closeTab(tabId);
-  });
-
-  ipcMain.handle(
-    "looper-desktop:browser-navigate",
-    async (event, tabId: string, url: string) => {
-      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-        return { ok: false, error: "Embedded browser is only available on the Local Looper server" };
-      }
-      if (!embeddedBrowserManager) return { ok: false, error: "No active embedded browser tabs" };
-      return embeddedBrowserManager.navigate(tabId, url);
-    },
-  );
-
-  ipcMain.handle(
-    "looper-desktop:browser-sync-bounds",
-    (event, req: EmbeddedBrowserSyncBoundsRequest) => {
-      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-        return { ok: false };
-      }
-      if (!embeddedBrowserManager) return { ok: false };
-      return embeddedBrowserManager.syncBounds(req);
-    },
-  );
-
-  ipcMain.handle(
-    "looper-desktop:browser-set-human-control",
-    (event, tabId: string, active: boolean) => {
-      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-        return { ok: false };
-      }
-      if (!embeddedBrowserManager) return { ok: false };
-      return embeddedBrowserManager.setHumanControl(tabId, Boolean(active));
-    },
-  );
-
-  ipcMain.handle(
-    "looper-desktop:browser-import-chrome-cookies",
-    async (
-      event,
-      req: { profileId: string; allowedDomains: string[]; chromeProfile?: string },
-    ) => {
-      if (!isAuthorizedWorkspaceSender(event.sender) || getActiveServer().kind !== "local") {
-        return { ok: false, error: "Chrome cookie import is only available on the Local Looper server" };
-      }
-      try {
-        const normalizedDomains = (Array.isArray(req?.allowedDomains) ? req.allowedDomains : []).map((d) =>
-          normalizeAllowedDomain(String(d)),
-        );
-        if (normalizedDomains.length === 0) {
-          return { ok: false, error: "allowedDomains must contain at least one explicit domain" };
-        }
-        const runtimeRoot = resolveRuntimeRoot();
-        const cookiesDir = path.join(runtimeRoot, "browser", "cookies");
-        const collected: EmbeddedBrowserCookieRecord[] = [];
-        for (const domain of normalizedDomains) {
-          const cookieFile = path.join(cookiesDir, `${domain}.json`);
-          if (!fs.existsSync(cookieFile)) continue;
-          const raw = JSON.parse(fs.readFileSync(cookieFile, "utf-8")) as {
-            cookies?: EmbeddedBrowserCookieRecord[];
-          };
-          if (Array.isArray(raw.cookies)) {
-            collected.push(...raw.cookies);
-          }
-        }
-        const injected = await ensureEmbeddedBrowserManager().injectDomainCookies(
-          req.profileId || "default",
-          normalizedDomains,
-          collected,
-        );
-        return { ok: injected.ok, domains: injected.domains };
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    },
-  );
 }
 
 function extractPairingUriFromArgv(argv: string[]): string | null {

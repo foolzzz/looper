@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _INT, _NULL_STR, _OBJ, _STR, _array, _object
 from ..browser import annotations as browser_annotations
 from ..ops import ErrorCode, OpError, optional_capabilities
+
+logger = logging.getLogger(__name__)
 
 ENABLED_BY = optional_capabilities.browser_annotations_v1_enabled
 
@@ -211,6 +214,29 @@ OPERATIONS = (
 )
 
 
+def _publish_annotation_updated(
+    server: Any,
+    payload: dict[str, Any],
+    *,
+    task_id: str | None = None,
+) -> None:
+    """Broadcast a ``browser.annotation_updated`` SSE topic event if a broadcaster is attached."""
+    if server is None:
+        return
+    broadcaster = getattr(server, "_broadcaster", None) or getattr(server, "broadcaster", None)
+    publish_topic = getattr(broadcaster, "publish_topic", None) if broadcaster is not None else None
+    if not callable(publish_topic):
+        return
+    try:
+        publish_topic(
+            "browser.annotation_updated",
+            payload,
+            task_id=(str(task_id).strip() if task_id and str(task_id).strip() else "*"),
+        )
+    except Exception:
+        logger.warning("failed to publish browser.annotation_updated event", exc_info=True)
+
+
 async def run(server: Any, operation: Operation, arguments: dict[str, Any], principal: Any, headers: Any) -> dict[str, Any]:
     del principal, headers
     op_id = operation.operation_id
@@ -241,6 +267,19 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             severity=str(arguments.get("severity") or "ux"),
             runtime_root=runtime_root,
         )
+        _publish_annotation_updated(
+            server,
+            {
+                "action": "created",
+                "worktree_key": str(ann.get("worktree_key") or ""),
+                "tab_id": str(ann.get("tab_id") or ""),
+                "annotation_ids": [str(ann["annotation_id"])],
+                "status": str(ann.get("status") or "open"),
+                "delivery_channel": "none",
+                "target_dispatch_id": None,
+                "consumed_at": None,
+            },
+        )
         return {"annotation": ann}
 
     if op_id == "browser.annotation_list":
@@ -260,10 +299,23 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             severity=arguments.get("severity"),
             status=arguments.get("status"),
         )
+        _publish_annotation_updated(
+            server,
+            {
+                "action": "updated",
+                "worktree_key": str(ann.get("worktree_key") or ""),
+                "tab_id": str(ann.get("tab_id") or ""),
+                "annotation_ids": [str(ann["annotation_id"])],
+                "status": str(ann.get("status") or "open"),
+                "delivery_channel": "none",
+                "target_dispatch_id": ann.get("consumed_by_dispatch"),
+                "consumed_at": ann.get("consumed_at"),
+            },
+        )
         return {"annotation": ann}
 
     if op_id == "browser.annotation_inject":
-        return await browser_annotations.inject_annotations(
+        result = await browser_annotations.inject_annotations(
             annotation_ids=arguments.get("annotation_ids"),
             tab_id=arguments.get("tab_id"),
             worktree_key=arguments.get("worktree_key"),
@@ -273,5 +325,21 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             delivery=str(arguments.get("delivery") or "steer"),
             live_workers=live_workers,
         )
+        if int(result.get("injected_count") or 0) > 0:
+            _publish_annotation_updated(
+                server,
+                {
+                    "action": "injected",
+                    "worktree_key": str(arguments.get("worktree_key") or ""),
+                    "tab_id": str(arguments.get("tab_id") or ""),
+                    "annotation_ids": list(result.get("annotation_ids") or ()),
+                    "status": "consumed",
+                    "delivery_channel": str(result.get("delivery_channel") or "none"),
+                    "target_dispatch_id": result.get("target_dispatch_id"),
+                    "consumed_at": result.get("consumed_at"),
+                },
+                task_id=result.get("target_task_id") or arguments.get("task_id"),
+            )
+        return result
 
     raise OpError(ErrorCode.INVALID, f"unknown browser annotation operation {op_id!r}")

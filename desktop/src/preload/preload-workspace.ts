@@ -100,6 +100,18 @@ export type EmbeddedBrowserTabEvent =
   | { type: "crashed"; tabId: string; reason: string }
   | { type: "cookies-updated"; profileId: string; domains: string[] };
 
+export interface PickedPageElement {
+  selectionMode: "element" | "region";
+  cssSelector: string;
+  axRole: string;
+  axName: string;
+  elementTextExcerpt: string;
+  viewportRect: { x: number; y: number; width: number; height: number };
+  pageUrl: string;
+  pageTitle: string;
+  cropDataUrl?: string;
+}
+
 export interface EmbeddedBrowserBridge {
   listTabs(worktreeKey?: string): Promise<EmbeddedBrowserTabSummary[]>;
   openTab(req: {
@@ -110,6 +122,7 @@ export interface EmbeddedBrowserBridge {
   }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }>;
   closeTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
   navigate(tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
+  reloadTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
   syncBounds(req: {
     tabId: string;
     bounds: { x: number; y: number; width: number; height: number };
@@ -125,6 +138,15 @@ export interface EmbeddedBrowserBridge {
     domains?: Array<{ domain: string; count: number; cookieNames: string[] }>;
     error?: string;
   }>;
+  clearDomainCookies(
+    profileId: string,
+    domain: string,
+  ): Promise<{ ok: boolean; removedCount?: number; error?: string }>;
+  startElementPicker(
+    tabId: string,
+    mode: "element" | "region",
+  ): Promise<{ ok: boolean; picked?: PickedPageElement; error?: string }>;
+  cancelElementPicker(tabId: string): Promise<{ ok: boolean }>;
   onTabEvent(cb: (ev: EmbeddedBrowserTabEvent) => void): () => void;
 }
 
@@ -207,6 +229,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       ipcRenderer.invoke("looper-desktop:browser-close-tab", tabId),
     navigate: (tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }> =>
       ipcRenderer.invoke("looper-desktop:browser-navigate", tabId, url),
+    reloadTab: (tabId: string): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-reload-tab", tabId),
     syncBounds: (req: {
       tabId: string;
       bounds: { x: number; y: number; width: number; height: number };
@@ -224,6 +248,18 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       domains?: Array<{ domain: string; count: number; cookieNames: string[] }>;
       error?: string;
     }> => ipcRenderer.invoke("looper-desktop:browser-import-chrome-cookies", req),
+    clearDomainCookies: (
+      profileId: string,
+      domain: string,
+    ): Promise<{ ok: boolean; removedCount?: number; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-clear-domain-cookies", profileId, domain),
+    startElementPicker: (
+      tabId: string,
+      mode: "element" | "region",
+    ): Promise<{ ok: boolean; picked?: PickedPageElement; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:browser-start-element-picker", tabId, mode),
+    cancelElementPicker: (tabId: string): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke("looper-desktop:browser-cancel-element-picker", tabId),
     onTabEvent: (cb: (ev: EmbeddedBrowserTabEvent) => void): (() => void) => {
       const listener = (_ev: unknown, payload: EmbeddedBrowserTabEvent) => cb(payload);
       ipcRenderer.on("looper-desktop:browser-tab-event", listener);

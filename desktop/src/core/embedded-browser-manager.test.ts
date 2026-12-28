@@ -7,6 +7,7 @@ import {
   type ManagedHostWindow,
   type ManagedPartitionSession,
   type ManagedWebContentsView,
+  expandCropRect,
   normalizeAllowedDomain,
   partitionNameForProfile,
   sanitizeProfileId,
@@ -21,6 +22,9 @@ interface FakeViewRecord {
   loadedUrls: string[];
   reloads: number;
   closed: boolean;
+  executedScripts: string[];
+  capturedRects: Array<EmbeddedBrowserBounds | undefined>;
+  nextPickerResult?: unknown;
   windowOpenHandler?: (details: { url: string }) => { action: "allow" | "deny" };
   listeners: Map<string, Array<(...args: unknown[]) => void>>;
   emit(event: string, ...args: unknown[]): void;
@@ -108,6 +112,8 @@ function createHarness(options?: { allowedHosts?: string[]; chromeHeightOffset?:
         loadedUrls: [],
         reloads: 0,
         closed: false,
+        executedScripts: [],
+        capturedRects: [],
         listeners,
         emit: (event, ...args) => {
           for (const fn of listeners.get(event) ?? []) fn(...args);
@@ -135,6 +141,17 @@ function createHarness(options?: { allowedHosts?: string[]; chromeHeightOffset?:
               const list = listeners.get(event) ?? [];
               list.push(listener);
               listeners.set(event, list);
+            },
+            executeJavaScript: async <T = unknown>(code: string) => {
+              rec.executedScripts.push(code);
+              if (code.includes("new Promise") && code.includes("__looper_element_picker_host__")) {
+                return rec.nextPickerResult as T;
+              }
+              return true as T;
+            },
+            capturePage: async (rect) => {
+              rec.capturedRects.push(rect);
+              return { toDataURL: () => "data:image/png;base64,iVBORw0KGgo=" };
             },
           },
         },
@@ -289,5 +306,64 @@ describe("EmbeddedBrowserManager", () => {
     expect(() => sanitizeProfileId("../bad")).toThrow();
     expect(() => normalizeAllowedDomain("*.example.test")).toThrow();
     expect(() => normalizeAllowedDomain("*")).toThrow();
+  });
+
+  it("picks page elements, expands crop rect by 24px within viewport, masks password inputs, and supports cancel", async () => {
+    expect(
+      expandCropRect({ x: 10, y: 12, width: 100, height: 40 }, 1280, 800, 24),
+    ).toEqual({ x: 0, y: 0, width: 134, height: 76 });
+    expect(
+      expandCropRect({ x: 1200, y: 760, width: 70, height: 35 }, 1280, 800, 24),
+    ).toEqual({ x: 1176, y: 736, width: 104, height: 64 });
+
+    const { manager, views } = createHarness();
+    const res = await manager.openTab({
+      worktreeKey: "wt-pick",
+      url: "http://localhost:3000/login",
+    });
+    const tabId = res.tab!.tabId;
+
+    views[0].nextPickerResult = {
+      selectionMode: "element",
+      cssSelector: '[data-testid="submit-btn"]',
+      axRole: "button",
+      axName: "Sign in",
+      elementTextExcerpt: "Sign in",
+      viewportRect: { x: 100, y: 200, width: 120, height: 36 },
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      pageUrl: "http://localhost:3000/login",
+      pageTitle: "Login",
+      passwordRects: [{ x: 100, y: 185, width: 120, height: 24 }],
+    };
+
+    const picked = await manager.startElementPicker(tabId, "element");
+    expect(picked.ok).toBe(true);
+    expect(picked.picked?.cssSelector).toBe('[data-testid="submit-btn"]');
+    expect(picked.picked?.axRole).toBe("button");
+    expect(picked.picked?.axName).toBe("Sign in");
+    expect(picked.picked?.cropDataUrl).toBe("data:image/png;base64,iVBORw0KGgo=");
+    // Capture rect should be expanded by 24px around (100, 200, 120, 36).
+    expect(views[0].capturedRects[0]).toEqual({ x: 76, y: 176, width: 168, height: 84 });
+    // Password mask overlay was injected before capture and removed afterward.
+    expect(views[0].executedScripts.some((s) => s.includes("__looper_pwd_mask_host__") && s.includes("background:#000"))).toBe(true);
+    expect(views[0].executedScripts[views[0].executedScripts.length - 1]).toContain("__looper_pwd_mask_host__");
+    expect(views[0].executedScripts[views[0].executedScripts.length - 1]).toContain("old.remove()");
+
+    // Cancellation path (Esc / user cancel).
+    views[0].nextPickerResult = null;
+    const cancelled = await manager.startElementPicker(tabId, "region");
+    expect(cancelled).toEqual({ ok: false, error: "cancelled" });
+
+    // Explicit cancelElementPicker IPC.
+    const cancelRes = await manager.cancelElementPicker(tabId);
+    expect(cancelRes).toEqual({ ok: true });
+    expect(views[0].executedScripts[views[0].executedScripts.length - 1]).toContain("__looperCancelElementPicker");
+
+    // Unknown tab returns error.
+    expect(await manager.startElementPicker("ebt_unknown", "element")).toEqual({
+      ok: false,
+      error: "Unknown tab: ebt_unknown",
+    });
   });
 });
