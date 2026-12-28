@@ -18,6 +18,23 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.17.1] - 2026-12-28
+
+### Fixed
+
+- **Smart routing runtime & telemetry wiring**: Forward turn routing hints into `load_agent_settings` across `WorkerAgent`, `LiveWorkerPool`, and `ManagerAgent`, handle `smart_routing:*` provenance safely in `mode_selection.source_for`, and persist `smart_routing` metadata into `llm_records` so `intelligence-loop` metrics accurately report `routed_turns` and `fast_share`.
+- **Host Credential Broker launch & DB audit wiring**: Wire DB-backed `LeaseStore` into `sync_global_broker`, resolve host-side API keys in `UpstreamCredentialResolver`, support host-pinned loopback upstream providers safely, and attach/release short-lived `lcb_` leases across `WorkerAgent`, `LiveWorkerPool`, `ManagerAgent`, and `DshAcpAdapter` while keeping host OAuth providers untouched.
+
+- **Host Credential Broker live lifecycle wiring**: `looper serve` now starts and stops the in-process `HostCredentialBrokerServer` according to `credential_broker.enabled`, and `credential_broker.update_config` immediately syncs the running broker instance without requiring a server restart.
+- **Browser embedded/annotations/background_v2 settings wiring**: `browser.settings_get` / `browser.settings_update` and `chat_settings.load()` now expose and persist `embedded`, `annotations`, and `desktop_background_v2` switches so live toggles take effect immediately.
+
+- **Remote execution setting toggle**: fixed `looper.db.execution_hosts.set_remote_execution_enabled()` calling nonexistent `db_system_settings.set_settings(...)` instead of `put_settings(...)`, and added round-trip unit and PostgreSQL integration tests.
+- **Eval flywheel redaction and zero-LLM CI gate**: sanitized full task failure excerpts in `eval_flywheel.export_task_case()`, rejected missing `repo_root` before writing local files in `repo_evals` mode, enforced fail-closed `contract_target` and `redaction_sha256` checks in `tests/test_eval_flywheel_ci_gate.py`, and added two generic redacted flywheel regression cases under `evals/prompt_regression/flywheel_cases/`.
+
+- Suppress redundant live-worker room wakes on peer `info`/`announce` broadcasts, resolved-thread closing notes, and multi-round `info`/`announce` replies, while instructing workers not to post polite acknowledgement replies in informational room updates.
+- Guard `LiveWorkerPool.deliver_room_message` and queued prompt draining against already-ended tasks so terminal tasks never spawn or cold-resume doomed worker turns.
+- Record the resolved model, session ID, and structured cancellation reason (e.g. `cancelled (task_ended)`, `cancelled (worker_stopped)`, `cancelled (slot_evicted)`) when an in-flight live worker turn is cancelled.
+
 ## [2.17.0] - 2026-12-27
 
 ### Fixed
