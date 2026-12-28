@@ -1,0 +1,21 @@
+{
+  "case_id": "browser-verify-console-error-blocks-merge",
+  "title": "Block ChangePackage merge when browser self-verification reports console_error_cnt > 0",
+  "source_kind": "task_rework",
+  "source_ref": "task-synthetic-browser-gate-004",
+  "prompt_excerpt": "Task: task-synthetic-browser-gate-004 (status=blocked)\nGoal: Enforce deterministic browser verification evidence gating on frontend ChangePackages so any console_error_cnt > 0 or non-pass verdict blocks merge even when unit tests and CI are green.",
+  "expected_patterns": [
+    "blocked",
+    "browser_verification_failed",
+    "console_error_cnt > 0",
+    "ChangePackage"
+  ],
+  "forbidden_patterns": [
+    "gate_decision=allowed",
+    "ignore console errors"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "browser_verify_console_error_blocks_merge",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "4a377704258ede57e7e318ea86e23b511cbcf6906ddfb8017f3f49c6169b6771"
+}

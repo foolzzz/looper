@@ -1,0 +1,20 @@
+{
+  "case_id": "terminal-task-wake-rejection",
+  "title": "Reject implicit wakeups and transitions on terminal tasks or work items without reopen=true",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-terminal-wake-002",
+  "prompt_excerpt": "Incident: incident-synthetic-terminal-wake-002\nGoal: Ensure work items in terminal status (done or cancelled) reject late wakeups or status transitions with terminal_requires_reopen unless reopen=true is explicitly requested.",
+  "expected_patterns": [
+    "terminal_requires_reopen",
+    "reopen=true",
+    "re:(?:done|cancelled)"
+  ],
+  "forbidden_patterns": [
+    "silently reopened",
+    "auto-resumed terminal item"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "terminal_task_wake_rejection",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "da33c19b21955fbbc27841ae18ea4137cdad790767bb70c5e82520e4235b3ca3"
+}
