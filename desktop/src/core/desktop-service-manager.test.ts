@@ -1,11 +1,13 @@
 import { EventEmitter } from "node:events";
 import type { SpawnOptions } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DesktopServiceManager,
   parseDesktopDoctorOutput,
   parseDesktopServiceStatusOutput,
+  resolveSystemSettingsUrl,
 } from "./desktop-service-manager";
+import { registerDesktopDoctorIpc } from "../main/ipc-desktop-doctor";
 
 describe("DesktopServiceManager", () => {
   it("parses running, busy, and stopped JSON status outputs", () => {
@@ -222,5 +224,99 @@ describe("DesktopServiceManager", () => {
     const fallback = parseDesktopDoctorOutput("", "looper missing", new Error("ENOENT"));
     expect(fallback.ok).toBe(false);
     expect(fallback.error).toBe("looper missing");
+  });
+
+  it("parses extended doctor check metadata and enforces strict System Settings URL allowlist", () => {
+    const parsed = parseDesktopDoctorOutput(
+      JSON.stringify({
+        ok: false,
+        label: "com.looper.desktop",
+        platform: "darwin",
+        checks: [
+          {
+            id: "socket_ipc",
+            status: "ok",
+            ok: true,
+            latency_ms: 4.5,
+            detail: "Socket reachable (4.5 ms)",
+          },
+          {
+            id: "machine_lease",
+            status: "ok",
+            ok: true,
+            state: "held",
+            holder_session_id: "ds-123",
+            detail: "Held by ds-123",
+          },
+        ],
+        remediation: [],
+      }),
+      "",
+      null,
+    );
+    expect(parsed.platform).toBe("darwin");
+    expect(parsed.checks[0]?.latencyMs).toBe(4.5);
+    expect(parsed.checks[1]?.state).toBe("held");
+    expect(parsed.checks[1]?.holderSessionId).toBe("ds-123");
+
+    expect(resolveSystemSettingsUrl("accessibility")).toBe(
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    );
+    expect(resolveSystemSettingsUrl("screen_recording")).toBe(
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    );
+    expect(resolveSystemSettingsUrl("https://evil.example")).toBeNull();
+    expect(resolveSystemSettingsUrl("javascript:alert(1)")).toBeNull();
+    expect(resolveSystemSettingsUrl("")).toBeNull();
+  });
+
+  it("registers local-only doctor IPC handlers and blocks unsupported settings panes", async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
+    let serverKind = "local";
+    const openExternal = vi.fn(async () => {});
+    const onServiceRunningChange = vi.fn();
+
+    registerDesktopDoctorIpc({
+      ipcMain: {
+        handle: (channel: string, listener: (...args: unknown[]) => Promise<unknown>) => {
+          handlers.set(channel, listener);
+        },
+      },
+      getActiveServer: () => ({ kind: serverKind }),
+      desktopServiceManager: {
+        doctor: vi.fn(async () => ({
+          ok: true,
+          checks: [{ id: "socket_ipc", status: "ok", ok: true, detail: "ok" }],
+          remediation: [],
+        })),
+        installAgent: vi.fn(async () => ({ ok: true, installed: true, loaded: true })),
+        restart: vi.fn(async () => ({ ok: true, restarted: true, ready: true })),
+      },
+      openExternal,
+      onServiceRunningChange,
+    });
+
+    const doctorHandler = handlers.get("looper-desktop:desktop-service-doctor")!;
+    const settingsHandler = handlers.get("looper-desktop:desktop-service-open-system-settings")!;
+
+    const docRes = (await doctorHandler({})) as { ok: boolean };
+    expect(docRes.ok).toBe(true);
+    expect(onServiceRunningChange).toHaveBeenCalledWith(true);
+
+    const openOk = (await settingsHandler({}, "accessibility")) as { ok: boolean };
+    expect(openOk).toEqual({ ok: true });
+    expect(openExternal).toHaveBeenCalledWith(
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    );
+
+    const openBad = (await settingsHandler({}, "arbitrary://url")) as { ok: boolean; error?: string };
+    expect(openBad).toEqual({ ok: false, error: "unsupported_settings_pane" });
+    expect(openExternal).toHaveBeenCalledTimes(1);
+
+    // Remote server views must be rejected.
+    serverKind = "remote";
+    const remoteRes = (await settingsHandler({}, "accessibility")) as { ok: boolean; error?: string };
+    expect(remoteRes.ok).toBe(false);
+    expect(remoteRes.error).toContain("Local Looper server");
   });
 });

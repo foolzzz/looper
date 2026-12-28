@@ -28,6 +28,45 @@ export interface DesktopServiceActionResult {
   error?: string;
 }
 
+export interface DesktopDoctorCheck {
+  id: string;
+  status: string;
+  ok: boolean;
+  detail: string;
+  remediation?: string | null;
+  latencyMs?: number;
+  state?: string;
+  holderSessionId?: string | null;
+  trusted?: boolean | null;
+  identifier?: string | null;
+  authority?: string | null;
+  running?: boolean;
+  pid?: number | null;
+}
+
+export interface DesktopDoctorReport {
+  ok: boolean;
+  label?: string;
+  platform?: string;
+  socket?: string;
+  plistPath?: string;
+  checks: DesktopDoctorCheck[];
+  remediation: string[];
+  error?: string;
+}
+
+export interface DesktopAgentActionResult {
+  ok: boolean;
+  installed?: boolean;
+  loaded?: boolean;
+  restarted?: boolean;
+  ready?: boolean;
+  plistPath?: string;
+  error?: string;
+}
+
+export type DesktopSystemSettingsPane = "accessibility" | "screen_recording";
+
 export interface PopOutWindowOptions {
   hash?: string;
   title?: string;
@@ -172,6 +211,16 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       ipcRenderer.invoke("looper-desktop:desktop-service-start"),
     stop: (): Promise<DesktopServiceActionResult> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-stop"),
+    doctor: (): Promise<DesktopDoctorReport> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-doctor"),
+    installAgent: (): Promise<DesktopAgentActionResult> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-install-agent"),
+    restart: (): Promise<DesktopAgentActionResult> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-restart"),
+    openSystemSettings: (
+      pane: DesktopSystemSettingsPane,
+    ): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-open-system-settings", pane),
   },
   terminal: {
     open: (cwd: string, options?: DesktopTerminalOpenOptions): Promise<DesktopTerminalOpenResult> =>

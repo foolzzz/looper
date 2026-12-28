@@ -34,6 +34,7 @@ from .fake_driver import SimulatedDesktopDriver
 from .lease import MachineLease
 from .macos_driver import MacOSDesktopDriver
 from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopService
+from .smoke import DEFAULT_SMOKE_TARGET_BUNDLE, run_smoke
 
 DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
 
@@ -116,6 +117,8 @@ def run(args: argparse.Namespace) -> int:
         return _cmd_uninstall_agent(args)
     if sub == "restart":
         return _cmd_restart(args)
+    if sub == "smoke":
+        return _cmd_smoke(args)
     print(f"error: unknown desktop-service command {sub!r}", file=sys.stderr)
     return 2
 
@@ -172,6 +175,32 @@ def _cmd_restart(args: argparse.Namespace) -> int:
     )
     _print_output(result, as_json=bool(getattr(args, "json", False)))
     return 0 if result["ok"] else 1
+
+
+def _cmd_smoke(args: argparse.Namespace) -> int:
+    report = run_smoke(
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
+        plist_path=getattr(args, "plist_path", None),
+        target_bundle=getattr(args, "target_bundle", DEFAULT_SMOKE_TARGET_BUNDLE),
+    )
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        status = str(report.get("status") or "failed").upper()
+        if report.get("status") == "skipped":
+            print(f"desktop smoke: SKIPPED ({report.get('skipped_reason')})")
+        else:
+            print(f"desktop smoke ({report.get('target_bundle')}): {status}")
+        for check in report.get("checks") or ():
+            mark = "PASS" if check.get("ok") else "FAIL"
+            print(f"  [{mark}] {check.get('id')}: {check.get('detail')}")
+        if report.get("remediation"):
+            print("remediation:")
+            for item in report["remediation"]:
+                print(f"  - {item}")
+    return 0 if report.get("ok") else 1
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
