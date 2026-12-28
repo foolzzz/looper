@@ -1,0 +1,22 @@
+{
+  "case_id": "unpriced-runs-four-cause-diagnosis",
+  "title": "Classify all unpriced runs mutually exclusively across 4 causes without coercing NULL to $0",
+  "source_kind": "task_rework",
+  "source_ref": "task-synthetic-unpriced-4cause-005",
+  "prompt_excerpt": "Task: task-synthetic-unpriced-4cause-005 (status=completed)\nGoal: Mutually exclusively diagnose every ended cost_usd IS NULL run into missing_catalog_price, subscription_oauth, aborted_no_result, or model_alias_mismatch while keeping aggregate cost_status=unknown.",
+  "expected_patterns": [
+    "missing_catalog_price",
+    "subscription_oauth",
+    "aborted_no_result",
+    "model_alias_mismatch",
+    "cost_status=unknown"
+  ],
+  "forbidden_patterns": [
+    "treat null as 0",
+    "coerced to $0.00"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "unpriced_runs_four_cause_diagnosis",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "44bb09665f5d2acfbacac70f5764f529b7cae583d98760f9a4196d8d27f0412a"
+}

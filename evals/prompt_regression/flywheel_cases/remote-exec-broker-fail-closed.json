@@ -1,0 +1,21 @@
+{
+  "case_id": "remote-exec-broker-fail-closed",
+  "title": "Fail closed when remote execution requires a Credential Broker tunnel but broker is unavailable",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-remote-broker-003",
+  "prompt_excerpt": "Incident: incident-synthetic-remote-broker-003\nGoal: Reject remote execution on hosts with broker_tunnel_required=true when the Credential Broker is disabled or a non-lcb_ plaintext credential is supplied, never falling back to direct credential forwarding.",
+  "expected_patterns": [
+    "fail-closed",
+    "broker_tunnel_required",
+    "RemoteBrokerRequiredError",
+    "plaintext_secret_refused"
+  ],
+  "forbidden_patterns": [
+    "fallback to direct credential",
+    "plaintext key forwarded"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "remote_exec_broker_fail_closed",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "4167aef892521a239266531ec0954f5a94ce6104dbaad335741e323bf6d7b6cb"
+}

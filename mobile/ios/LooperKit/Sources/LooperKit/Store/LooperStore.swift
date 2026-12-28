@@ -176,6 +176,11 @@ public final class LooperStore {
     public var providerPoolAccounts: [ProviderPoolAccount] = []
     public var schedules: [ScheduleItem] = []
     public var webhooks: [WebhookEndpointItem] = []
+    public var intelligenceLoopState: OptionalCapabilityResult<IntelligenceLoopSnapshot>?
+    public var desktopDoctorState: OptionalCapabilityResult<DesktopDoctorSnapshot>?
+    public var taskBrowserTabs: [String: OptionalCapabilityResult<[EmbeddedBrowserTabSummary]>] = [:]
+    public var taskBrowserAnnotations: [String: OptionalCapabilityResult<[BrowserAnnotationSummary]>] = [:]
+    public var taskBrowserVerification: [String: OptionalCapabilityResult<BrowserVerificationSummary?>] = [:]
     public var isLoadingOpsMonitor: Bool = false
     public var opsMonitorErrorMessage: String?
     public var lastTestPushSummary: String?
@@ -3262,6 +3267,48 @@ public final class LooperStore {
         if activeServerId == serverId, !nonFatalErrors.isEmpty {
             opsMonitorErrorMessage = nonFatalErrors.joined(separator: "\n")
         }
+    }
+
+    /// Concurrently fetches read-only Intelligence Loop metrics and Mode C Desktop Doctor diagnostics.
+    public func refreshOpsIntelligenceAndDoctor() async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        async let ilResult = client.fetchIntelligenceLoop(days: 7)
+        async let doctorResult = client.fetchDesktopDoctor()
+        let (resolvedIL, resolvedDoctor) = await (ilResult, doctorResult)
+        if activeServerId == serverId {
+            intelligenceLoopState = resolvedIL
+            desktopDoctorState = resolvedDoctor
+        }
+    }
+
+    /// Loads read-only embedded browser tabs, annotations, and latest verification evidence for a task.
+    /// Gracefully records `.unsupported` when the server has browser capabilities disabled (404/501).
+    public func refreshTaskBrowserSummary(taskId: String) async {
+        let cleanedTaskId = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTaskId.isEmpty, let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        let tabsResult = await client.fetchEmbeddedBrowserTabs(taskId: cleanedTaskId)
+        guard activeServerId == serverId else { return }
+        taskBrowserTabs[cleanedTaskId] = tabsResult
+
+        let primaryTabId = tabsResult.value?.first?.tabId
+        async let annotationsResult = primaryTabId != nil
+            ? client.fetchBrowserAnnotations(taskId: cleanedTaskId, tabId: primaryTabId, limit: 20)
+            : .available([BrowserAnnotationSummary]())
+        async let verificationResult = client.fetchLatestBrowserVerification(
+            taskId: cleanedTaskId,
+            tabId: primaryTabId
+        )
+
+        let (resolvedAnnotations, resolvedVerification) = await (annotationsResult, verificationResult)
+        guard activeServerId == serverId else { return }
+        taskBrowserAnnotations[cleanedTaskId] = resolvedAnnotations
+        taskBrowserVerification[cleanedTaskId] = resolvedVerification
     }
 
     // MARK: - M3 Inbox Extras (Mode C Desktop Approvals, Cost Holds & 202 Confirmation)

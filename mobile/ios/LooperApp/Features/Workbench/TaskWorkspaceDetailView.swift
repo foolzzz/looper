@@ -129,14 +129,16 @@ struct TaskWorkspaceDetailView: View {
                 async let detailLoad: Void = loadFullDetail()
                 async let workersLoad: Void = loadLiveWorkers()
                 async let collabLoad: Void = loadCollaborationScorecard()
-                _ = await (detailLoad, workersLoad, collabLoad)
+                async let browserLoad: Void = store.refreshTaskBrowserSummary(taskId: initialTask.taskId)
+                _ = await (detailLoad, workersLoad, collabLoad, browserLoad)
             }
             .onChange(of: store.sseResyncRevision) { _, _ in
                 Task {
                     async let detailLoad: Void = loadFullDetail()
                     async let workersLoad: Void = loadLiveWorkers()
                     async let collabLoad: Void = loadCollaborationScorecard()
-                    _ = await (detailLoad, workersLoad, collabLoad)
+                    async let browserLoad: Void = store.refreshTaskBrowserSummary(taskId: initialTask.taskId)
+                    _ = await (detailLoad, workersLoad, collabLoad, browserLoad)
                 }
             }
             .onChange(of: store.taskChangedRevision) { _, _ in
@@ -184,6 +186,94 @@ struct TaskWorkspaceDetailView: View {
         case .diff: return "Diff"
         case .files: return store.tx("文件", "Files")
         case .gitPR: return "Git & PR"
+        }
+    }
+
+    @ViewBuilder
+    private var browserSummarySection: some View {
+        let tabs = store.taskBrowserTabs[initialTask.taskId]?.value ?? []
+        let annotations = store.taskBrowserAnnotations[initialTask.taskId]?.value ?? []
+        let verification = store.taskBrowserVerification[initialTask.taskId]?.value ?? nil
+        let openAnnotations = annotations.filter(\.isOpen)
+
+        if !tabs.isEmpty || !annotations.isEmpty || verification != nil {
+            detailSection(title: store.tx("浏览器与批注摘要", "Browser & Annotations")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let primaryTab = tabs.first {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "globe")
+                                .font(.caption)
+                                .foregroundStyle(LooperTheme.info)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(primaryTab.title.isEmpty ? store.tx("内置预览标签", "Embedded Preview Tab") : primaryTab.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                if !primaryTab.url.isEmpty {
+                                    Text(primaryTab.url)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            StatusPill(
+                                primaryTab.ownerMode == "human"
+                                    ? store.tx("人工控制", "Human")
+                                    : store.tx("智能体", "Agent"),
+                                color: primaryTab.ownerMode == "human" ? LooperTheme.warning : LooperTheme.info
+                            )
+                        }
+                    }
+
+                    if !annotations.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "note.text")
+                                .font(.caption)
+                                .foregroundStyle(openAnnotations.isEmpty ? .secondary : LooperTheme.warning)
+                            Text(
+                                store.tx(
+                                    "批注：\(openAnnotations.count) 未解决 / 共 \(annotations.count)",
+                                    "Annotations: \(openAnnotations.count) open / \(annotations.count) total"
+                                )
+                            )
+                            .font(.caption.weight(.medium))
+                            Spacer()
+                        }
+                        ForEach(openAnnotations.prefix(2)) { item in
+                            Text("• \(item.note.isEmpty ? item.selector : item.note)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    if let verification {
+                        HStack(spacing: 8) {
+                            StatusPill(
+                                verification.verdict,
+                                color: verification.isPassing ? LooperTheme.success : LooperTheme.danger
+                            )
+                            Text(
+                                store.tx(
+                                    "控制台错误 \(verification.consoleErrorCount) · 5xx \(verification.network5xxCount)",
+                                    "Console \(verification.consoleErrorCount) · 5xx \(verification.network5xxCount)"
+                                )
+                            )
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            if verification.assertionsTotal > 0 {
+                                Text("\(verification.assertionsPassed)/\(verification.assertionsTotal)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(verification.isPassing ? LooperTheme.success : LooperTheme.warning)
+                            }
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(store.tx("浏览器与批注只读摘要", "Read-only browser and annotation summary"))
         }
     }
 
@@ -312,6 +402,8 @@ struct TaskWorkspaceDetailView: View {
                 if let scorecard = resolvedScorecard {
                     collaborationScorecardStrip(scorecard)
                 }
+
+                browserSummarySection
 
                 if resolvedLiveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
                     liveWorkersSection

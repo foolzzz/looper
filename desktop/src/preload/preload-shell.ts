@@ -73,6 +73,18 @@ import type {
   MergePreapproval,
   RepoMergePolicy,
 } from "../core/contract-gates";
+import type {
+  IntelligenceHealthSummary,
+  ModeCDoctorCheckSummary,
+  ModeCDoctorSummary,
+} from "../core/intelligence-health";
+import {
+  type ExtractedShellVisualsResult,
+  type ShellInlineVisualSpec,
+  buildSafeShellVisualSrcDoc,
+  extractInlineVisualBlocks,
+  parseSafeVisualResizeEvent,
+} from "../core/inline-visual-bridge";
 
 export type {
   AppQuitPolicy,
@@ -86,6 +98,7 @@ export type {
   DecisionLedgerEntry,
   EngineMode,
   EngineSnapshot,
+  ExtractedShellVisualsResult,
   FleetPulseSessionItem,
   FleetPulseSnapshot,
   FleetPulseSummary,
@@ -93,11 +106,15 @@ export type {
   FleetSessionTreeGroup,
   FleetWorkerTreeNode,
   InstallCliSymlinksResult,
+  IntelligenceHealthSummary,
   MergePreapproval,
+  ModeCDoctorCheckSummary,
+  ModeCDoctorSummary,
   ReassignBotResult,
   RepoMergePolicy,
   RerouteSessionResult,
   SessionRouteEventItem,
+  ShellInlineVisualSpec,
   WatchPrCompanion,
   WatchPrResult,
   WorkItem,
@@ -355,6 +372,20 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:open-worktree-terminal", input),
   getFleetPulse: (): Promise<FleetPulseSnapshot> =>
     ipcRenderer.invoke("looper-shell:get-fleet-pulse"),
+  getIntelligenceHealth: (forceRefresh?: boolean): Promise<IntelligenceHealthSummary> =>
+    ipcRenderer.invoke("looper-shell:intelligence-health", Boolean(forceRefresh)),
+  openSystemSettingsPane: (
+    pane: "accessibility" | "screen_recording",
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:open-system-settings", pane),
+  extractInlineVisualBlocks: (markdown: string): ExtractedShellVisualsResult =>
+    extractInlineVisualBlocks(markdown),
+  buildSafeShellVisualSrcDoc: (
+    spec: Pick<ShellInlineVisualSpec, "title" | "html">,
+    options: { theme: "dark" | "light"; token: string },
+  ): string => buildSafeShellVisualSrcDoc(spec, options),
+  parseSafeVisualResizeEvent: (data: unknown, expectedToken: string): number | null =>
+    parseSafeVisualResizeEvent(data, expectedToken),
   onFleetPulse: (callback: (payload: FleetPulseSnapshot) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: FleetPulseSnapshot) => {
       callback(payload);
