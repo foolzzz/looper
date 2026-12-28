@@ -328,16 +328,16 @@ def test_room_ops_exposes_bot_memory_tools_with_review_seat_read_only(tmp_path: 
 
 
 def test_bot_memory_db_mirror_tidy_undo_and_v1_api(tmp_path: Path, monkeypatch):
-    dsn = os.environ.get("LOOPER_TEST_DATABASE_URL")
-    if not dsn:
+    from tests.db_support import DSN, fresh_schema
+
+    if not DSN:
         pytest.skip("LOOPER_TEST_DATABASE_URL not set")
 
     async def _run() -> None:
-        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
-        monkeypatch.setattr(connection, "_pool", pool)
         runtime_root = tmp_path / "rt"
         runtime_root.mkdir()
-        try:
+        async with fresh_schema(max_size=4) as pool:
+            monkeypatch.setattr(connection, "_pool", pool)
             async with pool.acquire() as conn:
                 await conn.execute(
                     "CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT now())"
@@ -440,7 +440,5 @@ def test_bot_memory_db_mirror_tidy_undo_and_v1_api(tmp_path: Path, monkeypatch):
             assert ver == mem_restored["version"]
             assert "untrusted reference data" in rendered
             assert "Dated fact A" in rendered
-        finally:
-            await pool.close()
 
     asyncio.run(_run())

@@ -1042,8 +1042,8 @@ def test_records_release_a_background_tail_when_nothing_is_still_in_flight(world
 def test_recorded_session_costs_settle_a_real_scope_from_sql(world):
     """The post-stop read uses the real session-cost query and a real scope, not a stand-in.
 
-    The rows sit in the disposable database's ``llm_records``, which has ``session_id``. The query is the one
-    ``recorded_session_costs`` runs, with no stand-in for that read.
+    The rows sit in an isolated disposable database's ``llm_records``, which has ``session_id``. The query is the
+    one ``recorded_session_costs`` runs, with no stand-in for that read.
     """
     import asyncio
 
@@ -1059,33 +1059,23 @@ def test_recorded_session_costs_settle_a_real_scope_from_sql(world):
                             tail_truncated=False, inputs_written=1, inputs_echoed=1, process_state="exited",
                             settlement="unknown-cost", session_id="sess-sql")
 
-    async def write_rows() -> None:
-        conn = await asyncpg.connect(DSN, timeout=10, command_timeout=30)
+    async def write_rows(database_url: str) -> None:
+        conn = await asyncpg.connect(database_url, timeout=10, command_timeout=30)
         try:
             await ensure_schema(conn)
-            await conn.execute("DELETE FROM llm_records WHERE agent_id = 'worker-eval-sql'")
             await conn.execute(
                 "INSERT INTO llm_records (agent_id, session_id, cost_usd) VALUES "
                 "('worker-eval-sql', 'sess-sql', 0.25), ('worker-eval-sql', NULL, 0.5)")
         finally:
             await conn.close()
 
-    async def remove_rows() -> None:
-        conn = await asyncpg.connect(DSN, timeout=10, command_timeout=30)
-        try:
-            await conn.execute("DELETE FROM llm_records WHERE agent_id = 'worker-eval-sql'")
-        finally:
-            await conn.close()
-
-    asyncio.run(write_rows())
     into: list[float] = []
-    try:
-        found = runner.recorded_session_costs(DSN)
+    with runner.fresh_database(DSN) as (database_url, _):
+        asyncio.run(write_rows(database_url))
+        found = runner.recorded_session_costs(database_url)
         assert found == [{"session_id": "sess-sql", "cost_usd": 0.25}]
-        with runner._read_spend_after(DSN, into, scope):
+        with runner._read_spend_after(database_url, into, scope):
             pass
-    finally:
-        asyncio.run(remove_rows())
     assert into == [pytest.approx(0.75)]
     (row,) = launch_rows(ledger)
     assert row["launch"] == launch and row["state"] == "done"
