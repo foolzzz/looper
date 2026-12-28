@@ -42,6 +42,7 @@ import {
   resolveRuntimeRoot,
   sendQuickAskMessage,
 } from "../core/local-auth";
+import { registerDesktopDoctorIpc } from "./ipc-desktop-doctor";
 import {
   type LocalServiceAction,
   resolveServeLogPath,
@@ -5278,6 +5279,17 @@ function registerIpcHandlers(): void {
     latestDesktopServiceRunning = res.running;
     updateTrayMenu();
     return res;
+  });
+
+  registerDesktopDoctorIpc({
+    ipcMain,
+    getActiveServer,
+    desktopServiceManager,
+    openExternal: (url) => shell.openExternal(url),
+    onServiceRunningChange: (running) => {
+      latestDesktopServiceRunning = running;
+      updateTrayMenu();
+    },
   });
 
   // Track A embedded shared browser — strictly gated to Local Looper server workspace views.

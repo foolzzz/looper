@@ -96,6 +96,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop-service", "install-agent"): CommandScope.REFUSE,
     ("desktop-service", "uninstall-agent"): CommandScope.REFUSE,
     ("desktop-service", "restart"): CommandScope.REFUSE,
+    ("desktop-service", "smoke"): CommandScope.REFUSE,
     ("desktop", "serve"): CommandScope.REFUSE,
     ("desktop", "status"): CommandScope.REFUSE,
     ("desktop", "stop"): CommandScope.REFUSE,
@@ -104,6 +105,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop", "install-agent"): CommandScope.REFUSE,
     ("desktop", "uninstall-agent"): CommandScope.REFUSE,
     ("desktop", "restart"): CommandScope.REFUSE,
+    ("desktop", "smoke"): CommandScope.REFUSE,
     ("relay", "serve"): CommandScope.REFUSE,
     ("relay", "token-create"): CommandScope.REFUSE,
     ("relay", "list"): CommandScope.REFUSE,
@@ -701,6 +703,22 @@ def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     restart_cmd.add_argument("--state-dir", help="State and lease directory.")
     restart_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
     restart_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    smoke_cmd = sub.add_parser(
+        "smoke",
+        allow_abbrev=False,
+        help="Run the safe read-only, zero-foreground-steal Mode C desktop smoke suite.",
+    )
+    smoke_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    smoke_cmd.add_argument("--socket", help="AF_UNIX socket path to probe.")
+    smoke_cmd.add_argument("--state-dir", help="State and lease directory.")
+    smoke_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
+    smoke_cmd.add_argument(
+        "--target-bundle",
+        default="com.apple.finder",
+        help="Read-only macOS target bundle ID (default com.apple.finder).",
+    )
+    smoke_cmd.add_argument("--json", action="store_true", help="Print smoke report as JSON.")
 
 
 def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:

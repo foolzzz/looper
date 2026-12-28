@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_OBJ, _NULL_STR, _OBJ, _STR, _array, _object
 from ..ops import ErrorCode, OpError, optional_capabilities
@@ -383,6 +385,45 @@ DESKTOP_OPERATIONS = (
         risk="write",
         confirms=False,
     ),
+    _op(
+        "desktop_doctor",
+        "Run the 7-point non-intrusive Mode C desktop diagnostic check.",
+        "Run the 7-point non-intrusive diagnostic check for the local com.looper.desktop Mode C service.",
+        _object({}, closed=True),
+        _object(
+            {
+                "ok": _BOOL,
+                "label": _STR,
+                "platform": _STR,
+                "checks": _array(
+                    _object(
+                        {
+                            "id": _STR,
+                            "status": _STR,
+                            "ok": _BOOL,
+                            "detail": _STR,
+                            "remediation": _NULL_STR,
+                            "latency_ms": {"type": ["number", "null"]},
+                            "state": _NULL_STR,
+                            "holder_session_id": _NULL_STR,
+                            "trusted": _NULL_BOOL,
+                            "identifier": _NULL_STR,
+                            "authority": _NULL_STR,
+                            "running": _NULL_BOOL,
+                            "pid": _NULL_INT,
+                        },
+                        ["id", "status", "ok", "detail"],
+                        closed=False,
+                    )
+                ),
+                "remediation": _array(_STR),
+            },
+            ["ok", "label", "platform", "checks", "remediation"],
+            closed=True,
+        ),
+        risk="read",
+        confirms=False,
+    ),
 )
 
 OPERATIONS = (*BROWSER_OPERATIONS, *DESKTOP_OPERATIONS)
@@ -420,6 +461,49 @@ async def impact(server, operation, arguments, principal, headers):
         state = "Enable" if arguments["browser"] else "Disable"
         return f"{state} managed browser access for project {project['name']!r} ({project_id})?"
     return None
+
+
+def _sanitize_desktop_doctor_report(raw: dict) -> dict:
+    """Return a path-redacted 7-point doctor report safe for Web/API clients."""
+    allowed_fields = (
+        "id",
+        "status",
+        "ok",
+        "detail",
+        "remediation",
+        "latency_ms",
+        "state",
+        "holder_session_id",
+        "trusted",
+        "identifier",
+        "authority",
+        "running",
+        "pid",
+    )
+    sanitized_checks: list[dict] = []
+    for item in raw.get("checks") or ():
+        if not isinstance(item, dict):
+            continue
+        entry: dict = {}
+        for key in allowed_fields:
+            if key in item:
+                entry[key] = item[key]
+        detail = str(entry.get("detail") or "")
+        raw_path = item.get("path")
+        if isinstance(raw_path, str) and raw_path and raw_path in detail:
+            detail = detail.replace(raw_path, "<local-path>")
+        entry["id"] = str(entry.get("id") or "unknown")
+        entry["status"] = str(entry.get("status") or "fail")
+        entry["ok"] = bool(entry.get("ok"))
+        entry["detail"] = detail
+        sanitized_checks.append(entry)
+    return {
+        "ok": bool(raw.get("ok")),
+        "label": str(raw.get("label") or "com.looper.desktop"),
+        "platform": str(raw.get("platform") or ""),
+        "checks": sanitized_checks,
+        "remediation": [str(item) for item in (raw.get("remediation") or ()) if isinstance(item, str)],
+    }
 
 
 async def run(server, operation, arguments, principal, headers):
@@ -483,9 +567,14 @@ async def run(server, operation, arguments, principal, headers):
         if not ok:
             raise OpError(ErrorCode.NOT_FOUND, f"project {project_id!r} not found")
         return {"project_id": project_id, "browser": enabled}
-    if name in ("browser.desktop_pending_list", "browser.desktop_grant_decide", "browser.desktop_confirm"):
+    if name in ("browser.desktop_pending_list", "browser.desktop_grant_decide", "browser.desktop_confirm", "browser.desktop_doctor"):
         if not optional_capabilities.desktop_v1_enabled():
             raise OpError(ErrorCode.FORBIDDEN, "Desktop automation capability is disabled.")
+        if name == "browser.desktop_doctor":
+            from ..browser.desktop.doctor import run_doctor
+
+            raw = await asyncio.to_thread(run_doctor)
+            return _sanitize_desktop_doctor_report(raw)
         runtime_root = getattr(server, "_runtime_root", None)
         if name == "browser.desktop_pending_list":
             return await optional_capabilities.list_pending_desktop(runtime_root=runtime_root)
