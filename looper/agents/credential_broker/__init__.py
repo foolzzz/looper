@@ -131,10 +131,12 @@ async def sync_global_broker(
 ) -> HostCredentialBrokerServer | None:
     """Start, reconfigure, or stop the in-process Host Credential Broker from DB config."""
     from ...db import credential_broker as db_broker
+    from ...db.connection import PoolNotInitializedError, get_pool
 
     effective = config if config is not None else await db_broker.get_config()
     enabled = bool(effective.get("enabled", False))
     listen_mode = str(effective.get("listen_mode") or "both")
+    default_ttl = int(effective.get("default_ttl_seconds") or DEFAULT_LEASE_TTL_SECONDS)
 
     async with _broker_lock():
         current = _GLOBAL_BROKER
@@ -145,23 +147,32 @@ async def sync_global_broker(
             return None
 
         if current is not None and current.running and current.listen_mode == listen_mode:
+            setattr(current, "default_ttl_seconds", default_ttl)
             return current
 
         if current is not None:
             set_global_broker(None)
             await current.close()
 
+        try:
+            pool = get_pool()
+        except PoolNotInitializedError:
+            pool = None
+
         server = HostCredentialBrokerServer(
             runtime_root=runtime_root,
+            lease_store=LeaseStore(pool=pool),
             listen_mode=listen_mode,
         )
+        setattr(server, "default_ttl_seconds", default_ttl)
         await server.start()
         set_global_broker(server)
         logger.info(
-            "Host Credential Broker started (listen_mode=%s, loopback_url=%s, uds_path=%s)",
+            "Host Credential Broker started (listen_mode=%s, loopback_url=%s, uds_path=%s, db_backed=%s)",
             listen_mode,
             server.loopback_url,
             server.uds_path,
+            pool is not None,
         )
         return server
 
@@ -195,6 +206,139 @@ def resolve_route_for_launch(
     if runtime_type and route.runtime_type != runtime_type:
         return None
     return route
+
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+async def attach_broker_route(
+    launch: Any,
+    *,
+    run_id: str,
+    session_key: str = "",
+) -> Any:
+    """Attach a short-lived Host Credential Broker route to ``launch`` when eligible.
+
+    Default-off / fail-open: returns ``launch`` unchanged when the global broker
+    is not running, when the launch uses host OAuth without an upstream base URL,
+    when the runtime is outside ``RUNTIME_PATH_ALLOWLIST``, or when ``llmrec``
+    translation owns the route.
+    """
+    from dataclasses import replace
+    from urllib.parse import urlsplit
+
+    if getattr(launch, "credential_broker_route", None) is not None:
+        return launch
+    broker = get_global_broker()
+    if broker is None or not broker.running or not broker.loopback_url:
+        return launch
+
+    # Avoid colliding with llmrec active translation/recording proxy routes.
+    llmrec = getattr(launch, "llmrec", None)
+    if llmrec is not None and getattr(llmrec, "local_token", None):
+        return launch
+
+    profile = getattr(launch, "profile", None)
+    runtime_spec = getattr(profile, "runtime", None)
+    provider = getattr(profile, "provider", None)
+    runtime_type = str(getattr(runtime_spec, "type", "") or "")
+    if runtime_type not in RUNTIME_PATH_ALLOWLIST or provider is None:
+        return launch
+
+    # Only broker API-key providers with an explicit upstream base URL so host
+    # OAuth runtimes (such as host-mode agy/codex/claude-subscription) keep
+    # their native authentication untouched.
+    auth_raw = getattr(provider, "auth", None)
+    auth_kind = str(getattr(auth_raw, "value", auth_raw) or "").strip().lower()
+    if auth_kind != "api_key":
+        return launch
+
+    api_key = str(getattr(provider, "api_key", "") or "").strip()
+    resolved_model = getattr(getattr(launch, "settings", None), "resolved_model", None)
+    endpoint = getattr(resolved_model, "endpoint", None) if resolved_model is not None else None
+    upstream_base_url = str(
+        getattr(endpoint, "base_url", "") or getattr(provider, "base_url", "") or ""
+    ).strip().rstrip("/")
+    if not upstream_base_url:
+        return launch
+
+    parsed = urlsplit(upstream_base_url)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return launch
+    is_loopback = host in _LOOPBACK_HOSTS
+    if parsed.scheme.lower() not in ("https", "http"):
+        return launch
+    if parsed.scheme.lower() == "http" and not is_loopback:
+        return launch
+
+    protocol_raw = getattr(getattr(resolved_model, "model", None), "protocol", None) if resolved_model is not None else None
+    if protocol_raw is None:
+        protocol_raw = getattr(endpoint, "protocol", None) if endpoint is not None else None
+    protocol = str(getattr(protocol_raw, "value", protocol_raw) or "anthropic-messages").strip() or "anthropic-messages"
+    provider_id = str(getattr(provider, "id", "") or "").strip()
+    if not provider_id:
+        return launch
+
+    ttl_seconds = int(getattr(broker, "default_ttl_seconds", DEFAULT_LEASE_TTL_SECONDS) or DEFAULT_LEASE_TTL_SECONDS)
+    try:
+        if api_key:
+            broker.resolver.register_credential(
+                UpstreamCredential(
+                    auth_kind="api_key",
+                    secret=api_key,
+                    provider_id=provider_id,
+                    runtime_type=runtime_type,
+                )
+            )
+        issued = await broker.lease_store.issue_lease(
+            run_id=run_id,
+            session_key=session_key,
+            provider_id=provider_id,
+            runtime_type=runtime_type,
+            allowed_upstream_host=host,
+            upstream_base_url=upstream_base_url,
+            protocol=protocol,
+            auth_kind="api_key",
+            allow_loopback_upstream=is_loopback,
+            ttl_seconds=ttl_seconds,
+        )
+    except Exception:
+        logger.warning(
+            "credential_broker: failed to issue lease for run=%s provider=%s runtime=%s; falling back to direct",
+            run_id,
+            provider_id,
+            runtime_type,
+            exc_info=True,
+        )
+        return launch
+
+    route = BrokerRoute(
+        lease_id=issued.lease.lease_id,
+        token=issued.token,
+        base_url=broker.loopback_url,
+        runtime_type=runtime_type,
+        provider_id=provider_id,
+        protocol=protocol,
+        uds_path=str(broker.uds_path) if broker.uds_path is not None else None,
+        upstream_base_url=upstream_base_url,
+    )
+    return replace(launch, credential_broker_route=route)
+
+
+async def release_broker_route(launch: Any, *, reason: str = "run_finished") -> bool:
+    """Revoke the broker lease bound to ``launch``, if any. Fail-open and idempotent."""
+    route = getattr(launch, "credential_broker_route", None)
+    if not isinstance(route, BrokerRoute):
+        return False
+    broker = get_global_broker()
+    if broker is None:
+        return False
+    try:
+        return (await broker.lease_store.revoke_lease(route.lease_id, reason=reason)) is not None
+    except Exception:
+        logger.debug("credential_broker: failed to revoke lease %s", route.lease_id, exc_info=True)
+        return False
 
 
 def build_runtime_broker_env(
@@ -292,6 +436,7 @@ __all__ = [
     "UpstreamCredential",
     "UpstreamCredentialResolver",
     "apply_broker_env",
+    "attach_broker_route",
     "build_runtime_broker_env",
     "build_upstream_target",
     "current_broker_route",
@@ -301,6 +446,7 @@ __all__ = [
     "inject_upstream_auth_headers",
     "is_broker_token",
     "path_allowed_for_runtime",
+    "release_broker_route",
     "resolve_route_for_launch",
     "set_global_broker",
     "stop_global_broker",
