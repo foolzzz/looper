@@ -628,9 +628,11 @@ describe("Work page shell", () => {
     const workListBefore = host.querySelector("[data-work-list-pane]")!;
     expect(host.querySelector('[data-mock-page="messages"]')?.getAttribute("data-query")).toBe("collection=all");
 
-    // Click top tab 记忆 -> stays in #work/view/memory with same WorkList.
-    const memTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')].find((b) => b.textContent?.includes("记忆"))!;
-    await act(async () => { memTab.click(); });
+    // Click 记忆 inside the More menu -> stays in #work/view/memory with same WorkList.
+    const moreTrigger = host.querySelector<HTMLButtonElement>("[data-work-more-trigger]")!;
+    await act(async () => { moreTrigger.click(); });
+    const memItem = host.querySelector<HTMLButtonElement>('[data-work-more-item="memory"]')!;
+    await act(async () => { memItem.click(); });
     await settle();
     expect(window.location.hash).toBe("#work/view/memory");
     expect(host.querySelector('[data-mock-page="memory"]')).not.toBeNull();
@@ -694,7 +696,8 @@ describe("Work page shell", () => {
     const enTabLabels = [...enTablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) =>
       b.textContent?.replace(/\d+$/, "").trim(),
     );
-    expect(enTabLabels).toEqual(["Sessions", "Overview", "Tasks", "Ledger", "Schedules", "Messages", "Memory", "Intents", "Incidents"]);
+    expect(enTabLabels).toEqual(["Sessions", "Work Items", "Automations", "Overview", "Tasks"]);
+    expect(host.querySelector("[data-work-more-trigger]")?.textContent).toContain("More");
     expect(host.textContent).toContain("Collaboration");
     expect(host.textContent).toContain("Background");
     expect(host.textContent).toContain("Background tasks");

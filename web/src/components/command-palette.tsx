@@ -9,6 +9,7 @@ import {
   Languages,
   LayoutDashboard,
   Layers,
+  ListChecks,
   ListTodo,
   MessageCircleQuestion,
   MessageSquare,
@@ -20,6 +21,7 @@ import {
   ShieldAlert,
   Sliders,
   Sun,
+  Zap,
 } from "lucide-react";
 import type { Page } from "@/components/sidebar";
 import {
@@ -481,8 +483,9 @@ export function CommandPalette({
         groupId: "actions",
         group: groupActions,
         title: tx("前往人工审批关卡", "Go to User Gates"),
-        subtitle: tx("查看待审批与历史人工关卡", "Inspect pending and historical user approval gates"),
-        keywords: "user gates approval 审批 关卡 门禁 人工审批",
+        subtitle: tx("旧版视图 · 查看待审批与历史人工关卡", "Legacy · Inspect pending and historical user approval gates"),
+        badge: tx("旧版", "Legacy"),
+        keywords: "user gates approval legacy 审批 关卡 门禁 人工审批 旧版",
         icon: MessageCircleQuestion,
         run: () => onNavigateWork("view/gates"),
       },
@@ -491,8 +494,9 @@ export function CommandPalette({
         groupId: "actions",
         group: groupActions,
         title: tx("前往工作账本", "Go to Work Ledger"),
-        subtitle: tx("查看待跟进事项、承诺与账本记录", "Review tracked obligations and work ledger entries"),
-        keywords: "work ledger obligations 账本 工作账本 跟踪",
+        subtitle: tx("旧版视图 · 查看待跟进事项、承诺与账本记录", "Legacy · Review tracked obligations and work ledger entries"),
+        badge: tx("旧版", "Legacy"),
+        keywords: "work ledger obligations legacy 账本 工作账本 跟踪 旧版",
         icon: ClipboardList,
         run: () => onNavigateWork("view/ledger"),
       },
@@ -501,8 +505,9 @@ export function CommandPalette({
         groupId: "actions",
         group: groupActions,
         title: tx("前往定时任务", "Go to Schedules"),
-        subtitle: tx("管理周期调度任务与执行计划", "Manage recurring schedules and upcoming runs"),
-        keywords: "schedules cron timer 定时 定时任务 调度",
+        subtitle: tx("旧版视图 · 管理周期调度任务与执行计划", "Legacy · Manage recurring schedules and upcoming runs"),
+        badge: tx("旧版", "Legacy"),
+        keywords: "schedules cron timer legacy 定时 定时任务 调度 旧版",
         icon: CalendarClock,
         run: () => onNavigateWork("view/schedules"),
       },
@@ -642,7 +647,21 @@ export function CommandPalette({
       });
     }
 
-    const pages: { page: Page; label: string; icon: React.ElementType; kw: string }[] = [
+    const pages: { page: Page; label: string; subtitle?: string; badge?: string; icon: React.ElementType; kw: string }[] = [
+      {
+        page: "work-items",
+        label: explicitLocale === "en" ? "Work Items" : explicitLocale === "zh" ? "工作项" : "Work Items 工作项",
+        subtitle: tx("统一待办、门禁回复与跟进事项", "Unified decisions, gates, and active items"),
+        icon: ListChecks,
+        kw: "work items work-items attention gates ledger todo 待办 工作项 门禁 审批 关注 账本",
+      },
+      {
+        page: "automations",
+        label: explicitLocale === "en" ? "Automations" : explicitLocale === "zh" ? "自动化" : "Automations 自动化",
+        subtitle: tx("事件驱动自动化、Watch PR 与定时调度", "Event automations, Watch PR, and schedules"),
+        icon: Zap,
+        kw: "automations schedules cron watch pr 自动化 定时 定时任务 调度",
+      },
       {
         page: "work",
         label: explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台",
@@ -670,8 +689,26 @@ export function CommandPalette({
       {
         page: "gates",
         label: explicitLocale === "en" ? "User Gates" : explicitLocale === "zh" ? "人工审批" : "User Gates 人工审批",
+        subtitle: tx("旧版视图", "Legacy view"),
+        badge: tx("旧版", "Legacy"),
         icon: MessageCircleQuestion,
-        kw: "gates 审批 关卡 门禁",
+        kw: "gates legacy 审批 关卡 门禁 旧版",
+      },
+      {
+        page: "schedules",
+        label: explicitLocale === "en" ? "Schedules" : explicitLocale === "zh" ? "定时任务" : "Schedules 定时任务",
+        subtitle: tx("旧版视图", "Legacy view"),
+        badge: tx("旧版", "Legacy"),
+        icon: CalendarClock,
+        kw: "schedules legacy 定时 定时任务 调度 旧版",
+      },
+      {
+        page: "ledger",
+        label: explicitLocale === "en" ? "Ledger" : explicitLocale === "zh" ? "账本" : "Ledger 账本",
+        subtitle: tx("旧版视图", "Legacy view"),
+        badge: tx("旧版", "Legacy"),
+        icon: ClipboardList,
+        kw: "ledger legacy 账本 工作账本 旧版",
       },
     ];
     for (const p of pages) {
@@ -680,6 +717,8 @@ export function CommandPalette({
         groupId: "navigation",
         group: groupNav,
         title: p.label,
+        subtitle: p.subtitle,
+        badge: p.badge,
         keywords: `${p.label} ${p.kw}`,
         icon: p.icon,
         run: () => onNavigatePage(p.page),

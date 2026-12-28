@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { AlertTriangle, BookOpen, FileText, GitBranch, Link as LinkIcon, ListTodo, Plus, Terminal, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { RemoteLink } from "@/components/remote-link";
+import { LegacyViewBanner } from "@/components/legacy-view-banner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -203,6 +204,16 @@ export function LedgerPage({ query = "", onQuery }: { query?: string; onQuery: (
   const empty = loaded && sections.every((section) => groups[section]?.items?.length === 0 && !groups[section]?.error);
   const addLabel = tx("新增事项", "New item");
   return <div className="relative h-full min-w-0 overflow-y-auto p-4 sm:p-6 [overflow-wrap:anywhere]">
+    <div className="mb-4">
+      <LegacyViewBanner
+        view="ledger"
+        targetHref="#work-items"
+        titleZh="工作账本已整合至统一 Work Items 视图，旧版账本继续保持只读与编辑兼容。"
+        titleEn="Work Ledger entries are now unified in Work Items while this legacy view stays available."
+        actionZh="前往查看"
+        actionEn="Open Work Items"
+      />
+    </div>
     <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
       <h1 className="flex items-center gap-2 text-xl font-semibold">
         <BookOpen className="h-5 w-5" aria-hidden="true" />

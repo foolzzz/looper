@@ -70,7 +70,7 @@ function runStatusBadge(status: AutomationRunStatus, tx: (zh: string, en: string
  * `skipped_precheck` records, subject-key folding counts, and one-click `watch-pr` setup.
  * Gracefully hides on 403/404 with zero console errors.
  */
-export function AutomationsPanel() {
+export function AutomationsPanel({ showUnavailableFallback = false }: { showUnavailableFallback?: boolean } = {}) {
   const { tx } = useWorkLocale();
   const [automations, setAutomations] = useState<AutomationDefinition[]>([]);
   const [runs, setRuns] = useState<AutomationRun[]>([]);
@@ -120,7 +120,26 @@ export function AutomationsPanel() {
     fallbackPollMs: 30_000,
   });
 
-  if (unavailable) return null;
+  if (unavailable) {
+    if (!showUnavailableFallback) return null;
+    return (
+      <Card data-automations-panel-unavailable="">
+        <CardContent className="p-6 text-center text-xs text-muted-foreground space-y-2">
+          <p>
+            {tx(
+              "当前服务端尚未启用事件自动化（Automations）接口。",
+              "Event Automations are not enabled on this server.",
+            )}
+          </p>
+          <p>
+            <a href="#schedules" className="text-primary hover:underline">
+              {tx("前往历史 Schedules 页面 →", "Open legacy Schedules →")}
+            </a>
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
 
   const skippedCount = runs.filter((r) => r.status === "skipped_precheck").length;
   const totalFolded = runs.reduce((acc, r) => acc + (r.folded_count || 0), 0);
