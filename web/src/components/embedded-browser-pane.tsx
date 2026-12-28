@@ -5,17 +5,39 @@ import {
   ChevronDown,
   ChevronUp,
   Cookie,
+  Crosshair,
   Globe,
   Hand,
+  MessageSquarePlus,
   Plus,
   RefreshCw,
+  Sparkles,
+  SquareDashedMousePointer,
   Terminal,
+  Trash2,
   Wifi,
   X,
 } from "lucide-react";
+import { PageAnnotationDrawer } from "@/components/page-annotation-drawer";
+import {
+  PageAnnotationComposer,
+  type PageAnnotationDraft,
+  WebFrameAnnotationCanvas,
+} from "@/components/page-annotation-overlay";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  type AnnotationSelectionMode,
+  type AnnotationSeverity,
+  type AnnotationUpdatedSseEvent,
+  type PageAnnotation,
+  createPageAnnotation,
+  injectPageAnnotations,
+  listPageAnnotations,
+  updatePageAnnotation,
+} from "@/lib/api-browser-annotations";
 import { useWorkLocale } from "@/lib/i18n";
+import { realtimeHub } from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 import { callV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
@@ -49,6 +71,18 @@ export type EmbeddedBrowserTabEvent =
   | { type: "crashed"; tabId: string; reason: string }
   | { type: "cookies-updated"; profileId: string; domains: string[] };
 
+export interface PickedPageElement {
+  selectionMode: AnnotationSelectionMode;
+  cssSelector: string;
+  axRole: string;
+  axName: string;
+  elementTextExcerpt: string;
+  viewportRect: { x: number; y: number; width: number; height: number };
+  pageUrl: string;
+  pageTitle: string;
+  cropDataUrl?: string;
+}
+
 export interface EmbeddedBrowserBridge {
   listTabs(worktreeKey?: string): Promise<EmbeddedBrowserTabSummary[]>;
   openTab(req: {
@@ -59,6 +93,7 @@ export interface EmbeddedBrowserBridge {
   }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }>;
   closeTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
   navigate(tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
+  reloadTab?(tabId: string): Promise<{ ok: boolean; error?: string }>;
   syncBounds(req: {
     tabId: string;
     bounds: { x: number; y: number; width: number; height: number };
@@ -74,6 +109,15 @@ export interface EmbeddedBrowserBridge {
     domains?: Array<{ domain: string; count: number; cookieNames: string[] }>;
     error?: string;
   }>;
+  clearDomainCookies?(
+    profileId: string,
+    domain: string,
+  ): Promise<{ ok: boolean; removedCount?: number; error?: string }>;
+  startElementPicker?(
+    tabId: string,
+    mode: AnnotationSelectionMode,
+  ): Promise<{ ok: boolean; picked?: PickedPageElement; error?: string }>;
+  cancelElementPicker?(tabId: string): Promise<{ ok: boolean }>;
   onTabEvent(cb: (ev: EmbeddedBrowserTabEvent) => void): () => void;
 }
 
@@ -92,9 +136,17 @@ interface RemoteTabRow {
 interface FrameResponse {
   tab_id?: string;
   image_data_url?: string;
+  image_base64?: string;
+  media_type?: string;
   url?: string;
   title?: string;
   captured_at?: string;
+}
+
+interface StoredCookieDomain {
+  domain: string;
+  count: number;
+  updated_at?: string;
 }
 
 interface ConsoleEntry {
@@ -136,7 +188,59 @@ function normalizeRemoteTab(row: RemoteTabRow): EmbeddedBrowserTabSummary {
   };
 }
 
+export function resolveFrameDataUrl(res: FrameResponse): string | null {
+  if (typeof res.image_data_url === "string" && res.image_data_url.startsWith("data:image/")) {
+    return res.image_data_url;
+  }
+  if (typeof res.image_base64 === "string" && res.image_base64.trim().length > 0) {
+    const raw = res.image_base64.trim();
+    if (raw.startsWith("data:image/")) return raw;
+    const mediaType =
+      typeof res.media_type === "string" && res.media_type.startsWith("image/")
+        ? res.media_type
+        : "image/png";
+    return `data:${mediaType};base64,${raw}`;
+  }
+  return null;
+}
+
+export function extractValidHostname(rawUrl?: string): string {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.trim().toLowerCase();
+    if (!host || host.includes("*")) return "";
+    return host;
+  } catch {
+    return "";
+  }
+}
+
 const DEFAULT_PROFILES = ["default", "staging", "local-dev"];
+const AUTO_REFRESH_DEBOUNCE_MS = 800;
+const WORKER_FIX_ACTIVITY_KINDS = new Set([
+  "step_completed",
+  "worker_completed",
+  "work_result",
+  "commit",
+  "turn_completed",
+  "task_completed",
+  "worker_done",
+]);
+
+function autoRefreshStorageKey(worktreeKey: string): string {
+  return `looper.embeddedBrowser.autoRefresh:${worktreeKey}`;
+}
+
+function loadAutoRefreshPref(worktreeKey: string): boolean {
+  try {
+    const stored = window.localStorage.getItem(autoRefreshStorageKey(worktreeKey));
+    if (stored === "0" || stored === "false") return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
 
 export interface EmbeddedBrowserPaneProps {
   worktreeKey: string;
@@ -156,6 +260,7 @@ export interface EmbeddedBrowserPaneProps {
 export function EmbeddedBrowserPane({
   worktreeKey,
   sessionKey,
+  taskId,
   initialUrl = "http://localhost:3000",
   framePollMs = 1000,
 }: EmbeddedBrowserPaneProps) {
@@ -177,10 +282,26 @@ export function EmbeddedBrowserPane({
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [frameCapturedAt, setFrameCapturedAt] = useState<string>("");
 
+  // Auto-refresh on Worker fix (default ON, persisted per worktreeKey).
+  const [autoRefreshOnFix, setAutoRefreshOnFix] = useState<boolean>(() =>
+    loadAutoRefreshPref(worktreeKey),
+  );
+
   // Cookie import dialog state.
   const [cookieDialogOpen, setCookieDialogOpen] = useState(false);
   const [cookieDomainsInput, setCookieDomainsInput] = useState("");
   const [cookieBusy, setCookieBusy] = useState(false);
+  const [storedCookieDomains, setStoredCookieDomains] = useState<StoredCookieDomain[]>([]);
+
+  // Page annotations state (drawer collapsed by default).
+  const [pickMode, setPickMode] = useState<AnnotationSelectionMode>("element");
+  const [annotating, setAnnotating] = useState(false);
+  const [annotationDraft, setAnnotationDraft] = useState<PageAnnotationDraft | null>(null);
+  const [annotationDrawerOpen, setAnnotationDrawerOpen] = useState(false);
+  const [annotations, setAnnotations] = useState<PageAnnotation[]>([]);
+  const [annotationBusyId, setAnnotationBusyId] = useState<string | null>(null);
+  const [annotationBulkBusy, setAnnotationBulkBusy] = useState(false);
+  const [composerBusy, setComposerBusy] = useState(false);
 
   // Collapsible Console / Network drawer state (collapsed by default).
   const [telemetryOpen, setTelemetryOpen] = useState(false);
@@ -189,7 +310,33 @@ export function EmbeddedBrowserPane({
   const [networkEntries, setNetworkEntries] = useState<NetworkEntry[]>([]);
 
   const slotRef = useRef<HTMLDivElement>(null);
+  const webFrameImgRef = useRef<HTMLImageElement>(null);
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+
+  const autoRefreshRef = useRef(autoRefreshOnFix);
+  autoRefreshRef.current = autoRefreshOnFix;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const annotatingRef = useRef(annotating);
+  annotatingRef.current = annotating;
+  const annotationDraftRef = useRef(annotationDraft);
+  annotationDraftRef.current = annotationDraft;
+
+  useEffect(() => {
+    setAutoRefreshOnFix(loadAutoRefreshPref(worktreeKey));
+  }, [worktreeKey]);
+
+  const toggleAutoRefresh = () => {
+    setAutoRefreshOnFix((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(autoRefreshStorageKey(worktreeKey), next ? "1" : "0");
+      } catch {
+        // Ignore storage quota / private mode failures.
+      }
+      return next;
+    });
+  };
 
   // Sync URL bar when switching active tab.
   useEffect(() => {
@@ -264,12 +411,14 @@ export function EmbeddedBrowserPane({
     const slot = slotRef.current;
     if (!slot) return;
 
+    const overlayBlockingNativeView = cookieDialogOpen || annotationDraft !== null;
+
     const pushBounds = (visible: boolean) => {
       const rect = slot.getBoundingClientRect();
       void bridge.syncBounds({
         tabId: activeTabId,
         bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-        visible: visible && !cookieDialogOpen && rect.width > 0 && rect.height > 0,
+        visible: visible && !overlayBlockingNativeView && rect.width > 0 && rect.height > 0,
       });
     };
 
@@ -292,17 +441,31 @@ export function EmbeddedBrowserPane({
         visible: false,
       });
     };
-  }, [bridge, activeTabId, cookieDialogOpen]);
+  }, [bridge, activeTabId, cookieDialogOpen, annotationDraft]);
 
   // Remote / Web fallback frame polling — strictly active only while mounted, tab selected, and document visible.
   const fetchFrame = useCallback(async (tabId: string) => {
     try {
       const res = await callV1<FrameResponse>("/api/v1/browser/embedded_frame", { tab_id: tabId });
       if (isPendingConfirmation(res)) return;
-      if (typeof res.image_data_url === "string" && res.image_data_url.startsWith("data:image/")) {
-        setFrameSrc(res.image_data_url);
+      const resolvedSrc = resolveFrameDataUrl(res);
+      if (resolvedSrc) {
+        setFrameSrc(resolvedSrc);
       }
-      if (res.captured_at) setFrameCapturedAt(res.captured_at);
+      if (res.url || res.title) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.tabId === tabId
+              ? {
+                  ...t,
+                  url: typeof res.url === "string" && res.url ? res.url : t.url,
+                  title: typeof res.title === "string" && res.title ? res.title : t.title,
+                }
+              : t,
+          ),
+        );
+      }
+      setFrameCapturedAt(res.captured_at || new Date().toLocaleTimeString());
     } catch (err) {
       if (err instanceof V1Error && (err.status === 403 || err.status === 404)) {
         setCapabilityDisabled(true);
@@ -330,6 +493,164 @@ export function EmbeddedBrowserPane({
     };
   }, [isDesktopHost, activeTabId, capabilityDisabled, framePollMs, fetchFrame]);
 
+  // Reload helper shared by Refresh button, Crash reload, and Worker auto-refresh.
+  const reloadActiveTab = useCallback(
+    async (tab: EmbeddedBrowserTabSummary) => {
+      if (bridge) {
+        if (typeof bridge.reloadTab === "function") {
+          await bridge.reloadTab(tab.tabId);
+        } else {
+          await bridge.navigate(tab.tabId, tab.url);
+        }
+      } else {
+        await fetchFrame(tab.tabId);
+      }
+    },
+    [bridge, fetchFrame],
+  );
+
+  // Lazy-load page annotations for the current worktree/tab.
+  const loadAnnotations = useCallback(async () => {
+    if (!activeTabId || capabilityDisabled) return;
+    try {
+      const list = await listPageAnnotations({
+        worktree_key: worktreeKey,
+        tab_id: activeTabId,
+      });
+      setAnnotations(list);
+    } catch {
+      // Annotations capability may be disabled; keep UI clean without noisy errors.
+    }
+  }, [activeTabId, capabilityDisabled, worktreeKey]);
+
+  useEffect(() => {
+    if (activeTabId) {
+      void loadAnnotations();
+    } else {
+      setAnnotations([]);
+    }
+  }, [activeTabId, loadAnnotations]);
+
+  // Subscribe to `browser.annotation_updated` SSE events for multi-window real-time sync.
+  useEffect(() => {
+    if (capabilityDisabled) return;
+    return realtimeHub.subscribe(["browser.annotation_updated"], (_topic, raw) => {
+      const ev = raw as unknown as AnnotationUpdatedSseEvent;
+      const matchesWorktree = Boolean(ev.worktree_key && ev.worktree_key === worktreeKey);
+      const matchesTab = Boolean(ev.tab_id && activeTabRef.current?.tabId === ev.tab_id);
+      if (!matchesWorktree && !matchesTab) return;
+      void loadAnnotations();
+    });
+  }, [capabilityDisabled, worktreeKey, loadAnnotations]);
+
+  // Auto-refresh preview tab after Worker completes a fix turn (debounced 800ms, suppressed in humanControl/annotating).
+  useEffect(() => {
+    if (!taskId || capabilityDisabled) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsub = realtimeHub.subscribe(["task.activity", "live_worker.state"], (topic, data) => {
+      if (data.task_id && data.task_id !== taskId) return;
+      const isFixComplete =
+        (topic === "task.activity" && WORKER_FIX_ACTIVITY_KINDS.has(String(data.kind ?? ""))) ||
+        (topic === "live_worker.state" &&
+          (data.state === "idle" || data.state === "done" || data.state === "completed"));
+      if (!isFixComplete) return;
+      const currentTab = activeTabRef.current;
+      if (!autoRefreshRef.current || !currentTab || currentTab.humanControl) return;
+      if (annotatingRef.current || annotationDraftRef.current) return;
+
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        const latestTab = activeTabRef.current;
+        if (!autoRefreshRef.current || !latestTab || latestTab.humanControl) return;
+        if (annotatingRef.current || annotationDraftRef.current) return;
+        void reloadActiveTab(latestTab);
+        setNotice(tx("Worker 已更新，预览已自动刷新", "Worker updated, preview auto-refreshed"));
+      }, AUTO_REFRESH_DEBOUNCE_MS);
+    });
+    return () => {
+      unsub();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [taskId, capabilityDisabled, reloadActiveTab, tx]);
+
+  // Load stored cookie domains & prefill active tab hostname whenever the Cookie panel opens.
+  const loadStoredCookieDomains = useCallback(async () => {
+    try {
+      const res = await callV1<{ domains?: StoredCookieDomain[] }>(
+        "/api/v1/browser/cookie_import_list",
+        {},
+      );
+      if (!isPendingConfirmation(res)) {
+        setStoredCookieDomains(res.domains ?? []);
+      }
+    } catch {
+      // Optional endpoint when cookie store is empty or disabled.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cookieDialogOpen) return;
+    const host = extractValidHostname(activeTab?.url);
+    if (host) {
+      setCookieDomainsInput((prev) => (prev.trim() ? prev : host));
+    }
+    void loadStoredCookieDomains();
+  }, [cookieDialogOpen, activeTab?.url, loadStoredCookieDomains]);
+
+  // Start / cancel element picker (also bound to Cmd/Ctrl+Shift+A).
+  const handleStartAnnotate = useCallback(
+    async (modeOverride?: AnnotationSelectionMode) => {
+      if (!activeTab) return;
+      const targetMode = modeOverride ?? pickMode;
+      setError("");
+      setAnnotationDraft(null);
+
+      if (bridge && typeof bridge.startElementPicker === "function") {
+        setAnnotating(true);
+        try {
+          const res = await bridge.startElementPicker(activeTab.tabId, targetMode);
+          if (res.ok && res.picked) {
+            setAnnotationDraft(res.picked);
+          } else if (res.error && res.error !== "cancelled") {
+            setError(res.error);
+          }
+        } catch (err) {
+          setError(errorText(err));
+        } finally {
+          setAnnotating(false);
+        }
+      } else {
+        setAnnotating((v) => !v);
+      }
+    },
+    [activeTab, bridge, pickMode],
+  );
+
+  const handleCancelAnnotate = useCallback(() => {
+    if (bridge && activeTabId && typeof bridge.cancelElementPicker === "function") {
+      void bridge.cancelElementPicker(activeTabId);
+    }
+    setAnnotating(false);
+    setAnnotationDraft(null);
+  }, [activeTabId, bridge]);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "a") {
+        if (!activeTabRef.current) return;
+        ev.preventDefault();
+        if (annotatingRef.current) {
+          handleCancelAnnotate();
+        } else {
+          void handleStartAnnotate();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCancelAnnotate, handleStartAnnotate]);
+
   // Lazy-fetch Console / Network telemetry only when the drawer is expanded.
   const refreshTelemetry = useCallback(async () => {
     if (!activeTabId || capabilityDisabled) return;
@@ -346,7 +667,7 @@ export function EmbeddedBrowserPane({
         if (!isPendingConfirmation(res)) setNetworkEntries(res.entries ?? []);
       }
     } catch {
-      // Telemetry endpoint may be unavailable if Track B is not enabled yet.
+      // Telemetry endpoint may be unavailable if embedded browser is not enabled.
     }
   }, [activeTabId, capabilityDisabled, telemetryTab]);
 
@@ -432,11 +753,7 @@ export function EmbeddedBrowserPane({
     );
   };
 
-  const handleImportChromeCookies = async () => {
-    const domains = cookieDomainsInput
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const importDomains = async (domains: string[]) => {
     if (domains.length === 0) {
       setError(tx("请至少输入一个明确域名（不支持通配符）", "Enter at least one explicit domain (wildcards not allowed)"));
       return;
@@ -462,6 +779,7 @@ export function EmbeddedBrowserPane({
           );
           setCookieDialogOpen(false);
           setCookieDomainsInput("");
+          void loadStoredCookieDomains();
         }
       } else {
         const res = await callV1<{ total_cookies?: number }>("/api/v1/browser/cookie_import_chrome", {
@@ -480,6 +798,7 @@ export function EmbeddedBrowserPane({
         }
         setCookieDialogOpen(false);
         setCookieDomainsInput("");
+        void loadStoredCookieDomains();
       }
     } catch (err) {
       setError(errorText(err));
@@ -487,6 +806,167 @@ export function EmbeddedBrowserPane({
       setCookieBusy(false);
     }
   };
+
+  const handleImportChromeCookies = async () => {
+    const domains = cookieDomainsInput
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await importDomains(domains);
+  };
+
+  const handleClearCookieDomain = async (domain: string) => {
+    setCookieBusy(true);
+    setError("");
+    try {
+      if (bridge && typeof bridge.clearDomainCookies === "function") {
+        await bridge.clearDomainCookies(profileId, domain);
+      }
+      await callV1("/api/v1/browser/cookie_import_clear", { domain });
+      setStoredCookieDomains((prev) => prev.filter((item) => item.domain !== domain));
+      setNotice(
+        tx(`已清空域名 "${domain}" 的导入 Cookie`, `Cleared imported cookies for "${domain}"`),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setCookieBusy(false);
+    }
+  };
+
+  const formatDeliveryReceipt = (channel: string, count: number, elapsedMs?: number) => {
+    const msPart = typeof elapsedMs === "number" ? ` (${Math.max(1, Math.round(elapsedMs))}ms)` : "";
+    if (channel === "live_worker") {
+      return tx(
+        `已发送 ${count} 条页面批注至活跃 Live Worker${msPart}`,
+        `Delivered ${count} page annotation(s) to Live Worker${msPart}`,
+      );
+    }
+    if (channel === "session_queue") {
+      return tx(
+        `当前无活跃 Worker，已将 ${count} 条批注加入绑定会话队列（下次对话自动带入）${msPart}`,
+        `No live Worker active: queued ${count} annotation(s) into bound session queue${msPart}`,
+      );
+    }
+    return tx("未发现可发送的未处理批注", "No open annotations to deliver");
+  };
+
+  const handleSaveAnnotation = async (
+    payload: { commentText: string; severity: AnnotationSeverity },
+    andSend: boolean,
+  ) => {
+    if (!activeTab || !annotationDraft) return;
+    setComposerBusy(true);
+    setError("");
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      const created = await createPageAnnotation({
+        tab_id: activeTab.tabId,
+        worktree_key: worktreeKey,
+        session_key: sessionKey ?? activeTab.sessionKey ?? null,
+        selection_mode: annotationDraft.selectionMode,
+        page_url: annotationDraft.pageUrl || activeTab.url,
+        page_title: annotationDraft.pageTitle || activeTab.title,
+        css_selector: annotationDraft.cssSelector,
+        ax_role: annotationDraft.axRole,
+        ax_name: annotationDraft.axName,
+        element_text_excerpt: annotationDraft.elementTextExcerpt,
+        viewport_rect: annotationDraft.viewportRect,
+        crop_screenshot_base64: annotationDraft.cropDataUrl ?? null,
+        severity: payload.severity,
+        comment_text: payload.commentText,
+      });
+
+      if (andSend) {
+        const res = await injectPageAnnotations({
+          annotation_ids: [created.annotation_id],
+          tab_id: activeTab.tabId,
+          worktree_key: worktreeKey,
+          session_key: sessionKey ?? activeTab.sessionKey ?? null,
+          task_id: taskId ?? null,
+          delivery: "steer",
+        });
+        const elapsed =
+          (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+        setNotice(formatDeliveryReceipt(res.delivery_channel, res.injected_count, elapsed));
+      } else {
+        setNotice(tx("已保存页面批注", "Saved page annotation"));
+      }
+      setAnnotationDraft(null);
+      setAnnotating(false);
+      void loadAnnotations();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setComposerBusy(false);
+    }
+  };
+
+  const handleInjectOneAnnotation = async (annotationId: string) => {
+    if (!activeTab) return;
+    setAnnotationBusyId(annotationId);
+    setError("");
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      const res = await injectPageAnnotations({
+        annotation_ids: [annotationId],
+        tab_id: activeTab.tabId,
+        worktree_key: worktreeKey,
+        session_key: sessionKey ?? activeTab.sessionKey ?? null,
+        task_id: taskId ?? null,
+        delivery: "steer",
+      });
+      const elapsed =
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+      setNotice(formatDeliveryReceipt(res.delivery_channel, res.injected_count, elapsed));
+      void loadAnnotations();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setAnnotationBusyId(null);
+    }
+  };
+
+  const handleInjectAllOpen = async () => {
+    if (!activeTab) return;
+    setAnnotationBulkBusy(true);
+    setError("");
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      const res = await injectPageAnnotations({
+        tab_id: activeTab.tabId,
+        worktree_key: worktreeKey,
+        session_key: sessionKey ?? activeTab.sessionKey ?? null,
+        task_id: taskId ?? null,
+        delivery: "steer",
+      });
+      const elapsed =
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+      setNotice(formatDeliveryReceipt(res.delivery_channel, res.injected_count, elapsed));
+      void loadAnnotations();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setAnnotationBulkBusy(false);
+    }
+  };
+
+  const handleDismissAnnotation = async (annotationId: string) => {
+    setAnnotationBusyId(annotationId);
+    setError("");
+    try {
+      await updatePageAnnotation({ annotation_id: annotationId, status: "dismissed" });
+      setAnnotations((prev) =>
+        prev.map((a) => (a.annotation_id === annotationId ? { ...a, status: "dismissed" } : a)),
+      );
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setAnnotationBusyId(null);
+    }
+  };
+
+  const openAnnotationCount = annotations.filter((a) => a.status === "open").length;
 
   if (capabilityDisabled) {
     return (
@@ -557,16 +1037,94 @@ export function EmbeddedBrowserPane({
           title={tx("刷新", "Refresh")}
           aria-label={tx("刷新", "Refresh")}
           onClick={() => {
-            if (isDesktopHost && activeTabId) {
-              void bridge?.navigate(activeTabId, urlInput);
-            } else if (activeTabId) {
-              void fetchFrame(activeTabId);
+            if (activeTab) {
+              void reloadActiveTab(activeTab);
             } else {
               void loadTabs();
             }
           }}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+        </Button>
+
+        {/* Annotate Mode & Picker Trigger */}
+        <div className="inline-flex items-center rounded-md border border-border/80 bg-background">
+          <Button
+            type="button"
+            size="sm"
+            variant={annotating ? "default" : "ghost"}
+            disabled={!activeTabId}
+            data-annotate-trigger=""
+            title={tx("标注页面元素 (⌘⇧A)", "Annotate page element (⌘⇧A)")}
+            className="h-7 gap-1 rounded-r-none px-2 text-xs"
+            onClick={() => (annotating ? handleCancelAnnotate() : void handleStartAnnotate())}
+          >
+            {pickMode === "region" ? (
+              <SquareDashedMousePointer className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{annotating ? tx("取消标注", "Cancel") : tx("标注元素", "Annotate")}</span>
+          </Button>
+          <button
+            type="button"
+            disabled={!activeTabId}
+            data-annotate-mode-toggle=""
+            aria-label={
+              pickMode === "element"
+                ? tx("切换为框选区域模式", "Switch to region selection mode")
+                : tx("切换为点选元素模式", "Switch to element selection mode")
+            }
+            title={
+              pickMode === "element"
+                ? tx("当前：点选元素（点击切换框选）", "Mode: Element (click for Region)")
+                : tx("当前：框选区域（点击切换点选）", "Mode: Region (click for Element)")
+            }
+            onClick={() => setPickMode((m) => (m === "element" ? "region" : "element"))}
+            className="h-7 border-l border-border/80 px-1.5 text-[10px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+          >
+            {pickMode === "element" ? tx("点选", "Elem") : tx("框选", "Box")}
+          </button>
+        </div>
+
+        {/* Annotations Drawer Toggle (collapsed by default) */}
+        <Button
+          type="button"
+          size="sm"
+          variant={annotationDrawerOpen ? "outline" : "ghost"}
+          data-annotations-drawer-toggle=""
+          className={cn("h-7 gap-1 px-2 text-xs", annotationDrawerOpen && "bg-primary/10 text-primary")}
+          onClick={() => setAnnotationDrawerOpen((v) => !v)}
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{tx("批注", "Notes")}</span>
+          {openAnnotationCount > 0 && (
+            <Badge
+              variant="default"
+              data-annotations-open-badge=""
+              className="h-4 min-w-[16px] px-1 text-[10px] leading-none"
+            >
+              {openAnnotationCount}
+            </Badge>
+          )}
+        </Button>
+
+        {/* Auto-refresh on Worker fix toggle */}
+        <Button
+          type="button"
+          size="sm"
+          variant={autoRefreshOnFix ? "outline" : "ghost"}
+          aria-pressed={autoRefreshOnFix}
+          data-auto-refresh-toggle=""
+          title={tx(
+            "Worker 完成改动后自动防抖刷新当前预览（人工接管或标注时自动抑制）",
+            "Auto-refresh preview after Worker completes edits (suppressed during human control or annotating)",
+          )}
+          className={cn("h-7 gap-1 px-2 text-xs", autoRefreshOnFix && "bg-primary/10 text-primary")}
+          onClick={toggleAutoRefresh}
+        >
+          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{tx("改完自动刷新", "Auto-refresh")}</span>
         </Button>
 
         <Button
@@ -649,8 +1207,8 @@ export function EmbeddedBrowserPane({
           <span className="inline-flex items-center gap-1.5">
             <Hand className="h-3.5 w-3.5" aria-hidden="true" />
             {tx(
-              "人工接管中：已暂停 Agent 对该标签页的自动写操作（只读快照不受影响）。",
-              "Human control active: automated writes are paused for this tab.",
+              "人工接管中：已暂停 Agent 对该标签页的自动写操作与自动刷新（只读快照不受影响）。",
+              "Human control active: automated writes and auto-refresh are paused for this tab.",
             )}
           </span>
           <Button
@@ -681,7 +1239,7 @@ export function EmbeddedBrowserPane({
             size="sm"
             variant="outline"
             className="h-6 px-2 text-xs"
-            onClick={() => void bridge?.navigate(activeTab.tabId, activeTab.url)}
+            onClick={() => void reloadActiveTab(activeTab)}
           >
             {tx("重新加载", "Reload")}
           </Button>
@@ -703,6 +1261,7 @@ export function EmbeddedBrowserPane({
       {notice && (
         <div
           role="status"
+          data-embedded-browser-notice=""
           className="flex shrink-0 items-center justify-between gap-2 border-b border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-800 dark:text-emerald-200"
         >
           <span className="truncate">{notice}</span>
@@ -754,6 +1313,74 @@ export function EmbeddedBrowserPane({
               {cookieBusy ? tx("导入中…", "Importing…") : tx("导入/刷新", "Import / Refresh")}
             </Button>
           </div>
+
+          {storedCookieDomains.length > 0 && (
+            <div data-cookie-stored-list="" className="space-y-1 border-t border-border/70 pt-2">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {tx("已导入域名（仅元数据，不含值）", "Imported domains (metadata only)")}
+              </div>
+              <div className="flex flex-col gap-1">
+                {storedCookieDomains.map((item) => (
+                  <div
+                    key={item.domain}
+                    data-cookie-domain-row={item.domain}
+                    className="flex items-center justify-between gap-2 rounded border border-border/60 bg-background px-2 py-1"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-mono text-[11px] text-foreground">{item.domain}</span>
+                      <Badge variant="secondary" className="text-[10px]">
+                        {item.count}
+                      </Badge>
+                      {item.updated_at && (
+                        <span className="truncate text-[10px] text-muted-foreground">
+                          {item.updated_at}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={cookieBusy}
+                        data-cookie-refresh={item.domain}
+                        className="h-6 px-1.5 text-[11px]"
+                        onClick={() => void importDomains([item.domain])}
+                      >
+                        <RefreshCw className="mr-1 h-3 w-3" aria-hidden="true" />
+                        {tx("刷新", "Refresh")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={cookieBusy}
+                        data-cookie-clear={item.domain}
+                        className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-destructive"
+                        onClick={() => void handleClearCookieDomain(item.domain)}
+                      >
+                        <Trash2 className="mr-1 h-3 w-3" aria-hidden="true" />
+                        {tx("清空", "Clear")}
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Annotation Composer (displayed after picking an element/region in Desktop or Web mode) */}
+      {annotationDraft && (
+        <div className="shrink-0 border-b border-border bg-muted/20 p-2.5">
+          <PageAnnotationComposer
+            draft={annotationDraft}
+            busy={composerBusy}
+            onSaveOnly={(p) => handleSaveAnnotation(p, false)}
+            onSaveAndSend={(p) => handleSaveAnnotation(p, true)}
+            onCancel={() => setAnnotationDraft(null)}
+          />
         </div>
       )}
 
@@ -777,11 +1404,26 @@ export function EmbeddedBrowserPane({
             className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto p-2"
           >
             {frameSrc ? (
-              <img
-                src={frameSrc}
-                alt={activeTab?.title || activeTab?.url || tx("共享浏览器画面", "Shared browser frame")}
-                className="max-h-full max-w-full rounded border border-border object-contain shadow-sm"
-              />
+              <div className="relative inline-flex max-h-full max-w-full">
+                <img
+                  ref={webFrameImgRef}
+                  src={frameSrc}
+                  alt={activeTab?.title || activeTab?.url || tx("共享浏览器画面", "Shared browser frame")}
+                  className="max-h-full max-w-full rounded border border-border object-contain shadow-sm"
+                />
+                <WebFrameAnnotationCanvas
+                  active={annotating}
+                  mode={pickMode}
+                  imgRef={webFrameImgRef}
+                  pageUrl={activeTab?.url || urlInput}
+                  pageTitle={activeTab?.title || ""}
+                  onPicked={(draft) => {
+                    setAnnotating(false);
+                    setAnnotationDraft(draft);
+                  }}
+                  onCancel={handleCancelAnnotate}
+                />
+              </div>
             ) : (
               <div className="flex flex-col items-center gap-1.5 text-xs text-muted-foreground">
                 <Camera className="h-5 w-5 opacity-60" aria-hidden="true" />
@@ -800,6 +1442,18 @@ export function EmbeddedBrowserPane({
           </div>
         )}
       </div>
+
+      {/* Collapsible Page Annotations Drawer (collapsed by default) */}
+      <PageAnnotationDrawer
+        open={annotationDrawerOpen}
+        annotations={annotations}
+        busyId={annotationBusyId}
+        bulkBusy={annotationBulkBusy}
+        onClose={() => setAnnotationDrawerOpen(false)}
+        onInjectOne={handleInjectOneAnnotation}
+        onInjectAllOpen={handleInjectAllOpen}
+        onDismissOne={handleDismissAnnotation}
+      />
 
       {/* Collapsible Console / Network Telemetry Drawer */}
       {telemetryOpen && (
