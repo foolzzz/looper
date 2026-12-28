@@ -531,7 +531,7 @@ def _build_task_excerpt(ctx: Mapping[str, Any]) -> tuple[str, str, list[str], li
         lines.append("Rework / Failed Attempts:")
         lines.extend(rework_lines[:12])
 
-    excerpt = "\n".join(lines)[:MAX_PROMPT_EXCERPT_CHARS]
+    excerpt = deep_sanitize_text("\n".join(lines))[:MAX_PROMPT_EXCERPT_CHARS]
     title = deep_sanitize_text(f"Task rework regression ({task_id}): {req[:80] or status}")[:MAX_TITLE_CHARS]
     default_expected = ["verify"]
     default_forbidden = [f"failure_kind={failure_kinds[0]}"] if failure_kinds else ["Unhandled exception"]
@@ -586,6 +586,8 @@ async def export_task_case(
         raise EvalFlywheelError("either task_id or circuit_break_id is required")
     if target_mode not in VALID_TARGET_MODES:
         raise EvalFlywheelError(f"target_mode must be one of: {', '.join(VALID_TARGET_MODES)}")
+    if target_mode == "repo_evals" and repo_root is None:
+        raise EvalFlywheelError("repo_root must be configured when target_mode is 'repo_evals'")
 
     source_kind: SourceKind
     source_ref: str
