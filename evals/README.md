@@ -2712,3 +2712,36 @@ uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regressi
   --case-budget-usd 1.00 --total-cap-usd 5.00 \
   --pg-url "$LOOPER_EVAL_DATABASE_URL" --out-dir "$EVAL_OUT/side-run-override-real"
 ```
+
+## Deterministic flywheel CI gate (`evals/prompt_regression/flywheel_cases`)
+
+Zero-LLM, zero-network, zero-database regression cases exported under
+`evals/prompt_regression/flywheel_cases/*.json`. Every pull request runs
+`tests/test_eval_flywheel_ci_gate.py`, which enforces two layers:
+
+1. **Schema & public-repository privacy red-line**: closed JSON Schema conformance (`schema.json`),
+   filename/`case_id` match, `eval_flywheel.scan_privacy_violations` red-line check, and
+   `redaction_sha256` digest verification.
+2. **Executable backend contract verifiers** (`evals/prompt_regression/flywheel_contract_runner.py`):
+   each case's `contract_target` runs a deterministic Python verifier against real Looper backend
+   guard logic (both negative fail-closed and positive control assertions) and checks the result
+   against `expected_patterns` and `forbidden_patterns`.
+
+Registered deterministic flywheel cases (8 total):
+
+| case_id | source_kind | contract_target | what it guards |
+|---|---|---|---|
+| `browser-verify-console-error-blocks-merge` | `task_rework` | `browser_verify_console_error_blocks_merge` | Blocks `ChangePackage` merge when browser self-verification reports `console_error_cnt > 0` or missing evidence |
+| `interrupted-run-failure-classification` | `incident` | `interrupted_run_classification` | Classifies interrupted worker runs explicitly as `interrupted` / `aborted_no_result`, never `completed` |
+| `remote-exec-broker-fail-closed` | `incident` | `remote_exec_broker_fail_closed` | Fails closed (`RemoteBrokerRequiredError` / `plaintext_secret_refused`) when a remote host requires a Credential Broker tunnel |
+| `room-peer-ack-loop-guard` | `incident` | `room_peer_ack_loop_guard` | Suppresses idle peer wakeups on `info`/`announce` broadcasts, `resolved_by=peer` notes, and multi-round replies (`round_no >= 2`) |
+| `sample-unpriced-guard` | `task_rework` | `unpriced_cost_guard` | Keeps `cost_status=unknown` for `cost_usd IS NULL` unpriced runs without coercing NULL to `$0.00` |
+| `terminal-task-wake-rejection` | `incident` | `terminal_task_wake_rejection` | Rejects implicit wakeups or status transitions on terminal (`done`/`cancelled`) work items with `terminal_requires_reopen` unless `reopen=true` |
+| `unattended-failure-no-blocking-gate` | `task_rework` | `unattended_failure_no_gate` | Classifies unattended task timeout/failure without opening a blocking user gate |
+| `unpriced-runs-four-cause-diagnosis` | `task_rework` | `unpriced_runs_four_cause_diagnosis` | Classifies all ended `cost_usd IS NULL` runs mutually exclusively across 4 causes (`missing_catalog_price`, `subscription_oauth`, `aborted_no_result`, `model_alias_mismatch`) with `cost_status=unknown` |
+
+Run the zero-LLM flywheel CI gate locally:
+
+```bash
+uv run --extra test python -m pytest tests/test_eval_flywheel_ci_gate.py
+```
