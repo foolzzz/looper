@@ -18,6 +18,29 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-12-28
+
+### Changed
+
+- **Unified Work Items & Automations workbench navigation**: streamlined the Work top bar from 9 flat tabs down to 5 primary tabs (`Sessions`, `Work Items`, `Automations`, `Overview`, `Tasks`) plus a collapsible `More` menu for secondary and legacy views (`Messages`, `Memory`, `Incidents`, `Gates`, `Schedules`, `Ledger`, `Intents`).
+- **Zero-breaking legacy deep-link compatibility**: `#gates`, `#schedules`, and `#ledger` continue to render their full views with dismissible migration banners pointing to `#work-items` and `#automations`, while `GlobalAttentionPill` jumps directly to `#work-items` and deduplicates overlapping sidebar badges.
+- **Command Palette & cross-view entrypoints**: promoted `Work Items` and `Automations` in `⌘K` navigation with bilingual and legacy keyword aliases, added direct links from Overview and Settings Scheduler, and kept zero new startup `/api/v1/*` requests.
+
+### Added
+
+- **macOS Desktop intelligence-loop health & Quick Ask inline visuals**: Added a collapsible single-line health strip in Fleet Popover (showing Bot memory hit rate, smart routing circuit breakers, and 7-point Mode C desktop diagnostics with one-click macOS System Settings links), View menu shortcuts for Intelligence Loop and Mode C Desktop Doctor, and CSP-hardened sandboxed Inline Visuals cards in Quick Ask with theme synchronization and token-authenticated resize handling.
+- **iOS native observability parity (Swift 6)**: Added `Sendable` + `Codable` models and graceful 404/501 fallback clients in `LooperKit` for `/api/v1/metrics/intelligence_loop`, `/api/v1/browser/desktop_doctor`, `/api/v1/browser/embedded_tabs_list`, `/api/v1/browser/annotation_list`, and `/api/v1/browser/verify_list`; surfaced read-only Intelligence Loop and Mode C Desktop Doctor sections in `OpsMonitorView` and read-only Browser & Annotations summaries in `TaskWorkspaceDetailView` with `zh`/`en` localization and light/dark theme support.
+
+- **Deterministic zero-LLM eval flywheel CI gate for N1–N3 regression invariants**:
+  added 5 public-safe, redacted regression cases under
+  `evals/prompt_regression/flywheel_cases/` (`room-peer-ack-loop-guard`,
+  `terminal-task-wake-rejection`, `remote-exec-broker-fail-closed`,
+  `browser-verify-console-error-blocks-merge`, and
+  `unpriced-runs-four-cause-diagnosis`), backed by real zero-LLM backend
+  contract verifiers in `evals/prompt_regression/flywheel_contract_runner.py`
+  and bidirectional `evals/README.md` count verification in
+  `tests/test_eval_flywheel_ci_gate.py`.
+
 ## [2.17.3] - 2026-12-28
 
 ### Changed
