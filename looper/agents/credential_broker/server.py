@@ -108,15 +108,31 @@ def _extract_host_header(headers: list[tuple[bytes, bytes]]) -> str:
 
 
 def _valid_loopback_host(host_header: str, port: int) -> bool:
+    """Validate that ``Host`` targets loopback only (DNS rebinding guard).
+
+    Accepts ``127.0.0.1``, ``localhost``, ``[::1]``, and any of those with a
+    valid TCP port ``1..65535`` so SSH reverse tunnels (which bind an ephemeral
+    remote loopback port forwarding to ``self.port``) pass cleanly while any
+    non-loopback hostname is rejected.
+    """
+    del port
     if not host_header:
         return False
-    allowed = {
-        "127.0.0.1",
-        "localhost",
-        f"127.0.0.1:{port}",
-        f"localhost:{port}",
-    }
-    return host_header in allowed
+    host = host_header.strip().lower()
+    if host in ("127.0.0.1", "localhost", "[::1]"):
+        return True
+    if host.startswith("[::1]:"):
+        port_part = host[6:]
+    elif host.startswith("127.0.0.1:"):
+        port_part = host[10:]
+    elif host.startswith("localhost:"):
+        port_part = host[10:]
+    else:
+        return False
+    if not port_part.isdigit():
+        return False
+    port_num = int(port_part)
+    return 1 <= port_num <= 65535
 
 
 def _parse_route_target(raw_target: str) -> tuple[str | None, str]:

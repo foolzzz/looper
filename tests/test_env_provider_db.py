@@ -72,8 +72,10 @@ def test_ssh_devbox_driver_uses_exec_argv_without_local_shell(monkeypatch: pytes
     assert len(captured) == 1
     argv, kwargs = captured[0]
     assert list(argv[:5]) == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-    assert argv[5] == "dev@box.example.com"
-    assert "/srv/remote/repo" in argv[6]
+    assert "ServerAliveInterval=5" in argv
+    assert "ServerAliveCountMax=3" in argv
+    assert argv[-2] == "dev@box.example.com"
+    assert "/srv/remote/repo" in argv[-1]
     assert kwargs["start_new_session"] is True
     assert res.endpoint_meta["ssh_host"] == "dev@box.example.com"
     assert res.endpoint_meta["remote_workdir"] == "/srv/remote/repo"

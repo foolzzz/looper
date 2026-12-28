@@ -16,7 +16,9 @@ channel on top of Track B's Host Credential Broker:
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import shlex
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -28,7 +30,14 @@ from ..db import execution_hosts as db_execution_hosts
 from . import credential_broker, env_provider, workspace_hooks
 
 SSH_ALLOCATED_PORT_RE = re.compile(r"Allocated port (\d+) for remote forward", re.IGNORECASE)
+SSH_PORT_CONFLICT_RE = re.compile(
+    r"(remote port forwarding failed|cannot listen to port|address already in use)",
+    re.IGNORECASE,
+)
+_GIT_REF_RE = re.compile(r"^[a-zA-Z0-9._/@^~-]{1,128}$")
+_SAFE_INSTANCE_ID_RE = re.compile(r"[^a-zA-Z0-9._-]")
 DEFAULT_TUNNEL_STARTUP_TIMEOUT_SECONDS = 15.0
+DEFAULT_TUNNEL_PORT_RETRIES = 3
 BROKER_ENABLE_HINT = "loopercli credential-broker update-config --enabled true"
 
 
@@ -210,6 +219,7 @@ def build_reverse_tunnel_ssh_argv(
     remote_bind_port: int = 0,
     remote_command: str | None = None,
     connect_timeout_seconds: int = env_provider.SSH_CONNECT_TIMEOUT_SECONDS,
+    transport: env_provider.SshTransportOptions | None = None,
 ) -> list[str]:
     """Build a direct-exec SSH argv list for a Credential Broker reverse tunnel.
 
@@ -217,34 +227,33 @@ def build_reverse_tunnel_ssh_argv(
     remote host can only reach the host Credential Broker via loopback and never
     receives plaintext provider API keys.
     """
-    validated_host = env_provider.validate_ssh_host(ssh_host)
+    env_provider.validate_ssh_host(ssh_host)
     if not (1 <= int(local_broker_port) <= 65535):
         raise RemoteExecutionError("local_broker_port must be in 1..65535")
     if not (0 <= int(remote_bind_port) <= 65535):
         raise RemoteExecutionError("remote_bind_port must be in 0..65535")
 
-    argv = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
+    opts = transport or env_provider.SshTransportOptions(
+        connect_timeout_seconds=max(1, int(connect_timeout_seconds)),
+    )
+    extra_args: list[str] = [
         "-o",
         "ExitOnForwardFailure=yes",
-        "-o",
-        f"ConnectTimeout={max(1, int(connect_timeout_seconds))}",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=3",
         "-R",
         f"127.0.0.1:{int(remote_bind_port)}:127.0.0.1:{int(local_broker_port)}",
     ]
+    if int(remote_bind_port) == 0:
+        # OpenSSH prints "Allocated port <N> for remote forward" at LogLevel INFO.
+        # Command-line -o takes precedence over LogLevel ERROR/QUIET in ~/.ssh/config.
+        extra_args.extend(["-o", "LogLevel=INFO"])
     if remote_command is None:
-        argv.append("-N")
-        argv.append(validated_host)
-    else:
-        argv.append(validated_host)
-        argv.append(remote_command)
-    return argv
+        extra_args.append("-N")
+    return env_provider.SshDevboxDriver.build_ssh_argv(
+        ssh_host,
+        remote_command,
+        transport=opts,
+        extra_ssh_args=extra_args,
+    )
 
 
 def build_remote_broker_env(
@@ -306,20 +315,34 @@ class SshReverseTunnel:
         local_broker_port: int,
         remote_bind_port: int = 0,
         startup_timeout_seconds: float = DEFAULT_TUNNEL_STARTUP_TIMEOUT_SECONDS,
+        transport: env_provider.SshTransportOptions | None = None,
+        max_port_retries: int = DEFAULT_TUNNEL_PORT_RETRIES,
     ) -> None:
         self.ssh_host = env_provider.validate_ssh_host(ssh_host)
         self.local_broker_port = int(local_broker_port)
         self.remote_bind_port = int(remote_bind_port)
         self.startup_timeout_seconds = max(1.0, float(startup_timeout_seconds))
+        self.transport = transport
+        self.max_port_retries = max(1, min(10, int(max_port_retries)))
         self.allocated_remote_port: int | None = None
+        self.attempts_made: int = 0
         self._proc: asyncio.subprocess.Process | None = None
 
-    async def start(self) -> int:
-        """Start the SSH reverse tunnel and return the bound remote loopback port."""
+    @property
+    def is_alive(self) -> bool:
+        """Return True while the backing SSH tunnel subprocess is still running."""
+        return self._proc is not None and self._proc.returncode is None
+
+    async def _start_once(self, bind_port: int) -> tuple[int | None, str, bool]:
+        """Attempt one SSH reverse tunnel startup.
+
+        Returns ``(allocated_port, error_detail, is_port_conflict)``.
+        """
         argv = build_reverse_tunnel_ssh_argv(
             self.ssh_host,
             local_broker_port=self.local_broker_port,
-            remote_bind_port=self.remote_bind_port,
+            remote_bind_port=bind_port,
+            transport=self.transport,
         )
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -329,14 +352,24 @@ class SshReverseTunnel:
             start_new_session=True,
         )
         self._proc = proc
-        if self.remote_bind_port > 0:
-            self.allocated_remote_port = self.remote_bind_port
-            return self.remote_bind_port
+        assert proc.stderr is not None
+
+        if bind_port > 0:
+            # Wait briefly to catch immediate ExitOnForwardFailure=yes exits on busy ports.
+            try:
+                async with asyncio.timeout(min(0.4, self.startup_timeout_seconds)):
+                    await proc.wait()
+            except TimeoutError:
+                self.allocated_remote_port = bind_port
+                return bind_port, "", False
+            err_bytes = await proc.stderr.read()
+            detail = err_bytes.decode("utf-8", errors="replace").strip()
+            await self.close()
+            return None, detail[:300], bool(SSH_PORT_CONFLICT_RE.search(detail))
 
         # Read stderr until OpenSSH reports "Allocated port <N> for remote forward" or exits.
         deadline = time.monotonic() + self.startup_timeout_seconds
         stderr_lines: list[str] = []
-        assert proc.stderr is not None
         try:
             async with asyncio.timeout(self.startup_timeout_seconds):
                 while True:
@@ -348,7 +381,7 @@ class SshReverseTunnel:
                     match = SSH_ALLOCATED_PORT_RE.search(line)
                     if match:
                         self.allocated_remote_port = int(match.group(1))
-                        return self.allocated_remote_port
+                        return self.allocated_remote_port, "", False
                     if time.monotonic() > deadline:
                         break
         except TimeoutError:
@@ -360,15 +393,132 @@ class SshReverseTunnel:
 
         await self.close()
         detail = "; ".join(stderr_lines[-3:])[:300]
+        return None, detail, bool(SSH_PORT_CONFLICT_RE.search(detail))
+
+    async def start(self) -> int:
+        """Start the SSH reverse tunnel (retrying on remote port conflict) and return remote port."""
+        bind_port = self.remote_bind_port
+        last_detail = ""
+        last_conflict = False
+        for attempt in range(1, self.max_port_retries + 1):
+            self.attempts_made = attempt
+            port, detail, is_conflict = await self._start_once(bind_port)
+            if port is not None:
+                return port
+            last_detail = detail
+            last_conflict = is_conflict
+            if not is_conflict or attempt >= self.max_port_retries:
+                break
+            # Fall back to ephemeral port allocation on fixed-port conflict.
+            bind_port = 0
+            await asyncio.sleep(min(0.5, 0.1 * attempt))
+
+        code = "tunnel_port_conflict" if last_conflict else "tunnel_failed"
         raise RemoteExecutionError(
             f"SSH reverse tunnel to {self.ssh_host} failed to allocate remote port"
-            + (f": {detail}" if detail else ""),
-            code="tunnel_failed",
+            + (f": {last_detail}" if last_detail else ""),
+            code=code,
         )
+
+    async def ensure_alive(self) -> int:
+        """Return the active remote port, restarting the tunnel if it disconnected."""
+        if self.is_alive and self.allocated_remote_port is not None:
+            return self.allocated_remote_port
+        await self.close()
+        return await self.start()
+
+    async def verify_remote_health(self, *, timeout_seconds: float = 8.0) -> dict[str, Any]:
+        """Verify tunnel liveness, remote ``GET /healthz`` round-trip, and 0 plaintext env secrets."""
+        started = time.monotonic()
+        if not self.is_alive or self.allocated_remote_port is None:
+            return {
+                "ok": False,
+                "healthz_ok": False,
+                "leaked_env_vars": [],
+                "rtt_ms": 0,
+                "error": "SSH reverse tunnel is not alive",
+            }
+        port = int(self.allocated_remote_port)
+        sensitive_pattern = "|".join(sorted(credential_broker.SENSITIVE_PROVIDER_ENV_VARS))
+        probe_script = (
+            f"env | grep -E '^({sensitive_pattern})=' || true; "
+            "echo __BROKER_HEALTHZ__; "
+            f"if command -v python3 >/dev/null 2>&1; then "
+            f"python3 -c 'import urllib.request; print(urllib.request.urlopen(\"http://127.0.0.1:{port}/healthz\", timeout=4).read().decode())'; "
+            f"elif command -v curl >/dev/null 2>&1; then "
+            f"curl -fsS --max-time 4 http://127.0.0.1:{port}/healthz; "
+            "else echo '__NO_HTTP_CLIENT__'; fi"
+        )
+        argv = env_provider.SshDevboxDriver.build_ssh_argv(
+            self.ssh_host,
+            probe_script,
+            transport=self.transport,
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            async with asyncio.timeout(max(1.0, float(timeout_seconds))):
+                out_bytes, err_bytes = await proc.communicate()
+        except TimeoutError:
+            timed_out = True
+            out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+
+        rtt_ms = max(0, int((time.monotonic() - started) * 1000))
+        stdout = out_bytes.decode("utf-8", errors="replace")
+        stderr = err_bytes.decode("utf-8", errors="replace").strip()
+        if timed_out or proc.returncode != 0:
+            return {
+                "ok": False,
+                "healthz_ok": False,
+                "leaked_env_vars": [],
+                "rtt_ms": rtt_ms,
+                "error": f"remote health probe failed (rc={proc.returncode}, timed_out={timed_out}): {stderr[:200]}",
+            }
+
+        env_part, _, health_part = stdout.partition("__BROKER_HEALTHZ__")
+        leaked_vars = [
+            ln.split("=", 1)[0].strip()
+            for ln in env_part.splitlines()
+            if "=" in ln and not credential_broker.is_broker_token(ln.split("=", 1)[1].strip())
+        ]
+        health_text = health_part.strip()
+        healthz_ok = False
+        health_payload: dict[str, Any] = {}
+        if health_text and health_text != "__NO_HTTP_CLIENT__":
+            try:
+                parsed = json.loads(health_text.splitlines()[-1].strip())
+                if isinstance(parsed, dict) and parsed.get("ok") is True:
+                    healthz_ok = True
+                    health_payload = parsed
+            except json.JSONDecodeError:
+                healthz_ok = False
+
+        ok = healthz_ok and not leaked_vars
+        error = ""
+        if leaked_vars:
+            error = f"remote shell exposes plaintext provider keys: {', '.join(leaked_vars)}"
+        elif not healthz_ok:
+            error = f"remote /healthz probe over tunnel did not return ok=true (got: {health_text[:160]})"
+        return {
+            "ok": ok,
+            "healthz_ok": healthz_ok,
+            "healthz_payload": health_payload,
+            "leaked_env_vars": leaked_vars,
+            "allocated_remote_port": port,
+            "rtt_ms": rtt_ms,
+            "error": error,
+        }
 
     async def close(self) -> None:
         proc = self._proc
         self._proc = None
+        self.allocated_remote_port = None
         if proc is None:
             return
         if proc.returncode is None:
@@ -380,3 +530,185 @@ class SshReverseTunnel:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
+
+
+def validate_git_remote_url(url: str) -> str:
+    """Validate an optional git remote URL for self-healing remote repository initialization."""
+    if not isinstance(url, str):
+        raise RemoteExecutionError("git_remote_url must be a string", code="invalid_git_remote_url")
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("-"):
+        raise RemoteExecutionError("git_remote_url cannot start with '-'", code="invalid_git_remote_url")
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r", " ", "\t")):
+        raise RemoteExecutionError("git_remote_url contains disallowed whitespace/control chars", code="invalid_git_remote_url")
+    return cleaned
+
+
+def validate_git_ref(ref: str) -> str:
+    """Validate a git ref/branch/commit name strictly (blocks option injection)."""
+    cleaned = str(ref or "HEAD").strip() or "HEAD"
+    if cleaned.startswith("-") or not _GIT_REF_RE.fullmatch(cleaned) or ".." in cleaned:
+        raise RemoteExecutionError(f"invalid git ref: {ref!r}", code="invalid_git_ref")
+    return cleaned
+
+
+async def prepare_remote_git_worktree(
+    ssh_host: str,
+    remote_workdir: str,
+    instance_id: str,
+    *,
+    transport: env_provider.SshTransportOptions | None = None,
+    git_remote_url: str = "",
+    base_ref: str = "HEAD",
+    auto_init_clone: bool = True,
+    timeout_seconds: int = 120,
+) -> dict[str, Any]:
+    """Ensure ``remote_workdir`` is an initialized git repo and create an isolated per-run worktree.
+
+    - Normalizes ``remote_workdir`` (supporting ``~`` / ``~/...``).
+    - If the directory is missing or not a git repository:
+      - When ``git_remote_url`` is configured and ``auto_init_clone`` is True, self-heals via ``git clone``.
+      - Otherwise returns ``ok=False`` with ``code='remote_repo_uninitialized'`` and actionable guidance.
+    - Creates an isolated detached worktree under ``<canonical_workdir>/.looper-worktrees/<instance_id>``.
+    """
+    validated_host = env_provider.validate_ssh_host(ssh_host)
+    normalized_dir = env_provider.validate_remote_workdir(remote_workdir)
+    if not normalized_dir:
+        raise RemoteExecutionError("remote_workdir is required for remote git worktree sync", code="remote_workdir_required")
+    validated_url = validate_git_remote_url(git_remote_url)
+    validated_ref = validate_git_ref(base_ref)
+    safe_leaf = _SAFE_INSTANCE_ID_RE.sub("-", str(instance_id or "run").strip())[:64].strip("-.") or "run"
+
+    quoted_dir = env_provider.shell_quote_remote_path(normalized_dir)
+    if validated_url and auto_init_clone:
+        init_block = (
+            f"if [ ! -d {quoted_dir} ] || ! git -C {quoted_dir} rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
+            f"mkdir -p -- $(dirname {quoted_dir}) && "
+            f"git clone -- {shlex.quote(validated_url)} {quoted_dir}; "
+            "fi"
+        )
+    else:
+        init_block = (
+            f"if [ ! -d {quoted_dir} ]; then "
+            "echo '__LOOPER_ERR__:remote_workdir_missing' >&2; exit 42; fi; "
+            f"if ! git -C {quoted_dir} rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
+            "echo '__LOOPER_ERR__:remote_repo_uninitialized' >&2; exit 43; fi"
+        )
+
+    remote_script = (
+        f"set -e; {init_block}; "
+        f"BASE_DIR=$(cd -- {quoted_dir} && pwd -P); "
+        f"WT_PARENT=\"$BASE_DIR/{env_provider.MANAGED_WORKTREE_DIRNAME}\"; "
+        f"WT_DIR=\"$WT_PARENT/{safe_leaf}\"; "
+        "mkdir -p -- \"$WT_PARENT\"; "
+        "if [ -e \"$WT_DIR\" ]; then "
+        "git -C \"$BASE_DIR\" worktree remove --force \"$WT_DIR\" >/dev/null 2>&1 || true; "
+        "rm -rf -- \"$WT_DIR\"; "
+        "fi; "
+        f"git -C \"$BASE_DIR\" worktree add --detach \"$WT_DIR\" {shlex.quote(validated_ref)} >/dev/null; "
+        "SHA=$(git -C \"$WT_DIR\" rev-parse HEAD); "
+        "printf '__LOOPER_WT__=%s\\n__LOOPER_BASE__=%s\\n__LOOPER_SHA__=%s\\n' \"$WT_DIR\" \"$BASE_DIR\" \"$SHA\""
+    )
+
+    driver = env_provider.SshDevboxDriver()
+    res = await driver._run_ssh(
+        validated_host,
+        remote_script,
+        timeout_seconds=max(5, int(timeout_seconds)),
+        transport=transport,
+    )
+    if not res.ok:
+        combined = f"{res.stderr}\n{res.error}"
+        if "__LOOPER_ERR__:remote_workdir_missing" in combined:
+            return {
+                "ok": False,
+                "code": "remote_workdir_missing",
+                "error": (
+                    f"Remote workdir {normalized_dir!r} does not exist on {validated_host}. "
+                    "Create the directory, initialize git, or configure git_remote_url for automatic clone."
+                ),
+                "duration_ms": res.duration_ms,
+            }
+        if "__LOOPER_ERR__:remote_repo_uninitialized" in combined:
+            return {
+                "ok": False,
+                "code": "remote_repo_uninitialized",
+                "error": (
+                    f"Remote workdir {normalized_dir!r} on {validated_host} is not an initialized git repository. "
+                    "Run `git init` / `git clone` on the remote host or configure git_remote_url."
+                ),
+                "duration_ms": res.duration_ms,
+            }
+        return {
+            "ok": False,
+            "code": "remote_worktree_failed",
+            "error": res.error or "failed to prepare remote git worktree",
+            "stderr": res.stderr,
+            "duration_ms": res.duration_ms,
+        }
+
+    parsed: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line and line.startswith("__LOOPER_"):
+            k, v = line.split("=", 1)
+            parsed[k.strip()] = v.strip()
+
+    wt_path = parsed.get("__LOOPER_WT__", "")
+    base_path = parsed.get("__LOOPER_BASE__", normalized_dir)
+    commit_sha = parsed.get("__LOOPER_SHA__", "")
+    if not wt_path:
+        return {
+            "ok": False,
+            "code": "remote_worktree_failed",
+            "error": "remote git worktree command succeeded without returning worktree path",
+            "duration_ms": res.duration_ms,
+        }
+    return {
+        "ok": True,
+        "code": "ok",
+        "remote_workdir": base_path,
+        "remote_worktree_path": wt_path,
+        "commit_sha": commit_sha,
+        "duration_ms": res.duration_ms,
+    }
+
+
+async def cleanup_remote_git_worktree(
+    ssh_host: str,
+    remote_workdir: str,
+    worktree_path: str,
+    *,
+    transport: env_provider.SshTransportOptions | None = None,
+    timeout_seconds: int = 60,
+) -> dict[str, Any]:
+    """Cleanly remove a Looper-managed remote git worktree and prune stale worktree metadata."""
+    validated_host = env_provider.validate_ssh_host(ssh_host)
+    validated_wt = env_provider.validate_managed_worktree_path(worktree_path)
+    quoted_wt = env_provider.shell_quote_remote_path(validated_wt)
+    normalized_base = env_provider.validate_remote_workdir(remote_workdir) if remote_workdir else ""
+    if normalized_base:
+        quoted_base = env_provider.shell_quote_remote_path(normalized_base)
+        cmd = (
+            f"if [ -d {quoted_base} ]; then "
+            f"git -C {quoted_base} worktree remove --force {quoted_wt} >/dev/null 2>&1 || true; "
+            f"git -C {quoted_base} worktree prune >/dev/null 2>&1 || true; "
+            f"fi; rm -rf -- {quoted_wt}"
+        )
+    else:
+        cmd = f"rm -rf -- {quoted_wt}"
+
+    driver = env_provider.SshDevboxDriver()
+    res = await driver._run_ssh(
+        validated_host,
+        cmd,
+        timeout_seconds=max(5, int(timeout_seconds)),
+        transport=transport,
+    )
+    return {
+        "ok": res.ok,
+        "remote_worktree_path": validated_wt,
+        "error": res.error,
+        "duration_ms": res.duration_ms,
+    }

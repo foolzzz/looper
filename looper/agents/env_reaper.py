@@ -20,9 +20,10 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
+from ..db import credential_broker as db_broker
 from ..db import execution_hosts as db_execution_hosts
 from ..db import system_incidents as db_system_incidents
-from . import env_provider
+from . import credential_broker, env_provider
 
 logger = logging.getLogger(__name__)
 
@@ -150,17 +151,42 @@ async def reap_orphan_instances(
             else int(candidate.get("reap_attempts") or 0) + 1
         )
 
+        # Revoke any Credential Broker session lease bound to this orphan instance so
+        # a crashed or disconnected remote host can never retain an active ticket.
+        broker_lease_id = candidate.get("broker_lease_id")
+        if broker_lease_id:
+            try:
+                live_broker = credential_broker.get_global_broker()
+                if live_broker is not None:
+                    await live_broker.lease_store.revoke_lease(
+                        str(broker_lease_id),
+                        reason="orphan_instance_reaped",
+                    )
+                else:
+                    await db_broker.revoke_lease(
+                        str(broker_lease_id),
+                        reason="orphan_instance_reaped",
+                        pool=pool,
+                    )
+            except Exception:
+                logger.warning(
+                    "env_reaper failed to revoke broker lease %s for orphan %s",
+                    broker_lease_id,
+                    instance_id,
+                    exc_info=True,
+                )
+
         # Resolve host config for container/ssh/recipe drivers when host_id is set.
         override_cfg: dict[str, Any] | None = None
         if cand_host_id:
             host_row = await db_execution_hosts.get_host_by_id(cand_host_id, pool=pool)
             if host_row is not None:
                 override_cfg = {
+                    **(host_row.get("recipe_config_json") or {}),
                     "provider_kind": candidate["provider_kind"],
                     "ssh_host": host_row.get("ssh_host") or "",
                     "remote_workdir": host_row.get("remote_workdir") or "",
                     "container_image": host_row.get("container_image") or "",
-                    **(host_row.get("recipe_config_json") or {}),
                 }
 
         started = time.monotonic()

@@ -919,6 +919,15 @@ def _add_env_parser(commands: argparse._SubParsersAction) -> None:
         help="Execution host driver kind.",
     )
     host_add.add_argument("--ssh-host", default="", help="SSH destination (user@host or SSH alias).")
+    host_add.add_argument("--ssh-port", type=int, help="Optional SSH port (1..65535).")
+    host_add.add_argument("--ssh-config", default="", help="Optional custom SSH config file (-F).")
+    host_add.add_argument("--identity-file", default="", help="Optional SSH private key file (-i).")
+    host_add.add_argument("--proxy-jump", default="", help="Optional SSH ProxyJump hop(s) (-J).")
+    host_add.add_argument(
+        "--transport-wrapper",
+        default="",
+        help="Optional custom transport wrapper command prefix (quoted argv tokens, direct exec).",
+    )
     host_add.add_argument("--remote-workdir", default="", help="Default remote working directory.")
     host_add.add_argument("--container-image", default="", help="OCI container image for container_runner.")
     host_add.add_argument("--max-concurrent-runs", type=int, default=4, help="Max concurrent runs (1..64).")
@@ -988,18 +997,34 @@ def _run_env_command(args: argparse.Namespace) -> int:
             as_json = bool(getattr(args, "json", False))
             if args.env_command == "host":
                 if args.env_host_command == "add":
+                    recipe_cfg: dict[str, Any] = {}
+                    if getattr(args, "ssh_port", None) is not None:
+                        recipe_cfg["ssh_port"] = int(args.ssh_port)
+                    if getattr(args, "ssh_config", ""):
+                        recipe_cfg["ssh_config_file"] = str(args.ssh_config).strip()
+                    if getattr(args, "identity_file", ""):
+                        recipe_cfg["identity_file"] = str(args.identity_file).strip()
+                    if getattr(args, "proxy_jump", ""):
+                        recipe_cfg["proxy_jump"] = str(args.proxy_jump).strip()
+                    if getattr(args, "transport_wrapper", ""):
+                        recipe_cfg["transport_wrapper"] = list(
+                            env_provider.validate_transport_wrapper(args.transport_wrapper)
+                        )
                     if args.kind == "ssh_devbox" or args.ssh_host:
                         env_provider.validate_ssh_host(args.ssh_host)
+                        env_provider.parse_ssh_transport_options(recipe_cfg)
                     if args.kind == "container_runner":
                         env_provider.validate_container_image(args.container_image)
-                    if args.remote_workdir:
-                        env_provider.validate_remote_workdir(args.remote_workdir)
+                    remote_workdir = args.remote_workdir
+                    if remote_workdir:
+                        remote_workdir = env_provider.validate_remote_workdir(remote_workdir)
                     saved = await db_execution_hosts.upsert_host(
                         name=args.name,
                         host_kind=args.kind,
                         ssh_host=args.ssh_host,
-                        remote_workdir=args.remote_workdir,
+                        remote_workdir=remote_workdir,
                         container_image=args.container_image,
+                        recipe_config_json=recipe_cfg,
                         broker_tunnel_required=not bool(args.no_broker_tunnel),
                         max_concurrent_runs=int(args.max_concurrent_runs),
                     )
@@ -1060,11 +1085,15 @@ def _run_env_command(args: argparse.Namespace) -> int:
                 if as_json:
                     print(json.dumps(report, indent=2, ensure_ascii=False))
                 else:
+                    checks = report["checks"]
+                    n_pass = sum(1 for c in checks if c["status"] == "pass")
+                    n_warn = sum(1 for c in checks if c["status"] == "warn")
+                    n_fail = sum(1 for c in checks if c["status"] == "fail")
                     print(
                         f"looper env doctor [{report['host_name']} / {report['host_kind']}]: "
-                        f"{report['status'].upper()} ({report['duration_ms']}ms)"
+                        f"{report['status'].upper()} ({n_pass} pass, {n_warn} warn, {n_fail} fail; {report['duration_ms']}ms)"
                     )
-                    for chk in report["checks"]:
+                    for chk in checks:
                         print(f"  [{chk['status'].upper():4s}] {chk['check_id']}: {chk['summary']}")
                         if chk.get("fix_hint"):
                             print(f"         fix: {chk['fix_hint']}")

@@ -111,19 +111,59 @@ def _parse_df_inode_pct(df_output: str) -> int | None:
     return None
 
 
-def _build_ssh_probe_argv(ssh_host: str, remote_cmd: str) -> list[str]:
-    validated = env_provider.validate_ssh_host(ssh_host)
-    return [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={env_provider.SSH_CONNECT_TIMEOUT_SECONDS}",
-        "-o",
-        "ServerAliveInterval=5",
-        validated,
-        remote_cmd,
-    ]
+def _transport_for_host(host: Mapping[str, Any]) -> env_provider.SshTransportOptions:
+    return env_provider.parse_ssh_transport_options(host)
+
+
+def _build_ssh_probe_argv(
+    ssh_host: str,
+    remote_cmd: str,
+    *,
+    transport: env_provider.SshTransportOptions | None = None,
+) -> list[str]:
+    return env_provider.SshDevboxDriver.build_ssh_argv(ssh_host, remote_cmd, transport=transport)
+
+
+def _classify_ssh_failure(
+    stderr: str,
+    ssh_host: str,
+    transport: env_provider.SshTransportOptions | None = None,
+) -> tuple[str, str]:
+    """Return ``(error_code, actionable_fix_hint)`` from OpenSSH stderr."""
+    lower = (stderr or "").lower()
+    port_flag = f" -p {transport.ssh_port}" if (transport and transport.ssh_port) else ""
+    cfg_flag = f" -F {shlex.quote(transport.ssh_config_file)}" if (transport and transport.ssh_config_file) else ""
+    probe_cmd = f"ssh{cfg_flag}{port_flag} -o BatchMode=yes {ssh_host} true"
+
+    if "permission denied" in lower or "publickey" in lower:
+        return (
+            "ssh_auth_failed",
+            f"Configure non-interactive SSH key authentication (ssh-add / identity_file) and verify `{probe_cmd}`.",
+        )
+    if "host key verification failed" in lower or "remote host identification has changed" in lower:
+        return (
+            "ssh_host_key_untrusted",
+            f"Trust the remote host key in known_hosts (e.g. `ssh-keyscan`) and re-run `{probe_cmd}`.",
+        )
+    if "connection refused" in lower:
+        return (
+            "ssh_connection_refused",
+            f"Verify sshd is listening on the target host/port and test `{probe_cmd}`.",
+        )
+    if "could not resolve hostname" in lower or "name or service not known" in lower or "nodename nor servname" in lower:
+        return (
+            "ssh_hostname_unresolved",
+            f"Check DNS or your SSH config alias (~/.ssh/config or ssh_config_file) and test `{probe_cmd}`.",
+        )
+    if "proxycommand" in lower or "proxyjump" in lower or "stdio forwarding failed" in lower or "jump" in lower:
+        return (
+            "ssh_proxy_failed",
+            f"Verify your ProxyJump/ProxyCommand bastion connectivity and test `{probe_cmd}`.",
+        )
+    return (
+        "ssh_probe_failed",
+        f"Ensure SSH key auth, known_hosts, and network reachability are configured: `{probe_cmd}`.",
+    )
 
 
 async def _check_connectivity(
@@ -179,13 +219,14 @@ async def _check_connectivity(
             duration_ms=max(0, int((time.monotonic() - started) * 1000)),
         )
     try:
-        argv = _build_ssh_probe_argv(ssh_host, "true")
+        transport = _transport_for_host(host)
+        argv = _build_ssh_probe_argv(ssh_host, "true", transport=transport)
     except env_provider.EnvProviderError as exc:
         return DoctorCheck(
             check_id="ssh_connectivity",
             status="fail",
-            summary=f"Invalid ssh_host: {exc}",
-            fix_hint="Update execution host ssh_host to match ^[a-zA-Z0-9._@-]{1,128}$ without leading '-'.",
+            summary=f"Invalid SSH host or transport config: {exc}",
+            fix_hint="Update execution host ssh_host / transport options (ssh_port, ssh_config_file, proxy_jump, transport_wrapper).",
             duration_ms=max(0, int((time.monotonic() - started) * 1000)),
         )
 
@@ -197,15 +238,17 @@ async def _check_connectivity(
             status="fail",
             summary=f"SSH connectivity probe to {ssh_host} timed out.",
             fix_hint=f"Verify network reachability and run `ssh -o BatchMode=yes {ssh_host} true`.",
+            details={"error_code": "ssh_timeout", "ssh_host": ssh_host},
             duration_ms=elapsed,
         )
     if rc != 0:
+        err_code, fix_hint = _classify_ssh_failure(err, ssh_host, transport)
         return DoctorCheck(
             check_id="ssh_connectivity",
             status="fail",
-            summary=f"SSH probe to {ssh_host} failed (exit={rc}): {err.strip()[:200]}",
-            fix_hint=f"Ensure SSH key auth and known_hosts are configured: `ssh -o BatchMode=yes {ssh_host} true`.",
-            details={"exit_code": rc, "stderr": err[:300]},
+            summary=f"SSH probe to {ssh_host} failed ({err_code}, exit={rc}): {err.strip()[:200]}",
+            fix_hint=fix_hint,
+            details={"error_code": err_code, "exit_code": rc, "stderr": err[:300]},
             duration_ms=elapsed,
         )
     return DoctorCheck(
@@ -287,7 +330,11 @@ async def _check_toolchain(
             )
         argv = [runtime, "run", "--rm", "--entrypoint", "/bin/sh", image, "-c", probe_script]
     else:
-        argv = _build_ssh_probe_argv(str(host.get("ssh_host") or ""), probe_script)
+        argv = _build_ssh_probe_argv(
+            str(host.get("ssh_host") or ""),
+            probe_script,
+            transport=_transport_for_host(host),
+        )
 
     rc, out, err, timed_out = await runner(argv, 10.0)
     elapsed = max(0, int((time.monotonic() - started) * 1000))
@@ -407,21 +454,92 @@ async def _check_broker_tunnel(
         )
 
     ssh_host = str(host.get("ssh_host") or "")
+    transport = _transport_for_host(host)
     local_port = remote_exec.parse_loopback_port(broker.loopback_url)
 
-    # Issue a short 30s diagnostic lease and revoke it unconditionally in finally.
+    # Issue a short 60s diagnostic lease and revoke it unconditionally in finally.
     diag_run_id = f"doctor-{int(time.time())}"
     issued = await broker.lease_store.issue_lease(
         run_id=diag_run_id,
         session_key="env-doctor",
         provider_id="doctor-healthz",
-        runtime_type="claude-code",
+        runtime_type="diagnostic",
         allowed_upstream_host="127.0.0.1",
+        upstream_base_url=broker.loopback_url,
         audience="remote_tunnel",
         host_id=host.get("host_id"),
         ttl_seconds=60,
     )
     try:
+        if runner is _default_probe_runner:
+            # Live mode: establish a real SSH reverse tunnel, call GET /healthz through
+            # the tunnel from the remote host, and verify 0 plaintext provider env vars.
+            try:
+                async with remote_exec.SshReverseTunnel(
+                    ssh_host,
+                    local_broker_port=local_port,
+                    remote_bind_port=0,
+                    startup_timeout_seconds=10.0,
+                    transport=transport,
+                ) as tunnel:
+                    health = await tunnel.verify_remote_health(timeout_seconds=8.0)
+            except remote_exec.RemoteExecutionError as exc:
+                elapsed = max(0, int((time.monotonic() - started) * 1000))
+                return DoctorCheck(
+                    check_id="broker_tunnel_e2e",
+                    status="fail",
+                    summary=f"SSH reverse tunnel (-R) to {ssh_host} failed ({exc.code}): {exc}",
+                    fix_hint="Ensure AllowTcpForwarding is enabled in remote sshd_config and no firewall blocks loopback forwarding.",
+                    details={"error_code": exc.code, "tunnel_rtt_ms": elapsed},
+                    duration_ms=elapsed,
+                )
+
+            elapsed = max(0, int((time.monotonic() - started) * 1000))
+            if health.get("leaked_env_vars"):
+                leaked = list(health["leaked_env_vars"])
+                return DoctorCheck(
+                    check_id="broker_tunnel_e2e",
+                    status="fail",
+                    summary=f"Remote environment already exposes plaintext provider keys: {', '.join(leaked)}.",
+                    fix_hint="Remove static plaintext API keys from remote shell profiles (~/.bashrc, ~/.zshrc).",
+                    details={
+                        "tunnel_rtt_ms": elapsed,
+                        "leaked_env_vars": leaked,
+                        "allocated_remote_port": health.get("allocated_remote_port"),
+                    },
+                    duration_ms=elapsed,
+                )
+            if not health.get("healthz_ok"):
+                return DoctorCheck(
+                    check_id="broker_tunnel_e2e",
+                    status="fail",
+                    summary=f"Remote Credential Broker /healthz round-trip failed: {health.get('error', '')}",
+                    fix_hint="Verify Host Credential Broker is reachable over 127.0.0.1 and remote has python3 or curl.",
+                    details={
+                        "tunnel_rtt_ms": elapsed,
+                        "allocated_remote_port": health.get("allocated_remote_port"),
+                        "healthz_ok": False,
+                    },
+                    duration_ms=elapsed,
+                )
+            return DoctorCheck(
+                check_id="broker_tunnel_e2e",
+                status="pass",
+                summary=(
+                    f"Credential Broker reverse tunnel verified ({elapsed}ms, "
+                    f"remote 127.0.0.1:{health.get('allocated_remote_port')}/healthz OK, 0 plaintext keys)."
+                ),
+                details={
+                    "tunnel_rtt_ms": elapsed,
+                    "broker_enabled": True,
+                    "healthz_ok": True,
+                    "allocated_remote_port": health.get("allocated_remote_port"),
+                    "zero_plaintext_keys": True,
+                },
+                duration_ms=elapsed,
+            )
+
+        # Injected probe runner mode (unit tests / offline checks).
         remote_probe_cmd = (
             "env | grep -E '^(ANTHROPIC_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|XAI_API_KEY|CLAUDE_CODE_OAUTH_TOKEN)=' "
             "|| true; echo __BROKER_ENV_CLEAN__"
@@ -431,6 +549,7 @@ async def _check_broker_tunnel(
             local_broker_port=local_port,
             remote_bind_port=0,
             remote_command=remote_probe_cmd,
+            transport=transport,
         )
         rc, out, err, timed_out = await runner(argv, 10.0)
         elapsed = max(0, int((time.monotonic() - started) * 1000))
@@ -526,11 +645,28 @@ async def _check_disk_and_quota(
             duration_ms=max(0, int((time.monotonic() - started) * 1000)),
         )
 
-    quoted = shlex.quote(workdir)
-    cmd = f"df -Pk -- {quoted} && echo __INODES__ && df -Pi -- {quoted}"
-    argv = _build_ssh_probe_argv(str(host.get("ssh_host") or ""), cmd)
+    quoted = env_provider.shell_quote_remote_path(workdir)
+    cmd = (
+        f"if [ ! -d {quoted} ]; then echo __WORKDIR_MISSING__; exit 42; fi; "
+        f"df -Pk -- {quoted} && echo __INODES__ && df -Pi -- {quoted} && "
+        f"echo __GIT__ && (git -C {quoted} rev-parse --is-inside-work-tree 2>/dev/null || echo false)"
+    )
+    argv = _build_ssh_probe_argv(
+        str(host.get("ssh_host") or ""),
+        cmd,
+        transport=_transport_for_host(host),
+    )
     rc, out, err, timed_out = await runner(argv, 10.0)
     elapsed = max(0, int((time.monotonic() - started) * 1000))
+    if "__WORKDIR_MISSING__" in out or rc == 42:
+        return DoctorCheck(
+            check_id="remote_disk_and_quota",
+            status="fail",
+            summary=f"Remote workdir {workdir!r} does not exist on {host.get('ssh_host')}.",
+            fix_hint=f"Create it with `ssh {host.get('ssh_host')} \"mkdir -p {workdir}\"` or enable auto_create_workdir.",
+            details={"error_code": "remote_workdir_missing", "remote_workdir": workdir},
+            duration_ms=elapsed,
+        )
     if timed_out or rc != 0:
         return DoctorCheck(
             check_id="remote_disk_and_quota",
@@ -540,10 +676,19 @@ async def _check_disk_and_quota(
             duration_ms=elapsed,
         )
 
-    parts = out.split("__INODES__", 1)
-    avail_kib = _parse_df_kib(parts[0])
-    inode_pct = _parse_df_inode_pct(parts[1]) if len(parts) > 1 else None
-    details = {"available_kib": avail_kib, "inode_used_pct": inode_pct, "remote_workdir": workdir}
+    df_and_rest = out.split("__INODES__", 1)
+    avail_kib = _parse_df_kib(df_and_rest[0])
+    inode_section = df_and_rest[1] if len(df_and_rest) > 1 else ""
+    inode_part, _, git_part = inode_section.partition("__GIT__")
+    inode_pct = _parse_df_inode_pct(inode_part) if inode_part else None
+    is_git_repo = git_part.strip().lower() == "true" if git_part.strip() else None
+    details: dict[str, Any] = {
+        "available_kib": avail_kib,
+        "inode_used_pct": inode_pct,
+        "remote_workdir": workdir,
+    }
+    if is_git_repo is not None:
+        details["is_git_repo"] = is_git_repo
 
     if inode_pct is not None and inode_pct > INODE_FAIL_PCT:
         return DoctorCheck(

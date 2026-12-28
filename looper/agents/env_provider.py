@@ -40,6 +40,196 @@ VALID_CONTAINER_RUNTIMES = frozenset({"docker", "podman"})
 SSH_CONNECT_TIMEOUT_SECONDS = 10
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 120
 MAX_REMOTE_WORKDIR_CHARS = 512
+MAX_TRANSPORT_WRAPPER_TOKENS = 16
+MANAGED_WORKTREE_DIRNAME = ".looper-worktrees"
+
+# Strict allowlist of safe OpenSSH -o option keys (excludes LocalCommand,
+# ProxyCommand, RemoteCommand, etc. to prevent command injection via config;
+# operators needing ProxyCommand should define an SSH alias in ssh_config_file).
+ALLOWED_SSH_OPTION_KEYS: frozenset[str] = frozenset({
+    "StrictHostKeyChecking",
+    "UserKnownHostsFile",
+    "ServerAliveInterval",
+    "ServerAliveCountMax",
+    "ConnectTimeout",
+    "ForwardAgent",
+    "IdentitiesOnly",
+    "ControlMaster",
+    "ControlPath",
+    "ControlPersist",
+    "Compression",
+    "IPQoS",
+    "LogLevel",
+})
+_SSH_OPTION_VALUE_RE = re.compile(r"^[a-zA-Z0-9._/:@~=%+,-]{1,256}$")
+
+
+@dataclass(frozen=True)
+class SshTransportOptions:
+    """Validated transport options for SSH aliases, jump hosts, ports, and custom wrappers."""
+
+    ssh_port: int | None = None
+    ssh_config_file: str = ""
+    identity_file: str = ""
+    proxy_jump: str = ""
+    ssh_options: tuple[tuple[str, str], ...] = ()
+    transport_wrapper: tuple[str, ...] = ()
+    connect_timeout_seconds: int = SSH_CONNECT_TIMEOUT_SECONDS
+    server_alive_interval: int = 5
+    server_alive_count_max: int = 3
+
+
+def _validate_local_path_arg(raw: Any, *, field_name: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise EnvProviderError(f"{field_name} must be a string")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("-"):
+        raise EnvProviderError(f"{field_name} cannot start with '-'")
+    if len(cleaned) > MAX_REMOTE_WORKDIR_CHARS:
+        raise EnvProviderError(f"{field_name} exceeds {MAX_REMOTE_WORKDIR_CHARS} characters")
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
+        raise EnvProviderError(f"{field_name} cannot contain control characters")
+    return cleaned
+
+
+def validate_proxy_jump(proxy_jump: str) -> str:
+    """Validate an OpenSSH ``-J`` proxy jump chain (comma-separated ``[user@]host[:port]``)."""
+    if not isinstance(proxy_jump, str):
+        raise EnvProviderError("proxy_jump must be a string")
+    cleaned = proxy_jump.strip()
+    if not cleaned:
+        return ""
+    hops = [h.strip() for h in cleaned.split(",")]
+    if not hops or any(not h for h in hops):
+        raise EnvProviderError("proxy_jump contains an empty hop")
+    validated_hops: list[str] = []
+    for hop in hops:
+        host_part = hop
+        port_part = ""
+        if ":" in hop:
+            host_part, port_part = hop.rsplit(":", 1)
+            if not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+                raise EnvProviderError(f"proxy_jump hop has invalid port: {hop!r}")
+        validated_host = validate_ssh_host(host_part)
+        validated_hops.append(f"{validated_host}:{port_part}" if port_part else validated_host)
+    return ",".join(validated_hops)
+
+
+def validate_transport_wrapper(raw: Any) -> tuple[str, ...]:
+    """Validate an optional custom transport wrapper argv prefix (direct exec, no shell)."""
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        tokens = shlex.split(raw)
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        raise EnvProviderError("transport_wrapper must be a list of command tokens")
+    if not tokens:
+        return ()
+    if len(tokens) > MAX_TRANSPORT_WRAPPER_TOKENS:
+        raise EnvProviderError(f"transport_wrapper exceeds {MAX_TRANSPORT_WRAPPER_TOKENS} tokens")
+    cleaned: list[str] = []
+    for tok in tokens:
+        if not isinstance(tok, str) or not tok.strip():
+            raise EnvProviderError("transport_wrapper tokens must be non-empty strings")
+        if any(ch in tok for ch in ("\x00", "\n", "\r")):
+            raise EnvProviderError("transport_wrapper token cannot contain control characters")
+        cleaned.append(tok)
+    if cleaned[0].startswith("-"):
+        raise EnvProviderError("transport_wrapper executable cannot start with '-'")
+    return tuple(cleaned)
+
+
+def parse_ssh_transport_options(config: Mapping[str, Any] | None) -> SshTransportOptions:
+    """Parse and strictly validate ``SshTransportOptions`` from a host/recipe config mapping."""
+    if not config:
+        return SshTransportOptions()
+    src: Mapping[str, Any] = config
+    if isinstance(config.get("recipe_config_json"), Mapping):
+        merged = dict(config["recipe_config_json"])
+        for k, v in config.items():
+            if k != "recipe_config_json" and v not in (None, "", []):
+                merged.setdefault(k, v)
+        src = merged
+
+    ssh_port: int | None = None
+    raw_port = src.get("ssh_port")
+    if raw_port is not None and raw_port != "":
+        try:
+            port_val = int(raw_port)
+        except (TypeError, ValueError):
+            raise EnvProviderError(f"ssh_port must be an integer (got {raw_port!r})") from None
+        if not (1 <= port_val <= 65535):
+            raise EnvProviderError("ssh_port must be between 1 and 65535")
+        ssh_port = port_val
+
+    ssh_config_file = _validate_local_path_arg(src.get("ssh_config_file"), field_name="ssh_config_file")
+    identity_file = _validate_local_path_arg(src.get("identity_file"), field_name="identity_file")
+    proxy_jump = validate_proxy_jump(str(src.get("proxy_jump") or ""))
+    transport_wrapper = validate_transport_wrapper(src.get("transport_wrapper"))
+
+    raw_opts = src.get("ssh_options")
+    ssh_options: list[tuple[str, str]] = []
+    if raw_opts is not None:
+        if isinstance(raw_opts, Mapping):
+            items = list(raw_opts.items())
+        elif isinstance(raw_opts, (list, tuple)):
+            items = []
+            for entry in raw_opts:
+                if not isinstance(entry, str) or "=" not in entry:
+                    raise EnvProviderError(f"ssh_options entry must be 'Key=Value': {entry!r}")
+                k, v = entry.split("=", 1)
+                items.append((k, v))
+        else:
+            raise EnvProviderError("ssh_options must be a mapping or list of 'Key=Value' strings")
+        for k, v in items:
+            key = str(k).strip()
+            val = str(v).strip()
+            if key not in ALLOWED_SSH_OPTION_KEYS:
+                raise EnvProviderError(
+                    f"ssh_options key {key!r} is not in allowlist; configure custom ProxyCommand via ssh_config_file"
+                )
+            if not _SSH_OPTION_VALUE_RE.fullmatch(val):
+                raise EnvProviderError(f"ssh_options value for {key!r} contains disallowed characters")
+            ssh_options.append((key, val))
+
+    connect_timeout = SSH_CONNECT_TIMEOUT_SECONDS
+    if src.get("connect_timeout_seconds") is not None:
+        try:
+            connect_timeout = max(1, min(120, int(src["connect_timeout_seconds"])))
+        except (TypeError, ValueError):
+            raise EnvProviderError("connect_timeout_seconds must be an integer") from None
+
+    alive_interval = 5
+    if src.get("server_alive_interval") is not None:
+        try:
+            alive_interval = max(1, min(300, int(src["server_alive_interval"])))
+        except (TypeError, ValueError):
+            raise EnvProviderError("server_alive_interval must be an integer") from None
+
+    alive_count = 3
+    if src.get("server_alive_count_max") is not None:
+        try:
+            alive_count = max(1, min(30, int(src["server_alive_count_max"])))
+        except (TypeError, ValueError):
+            raise EnvProviderError("server_alive_count_max must be an integer") from None
+
+    return SshTransportOptions(
+        ssh_port=ssh_port,
+        ssh_config_file=ssh_config_file,
+        identity_file=identity_file,
+        proxy_jump=proxy_jump,
+        ssh_options=tuple(ssh_options),
+        transport_wrapper=transport_wrapper,
+        connect_timeout_seconds=connect_timeout,
+        server_alive_interval=alive_interval,
+        server_alive_count_max=alive_count,
+    )
 
 
 class EnvProviderError(ValueError):
@@ -77,7 +267,11 @@ def validate_ssh_host(host: str) -> str:
 
 
 def validate_remote_workdir(workdir: str) -> str:
-    """Validate an optional remote working directory string."""
+    """Validate and normalize an optional remote working directory string.
+
+    Rejects control characters and ``..`` traversal segments while preserving
+    ``~`` / ``~/...`` prefixes for safe remote ``$HOME`` expansion.
+    """
     if not isinstance(workdir, str):
         raise EnvProviderError("remote_workdir must be a string")
     cleaned = workdir.strip()
@@ -85,7 +279,50 @@ def validate_remote_workdir(workdir: str) -> str:
         raise EnvProviderError(f"remote_workdir exceeds {MAX_REMOTE_WORKDIR_CHARS} characters")
     if any(ch in cleaned for ch in ("\x00", "\n", "\r")):
         raise EnvProviderError("remote_workdir cannot contain control characters")
-    return cleaned
+    if not cleaned:
+        return ""
+    if "\\" in cleaned:
+        raise EnvProviderError("remote_workdir must use POSIX '/' path separators")
+    # Collapse repeated slashes (keeping leading '/' for absolute paths).
+    is_abs = cleaned.startswith("/")
+    segments = [seg for seg in cleaned.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in segments):
+        raise EnvProviderError("remote_workdir cannot contain '..' traversal segments")
+    if is_abs:
+        return "/" + "/".join(segments) if segments else "/"
+    if not segments:
+        return "."
+    return "/".join(segments)
+
+
+def shell_quote_remote_path(path: str) -> str:
+    """Safely quote a POSIX remote path, expanding leading ``~`` via ``"$HOME"``."""
+    normalized = validate_remote_workdir(path)
+    if not normalized:
+        return "''"
+    if normalized == "~":
+        return '"$HOME"'
+    if normalized.startswith("~/"):
+        suffix = normalized[2:]
+        return '"$HOME"/' + shlex.quote(suffix)
+    return shlex.quote(normalized)
+
+
+def validate_managed_worktree_path(path: str) -> str:
+    """Validate that ``path`` is a Looper-managed remote worktree path under ``.looper-worktrees/``."""
+    normalized = validate_remote_workdir(path)
+    if not normalized:
+        raise EnvProviderError("managed remote worktree path cannot be empty")
+    parts = [p for p in normalized.split("/") if p]
+    try:
+        idx = parts.index(MANAGED_WORKTREE_DIRNAME)
+    except ValueError:
+        raise EnvProviderError(
+            f"refusing to delete non-managed remote path (missing {MANAGED_WORKTREE_DIRNAME!r}): {path!r}"
+        ) from None
+    if idx + 1 >= len(parts):
+        raise EnvProviderError(f"managed remote worktree path missing instance leaf: {path!r}")
+    return normalized
 
 
 def validate_container_image(image: str) -> str:
@@ -265,18 +502,44 @@ class SshDevboxDriver:
     kind = "ssh_devbox"
 
     @staticmethod
-    def build_ssh_argv(ssh_host: str, remote_command: str) -> list[str]:
-        """Construct the bounded OpenSSH argv list after validating ``ssh_host``."""
+    def build_ssh_argv(
+        ssh_host: str,
+        remote_command: str | None = None,
+        *,
+        transport: SshTransportOptions | None = None,
+        extra_ssh_args: tuple[str, ...] | list[str] = (),
+    ) -> list[str]:
+        """Construct the bounded OpenSSH argv list after validating ``ssh_host`` and transport options."""
         validated_host = validate_ssh_host(ssh_host)
-        return [
-            "ssh",
+        opts = transport or SshTransportOptions()
+        argv: list[str] = list(opts.transport_wrapper)
+        argv.append("ssh")
+        if opts.ssh_config_file:
+            argv.extend(["-F", opts.ssh_config_file])
+        if opts.identity_file:
+            argv.extend(["-i", opts.identity_file])
+        if opts.ssh_port is not None:
+            argv.extend(["-p", str(opts.ssh_port)])
+        if opts.proxy_jump:
+            argv.extend(["-J", opts.proxy_jump])
+        argv.extend([
             "-o",
             "BatchMode=yes",
             "-o",
-            f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
-            validated_host,
-            remote_command,
-        ]
+            f"ConnectTimeout={max(1, int(opts.connect_timeout_seconds))}",
+            "-o",
+            f"ServerAliveInterval={max(1, int(opts.server_alive_interval))}",
+            "-o",
+            f"ServerAliveCountMax={max(1, int(opts.server_alive_count_max))}",
+        ])
+        for key, val in opts.ssh_options:
+            argv.extend(["-o", f"{key}={val}"])
+        if extra_ssh_args:
+            argv.extend(str(a) for a in extra_ssh_args)
+        argv.append(validated_host)
+        if remote_command is not None:
+            argv.append(remote_command)
+        return argv
 
     async def _run_ssh(
         self,
@@ -284,8 +547,9 @@ class SshDevboxDriver:
         remote_command: str,
         *,
         timeout_seconds: int,
+        transport: SshTransportOptions | None = None,
     ) -> ProvisionResult:
-        argv = self.build_ssh_argv(ssh_host, remote_command)
+        argv = self.build_ssh_argv(ssh_host, remote_command, transport=transport)
         started = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -340,15 +604,30 @@ class SshDevboxDriver:
     ) -> ProvisionResult:
         ssh_host = validate_ssh_host(str(config.get("ssh_host") or ""))
         remote_workdir = validate_remote_workdir(str(config.get("remote_workdir") or ""))
+        transport = parse_ssh_transport_options(config)
+        auto_create = bool(config.get("auto_create_workdir", True))
         create_cmd = str(config.get("create_command") or "").strip()
         if create_cmd:
             remote_cmd = create_cmd
         elif remote_workdir:
-            remote_cmd = f"cd -- {shlex.quote(remote_workdir)} && pwd"
+            quoted_dir = shell_quote_remote_path(remote_workdir)
+            if auto_create:
+                remote_cmd = f"mkdir -p -- {quoted_dir} && cd -- {quoted_dir} && pwd -P"
+            else:
+                remote_cmd = (
+                    f"if [ ! -d {quoted_dir} ]; then "
+                    f"echo 'remote_workdir_missing: directory does not exist' >&2; exit 42; fi; "
+                    f"cd -- {quoted_dir} && pwd -P"
+                )
         else:
-            remote_cmd = "pwd"
+            remote_cmd = "pwd -P"
 
-        res = await self._run_ssh(ssh_host, remote_cmd, timeout_seconds=_timeout_from_config(config))
+        res = await self._run_ssh(
+            ssh_host,
+            remote_cmd,
+            timeout_seconds=_timeout_from_config(config),
+            transport=transport,
+        )
         resolved_dir = remote_workdir
         if res.ok and res.stdout.strip():
             last_line = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][-1]
@@ -359,6 +638,8 @@ class SshDevboxDriver:
             "ssh_host": ssh_host,
             "remote_workdir": resolved_dir,
         }
+        if transport.ssh_port is not None:
+            meta["ssh_port"] = transport.ssh_port
         meta.update(_parse_json_meta(res.stdout))
         return ProvisionResult(
             ok=res.ok,
@@ -380,8 +661,14 @@ class SshDevboxDriver:
         project_work_dir: str = "",
     ) -> ProvisionResult:
         ssh_host = validate_ssh_host(str(config.get("ssh_host") or (endpoint_meta or {}).get("ssh_host") or ""))
+        transport = parse_ssh_transport_options(config)
         resume_cmd = str(config.get("resume_command") or "").strip() or "true"
-        res = await self._run_ssh(ssh_host, resume_cmd, timeout_seconds=_timeout_from_config(config))
+        res = await self._run_ssh(
+            ssh_host,
+            resume_cmd,
+            timeout_seconds=_timeout_from_config(config),
+            transport=transport,
+        )
         meta = dict(endpoint_meta or {"mode": "ssh_devbox", "ssh_host": ssh_host})
         meta.update(_parse_json_meta(res.stdout))
         return ProvisionResult(
@@ -407,7 +694,13 @@ class SshDevboxDriver:
         if not suspend_cmd:
             return ProvisionResult(ok=True, endpoint_meta=dict(endpoint_meta or {}))
         ssh_host = validate_ssh_host(str(config.get("ssh_host") or (endpoint_meta or {}).get("ssh_host") or ""))
-        res = await self._run_ssh(ssh_host, suspend_cmd, timeout_seconds=_timeout_from_config(config))
+        transport = parse_ssh_transport_options(config)
+        res = await self._run_ssh(
+            ssh_host,
+            suspend_cmd,
+            timeout_seconds=_timeout_from_config(config),
+            transport=transport,
+        )
         return ProvisionResult(
             ok=res.ok,
             endpoint_meta=dict(endpoint_meta or {}),
@@ -427,18 +720,75 @@ class SshDevboxDriver:
         endpoint_meta: Mapping[str, Any] | None = None,
         project_work_dir: str = "",
     ) -> ProvisionResult:
+        meta = dict(endpoint_meta or {})
         destroy_cmd = str(config.get("destroy_command") or "").strip()
+        managed_wt = str(meta.get("remote_worktree_path") or "").strip()
+        base_dir = str(meta.get("remote_workdir") or config.get("remote_workdir") or "").strip()
+
+        if not destroy_cmd and not managed_wt:
+            return ProvisionResult(ok=True, endpoint_meta=meta)
+
+        ssh_host = validate_ssh_host(str(config.get("ssh_host") or meta.get("ssh_host") or ""))
+        transport = parse_ssh_transport_options(config)
+        timeout = _timeout_from_config(config)
+
+        # Clean up managed remote git worktree if recorded in endpoint_meta.
+        wt_res: ProvisionResult | None = None
+        if managed_wt:
+            validated_wt = validate_managed_worktree_path(managed_wt)
+            quoted_wt = shell_quote_remote_path(validated_wt)
+            if base_dir:
+                quoted_base = shell_quote_remote_path(base_dir)
+                cleanup_cmd = (
+                    f"if [ -d {quoted_base} ]; then "
+                    f"git -C {quoted_base} worktree remove --force {quoted_wt} >/dev/null 2>&1 || true; "
+                    f"git -C {quoted_base} worktree prune >/dev/null 2>&1 || true; "
+                    f"fi; rm -rf -- {quoted_wt}"
+                )
+            else:
+                cleanup_cmd = f"rm -rf -- {quoted_wt}"
+            wt_res = await self._run_ssh(
+                ssh_host,
+                cleanup_cmd,
+                timeout_seconds=timeout,
+                transport=transport,
+            )
+            if not wt_res.ok and not destroy_cmd:
+                return ProvisionResult(
+                    ok=False,
+                    endpoint_meta=meta,
+                    stdout=wt_res.stdout,
+                    stderr=wt_res.stderr,
+                    error=wt_res.error,
+                    duration_ms=wt_res.duration_ms,
+                )
+
         if not destroy_cmd:
-            return ProvisionResult(ok=True, endpoint_meta=dict(endpoint_meta or {}))
-        ssh_host = validate_ssh_host(str(config.get("ssh_host") or (endpoint_meta or {}).get("ssh_host") or ""))
-        res = await self._run_ssh(ssh_host, destroy_cmd, timeout_seconds=_timeout_from_config(config))
+            assert wt_res is not None
+            return ProvisionResult(
+                ok=wt_res.ok,
+                endpoint_meta=meta,
+                stdout=wt_res.stdout,
+                stderr=wt_res.stderr,
+                error=wt_res.error,
+                duration_ms=wt_res.duration_ms,
+            )
+
+        res = await self._run_ssh(
+            ssh_host,
+            destroy_cmd,
+            timeout_seconds=timeout,
+            transport=transport,
+        )
+        ok = res.ok and (wt_res.ok if wt_res is not None else True)
+        err = res.error or (wt_res.error if wt_res is not None else "")
         return ProvisionResult(
-            ok=res.ok,
-            endpoint_meta=dict(endpoint_meta or {}),
+            ok=ok,
+            endpoint_meta=meta,
             stdout=res.stdout,
             stderr=res.stderr,
-            error=res.error,
-            duration_ms=res.duration_ms,
+            error=err,
+            duration_ms=res.duration_ms + (wt_res.duration_ms if wt_res is not None else 0),
         )
 
 
@@ -788,8 +1138,10 @@ def validate_project_env_config(config: Mapping[str, Any]) -> None:
     ssh_host = str(config.get("ssh_host") or "").strip()
     if provider_kind == "ssh_devbox":
         validate_ssh_host(ssh_host)
+        parse_ssh_transport_options(config)
     elif ssh_host:
         validate_ssh_host(ssh_host)
+        parse_ssh_transport_options(config)
 
     remote_workdir = str(config.get("remote_workdir") or "")
     if remote_workdir:

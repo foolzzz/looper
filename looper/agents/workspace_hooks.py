@@ -708,9 +708,15 @@ async def sync_workspace_files_remote(
     *,
     strict_no_secrets: bool = True,
     timeout_seconds: int = DEFAULT_HOOK_TIMEOUT_SECONDS,
+    transport: Any | None = None,
 ) -> tuple[CopyReport, list[str]]:
     """Stream validated ``copy_files`` to a remote SSH host over a tar pipe (zero temp files)."""
-    from .env_provider import SSH_CONNECT_TIMEOUT_SECONDS, validate_remote_workdir, validate_ssh_host
+    from .env_provider import (
+        SshDevboxDriver,
+        shell_quote_remote_path,
+        validate_remote_workdir,
+        validate_ssh_host,
+    )
 
     validated_host = validate_ssh_host(ssh_host)
     validated_dir = validate_remote_workdir(remote_workdir)
@@ -726,20 +732,12 @@ async def sync_workspace_files_remote(
     if not report.copied:
         return report, warnings
 
-    quoted_dir = shlex.quote(validated_dir)
+    quoted_dir = shell_quote_remote_path(validated_dir)
     remote_cmd = (
         f"mkdir -p -- {quoted_dir} && "
         f"tar --no-same-owner --no-same-permissions -xf - -C {quoted_dir}"
     )
-    argv = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
-        validated_host,
-        remote_cmd,
-    ]
+    argv = SshDevboxDriver.build_ssh_argv(validated_host, remote_cmd, transport=transport)
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -770,8 +768,16 @@ def build_remote_setsid_command(
     command: str,
     *,
     extra_env: Mapping[str, str] | None = None,
+    timeout_seconds: int | None = None,
 ) -> str:
-    """Wrap a hook command for remote execution inside a dedicated session/process group."""
+    """Wrap a hook command for remote execution inside a dedicated process group.
+
+    When ``timeout_seconds`` is provided, installs a POSIX-portable remote
+    watchdog and ``HUP/INT/TERM`` trap so the entire remote process group is
+    terminated cleanly (SIGTERM -> 2s grace -> SIGKILL) on timeout or SSH drop.
+    """
+    from .env_provider import shell_quote_remote_path
+
     exports: list[str] = []
     if extra_env:
         for key, value in extra_env.items():
@@ -780,12 +786,36 @@ def build_remote_setsid_command(
                 raise WorkspaceHookError(f"invalid remote hook env var name: {k!r}")
             exports.append(f"export {k}={shlex.quote(str(value))}")
     prefix = ("; ".join(exports) + "; ") if exports else ""
-    cd_part = f"cd -- {shlex.quote(remote_workdir)} && " if remote_workdir else ""
+    cd_part = f"cd -- {shell_quote_remote_path(remote_workdir)} && " if remote_workdir else ""
     inner = f"{prefix}{cd_part}{command}"
+    quoted_inner = shlex.quote(inner)
+
+    if timeout_seconds is None:
+        return (
+            f"if command -v setsid >/dev/null 2>&1; then "
+            f"exec setsid /bin/sh -c {quoted_inner}; "
+            f"else exec /bin/sh -c {quoted_inner}; fi"
+        )
+
+    bounded = max(1, int(timeout_seconds))
+    # Spawn child in its own process group, attach HUP/INT/TERM cleanup trap,
+    # and run a bounded remote watchdog so background descendants never leak.
     return (
         f"if command -v setsid >/dev/null 2>&1; then "
-        f"exec setsid /bin/sh -c {shlex.quote(inner)}; "
-        f"else exec /bin/sh -c {shlex.quote(inner)}; fi"
+        f"setsid /bin/sh -c {quoted_inner} & "
+        f"else /bin/sh -c {quoted_inner} & fi; "
+        "CHILD_PID=$!; "
+        "cleanup_pg() { "
+        "kill -TERM -\"$CHILD_PID\" >/dev/null 2>&1 || kill -TERM \"$CHILD_PID\" >/dev/null 2>&1 || true; "
+        "sleep 1; "
+        "kill -KILL -\"$CHILD_PID\" >/dev/null 2>&1 || kill -KILL \"$CHILD_PID\" >/dev/null 2>&1 || true; "
+        "}; "
+        "trap 'cleanup_pg; exit 143' HUP INT TERM; "
+        f"( sleep {bounded}; cleanup_pg ) >/dev/null 2>&1 & "
+        "WATCHDOG_PID=$!; "
+        "wait \"$CHILD_PID\"; RC=$?; "
+        "kill \"$WATCHDOG_PID\" >/dev/null 2>&1 || true; "
+        "exit \"$RC\""
     )
 
 
@@ -796,9 +826,10 @@ async def run_remote_hook_command(
     *,
     timeout_seconds: int = DEFAULT_HOOK_TIMEOUT_SECONDS,
     extra_env: Mapping[str, str] | None = None,
+    transport: Any | None = None,
 ) -> HookResult:
     """Execute a hook command on a remote SSH host inside its own process group with strict timeout."""
-    from .env_provider import SSH_CONNECT_TIMEOUT_SECONDS, validate_remote_workdir, validate_ssh_host
+    from .env_provider import SshDevboxDriver, validate_remote_workdir, validate_ssh_host
 
     cmd = (command or "").strip()
     if not cmd:
@@ -806,16 +837,13 @@ async def run_remote_hook_command(
 
     validated_host = validate_ssh_host(ssh_host)
     validated_dir = validate_remote_workdir(remote_workdir)
-    remote_script = build_remote_setsid_command(validated_dir, cmd, extra_env=extra_env)
-    argv = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
-        validated_host,
-        remote_script,
-    ]
+    remote_script = build_remote_setsid_command(
+        validated_dir,
+        cmd,
+        extra_env=extra_env,
+        timeout_seconds=max(1, int(timeout_seconds)),
+    )
+    argv = SshDevboxDriver.build_ssh_argv(validated_host, remote_script, transport=transport)
     started = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *argv,
