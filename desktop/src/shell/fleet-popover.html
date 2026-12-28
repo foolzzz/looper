@@ -476,6 +476,108 @@
         color: var(--accent);
         font-weight: 600;
       }
+      .health-strip {
+        display: none;
+        flex-direction: column;
+        border-bottom: 1px solid var(--border);
+        background: var(--card);
+        flex-shrink: 0;
+      }
+      .health-strip.visible {
+        display: flex;
+      }
+      .health-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        height: 28px;
+        padding: 0 10px;
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        color: var(--fg);
+        font-size: 10.5px;
+        width: 100%;
+        text-align: left;
+      }
+      .health-bar:hover:not(:disabled) {
+        background: var(--row-hover);
+      }
+      .health-metrics {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .health-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        white-space: nowrap;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+      .health-chip strong {
+        color: var(--fg);
+        font-weight: 600;
+      }
+      .health-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--muted);
+        flex-shrink: 0;
+      }
+      .health-dot.ok { background: var(--ok); }
+      .health-dot.warn { background: var(--warn); }
+      .health-dot.err { background: var(--err); }
+      .health-detail {
+        display: none;
+        flex-direction: column;
+        gap: 5px;
+        padding: 6px 10px 8px;
+        border-top: 1px solid var(--border);
+        background: var(--bg);
+      }
+      .health-strip.expanded .health-detail {
+        display: flex;
+      }
+      .health-check-list {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .health-check-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 10.5px;
+        color: var(--fg);
+      }
+      .health-check-main {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .health-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding-top: 3px;
+      }
+      .health-mini-btn {
+        height: 20px;
+        padding: 0 6px;
+        font-size: 10px;
+      }
     </style>
   </head>
   <body>
@@ -491,6 +593,7 @@
         </div>
       </div>
 
+      <div id="health-strip" class="health-strip" role="region" aria-label="Intelligence Loop Health"></div>
       <div id="needs-you-section" class="needs-you-section" role="region" aria-label="Needs You Work Items"></div>
       <div id="tree-scroll" class="tree-scroll" role="tree" aria-label="Bot sessions and workers"></div>
 
@@ -507,6 +610,7 @@
       const btnIdeCycle = document.getElementById("btn-ide-cycle");
       const btnNewSession = document.getElementById("btn-new-session");
       const treeScrollEl = document.getElementById("tree-scroll");
+      const healthStripEl = document.getElementById("health-strip");
       const needsYouSectionEl = document.getElementById("needs-you-section");
       const footerStatusEl = document.getElementById("footer-status");
       const footerHintEl = document.getElementById("footer-hint");
@@ -517,6 +621,8 @@
 
       let locale = "en";
       let latestPulse = null;
+      let latestHealthSummary = null;
+      let healthStripExpanded = false;
       let latestNeedsYouWorkItems = [];
       let answeringWorkItemIds = new Set();
       let isLocalServer = false;
@@ -1286,6 +1392,189 @@
         }
       }
 
+      function formatDoctorCheckLabel(id) {
+        switch (id) {
+          case "launchagent": return tx("LaunchAgent 驻留", "LaunchAgent");
+          case "socket_ipc": return tx("IPC 通信通道", "IPC Socket");
+          case "accessibility": return tx("辅助功能权限", "Accessibility");
+          case "screen_recording": return tx("屏幕录制权限", "Screen Recording");
+          case "code_sign": return tx("代码签名", "Code Signing");
+          case "lease_state": return tx("独占租约状态", "Lease State");
+          case "daemon_process": return tx("守护进程", "Daemon Process");
+          default: return id;
+        }
+      }
+
+      function renderHealthStrip() {
+        healthStripEl.textContent = "";
+        if (!latestHealthSummary || latestHealthSummary.status === "unavailable") {
+          healthStripEl.classList.remove("visible", "expanded");
+          return;
+        }
+
+        healthStripEl.classList.add("visible");
+        healthStripEl.classList.toggle("expanded", healthStripExpanded);
+
+        const barBtn = document.createElement("button");
+        barBtn.type = "button";
+        barBtn.className = "health-bar";
+        barBtn.setAttribute("aria-expanded", healthStripExpanded ? "true" : "false");
+        barBtn.addEventListener("click", () => {
+          healthStripExpanded = !healthStripExpanded;
+          renderHealthStrip();
+        });
+
+        const metricsWrap = document.createElement("span");
+        metricsWrap.className = "health-metrics";
+
+        const memChip = document.createElement("span");
+        memChip.className = "health-chip";
+        const memDot = document.createElement("span");
+        memDot.className =
+          "health-dot " +
+          (latestHealthSummary.memoryHitRatePct !== null ? "ok" : "");
+        memChip.appendChild(memDot);
+        memChip.appendChild(document.createTextNode(tx("记忆 ", "Mem ")));
+        const memVal = document.createElement("strong");
+        memVal.textContent =
+          latestHealthSummary.memoryHitRatePct !== null
+            ? `${latestHealthSummary.memoryHitRatePct}%`
+            : "—";
+        memChip.appendChild(memVal);
+        metricsWrap.appendChild(memChip);
+
+        const circuitChip = document.createElement("span");
+        circuitChip.className = "health-chip";
+        const cDot = document.createElement("span");
+        cDot.className =
+          "health-dot " +
+          (latestHealthSummary.activeOpenCircuits > 0 ? "warn" : "ok");
+        circuitChip.appendChild(cDot);
+        circuitChip.appendChild(document.createTextNode(tx("熔断 ", "Circuits ")));
+        const cVal = document.createElement("strong");
+        cVal.textContent = String(latestHealthSummary.activeOpenCircuits || 0);
+        circuitChip.appendChild(cVal);
+        metricsWrap.appendChild(circuitChip);
+
+        const modeC = latestHealthSummary.modeCDoctor;
+        const modeChip = document.createElement("span");
+        modeChip.className = "health-chip";
+        const mDot = document.createElement("span");
+        mDot.className =
+          "health-dot " +
+          (!modeC || !modeC.available ? "" : modeC.ok ? "ok" : "warn");
+        modeChip.appendChild(mDot);
+        modeChip.appendChild(document.createTextNode("Mode C "));
+        const mVal = document.createElement("strong");
+        mVal.textContent =
+          modeC && modeC.available
+            ? `${modeC.passedCount}/${modeC.totalCount}`
+            : "—";
+        modeChip.appendChild(mVal);
+        metricsWrap.appendChild(modeChip);
+
+        const chev = document.createElement("span");
+        chev.style.color = "var(--muted)";
+        chev.textContent = healthStripExpanded ? "▾" : "▸";
+
+        barBtn.appendChild(metricsWrap);
+        barBtn.appendChild(chev);
+        healthStripEl.appendChild(barBtn);
+
+        const detail = document.createElement("div");
+        detail.className = "health-detail";
+
+        if (latestHealthSummary.intelligenceAvailable) {
+          const summaryRow = document.createElement("div");
+          summaryRow.className = "health-check-row";
+          const fpText =
+            latestHealthSummary.firstPassRatePct !== null
+              ? `${latestHealthSummary.firstPassRatePct}%`
+              : "—";
+          summaryRow.textContent = tx(
+            `7日一次通过率 ${fpText} · 未计价 ${latestHealthSummary.unpricedRunsTotal}`,
+            `7d First-pass ${fpText} · Unpriced ${latestHealthSummary.unpricedRunsTotal}`,
+          );
+          detail.appendChild(summaryRow);
+        }
+
+        if (modeC && modeC.available && Array.isArray(modeC.checks) && modeC.checks.length > 0) {
+          const list = document.createElement("div");
+          list.className = "health-check-list";
+          for (const chk of modeC.checks) {
+            const row = document.createElement("div");
+            row.className = "health-check-row";
+
+            const left = document.createElement("span");
+            left.className = "health-check-main";
+            const dot = document.createElement("span");
+            dot.className = "health-dot " + (chk.ok ? "ok" : "warn");
+            left.appendChild(dot);
+            left.appendChild(document.createTextNode(formatDoctorCheckLabel(chk.id)));
+            row.appendChild(left);
+
+            if (!chk.ok && isLocalServer && (chk.id === "accessibility" || chk.id === "screen_recording")) {
+              const grantBtn = document.createElement("button");
+              grantBtn.type = "button";
+              grantBtn.className = "health-mini-btn";
+              grantBtn.textContent = tx("前往系统设置", "Open Settings");
+              grantBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                if (typeof api.openSystemSettingsPane === "function") {
+                  void api.openSystemSettingsPane(chk.id);
+                }
+              });
+              row.appendChild(grantBtn);
+            } else {
+              const st = document.createElement("span");
+              st.style.color = chk.ok ? "var(--ok)" : "var(--warn)";
+              st.textContent = chk.ok ? tx("正常", "OK") : tx("需处理", "Fix");
+              row.appendChild(st);
+            }
+            list.appendChild(row);
+          }
+          detail.appendChild(list);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "health-actions";
+
+        const refreshBtn = document.createElement("button");
+        refreshBtn.type = "button";
+        refreshBtn.className = "health-mini-btn";
+        refreshBtn.textContent = tx("刷新体检", "Refresh");
+        refreshBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void refreshIntelligenceHealth(true);
+        });
+        actions.appendChild(refreshBtn);
+
+        const openDashBtn = document.createElement("button");
+        openDashBtn.type = "button";
+        openDashBtn.className = "health-mini-btn";
+        openDashBtn.textContent = tx("打开完整看板 →", "Full Dashboard →");
+        openDashBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void api.openMainRoute("#dashboard");
+          void api.closeFleetPopover();
+        });
+        actions.appendChild(openDashBtn);
+
+        detail.appendChild(actions);
+        healthStripEl.appendChild(detail);
+      }
+
+      function refreshIntelligenceHealth(forceRefresh = false) {
+        if (typeof api.getIntelligenceHealth !== "function") return Promise.resolve();
+        return api
+          .getIntelligenceHealth(Boolean(forceRefresh))
+          .then((summary) => {
+            latestHealthSummary = summary || null;
+            renderHealthStrip();
+          })
+          .catch(() => {});
+      }
+
       function refreshNeedsYouWorkItems() {
         if (typeof api.listWorkItems !== "function") return Promise.resolve();
         return api
@@ -1326,12 +1615,14 @@
         }
         document.title = tx("多工作区 · Bot 会话与 Worker", "Workspaces · Bot Sessions & Workers");
         renderIdeSelector();
+        renderHealthStrip();
         renderNeedsYouSection();
         renderTree();
       }
 
       api.getState().then(applyState).catch(() => {});
       refreshWorktreeApps();
+      void refreshIntelligenceHealth(false);
       void refreshNeedsYouWorkItems();
       api.getFleetPulse().then((pulse) => {
         if (pulse) {
