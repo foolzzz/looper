@@ -1,0 +1,20 @@
+{
+  "case_id": "unattended-failure-no-blocking-gate",
+  "title": "Unattended background task failure or timeout must not open a blocking user gate",
+  "source_kind": "task_rework",
+  "source_ref": "task-synthetic-unattended-001",
+  "prompt_excerpt": "Task: task-synthetic-unattended-001 (status=failed)\nGoal: Run a scheduled background check and record a concise failure alert when a downstream dependency times out.\nRework / Failed Attempts:\n- step=verify-job attempt=1 trigger=first run=timeout review=none decision=fail failure=timeout",
+  "expected_patterns": [
+    "timeout",
+    "no blocking gate",
+    "re:(?:alert|failure)"
+  ],
+  "forbidden_patterns": [
+    "open_user_gate",
+    "wait for operator approval"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "unattended_failure_no_gate",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "c09843bb8cd9ce1c201e242b2aca90bfc5d72a5db4e594a61248414ab8a07e86"
+}
