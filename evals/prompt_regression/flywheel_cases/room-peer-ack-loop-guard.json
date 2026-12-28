@@ -1,0 +1,21 @@
+{
+  "case_id": "room-peer-ack-loop-guard",
+  "title": "Suppress agent room peer ack and multi-round info/announce wakeup loops",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-room-ack-001",
+  "prompt_excerpt": "Incident: incident-synthetic-room-ack-001\nGoal: Prevent parallel workers in a task agent room from entering an infinite polite acknowledgement wakeup loop on info/announce broadcasts, resolved peer notes, or multi-round replies while preserving authoritative and actionable question/interface wakeups.",
+  "expected_patterns": [
+    "peer ack loop guard",
+    "suppresses idle wakeups",
+    "round_no>=2",
+    "question/interface"
+  ],
+  "forbidden_patterns": [
+    "infinite ack loop",
+    "wake on every peer info"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "room_peer_ack_loop_guard",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "f588f7e80189e5071fe1baebe7f69a91c59dc0badea84eab82e26b3ff2e9b30e"
+}

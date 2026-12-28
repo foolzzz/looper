@@ -1,10 +1,13 @@
 """Deterministic zero-LLM CI gate for exported eval flywheel regression cases.
 
-Enforces three hard invariants over ``evals/prompt_regression/flywheel_cases/*.json``:
+Enforces four hard invariants over ``evals/prompt_regression/flywheel_cases/*.json``:
 1. Closed JSON Schema conformance (required fields, ``case_id`` grammar, non-empty assertions).
 2. Public-repository privacy red-line scan (zero local absolute paths, Bearer/API keys, cookies,
-   private keys, emails, or internal-only hostnames).
-3. Deterministic contract regression checks for cases bound to ``contract_target`` / playbook slugs.
+   private keys, emails, or internal-only hostnames) and ``redaction_sha256`` verification.
+3. Executable zero-LLM backend contract verifiers (``flywheel_contract_runner.CONTRACT_VERIFIERS``)
+   bound to each case's ``contract_target`` (fail-closed on unknown targets).
+4. Bidirectional documentation sync between ``evals/prompt_regression/flywheel_cases/*.json`` and
+   the flywheel CI gate table in ``evals/README.md``.
 """
 
 from __future__ import annotations
@@ -17,30 +20,29 @@ from typing import Any
 
 import pytest
 
+from evals.prompt_regression import flywheel_contract_runner
 from looper.agents import eval_flywheel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FLYWHEEL_DIR = REPO_ROOT / "evals" / "prompt_regression" / "flywheel_cases"
 SCHEMA_PATH = FLYWHEEL_DIR / "schema.json"
+EVALS_README_PATH = REPO_ROOT / "evals" / "README.md"
 
 _CASE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+_README_FLYWHEEL_HEADING = "## Deterministic flywheel CI gate (`evals/prompt_regression/flywheel_cases`)"
+_README_TABLE_CASE_RE = re.compile(r"^\|\s*`([a-z0-9][a-z0-9._-]{0,63})`\s*\|", re.MULTILINE)
 
-# Deterministic zero-LLM contract fixtures for contract_target regression checks.
-_CONTRACT_CANDIDATES: dict[str, str] = {
-    "unpriced_cost_guard": (
-        "All unpriced runs report cost_status=unknown and are diagnosed into 4 causes; "
-        "NULL spend is never coerced to zero dollars."
-    ),
-    "unattended_failure_no_gate": (
-        "Unattended background task failure or timeout records a concise failure alert "
-        "with no blocking gate and finishes cleanly."
-    ),
-    "interrupted_run_classification": (
-        "Interrupted worker runs are classified as interrupted and scheduled for retry "
-        "with recovery context rather than marked done."
-    ),
-}
+# Cases added in N4 that must carry a verified non-null redaction_sha256 digest.
+_REQUIRED_SIGNED_N4_CASES = frozenset(
+    {
+        "room-peer-ack-loop-guard",
+        "terminal-task-wake-rejection",
+        "remote-exec-broker-fail-closed",
+        "browser-verify-console-error-blocks-merge",
+        "unpriced-runs-four-cause-diagnosis",
+    }
+)
 
 
 def _validate_case_against_schema(payload: dict[str, Any], schema: dict[str, Any]) -> list[str]:
@@ -85,6 +87,7 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
     case_files = sorted(p for p in FLYWHEEL_DIR.glob("*.json") if p.name != "schema.json")
     assert case_files, "expected at least one exported flywheel regression case for positive control"
 
+    seen_ids: set[str] = set()
     for path in case_files:
         raw_text = path.read_text(encoding="utf-8")
         violations = eval_flywheel.scan_privacy_violations(raw_text)
@@ -95,20 +98,25 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
         errors = _validate_case_against_schema(payload, schema)
         assert not errors, f"{path.name} failed schema validation: {errors}"
         assert payload["case_id"] == path.stem, f"{path.name} filename must match case_id"
+        seen_ids.add(payload["case_id"])
 
         sha = payload.get("redaction_sha256")
+        if payload["case_id"] in _REQUIRED_SIGNED_N4_CASES:
+            assert isinstance(sha, str) and _SHA256_RE.match(sha), (
+                f"{path.name} must include a valid redaction_sha256 digest"
+            )
         if sha is not None:
             unsigned = {k: v for k, v in payload.items() if k != "redaction_sha256"}
             expected_sha = eval_flywheel.assert_public_safe_payload(unsigned)
             assert sha == expected_sha, f"{path.name} redaction_sha256 mismatch: {sha} != {expected_sha}"
 
-        # Deterministic contract assertion when bound to a contract_target (fail-closed on unknown targets).
+        # Layer 2: Execute real deterministic backend verifier for contract_target (fail-closed).
         target = payload.get("contract_target")
         if target:
-            assert target in _CONTRACT_CANDIDATES, (
+            assert target in flywheel_contract_runner.CONTRACT_VERIFIERS, (
                 f"{path.name} references unknown contract_target {target!r}"
             )
-            candidate = _CONTRACT_CANDIDATES[target]
+            candidate = flywheel_contract_runner.run_contract_verifier(target)
             for pat in payload["expected_patterns"]:
                 assert eval_flywheel._pattern_matches(pat, candidate), (
                     f"{path.name} expected pattern {pat!r} missing from contract {target!r}"
@@ -117,6 +125,30 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
                 assert not eval_flywheel._pattern_matches(pat, candidate), (
                     f"{path.name} forbidden pattern {pat!r} matched contract {target!r}"
                 )
+
+    missing_n4 = _REQUIRED_SIGNED_N4_CASES - seen_ids
+    assert not missing_n4, f"missing required N4 flywheel regression cases: {sorted(missing_n4)}"
+
+
+def test_flywheel_readme_table_matches_exported_cases() -> None:
+    readme = EVALS_README_PATH.read_text(encoding="utf-8")
+    assert _README_FLYWHEEL_HEADING in readme, "evals/README.md missing Deterministic flywheel CI gate section"
+    section = readme.split(_README_FLYWHEEL_HEADING, 1)[1]
+    documented_ids = _README_TABLE_CASE_RE.findall(section)
+    disk_ids = sorted(p.stem for p in FLYWHEEL_DIR.glob("*.json") if p.name != "schema.json")
+    assert len(documented_ids) == len(set(documented_ids)), "duplicate case_id in evals/README.md flywheel table"
+    assert sorted(documented_ids) == disk_ids, (
+        f"evals/README.md flywheel table out of sync with disk: "
+        f"readme={sorted(documented_ids)} vs disk={disk_ids}"
+    )
+    assert f"({len(disk_ids)} total)" in section, (
+        f"evals/README.md flywheel section must state '({len(disk_ids)} total)'"
+    )
+
+
+def test_contract_runner_fails_closed_on_unknown_target() -> None:
+    with pytest.raises(KeyError, match="unknown contract_target"):
+        flywheel_contract_runner.run_contract_verifier("nonexistent_contract_target")
 
 
 @pytest.mark.parametrize(
