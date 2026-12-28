@@ -487,6 +487,8 @@ export function formatWhen(iso: string | null, locale: Locale = defaultWorkLocal
 }
 
 export type WorkEmbeddedViewPage =
+  | "work-items"
+  | "automations"
   | "tasks"
   | "ledger"
   | "schedules"
@@ -499,7 +501,7 @@ export type WorkEmbeddedViewPage =
   | "incidents";
 
 const WORK_EMBEDDED_VIEW_PAGES = new Set<WorkEmbeddedViewPage>([
-  "tasks", "ledger", "schedules", "gates", "history", "dashboard", "messages", "memory", "intents", "incidents",
+  "work-items", "automations", "tasks", "ledger", "schedules", "gates", "history", "dashboard", "messages", "memory", "intents", "incidents",
 ]);
 
 export type WorkSelection =

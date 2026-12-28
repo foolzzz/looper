@@ -1,5 +1,5 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useState, type ReactNode } from "react";
-import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Loader2, Menu, MessageSquare, Radio, ShieldAlert } from "lucide-react";
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { BookOpen, BrainCircuit, CalendarClock, ChevronDown, LayoutDashboard, ListChecks, ListTodo, Loader2, Menu, MessageCircleQuestion, MessageSquare, MoreHorizontal, Radio, ShieldAlert, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference } from "@/lib/theme";
@@ -22,6 +22,8 @@ import { workProjectSub, workSelection, workSubFromHash, workViewSub } from "@/l
 import { DEFAULT_SETTINGS_PAGE, isSettingsPage, type SettingsPageId } from "@/lib/settings-pages";
 
 const DashboardPage = lazy(() => import("@/pages/dashboard").then((m) => ({ default: m.DashboardPage })));
+const WorkItemsPage = lazy(() => import("@/pages/work-items").then((m) => ({ default: m.WorkItemsPage })));
+const AutomationsPage = lazy(() => import("@/pages/automations").then((m) => ({ default: m.AutomationsPage })));
 const TasksPage = lazy(() => import("@/pages/tasks").then((m) => ({ default: m.TasksPage })));
 const GatesPage = lazy(() => import("@/pages/gates").then((m) => ({ default: m.GatesPage })));
 const SchedulesPage = lazy(() => import("@/pages/schedules").then((m) => ({ default: m.SchedulesPage })));
@@ -102,7 +104,7 @@ export class RouteErrorBoundary extends Component<RouteErrorBoundaryProps, Route
   }
 }
 
-const PAGES = new Set<Page>(["dashboard", "work", "employee", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
+const PAGES = new Set<Page>(["dashboard", "work", "work-items", "automations", "employee", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
 
 interface Route {
   page: Page;
@@ -149,22 +151,53 @@ function retiredHash(shown: string): string {
   return shown;
 }
 
-type WorkTopTabId = "work" | "dashboard" | "tasks" | "ledger" | "schedules" | "messages" | "memory" | "intents" | "incidents";
+type WorkTopTabId =
+  | "work"
+  | "work-items"
+  | "automations"
+  | "dashboard"
+  | "tasks"
+  | "ledger"
+  | "schedules"
+  | "gates"
+  | "messages"
+  | "memory"
+  | "intents"
+  | "incidents";
 
-const WORK_TABS: { page: WorkTopTabId; zh: string; en: string; icon: React.ElementType }[] = [
+interface WorkTabDef {
+  page: WorkTopTabId;
+  zh: string;
+  en: string;
+  icon: React.ElementType;
+  legacy?: boolean;
+}
+
+const PRIMARY_WORK_TABS: WorkTabDef[] = [
   { page: "work", zh: "会话", en: "Sessions", icon: MessageSquare },
+  { page: "work-items", zh: "工作项", en: "Work Items", icon: ListChecks },
+  { page: "automations", zh: "自动化", en: "Automations", icon: Zap },
   { page: "dashboard", zh: "概览", en: "Overview", icon: LayoutDashboard },
   { page: "tasks", zh: "任务", en: "Tasks", icon: ListTodo },
-  { page: "ledger", zh: "账本", en: "Ledger", icon: BookOpen },
-  { page: "schedules", zh: "定时", en: "Schedules", icon: CalendarClock },
+];
+
+const MORE_WORK_TABS: WorkTabDef[] = [
   { page: "messages", zh: "消息流", en: "Messages", icon: Radio },
   { page: "memory", zh: "记忆", en: "Memory", icon: BrainCircuit },
-  { page: "intents", zh: "意图", en: "Intents", icon: ListChecks },
   { page: "incidents", zh: "故障", en: "Incidents", icon: ShieldAlert },
 ];
 
-const WORK_TAB_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
-const WORK_EMBEDDED_TABS = new Set<WorkTopTabId>(["dashboard", "tasks", "ledger", "schedules", "messages", "memory", "intents", "incidents"]);
+const LEGACY_WORK_TABS: WorkTabDef[] = [
+  { page: "gates", zh: "门禁", en: "Gates", icon: MessageCircleQuestion, legacy: true },
+  { page: "schedules", zh: "定时", en: "Schedules", icon: CalendarClock, legacy: true },
+  { page: "ledger", zh: "账本", en: "Ledger", icon: BookOpen, legacy: true },
+  { page: "intents", zh: "意图", en: "Intents", icon: ListChecks, legacy: true },
+];
+
+const ALL_MORE_TABS: WorkTabDef[] = [...MORE_WORK_TABS, ...LEGACY_WORK_TABS];
+
+const WORK_TAB_PAGES = new Set<Page>(["work", "work-items", "automations", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
+const WORK_EMBEDDED_TABS = new Set<WorkTopTabId>(["work-items", "automations", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents", "incidents"]);
 
 function workTopTabFor(route: Route): WorkTopTabId {
   if (WORK_EMBEDDED_TABS.has(route.page as WorkTopTabId)) {
@@ -192,6 +225,9 @@ function WorkTopTabs({
     : { enabled: false, count: null, stale: false, error: null, revision: 0, refresh: () => {}, changed: () => {} };
   const [intentsOn, setIntentsOn] = useState(false);
   const [incidentSummary, setIncidentSummary] = useState<IncidentSummary | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     let live = true;
     intentsSettingsGet().then(
@@ -224,64 +260,184 @@ function WorkTopTabs({
     };
   }, []);
 
-  const visibleTabs = WORK_TABS.filter((tab) => {
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(event.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
+
+  const visibleLegacyTabs = LEGACY_WORK_TABS.filter((tab) => {
     if (tab.page === "ledger") return ledger.enabled || activePage === "ledger";
     if (tab.page === "intents") return intentsOn || activePage === "intents";
     return true;
   });
 
+  const activeMoreTab = ALL_MORE_TABS.find((t) => t.page === activePage) ?? null;
+  const activeIncidents = incidentSummary && incidentSummary.active > 0 ? incidentSummary.active : 0;
+
   return (
-    <div
-      role="tablist"
-      aria-label={tx("工作台视图", "Work views")}
-      className="flex h-10 min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap border-b border-border/70 bg-background/90 px-3"
-    >
-      {visibleTabs.map(({ page, zh, en, icon: Icon }) => {
-        const active = activePage === page;
-        const label = tx(zh, en);
-        return (
-          <button
-            key={page}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onSelect(page)}
-            className={cn(
-              "relative inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
-              active
-                ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
-                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-            )}
+    <div className="flex h-10 min-w-0 max-w-full shrink-0 items-center justify-between gap-1 border-b border-border/70 bg-background/90 px-3">
+      <div
+        role="tablist"
+        aria-label={tx("工作台视图", "Work views")}
+        className="flex min-w-0 max-w-full flex-1 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap"
+      >
+        {PRIMARY_WORK_TABS.map(({ page, zh, en, icon: Icon }) => {
+          const active = activePage === page;
+          const label = tx(zh, en);
+          return (
+            <button
+              key={page}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => {
+                setMoreOpen(false);
+                onSelect(page);
+              }}
+              className={cn(
+                "relative inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
+                active
+                  ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+              )}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div ref={moreRef} className="relative shrink-0">
+        <button
+          type="button"
+          data-work-more-trigger=""
+          aria-haspopup="menu"
+          aria-expanded={moreOpen}
+          aria-label={tx("更多视图", "More views")}
+          onClick={() => setMoreOpen((prev) => !prev)}
+          className={cn(
+            "relative inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
+            activeMoreTab || moreOpen
+              ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+          )}
+        >
+          <MoreHorizontal className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+          <span>{activeMoreTab ? tx(activeMoreTab.zh, activeMoreTab.en) : tx("更多", "More")}</span>
+          {activeIncidents > 0 && (
+            <Badge
+              variant={incidentSummary?.open && incidentSummary.open > 0 ? "destructive" : "warning"}
+              aria-label={tx(`${activeIncidents} 项活跃故障`, `${activeIncidents} active incidents`)}
+              className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+            >
+              {activeIncidents > 99 ? "99+" : activeIncidents}
+            </Badge>
+          )}
+          <ChevronDown
+            className={cn("h-3 w-3 shrink-0 opacity-70 transition-transform duration-150", moreOpen && "rotate-180")}
+            aria-hidden="true"
+          />
+        </button>
+
+        {moreOpen && (
+          <div
+            role="menu"
+            data-work-more-menu=""
+            aria-label={tx("更多工作台视图", "More Work views")}
+            className="absolute right-0 top-full z-40 mt-1.5 w-52 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md"
           >
-            <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
-            <span>{label}</span>
-            {page === "ledger" && ledger.count === null && (
-              <span aria-label={tx("待处理数量未知", "Pending count unknown")} className="text-[11px] text-muted-foreground">?</span>
+            {MORE_WORK_TABS.map(({ page, zh, en, icon: Icon }) => {
+              const active = activePage === page;
+              return (
+                <button
+                  key={page}
+                  type="button"
+                  role="menuitem"
+                  data-work-more-item={page}
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onSelect(page);
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:py-2.5",
+                    active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">{tx(zh, en)}</span>
+                  {page === "incidents" && activeIncidents > 0 && (
+                    <Badge
+                      variant={incidentSummary?.open && incidentSummary.open > 0 ? "destructive" : "warning"}
+                      className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+                    >
+                      {activeIncidents > 99 ? "99+" : activeIncidents}
+                    </Badge>
+                  )}
+                </button>
+              );
+            })}
+
+            {visibleLegacyTabs.length > 0 && (
+              <>
+                <div className="my-1 border-t border-border/70" role="separator" />
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground/80">
+                  {tx("旧版视图 · Legacy", "Legacy")}
+                </div>
+                {visibleLegacyTabs.map(({ page, zh, en, icon: Icon }) => {
+                  const active = activePage === page;
+                  return (
+                    <button
+                      key={page}
+                      type="button"
+                      role="menuitem"
+                      data-work-more-item={page}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onSelect(page);
+                      }}
+                      className={cn(
+                        "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:py-2.5",
+                        active ? "bg-accent font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate">{tx(zh, en)}</span>
+                      {page === "ledger" && ledger.count === null && (
+                        <span aria-label={tx("待处理数量未知", "Pending count unknown")} className="text-[11px] text-muted-foreground">?</span>
+                      )}
+                      {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
+                        <Badge
+                          variant="warning"
+                          aria-label={tx(`${ledger.count} 项待你处理`, `${ledger.count} items need your attention`)}
+                          className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+                        >
+                          {ledger.count > 99 ? "99+" : ledger.count}
+                        </Badge>
+                      )}
+                    </button>
+                  );
+                })}
+              </>
             )}
-            {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
-              <Badge
-                variant="warning"
-                aria-label={tx(`${ledger.count} 项待你处理`, `${ledger.count} items need your attention`)}
-                className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
-              >
-                {ledger.count > 99 ? "99+" : ledger.count}
-              </Badge>
-            )}
-            {page === "ledger" && ledger.stale && (
-              <span className="text-[10px] text-muted-foreground">{tx("暂无法刷新", "Unable to refresh")}</span>
-            )}
-            {page === "incidents" && incidentSummary && incidentSummary.active > 0 && (
-              <Badge
-                variant={incidentSummary.open > 0 ? "destructive" : "warning"}
-                aria-label={tx(`${incidentSummary.active} 项活跃故障`, `${incidentSummary.active} active incidents`)}
-                className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
-              >
-                {incidentSummary.active > 99 ? "99+" : incidentSummary.active}
-              </Badge>
-            )}
-          </button>
-        );
-      })}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -477,6 +633,16 @@ function App() {
           <Suspense fallback={<PageLoadingFallback />}>
           {route.page === "dashboard" && (
             <div className="relative h-full overflow-y-auto overscroll-contain p-6"><DashboardPage /></div>
+          )}
+          {route.page === "work-items" && (
+            <div className="relative h-full overflow-y-auto overscroll-contain">
+              <WorkItemsPage query={route.query} onQuery={(q) => navigateSub("work-items", "", q)} />
+            </div>
+          )}
+          {route.page === "automations" && (
+            <div className="relative h-full overflow-y-auto overscroll-contain">
+              <AutomationsPage />
+            </div>
           )}
           {route.page === "work" && (
             <div className="relative h-full overflow-hidden">

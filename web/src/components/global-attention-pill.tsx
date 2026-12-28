@@ -20,12 +20,17 @@ const ATTENTION_TOPICS = [
 interface GlobalAttentionPillProps {
   collapsed?: boolean;
   onJumpWork: () => void;
+  onCountChange?: (total: number) => void;
 }
 
 /** Compact soft sidebar pill surfacing pending operator attention count outside <nav>. */
-export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAttentionPillProps) {
+export function GlobalAttentionPill({ collapsed = false, onJumpWork, onCountChange }: GlobalAttentionPillProps) {
   const { tx } = useWorkLocale();
   const [total, setTotal] = useState<number>(0);
+
+  useEffect(() => {
+    onCountChange?.(total);
+  }, [total, onCountChange]);
 
   useEffect(() => {
     let live = true;
@@ -73,13 +78,13 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
 
   const badgeText = total > 99 ? "99+" : String(total);
   const label = tx(
-    `${total} 项待你处理，点击前往工作台`,
-    `${total} ${total === 1 ? "item needs" : "items need"} your attention, click to open Work`,
+    `${total} 项待你处理，点击前往工作项`,
+    `${total} ${total === 1 ? "item needs" : "items need"} your attention, click to open Work Items`,
   );
 
   const handleClick = () => {
     if (typeof window !== "undefined") {
-      window.location.hash = "#work";
+      window.location.hash = "#work-items";
     }
     onJumpWork();
   };

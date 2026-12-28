@@ -194,7 +194,7 @@ describe("GlobalAttentionPill", () => {
     expect(host.querySelector("[data-global-attention-pill]")).toBeNull();
   });
 
-  it("renders a compact badge when total > 0 and jumps to #work on click", async () => {
+  it("renders a compact badge when total > 0 and jumps to #work-items on click", async () => {
     vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: true });
     vi.mocked(fetchAttention).mockResolvedValue({
       read_at: "2026-12-15T00:00:00Z",
@@ -211,7 +211,7 @@ describe("GlobalAttentionPill", () => {
     await act(async () => {
       pill.click();
     });
-    expect(window.location.hash).toBe("#work");
+    expect(window.location.hash).toBe("#work-items");
     expect(onJumpWork).toHaveBeenCalledOnce();
   });
 });

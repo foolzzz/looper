@@ -34,9 +34,9 @@ import { cn } from "@/lib/utils";
 
 /** "history" is one agent's session, or every run of one role; "projects" is one project;
  * "employee" is the top-level Digital Employee Hub; "settings" is one of the Settings pages. */
-export type Page = "dashboard" | "work" | "employee" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
+export type Page = "dashboard" | "work" | "work-items" | "automations" | "employee" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
 
-export const WORK_FAMILY_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
+export const WORK_FAMILY_PAGES = new Set<Page>(["work", "work-items", "automations", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
 
 export function isWorkFamilyPage(page: Page): boolean {
   return WORK_FAMILY_PAGES.has(page);
@@ -169,6 +169,7 @@ export function Sidebar({
   }, [hidden, toggleCollapsed]);
 
   const waitingGates = useWaitingGates();
+  const [attentionTotal, setAttentionTotal] = useState(0);
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
@@ -271,12 +272,17 @@ export function Sidebar({
           </div>
         )}
 
-        <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
+        <GlobalAttentionPill
+          collapsed={collapsed}
+          onJumpWork={() => onNavigate("work-items")}
+          onCountChange={setAttentionTotal}
+        />
 
         <nav className={cn("shrink-0 space-y-0.5 px-2 py-2.5", collapsed && "lg:px-1.5")}>
           {NAV_ITEMS.map(({ page, icon: Icon }) => {
             const active = isNavItemActive(page);
             const label = page === "employee" ? employeeNavLabel : workNavLabel;
+            const showWaitingGatesBadge = page === "work" && waitingGates !== null && waitingGates > 0 && attentionTotal === 0;
             return (
               <button
                 key={page}
@@ -296,7 +302,7 @@ export function Sidebar({
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{label}</span>
-                {page === "work" && waitingGates !== null && waitingGates > 0 && (
+                {showWaitingGatesBadge && (
                   <Badge
                     variant="warning"
                     aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}

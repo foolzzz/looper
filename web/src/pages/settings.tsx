@@ -322,7 +322,18 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "scheduler" && (
         <div className="space-y-6">
           <SchedulerSection />
-          <AutomationsPanel />
+          <div className="space-y-2">
+            <div className="flex justify-end">
+              <a
+                href="#automations"
+                data-settings-open-automations=""
+                className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {tx("在工作台全宽打开 →", "Open full-width in Work →")}
+              </a>
+            </div>
+            <AutomationsPanel />
+          </div>
         </div>
       )}
       {page === "vault" && <><VaultSettingsSection /><MemorySettingsSection /></>}

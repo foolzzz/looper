@@ -44,6 +44,8 @@ vi.mock("@/pages/ledger", () => ({ LedgerPage: ({ query, onQuery }: {
   query: string; onQuery: (query: string, replace?: boolean) => void;
 }) => <div>账本 {query}<button onClick={() => onQuery("status=done")}>关闭详情</button></div> }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
+vi.mock("@/pages/work-items", () => ({ WorkItemsPage: ({ query }: { query?: string }) => <div data-work-items-shell="">WorkItems {query ?? ""}</div> }));
+vi.mock("@/pages/automations", () => ({ AutomationsPage: () => <div data-automations-shell="">Automations view</div> }));
 vi.mock("@/pages/work", () => ({ WorkPage: ({ sub }: { sub: string }) => <div data-work-shell="">Work {sub}</div> }));
 vi.mock("@/pages/agent-history", async (original) => ({
   ...await original<typeof import("@/pages/agent-history")>(),
@@ -202,11 +204,12 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
 
       const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
       expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual([
-        "会话", "概览", "任务", "账本", "定时", "消息流", "记忆", "意图", "故障",
+        "会话", "工作项", "自动化", "概览", "任务",
       ]);
       expect(tabs[0].getAttribute("aria-selected")).toBe("true");
-      expect(tablist.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
-      expect(tablist.querySelector('[aria-label="2 项活跃故障"]')?.textContent).toBe("2");
+      const moreTrigger = container.querySelector<HTMLButtonElement>("[data-work-more-trigger]")!;
+      expect(moreTrigger).not.toBeNull();
+      expect(moreTrigger.querySelector('[aria-label="2 项活跃故障"]')?.textContent).toBe("2");
 
       const clickTab = async (name: string, expectedHash: string) => {
         const btn = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')].find(
@@ -218,15 +221,47 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
         expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain(name);
       };
 
+      const clickMoreItem = async (pageId: string, expectedHash: string) => {
+        const trigger = container.querySelector<HTMLButtonElement>("[data-work-more-trigger]")!;
+        await act(async () => { trigger.click(); });
+        const menu = container.querySelector("[data-work-more-menu]")!;
+        expect(menu).not.toBeNull();
+        if (pageId === "ledger") {
+          expect(menu.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
+        }
+        const item = menu.querySelector<HTMLButtonElement>(`[data-work-more-item="${pageId}"]`)!;
+        await act(async () => { item.click(); });
+        expect(window.location.hash).toBe(expectedHash);
+        expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+      };
+
+      await clickTab("工作项", "#work/view/work-items");
+      await clickTab("自动化", "#work/view/automations");
       await clickTab("概览", "#work/view/dashboard");
       await clickTab("任务", "#work/view/tasks");
-      await clickTab("账本", "#work/view/ledger");
-      await clickTab("定时", "#work/view/schedules");
-      await clickTab("消息流", "#work/view/messages");
-      await clickTab("记忆", "#work/view/memory");
-      await clickTab("意图", "#work/view/intents");
-      await clickTab("故障", "#work/view/incidents");
+      await clickMoreItem("ledger", "#work/view/ledger");
+      await clickMoreItem("schedules", "#work/view/schedules");
+      await clickMoreItem("messages", "#work/view/messages");
+      await clickMoreItem("memory", "#work/view/memory");
+      await clickMoreItem("intents", "#work/view/intents");
+      await clickMoreItem("incidents", "#work/view/incidents");
+      await clickMoreItem("gates", "#work/view/gates");
       await clickTab("会话", "#work/manager");
+
+      // Top-level #work-items and #automations deep links render unified views directly.
+      await act(async () => {
+        window.location.hash = "#work-items?status=needs_you";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.textContent).toContain("WorkItems status=needs_you");
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain("工作项");
+
+      await act(async () => {
+        window.location.hash = "#automations";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.textContent).toContain("Automations view");
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain("自动化");
 
       // Direct top-level deep link #tasks still works independently, and top tabs switch cleanly from it.
       await act(async () => {

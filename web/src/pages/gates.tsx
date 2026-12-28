@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { GateReply } from "@/components/dashboard-gates";
+import { LegacyViewBanner } from "@/components/legacy-view-banner";
 import { PopoutButton } from "@/components/popout-button";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
@@ -216,6 +217,14 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
 
   return (
     <div className="space-y-4">
+      <LegacyViewBanner
+        view="gates"
+        targetHref="#work-items"
+        titleZh="门禁已整合至统一 Work Items 视图，可在一处处理所有待办与决策。"
+        titleEn="User Gates are now unified in Work Items for a single decision queue."
+        actionZh="前往查看"
+        actionEn="Open Work Items"
+      />
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold">{tx("待确认门禁", "User Gates")}</h1>

@@ -915,6 +915,17 @@ export function DashboardPage({ onNavigate }: { onNavigate?: (target: string) =>
         </div>
       ) : <>
         <TaskCounts tasks={overview.tasks} />
+        {(overview.tasks.needs_you > 0 || (waitingGates ?? 0) > 0) && (
+          <div className="flex items-center justify-end">
+            <a
+              href="#work-items"
+              data-dashboard-work-items-link=""
+              className={cn("inline-flex items-center gap-1 text-xs font-medium text-primary", linkClass)}
+            >
+              {tx("在统一 Work Items 视图中处理 →", "Review in unified Work Items →")}
+            </a>
+          </div>
+        )}
         <DashboardGates needsYou={overview.tasks.needs_you} waitingGates={waitingGates} revision={overview} />
         <Agents overview={overview} />
         <ManagerMetricsSection />

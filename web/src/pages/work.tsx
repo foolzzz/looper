@@ -71,6 +71,8 @@ import { realtimeHub, type LiveWorkerStateEvent } from "@/lib/realtime-hub";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TasksPage, TaskStatusMark } from "@/pages/tasks";
+import { WorkItemsPage } from "@/pages/work-items";
+import { AutomationsPage } from "@/pages/automations";
 import { DashboardPage } from "@/pages/dashboard";
 import { ProjectPage } from "@/pages/project";
 import { LedgerPage } from "@/pages/ledger";
@@ -104,6 +106,8 @@ const ICON_BTN_ACTIVE = "bg-accent text-foreground";
 const MARK_SEEN_GAP_MS = 5000;
 const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
 const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, { zh: string; en: string }> = {
+  "work-items": { zh: "工作项", en: "Work Items" },
+  automations: { zh: "自动化", en: "Automations" },
   tasks: { zh: "任务", en: "Tasks" },
   ledger: { zh: "账本", en: "Ledger" },
   schedules: { zh: "定时任务", en: "Schedules" },
@@ -2539,6 +2543,15 @@ function WorkPageContent({
                   </span>
                 </header>
                 <div data-work-embedded={selection.page} className="min-h-0 flex-1 overflow-y-auto">
+                  {selection.page === "work-items" && (
+                    <WorkItemsPage
+                      query={selection.query}
+                      onQuery={(q) => onNavigate(workViewSub("work-items", "", q))}
+                    />
+                  )}
+                  {selection.page === "automations" && (
+                    <AutomationsPage />
+                  )}
                   {selection.page === "tasks" && (
                     <TasksPage
                       sub={selection.sub && selection.query ? `${selection.sub}?${selection.query}` : selection.sub}

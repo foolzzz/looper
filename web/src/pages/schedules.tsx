@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { DeleteSchedule, LastRun, NoticeText, ScheduleTime, listNextRun } from "@/components/project-schedules";
+import { LegacyViewBanner } from "@/components/legacy-view-banner";
 import { ScheduleDetail } from "@/components/schedule-detail";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import { fetchAllSchedules, fetchSchedule, runSchedule, updateSchedule, type ScheduleInfo } from "@/lib/api";
@@ -305,6 +306,14 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
 
   return (
     <div className="space-y-6 p-6">
+      <LegacyViewBanner
+        view="schedules"
+        targetHref="#automations"
+        titleZh="定时任务已统一收口至 Automations 自动化视图。"
+        titleEn="Schedules are now consolidated under the unified Automations view."
+        actionZh="前往查看"
+        actionEn="Open Automations"
+      />
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-2xl font-bold">{tx("定时调度", "Schedules")}</h1>
