@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -290,10 +289,10 @@ def test_v1_desktop_doctor_endpoint_is_switch_gated_and_redacts_local_paths(
 
 
 @pytest.mark.skipif(
-    sys.platform != "darwin" or os.environ.get("LOOPER_DESKTOP_LIVE_SMOKE") != "1",
-    reason="live macOS Mode C smoke requires darwin and LOOPER_DESKTOP_LIVE_SMOKE=1",
+    os.environ.get("LOOPER_DESKTOP_LIVE_SMOKE") != "1",
+    reason="live Mode C smoke requires LOOPER_DESKTOP_LIVE_SMOKE=1 and an active Aqua GUI session",
 )
-def test_live_macos_mode_c_readonly_smoke() -> None:
+def test_live_mode_c_readonly_smoke() -> None:
     report = run_smoke()
     if report["status"] == "skipped":
         pytest.skip(str(report["skipped_reason"]))
