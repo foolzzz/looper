@@ -2993,7 +2993,9 @@ class ManagerAgent:
                     self._turned_off_told = True
                     self.on_turned_off(self.agent_id)
                 return Prepared(action=lambda: self._send_reply(envelope, TURNED_OFF_REPLY))
-            routing_hint = (envelope.text or "").strip()[:1000] if envelope is not None else ""
+            raw_payload = getattr(envelope, "payload", None) if envelope is not None else None
+            raw_text = raw_payload.get("text") if isinstance(raw_payload, Mapping) else None
+            routing_hint = raw_text.strip()[:1000] if isinstance(raw_text, str) else ""
             agent_settings = await token.step(
                 "agent_settings",
                 self._load_agent_settings(
