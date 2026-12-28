@@ -177,6 +177,12 @@ def build_request_from_args(args: argparse.Namespace) -> tuple[str, dict[str, An
             "expect_no_5xx": bool(getattr(args, "expect_no_5xx", True)),
             "full_page": bool(getattr(args, "full_page", False)),
         }
+        assert_texts = [str(t) for t in (getattr(args, "assert_text", None) or ()) if str(t)]
+        if assert_texts:
+            payload["assertions"] = [{"kind": "text_present", "value": text} for text in assert_texts]
+        attach_pkg = getattr(args, "attach_package", None)
+        if attach_pkg:
+            payload["attach_package_id"] = str(attach_pkg).strip()
         return "/api/v1/browser/verify_run", payload
     if cmd == "cookies":
         if args.cookies_command == "import-chrome":

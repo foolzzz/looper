@@ -29,6 +29,8 @@ REPO_MERGE_POLICY_VIEW = _object(
         "require_ci_green": _BOOL,
         "require_review_clean": _BOOL,
         "protected_paths": _STRINGS,
+        "require_browser_verification": _BOOL,
+        "browser_verification_paths": _STRINGS,
         "updated_by": _STR,
         "updated_at": _NULL_STR,
         "is_default": _BOOL,
@@ -57,6 +59,8 @@ MERGE_PREAPPROVAL_VIEW = _object(
 
 NULLABLE_PREAPPROVAL_VIEW: dict[str, Any] = {**MERGE_PREAPPROVAL_VIEW, "type": ["object", "null"]}
 
+_NULL_OBJ: dict[str, Any] = {"type": ["object", "null"]}
+
 CHANGE_PACKAGE_VIEW = _object(
     {
         "package_id": _STR,
@@ -75,6 +79,8 @@ CHANGE_PACKAGE_VIEW = _object(
         "open_review_threads": _INT,
         "behaviour_change": _BOOL,
         "security_relevant": _BOOL,
+        "browser_verification_run_id": _NULL_STR,
+        "browser_verification_evidence": _NULL_OBJ,
         "gate_decision": _GATE_DECISION_ENUM,
         "gate_reasons": _STRINGS,
         "created_at": _NULL_STR,
@@ -137,6 +143,8 @@ OPERATIONS = (
                 "require_ci_green": _BOOL,
                 "require_review_clean": _BOOL,
                 "protected_paths": _STRINGS,
+                "require_browser_verification": _BOOL,
+                "browser_verification_paths": _STRINGS,
             },
             ["repo", "policy"],
             closed=True,
@@ -231,6 +239,8 @@ OPERATIONS = (
                 "task_id": _NULL_STR,
                 "work_item_id": _NULL_STR,
                 "preapproval_id": _NULL_STR,
+                "browser_verification_run_id": _NULL_STR,
+                "browser_verification_evidence": _NULL_OBJ,
             },
             ["repo", "branch", "head_sha"],
             closed=True,
@@ -336,6 +346,8 @@ async def run(server, operation, arguments, principal, headers):
                 require_ci_green=arguments.get("require_ci_green", True),
                 require_review_clean=arguments.get("require_review_clean", True),
                 protected_paths=arguments.get("protected_paths", ()),
+                require_browser_verification=arguments.get("require_browser_verification", False),
+                browser_verification_paths=arguments.get("browser_verification_paths", ()),
                 updated_by=actor,
             )
             return {"policy": policy}
@@ -369,7 +381,7 @@ async def run(server, operation, arguments, principal, headers):
             return {"preapprovals": rows}
 
         if action == "package_submit":
-            pkg = await db_contract_gates.submit_change_package(
+            pkg = await gate_engine.submit_change_package(
                 package_id=arguments.get("package_id"),
                 repo=arguments["repo"],
                 branch=arguments["branch"],
@@ -386,6 +398,8 @@ async def run(server, operation, arguments, principal, headers):
                 task_id=arguments.get("task_id"),
                 work_item_id=arguments.get("work_item_id"),
                 preapproval_id=arguments.get("preapproval_id"),
+                browser_verification_run_id=arguments.get("browser_verification_run_id"),
+                browser_verification_evidence=arguments.get("browser_verification_evidence"),
             )
             return {"package": pkg}
 

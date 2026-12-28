@@ -36,10 +36,11 @@ EVIDENCE_HEADING = "## Acceptance evidence (measured by Looper at "
 
 
 def render_evidence(criteria: Sequence[str], checks: Sequence[Check], current: Sequence[Mapping[str, Any]],
-                    head: tuple[str | None, str | None] | None = None) -> str:
+                    head: tuple[str | None, str | None] | None = None,
+                    browser_evidence: Mapping[str, Any] | None = None) -> str:
     """One measured section for all review seats, with uncovered criteria stated explicitly."""
     if not checks:
-        return ""
+        return format_browser_verification_evidence(browser_evidence) if browser_evidence else ""
     rows = _rows(current)
     version = (head[0] or "report_only")[:12] if head is not None else "unavailable"
     lines = [f"{EVIDENCE_HEADING}{version}, not by you)"]
@@ -75,7 +76,73 @@ def render_evidence(criteria: Sequence[str], checks: Sequence[Check], current: S
                          f"{check.id} {check.type.value}: {state.upper()}{suffix}")
             if row is not None:
                 lines.extend(_output(check, row))
+    if browser_evidence:
+        browser_section = format_browser_verification_evidence(browser_evidence)
+        if browser_section:
+            lines.append(browser_section)
     return "\n".join(lines)
+
+
+async def collect_browser_verification_summary(
+    task_id: str | None = None,
+    worktree_key: str | None = None,
+    *,
+    pool: Any = None,
+) -> dict[str, Any] | None:
+    """Return the latest ``browser_verification_evidence`` for a task/worktree when browser is enabled.
+
+    Default-off guard: returns ``None`` with zero DB queries when ``browser.enabled`` or
+    ``browser.embedded.enabled`` is off.
+    """
+    from .browser import browser_settings
+
+    if not (browser_settings.enabled() and browser_settings.embedded_enabled()):
+        return None
+    if not task_id and not worktree_key:
+        return None
+
+    from looper.db import embedded_browser as db_embedded
+    from .browser.verifier import build_browser_verification_evidence
+
+    rows = await db_embedded.list_verification_runs(
+        worktree_key=worktree_key,
+        task_id=task_id,
+        limit=1,
+        pool=pool,
+    )
+    if not rows and task_id and worktree_key:
+        rows = await db_embedded.list_verification_runs(
+            worktree_key=worktree_key,
+            limit=1,
+            pool=pool,
+        )
+    if not rows:
+        return None
+    return build_browser_verification_evidence(rows[0])
+
+
+def format_browser_verification_evidence(evidence: Mapping[str, Any] | None) -> str:
+    """Format machine-readable ``browser_verification_evidence`` as a concise summary line."""
+    if not isinstance(evidence, Mapping) or not evidence:
+        return ""
+    verdict = str(evidence.get("verdict") or "unknown").upper()
+    run_id = str(evidence.get("run_id") or "")
+    console_errs = int(evidence.get("console_error_cnt", 0) or 0)
+    net_5xx = int(evidence.get("network_5xx_cnt", 0) or 0)
+    assertions_passed = int(evidence.get("assertions_passed", 0) or 0)
+    assertions_total = int(evidence.get("assertions_total", 0) or 0)
+    parts = [
+        f"run={run_id}",
+        f"console_errors={console_errs}",
+        f"network_5xx={net_5xx}",
+        f"assertions={assertions_passed}/{assertions_total}",
+    ]
+    if evidence.get("screenshot_path"):
+        parts.append(f"screenshot={evidence['screenshot_path']}")
+    reasons = evidence.get("failed_reasons") or ()
+    if reasons:
+        parts.append("failed=" + "; ".join(str(r) for r in reasons))
+    return f"browser_verification: {verdict} ({', '.join(parts)})"
 
 
 def failed_feedback(criteria: Sequence[str], checks: Sequence[Check], current: Sequence[Mapping[str, Any]]) -> str:

@@ -619,6 +619,8 @@ def _add_browser_parser(commands: argparse._SubParsersAction) -> None:
     verify_cmd.add_argument("--url", required=True, help="Target URL to verify.")
     verify_cmd.add_argument("--expect-no-console-errors", action="store_true", default=True)
     verify_cmd.add_argument("--expect-no-5xx", action="store_true", default=True)
+    verify_cmd.add_argument("--assert-text", action="append", default=[], help="Assert text is present on the page (repeatable).")
+    verify_cmd.add_argument("--attach-package", help="Attach resulting verification evidence to a ChangePackage ID.")
     verify_cmd.add_argument("--full-page", action="store_true", help="Capture full-page screenshot evidence.")
     verify_cmd.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
 

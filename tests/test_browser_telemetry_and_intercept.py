@@ -296,7 +296,7 @@ def test_v1_embedded_browser_operations_gating_and_mobile_auth(monkeypatch: pyte
     assert len(browser_tools.tools_for_role("reviewer")) == 11
 
     by_id = {op.operation_id: op for op in browser_embedded.OPERATIONS}
-    assert len(by_id) == 11
+    assert len(by_id) == 12
     for op_id, op in by_id.items():
         assert api_v1.find("POST", op.path) is not None, op_id
         if op.risk == "read":

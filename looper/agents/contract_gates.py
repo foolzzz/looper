@@ -13,17 +13,20 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..db import contract_gates as db_contract_gates
 from ..db import digital_employee_autonomy as db_autonomy
+from ..db import embedded_browser as db_embedded
 from ..db import system_settings as db_settings
+from .browser.verifier import build_browser_verification_evidence
 
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "contract_gates.enabled"
 DEFAULT_AUTONOMY_LEVEL = "L1_confirm"
+MAX_BROWSER_EVIDENCE_AGE_HOURS = 24
 
 _DEMOTION_STEP: dict[str, str] = {
     "L3_silent": "L2_act_notify",
@@ -203,6 +206,8 @@ def default_repo_policy(repo: str) -> dict[str, Any]:
         "require_ci_green": True,
         "require_review_clean": True,
         "protected_paths": [],
+        "require_browser_verification": False,
+        "browser_verification_paths": [],
         "updated_by": "system_default",
         "updated_at": None,
         "is_default": True,
@@ -275,14 +280,52 @@ def evaluate_merge_gate_rules(
             gate_reasons=tuple(blocked_reasons),
         )
 
+    changed_paths = [str(p) for p in (package.get("changed_paths") or ())]
+
+    # 1.5. Deterministic browser self-verification gate (default-off for non-browser repos)
+    browser_stale = False
+    if bool(policy.get("require_browser_verification", False)):
+        browser_paths = [str(p) for p in (policy.get("browser_verification_paths") or ())]
+        browser_triggered = (not browser_paths) or any(
+            path_matches_any(p, browser_paths) for p in changed_paths
+        )
+        if browser_triggered:
+            evidence = package.get("browser_verification_evidence")
+            if not isinstance(evidence, Mapping) or not evidence:
+                return MergeGateEvaluation(
+                    gate_decision="blocked",
+                    gate_reasons=("browser_verification_missing",),
+                )
+            verdict = str(evidence.get("verdict") or "")
+            console_error_cnt = int(evidence.get("console_error_cnt", 0) or 0)
+            network_5xx_cnt = int(evidence.get("network_5xx_cnt", 0) or 0)
+            assertions_total = int(evidence.get("assertions_total", 0) or 0)
+            assertions_passed = int(evidence.get("assertions_passed", 0) or 0)
+            if (
+                verdict != "pass"
+                or console_error_cnt > 0
+                or network_5xx_cnt > 0
+                or assertions_passed < assertions_total
+            ):
+                return MergeGateEvaluation(
+                    gate_decision="blocked",
+                    gate_reasons=("browser_verification_failed",),
+                )
+            verified_at = _parse_iso_datetime(evidence.get("verified_at"))
+            if verified_at is None or (current_time - verified_at) > timedelta(
+                hours=MAX_BROWSER_EVIDENCE_AGE_HOURS
+            ):
+                browser_stale = True
+
     # 2. High-risk overrides (supersede preapproved and direct)
     escalation_reasons: list[str] = []
+    if browser_stale:
+        escalation_reasons.append("browser_verification_stale")
     if bool(package.get("security_relevant", False)):
         escalation_reasons.append("security_relevant_change")
     if bool(package.get("behaviour_change", False)):
         escalation_reasons.append("behaviour_change_detected")
 
-    changed_paths = [str(p) for p in (package.get("changed_paths") or ())]
     protected_patterns = [str(p) for p in (policy.get("protected_paths") or ())]
     invalid_paths: list[str] = []
     matched_protected: list[str] = []
@@ -396,6 +439,89 @@ async def get_effective_repo_policy(repo: str, *, pool=None) -> dict[str, Any]:
     """Return the configured policy for ``repo`` or the default ``confirm_each`` policy."""
     stored = await db_contract_gates.get_repo_merge_policy(repo, pool=pool)
     return stored if stored is not None else default_repo_policy(repo)
+
+
+async def resolve_authoritative_browser_evidence(
+    browser_verification_run_id: str | None,
+    fallback_evidence: Mapping[str, Any] | None = None,
+    *,
+    pool=None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Backfill authoritative ``browser_verification_evidence`` from DB when ``run_id`` is given.
+
+    Overrides any client-supplied evidence summary to prevent self-reported ``verdict = "pass"``.
+    Raises ``ContractGateError("browser_verification_run_not_found", ...)`` when ``run_id`` is unknown.
+    """
+    clean_run_id = (
+        browser_verification_run_id.strip()
+        if isinstance(browser_verification_run_id, str) and browser_verification_run_id.strip()
+        else None
+    )
+    if clean_run_id is not None:
+        run_row = await db_embedded.get_verification_run(clean_run_id, pool=pool)
+        if run_row is None:
+            raise ContractGateError(
+                "browser_verification_run_not_found",
+                f"browser verification run not found: {clean_run_id}",
+                details={"browser_verification_run_id": clean_run_id},
+            )
+        return run_row["run_id"], build_browser_verification_evidence(run_row)
+    if fallback_evidence is not None:
+        if not isinstance(fallback_evidence, Mapping):
+            raise ValueError("browser_verification_evidence must be a JSON object")
+        return None, dict(fallback_evidence)
+    return None, None
+
+
+async def submit_change_package(
+    *,
+    repo: str,
+    branch: str,
+    head_sha: str,
+    changed_paths: Sequence[str] = (),
+    executed_ci_jobs_count: int = 0,
+    ci_green: bool = False,
+    review_clean: bool = False,
+    open_review_threads: int = 0,
+    behaviour_change: bool = False,
+    security_relevant: bool = False,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
+    task_id: str | None = None,
+    work_item_id: str | None = None,
+    preapproval_id: str | None = None,
+    browser_verification_run_id: str | None = None,
+    browser_verification_evidence: Mapping[str, Any] | None = None,
+    package_id: str | None = None,
+    pool=None,
+) -> dict[str, Any]:
+    """Submit a change package, resolving authoritative browser verification evidence server-side."""
+    resolved_run_id, resolved_evidence = await resolve_authoritative_browser_evidence(
+        browser_verification_run_id,
+        browser_verification_evidence,
+        pool=pool,
+    )
+    return await db_contract_gates.submit_change_package(
+        package_id=package_id,
+        repo=repo,
+        branch=branch,
+        head_sha=head_sha,
+        changed_paths=changed_paths,
+        executed_ci_jobs_count=executed_ci_jobs_count,
+        ci_green=ci_green,
+        review_clean=review_clean,
+        open_review_threads=open_review_threads,
+        behaviour_change=behaviour_change,
+        security_relevant=security_relevant,
+        pr_number=pr_number,
+        pr_url=pr_url,
+        task_id=task_id,
+        work_item_id=work_item_id,
+        preapproval_id=preapproval_id,
+        browser_verification_run_id=resolved_run_id,
+        browser_verification_evidence=resolved_evidence,
+        pool=pool,
+    )
 
 
 def _emit_blocked_event(
