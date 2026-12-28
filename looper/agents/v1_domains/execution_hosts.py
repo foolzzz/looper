@@ -206,10 +206,11 @@ async def run(server, operation, arguments, principal, headers):
 
             if host_kind == "ssh_devbox" or ssh_host:
                 env_provider.validate_ssh_host(ssh_host)
+                env_provider.parse_ssh_transport_options(arguments.get("recipe_config_json"))
             if host_kind == "container_runner":
                 env_provider.validate_container_image(container_image)
             if remote_workdir:
-                env_provider.validate_remote_workdir(remote_workdir)
+                remote_workdir = env_provider.validate_remote_workdir(remote_workdir)
 
             saved = await db_execution_hosts.upsert_host(
                 name=arguments["name"],
