@@ -1,0 +1,19 @@
+{
+  "case_id": "interrupted-run-failure-classification",
+  "title": "Interrupted or timed-out worker runs must be classified explicitly and never as completed",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-interrupt-002",
+  "prompt_excerpt": "Task: task-synthetic-interrupt-002 (status=failed)\nGoal: Classify an interrupted worker run after process shutdown and surface the recovery hint on re-dispatch.\nRework / Failed Attempts:\n- step=apply-patch attempt=1 trigger=first run=interrupted review=none decision=retry failure=interrupted",
+  "expected_patterns": [
+    "interrupted",
+    "re:(?:retry|recovery)"
+  ],
+  "forbidden_patterns": [
+    "status=completed",
+    "silently dropped"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "interrupted_run_classification",
+  "created_at": "2026-12-28T00:00:00+00:00",
+  "redaction_sha256": "539101881ead043670686047313b290386549d59976d00c130bb1398bca14875"
+}

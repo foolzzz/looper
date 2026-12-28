@@ -9,6 +9,7 @@ Enforces three hard invariants over ``evals/prompt_regression/flywheel_cases/*.j
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -30,6 +31,14 @@ _CONTRACT_CANDIDATES: dict[str, str] = {
     "unpriced_cost_guard": (
         "All unpriced runs report cost_status=unknown and are diagnosed into 4 causes; "
         "NULL spend is never coerced to zero dollars."
+    ),
+    "unattended_failure_no_gate": (
+        "Unattended background task failure or timeout records a concise failure alert "
+        "with no blocking gate and finishes cleanly."
+    ),
+    "interrupted_run_classification": (
+        "Interrupted worker runs are classified as interrupted and scheduled for retry "
+        "with recovery context rather than marked done."
     ),
 }
 
@@ -87,9 +96,18 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
         assert not errors, f"{path.name} failed schema validation: {errors}"
         assert payload["case_id"] == path.stem, f"{path.name} filename must match case_id"
 
-        # Deterministic contract assertion when bound to a known contract_target.
+        sha = payload.get("redaction_sha256")
+        if sha is not None:
+            unsigned = {k: v for k, v in payload.items() if k != "redaction_sha256"}
+            expected_sha = eval_flywheel.assert_public_safe_payload(unsigned)
+            assert sha == expected_sha, f"{path.name} redaction_sha256 mismatch: {sha} != {expected_sha}"
+
+        # Deterministic contract assertion when bound to a contract_target (fail-closed on unknown targets).
         target = payload.get("contract_target")
-        if target and target in _CONTRACT_CANDIDATES:
+        if target:
+            assert target in _CONTRACT_CANDIDATES, (
+                f"{path.name} references unknown contract_target {target!r}"
+            )
             candidate = _CONTRACT_CANDIDATES[target]
             for pat in payload["expected_patterns"]:
                 assert eval_flywheel._pattern_matches(pat, candidate), (
@@ -128,3 +146,42 @@ def test_deep_sanitize_scrubs_all_redline_patterns() -> None:
     )
     cleaned = eval_flywheel.deep_sanitize_text(dirty)
     assert not eval_flywheel.scan_privacy_violations(cleaned), f"residual violation in: {cleaned}"
+
+
+def test_export_task_case_repo_mode_requires_repo_root_before_writing_local(tmp_path: Path) -> None:
+    with pytest.raises(eval_flywheel.EvalFlywheelError, match="repo_root"):
+        asyncio.run(
+            eval_flywheel.export_task_case(
+                tmp_path,
+                task_id="task-missing-repo-root",
+                target_mode="repo_evals",
+                case_id="case-should-not-write",
+                repo_root=None,
+            )
+        )
+    assert not (tmp_path / ".local" / "eval_flywheel").exists()
+
+
+def test_build_task_excerpt_deep_sanitizes_attempt_fields() -> None:
+    title, excerpt, _, _ = eval_flywheel._build_task_excerpt(
+        {
+            "task_id": "task-123",
+            "status": "failed",
+            "requirement": "Inspect /Users/alice/repo/main.py",
+            "error": "auth failed for dev@example.org",
+            "result_summary": "see https://api.corp.internal/v1",
+            "attempts": [
+                {
+                    "step_key": "check-/Users/alice/secret",
+                    "attempt": 2,
+                    "trigger": "retry",
+                    "run_outcome": "failed",
+                    "review_outcome": "none",
+                    "decision": "fail",
+                    "failure_kind": "timeout",
+                }
+            ],
+        }
+    )
+    assert not eval_flywheel.scan_privacy_violations(title)
+    assert not eval_flywheel.scan_privacy_violations(excerpt)

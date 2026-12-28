@@ -160,7 +160,7 @@ async def is_remote_execution_enabled(*, pool=None) -> bool:
 
 async def set_remote_execution_enabled(enabled: bool, *, pool=None) -> bool:
     val = "true" if bool(enabled) else "false"
-    await db_system_settings.set_settings({REMOTE_EXECUTION_ENABLED_KEY: val}, pool=pool)
+    await db_system_settings.put_settings({REMOTE_EXECUTION_ENABLED_KEY: val}, pool=pool)
     return bool(enabled)
 
 

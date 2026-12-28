@@ -219,6 +219,60 @@ def test_resolve_execution_host_default_off_and_broker_fail_closed(monkeypatch: 
     assert resolved.resolution_source == "explicit_on_host"
 
 
+def test_set_remote_execution_enabled_round_trip_without_pg() -> None:
+    """Exercise the real db_system_settings.put_settings/get_settings path via a minimal in-memory pool."""
+    store: dict[str, str] = {}
+
+    class _FakeTx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            if "DELETE FROM system_settings" in sql:
+                store.pop(str(args[0]), None)
+                return "DELETE 1"
+            if "INSERT INTO system_settings" in sql:
+                store[str(args[0])] = str(args[1])
+                return "INSERT 0 1"
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    class _AcquireCtx:
+        async def __aenter__(self) -> _FakeConn:
+            return _FakeConn()
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    class _FakePool:
+        def acquire(self) -> _AcquireCtx:
+            return _AcquireCtx()
+
+        async def fetch(self, sql: str, keys: list[str]) -> list[dict[str, str]]:
+            assert "FROM system_settings" in sql
+            return [{"key": k, "value": store[k]} for k in keys if k in store]
+
+    pool = _FakePool()
+
+    async def _run() -> None:
+        assert await db_execution_hosts.is_remote_execution_enabled(pool=pool) is False
+        assert await db_execution_hosts.set_remote_execution_enabled(True, pool=pool) is True
+        assert store[db_execution_hosts.REMOTE_EXECUTION_ENABLED_KEY] == "true"
+        assert await db_execution_hosts.is_remote_execution_enabled(pool=pool) is True
+
+        assert await db_execution_hosts.set_remote_execution_enabled(False, pool=pool) is False
+        assert store[db_execution_hosts.REMOTE_EXECUTION_ENABLED_KEY] == "false"
+        assert await db_execution_hosts.is_remote_execution_enabled(pool=pool) is False
+
+    asyncio.run(_run())
+
+
 def test_execution_hosts_v1_operations_registered_and_mobile_guarded() -> None:
     ops = {op.operation_id: op for op in v1_hosts.OPERATIONS}
     expected = {
@@ -282,7 +336,11 @@ def test_remote_execution_migration_and_crud_pg_round_trip() -> None:
                 for table in ("execution_hosts", "workspace_env_instance_leases", "workspace_env_reap_audit"):
                     assert await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", table)
 
-            # Default-off guard
+            # Default-off guard + set/readback round trip
+            assert await db_execution_hosts.is_remote_execution_enabled() is False
+            assert await db_execution_hosts.set_remote_execution_enabled(True) is True
+            assert await db_execution_hosts.is_remote_execution_enabled() is True
+            assert await db_execution_hosts.set_remote_execution_enabled(False) is False
             assert await db_execution_hosts.is_remote_execution_enabled() is False
 
             # Upsert host via v1 API
