@@ -1,4 +1,0 @@
-### Added
-
-- **Mode C 7-point `desktop doctor` visual checklist and one-click macOS permission guide**: Added the read-only `/api/v1/browser/desktop_doctor` endpoint (switch-gated behind `browser.desktop`), Electron IPC bridges (`doctor`, `installAgent`, `restart`, and strictly allowlisted `openSystemSettings` for Accessibility and Screen Recording), and the bilingual `DesktopDoctorChecklist` component inside the Computer Use inspector with auto-recheck on window focus return and zero-noise collapse when all 7 checks pass.
-- **Repeatable read-only Mode C smoke suite (`looper desktop smoke`)**: Added `looper/agents/browser/desktop/smoke.py`, CLI `looper desktop smoke [--json] [--target-bundle ...]`, and `tests/test_desktop_mode_c_smoke.py` covering honest skipping when prerequisites are missing, target policy validation, zero foreground focus steals, browser hard-exclusion, background AX read-only observation, and `<200ms` emergency stop lease/capability revocation.
