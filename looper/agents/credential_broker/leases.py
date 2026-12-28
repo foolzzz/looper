@@ -144,6 +144,7 @@ class BrokerLease:
     account_id: str | None = None
     audience: str = "local"
     host_id: str | None = None
+    allow_loopback_upstream: bool = False
     state: str = "active"
     request_count: int = 0
     last_used_at: datetime | None = None
@@ -267,6 +268,7 @@ class LeaseStore:
         account_id: str | None = None,
         audience: str = "local",
         host_id: str | None = None,
+        allow_loopback_upstream: bool = False,
         ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         now: datetime | None = None,
     ) -> IssuedLease:
@@ -318,6 +320,7 @@ class LeaseStore:
             account_id=account_id,
             audience=audience,
             host_id=host_id,
+            allow_loopback_upstream=allow_loopback_upstream,
             state="active",
         )
         self._remember(lease)

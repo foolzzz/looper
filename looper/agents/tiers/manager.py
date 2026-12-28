@@ -2993,7 +2993,14 @@ class ManagerAgent:
                     self._turned_off_told = True
                     self.on_turned_off(self.agent_id)
                 return Prepared(action=lambda: self._send_reply(envelope, TURNED_OFF_REPLY))
-            agent_settings = await token.step("agent_settings", self._load_agent_settings(fallback=False))
+            routing_hint = (envelope.text or "").strip()[:1000] if envelope is not None else ""
+            agent_settings = await token.step(
+                "agent_settings",
+                self._load_agent_settings(
+                    fallback=False,
+                    routing_text=routing_hint or None,
+                ),
+            )
             if agent_settings.error:  # the session's choice may be among what could not be read
                 raise ProfileUnavailable(agent_settings.error, agent_settings.profile_source)
             if agent_settings.profile_error:  # answered as an error when no fallback profile resolved
@@ -3009,6 +3016,13 @@ class ManagerAgent:
             launch = Launch(agent_settings, library, role=AgentType.MANAGER,
                             use_id="manager.background" if background else "manager",
                             access=Access.PLATFORM_TOOLS if restricted else None)
+            from .. import credential_broker
+
+            launch = await credential_broker.attach_broker_route(
+                launch,
+                run_id=f"{self.agent_id}:{self._session_now().key}",
+                session_key=self._session_now().key,
+            )
             if scope is not None and scope.mode not in launch.runtime.launch_modes:
                 from .. import chat_scope_metrics
 
@@ -4031,7 +4045,9 @@ class ManagerAgent:
             logger.info("agent %s is stable again after crash-looping", agent_id)
 
     async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True,
-                                   operator_thread: str | None = None) -> AgentSettings:
+                                   operator_thread: str | None = None,
+                                   routing_text: str | None = None,
+                                   routing_phase: str | None = None) -> AgentSettings:
         """The Manager's agent settings (system and role layers), read now; the last ones read when they
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
@@ -4061,6 +4077,10 @@ class ManagerAgent:
         )
         matched_pin_key = next((key for key in pin_candidates if account_pool.get_pinned_account(key)), None)
         effective_session_key = matched_pin_key or f"{self.agent_id}:{session.key}"
+        routing_kwargs: dict[str, Any] = {}
+        if not has_existing_session and (routing_text is not None or routing_phase is not None):
+            routing_kwargs["routing_text"] = routing_text
+            routing_kwargs["routing_phase"] = routing_phase
         agent_settings = await load_agent_settings(
             AgentType.MANAGER,
             manager_id=self.agent_id,
@@ -4071,6 +4091,7 @@ class ManagerAgent:
                     "session_key": effective_session_key,
                     "new_session": not has_existing_session,
                     "sticky_account_id": sticky_account_id,
+                    **routing_kwargs,
                 },
             ),
             **own,

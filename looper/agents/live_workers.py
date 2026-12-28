@@ -1321,7 +1321,15 @@ class LiveWorkerPool:
         if launch is not None and callable(getattr(launch, "record", None)):
             with contextlib.suppress(Exception):
                 launch_rec = launch.record()
-                for key in ("llm_model", "pricing", "profile", "model_choice", "settings_sources"):
+                for key in (
+                    "llm_model",
+                    "pricing",
+                    "profile",
+                    "model_choice",
+                    "settings_sources",
+                    "smart_routing",
+                    "credential_broker",
+                ):
                     if key in launch_rec and key not in meta:
                         meta[key] = launch_rec[key]
             prov = getattr(getattr(launch, "profile", None), "provider", None)
@@ -1990,6 +1998,9 @@ class LiveWorkerPool:
         project_id: str | None,
         task_id: str | None,
         profile_id: str | None,
+        routing_text: str | None = None,
+        routing_phase: str | None = None,
+        routing_is_readonly: bool = False,
     ) -> agent_settings.AgentSettings:
         is_review = role_kind == "review"
         role = AgentType.REVIEWER if is_review else AgentType.WORKER
@@ -2005,6 +2016,9 @@ class LiveWorkerPool:
                 profile_id=profile_id,
                 use_id="reviewer" if is_review else "worker",
                 wait=False,
+                routing_phase=routing_phase or ("final_review" if is_review else None),
+                routing_text=routing_text if profile_id is None else None,
+                routing_is_readonly=bool(routing_is_readonly or is_review),
             )
         except agent_settings.SettingsError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
@@ -2035,6 +2049,7 @@ class LiveWorkerPool:
             project_id=spec.project_id,
             task_id=spec.task_id,
             profile_id=spec.profile_id,
+            routing_text=f"{spec.role_key}\n{spec.seat_key}" if spec.profile_id is None else None,
         )
         library = EMPTY_LIBRARY
         if self._room_ops is not None and spec.mcp_token:
@@ -2063,6 +2078,13 @@ class LiveWorkerPool:
                 role=AgentType.REVIEWER if is_review else AgentType.WORKER,
                 access=Access.READ_ONLY if is_review else None,
                 use_id="reviewer" if is_review else "worker",
+            )
+            from . import credential_broker
+
+            launch = await credential_broker.attach_broker_route(
+                launch,
+                run_id=f"live-{spec.dispatch_id}",
+                session_key=spec.task_id or spec.dispatch_id,
             )
             if spec.task_id is not None:
                 session_path = self._safe_seat_path(spec.task_id, spec.seat_key, "session")
@@ -4623,6 +4645,10 @@ class LiveWorkerPool:
                 await handle.session.stop()
             except Exception:
                 logger.debug("error stopping live worker session %s", dispatch_id, exc_info=True)
+            if handle.launch is not None:
+                from . import credential_broker
+
+                await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
             if self._room_ops is not None:
                 self._room_ops.revoke_run(handle.run_id)
             if cleanup_worktree and handle.worktree_mode == "worktree" and handle.base_repo_dir:

@@ -92,6 +92,8 @@ class OutsideModelMode(OpError):
 
 def source_for(settings: AgentSettings) -> ChoiceSource:
     if settings.profile_chosen_by:
+        if settings.profile_chosen_by.startswith("smart_routing:"):
+            return ChoiceSource.OPERATOR
         return ChoiceSource(settings.profile_chosen_by)
     layer = settings.profile_source
     if layer in (Layer.PLANNER_TASK, Layer.PLANNER_STEP):

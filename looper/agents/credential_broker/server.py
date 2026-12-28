@@ -416,7 +416,7 @@ class HostCredentialBrokerServer:
                     lease.upstream_base_url,
                     upstream_path,
                     allowed_host=lease.allowed_upstream_host,
-                    allow_loopback=self.allow_loopback_upstream,
+                    allow_loopback=self.allow_loopback_upstream or lease.allow_loopback_upstream,
                 )
             except SSRFBlockedError as exc:
                 self._stats["requests_rejected"] += 1

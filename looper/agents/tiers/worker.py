@@ -2800,7 +2800,11 @@ class WorkerPool:
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
             profile_id=ladder_profile_id,
             profile_source=Layer.LADDER_STRONG if ladder_profile_id else None,
-            task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
+            task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None,
+            routing_phase="final_review" if is_verify else None,
+            routing_text=(prompt[:1000] if prompt else None) if ladder_profile_id is None else None,
+            routing_is_readonly=bool(is_verify),
+        )
         if parent_task_id and not fallbacks:
             from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
 
@@ -2957,9 +2961,15 @@ class WorkerPool:
             inspect_roots = report_inspect_roots(payload.get("work_result"), work_dir)
             launch = replace(launch, acp_reviewer=acp_settings, read_dirs=inspect_roots)
         from ..llmrec.control import attach
+        from .. import credential_broker
 
         launch = await attach(launch, agent_id=worker_id, task_id=parent_task_id or None,
                               step_id=payload.get("task_id") or None, cwd=work_dir)
+        launch = await credential_broker.attach_broker_route(
+            launch,
+            run_id=worker_id,
+            session_key=parent_task_id or worker_id,
+        )
         if parent_task_id and outbound_hook.known_enabled() and await db_tasks.untrusted_inputs(parent_task_id):
             # Outside content went into the task: while the review is on, the run's tool calls are checked
             # (RFC section 6.3), or it does not start; the Planner decides what to do then.

@@ -2736,6 +2736,10 @@ class ClaudeRunRecorder:
         from .llmrec.control import release
 
         release(self._record_id, end_route=self._whole_process)
+        if self._whole_process and self._launch is not None:
+            from . import credential_broker
+
+            await credential_broker.release_broker_route(self._launch, reason="run_finished")
         try:
             cost = (self._interrupted_bill() if status is RecordStatus.INTERRUPTED and self._checkpoint_spend is not None
                     else self._runtime().cost(usage, self._provider()))

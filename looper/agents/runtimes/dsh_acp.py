@@ -1526,8 +1526,18 @@ class DshAcpRuntime(dsh.DshRuntime):
             raise RuntimeUnsupported(self.unavailable)
 
     def _patch_for_launch(self, launch: Launch, local_dir: Path, permission_mode: str) -> Path:
+        from .. import credential_broker
+
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        effective_base_url = policy.base_url
+        if broker_route is not None:
+            effective_base_url = (
+                f"{broker_route.routed_base_url}/v1"
+                if policy.protocol is ApiProtocol.OPENAI_CHAT
+                else broker_route.routed_base_url
+            )
         window = launch.settings.resolved_model.model.context_window
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
         cached = self._provider_catalogs.get(state_provider_id, ())
@@ -1537,11 +1547,11 @@ class DshAcpRuntime(dsh.DshRuntime):
             extra_model=policy.model,
             extra_context_window=window,
             protocol=policy.protocol,
-            base_url=policy.base_url,
+            base_url=effective_base_url,
             override_extra_window=True,
         )
         rows = build_acp_patch(
-            base_url=policy.base_url,
+            base_url=effective_base_url,
             models=None if (policy.protocol is ApiProtocol.ANTHROPIC_MESSAGES and _uses_builtin_catalog(models)) else models,
             permission_mode=permission_mode,
             provider_route=policy.route,
@@ -1599,7 +1609,14 @@ class DshAcpRuntime(dsh.DshRuntime):
         perm_mode = permission_mode_for_launch(launch)
         session_local = Path(prompt_file).absolute().parent.parent
         shared_local = self._shared_local(prompt_file)
-        patch_path = self._patch_for_launch(launch, shared_local, perm_mode)
+        from .. import credential_broker
+
+        patch_dir = (
+            session_local
+            if credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
+            else shared_local
+        )
+        patch_path = self._patch_for_launch(launch, patch_dir, perm_mode)
         prepared_prompt = _write_acp_prompt(session_local, prompt_file, launch, cwd)
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
         state_root = acp_state_root(shared_local, state_provider_id, perm_mode)
@@ -1661,7 +1678,21 @@ class DshAcpRuntime(dsh.DshRuntime):
         dsh.bind_provider(provider, launch.model, launch.effort)
         perm_mode = permission_mode_for_launch(launch)
         shared_local = self._shared_local(prompt_file)
-        patch_path = self._patch_for_launch(launch, shared_local, perm_mode)
+        from .. import credential_broker
+
+        patch_dir = (
+            Path(session_dir).absolute()
+            if (
+                session_dir is not None
+                and credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
+            )
+            else (
+                Path(prompt_file).absolute().parent
+                if credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
+                else shared_local
+            )
+        )
+        patch_path = self._patch_for_launch(launch, patch_dir, perm_mode)
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
         state_root = (
             Path(session_dir).absolute()

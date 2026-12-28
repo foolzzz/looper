@@ -280,6 +280,25 @@ class UpstreamCredentialResolver:
                     runtime_type=lease.runtime_type,
                     account_id=lease.account_id,
                 )
+        if lease.auth_kind == "api_key":
+            try:
+                from ...db.connection import PoolNotInitializedError
+                from ...db import profile_registry as db_profile_registry
+
+                api_key = await db_profile_registry.get_api_key(lease.provider_id)
+            except PoolNotInitializedError:
+                api_key = None
+            except Exception:
+                logger.debug("credential_broker failed to read api_key for %s", lease.provider_id, exc_info=True)
+                api_key = None
+            if api_key:
+                return UpstreamCredential(
+                    auth_kind="api_key",
+                    secret=api_key,
+                    provider_id=lease.provider_id,
+                    runtime_type=lease.runtime_type,
+                    account_id=lease.account_id,
+                )
         return self._static_credentials.get((lease.provider_id, None))
 
     async def refresh_on_unauthorized(

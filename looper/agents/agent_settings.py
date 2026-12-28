@@ -600,6 +600,8 @@ class AgentSettings:
     # Raw model settings for this run; effective fallback prices are never saved as overrides.
     pricing_catalog: tuple[ModelSpec, ...] = ()
     profile_chosen_by: str | None = field(default=None, compare=False)
+    # Smart routing telemetry snapshot when smart_routing selected a profile for this launch.
+    smart_routing: dict[str, Any] | None = field(default=None, compare=False)
     # Selected pooled OAuth account (``account_pool.PoolAccountSelection``) for this launch, if any.
     pool_account: Any = None
 
@@ -967,6 +969,17 @@ async def load_agent_settings(
                         settings,
                         profile=_stored_profile(routed_row),
                         profile_chosen_by=f"smart_routing:{outcome.tier}:{outcome.reason}",
+                        smart_routing={
+                            "routed": True,
+                            "tier": outcome.tier,
+                            "reason": outcome.reason,
+                            "profile_id": outcome.profile_id,
+                            "baseline_profile_id": outcome.baseline_profile_id,
+                            "bucket": outcome.bucket,
+                            "effective_rollout_percent": outcome.effective_rollout_percent,
+                            "circuit_state": outcome.circuit_state,
+                            "complexity_score": outcome.decision.score,
+                        },
                         profile_error=None,
                         pricing_catalog=(),
                     )
@@ -1277,6 +1290,8 @@ class Launch:
     # The audit line of a launch that ran without its profile's DSH plugins (an explorer or a consult, which use the
     # writable role's profile); None when it dropped nothing.
     plugins_dropped: str | None = field(default=None, compare=False)
+    # Host Credential Broker short-lived route bound to this launch; None when Broker is off or skipped.
+    credential_broker_route: Any = field(default=None, compare=False)
     use_id: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
@@ -1469,7 +1484,7 @@ class Launch:
         # filters drop: ``looper ledger`` refuses to write when it is set (a speed bump, not isolation).
         env = {**self.runtime.environment(self), child_env.AGENT_RUN_ENV: self.role.value if self.role else "agent"}
         # A tool-less DSH run names a handoff token. ``spawn`` turns it into an inherited descriptor.
-        if self.no_tools and self.profile.runtime.type == "dsh":
+        if self.no_tools and self.profile.runtime.type == "dsh" and self.credential_broker_route is None:
             from .dsh_key_handoff import arm
 
             env = arm(env, self.profile.provider.api_key)
@@ -1602,6 +1617,15 @@ class Launch:
             record["library"] = library
         if self.max_budget_usd is not None:
             record["max_budget_usd"] = self.max_budget_usd
+        if self.settings.smart_routing:
+            record["smart_routing"] = dict(self.settings.smart_routing)
+        if self.credential_broker_route is not None:
+            record["credential_broker"] = {
+                "lease_id": self.credential_broker_route.lease_id,
+                "provider_id": self.credential_broker_route.provider_id,
+                "runtime_type": self.credential_broker_route.runtime_type,
+                "protocol": self.credential_broker_route.protocol,
+            }
         if is_translated and not (isinstance(self.llmrec, LlmrecRoute)
                                   and self.llmrec.kind is RouteKind.TRANSLATE and self.llmrec.local_token):
             record["llmrec"] = {"state": "refused",
