@@ -492,10 +492,17 @@ def format_room_message_payload(message: Mapping[str, Any]) -> str:
         parts.append("Files: " + ", ".join(files))
     if commits:
         parts.append("Commits: " + ", ".join(commits))
-    parts.append(
-        f"Reply directly in the room via `looper_room_post` (e.g. `@{sender}`, `reply_to={msg_id}`, "
-        "and `resolved=true` when the issue is settled)."
-    )
+    if kind in ("info", "announce") or message.get("resolved_by"):
+        parts.append(
+            "Informational room update: do NOT send a polite acknowledgement or 'received/confirmed' reply. "
+            f"Only post via `looper_room_post` (e.g. `@{sender}`, `reply_to={msg_id}`) if you have a genuine "
+            "blocker, correction, or actionable follow-up."
+        )
+    else:
+        parts.append(
+            f"Reply directly in the room via `looper_room_post` (e.g. `@{sender}`, `reply_to={msg_id}`, "
+            "and `resolved=true` when the issue is settled)."
+        )
     return "\n".join(parts)
 
 
@@ -662,6 +669,7 @@ class _LiveHandle:
     launch_settings: Any = None
     launch: Any = None
     fenced: bool = False
+    cancel_reason: str | None = None
     current_activity: str | None = None
     current_activity_kind: str | None = None
     current_activity_started_at: str | None = None
@@ -1147,6 +1155,7 @@ class LiveWorkerPool:
         self._max_idle_override = max_idle_override
         self._memory_distill = memory_distill
         self._handles: dict[str, _LiveHandle] = {}  # dispatch_id -> handle
+        self._ended_tasks: OrderedDict[str, float] = OrderedDict()  # bounded set of terminal task_ids
         self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._fenced_dispatches: OrderedDict[str, str] = OrderedDict()  # dispatch_id -> abandon reason (bounded)
         self._fenced_run_ids: set[str] = set()
@@ -1775,7 +1784,7 @@ class LiveWorkerPool:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._review_tasks.clear()
         for dispatch_id in list(self._handles):
-            await self._release_handle(dispatch_id, persist=False)
+            await self._release_handle(dispatch_id, persist=False, reason="server_shutdown")
         for timer in list(self._delta_timers.values()):
             timer.cancel()
         self._delta_timers.clear()
@@ -1879,7 +1888,32 @@ class LiveWorkerPool:
     async def recover_orphaned_on_startup(self) -> int:
         return await db_live_workers.recover_orphaned_on_startup()
 
+    def _mark_task_ended(self, task_id: str) -> None:
+        self._ended_tasks[task_id] = self._clock()
+        self._ended_tasks.move_to_end(task_id)
+        while len(self._ended_tasks) > 256:
+            self._ended_tasks.popitem(last=False)
+
+    def _is_task_ended(self, task_id: str | None) -> bool:
+        return bool(task_id and task_id in self._ended_tasks)
+
+    @staticmethod
+    def _configured_model_for_record(handle: _LiveHandle, record_meta: Mapping[str, Any]) -> str | None:
+        launch = getattr(handle, "launch", None)
+        model = getattr(launch, "model", None) if launch is not None else None
+        if model:
+            return str(model)
+        llm_model = record_meta.get("llm_model")
+        if isinstance(llm_model, Mapping) and llm_model.get("name"):
+            return str(llm_model["name"])
+        model_choice = record_meta.get("model_choice")
+        if isinstance(model_choice, Mapping) and model_choice.get("model"):
+            return str(model_choice["model"])
+        spec_model = getattr(handle.session_spec, "model", None) if handle.session_spec is not None else None
+        return str(spec_model) if spec_model else None
+
     async def on_task_ended(self, task_id: str, *, include_keep_open: bool = False) -> None:
+        self._mark_task_ended(task_id)
         self.cancel_pending_wakes(task_id)
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
         seen_ids: set[str] = set()
@@ -1889,13 +1923,13 @@ class LiveWorkerPool:
             if not include_keep_open and row.get("keep_open"):
                 continue
             if row["state"] in ("starting", "working", "idle", "stopping"):
-                await self._release_handle(did, persist=True, cleanup_worktree=True)
+                await self._release_handle(did, persist=True, cleanup_worktree=True, reason="task_ended")
             elif row.get("worktree_mode") == "worktree":
                 await self._cleanup_dispatch_worktree(row)
         if include_keep_open:
             for did, handle in list(self._handles.items()):
                 if handle.task_id == task_id and did not in seen_ids:
-                    await self._release_handle(did, persist=False, cleanup_worktree=True)
+                    await self._release_handle(did, persist=False, cleanup_worktree=True, reason="task_ended")
 
     async def _archive_worktree_diff_before_cleanup(
         self,
@@ -4021,21 +4055,27 @@ class LiveWorkerPool:
             except asyncio.CancelledError:
                 if llm_record_id is not None:
                     _flush_pending_deltas_to_trace()
+                    cancel_reason = handle.cancel_reason or (
+                        "task_ended" if self._is_task_ended(handle.task_id) else "cancelled"
+                    )
+                    cancel_error = f"cancelled ({cancel_reason})" if cancel_reason != "cancelled" else "cancelled"
                     if not saw_result_event:
                         _push_trace({
                             "type": "result",
                             "subtype": "error",
                             "is_error": True,
                             "num_turns": 1,
-                            "result": "cancelled",
+                            "result": cancel_error,
                         })
                     await _flush_trace(force=True)
                     with contextlib.suppress(Exception):
                         await db_llm_records.finish_record(
                             llm_record_id,
                             status="interrupted",
+                            session_id=handle.session.session_id,
                             duration_ms=max(0, int((self._clock() - turn_started_mono) * 1000)),
-                            error="cancelled",
+                            model=self._configured_model_for_record(handle, record_meta),
+                            error=cancel_error,
                         )
                 return
             except Exception as exc:
@@ -4306,6 +4346,9 @@ class LiveWorkerPool:
                     "last_summary": summary,
                     "files_modified": files,
                 }
+
+                if handle.pending_prompts and self._is_task_ended(handle.task_id):
+                    handle.pending_prompts.clear()
 
                 if handle.pending_prompts:
                     updated_row = await db_live_workers.update_dispatch(
@@ -4592,7 +4635,7 @@ class LiveWorkerPool:
         over = len(idle_handles) - cap
         for victim in candidates[:over]:
             logger.info("evicting LRU idle live worker %s (%s)", victim.dispatch_id, victim.seat_key)
-            await self._release_handle(victim.dispatch_id, persist=True, cleanup_worktree=False)
+            await self._release_handle(victim.dispatch_id, persist=True, cleanup_worktree=False, reason="slot_evicted")
 
     async def _release_handle(
         self,
@@ -4600,6 +4643,7 @@ class LiveWorkerPool:
         *,
         persist: bool = True,
         cleanup_worktree: bool = False,
+        reason: str | None = None,
     ) -> dict[str, Any] | None:
         self._flush_dispatch_deltas(dispatch_id)
         handle = self._handles.pop(dispatch_id, None)
@@ -4617,6 +4661,7 @@ class LiveWorkerPool:
             if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == dispatch_id:
                 self._by_seat.pop((handle.task_id, handle.seat_key), None)
             if handle.turn_task is not None and not handle.turn_task.done() and handle.turn_task is not asyncio.current_task():
+                handle.cancel_reason = reason or "cancelled"
                 handle.turn_task.cancel()
                 await asyncio.gather(handle.turn_task, return_exceptions=True)
             try:
@@ -5173,7 +5218,12 @@ class LiveWorkerPool:
                 refreshed = await db_live_workers.get_dispatch(did)
                 stopped.append({"dispatch_id": did, "seat_key": seat, "state": str((refreshed or row)["state"])})
             else:
-                updated = await self._release_handle(did, persist=True, cleanup_worktree=(action == "kill"))
+                updated = await self._release_handle(
+                    did,
+                    persist=True,
+                    cleanup_worktree=(action == "kill"),
+                    reason=reason or "worker_stopped",
+                )
                 stopped.append({"dispatch_id": did, "seat_key": seat, "state": str((updated or {}).get("state") or "released")})
 
         return {"task_id": task_id, "stopped": stopped}
@@ -5707,6 +5757,8 @@ class LiveWorkerPool:
         task_id: str,
         seat_key: str,
         message: Mapping[str, Any],
+        *,
+        wake_idle: bool = True,
     ) -> str | None:
         """Deliver a full inline room payload to a Live Worker seat with concurrency safety and cold-wake throttling.
 
@@ -5721,10 +5773,15 @@ class LiveWorkerPool:
                 return None
             did = str(row["id"])
 
+        if self._is_task_ended(task_id):
+            return "ignored"
+
         inline_msg = format_room_message_payload(message)
         msg_id = int(message["id"]) if message.get("id") is not None else 0
 
         async with self._seat_lock(task_id, seat_key):
+            if self._is_task_ended(task_id):
+                return "ignored"
             # Re-check handle under per-seat lock to prevent double cold-resume races.
             did = self._by_seat.get((task_id, seat_key)) or did
             handle = self._handles.get(did)
@@ -5747,6 +5804,8 @@ class LiveWorkerPool:
                                     with contextlib.suppress(Exception):
                                         await db_room.mark_read(task_id, seat_key, msg_id)
                                 return "steered"
+                        if not wake_idle:
+                            return "ignored"
                         # NEVER interrupt an active turn for a room message; queue cleanly after current turn!
                         handle.pending_prompts.append(inline_msg)
                         handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "queued"})
@@ -5756,6 +5815,8 @@ class LiveWorkerPool:
                         return "queued"
 
                     if handle.state == "idle":
+                        if not wake_idle:
+                            return "ignored"
                         updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
                         handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "woken"})
                         self._launch_turn_locked(handle, inline_msg)
@@ -5766,9 +5827,18 @@ class LiveWorkerPool:
                                 await db_room.mark_read(task_id, seat_key, msg_id)
                         return "woken"
 
+            if not wake_idle:
+                return "ignored"
+
             # Cold / released / failed dispatch: check resumability and sliding-window cold-wake cap.
             row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
             if row is None or row["state"] == "failed" or not row.get("provider_session_id"):
+                return "ignored"
+
+            task = await db_tasks.get_task(task_id)
+            if task is None or str(task.get("status") or "").lower() in ("completed", "failed", "cancelled", "stopped"):
+                if task is not None:
+                    self._mark_task_ended(task_id)
                 return "ignored"
 
             now = self._clock()
@@ -5782,10 +5852,6 @@ class LiveWorkerPool:
                 )
                 return "ignored"
             hist.append(now)
-
-            task = await db_tasks.get_task(task_id)
-            if task is None:
-                return "ignored"
             item = {
                 "seat_key": row["seat_key"],
                 "role_kind": row["role_kind"],
