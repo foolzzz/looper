@@ -721,10 +721,24 @@ async def create_verification_run(
     return _verify_dict(row)
 
 
+async def get_verification_run(
+    run_id: str,
+    *,
+    pool: Any = None,
+) -> dict[str, Any] | None:
+    db = pool or get_pool()
+    row = await db.fetchrow(
+        f"SELECT {_VERIFY_COLUMNS} FROM browser_verification_runs WHERE run_id = $1",
+        run_id,
+    )
+    return _verify_dict(row) if row is not None else None
+
+
 async def list_verification_runs(
     *,
     worktree_key: str | None = None,
     tab_id: str | None = None,
+    task_id: str | None = None,
     limit: int = 50,
     pool: Any = None,
 ) -> list[dict[str, Any]]:
@@ -737,6 +751,9 @@ async def list_verification_runs(
     if tab_id is not None:
         params.append(tab_id)
         clauses.append(f"tab_id = ${len(params)}")
+    if task_id is not None:
+        params.append(task_id)
+        clauses.append(f"task_id = ${len(params)}")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(capped)
     db = pool or get_pool()

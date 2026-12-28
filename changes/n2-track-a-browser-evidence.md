@@ -1,0 +1,3 @@
+### Added
+
+- **Browser verification evidence gate (Migration 2930)**: extended `looper/agents/browser/verifier.py` with declarative DOM/AX assertions (`text_present`, `text_absent`, `role_name_present`, `url_matches`, `element_count_gte`) and schema v1 `browser_verification_evidence`; wired server-side authoritative evidence backfill and path-scoped merge gate checks (`require_browser_verification`, `browser_verification_paths`, Console Error == 0, Network 5xx == 0, freshness window) into `ChangePackage` evaluation while keeping non-browser repositories 100% default-off compatible; added `browser.verify_get`, Worker acceptance evidence summary collection, and `--assert-text` / `--attach-package` options on `looper browser verify`.

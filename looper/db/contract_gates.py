@@ -32,7 +32,8 @@ _HEAD_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
 _POLICY_COLUMNS = (
     "repo, policy, require_ci_green, require_review_clean, "
-    "protected_paths_json, updated_by, updated_at"
+    "protected_paths_json, require_browser_verification, "
+    "browser_verification_paths_json, updated_by, updated_at"
 )
 _PREAPPROVAL_COLUMNS = (
     "preapproval_id, repo, work_item_id, branch_pattern, allowed_paths_json, "
@@ -43,6 +44,7 @@ _PACKAGE_COLUMNS = (
     "package_id, repo, branch, head_sha, pr_number, pr_url, task_id, work_item_id, "
     "preapproval_id, changed_paths_json, executed_ci_jobs_count, ci_green, "
     "review_clean, open_review_threads, behaviour_change, security_relevant, "
+    "browser_verification_run_id, browser_verification_evidence_json, "
     "gate_decision, gate_reasons_json, created_at, updated_at"
 )
 _DECISION_COLUMNS = (
@@ -105,7 +107,12 @@ def _str_list(items: Sequence[str] | None) -> list[str]:
 def _policy_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     data = dict(row)
     protected = _decode_json(data.pop("protected_paths_json", None), [])
+    browser_paths = _decode_json(data.pop("browser_verification_paths_json", None), [])
     data["protected_paths"] = [str(p) for p in protected] if isinstance(protected, list) else []
+    data["require_browser_verification"] = bool(data.get("require_browser_verification", False))
+    data["browser_verification_paths"] = (
+        [str(p) for p in browser_paths] if isinstance(browser_paths, list) else []
+    )
     data["require_ci_green"] = bool(data.get("require_ci_green", True))
     data["require_review_clean"] = bool(data.get("require_review_clean", True))
     data["is_default"] = False
@@ -128,8 +135,17 @@ def _package_dict(row: Mapping[str, Any]) -> dict[str, Any]:
     data = dict(row)
     changed = _decode_json(data.pop("changed_paths_json", None), [])
     reasons = _decode_json(data.pop("gate_reasons_json", None), [])
+    evidence = _decode_json(data.pop("browser_verification_evidence_json", None), None)
     data["changed_paths"] = [str(p) for p in changed] if isinstance(changed, list) else []
     data["gate_reasons"] = [str(r) for r in reasons] if isinstance(reasons, list) else []
+    data["browser_verification_run_id"] = (
+        str(data["browser_verification_run_id"])
+        if data.get("browser_verification_run_id") is not None
+        else None
+    )
+    data["browser_verification_evidence"] = (
+        dict(evidence) if isinstance(evidence, Mapping) else None
+    )
     data["executed_ci_jobs_count"] = int(data.get("executed_ci_jobs_count", 0))
     data["ci_green"] = bool(data.get("ci_green", False))
     data["review_clean"] = bool(data.get("review_clean", False))
@@ -180,6 +196,8 @@ async def upsert_repo_merge_policy(
     require_ci_green: bool = True,
     require_review_clean: bool = True,
     protected_paths: Sequence[str] = (),
+    require_browser_verification: bool = False,
+    browser_verification_paths: Sequence[str] = (),
     updated_by: str = "operator",
     pool=None,
 ) -> dict[str, Any]:
@@ -188,19 +206,23 @@ async def upsert_repo_merge_policy(
     if policy not in VALID_MERGE_POLICIES:
         raise ValueError(f"invalid merge policy: {policy!r}")
     paths = _str_list(protected_paths)
+    browser_paths = _str_list(browser_verification_paths)
     actor = (updated_by or "operator").strip() or "operator"
     row = await pool.fetchrow(
         f"""
         INSERT INTO repo_merge_policies (
             repo, policy, require_ci_green, require_review_clean,
-            protected_paths_json, updated_by, updated_at
+            protected_paths_json, require_browser_verification,
+            browser_verification_paths_json, updated_by, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5::jsonb, $6, now())
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8, now())
         ON CONFLICT (repo) DO UPDATE SET
             policy = EXCLUDED.policy,
             require_ci_green = EXCLUDED.require_ci_green,
             require_review_clean = EXCLUDED.require_review_clean,
             protected_paths_json = EXCLUDED.protected_paths_json,
+            require_browser_verification = EXCLUDED.require_browser_verification,
+            browser_verification_paths_json = EXCLUDED.browser_verification_paths_json,
             updated_by = EXCLUDED.updated_by,
             updated_at = now()
         RETURNING {_POLICY_COLUMNS}
@@ -210,6 +232,8 @@ async def upsert_repo_merge_policy(
         bool(require_ci_green),
         bool(require_review_clean),
         json.dumps(paths, ensure_ascii=False),
+        bool(require_browser_verification),
+        json.dumps(browser_paths, ensure_ascii=False),
         actor,
     )
     return _policy_dict(row)
@@ -379,6 +403,8 @@ async def submit_change_package(
     task_id: str | None = None,
     work_item_id: str | None = None,
     preapproval_id: str | None = None,
+    browser_verification_run_id: str | None = None,
+    browser_verification_evidence: Mapping[str, Any] | None = None,
     package_id: str | None = None,
     pool=None,
 ) -> dict[str, Any]:
@@ -394,6 +420,18 @@ async def submit_change_package(
     threads = int(open_review_threads)
     if threads < 0:
         raise ValueError("open_review_threads must be >= 0")
+    if browser_verification_evidence is not None and not isinstance(browser_verification_evidence, Mapping):
+        raise ValueError("browser_verification_evidence must be a JSON object")
+    clean_run_id = (
+        browser_verification_run_id.strip()
+        if isinstance(browser_verification_run_id, str) and browser_verification_run_id.strip()
+        else None
+    )
+    evidence_json = (
+        json.dumps(dict(browser_verification_evidence), ensure_ascii=False)
+        if browser_verification_evidence is not None
+        else None
+    )
     paths = _str_list(changed_paths)
     pkg_id = (package_id or f"cpkg_{uuid.uuid4().hex[:12]}").strip()
     row = await pool.fetchrow(
@@ -402,12 +440,14 @@ async def submit_change_package(
             package_id, repo, branch, head_sha, pr_number, pr_url, task_id, work_item_id,
             preapproval_id, changed_paths_json, executed_ci_jobs_count, ci_green,
             review_clean, open_review_threads, behaviour_change, security_relevant,
+            browser_verification_run_id, browser_verification_evidence_json,
             gate_decision, gate_reasons_json, updated_at
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9, $10::jsonb, $11, $12,
             $13, $14, $15, $16,
+            $17, $18::jsonb,
             'pending', '[]'::jsonb, now()
         )
         ON CONFLICT (package_id) DO UPDATE SET
@@ -426,6 +466,14 @@ async def submit_change_package(
             open_review_threads = EXCLUDED.open_review_threads,
             behaviour_change = EXCLUDED.behaviour_change,
             security_relevant = EXCLUDED.security_relevant,
+            browser_verification_run_id = COALESCE(
+                EXCLUDED.browser_verification_run_id,
+                change_packages.browser_verification_run_id
+            ),
+            browser_verification_evidence_json = COALESCE(
+                EXCLUDED.browser_verification_evidence_json,
+                change_packages.browser_verification_evidence_json
+            ),
             gate_decision = 'pending',
             gate_reasons_json = '[]'::jsonb,
             updated_at = now()
@@ -447,8 +495,38 @@ async def submit_change_package(
         threads,
         bool(behaviour_change),
         bool(security_relevant),
+        clean_run_id,
+        evidence_json,
     )
     return _package_dict(row)
+
+
+async def attach_browser_verification_evidence(
+    package_id: str,
+    *,
+    browser_verification_run_id: str,
+    browser_verification_evidence: Mapping[str, Any],
+    pool=None,
+) -> dict[str, Any] | None:
+    pool = pool or get_pool()
+    if not isinstance(browser_verification_evidence, Mapping):
+        raise ValueError("browser_verification_evidence must be a JSON object")
+    row = await pool.fetchrow(
+        f"""
+        UPDATE change_packages
+        SET browser_verification_run_id = $2,
+            browser_verification_evidence_json = $3::jsonb,
+            gate_decision = 'pending',
+            gate_reasons_json = '[]'::jsonb,
+            updated_at = now()
+        WHERE package_id = $1
+        RETURNING {_PACKAGE_COLUMNS}
+        """,
+        package_id,
+        browser_verification_run_id.strip(),
+        json.dumps(dict(browser_verification_evidence), ensure_ascii=False),
+    )
+    return _package_dict(row) if row is not None else None
 
 
 async def get_change_package(package_id: str, *, pool=None) -> dict[str, Any] | None:

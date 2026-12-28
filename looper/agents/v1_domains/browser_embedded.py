@@ -116,12 +116,58 @@ VERIFICATION_RUN = _object(
     closed=True,
 )
 
+VERIFICATION_ASSERTION = _object(
+    {
+        "kind": {
+            **_STR,
+            "enum": [
+                "text_present",
+                "text_absent",
+                "role_name_present",
+                "url_matches",
+                "element_count_gte",
+            ],
+        },
+        "value": _STR,
+        "role": _STR,
+        "name": _STR,
+        "min_count": {"type": "integer", "minimum": 0},
+        "case_sensitive": _BOOL,
+    },
+    ["kind"],
+    closed=True,
+)
+
+BROWSER_VERIFICATION_EVIDENCE = _object(
+    {
+        "schema_version": _INT,
+        "run_id": _STR,
+        "tab_id": _STR,
+        "worktree_key": _STR,
+        "target_url": _STR,
+        "final_url": _STR,
+        "verdict": {**_STR, "enum": ["pass", "fail", "error"]},
+        "console_error_cnt": _INT,
+        "network_error_cnt": _INT,
+        "network_5xx_cnt": _INT,
+        "assertions_total": _INT,
+        "assertions_passed": _INT,
+        "failed_reasons": _array(_STR),
+        "screenshot_path": _STR,
+        "evidence_dir": _STR,
+        "duration_ms": _NULL_INT,
+        "verified_at": _STR,
+    },
+    closed=True,
+)
+
 SCHEMAS = {
     "EmbeddedBrowserTab": EMBEDDED_TAB,
     "BrowserConsoleEntry": CONSOLE_ENTRY,
     "BrowserNetworkEntry": NETWORK_ENTRY,
     "BrowserInterceptRule": INTERCEPT_RULE,
     "BrowserVerificationRun": VERIFICATION_RUN,
+    "BrowserVerificationEvidence": BROWSER_VERIFICATION_EVIDENCE,
 }
 RESULTS: dict[str, Any] = {}
 
@@ -321,7 +367,7 @@ OPERATIONS = (
     _op(
         "verify_run",
         "Run full-stack browser self-verification and persist evidence.",
-        "Run full-stack browser self-verification (AX snapshot, console errors, network 5xx, full-page screenshot) and persist evidence.",
+        "Run full-stack browser self-verification (AX snapshot, console errors, network 5xx, declarative assertions, full-page screenshot) and persist evidence.",
         _object(
             {
                 "tab_id": {**_STR, "minLength": 1, "maxLength": 64},
@@ -330,6 +376,8 @@ OPERATIONS = (
                 "task_id": _NULL_STR,
                 "expect_no_console_errors": _BOOL,
                 "expect_no_5xx": _BOOL,
+                "assertions": _array(VERIFICATION_ASSERTION),
+                "attach_package_id": _NULL_STR,
                 "full_page": _BOOL,
             },
             ["tab_id", "url"],
@@ -348,17 +396,42 @@ OPERATIONS = (
                 "console_error_cnt": _INT,
                 "network_error_cnt": _INT,
                 "network_5xx_cnt": _INT,
+                "assertions_total": _INT,
+                "assertions_passed": _INT,
                 "evidence_dir": _STR,
                 "screenshot_path": _STR,
                 "duration_ms": _NULL_INT,
+                "verified_at": _STR,
                 "fenced_snapshot": _STR,
                 "fenced_console": _STR,
                 "fenced_network": _STR,
+                "browser_verification_evidence": BROWSER_VERIFICATION_EVIDENCE,
+                "attached_package_id": _NULL_STR,
             },
             ["ok", "run_id", "verdict"],
             closed=False,
         ),
         risk="write",
+    ),
+    _op(
+        "verify_get",
+        "Fetch a single browser verification run and its structured evidence.",
+        "Fetch a single historical browser verification run by run_id together with its machine-readable browser_verification_evidence.",
+        _object(
+            {
+                "run_id": {**_STR, "minLength": 1, "maxLength": 64},
+            },
+            ["run_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "run": VERIFICATION_RUN,
+                "browser_verification_evidence": BROWSER_VERIFICATION_EVIDENCE,
+            },
+            closed=True,
+        ),
+        risk="read",
     ),
     _op(
         "verify_list",
@@ -445,11 +518,12 @@ async def impact(server, operation, arguments, principal, headers):
 
 async def run(server, operation, arguments, principal, headers):
     del principal, headers
+    from ...db import contract_gates as db_contract_gates
     from ...db import embedded_browser as db_embedded
     from ..browser import audit, policy
     from ..browser.driver import BrowserDriverError
     from ..browser.snapshot import fence_console_entries, fence_network_entries
-    from ..browser.verifier import run_verification
+    from ..browser.verifier import build_browser_verification_evidence, run_verification
 
     name = operation.operation_id
     runtime_root = getattr(server, "_runtime_root", None) if server is not None else None
@@ -655,11 +729,32 @@ async def run(server, operation, arguments, principal, headers):
             external_web=bool(profile["external_web"]),
             expect_no_console_errors=bool(arguments.get("expect_no_console_errors", True)),
             expect_no_5xx=bool(arguments.get("expect_no_5xx", True)),
+            assertions=arguments.get("assertions") or (),
             full_page=bool(arguments.get("full_page", True)),
             persist_db=True,
             db_tab_id=tab_id,
         )
+        attach_pkg_id = arguments.get("attach_package_id")
+        if attach_pkg_id and result.get("ok") and isinstance(result.get("browser_verification_evidence"), dict):
+            attached = await db_contract_gates.attach_browser_verification_evidence(
+                str(attach_pkg_id),
+                browser_verification_run_id=str(result["run_id"]),
+                browser_verification_evidence=result["browser_verification_evidence"],
+            )
+            if attached is None:
+                raise OpError(ErrorCode.NOT_FOUND, f"change package {attach_pkg_id!r} not found")
+            result["attached_package_id"] = attached["package_id"]
         return result
+
+    if name == "browser.verify_get":
+        run_id = str(arguments["run_id"]).strip()
+        run_row = await db_embedded.get_verification_run(run_id)
+        if run_row is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"browser verification run {run_id!r} not found")
+        return {
+            "run": run_row,
+            "browser_verification_evidence": build_browser_verification_evidence(run_row),
+        }
 
     if name == "browser.verify_list":
         runs = await db_embedded.list_verification_runs(
