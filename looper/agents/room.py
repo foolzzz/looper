@@ -1183,7 +1183,43 @@ class RoomService:
             raise OpError(ErrorCode.RATE_LIMITED, f"this run posted to everyone {limits.broadcasts_per_run} times "
                                                   "(room_broadcasts_per_run): name the seats or roles who need it")
 
-    async def _deliver_live_seat(self, task_id: str, member: Member, message: Mapping[str, Any]) -> str | None:
+    @staticmethod
+    def _should_wake_idle_live_seat(
+        sender: Seat,
+        message: Mapping[str, Any],
+        *,
+        everyone: bool,
+    ) -> bool:
+        """Return whether a room message should wake an idle/released live seat or queue a new turn.
+
+        Authoritative posts (operator/planner/looper) and actionable peer posts (``question``/``interface``)
+        always wake. Peer ``info``/``announce`` broadcasts, resolved-thread closing notes, and multi-round
+        ``info``/``announce`` replies stay in the room inbox (or steer an active steerable turn) instead of
+        triggering polite acknowledgement ping-pong loops.
+        """
+        if sender.kind in (MemberKind.OPERATOR, MemberKind.PLANNER, MemberKind.LOOPER):
+            return True
+        kind = str(message.get("kind") or "").strip().lower()
+        if kind in (MessageKind.QUESTION.value, MessageKind.INTERFACE.value):
+            return True
+        if kind in (MessageKind.INFO.value, MessageKind.ANNOUNCE.value):
+            if everyone:
+                return False
+            if message.get("resolved_by") == "peer":
+                return False
+            if message.get("reply_to") is not None and int(message.get("round_no") or 1) >= 2:
+                return False
+        return True
+
+
+    async def _deliver_live_seat(
+        self,
+        task_id: str,
+        member: Member,
+        message: Mapping[str, Any],
+        *,
+        wake_idle: bool = True,
+    ) -> str | None:
         """Deliver an inline room message to a Live Worker seat if ``live_worker_pool`` owns it.
 
         Returns the resulting ``delivery_state`` (``steered``/``woken``/``resumed``/``queued``/``ignored``)
@@ -1192,7 +1228,13 @@ class RoomService:
         pool = self.live_worker_pool
         if pool is None or not hasattr(pool, "deliver_room_message"):
             return None
-        res = pool.deliver_room_message(task_id, member.seat, message)
+        if not wake_idle:
+            try:
+                res = pool.deliver_room_message(task_id, member.seat, message, wake_idle=False)
+            except TypeError:
+                res = pool.deliver_room_message(task_id, member.seat, message)
+        else:
+            res = pool.deliver_room_message(task_id, member.seat, message)
         if inspect.isawaitable(res):
             res = await res
         if not isinstance(res, str) or not res:
@@ -1210,13 +1252,18 @@ class RoomService:
         has_inline_live = (
             self.live_worker_pool is not None and hasattr(self.live_worker_pool, "deliver_room_message")
         )
+        wake_idle = self._should_wake_idle_live_seat(sender, message, everyone=everyone)
         if everyone:
             reached = [m for m in context.members if m.seat != sender.key]
             delivery = [{"to": EVERYONE, "online": [m.seat for m in reached if m.presence is Presence.ONLINE]}]
             if interface or (employee_mode and has_inline_live):
                 live_states: list[str] = []
                 for member in reached:
-                    live_state = await self._deliver_live_seat(task_id, member, message) if has_inline_live else None
+                    live_state = (
+                        await self._deliver_live_seat(task_id, member, message, wake_idle=wake_idle)
+                        if has_inline_live
+                        else None
+                    )
                     if live_state is not None:
                         live_states.append(live_state)
                     elif interface:
@@ -1246,11 +1293,15 @@ class RoomService:
             live_handled: dict[str, str] = {}
             non_live_seats: list[Member] = []
             for member in seats:
-                live_state = await self._deliver_live_seat(task_id, member, message) if has_inline_live else None
+                live_state = (
+                    await self._deliver_live_seat(task_id, member, message, wake_idle=wake_idle)
+                    if has_inline_live
+                    else None
+                )
                 if live_state is not None:
                     live_handled[member.seat] = live_state
                     recorded_states.append(live_state)
-                    if live_state == "ignored":
+                    if live_state == "ignored" and wake_idle:
                         any_ignored = True
                 else:
                     non_live_seats.append(member)
