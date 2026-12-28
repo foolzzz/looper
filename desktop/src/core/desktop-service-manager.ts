@@ -29,16 +29,43 @@ export interface DesktopDoctorCheck {
   ok: boolean;
   detail: string;
   remediation?: string | null;
+  latencyMs?: number;
+  state?: string;
+  holderSessionId?: string | null;
+  trusted?: boolean | null;
+  identifier?: string | null;
+  authority?: string | null;
+  running?: boolean;
+  pid?: number | null;
 }
 
 export interface DesktopDoctorReport {
   ok: boolean;
   label?: string;
+  platform?: string;
   socket?: string;
   plistPath?: string;
   checks: DesktopDoctorCheck[];
   remediation: string[];
   error?: string;
+}
+
+export type DesktopSystemSettingsPane = "accessibility" | "screen_recording";
+
+const SYSTEM_SETTINGS_URLS: Record<DesktopSystemSettingsPane, string> = {
+  accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+  screen_recording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+};
+
+/**
+ * Strictly allowlisted macOS System Settings deep links for Mode C TCC permissions.
+ * Returns null for any unsupported pane value so untrusted strings never reach shell.openExternal.
+ */
+export function resolveSystemSettingsUrl(pane: string): string | null {
+  if (pane === "accessibility" || pane === "screen_recording") {
+    return SYSTEM_SETTINGS_URLS[pane];
+  }
+  return null;
 }
 
 export interface DesktopAgentActionResult {
@@ -139,7 +166,7 @@ export function parseDesktopDoctorOutput(
         for (const item of parsed.checks) {
           if (item && typeof item === "object") {
             const rec = item as Record<string, unknown>;
-            checks.push({
+            const check: DesktopDoctorCheck = {
               id: typeof rec.id === "string" ? rec.id : "unknown",
               status: typeof rec.status === "string" ? rec.status : "fail",
               ok: Boolean(rec.ok),
@@ -148,7 +175,26 @@ export function parseDesktopDoctorOutput(
                 typeof rec.remediation === "string" || rec.remediation === null
                   ? (rec.remediation as string | null)
                   : undefined,
-            });
+            };
+            if (typeof rec.latency_ms === "number") check.latencyMs = rec.latency_ms;
+            if (typeof rec.state === "string") check.state = rec.state;
+            if (typeof rec.holder_session_id === "string" || rec.holder_session_id === null) {
+              check.holderSessionId = rec.holder_session_id as string | null;
+            }
+            if (typeof rec.trusted === "boolean" || rec.trusted === null) {
+              check.trusted = rec.trusted as boolean | null;
+            }
+            if (typeof rec.identifier === "string" || rec.identifier === null) {
+              check.identifier = rec.identifier as string | null;
+            }
+            if (typeof rec.authority === "string" || rec.authority === null) {
+              check.authority = rec.authority as string | null;
+            }
+            if (typeof rec.running === "boolean") check.running = rec.running;
+            if (typeof rec.pid === "number" || rec.pid === null) {
+              check.pid = rec.pid as number | null;
+            }
+            checks.push(check);
           }
         }
         const remediation = Array.isArray(parsed.remediation)
@@ -157,6 +203,7 @@ export function parseDesktopDoctorOutput(
         return {
           ok: parsed.ok,
           label: typeof parsed.label === "string" ? parsed.label : undefined,
+          platform: typeof parsed.platform === "string" ? parsed.platform : undefined,
           socket: typeof parsed.socket === "string" ? parsed.socket : undefined,
           plistPath: typeof parsed.plist_path === "string" ? parsed.plist_path : undefined,
           checks,

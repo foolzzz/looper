@@ -25,6 +25,11 @@ import type {
   PendingDesktopConfirmation,
   PendingDesktopGrant,
 } from "@/components/desktop-approval-banner";
+import {
+  DesktopDoctorChecklist,
+  type DesktopDoctorBridge,
+  type DesktopDoctorReportView,
+} from "@/components/desktop-doctor-checklist";
 import { useWorkLocale } from "@/lib/i18n";
 import { startPolling } from "@/lib/polling";
 import { realtimeHub } from "@/lib/realtime-hub";
@@ -32,8 +37,8 @@ import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 import { callV1, V1Error } from "@/lib/v1";
 
-function getDesktopServiceBridge(): DesktopServiceBridge | null {
-  const desktop = (window as unknown as { looperDesktop?: { desktopService?: DesktopServiceBridge } }).looperDesktop;
+function getDesktopServiceBridge(): (DesktopServiceBridge & DesktopDoctorBridge) | null {
+  const desktop = (window as unknown as { looperDesktop?: { desktopService?: DesktopServiceBridge & DesktopDoctorBridge } }).looperDesktop;
   return desktop?.desktopService ?? null;
 }
 
@@ -99,6 +104,8 @@ export function WorkComputerUsePanel({
   const [decisionBusyId, setDecisionBusyId] = useState<string | null>(null);
 
   const [daemonStatus, setDaemonStatus] = useState<DesktopServiceStatus | null>(null);
+  const [doctorReport, setDoctorReport] = useState<DesktopDoctorReportView | null>(null);
+  const [doctorRefreshSignal, setDoctorRefreshSignal] = useState(0);
   const [daemonBusy, setDaemonBusy] = useState(false);
   const [daemonNotice, setDaemonNotice] = useState("");
   const [daemonError, setDaemonError] = useState("");
@@ -284,6 +291,7 @@ export function WorkComputerUsePanel({
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
+      setDoctorRefreshSignal((n) => n + 1);
       await fetchSnapshot();
       if (selectedSessionId !== null) {
         await loadActionsForSession(selectedSessionId);
@@ -306,6 +314,7 @@ export function WorkComputerUsePanel({
         setDaemonNotice(tx("已紧急停止本地桌面操控服务", "Desktop control service stopped."));
       }
       await refreshDaemonStatus();
+      setDoctorRefreshSignal((n) => n + 1);
     } catch (err) {
       setDaemonError(errorText(err));
     } finally {
@@ -489,8 +498,16 @@ export function WorkComputerUsePanel({
           </div>
         </div>
 
-        {/* macOS Trust Pills */}
-        {daemonStatus && (
+        {/* 7-point Mode C Doctor Checklist (falls back to static trust pills if doctor bridge/API is unavailable) */}
+        <DesktopDoctorChecklist
+          bridge={desktopServiceBridge}
+          refreshSignal={doctorRefreshSignal}
+          onReportLoaded={setDoctorReport}
+          onServiceMutated={() => void refreshDaemonStatus()}
+        />
+
+        {/* Fallback macOS Trust Pills when doctor report is not available */}
+        {!doctorReport && daemonStatus && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="text-muted-foreground">{tx("macOS 信任状态：", "macOS Trust:")}</span>
             <Badge
