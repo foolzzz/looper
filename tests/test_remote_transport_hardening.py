@@ -658,11 +658,13 @@ def test_e2e_safe_first_flight_loopback_ssh_broker_worktree_and_hooks(
     not os.environ.get("LOOPER_TEST_DATABASE_URL"),
     reason="LOOPER_TEST_DATABASE_URL is required for PostgreSQL integration tests",
 )
-def test_e2e_orphan_reaper_cleans_remote_worktree_and_revokes_lease_pg(tmp_path: Path) -> None:
+def test_e2e_orphan_reaper_cleans_remote_worktree_and_revokes_lease_pg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """PG integration test: simulated crash -> EnvOrphanReaper cleans real loopback worktree & DB ledger."""
-    from looper.db import connection
+    from tests.db_support import run_db
 
-    dsn = os.environ["LOOPER_TEST_DATABASE_URL"]
     with _isolated_loopback_sshd(tmp_path, alias="pg-reap-box") as sshd:
         remote_repo = tmp_path / "pg_remote_repo"
         remote_repo.mkdir()
@@ -674,75 +676,70 @@ def test_e2e_orphan_reaper_cleans_remote_worktree_and_revokes_lease_pg(tmp_path:
         subprocess.run(["git", "add", "file.txt"], cwd=remote_repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=remote_repo, check=True)
 
-        async def _run() -> None:
-            await connection.init_pool(dsn)
-            try:
-                pool = connection.get_pool()
-                async with pool.acquire() as conn:
-                    await connection.ensure_schema(conn)
+        async def _run(pool) -> None:
+            host = await db_execution_hosts.upsert_host(
+                name="pg-loopback-reap",
+                host_kind="ssh_devbox",
+                ssh_host=sshd["alias"],
+                remote_workdir=str(remote_repo),
+                recipe_config_json={"ssh_config_file": sshd["ssh_config_file"]},
+                pool=pool,
+            )
+            host_id = host["host_id"]
 
-                host = await db_execution_hosts.upsert_host(
-                    name="pg-loopback-reap",
-                    host_kind="ssh_devbox",
-                    ssh_host=sshd["alias"],
-                    remote_workdir=str(remote_repo),
-                    recipe_config_json={"ssh_config_file": sshd["ssh_config_file"]},
+            # Create a real remote worktree and simulate a process crash with an expired lease.
+            wt = await remote_exec.prepare_remote_git_worktree(
+                sshd["alias"],
+                str(remote_repo),
+                "env-pgcrash001",
+                transport=sshd["transport"],
+            )
+            assert wt["ok"] is True
+            wt_path = Path(wt["remote_worktree_path"])
+            assert wt_path.is_dir()
+
+            inst = await db_workspace_env.create_instance(
+                instance_id="env-pgcrash001",
+                project_id="proj-pgcrash",
+                provider_kind="ssh_devbox",
+                state="ready",
+                endpoint_meta={
+                    "mode": "ssh_devbox",
+                    "ssh_host": sshd["alias"],
+                    "remote_workdir": str(remote_repo),
+                    "remote_worktree_path": str(wt_path),
+                },
+                pool=pool,
+            )
+            await pool.execute(
+                """
+                INSERT INTO workspace_env_instance_leases (
+                    instance_id, host_id, owner_run_id, lease_expires_at, auto_reap_on_failure
                 )
-                host_id = host["host_id"]
+                VALUES ($1, $2, 'run-crashed-1', now() - interval '15 minutes', true)
+                """,
+                inst["instance_id"],
+                host_id,
+            )
 
-                # Create a real remote worktree and simulate a process crash with an expired lease.
-                wt = await remote_exec.prepare_remote_git_worktree(
-                    sshd["alias"],
-                    str(remote_repo),
-                    "env-pgcrash001",
-                    transport=sshd["transport"],
-                )
-                assert wt["ok"] is True
-                wt_path = Path(wt["remote_worktree_path"])
-                assert wt_path.is_dir()
+            # Run EnvOrphanReaper: must destroy the real remote worktree and transition ledger to 'destroyed'.
+            report = await env_reaper.reap_orphan_instances(
+                host_id=host_id,
+                trigger_reason="startup_reconcile",
+                pool=pool,
+            )
+            assert report["reaped"] == 1
+            assert report["failed"] == 0
+            assert not wt_path.exists(), "orphan remote worktree leaked after reap"
 
-                inst = await db_workspace_env.create_instance(
-                    instance_id="env-pgcrash001",
-                    project_id="proj-pgcrash",
-                    provider_kind="ssh_devbox",
-                    state="ready",
-                    endpoint_meta={
-                        "mode": "ssh_devbox",
-                        "ssh_host": sshd["alias"],
-                        "remote_workdir": str(remote_repo),
-                        "remote_worktree_path": str(wt_path),
-                    },
-                )
-                await pool.execute(
-                    """
-                    INSERT INTO workspace_env_instance_leases (
-                        instance_id, host_id, owner_run_id, lease_expires_at, auto_reap_on_failure
-                    )
-                    VALUES ($1, $2, 'run-crashed-1', now() - interval '15 minutes', true)
-                    """,
-                    inst["instance_id"],
-                    host_id,
-                )
+            after = await db_workspace_env.get_instance(inst["instance_id"], pool=pool)
+            assert after is not None and after["state"] == "destroyed"
 
-                # Run EnvOrphanReaper: must destroy the real remote worktree and transition ledger to 'destroyed'.
-                report = await env_reaper.reap_orphan_instances(
-                    host_id=host_id,
-                    trigger_reason="startup_reconcile",
-                )
-                assert report["reaped"] == 1
-                assert report["failed"] == 0
-                assert not wt_path.exists(), "orphan remote worktree leaked after reap"
+            remaining = await db_execution_hosts.list_orphan_candidates(host_id=host_id, pool=pool)
+            assert remaining == []
 
-                after = await db_workspace_env.get_instance(inst["instance_id"])
-                assert after is not None and after["state"] == "destroyed"
+            # Host can now be deleted cleanly (0 active instances).
+            assert await db_execution_hosts.delete_host(host_id, pool=pool) is True
+            await db_workspace_env.delete_instance(inst["instance_id"], pool=pool)
 
-                remaining = await db_execution_hosts.list_orphan_candidates(host_id=host_id)
-                assert remaining == []
-
-                # Host can now be deleted cleanly (0 active instances).
-                assert await db_execution_hosts.delete_host(host_id) is True
-                await db_workspace_env.delete_instance(inst["instance_id"])
-            finally:
-                await connection.close_pool()
-
-        asyncio.run(_run())
+        run_db(_run, monkeypatch)
