@@ -340,6 +340,8 @@ WORK_ROOM_SECTION = _ROOM_INTRO + """\
 - When you need a decision another seat owns, ask that seat (kind question);
   a seat whose step ended answers from its last session (read only), else
   the Planner does. {question_wait}
+- Once a peer discussion is aligned, close it with `resolved=true` and do not
+  send thank-you or "confirmed/closed" replies to closing messages.
 - Do not message Reviewers: the Planner decides what is reviewed."""
 REVIEW_ROOM_SECTION = _ROOM_INTRO + """\
 - You are a Reviewer: read the room (looper_room_inbox, looper_room_read),
@@ -874,6 +876,7 @@ class RoomService:
         stored = None
         breaker_notice: dict[str, Any] | None = None
         circuit_broken = False
+        convergence_nudge: str | None = None
         async with db_room.task_transaction(task_id) as conn:
             if sender.kind is not MemberKind.PLANNER:
                 await self._check_rates(task_id, sender, everyone, limits, pool=conn)
@@ -1018,6 +1021,21 @@ class RoomService:
                 ):
                     await db_room.resolve_thread(task_id, eff_thread_id, resolved_by="peer", pool=conn)
                     stored["resolved_by"] = "peer"
+                if (
+                    employee_mode
+                    and not circuit_broken
+                    and not to_planner
+                    and target_seats
+                    and sender.kind in (MemberKind.WORK, MemberKind.REVIEW)
+                    and stored.get("resolved_by") is None
+                    and round_no == 4
+                    and int(limits.ping_pong_rounds) > 4
+                ):
+                    convergence_nudge = (
+                        f"Thread #{eff_thread_id} has reached round 4 (circuit breaker trips after "
+                        f"{limits.ping_pong_rounds} messages). If aligned, conclude with resolved=true "
+                        "without re-mentioning idle peers, and do not reply to pure sign-off messages."
+                    )
         if stored is None:
             await self._escalate_once(task_id, Reason.ROOM_FULL, f"The task's room holds {limits.messages_per_task} "
                                       "messages (room_messages_per_task): it takes no more. Settle what is open "
@@ -1043,6 +1061,8 @@ class RoomService:
             result["thread_id"] = int(stored["thread_id"])
         if circuit_broken:
             result["circuit_broken"] = True
+        if convergence_nudge:
+            result["convergence_nudge"] = convergence_nudge
         if stored.get("resolved_by"):
             result["resolved_by"] = stored["resolved_by"]
         return result
@@ -1183,8 +1203,33 @@ class RoomService:
             raise OpError(ErrorCode.RATE_LIMITED, f"this run posted to everyone {limits.broadcasts_per_run} times "
                                                   "(room_broadcasts_per_run): name the seats or roles who need it")
 
-    @staticmethod
+    _CLOSING_ACK_RE = re.compile(
+        r"(?:\bno\s+(?:reply|response|further\s+(?:reply|action|response))\s*(?:needed|required)?\b|"
+        r"\b(?:acknowledged|ack|confirmed|aligned|settled|concluded|thread\s+closed|lgtm|thanks|thank\s+you)\b|"
+        r"(?:收到|已对齐|已确认|确认结案|讨论结案|已结案|无需再回复|不用再回复|不用回复|无需回复|已收尾|无后续问题|无遗留分歧))",
+        re.IGNORECASE,
+    )
+    _ACTIONABLE_REQUEST_RE = re.compile(
+        r"(?:\b(?:please\s+(?:fix|check|update|investigate|verify|clarify|confirm)|blocker|disagree|conflict|still\s+failing|reopen)\b|"
+        r"(?:请(?:修改|排查|确认|核实|检查|修复)|仍有分歧|阻塞|重新打开|需要修改))",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_closing_ack_body(cls, body: str) -> bool:
+        """Return True when ``body`` is a short pure sign-off/acknowledgement with no question or new request."""
+        cleaned = body.strip()
+        if not cleaned or len(cleaned) > 200:
+            return False
+        if "?" in cleaned or "？" in cleaned:
+            return False
+        if cls._ACTIONABLE_REQUEST_RE.search(cleaned):
+            return False
+        return bool(cls._CLOSING_ACK_RE.search(cleaned))
+
+    @classmethod
     def _should_wake_idle_live_seat(
+        cls,
         sender: Seat,
         message: Mapping[str, Any],
         *,
@@ -1192,22 +1237,25 @@ class RoomService:
     ) -> bool:
         """Return whether a room message should wake an idle/released live seat or queue a new turn.
 
-        Authoritative posts (operator/planner/looper) and actionable peer posts (``question``/``interface``)
-        always wake. Peer ``info``/``announce`` broadcasts, resolved-thread closing notes, and multi-round
-        ``info``/``announce`` replies stay in the room inbox (or steer an active steerable turn) instead of
-        triggering polite acknowledgement ping-pong loops.
+        Authoritative posts (operator/planner/looper) and actionable peer posts (``question``/``escalation``/``interface``)
+        always wake. Peer ``info``/``announce`` broadcasts, resolved-thread closing notes, multi-round
+        ``info``/``announce`` follow-ups (with or without explicit ``reply_to``), and pure closing/ack sign-offs
+        stay in the room inbox (or steer an active steerable turn) instead of triggering polite acknowledgement
+        ping-pong loops.
         """
         if sender.kind in (MemberKind.OPERATOR, MemberKind.PLANNER, MemberKind.LOOPER):
             return True
         kind = str(message.get("kind") or "").strip().lower()
-        if kind in (MessageKind.QUESTION.value, MessageKind.INTERFACE.value):
+        if kind in (MessageKind.QUESTION.value, MessageKind.ESCALATION.value, MessageKind.INTERFACE.value):
             return True
         if kind in (MessageKind.INFO.value, MessageKind.ANNOUNCE.value):
             if everyone:
                 return False
-            if message.get("resolved_by") == "peer":
+            if message.get("resolved_by") is not None:
                 return False
-            if message.get("reply_to") is not None and int(message.get("round_no") or 1) >= 2:
+            if int(message.get("round_no") or 1) >= 2:
+                return False
+            if cls._is_closing_ack_body(str(message.get("body") or "")):
                 return False
         return True
 

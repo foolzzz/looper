@@ -503,6 +503,11 @@ def format_room_message_payload(message: Mapping[str, Any]) -> str:
             f"Reply directly in the room via `looper_room_post` (e.g. `@{sender}`, `reply_to={msg_id}`, "
             "and `resolved=true` when the issue is settled)."
         )
+    if round_no >= 4 and not message.get("resolved_by") and kind not in ("notice", "escalation"):
+        parts.append(
+            f"Convergence reminder (round {round_no}): if aligned, conclude with `resolved=true` without "
+            "re-mentioning idle peers, and do NOT reply to pure sign-off messages."
+        )
     return "\n".join(parts)
 
 
@@ -561,7 +566,8 @@ def _render_system_prompt(
             "- **Green Zone (Peer Autonomy — do NOT interrupt `@lead`)**: directly `@mention` teammates in `looper_room_post` "
             "to align API fields, types, error codes, test fixtures/mocks, or boundary bug fixes, and land the matching edit "
             "inside your `owned_paths`. Respond promptly to Peer Critic (`@reviewer`) questions with concrete fixes/evidence "
-            "and pass `resolved=true` when converged.",
+            "and pass `resolved=true` when converged. After alignment, close with `resolved=true` without re-mentioning idle "
+            "peers, and do NOT send thank-you, 'received', or 'confirmed/closed' replies to closing messages.",
             "- **Red Zone (Escalate to `@lead`)**: product/scope changes, destructive schema/auth/security changes, "
             "cross-`owned_paths` ownership disputes, or any thread paused by the 3-round ping-pong circuit breaker.",
         ])
@@ -604,6 +610,33 @@ class WorkerSessionSpec:
     specialist_id: str | None = None
     memory_version_used: int | None = None
     knowledge: Any = None
+    routing_text: str | None = None
+    routing_phase: str | None = None
+    routing_is_readonly: bool = False
+
+
+_READONLY_SEAT_EXACT = frozenset({"prep", "status", "status_lookup", "lookup", "read_code", "inspect"})
+_READONLY_SEAT_PREFIXES = ("prep_", "prep-", "status_", "status-")
+
+
+def _infer_live_worker_routing(spec: WorkerSessionSpec) -> tuple[str | None, str | None, bool]:
+    """Derive bounded ``(routing_text, routing_phase, routing_is_readonly)`` when ``profile_id`` is unset."""
+    if spec.profile_id is not None:
+        return None, None, False
+    cleaned_text = (spec.routing_text or "").strip()[:1000]
+    routing_text = cleaned_text if cleaned_text else f"{spec.role_key}\n{spec.seat_key}"
+    is_review = spec.role_kind == "review"
+    if is_review:
+        return routing_text, spec.routing_phase or "final_review", True
+    tokens = {spec.role_key.strip().lower(), spec.seat_key.strip().lower()}
+    is_readonly_seat = any(
+        tok in _READONLY_SEAT_EXACT or tok.startswith(_READONLY_SEAT_PREFIXES)
+        for tok in tokens
+        if tok
+    )
+    routing_phase = spec.routing_phase or ("read_code" if is_readonly_seat else None)
+    routing_is_readonly = bool(spec.routing_is_readonly or is_readonly_seat)
+    return routing_text, routing_phase, routing_is_readonly
 
 
 _LIVE_LOGIN_RE = re.compile(
@@ -2078,12 +2111,15 @@ class LiveWorkerPool:
             if asyncio.iscoroutine(created) or isinstance(created, Awaitable):
                 return await created  # type: ignore[return-value]
             return created  # type: ignore[return-value]
+        r_text, r_phase, r_readonly = _infer_live_worker_routing(spec)
         settings = settings_override if settings_override is not None else await self._resolve_settings(
             role_kind=spec.role_kind,
             project_id=spec.project_id,
             task_id=spec.task_id,
             profile_id=spec.profile_id,
-            routing_text=f"{spec.role_key}\n{spec.seat_key}" if spec.profile_id is None else None,
+            routing_text=r_text,
+            routing_phase=r_phase,
+            routing_is_readonly=r_readonly,
         )
         library = EMPTY_LIBRARY
         if self._room_ops is not None and spec.mcp_token:
@@ -2763,6 +2799,8 @@ class LiveWorkerPool:
                 project_id=str(task.get("project_id") or "") or None,
                 resume_session_id=resume_sid,
                 mcp_token=mcp_token,
+                routing_text=charter[:1000] or None,
+                routing_is_readonly=True,
             )
         )
         ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
@@ -3207,6 +3245,7 @@ class LiveWorkerPool:
             specialist_id=specialist_id,
             memory_version_used=memory_version_used,
             knowledge=proj_knowledge,
+            routing_text=str(item.get("spec") or "").strip()[:1000] or None,
         )
         session = await self._build_session(session_spec)
 
@@ -4168,6 +4207,9 @@ class LiveWorkerPool:
                     specialist_id=handle.session_spec.specialist_id,
                     memory_version_used=handle.session_spec.memory_version_used,
                     knowledge=handle.session_spec.knowledge,
+                    routing_text=handle.session_spec.routing_text,
+                    routing_phase=handle.session_spec.routing_phase,
+                    routing_is_readonly=handle.session_spec.routing_is_readonly,
                 )
                 try:
                     existing_for_catchup = await db_live_workers.get_dispatch(handle.dispatch_id) or {"id": handle.dispatch_id}
@@ -6619,6 +6661,7 @@ class LiveWorkerPool:
                         specialist_id=specialist_id,
                         memory_version_used=memory_version_used,
                         knowledge=proj_knowledge,
+                        routing_text=str(prompt_text or "").strip()[:1000] or None,
                     )
                 )
                 row = await db_live_workers.upsert_direct_chat_dispatch({
@@ -7122,6 +7165,7 @@ class LiveWorkerPool:
                     resume_session_id=None,
                     mcp_token=None,
                     knowledge=proj_knowledge,
+                    routing_text=str(spec_text or "").strip()[:1000] or None,
                 )
             )
             row = await db_live_workers.upsert_session_dispatch({
@@ -7309,6 +7353,7 @@ class LiveWorkerPool:
                     resume_session_id=resume_sid,
                     mcp_token=None,
                     knowledge=proj_knowledge,
+                    routing_text=str(row.get("spec") or "").strip()[:1000] or None,
                 )
             )
             updated = await db_live_workers.upsert_session_dispatch({

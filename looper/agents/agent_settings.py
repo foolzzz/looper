@@ -983,6 +983,26 @@ async def load_agent_settings(
                         profile_error=None,
                         pricing_catalog=(),
                     )
+            elif (
+                not outcome.routed
+                and outcome.profile_id == settings.profile.id
+                and outcome.reason.startswith("tier_match:")
+            ):
+                settings = replace(
+                    settings,
+                    smart_routing={
+                        "routed": False,
+                        "already_on_tier": True,
+                        "tier": outcome.tier,
+                        "reason": outcome.reason,
+                        "profile_id": outcome.profile_id,
+                        "baseline_profile_id": outcome.baseline_profile_id,
+                        "bucket": outcome.bucket,
+                        "effective_rollout_percent": outcome.effective_rollout_percent,
+                        "circuit_state": outcome.circuit_state,
+                        "complexity_score": outcome.decision.score,
+                    },
+                )
         except Exception:
             logger.warning("smart_routing resolution failed; keeping baseline profile", exc_info=True)
     if static:
