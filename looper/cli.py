@@ -96,6 +96,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop-service", "install-agent"): CommandScope.REFUSE,
     ("desktop-service", "uninstall-agent"): CommandScope.REFUSE,
     ("desktop-service", "restart"): CommandScope.REFUSE,
+    ("desktop-service", "request-permissions"): CommandScope.REFUSE,
     ("desktop-service", "smoke"): CommandScope.REFUSE,
     ("desktop", "serve"): CommandScope.REFUSE,
     ("desktop", "status"): CommandScope.REFUSE,
@@ -105,6 +106,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop", "install-agent"): CommandScope.REFUSE,
     ("desktop", "uninstall-agent"): CommandScope.REFUSE,
     ("desktop", "restart"): CommandScope.REFUSE,
+    ("desktop", "request-permissions"): CommandScope.REFUSE,
     ("desktop", "smoke"): CommandScope.REFUSE,
     ("relay", "serve"): CommandScope.REFUSE,
     ("relay", "token-create"): CommandScope.REFUSE,
@@ -661,6 +663,7 @@ def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     plist_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
     plist_cmd.add_argument("--state-dir", help="State directory written into the plist.")
     plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+    plist_cmd.add_argument("--app-bundle", help="Override path to Looper Computer Use.app.")
 
     doctor_cmd = sub.add_parser(
         "doctor",
@@ -671,6 +674,12 @@ def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     doctor_cmd.add_argument("--socket", help="AF_UNIX socket path.")
     doctor_cmd.add_argument("--state-dir", help="State and lease directory.")
     doctor_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
+    doctor_cmd.add_argument("--app-bundle", help="Override path to Looper Computer Use.app.")
+    doctor_cmd.add_argument(
+        "--prompt",
+        action="store_true",
+        help="Trigger native macOS TCC permission registration before running checks.",
+    )
     doctor_cmd.add_argument("--json", action="store_true", help="Print diagnostics as JSON.")
 
     install_cmd = sub.add_parser(
@@ -682,6 +691,7 @@ def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     install_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
     install_cmd.add_argument("--state-dir", help="State directory written into the plist.")
     install_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+    install_cmd.add_argument("--app-bundle", help="Override path to Looper Computer Use.app.")
     install_cmd.add_argument("--plist-path", help="Override LaunchAgent plist destination path.")
     install_cmd.add_argument("--no-load", action="store_true", help="Write the plist without calling launchctl bootstrap.")
     install_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
@@ -705,6 +715,16 @@ def _populate_desktop_subcommands(sub: argparse._SubParsersAction) -> None:
     restart_cmd.add_argument("--state-dir", help="State and lease directory.")
     restart_cmd.add_argument("--plist-path", help="Override LaunchAgent plist path.")
     restart_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    req_perm_cmd = sub.add_parser(
+        "request-permissions",
+        allow_abbrev=False,
+        help="Register Looper Computer Use in macOS Accessibility & Screen Recording settings.",
+    )
+    req_perm_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    req_perm_cmd.add_argument("--state-dir", help="State and lease directory.")
+    req_perm_cmd.add_argument("--app-bundle", help="Override path to Looper Computer Use.app.")
+    req_perm_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
 
     smoke_cmd = sub.add_parser(
         "smoke",

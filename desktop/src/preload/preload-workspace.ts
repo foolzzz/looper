@@ -65,6 +65,16 @@ export interface DesktopAgentActionResult {
   error?: string;
 }
 
+export interface DesktopPermissionRequestResult {
+  ok: boolean;
+  prompted?: boolean;
+  method?: string;
+  accessibilityTrusted?: boolean;
+  screenRecordingTrusted?: boolean;
+  bundleId?: string;
+  error?: string;
+}
+
 export type DesktopSystemSettingsPane = "accessibility" | "screen_recording";
 
 export interface PopOutWindowOptions {
@@ -239,6 +249,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       ipcRenderer.invoke("looper-desktop:desktop-service-install-agent"),
     restart: (): Promise<DesktopAgentActionResult> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-restart"),
+    requestPermissions: (): Promise<DesktopPermissionRequestResult> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-request-permissions"),
     openSystemSettings: (
       pane: DesktopSystemSettingsPane,
     ): Promise<{ ok: boolean; error?: string }> =>

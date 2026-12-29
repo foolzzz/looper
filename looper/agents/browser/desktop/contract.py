@@ -24,7 +24,7 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 MAGIC = b"LPCU"
 
 KINDS = frozenset({
-    "session.open", "observe", "act", "screenshot", "grant", "revoke", "stop", "health",
+    "session.open", "observe", "act", "screenshot", "grant", "revoke", "stop", "health", "request_permissions",
 })
 
 # Seconds. The client applies these as socket deadlines. It does not retry.
@@ -37,6 +37,7 @@ TIMEOUT_S = MappingProxyType({
     "revoke": 5.0,
     "stop": 2.0,
     "health": 2.0,
+    "request_permissions": 5.0,
 })
 
 # A second send would repeat a side effect. Reads are not retried either;

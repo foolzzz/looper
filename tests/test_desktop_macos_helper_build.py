@@ -43,10 +43,18 @@ def test_macos_swift_helper_compiles_caches_and_self_checks_silently(tmp_path: P
     assert HELPER_SOURCE.is_file()
     source_text = HELPER_SOURCE.read_text(encoding="utf-8")
     # Safety invariants in Swift source:
-    # - Never request or prompt for TCC permissions.
-    assert "kAXTrustedCheckOptionPrompt" not in source_text
-    assert "AXIsProcessTrustedWithOptions" not in source_text
-    assert "CGRequestScreenCaptureAccess" not in source_text
+    # - Passive health checks never prompt; interactive TCC registration is strictly
+    #   isolated to explicit requestPermissionsPayload() (invoked via --request-permissions
+    #   or the request_permissions RPC op).
+    assert source_text.count("kAXTrustedCheckOptionPrompt") == 1
+    assert source_text.count("AXIsProcessTrustedWithOptions") == 1
+    assert source_text.count("CGRequestScreenCaptureAccess") == 1
+    health_fn_start = source_text.index("private func healthPayload()")
+    req_fn_start = source_text.index("private func requestPermissionsPayload()")
+    health_fn_body = source_text[health_fn_start:req_fn_start]
+    assert "kAXTrustedCheckOptionPrompt" not in health_fn_body
+    assert "AXIsProcessTrustedWithOptions" not in health_fn_body
+    assert "CGRequestScreenCaptureAccess" not in health_fn_body
     # - Uses RTLD_DEFAULT (not dlopen(nil)) and validates CFGetTypeID before AXValue cast.
     assert "dlopen(nil" not in source_text
     assert "AXValueGetTypeID()" in source_text

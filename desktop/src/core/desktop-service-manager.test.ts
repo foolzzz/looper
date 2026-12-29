@@ -2,9 +2,11 @@ import { EventEmitter } from "node:events";
 import type { SpawnOptions } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_INSTALLED_COMPUTER_USE_APP,
   DesktopServiceManager,
   parseDesktopDoctorOutput,
   parseDesktopServiceStatusOutput,
+  resolveBundledComputerUseApp,
   resolveSystemSettingsUrl,
 } from "./desktop-service-manager";
 import { registerDesktopDoctorIpc } from "../main/ipc-desktop-doctor";
@@ -291,17 +293,30 @@ describe("DesktopServiceManager", () => {
         })),
         installAgent: vi.fn(async () => ({ ok: true, installed: true, loaded: true })),
         restart: vi.fn(async () => ({ ok: true, restarted: true, ready: true })),
+        requestPermissions: vi.fn(async () => ({
+          ok: true,
+          prompted: true,
+          method: "rpc",
+          accessibilityTrusted: false,
+          screenRecordingTrusted: false,
+          bundleId: "com.looper.desktop",
+        })),
       },
       openExternal,
       onServiceRunningChange,
     });
 
     const doctorHandler = handlers.get("looper-desktop:desktop-service-doctor")!;
+    const reqPermHandler = handlers.get("looper-desktop:desktop-service-request-permissions")!;
     const settingsHandler = handlers.get("looper-desktop:desktop-service-open-system-settings")!;
 
     const docRes = (await doctorHandler({})) as { ok: boolean };
     expect(docRes.ok).toBe(true);
     expect(onServiceRunningChange).toHaveBeenCalledWith(true);
+
+    const permRes = (await reqPermHandler({})) as { ok: boolean; prompted?: boolean };
+    expect(permRes.ok).toBe(true);
+    expect(permRes.prompted).toBe(true);
 
     const openOk = (await settingsHandler({}, "accessibility")) as { ok: boolean };
     expect(openOk).toEqual({ ok: true });
@@ -318,5 +333,59 @@ describe("DesktopServiceManager", () => {
     const remoteRes = (await settingsHandler({}, "accessibility")) as { ok: boolean; error?: string };
     expect(remoteRes.ok).toBe(false);
     expect(remoteRes.error).toContain("Local Looper server");
+
+    const remotePermRes = (await reqPermHandler({})) as { ok: boolean; error?: string };
+    expect(remotePermRes.ok).toBe(false);
+    expect(remotePermRes.error).toContain("Local Looper server");
+  });
+
+  it("resolves bundled Looper Computer Use.app from resourcesPath and passes LOOPER_COMPUTER_USE_APP", async () => {
+    const packagedExe = "/Custom/Looper.app/Contents/Resources/Looper Computer Use.app/Contents/MacOS/Looper Computer Use";
+    const installedExe = `${DEFAULT_INSTALLED_COMPUTER_USE_APP}/Contents/MacOS/Looper Computer Use`;
+
+    expect(
+      resolveBundledComputerUseApp("/Custom/Looper.app/Contents/Resources", (p) => p === packagedExe),
+    ).toBe("/Custom/Looper.app/Contents/Resources/Looper Computer Use.app");
+
+    expect(
+      resolveBundledComputerUseApp("/Nonexistent", (p) => p === installedExe),
+    ).toBe(DEFAULT_INSTALLED_COMPUTER_USE_APP);
+
+    expect(resolveBundledComputerUseApp("/Nonexistent", () => false)).toBeNull();
+
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const manager = new DesktopServiceManager({
+      env: {},
+      resourcesPath: "/Custom/Looper.app/Contents/Resources",
+      existsFn: (p) => p === packagedExe,
+      execFileFn: (_file, args, opts, cb) => {
+        capturedEnv = opts.env;
+        if (args[1] === "request-permissions") {
+          cb(
+            null,
+            JSON.stringify({
+              ok: true,
+              prompted: true,
+              method: "rpc",
+              accessibility_trusted: true,
+              screen_recording_trusted: false,
+              bundle_id: "com.looper.desktop",
+            }),
+            "",
+          );
+          return;
+        }
+        cb(null, JSON.stringify({ ok: true }), "");
+      },
+    });
+
+    const perm = await manager.requestPermissions();
+    expect(perm.ok).toBe(true);
+    expect(perm.prompted).toBe(true);
+    expect(perm.accessibilityTrusted).toBe(true);
+    expect(perm.screenRecordingTrusted).toBe(false);
+    expect(capturedEnv?.LOOPER_COMPUTER_USE_APP).toBe(
+      "/Custom/Looper.app/Contents/Resources/Looper Computer Use.app",
+    );
   });
 });

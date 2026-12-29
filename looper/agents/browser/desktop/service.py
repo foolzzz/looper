@@ -633,6 +633,8 @@ class DesktopService:
 
         if kind == "health":
             return self._handle_health(state)
+        if kind == "request_permissions":
+            return self._handle_request_permissions(state)
         if kind == "grant":
             return self._handle_grant(state, body)
         if kind == "revoke":
@@ -668,6 +670,17 @@ class DesktopService:
             "paused_for_takeover": state.paused_for_takeover,
             "lease": lease_rec.to_public_dict() if lease_rec is not None else None,
         }
+        return "ok", payload
+
+    def _handle_request_permissions(self, state: _SessionState) -> tuple[str, dict[str, Any]]:
+        self._touch(state)
+        req_fn = getattr(self.driver, "request_permissions", None)
+        if callable(req_fn):
+            payload = dict(req_fn())
+        else:
+            payload = {**dict(self.driver.health()), "ok": True, "prompted": False}
+        payload.setdefault("ok", True)
+        payload["session_id"] = state.session_id
         return "ok", payload
 
     def _handle_grant(self, state: _SessionState, body: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:

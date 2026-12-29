@@ -57,6 +57,13 @@ export interface DesktopDoctorBridge {
   doctor?: () => Promise<DesktopDoctorReportView>;
   installAgent?: () => Promise<{ ok: boolean; installed?: boolean; loaded?: boolean; error?: string }>;
   restart?: () => Promise<{ ok: boolean; restarted?: boolean; ready?: boolean; error?: string }>;
+  requestPermissions?: () => Promise<{
+    ok: boolean;
+    prompted?: boolean;
+    accessibilityTrusted?: boolean;
+    screenRecordingTrusted?: boolean;
+    error?: string;
+  }>;
   openSystemSettings?: (pane: DesktopSystemSettingsPane) => Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -214,6 +221,40 @@ export function DesktopDoctorChecklist({
     return () => window.removeEventListener("focus", onFocus);
   }, [runCheck]);
 
+  const handleRequestPermissions = async () => {
+    setActionError("");
+    setNotice("");
+    if (typeof bridge?.requestPermissions === "function") {
+      setActionBusyKey("request-permissions");
+      try {
+        const res = await bridge.requestPermissions();
+        if (!res.ok) {
+          setActionError(res.error || tx("请求 macOS 系统授权失败", "Failed to request macOS permissions"));
+        } else {
+          awaitingFocusRecheckRef.current = true;
+          setNotice(
+            tx(
+              "已向 macOS 注册 Looper Computer Use，请在系统设置中勾选开关，完成后切回窗口将自动复检。",
+              "Registered Looper Computer Use with macOS. Toggle it on in System Settings and return here to auto-recheck.",
+            ),
+          );
+          await runCheck();
+        }
+      } catch (err) {
+        setActionError(errorText(err));
+      } finally {
+        setActionBusyKey(null);
+      }
+      return;
+    }
+    const copied = await copyCommandText("looper desktop request-permissions");
+    setNotice(
+      copied
+        ? tx("已复制命令：looper desktop request-permissions", "Copied command: looper desktop request-permissions")
+        : tx("请在终端执行：looper desktop request-permissions", "Run in terminal: looper desktop request-permissions"),
+    );
+  };
+
   const handleOpenSettings = async (pane: DesktopSystemSettingsPane) => {
     setActionError("");
     setNotice("");
@@ -363,11 +404,25 @@ export function DesktopDoctorChecklist({
     if (check.id === "accessibility_permission" && !check.ok) {
       return (
         <div className="flex flex-wrap items-center gap-1.5">
-          {typeof bridge?.openSystemSettings === "function" && (
+          {typeof bridge?.requestPermissions === "function" && (
             <Button
               type="button"
               size="sm"
               variant="default"
+              className="h-6 gap-1 px-2 text-[11px]"
+              disabled={busy}
+              data-doctor-action="request-permissions-accessibility"
+              onClick={() => void handleRequestPermissions()}
+            >
+              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+              <span>{tx("请求系统授权", "Register in System Settings")}</span>
+            </Button>
+          )}
+          {typeof bridge?.openSystemSettings === "function" && (
+            <Button
+              type="button"
+              size="sm"
+              variant={typeof bridge?.requestPermissions === "function" ? "outline" : "default"}
               className="h-6 gap-1 px-2 text-[11px]"
               disabled={busy}
               data-doctor-action="open-accessibility"
@@ -396,11 +451,25 @@ export function DesktopDoctorChecklist({
     if (check.id === "screen_recording_permission" && !check.ok) {
       return (
         <div className="flex flex-wrap items-center gap-1.5">
-          {typeof bridge?.openSystemSettings === "function" && (
+          {typeof bridge?.requestPermissions === "function" && (
             <Button
               type="button"
               size="sm"
               variant="default"
+              className="h-6 gap-1 px-2 text-[11px]"
+              disabled={busy}
+              data-doctor-action="request-permissions-screen-recording"
+              onClick={() => void handleRequestPermissions()}
+            >
+              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+              <span>{tx("请求系统授权", "Register in System Settings")}</span>
+            </Button>
+          )}
+          {typeof bridge?.openSystemSettings === "function" && (
+            <Button
+              type="button"
+              size="sm"
+              variant={typeof bridge?.requestPermissions === "function" ? "outline" : "default"}
               className="h-6 gap-1 px-2 text-[11px]"
               disabled={busy}
               data-doctor-action="open-screen-recording"

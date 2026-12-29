@@ -12,9 +12,11 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -30,10 +32,13 @@ from .macos_driver import (
     HELPER_BINARY_NAME,
     HELPER_BUNDLE_ID,
     HELPER_EXECUTABLE_NAME,
+    HELPER_HASH_NAME,
     compile_macos_helper,
     desktop_app_bundle_path,
     desktop_app_executable_path,
     inspect_code_signature,
+    resolve_desktop_app_bundle,
+    resolve_desktop_app_executable,
 )
 
 DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
@@ -271,14 +276,32 @@ def _probe_socket_ipc(
     )
 
 
+def _bundle_from_program_args(program_args: Any) -> Path | None:
+    if not isinstance(program_args, list) or not program_args or not isinstance(program_args[0], str):
+        return None
+    exe = Path(program_args[0])
+    marker = f"{HELPER_APP_NAME}/Contents/MacOS/{HELPER_EXECUTABLE_NAME}"
+    if exe.name == HELPER_EXECUTABLE_NAME and marker in str(exe) and len(exe.parents) >= 3:
+        return exe.parents[2]
+    return None
+
+
 def _check_helper_signature(
     state_dir: Path,
     *,
     helper_bundle_path: Path | None,
+    plist_program_args: Any = None,
     expected_bundle_id: str,
     signature_inspector: Callable[[Path], dict[str, Any]],
 ) -> dict[str, Any]:
-    target = helper_bundle_path if helper_bundle_path is not None else desktop_app_bundle_path(state_dir)
+    if helper_bundle_path is not None:
+        target = helper_bundle_path
+    else:
+        from_plist = _bundle_from_program_args(plist_program_args)
+        if from_plist is not None:
+            target = from_plist
+        else:
+            target, _ = resolve_desktop_app_bundle(state_dir)
     info = signature_inspector(target)
     exists = bool(info.get("exists"))
     signed = bool(info.get("signed"))
@@ -425,6 +448,7 @@ def run_doctor(
     sig_check = _check_helper_signature(
         resolved_state,
         helper_bundle_path=resolved_bundle,
+        plist_program_args=plist_check.get("program_arguments"),
         expected_bundle_id=HELPER_BUNDLE_ID,
         signature_inspector=signature_inspector,
     )
@@ -478,6 +502,7 @@ def install_launch_agent(
     socket_path: str | Path | None = None,
     state_dir: str | Path | None = None,
     plist_path: str | Path | None = None,
+    app_bundle: str | Path | None = None,
     uid: int | None = None,
     load: bool = True,
     build_helper: bool | None = None,
@@ -511,14 +536,36 @@ def install_launch_agent(
             except OSError:
                 pass
 
-    should_build = (resolved_platform == "darwin" and sys.platform == "darwin") if build_helper is None else build_helper
+    resolved_bundle, is_bundled = resolve_desktop_app_bundle(resolved_state, bundled_app_path=app_bundle)
     built_executable: Path | None = None
     build_error: str | None = None
-    if should_build:
-        try:
-            built_executable = compile_macos_helper(resolved_state, bundle_id=label)
-        except Exception as exc:
-            build_error = str(exc)
+
+    if is_bundled:
+        # Clean up any legacy hidden <state_dir>/bin/Looper Computer Use.app when switching
+        # to the pre-built bundle inside Looper.app/Contents/Resources/.
+        stale_app = desktop_app_bundle_path(resolved_state)
+        if stale_app.resolve() != resolved_bundle.resolve() if stale_app.exists() else False:
+            try:
+                if stale_app.is_symlink():
+                    stale_app.unlink(missing_ok=True)
+                elif stale_app.is_dir():
+                    shutil.rmtree(stale_app, ignore_errors=True)
+            except OSError:
+                pass
+        stale_hash = bin_dir / HELPER_HASH_NAME
+        if stale_hash.exists() or stale_hash.is_symlink():
+            try:
+                stale_hash.unlink(missing_ok=True)
+            except OSError:
+                pass
+        built_executable = resolved_bundle / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    else:
+        should_build = (resolved_platform == "darwin" and sys.platform == "darwin") if build_helper is None else build_helper
+        if should_build:
+            try:
+                built_executable = compile_macos_helper(resolved_state, bundle_id=label)
+            except Exception as exc:
+                build_error = str(exc)
 
     xml = render_launchd_plist(
         label=label,
@@ -526,6 +573,7 @@ def install_launch_agent(
         socket_path=resolved_socket,
         state_dir=resolved_state,
         log_dir=resolved_logs,
+        app_bundle=resolved_bundle if is_bundled else "none",
     )
     _write_atomic_plist(resolved_plist, xml)
 
@@ -546,9 +594,10 @@ def install_launch_agent(
         "ok": error is None or (not load and build_error is None),
         "installed": True,
         "loaded": loaded,
+        "bundled": is_bundled,
         "label": label,
         "plist_path": str(resolved_plist),
-        "app_bundle": str(desktop_app_bundle_path(resolved_state)),
+        "app_bundle": str(resolved_bundle),
         "executable": str(built_executable or desktop_app_executable_path(resolved_state)),
         "socket": str(resolved_socket),
         "state_dir": str(resolved_state),
@@ -658,4 +707,113 @@ def restart_launch_agent(
         "ready": ready,
         "socket": str(resolved_socket),
         "error": None if ready else "LaunchAgent restarted but desktop socket did not become ready in time",
+    }
+
+
+def request_desktop_permissions(
+    *,
+    socket_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    app_bundle: str | Path | None = None,
+    platform: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+    client_factory: ClientFactory | None = None,
+) -> dict[str, Any]:
+    """Trigger macOS TCC registration / prompts for Accessibility & Screen Recording.
+
+    Prefers sending ``request_permissions`` over the running ``Looper Computer Use.app``
+    Unix socket so the active LaunchAgent process registers itself directly; falls back to
+    invoking the resolved ``Looper Computer Use`` executable with ``--request-permissions``.
+    """
+    from .cli_commands import default_socket_path, default_state_dir
+
+    resolved_platform = sys.platform if platform is None else platform
+    if resolved_platform != "darwin":
+        return {
+            "ok": False,
+            "prompted": False,
+            "platform": resolved_platform,
+            "error": f"macOS TCC permission registration requires darwin (current: {resolved_platform})",
+        }
+
+    resolved_state = Path(state_dir).expanduser() if state_dir else default_state_dir()
+    resolved_socket = Path(socket_path).expanduser() if socket_path else (
+        (resolved_state / "desktop.sock") if state_dir else default_socket_path()
+    )
+    factory = client_factory or (
+        lambda p: DesktopClient(p, timeouts={"session.open": 1.5, "request_permissions": 5.0, "stop": 1.5})
+    )
+
+    client = factory(resolved_socket)
+    opened = client.open_session()
+    if opened.code == "ok":
+        try:
+            resp = client.request("request_permissions")
+            if resp.code == "ok":
+                body = dict(resp.body)
+                return {
+                    "ok": True,
+                    "prompted": bool(body.get("prompted", True)),
+                    "method": "rpc",
+                    "platform": "darwin",
+                    "accessibility_trusted": bool(body.get("accessibility_trusted", False)),
+                    "screen_recording_trusted": bool(body.get("screen_recording_trusted", False)),
+                    "bundle_id": str(body.get("bundle_id") or HELPER_BUNDLE_ID),
+                    "status": str(body.get("status") or "permissions_missing"),
+                }
+        finally:
+            client.request("stop")
+
+    executable, is_bundled = resolve_desktop_app_executable(resolved_state, bundled_app_path=app_bundle)
+    if not executable.is_file() and not is_bundled and sys.platform == "darwin":
+        try:
+            executable = compile_macos_helper(resolved_state)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "prompted": False,
+                "method": "binary",
+                "platform": "darwin",
+                "error": str(exc),
+            }
+
+    if not executable.is_file():
+        return {
+            "ok": False,
+            "prompted": False,
+            "method": "binary",
+            "platform": "darwin",
+            "executable": str(executable),
+            "error": f"{HELPER_APP_NAME} executable not found ({executable}); run `looper desktop install-agent` first.",
+        }
+
+    rc, stdout, stderr = run_cmd([str(executable), "--request-permissions"], 10.0)
+    if rc != 0:
+        return {
+            "ok": False,
+            "prompted": False,
+            "method": "binary",
+            "platform": "darwin",
+            "executable": str(executable),
+            "error": (stderr or stdout or f"helper exited with code {rc}").strip()[:300],
+        }
+    try:
+        parsed = json.loads(stdout.strip()) if stdout.strip() else {}
+    except ValueError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    ax_trusted = bool(parsed.get("accessibility_trusted", False))
+    screen_trusted = bool(parsed.get("screen_recording_trusted", False))
+    return {
+        "ok": True,
+        "prompted": bool(parsed.get("prompted", True)),
+        "method": "binary",
+        "bundled": is_bundled,
+        "platform": "darwin",
+        "executable": str(executable),
+        "accessibility_trusted": ax_trusted,
+        "screen_recording_trusted": screen_trusted,
+        "bundle_id": str(parsed.get("bundle_id") or HELPER_BUNDLE_ID),
+        "status": "ok" if (ax_trusted and screen_trusted) else "permissions_missing",
     }

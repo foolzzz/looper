@@ -2,6 +2,7 @@ import type { IpcMain } from "electron";
 import {
   type DesktopAgentActionResult,
   type DesktopDoctorReport,
+  type DesktopPermissionRequestResult,
   type DesktopServiceManager,
   resolveSystemSettingsUrl,
 } from "../core/desktop-service-manager";
@@ -9,7 +10,8 @@ import {
 export interface RegisterDesktopDoctorIpcDeps {
   ipcMain: Pick<IpcMain, "handle">;
   getActiveServer: () => { kind: string };
-  desktopServiceManager: Pick<DesktopServiceManager, "doctor" | "installAgent" | "restart">;
+  desktopServiceManager: Pick<DesktopServiceManager, "doctor" | "installAgent" | "restart"> &
+    Partial<Pick<DesktopServiceManager, "requestPermissions">>;
   openExternal: (url: string) => Promise<void>;
   onServiceRunningChange?: (running: boolean) => void;
 }
@@ -52,6 +54,19 @@ export function registerDesktopDoctorIpc(deps: RegisterDesktopDoctorIpcDeps): vo
     }
     return res;
   });
+
+  ipcMain.handle(
+    "looper-desktop:desktop-service-request-permissions",
+    async (): Promise<DesktopPermissionRequestResult> => {
+      if (getActiveServer().kind !== "local") {
+        return { ok: false, error: LOCAL_ONLY_ERROR };
+      }
+      if (typeof desktopServiceManager.requestPermissions !== "function") {
+        return { ok: false, error: "request_permissions_unavailable" };
+      }
+      return desktopServiceManager.requestPermissions();
+    },
+  );
 
   ipcMain.handle(
     "looper-desktop:desktop-service-open-system-settings",
