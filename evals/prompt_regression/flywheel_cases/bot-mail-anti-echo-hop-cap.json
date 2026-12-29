@@ -1,0 +1,21 @@
+{
+  "case_id": "bot-mail-anti-echo-hop-cap",
+  "title": "Bot Mail suppresses polite ack echoes, trips hop_count circuit breaker, and rejects self-mail",
+  "source_kind": "routing_circuit_break",
+  "source_ref": "incident-synthetic-bot-mail-antiloop-001",
+  "prompt_excerpt": "Incident: incident-synthetic-bot-mail-antiloop-001\nGoal: Prevent infinite bot-to-bot ping-pong loops by suppressing wakeups on pure polite acknowledgements (polite_ack_echo), tripping circuit_broken once hop_count reaches max_hops (hop_limit_reached), and hard-rejecting self-mail with self_mail_forbidden.",
+  "expected_patterns": [
+    "polite_ack_echo",
+    "circuit_broken",
+    "hop_limit_reached",
+    "self_mail_forbidden"
+  ],
+  "forbidden_patterns": [
+    "polite ack triggers wake",
+    "unbounded hop count"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "bot_mail_anti_echo_hop_cap",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "redaction_sha256": "d7990fcda6d6b0c4cfbd4635a4e24660e980067947fa2a57116bd3771969bb99"
+}

@@ -1,0 +1,5 @@
+### Added
+
+- **Zero-LLM Eval CI Gate & Cross-Bot Collaboration Observability (`v2.19.0` Track D)**:
+  - Added 5 public-safe, SHA256-signed deterministic regression cases under `evals/prompt_regression/flywheel_cases/bot-*.json` with executable backend contract verifiers in `evals/prompt_regression/flywheel_contract_runner.py` guarding `question` async wake/reply, `handoff` ownership transfer & capability intersection, `status` never-wakes, anti-echo/hop-cap/self-send guards, and Multi-Bot Group Room bounded `@Bot` fanout (`max_wakes_per_message = 2`) & polite-close suppression.
+  - Added zero-LLM cross-Bot collaboration telemetry (`bot_collab`) to `looper/db/collaboration_metrics.py`, `looper/agents/intelligence_loop_metrics.py`, and `POST /api/v1/metrics/intelligence_loop`, reporting mail volume by kind, median question-to-reply latency (`null` when empty), handoff completion rate with `low_sample` guard, anti-echo & circuit-break totals, group room wake dispatch/suppression breakdowns, and outbox dead-letter counts with graceful zero-value fallback when tables are empty or absent.

@@ -44,6 +44,19 @@ _REQUIRED_SIGNED_N4_CASES = frozenset(
     }
 )
 
+# Cases added in v2.19.0 Track D for cross-Bot async collaboration that must carry a verified SHA256 digest.
+_REQUIRED_SIGNED_V219_CASES = frozenset(
+    {
+        "bot-mail-question-async-wake-reply",
+        "bot-mail-handoff-ownership-transfer",
+        "bot-mail-status-never-wakes",
+        "bot-mail-anti-echo-hop-cap",
+        "bot-room-bounded-fanout-anti-echo",
+    }
+)
+
+_REQUIRED_SIGNED_CASES = _REQUIRED_SIGNED_N4_CASES | _REQUIRED_SIGNED_V219_CASES
+
 
 def _validate_case_against_schema(payload: dict[str, Any], schema: dict[str, Any]) -> list[str]:
     errors: list[str] = []
@@ -101,7 +114,7 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
         seen_ids.add(payload["case_id"])
 
         sha = payload.get("redaction_sha256")
-        if payload["case_id"] in _REQUIRED_SIGNED_N4_CASES:
+        if payload["case_id"] in _REQUIRED_SIGNED_CASES:
             assert isinstance(sha, str) and _SHA256_RE.match(sha), (
                 f"{path.name} must include a valid redaction_sha256 digest"
             )
@@ -126,8 +139,8 @@ def test_exported_flywheel_cases_pass_schema_privacy_and_contract_gate() -> None
                     f"{path.name} forbidden pattern {pat!r} matched contract {target!r}"
                 )
 
-    missing_n4 = _REQUIRED_SIGNED_N4_CASES - seen_ids
-    assert not missing_n4, f"missing required N4 flywheel regression cases: {sorted(missing_n4)}"
+    missing_signed = _REQUIRED_SIGNED_CASES - seen_ids
+    assert not missing_signed, f"missing required signed flywheel regression cases: {sorted(missing_signed)}"
 
 
 def test_flywheel_readme_table_matches_exported_cases() -> None:

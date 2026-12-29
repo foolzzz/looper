@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..db import collaboration_metrics as db_collab_metrics
 from ..db import intelligence_loop as db_il
 from . import eval_flywheel, metrics
 from .bot_memory import PROMPT_MAX_CHARS
@@ -589,6 +590,7 @@ async def compute_intelligence_loop(
         routing_health,
         export_counts,
         candidates,
+        bot_collab,
     ) = await asyncio.gather(
         metrics.compute(clean_days, metrics.Filters(project=project_id), now=end, pool=pool),
         db_il.completed_task_cost_rows(start, end, project_id=project_id, pool=pool),
@@ -597,6 +599,7 @@ async def compute_intelligence_loop(
         db_il.routing_health_summary(start, end, project_id=project_id, pool=pool),
         db_il.eval_flywheel_export_counts(pool=pool),
         db_il.list_failure_rework_candidates(start, end, project_id=project_id, limit=20, pool=pool),
+        db_collab_metrics.bot_collab_overview(days=clean_days, bot_id=bot_id, now=end, pool=pool),
     )
 
     steps_view = outcome_view.get("steps") if isinstance(outcome_view.get("steps"), Mapping) else {}
@@ -649,4 +652,5 @@ async def compute_intelligence_loop(
             "pending_circuit_break_leads": routing_health["pending_circuit_break_leads"],
             "candidates": candidates,
         },
+        "bot_collab": bot_collab,
     }

@@ -1,0 +1,20 @@
+{
+  "case_id": "bot-mail-status-never-wakes",
+  "title": "Bot Mail rejects status updates so progress never wakes peer bots",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-bot-mail-status-001",
+  "prompt_excerpt": "Incident: incident-synthetic-bot-mail-status-001\nGoal: Enforce the status never-wakes invariant: reject kind=status in Bot Mail send with 400 INVALID (status_never_mailed_use_work_item) producing zero outbox rows, and direct progress updates to shared Work Item comments readable via looper_bot_work_item_read.",
+  "expected_patterns": [
+    "never wake peer bots",
+    "status_never_mailed_use_work_item",
+    "Work Item comments"
+  ],
+  "forbidden_patterns": [
+    "status mail wakes recipient",
+    "outbox row created for status"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "bot_mail_status_never_wakes",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "redaction_sha256": "fc81c0e58de55e175039a3e474b0e94b498c30f4e1ac6e989b1aea8dbb7bdedd"
+}

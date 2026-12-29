@@ -45,6 +45,7 @@ INTELLIGENCE_LOOP_RES = _object(
         "bot_memory": _OBJ,
         "smart_routing_health": _OBJ,
         "eval_flywheel": _OBJ,
+        "bot_collab": _OBJ,
     },
     ["days", "filters", "window", "task_quality", "bot_memory", "smart_routing_health", "eval_flywheel"],
     closed=True,
@@ -102,7 +103,7 @@ OPERATIONS = (
         "Read unified intelligence-loop observability metrics for a window. Zero LLM cost; aggregates task first-pass rate, "
         "attempts per accepted step, cost per completed task, 4-cause unpriced_runs summary, 4-tier Bot memory hit rate, "
         "6 deterministic guardrail counts and operator false-positive override rate, 3am Tidy-up undo rate, smart routing health, "
-        "and eval flywheel leads. Operator only.",
+        "eval flywheel leads, and cross-Bot collaboration telemetry (bot_collab). Operator only.",
         _object(
             {
                 "days": {"type": "integer", "minimum": 1, "maximum": 90, "default": 7},
