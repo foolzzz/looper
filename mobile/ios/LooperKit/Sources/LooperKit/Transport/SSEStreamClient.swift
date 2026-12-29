@@ -21,6 +21,36 @@ public struct SSEEvent: Sendable, Equatable {
         }
         return try decoder.decode(type, from: raw)
     }
+
+    /// Parses a `bot_mail.updated` SSE frame (matching either `event: bot_mail.updated`
+    /// or a JSON envelope with `"type": "bot_mail.updated"`).
+    public func decodeBotMailUpdatedEvent(decoder: JSONDecoder = JSONDecoder()) -> BotMailUpdatedEvent? {
+        if event == "bot_mail.updated" {
+            return (try? decodeJSON(BotMailUpdatedEvent.self, decoder: decoder)) ?? BotMailUpdatedEvent()
+        }
+        guard event.isEmpty || event == "message" else { return nil }
+        struct TypeProbe: Decodable { let type: String? }
+        guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
+              probe.type == "bot_mail.updated" else {
+            return nil
+        }
+        return (try? decodeJSON(BotMailUpdatedEvent.self, decoder: decoder)) ?? BotMailUpdatedEvent()
+    }
+
+    /// Parses a `bot_room.message` SSE frame (matching either `event: bot_room.message`
+    /// or a JSON envelope with `"type": "bot_room.message"`).
+    public func decodeBotRoomMessageEvent(decoder: JSONDecoder = JSONDecoder()) -> BotRoomMessageEvent? {
+        if event == "bot_room.message" {
+            return (try? decodeJSON(BotRoomMessageEvent.self, decoder: decoder)) ?? BotRoomMessageEvent()
+        }
+        guard event.isEmpty || event == "message" else { return nil }
+        struct TypeProbe: Decodable { let type: String? }
+        guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
+              probe.type == "bot_room.message" else {
+            return nil
+        }
+        return (try? decodeJSON(BotRoomMessageEvent.self, decoder: decoder)) ?? BotRoomMessageEvent()
+    }
 }
 
 /// High-level output emitted by `SSEStreamClient`.

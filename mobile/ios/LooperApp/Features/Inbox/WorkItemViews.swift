@@ -607,6 +607,8 @@ struct WorkItemDetailSheet: View {
     @State private var errorMessage: String?
     @State private var isLinksExpanded: Bool = false
     @State private var isEventsExpanded: Bool = false
+    @State private var selectedBotMailThreadId: String?
+    @State private var selectedBotGroupRoomId: String?
 
     private var isReadOnly: Bool {
         store.activeServer?.scope.allowsWrites == false
@@ -683,19 +685,46 @@ struct WorkItemDetailSheet: View {
                         DisclosureGroup(isExpanded: $isLinksExpanded) {
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(links) { link in
-                                    HStack(spacing: 8) {
-                                        StatusPill(link.targetKind, color: LooperTheme.info)
-                                        Text(link.targetRef)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.primary)
-                                            .textSelection(.enabled)
-                                            .lineLimit(2)
-                                        Spacer()
-                                        Text(link.relation)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                    if link.targetKind == "bot_mail_thread" || link.targetKind == "bot_group_room" {
+                                        Button {
+                                            if link.targetKind == "bot_mail_thread" {
+                                                selectedBotMailThreadId = link.targetRef
+                                            } else {
+                                                selectedBotGroupRoomId = link.targetRef
+                                            }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                StatusPill(link.targetKind, color: LooperTheme.accent)
+                                                Text(link.targetRef)
+                                                    .font(.caption.monospaced())
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                Spacer()
+                                                Text(link.relation)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .padding(.vertical, 2)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        HStack(spacing: 8) {
+                                            StatusPill(link.targetKind, color: LooperTheme.info)
+                                            Text(link.targetRef)
+                                                .font(.caption.monospaced())
+                                                .foregroundStyle(.primary)
+                                                .textSelection(.enabled)
+                                                .lineLimit(2)
+                                            Spacer()
+                                            Text(link.relation)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.vertical, 2)
                                     }
-                                    .padding(.vertical, 2)
                                 }
                             }
                             .padding(.top, 6)
@@ -803,6 +832,22 @@ struct WorkItemDetailSheet: View {
             .onChange(of: store.workItems) { _, updatedList in
                 if let latest = updatedList.first(where: { $0.itemId == item.itemId }) {
                     item = latest
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { selectedBotMailThreadId != nil },
+                set: { if !$0 { selectedBotMailThreadId = nil } }
+            )) {
+                if let threadId = selectedBotMailThreadId {
+                    BotMailThreadDetailSheet(threadId: threadId, store: store)
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { selectedBotGroupRoomId != nil },
+                set: { if !$0 { selectedBotGroupRoomId = nil } }
+            )) {
+                if let roomId = selectedBotGroupRoomId {
+                    BotGroupRoomDetailSheet(roomId: roomId, store: store)
                 }
             }
         }

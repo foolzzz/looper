@@ -626,6 +626,13 @@ struct WorkbenchView: View {
 
                 AutomationsAndGatesSection(store: store)
 
+                BotCollabSummarySection(
+                    store: store,
+                    onOpenWorkItem: { item in
+                        selectedWorkItem = item
+                    }
+                )
+
                 if !filteredTasks.isEmpty {
                     switch store.workbenchGroupingMode {
                     case .status:

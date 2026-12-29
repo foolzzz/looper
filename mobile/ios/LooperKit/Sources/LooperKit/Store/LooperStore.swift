@@ -217,6 +217,12 @@ public final class LooperStore {
     public private(set) var automationsSupported: Bool = true
     public private(set) var contractGateDecisions: [ContractGateSummary] = []
     public private(set) var contractGatesSupported: Bool = true
+    public private(set) var botMailThreads: [BotMailThread] = []
+    public private(set) var botMailSupported: Bool = true
+    public private(set) var isLoadingBotMail: Bool = false
+    public private(set) var botGroupRooms: [BotGroupRoom] = []
+    public private(set) var botRoomsSupported: Bool = true
+    public private(set) var isLoadingBotRooms: Bool = false
     public private(set) var sseResyncRevision: Int = 0
     public private(set) var taskChangedRevision: Int = 0
 
@@ -237,6 +243,8 @@ public final class LooperStore {
     private var workItemsRefreshTask: Task<Void, Never>?
     private var automationsRefreshTask: Task<Void, Never>?
     private var contractGatesRefreshTask: Task<Void, Never>?
+    private var botMailRefreshTask: Task<Void, Never>?
+    private var botRoomsRefreshTask: Task<Void, Never>?
     private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
@@ -1256,12 +1264,22 @@ public final class LooperStore {
                             self.automationsRefreshTask = nil
                             self.contractGatesRefreshTask?.cancel()
                             self.contractGatesRefreshTask = nil
+                            self.botMailRefreshTask?.cancel()
+                            self.botMailRefreshTask = nil
+                            self.botRoomsRefreshTask?.cancel()
+                            self.botRoomsRefreshTask = nil
                             await self.refreshBootstrap()
                             if self.fleetPulseSupported {
                                 await self.refreshFleetPulse()
                             }
                             if self.workItemsSupported {
                                 await self.refreshWorkItems()
+                            }
+                            if self.botMailSupported {
+                                await self.refreshBotMailThreads()
+                            }
+                            if self.botRoomsSupported {
+                                await self.refreshBotGroupRooms()
                             }
                         case .event(let event):
                             didReceiveEvent = true
@@ -1342,6 +1360,10 @@ public final class LooperStore {
         automationsRefreshTask = nil
         contractGatesRefreshTask?.cancel()
         contractGatesRefreshTask = nil
+        botMailRefreshTask?.cancel()
+        botMailRefreshTask = nil
+        botRoomsRefreshTask?.cancel()
+        botRoomsRefreshTask = nil
     }
 
     private func scheduleWorkItemsRefresh(for serverId: UUID) {
@@ -1375,6 +1397,40 @@ public final class LooperStore {
             }
             guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
             await self.refreshAutomations()
+        }
+    }
+
+    private func scheduleBotMailRefresh(for serverId: UUID) {
+        guard botMailSupported else { return }
+        botMailRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        botMailRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshBotMailThreads()
+        }
+    }
+
+    private func scheduleBotRoomsRefresh(for serverId: UUID) {
+        guard botRoomsSupported else { return }
+        botRoomsRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        botRoomsRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshBotGroupRooms()
         }
     }
 
@@ -1484,6 +1540,19 @@ public final class LooperStore {
                 if workItemsSupported {
                     scheduleWorkItemsRefresh(for: resolvedServerId)
                 }
+            }
+        case .botMailUpdated:
+            if let resolvedServerId {
+                botMailSupported = true
+                scheduleBotMailRefresh(for: resolvedServerId)
+                if workItemsSupported {
+                    scheduleWorkItemsRefresh(for: resolvedServerId)
+                }
+            }
+        case .botRoomMessage:
+            if let resolvedServerId {
+                botRoomsSupported = true
+                scheduleBotRoomsRefresh(for: resolvedServerId)
             }
         case .unknown:
             break
@@ -3073,6 +3142,8 @@ public final class LooperStore {
         await refreshWorkItems()
         await refreshAutomations()
         await refreshContractGateDecisions()
+        await refreshBotMailThreads()
+        await refreshBotGroupRooms()
     }
 
     /// Loads and caches collaboration request details for a delegation receipt capsule.
@@ -3627,6 +3698,214 @@ public final class LooperStore {
         }
     }
 
+    // MARK: - v2.19 Async Bot Mail & Multi-Bot Group Rooms
+
+    public var circuitBrokenBotMailThreads: [BotMailThread] {
+        guard botMailSupported else { return [] }
+        return botMailThreads.filter { $0.parsedStatus == .circuitBroken }
+    }
+
+    public func refreshBotMailThreads(
+        botId: String? = nil,
+        status: String? = nil,
+        workItemId: String? = nil,
+        limit: Int = 50
+    ) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        isLoadingBotMail = true
+        defer {
+            if activeServerId == serverId {
+                isLoadingBotMail = false
+            }
+        }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.listBotMailThreads(
+                botId: botId,
+                status: status,
+                workItemId: workItemId,
+                limit: limit,
+                cursor: nil
+            )
+            guard activeServerId == serverId else { return }
+            botMailSupported = result.supported
+            botMailThreads = result.supported ? result.threads : []
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId {
+                    botMailSupported = false
+                    botMailThreads = []
+                }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+            }
+        } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
+            if activeServerId == serverId {
+                botMailSupported = false
+                botMailThreads = []
+            }
+        } catch {
+            // Non-fatal: preserve cached botMailThreads without disrupting Workbench.
+        }
+    }
+
+    public func getBotMailThreadDetail(threadId: String) async throws -> BotMailThreadGetResult {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let result = try await client.getBotMailThread(threadId: threadId)
+        if activeServerId == serverId, let refreshed = result.thread {
+            upsertLocalBotMailThread(refreshed)
+        }
+        return result
+    }
+
+    @discardableResult
+    public func closeBotMailThread(
+        _ thread: BotMailThread,
+        reason: String? = nil
+    ) async -> Result<BotMailThreadCloseResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.closeBotMailThread(threadId: thread.threadId, reason: reason)
+            if activeServerId == serverId, let updated = result.thread {
+                upsertLocalBotMailThread(updated)
+            }
+            return .success(result)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId {
+                handleAPIError(apiError)
+            }
+            return .failure(apiError)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    public func refreshBotGroupRooms(
+        status: String? = nil,
+        botId: String? = nil,
+        workItemId: String? = nil,
+        limit: Int = 50
+    ) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        isLoadingBotRooms = true
+        defer {
+            if activeServerId == serverId {
+                isLoadingBotRooms = false
+            }
+        }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.listBotRooms(
+                status: status,
+                botId: botId,
+                workItemId: workItemId,
+                limit: limit
+            )
+            guard activeServerId == serverId else { return }
+            botRoomsSupported = result.supported
+            botGroupRooms = result.supported ? result.rooms : []
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId {
+                    botRoomsSupported = false
+                    botGroupRooms = []
+                }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+            }
+        } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
+            if activeServerId == serverId {
+                botRoomsSupported = false
+                botGroupRooms = []
+            }
+        } catch {
+            // Non-fatal: preserve cached botGroupRooms without disrupting Workbench.
+        }
+    }
+
+    public func getBotGroupRoomDetail(roomId: String, limit: Int = 50) async throws -> BotGroupRoomGetResult {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let result = try await client.getBotRoom(roomId: roomId, limit: limit)
+        if activeServerId == serverId, let refreshed = result.room {
+            upsertLocalBotGroupRoom(refreshed)
+        }
+        return result
+    }
+
+    @discardableResult
+    public func postBotGroupRoomMessage(
+        roomId: String,
+        body: String,
+        replyToMessageId: String? = nil,
+        idempotencyKey: String? = nil
+    ) async -> Result<BotGroupRoomPostResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.postBotRoomMessage(
+                roomId: roomId,
+                body: body,
+                replyToMessageId: replyToMessageId,
+                idempotencyKey: idempotencyKey
+            )
+            return .success(result)
+        } catch let apiError as LooperAPIError {
+            if activeServerId == serverId {
+                handleAPIError(apiError)
+            }
+            return .failure(apiError)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    private func upsertLocalBotMailThread(_ updated: BotMailThread) {
+        if let idx = botMailThreads.firstIndex(where: { $0.threadId == updated.threadId }) {
+            botMailThreads[idx] = updated
+        } else {
+            botMailThreads.insert(updated, at: 0)
+        }
+    }
+
+    private func upsertLocalBotGroupRoom(_ updated: BotGroupRoom) {
+        if let idx = botGroupRooms.firstIndex(where: { $0.roomId == updated.roomId }) {
+            botGroupRooms[idx] = updated
+        } else {
+            botGroupRooms.insert(updated, at: 0)
+        }
+    }
+
     public func approveDesktopApproval(
         _ item: DesktopApprovalItem,
         scope: DesktopApprovalScope = .once
@@ -3956,6 +4235,12 @@ public final class LooperStore {
         automationsSupported = true
         contractGateDecisions = []
         contractGatesSupported = true
+        botMailThreads = []
+        botMailSupported = true
+        isLoadingBotMail = false
+        botGroupRooms = []
+        botRoomsSupported = true
+        isLoadingBotRooms = false
         messages = []
         lastEventId = nil
         lastErrorMessage = nil

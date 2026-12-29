@@ -380,6 +380,29 @@ public protocol LooperClientProtocol: Sendable {
         limit: Int?
     ) async throws -> ContractGateDecisionsListResult
 
+    func listBotMailThreads(
+        botId: String?,
+        status: String?,
+        workItemId: String?,
+        limit: Int?,
+        cursor: String?
+    ) async throws -> BotMailThreadsListResult
+    func getBotMailThread(threadId: String) async throws -> BotMailThreadGetResult
+    func closeBotMailThread(threadId: String, reason: String?) async throws -> BotMailThreadCloseResult
+    func listBotRooms(
+        status: String?,
+        botId: String?,
+        workItemId: String?,
+        limit: Int?
+    ) async throws -> BotGroupRoomsListResult
+    func getBotRoom(roomId: String, limit: Int?) async throws -> BotGroupRoomGetResult
+    func postBotRoomMessage(
+        roomId: String,
+        body: String,
+        replyToMessageId: String?,
+        idempotencyKey: String?
+    ) async throws -> BotGroupRoomPostResult
+
     func fetchIntelligenceLoop(days: Int) async -> OptionalCapabilityResult<IntelligenceLoopSnapshot>
     func fetchDesktopDoctor() async -> OptionalCapabilityResult<DesktopDoctorSnapshot>
     func fetchEmbeddedBrowserTabs(taskId: String?) async -> OptionalCapabilityResult<[EmbeddedBrowserTabSummary]>
@@ -797,6 +820,52 @@ public extension LooperClientProtocol {
         tabId: String? = nil
     ) async -> OptionalCapabilityResult<BrowserVerificationSummary?> {
         .unsupported
+    }
+
+    func listBotMailThreads(
+        botId: String? = nil,
+        status: String? = nil,
+        workItemId: String? = nil,
+        limit: Int? = nil,
+        cursor: String? = nil
+    ) async throws -> BotMailThreadsListResult {
+        BotMailThreadsListResult.unsupported()
+    }
+
+    func getBotMailThread(threadId: String) async throws -> BotMailThreadGetResult {
+        BotMailThreadGetResult.unsupported()
+    }
+
+    func closeBotMailThread(
+        threadId: String,
+        reason: String? = nil
+    ) async throws -> BotMailThreadCloseResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
+    }
+
+    func listBotRooms(
+        status: String? = nil,
+        botId: String? = nil,
+        workItemId: String? = nil,
+        limit: Int? = nil
+    ) async throws -> BotGroupRoomsListResult {
+        BotGroupRoomsListResult.unsupported()
+    }
+
+    func getBotRoom(
+        roomId: String,
+        limit: Int? = nil
+    ) async throws -> BotGroupRoomGetResult {
+        BotGroupRoomGetResult.unsupported()
+    }
+
+    func postBotRoomMessage(
+        roomId: String,
+        body: String,
+        replyToMessageId: String? = nil,
+        idempotencyKey: String? = nil
+    ) async throws -> BotGroupRoomPostResult {
+        throw LooperAPIError.apiError(code: "unsupported", message: "Not implemented", statusCode: 501)
     }
 
     func listContractGateDecisions(
@@ -2248,6 +2317,169 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
             return ContractGateDecisionsListResult.unsupported()
         }
+    }
+
+    // MARK: - v2.19 Async Bot Mail & Multi-Bot Group Rooms
+
+    public func listBotMailThreads(
+        botId: String? = nil,
+        status: String? = nil,
+        workItemId: String? = nil,
+        limit: Int? = nil,
+        cursor: String? = nil
+    ) async throws -> BotMailThreadsListResult {
+        struct Payload: Encodable {
+            let bot_id: String?
+            let status: String?
+            let work_item_id: String?
+            let limit: Int?
+            let cursor: String?
+        }
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedWorkItem = workItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedCursor = cursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 100) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_mail/threads/list",
+            body: Payload(
+                bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil,
+                status: (cleanedStatus?.isEmpty == false) ? cleanedStatus : nil,
+                work_item_id: (cleanedWorkItem?.isEmpty == false) ? cleanedWorkItem : nil,
+                limit: clampedLimit,
+                cursor: (cleanedCursor?.isEmpty == false) ? cleanedCursor : nil
+            )
+        )
+        do {
+            return try await execute(request, expecting: BotMailThreadsListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return BotMailThreadsListResult.unsupported()
+        }
+    }
+
+    public func getBotMailThread(threadId: String) async throws -> BotMailThreadGetResult {
+        struct Payload: Encodable {
+            let thread_id: String
+        }
+        let cleanedId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_mail/threads/get",
+            body: Payload(thread_id: cleanedId)
+        )
+        do {
+            return try await execute(request, expecting: BotMailThreadGetResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return BotMailThreadGetResult.unsupported()
+        }
+    }
+
+    public func closeBotMailThread(
+        threadId: String,
+        reason: String? = nil
+    ) async throws -> BotMailThreadCloseResult {
+        struct Payload: Encodable {
+            let thread_id: String
+            let reason: String?
+        }
+        let cleanedId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_mail/threads/close",
+            body: Payload(
+                thread_id: cleanedId,
+                reason: (cleanedReason?.isEmpty == false) ? cleanedReason : nil
+            )
+        )
+        return try await execute(request, expecting: BotMailThreadCloseResult.self)
+    }
+
+    public func listBotRooms(
+        status: String? = nil,
+        botId: String? = nil,
+        workItemId: String? = nil,
+        limit: Int? = nil
+    ) async throws -> BotGroupRoomsListResult {
+        struct Payload: Encodable {
+            let status: String?
+            let bot_id: String?
+            let work_item_id: String?
+            let limit: Int?
+        }
+        let cleanedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedBot = botId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedWorkItem = workItemId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 100) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_rooms/list",
+            body: Payload(
+                status: (cleanedStatus?.isEmpty == false) ? cleanedStatus : nil,
+                bot_id: (cleanedBot?.isEmpty == false) ? cleanedBot : nil,
+                work_item_id: (cleanedWorkItem?.isEmpty == false) ? cleanedWorkItem : nil,
+                limit: clampedLimit
+            )
+        )
+        do {
+            return try await execute(request, expecting: BotGroupRoomsListResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return BotGroupRoomsListResult.unsupported()
+        }
+    }
+
+    public func getBotRoom(
+        roomId: String,
+        limit: Int? = nil
+    ) async throws -> BotGroupRoomGetResult {
+        struct Payload: Encodable {
+            let room_id: String
+            let limit: Int?
+        }
+        let cleanedId = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = limit.map { min(max($0, 1), 100) }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_rooms/get",
+            body: Payload(
+                room_id: cleanedId,
+                limit: clampedLimit
+            )
+        )
+        do {
+            return try await execute(request, expecting: BotGroupRoomGetResult.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrForbiddenError(apiError) {
+            return BotGroupRoomGetResult.unsupported()
+        }
+    }
+
+    public func postBotRoomMessage(
+        roomId: String,
+        body: String,
+        replyToMessageId: String? = nil,
+        idempotencyKey: String? = nil
+    ) async throws -> BotGroupRoomPostResult {
+        struct Payload: Encodable {
+            let room_id: String
+            let body: String
+            let reply_to_message_id: String?
+            let idempotency_key: String?
+        }
+        let cleanedId = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedReply = replyToMessageId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedIdem = idempotencyKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/bot_rooms/post",
+            body: Payload(
+                room_id: cleanedId,
+                body: body,
+                reply_to_message_id: (cleanedReply?.isEmpty == false) ? cleanedReply : nil,
+                idempotency_key: (cleanedIdem?.isEmpty == false) ? cleanedIdem : nil
+            )
+        )
+        return try await execute(request, expecting: BotGroupRoomPostResult.self)
     }
 
     public func sendOperatorChat(
