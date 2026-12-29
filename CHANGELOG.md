@@ -18,6 +18,23 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.18.1] - 2026-12-28
+
+### Fixed
+
+- **Credential Broker automatic lease renewal and 1h default TTL**: added bounded background lease renewal while owning live workers remain active, raised the default broker lease TTL from 900s to 3600s, and wired immediate renewal cancellation on worker stop/revocation or startup failure to eliminate mid-run `rejected_expired` proxy rejections.
+- **Digital Employee heartbeat overdue warning noise**: excluded inactive task-sourced ledger items (`failed`, `stopped`, `init`, `draft`, `completed`, `cancelled`) from active SLA patrol and suppressed redundant escalations when the overdue set shrinks without new breaches.
+
+- **iOS TestFlight workflow runner queue cancellations**: Switched `.github/workflows/ios-testflight.yml` from `macos-26` (arm64) to `macos-26-intel` (x64, Xcode 26 / iOS 26 SDK) to avoid 15-minute GitHub Hosted arm64 capacity queue cancellations while keeping signing isolated on GitHub Hosted runners.
+
+- **Room peer collaboration & convergence**: exposed `resolved` in the `looper_room_post` tool schema, prevented multi-round `info`/`announce` follow-ups (including `@mention` replies without `reply_to`), `resolved=true` posts, and pure closing/acknowledgement sign-offs from waking idle peers, added a round-4 convergence nudge before the ping-pong circuit breaker trips, and tightened room prompt guidance against polite closing-reply loops.
+- **Collaboration metrics `peer_resolution_rate` denominator**: restricted `peer_thread_count` to interactive peer threads (threads containing a `question`/`escalation` or >= 2 distinct peer senders) and tracked single-peer one-way `announce`/`info` broadcasts separately as `peer_broadcast_count`.
+- **Smart routing engine & observability**: passed real `project_id` and `task_id` (falling back to session key) from Manager settings resolution to eliminate constant canary bucket hashing, forwarded bounded task prompt text plus inferred read-only phase signals from unpinned live workers while preserving explicit `profile_id` priority, and recorded `already_on_tier` smart-routing observability when a turn matches its baseline tier.
+
+### Changed
+
+- **Single native Swift binary for macOS Mode C desktop service (`com.looper.desktop`)**: packaged the resident desktop service as a self-contained `Looper Computer Use.app` bundle (`com.looper.desktop`) with Looper's icon, native AF_UNIX socket server, POSIX `machine.lease`, policy engine, and direct LaunchAgent execution with zero Python daemon wrapper.
+
 ## [2.18.0] - 2026-12-28
 
 ### Changed
