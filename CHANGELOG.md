@@ -18,6 +18,37 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.19.0] - 2026-12-29
+
+### Added
+
+- **Bundle `Looper Computer Use.app` inside `Looper.app` with one-click macOS TCC permission registration**: pre-build and sign `Looper Computer Use.app` (`com.looper.desktop`) into `Looper.app/Contents/Resources/Looper Computer Use.app` during macOS Electron packaging, prefer the bundled app in `looper desktop install-agent` / `print-launchd-plist` / `doctor` / `serve` (cleaning up legacy `~/.looper/desktop-service/bin/` copies), and add `request_permissions` (`--request-permissions`, `looper desktop request-permissions`, `looper desktop doctor --prompt`, and the Mode C doctor UI button) so macOS registers `Looper Computer Use` directly in Accessibility and Screen Recording settings.
+
+- **Async Bot Mail, Peer Bot Directory Discovery & Work Items Linkage (`v2.19.0` Track A)**: added Migration `2940` (`bot_mail_threads`, `bot_mail_messages`, `bot_mail_wake_outbox`, and `work_item_links.target_kind` support for `bot_mail_thread` / `bot_group_room`), shared anti-echo/anti-loop guards (`bot_collab_guards`), default-off `bot_collab.mail.enabled` feature switch, four dynamic Bot Mail tools (`looper_bot_list`, `looper_bot_mail_send`, `looper_bot_mail_reply`, `looper_bot_work_item_read`), `/api/v1/bot_mail/*` endpoints with `bot_mail.updated` SSE events, crash-safe outbox wakeup dispatch, and `loopercli bot-mail` commands.
+
+- **Multi-Bot Group Rooms & Bounded Fanout (`v2.19.0` Track B)**: added Migration `2950` (`bot_group_rooms`, `bot_group_room_members`, `bot_group_room_messages`, `bot_group_room_wake_outbox`), default-off `bot_collab.rooms.enabled` feature switch, explicit `@Bot` mention routing with bounded per-message fanout (`max_wakes_per_message = 2`), anti-echo polite-ack suppression and auto-round convergence circuit breaker, durable PG wake outbox, optional Work Item linkage (`bot_group_room`), three dynamic room tools (`looper_bot_room_post`, `looper_bot_room_read`, `looper_bot_room_members`), `/api/v1/bot_rooms/*` endpoints with `bot_room.message` SSE events, and `loopercli bot-rooms` commands.
+
+- **Web Workbench UI for Async Bot Mail and Multi-Bot Group Rooms**: added lazy-loaded `BotMailDrawer` and `BotGroupRoomPanel` drawers, typed `/api/v1/bot_mail/*` and `/api/v1/bot_rooms/*` client helpers with `bot_mail.updated` and `bot_room.message` SSE subscriptions, `@Bot` autocomplete in group rooms, graceful feature-flag degradation on disabled/older servers, and clickable `bot_mail_thread` / `bot_group_room` linkage badges in `WorkItemsDrawer`.
+
+- **macOS Desktop async Bot Mail & Multi-Bot Group Rooms parity**: added typed IPC channels (`botCollab:*`) with graceful `404` / `403 feature_disabled` degradation, `bot_mail.updated` and `bot_room.message` SSE subscription with live Tray/Fleet badge updates and escalation-only native notifications, a compact Bot Mail activity section in the Fleet Popover, and `@Bot` Group Room / Async Bot Mail targeting in Quick Ask.
+
+- **iOS Async Bot Mail & Multi-Bot Group Rooms parity (`LooperKit` & `LooperApp`)**: added Swift 6 `Sendable`/`Codable` models, `/api/v1/bot_mail/*` and `/api/v1/bot_rooms/*` API client methods with graceful `403`/`404` degradation, `bot_mail.updated` and `bot_room.message` SSE event parsing, and read-only Workbench & Work Item linked timeline views.
+
+- **Zero-LLM Eval CI Gate & Cross-Bot Collaboration Observability (`v2.19.0` Track D)**:
+  - Added 5 public-safe, SHA256-signed deterministic regression cases under `evals/prompt_regression/flywheel_cases/bot-*.json` with executable backend contract verifiers in `evals/prompt_regression/flywheel_contract_runner.py` guarding `question` async wake/reply, `handoff` ownership transfer & capability intersection, `status` never-wakes, anti-echo/hop-cap/self-send guards, and Multi-Bot Group Room bounded `@Bot` fanout (`max_wakes_per_message = 2`) & polite-close suppression.
+  - Added zero-LLM cross-Bot collaboration telemetry (`bot_collab`) to `looper/db/collaboration_metrics.py`, `looper/agents/intelligence_loop_metrics.py`, and `POST /api/v1/metrics/intelligence_loop`, reporting mail volume by kind, median question-to-reply latency (`null` when empty), handoff completion rate with `low_sample` guard, anti-echo & circuit-break totals, group room wake dispatch/suppression breakdowns, and outbox dead-letter counts with graceful zero-value fallback when tables are empty or absent.
+
+### Fixed
+
+- **macOS Desktop zero-login local loopback auto-authentication**: exchange the
+  local `0600` operator token directly over loopback (`127.0.0.1`, `localhost`,
+  `[::1]`) for a fresh `HttpOnly` browser session cookie injected into the
+  Electron partition before loading the dashboard, add bounded automatic
+  recovery on loopback `401` responses or `/login` redirects, and guard
+  `safeStorage` against Keychain access failures after ad-hoc rebuilds so
+  upgrading `Looper.app` never forces a re-login against the local server while
+  strictly refusing local auto-auth on non-loopback hosts.
+
 ## [2.18.1] - 2026-12-28
 
 ### Fixed
