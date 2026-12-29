@@ -6,6 +6,11 @@ directories:
 files:
   - dist-cjs/**/*
   - package.json
+extraResources:
+  - from: build/Looper Computer Use.app
+    to: Looper Computer Use.app
+    filter:
+      - "**/*"
 protocols:
   - name: Looper Pairing
     schemes:

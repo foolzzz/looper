@@ -147,6 +147,24 @@ private func healthPayload() -> [String: Any] {
     ]
 }
 
+private func requestPermissionsPayload() -> [String: Any] {
+    let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    let axOptions = [promptKey: true] as CFDictionary
+    let axTrusted = AXIsProcessTrustedWithOptions(axOptions)
+    let screenTrusted = CGRequestScreenCaptureAccess()
+    let selfBundle = Bundle.main.bundleIdentifier ?? "com.looper.desktop"
+    return [
+        "ok": true,
+        "prompted": true,
+        "status": (axTrusted && screenTrusted) ? "ok" : "permissions_missing",
+        "platform": "darwin",
+        "accessibility_trusted": axTrusted,
+        "screen_recording_trusted": screenTrusted,
+        "pid": Int(ProcessInfo.processInfo.processIdentifier),
+        "bundle_id": selfBundle,
+    ]
+}
+
 private func listWindowsPayload(extraBrowsers: Set<String>, extraForbidden: Set<String> = []) -> [[String: Any]] {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
@@ -1022,7 +1040,7 @@ private let defaultRetentionDays: Int = 7
 private let defaultMaxAuditBytes: Int64 = 2 * 1024 * 1024 * 1024
 
 private let rpcAllowedKinds: Set<String> = [
-    "session.open", "observe", "act", "screenshot", "grant", "revoke", "stop", "health",
+    "session.open", "observe", "act", "screenshot", "grant", "revoke", "stop", "health", "request_permissions",
 ]
 
 private let rpcRequestKeys: Set<String> = [
@@ -2306,6 +2324,12 @@ private final class NativeDesktopServer {
         // Non-blocking health: never stalls behind an active wait or slow action!
         if req.kind == "health" {
             return handleHealth(session)
+        }
+
+        // One-click macOS TCC registration / permission prompt.
+        if req.kind == "request_permissions" {
+            touch(session)
+            return ("ok", "", requestPermissionsPayload())
         }
 
         // Interruptible wait: manages opLock per-poll so health/stop stay responsive.
@@ -3929,6 +3953,10 @@ private func runMain() {
         writeJSONLine(healthPayload())
         exit(0)
     }
+    if args.contains("--request-permissions") {
+        writeJSONLine(requestPermissionsPayload())
+        exit(0)
+    }
     if args.contains("--serve") {
         let cfg = parseServeArgs(args)
         let server = NativeDesktopServer(
@@ -3958,6 +3986,8 @@ private func runMain() {
         switch op {
         case "health":
             response = ["ok": true, "result": healthPayload()]
+        case "request_permissions":
+            response = ["ok": true, "result": requestPermissionsPayload()]
         case "list_windows":
             response = [
                 "ok": true,

@@ -88,6 +88,7 @@ if [[ "${SKIP_TESTS}" -eq 0 ]]; then
 fi
 
 npm run build
+npm run build:computer-use
 
 BUILDER_ARGS=(--mac)
 if [[ "${DIR_ONLY}" -eq 1 ]]; then

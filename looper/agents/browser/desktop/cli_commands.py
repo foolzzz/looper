@@ -25,6 +25,7 @@ from typing import Any
 from .client import DesktopClient
 from .doctor import (
     install_launch_agent,
+    request_desktop_permissions,
     restart_launch_agent,
     run_doctor,
     uninstall_launch_agent,
@@ -34,7 +35,7 @@ from .lease import MachineLease
 from .macos_driver import (
     MacOSDesktopDriver,
     compile_macos_helper,
-    desktop_app_executable_path,
+    resolve_desktop_app_executable,
 )
 from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopService
 from .smoke import DEFAULT_SMOKE_TARGET_BUNDLE, run_smoke
@@ -57,18 +58,20 @@ def render_launchd_plist(
     socket_path: str | Path | None = None,
     state_dir: str | Path | None = None,
     log_dir: str | Path | None = None,
+    app_bundle: str | Path | None = None,
 ) -> str:
     """Render an Aqua GUI LaunchAgent plist for ``com.looper.desktop``.
 
     Points ``ProgramArguments[0]`` directly at the native ``Looper Computer Use.app``
-    executable with zero Python wrapper so macOS TCC attributes permissions exclusively
+    executable (preferring ``/Applications/Looper.app/Contents/Resources/Looper Computer Use.app``
+    when installed) with zero Python wrapper so macOS TCC attributes permissions exclusively
     to ``Looper Computer Use`` (``com.looper.desktop``).
     """
     del looper_bin  # Retained for CLI/API signature compatibility; plist always launches the native Swift bundle.
     resolved_state = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
     resolved_socket = Path(socket_path).expanduser().resolve() if socket_path else (resolved_state / "desktop.sock")
     resolved_logs = Path(log_dir).expanduser().resolve() if log_dir else (resolved_state / "logs")
-    executable = desktop_app_executable_path(resolved_state)
+    executable, _ = resolve_desktop_app_executable(resolved_state, bundled_app_path=app_bundle)
     program_args = [
         str(executable),
         "--serve",
@@ -101,6 +104,7 @@ def run(args: argparse.Namespace) -> int:
             looper_bin=args.looper_bin,
             socket_path=args.socket,
             state_dir=args.state_dir,
+            app_bundle=getattr(args, "app_bundle", None),
         )
         print(xml, end="")
         return 0
@@ -118,6 +122,8 @@ def run(args: argparse.Namespace) -> int:
         return _cmd_uninstall_agent(args)
     if sub == "restart":
         return _cmd_restart(args)
+    if sub == "request-permissions":
+        return _cmd_request_permissions(args)
     if sub == "smoke":
         return _cmd_smoke(args)
     print(f"error: unknown desktop-service command {sub!r}", file=sys.stderr)
@@ -125,12 +131,21 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    prompt_result: dict[str, Any] | None = None
+    if bool(getattr(args, "prompt", False)):
+        prompt_result = request_desktop_permissions(
+            socket_path=getattr(args, "socket", None),
+            state_dir=getattr(args, "state_dir", None),
+            app_bundle=getattr(args, "app_bundle", None),
+        )
     report = run_doctor(
         socket_path=getattr(args, "socket", None),
         state_dir=getattr(args, "state_dir", None),
         label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
         plist_path=getattr(args, "plist_path", None),
     )
+    if prompt_result is not None:
+        report["permission_prompt"] = prompt_result
     if bool(getattr(args, "json", False)):
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -145,6 +160,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def _cmd_request_permissions(args: argparse.Namespace) -> int:
+    result = request_desktop_permissions(
+        socket_path=getattr(args, "socket", None),
+        state_dir=getattr(args, "state_dir", None),
+        app_bundle=getattr(args, "app_bundle", None),
+    )
+    _print_output(result, as_json=bool(getattr(args, "json", False)))
+    return 0 if result.get("ok") else 1
+
+
 def _cmd_install_agent(args: argparse.Namespace) -> int:
     result = install_launch_agent(
         label=getattr(args, "label", DEFAULT_DESKTOP_LABEL),
@@ -152,6 +177,7 @@ def _cmd_install_agent(args: argparse.Namespace) -> int:
         socket_path=getattr(args, "socket", None),
         state_dir=getattr(args, "state_dir", None),
         plist_path=getattr(args, "plist_path", None),
+        app_bundle=getattr(args, "app_bundle", None),
         load=not bool(getattr(args, "no_load", False)),
     )
     _print_output(result, as_json=bool(getattr(args, "json", False)))
@@ -308,7 +334,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         socket_path.unlink(missing_ok=True)
 
     if not args.fake_driver and sys.platform == "darwin":
-        executable = compile_macos_helper(state_dir)
+        executable, is_bundled = resolve_desktop_app_executable(state_dir)
+        if not is_bundled:
+            executable = compile_macos_helper(state_dir)
         argv = [
             str(executable),
             "--serve",
