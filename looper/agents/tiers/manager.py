@@ -2265,6 +2265,17 @@ class ManagerAgent:
         meta = envelope.metadata.get("bot_mail_wake")
         return meta if isinstance(meta, Mapping) and meta.get("thread_id") else None
 
+    @staticmethod
+    def _bot_room_wake(envelope: MessageEnvelope | None) -> Mapping[str, Any] | None:
+        if envelope is None or not isinstance(envelope.metadata, Mapping):
+            return None
+        meta = envelope.metadata.get("bot_room_wake")
+        return meta if isinstance(meta, Mapping) and meta.get("room_id") else None
+
+    @classmethod
+    def _is_silent_bot_collab_wake(cls, envelope: MessageEnvelope | None) -> bool:
+        return cls._bot_mail_wake(envelope) is not None or cls._bot_room_wake(envelope) is not None
+
     async def _should_skip_stale_employee_wake(self, envelope: MessageEnvelope) -> bool:
         """Drop automated ``live_worker_wake`` envelopes (e.g. journal replays after restart) when the task is no
         longer active, so stopped/completed employee tasks do not spawn zombie coordinator runs."""
@@ -2293,7 +2304,7 @@ class ManagerAgent:
         if (
             self._delegated_handoff(envelope) is not None
             or self._live_worker_wake(envelope) is not None
-            or self._bot_mail_wake(envelope) is not None
+            or self._is_silent_bot_collab_wake(envelope)
         ):
             return
         children = self._coalesced_children.get(envelope.message_id)
@@ -7020,7 +7031,7 @@ class ManagerAgent:
         ``outcome`` is how the turn ended; by default
         failed with an ``error``, else answered."""
         assert self._bus is not None
-        if self._bot_mail_wake(original) is not None:
+        if self._is_silent_bot_collab_wake(original):
             return
         resident_text = text
         text = self._group_safe(original, text)
@@ -7108,7 +7119,7 @@ class ManagerAgent:
 
     async def _send_turn_started(self, original: MessageEnvelope, *, can_stop: bool, can_steer: bool) -> None:
         """Emit initial turn capabilities to the web reply stream so the UI knows immediately without polling."""
-        if self._bus is None or self._delegated_handoff(original) is not None or self._bot_mail_wake(original) is not None:
+        if self._bus is None or self._delegated_handoff(original) is not None or self._is_silent_bot_collab_wake(original):
             return
         channel_context = original.payload.get("channel_context")
         if isinstance(channel_context, Mapping) and channel_context.get("client"):
@@ -7125,7 +7136,7 @@ class ManagerAgent:
 
     async def _send_thinking_delta(self, original: MessageEnvelope, delta: str) -> None:
         """Stream a reasoning/thinking delta chunk to the originating channel."""
-        if not delta or self._bus is None or self._delegated_handoff(original) is not None or self._bot_mail_wake(original) is not None:
+        if not delta or self._bus is None or self._delegated_handoff(original) is not None or self._is_silent_bot_collab_wake(original):
             return
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
@@ -7141,7 +7152,7 @@ class ManagerAgent:
         self, original: MessageEnvelope, *, tool_use_id: str, name: str, label: str
     ) -> None:
         """Stream an immediate tool-call start event before the tool finishes."""
-        if self._bus is None or self._delegated_handoff(original) is not None or self._bot_mail_wake(original) is not None:
+        if self._bus is None or self._delegated_handoff(original) is not None or self._is_silent_bot_collab_wake(original):
             return
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
@@ -7169,7 +7180,7 @@ class ManagerAgent:
         it is (``activity``: ``thinking`` or ``tool``, with the ``tool``'s name). ``steer``: what became of a
         per-message steer (``merged`` or ``queued``). ``merged_ack``: marks a merged-input acknowledgement so
         non-web channels do not open an unclosed status bubble."""
-        if self._delegated_handoff(original) is not None or self._bot_mail_wake(original) is not None:
+        if self._delegated_handoff(original) is not None or self._is_silent_bot_collab_wake(original):
             return
         assert self._bus is not None
         extra: dict[str, Any] = {

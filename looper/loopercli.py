@@ -2487,6 +2487,151 @@ def _bot_mail(args: argparse.Namespace, ctx: Context) -> int:
     raise UsageError(f"unknown bot-mail command: {cmd}")
 
 
+def _bot_rooms_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="bot_rooms_command", metavar="ACTION", required=True)
+
+    sub_list = commands.add_parser("list", help="List Multi-Bot Group Rooms")
+    _operator_arguments(sub_list)
+    sub_list.add_argument("--status", default=None, choices=("active", "archived"), help="Filter rooms by status")
+    sub_list.add_argument("--bot", dest="bot_id", default=None, help="Filter rooms containing this Bot ID")
+    sub_list.add_argument("--work-item", dest="work_item_id", default=None, help="Filter rooms by Work Item ID")
+    sub_list.add_argument("--limit", type=int, default=50, help="Maximum rooms to return")
+
+    sub_create = commands.add_parser("create", help="Create a Multi-Bot Group Room")
+    _operator_arguments(sub_create)
+    sub_create.add_argument("--name", required=True, help="Room name")
+    sub_create.add_argument("--topic", default="", help="Optional room topic")
+    sub_create.add_argument("--members", required=True, help="Comma-separated active Bot IDs")
+    sub_create.add_argument("--coordinator", dest="coordinator_bot_id", default=None, help="Optional coordinator Bot ID")
+    sub_create.add_argument("--work-item", dest="work_item_id", default=None, help="Optional linked Work Item ID")
+    sub_create.add_argument("--on", dest="target_host_id", default=None, help="Optional target execution host ID")
+    sub_create.add_argument("--max-wakes", dest="max_wakes_per_message", type=int, default=None,
+                            help="Max bots woken per message (1..4)")
+    sub_create.add_argument("--max-rounds", dest="max_auto_rounds", type=int, default=None,
+                            help="Max automatic bot-to-bot rounds (2..20)")
+
+    sub_show = commands.add_parser("show", help="Show a Multi-Bot Group Room, its members, and recent messages")
+    _operator_arguments(sub_show)
+    sub_show.add_argument("room_id", metavar="ROOM_ID", help="Bot Group Room ID (bgr_...)")
+    sub_show.add_argument("--limit", type=int, default=30, help="Maximum messages to return")
+
+    sub_post = commands.add_parser("post", help="Post an operator message to a Multi-Bot Group Room")
+    _operator_arguments(sub_post)
+    sub_post.add_argument("room_id", metavar="ROOM_ID", help="Bot Group Room ID (bgr_...)")
+    sub_post.add_argument("--body", required=True, help="Message body text (use @bot_id to mention peers)")
+    sub_post.add_argument("--reply-to", dest="reply_to_message_id", default=None, help="Optional parent message ID")
+    sub_post.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="Optional idempotency key")
+
+    sub_archive = commands.add_parser("archive", help="Archive a Multi-Bot Group Room")
+    _operator_arguments(sub_archive)
+    sub_archive.add_argument("room_id", metavar="ROOM_ID", help="Bot Group Room ID (bgr_...)")
+
+    sub_settings = commands.add_parser("settings", help="Read or update Multi-Bot Group Rooms settings")
+    _operator_arguments(sub_settings)
+    sub_settings.add_argument("--enable", action="store_true", help="Enable bot_collab.rooms.enabled")
+    sub_settings.add_argument("--disable", action="store_true", help="Disable bot_collab.rooms.enabled")
+    sub_settings.add_argument("--max-wakes", dest="default_max_wakes_per_message", type=int, default=None,
+                              help="Default max wakes per message (1..4)")
+    sub_settings.add_argument("--max-rounds", dest="default_max_auto_rounds", type=int, default=None,
+                              help="Default max automatic rounds (2..20)")
+    return commands
+
+
+def _bot_rooms(args: argparse.Namespace, ctx: Context) -> int:
+    if (
+        ctx.explicit_client_file
+        and getattr(args, "operator_token_file", None) is None
+        and not os.environ.get("LOOPER_OPERATOR_TOKEN_FILE")
+    ):
+        raise UsageError("an operator token is required; use --url and --operator-token-file")
+    if not ctx.operator and ctx._api is None:
+        _use_operator(args, ctx)
+    cmd = args.bot_rooms_command
+
+    if cmd == "list":
+        body: dict[str, Any] = {"limit": int(args.limit)}
+        if args.status:
+            body["status"] = args.status
+        if args.bot_id:
+            body["bot_id"] = args.bot_id
+        if args.work_item_id:
+            body["work_item_id"] = args.work_item_id
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/list", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "create":
+        member_ids = [item.strip() for item in str(args.members).split(",") if item.strip()]
+        if not member_ids:
+            raise UsageError("--members must specify at least one Bot ID")
+        body = {
+            "name": args.name,
+            "member_bot_ids": member_ids,
+        }
+        if args.topic:
+            body["topic"] = args.topic
+        if args.coordinator_bot_id:
+            body["coordinator_bot_id"] = args.coordinator_bot_id
+        if args.work_item_id:
+            body["work_item_id"] = args.work_item_id
+        if args.target_host_id:
+            body["target_host_id"] = args.target_host_id
+        if args.max_wakes_per_message is not None:
+            body["max_wakes_per_message"] = int(args.max_wakes_per_message)
+        if args.max_auto_rounds is not None:
+            body["max_auto_rounds"] = int(args.max_auto_rounds)
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/create", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "show":
+        status, answer = ctx.api().call(
+            "POST",
+            f"{API_PREFIX}/bot_rooms/get",
+            {"room_id": args.room_id, "limit": int(args.limit)},
+        )
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "post":
+        body = {
+            "room_id": args.room_id,
+            "body": args.body,
+        }
+        if args.reply_to_message_id:
+            body["reply_to_message_id"] = args.reply_to_message_id
+        if args.idempotency_key:
+            body["idempotency_key"] = args.idempotency_key
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/post", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "archive":
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/archive", {"room_id": args.room_id})
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "settings":
+        if args.enable and args.disable:
+            raise UsageError("cannot pass both --enable and --disable")
+        if (
+            not args.enable
+            and not args.disable
+            and args.default_max_wakes_per_message is None
+            and args.default_max_auto_rounds is None
+        ):
+            status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/settings/get", {})
+            return finish(status, answer, ctx.as_json, ctx.session)
+        body = {}
+        if args.enable:
+            body["enabled"] = True
+        elif args.disable:
+            body["enabled"] = False
+        if args.default_max_wakes_per_message is not None:
+            body["default_max_wakes_per_message"] = int(args.default_max_wakes_per_message)
+        if args.default_max_auto_rounds is not None:
+            body["default_max_auto_rounds"] = int(args.default_max_auto_rounds)
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_rooms/settings/set", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    raise UsageError(f"unknown bot-rooms command: {cmd}")
+
+
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
@@ -2521,6 +2666,8 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("playbooks", "Alias for playbook", _playbook_arguments, _playbook),
     HandCommand("bot-mail", "Async Bot Mail directory, threads, send, reply, close and settings",
                 _bot_mail_arguments, _bot_mail),
+    HandCommand("bot-rooms", "Multi-Bot Group Rooms list, create, show, post, archive and settings",
+                _bot_rooms_arguments, _bot_rooms),
 )}
 
 

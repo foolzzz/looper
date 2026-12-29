@@ -802,5 +802,13 @@
  "bot_mail.thread_get": "inside",
  "bot_mail.send": "inside",
  "bot_mail.reply": "inside",
- "bot_mail.thread_close": "inside"
+ "bot_mail.thread_close": "inside",
+ "bot_rooms.settings_get": "inside",
+ "bot_rooms.settings_set": "inside",
+ "bot_rooms.list": "inside",
+ "bot_rooms.create": "inside",
+ "bot_rooms.get": "inside",
+ "bot_rooms.members_update": "inside",
+ "bot_rooms.post": "inside",
+ "bot_rooms.archive": "inside"
 }

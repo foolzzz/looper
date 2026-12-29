@@ -191,6 +191,11 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "bot_mail.send",
     "bot_mail.reply",
     "bot_mail.thread_close",
+    "bot_rooms.settings_set",
+    "bot_rooms.create",
+    "bot_rooms.members_update",
+    "bot_rooms.post",
+    "bot_rooms.archive",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
