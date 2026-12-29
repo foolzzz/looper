@@ -45,6 +45,8 @@ VALID_TARGET_KINDS: frozenset[str] = frozenset({
     "watch",
     "change_package",
     "url",
+    "bot_mail_thread",
+    "bot_group_room",
 })
 VALID_RELATIONS: frozenset[str] = frozenset({"owns", "blocks", "blocked_by", "woken_by", "produced", "related"})
 
@@ -875,6 +877,48 @@ async def add_link(
             payload={"target_kind": target_kind, "target_ref": target_ref, "relation": relation},
         )
         return _link_row(row)
+
+
+async def transfer_owner(
+    item_id: str,
+    *,
+    new_manager_id: str,
+    handoff_from: str,
+    thread_id: str,
+    via: str = "api",
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any]:
+    """Transfer a Work Item's ``manager_id`` during a Bot Mail ``handoff`` and record an audit event."""
+    db = pool or get_pool()
+    async with db.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """
+            UPDATE work_items
+            SET manager_id = $2,
+                version = version + 1,
+                updated_at = now()
+            WHERE item_id = $1
+            RETURNING *
+            """,
+            item_id,
+            new_manager_id,
+        )
+        if row is None:
+            raise WorkItemNotFound(f"work item not found: {item_id}")
+        await _insert_event(
+            conn,
+            item_id=item_id,
+            event_type="updated",
+            actor_kind="agent",
+            actor_id=handoff_from,
+            via=via,
+            payload={
+                "handoff_from": handoff_from,
+                "handoff_to": new_manager_id,
+                "thread_id": thread_id,
+            },
+        )
+        return _item_row(row)
 
 
 async def active_needs_you_sources(*, pool: asyncpg.Pool | None = None) -> set[tuple[str, str]]:
