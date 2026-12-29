@@ -2347,6 +2347,146 @@ def _playbook(args: argparse.Namespace, ctx: Context) -> int:
     return EXIT_OK
 
 
+def _bot_mail_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="bot_mail_command", metavar="ACTION", required=True)
+
+    sub_dir = commands.add_parser("directory", help="List active peer Bots in the Bot Mail directory")
+    _operator_arguments(sub_dir)
+    sub_dir.add_argument("--query", default=None, help="Filter bots by id, name, description, or alias")
+
+    sub_list = commands.add_parser("list", help="List Bot Mail threads")
+    _operator_arguments(sub_list)
+    sub_list.add_argument("--bot", dest="bot_id", default=None, help="Filter threads involving this Bot ID")
+    sub_list.add_argument("--status", default=None,
+                          choices=("open", "answered", "accepted", "closed", "circuit_broken"),
+                          help="Filter threads by status")
+    sub_list.add_argument("--work-item", dest="work_item_id", default=None, help="Filter threads by Work Item ID")
+    sub_list.add_argument("--limit", type=int, default=50, help="Maximum threads to return")
+
+    sub_show = commands.add_parser("show", help="Show a Bot Mail thread and its messages")
+    _operator_arguments(sub_show)
+    sub_show.add_argument("thread_id", metavar="THREAD_ID", help="Bot Mail thread ID (bmt_...)")
+
+    sub_send = commands.add_parser("send", help="Send a Bot Mail message (question or handoff)")
+    _operator_arguments(sub_send)
+    sub_send.add_argument("--from", dest="from_bot_id", required=True, help="Sender Bot ID")
+    sub_send.add_argument("--to", dest="to_bot_id", required=True, help="Recipient Bot ID")
+    sub_send.add_argument("--kind", required=True, choices=("question", "handoff"), help="Mail kind")
+    sub_send.add_argument("--subject", required=True, help="Mail subject")
+    sub_send.add_argument("--body", required=True, help="Mail body text")
+    sub_send.add_argument("--work-item", dest="work_item_id", default=None, help="Optional linked Work Item ID")
+    sub_send.add_argument("--on", dest="target_host_id", default=None, help="Optional target execution host ID")
+    sub_send.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="Optional idempotency key")
+
+    sub_reply = commands.add_parser("reply", help="Reply to a Bot Mail message")
+    _operator_arguments(sub_reply)
+    sub_reply.add_argument("--message-id", dest="message_id", required=True, help="Parent message ID (bmm_...)")
+    sub_reply.add_argument("--from", dest="from_bot_id", required=True, help="Replying Bot ID")
+    sub_reply.add_argument("--body", required=True, help="Reply body text")
+    sub_reply.add_argument("--idempotency-key", dest="idempotency_key", default=None, help="Optional idempotency key")
+
+    sub_close = commands.add_parser("close", help="Close a Bot Mail thread")
+    _operator_arguments(sub_close)
+    sub_close.add_argument("thread_id", metavar="THREAD_ID", help="Bot Mail thread ID (bmt_...)")
+    sub_close.add_argument("--reason", default=None, help="Optional close reason")
+
+    sub_settings = commands.add_parser("settings", help="Read or update Async Bot Mail settings")
+    _operator_arguments(sub_settings)
+    sub_settings.add_argument("--enable", action="store_true", help="Enable bot_collab.mail.enabled")
+    sub_settings.add_argument("--disable", action="store_true", help="Disable bot_collab.mail.enabled")
+    sub_settings.add_argument("--max-hops", dest="max_hops", type=int, default=None,
+                              help="Maximum reply hops per thread (1..10)")
+    return commands
+
+
+def _bot_mail(args: argparse.Namespace, ctx: Context) -> int:
+    if (
+        ctx.explicit_client_file
+        and getattr(args, "operator_token_file", None) is None
+        and not os.environ.get("LOOPER_OPERATOR_TOKEN_FILE")
+    ):
+        raise UsageError("an operator token is required; use --url and --operator-token-file")
+    if not ctx.operator and ctx._api is None:
+        _use_operator(args, ctx)
+    cmd = args.bot_mail_command
+
+    if cmd == "directory":
+        body: dict[str, Any] = {}
+        if args.query:
+            body["query"] = args.query
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/directory", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "list":
+        body = {"limit": int(args.limit)}
+        if args.bot_id:
+            body["bot_id"] = args.bot_id
+        if args.status:
+            body["status"] = args.status
+        if args.work_item_id:
+            body["work_item_id"] = args.work_item_id
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/threads/list", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "show":
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/threads/get",
+                                        {"thread_id": args.thread_id})
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "send":
+        body = {
+            "from_bot_id": args.from_bot_id,
+            "to_bot_id": args.to_bot_id,
+            "kind": args.kind,
+            "subject": args.subject,
+            "body": args.body,
+        }
+        if args.work_item_id:
+            body["work_item_id"] = args.work_item_id
+        if args.target_host_id:
+            body["target_host_id"] = args.target_host_id
+        if args.idempotency_key:
+            body["idempotency_key"] = args.idempotency_key
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/send", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "reply":
+        body = {
+            "message_id": args.message_id,
+            "from_bot_id": args.from_bot_id,
+            "body": args.body,
+        }
+        if args.idempotency_key:
+            body["idempotency_key"] = args.idempotency_key
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/reply", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "close":
+        body = {"thread_id": args.thread_id}
+        if args.reason:
+            body["reason"] = args.reason
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/threads/close", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "settings":
+        if args.enable and args.disable:
+            raise UsageError("cannot pass both --enable and --disable")
+        if not args.enable and not args.disable and args.max_hops is None:
+            status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/settings/get", {})
+            return finish(status, answer, ctx.as_json, ctx.session)
+        body = {}
+        if args.enable:
+            body["enabled"] = True
+        elif args.disable:
+            body["enabled"] = False
+        if args.max_hops is not None:
+            body["max_hops"] = int(args.max_hops)
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/bot_mail/settings/set", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    raise UsageError(f"unknown bot-mail command: {cmd}")
+
+
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
@@ -2379,6 +2519,8 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("playbook", "List, inspect, create, update, delete or test-match Digital Employee playbooks",
                 _playbook_arguments, _playbook),
     HandCommand("playbooks", "Alias for playbook", _playbook_arguments, _playbook),
+    HandCommand("bot-mail", "Async Bot Mail directory, threads, send, reply, close and settings",
+                _bot_mail_arguments, _bot_mail),
 )}
 
 

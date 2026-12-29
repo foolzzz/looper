@@ -537,7 +537,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Inline Visuals & Chat-as-Config first-turn Onboarding (default-off); operator-only, no Manager tool.
         "onboarding.settings_get", "onboarding.settings_update", "onboarding.state_get",
         "onboarding.quick_create_bot", "onboarding.generate_soul_draft", "onboarding.apply_soul_draft",
-        "onboarding.dismiss_soul_draft", "onboarding.dismiss_setup_card"}
+        "onboarding.dismiss_soul_draft", "onboarding.dismiss_setup_card",
+        # Async Bot Mail & Peer Bot Directory (v2.19.0 Track A, default-off); no static Manager tool.
+        "bot_mail.settings_get", "bot_mail.settings_set", "bot_mail.directory",
+        "bot_mail.threads_list", "bot_mail.thread_get", "bot_mail.send",
+        "bot_mail.reply", "bot_mail.thread_close"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

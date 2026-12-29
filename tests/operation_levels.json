@@ -794,5 +794,13 @@
  "automations.delete": "inside",
  "automations.trigger": "machine",
  "automations.runs_list": "inside",
- "automations.watch_pr": "inside"
+ "automations.watch_pr": "inside",
+ "bot_mail.settings_get": "inside",
+ "bot_mail.settings_set": "inside",
+ "bot_mail.directory": "inside",
+ "bot_mail.threads_list": "inside",
+ "bot_mail.thread_get": "inside",
+ "bot_mail.send": "inside",
+ "bot_mail.reply": "inside",
+ "bot_mail.thread_close": "inside"
 }

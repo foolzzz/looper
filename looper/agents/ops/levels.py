@@ -114,6 +114,11 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_delegate": INSIDE,  # typed peer Digital Employee handoff inside Looper
     "looper_route_session": INSIDE,  # session-level Bot routing & bounded handoff inside Looper
     "looper_session_consult": INSIDE,  # cross-Bot consult request inside Looper
+    # Async Bot Mail & peer directory tools stay inside Looper.
+    "looper_bot_list": INSIDE,
+    "looper_bot_mail_send": INSIDE,
+    "looper_bot_mail_reply": INSIDE,
+    "looper_bot_work_item_read": INSIDE,
     # Duplex live worker coordination and completion stay inside Looper.
     "looper_worker_start": INSIDE, "looper_worker_send": INSIDE, "looper_worker_list": INSIDE,
     "looper_worker_read": INSIDE, "looper_worker_stop": INSIDE, "looper_task_finish": INSIDE,

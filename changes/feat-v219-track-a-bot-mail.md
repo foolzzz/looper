@@ -1,0 +1,3 @@
+### Added
+
+- **Async Bot Mail, Peer Bot Directory Discovery & Work Items Linkage (`v2.19.0` Track A)**: added Migration `2940` (`bot_mail_threads`, `bot_mail_messages`, `bot_mail_wake_outbox`, and `work_item_links.target_kind` support for `bot_mail_thread` / `bot_group_room`), shared anti-echo/anti-loop guards (`bot_collab_guards`), default-off `bot_collab.mail.enabled` feature switch, four dynamic Bot Mail tools (`looper_bot_list`, `looper_bot_mail_send`, `looper_bot_mail_reply`, `looper_bot_work_item_read`), `/api/v1/bot_mail/*` endpoints with `bot_mail.updated` SSE events, crash-safe outbox wakeup dispatch, and `loopercli bot-mail` commands.

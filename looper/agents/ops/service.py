@@ -86,6 +86,7 @@ from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
 from . import memory_propose as memory_tools
 from . import bot_memory_ops as bot_memory_tools
+from . import bot_mail as bot_mail_tools
 from . import task_hold as task_hold_tools
 from .config import TOOLS as CONFIG_TOOLS, project_tool
 from .leads import LEADS_TOOL, TOOL as LEADS_SEARCH, leads_tool
@@ -209,6 +210,7 @@ _MANAGER_TOOL_NAMES = {tool.name: tool for tool in (*MANAGER_TOOLS, LEADS_SEARCH
                                                     *bot_memory_tools.TOOLS, task_hold_tools.TOOL,
                                                     *attention_ack_tools.TOOLS, delegate_tools.TOOL,
                                                     *delegate_tools.ROUTING_TOOLS,
+                                                    *bot_mail_tools.TOOLS,
                                                     *live_worker_tools.TOOLS)}
 # The default Manager's tools that only the user's own turns run, each behind its own switch.
 _OPERATOR_TOOLS = {tool.name: tool for tool in (LEADS_SEARCH, *VAULT_READ_TOOLS, SESSION_SEARCH, *reminder_tools.TOOLS,
@@ -436,6 +438,7 @@ class ManagerOps:
         scope = await self._with_skill_proposal_tool(scope)
         scope = await self._with_memory_tool(scope)
         scope = await self._with_delegation_tools(scope)
+        scope = await self._with_bot_mail_tools(scope)
         scope = await self._with_live_worker_tools(scope)
         if scope.revision < 0 or scope.manager_id == DEFAULT_MANAGER_ID:
             return scope
@@ -459,6 +462,7 @@ class ManagerOps:
         current = await self._with_skill_proposal_tool(current)
         current = await self._with_memory_tool(current)
         current = await self._with_delegation_tools(current)
+        current = await self._with_bot_mail_tools(current)
         current = await self._with_live_worker_tools(current)
         if self._scope is scope:  # not replaced meanwhile by the fleet
             self.set_scope(current)
@@ -602,6 +606,18 @@ class ManagerOps:
 
     async def _with_delegate_tool(self, scope: OpsScope) -> OpsScope:
         return await self._with_delegation_tools(scope)
+
+    async def _with_bot_mail_tools(self, scope: OpsScope) -> OpsScope:
+        """Mount Async Bot Mail tools dynamically when ``bot_collab.mail.enabled`` is true."""
+        wanted = await bot_mail_tools.enabled()
+        has_tools = all(name in scope.tools for name in bot_mail_tools.TOOL_NAMES)
+        if wanted == has_tools:
+            return scope
+        kept = [tool for tool in scope.tools.values() if tool.name not in bot_mail_tools.TOOL_NAMES]
+        adjusted = replace(scope, tools=_tool_map([*kept, *(bot_mail_tools.TOOLS if wanted else ())]))
+        if self._scope is scope:
+            self._scope = adjusted
+        return adjusted
 
     async def _with_live_worker_tools(self, scope: OpsScope, *, session_key: str | None = None) -> OpsScope:
         """Mount live worker coordinator tools when enabled in settings or inside a ``SessionKind.TASK`` session."""
