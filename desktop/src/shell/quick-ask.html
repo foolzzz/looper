@@ -1239,6 +1239,7 @@
       <div id="recent-box" class="recent-box" aria-label="Recent messages"></div>
 
       <div id="live-workers-bar" class="live-workers-bar" role="region" aria-label="Live workers"></div>
+      <div id="bot-collab-bar" class="live-workers-bar" role="region" aria-label="Bot collaboration mentions"></div>
       <div id="specialist-bar" class="specialist-bar" role="region" aria-label="Resident specialist"></div>
       <div id="lw-live-preview" class="lw-live-preview" aria-live="polite"></div>
 
@@ -1272,6 +1273,12 @@
       const dropOverlayEl = document.getElementById("drop-overlay");
       const targetPrefixEl = document.getElementById("target-prefix");
       const targetSelect = document.getElementById("target-select");
+      const botCollabBar = document.getElementById("bot-collab-bar");
+      let botCollabRooms = [];
+      let botCollabDirectory = [];
+      let botCollabRoomsEnabled = false;
+      let botCollabMailEnabled = false;
+      let activeRoomMembers = [];
       const sessionPickerWrapEl = document.getElementById("session-picker-wrap");
       const sessionSelect = document.getElementById("session-select");
       const btnCreateSession = document.getElementById("btn-create-session");
@@ -1559,6 +1566,12 @@
         }
         if (t.kind === "specialist") {
           return `specialist:${t.specialistId || t.id}`;
+        }
+        if (t.kind === "bot-room") {
+          return `bot-room:${t.roomId || t.id}`;
+        }
+        if (t.kind === "bot-mail") {
+          return `bot-mail:${t.botId || t.id}`;
         }
         if (t.kind === "planner") return `planner:${t.taskId || t.id}`;
         return `manager:${t.id}`;
@@ -2022,6 +2035,50 @@
           targetSelect.appendChild(group);
         }
 
+        if (botCollabRoomsEnabled && botCollabRooms.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = tx("多 Bot 协作群", "Bot Group Rooms");
+          for (const room of botCollabRooms) {
+            const roomTarget = {
+              kind: "bot-room",
+              id: room.roomId,
+              roomId: room.roomId,
+              name: room.name || room.roomId,
+              topic: room.topic || "",
+              canSend: true,
+            };
+            orderedTargets.push(roomTarget);
+            const opt = document.createElement("option");
+            opt.value = targetKey(roomTarget);
+            opt.textContent = `#${roomTarget.name}`;
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (botCollabMailEnabled && botCollabDirectory.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = tx("跨 Bot 异步邮件", "Async Bot Mail");
+          for (const bot of botCollabDirectory) {
+            if (!bot.id || bot.id === "manager") continue;
+            const mailTarget = {
+              kind: "bot-mail",
+              id: bot.id,
+              botId: bot.id,
+              name: bot.name || bot.id,
+              canSend: true,
+            };
+            orderedTargets.push(mailTarget);
+            const opt = document.createElement("option");
+            opt.value = targetKey(mailTarget);
+            opt.textContent = `✉ @${mailTarget.name}`;
+            group.appendChild(opt);
+          }
+          if (group.children.length > 0) {
+            targetSelect.appendChild(group);
+          }
+        }
+
         if (orderedTargets.some((t) => targetKey(t) === prev)) {
           targetSelect.value = prev;
           selectedTargetKey = prev;
@@ -2080,6 +2137,18 @@
           nextText = tx(
             `直连专岗 ${target.name}（独立工作树与长期记忆）`,
             `Direct to specialist ${target.name} (isolated worktree & memory)`,
+          );
+        } else if (target && target.kind === "bot-room") {
+          nextBadge = `#${target.name}`;
+          nextText = tx(
+            `发帖到多 Bot 协作群 #${target.name}（使用 @Bot 精准唤醒成员）`,
+            `Post to Bot Group Room #${target.name} (use @Bot to wake members)`,
+          );
+        } else if (target && target.kind === "bot-mail") {
+          nextBadge = `✉ @${target.name}`;
+          nextText = tx(
+            `向 @${target.name} 发送异步 Bot Mail（question，对方回复后自动回唤）`,
+            `Send async Bot Mail (question) to @${target.name}`,
           );
         } else if (target && target.kind === "new-session") {
           nextBadge = tx("新会话", "New");
@@ -3600,6 +3669,43 @@
         }
       }
 
+      function renderBotCollabMentionBar() {
+        if (!botCollabBar) return;
+        botCollabBar.textContent = "";
+        const target = getSelectedTarget();
+        if (!target || target.kind !== "bot-room" || !Array.isArray(activeRoomMembers) || activeRoomMembers.length === 0) {
+          botCollabBar.classList.remove("visible");
+          return;
+        }
+        const selectable = activeRoomMembers.filter((m) => !m.muted && m.role !== "observer");
+        if (selectable.length === 0) {
+          botCollabBar.classList.remove("visible");
+          return;
+        }
+        botCollabBar.classList.add("visible");
+        for (const member of selectable.slice(0, 6)) {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "lw-pill";
+          pill.textContent = `@${member.botId}`;
+          pill.title = tx(
+            `插入 @${member.botId}（${member.role}）`,
+            `Insert @${member.botId} (${member.role})`,
+          );
+          pill.addEventListener("click", () => {
+            const token = `@${member.botId} `;
+            const cur = inputEl.value || "";
+            if (!cur.includes(`@${member.botId}`)) {
+              inputEl.value = cur.length > 0 && !cur.endsWith(" ") ? `${cur} ${token}` : `${cur}${token}`;
+            }
+            inputEl.focus();
+            autoGrowPrompt();
+            renderRouteHintPreview();
+          });
+          botCollabBar.appendChild(pill);
+        }
+      }
+
       async function loadRecentForCurrentTarget() {
         const target = getSelectedTarget();
         currentSessionId =
@@ -3611,6 +3717,41 @@
         recentBox.classList.remove("reply-ready");
         renderSpecialistBar();
         applyLiveWorkerInputMode();
+        if (target.kind === "bot-room") {
+          resetLiveWorkersState();
+          activeRoomMembers = [];
+          renderBotCollabMentionBar();
+          if (typeof api.getBotGroupRoom === "function") {
+            try {
+              const roomRes = await api.getBotGroupRoom({ roomId: target.roomId || target.id, limit: 5 });
+              if (roomRes && roomRes.ok) {
+                activeRoomMembers = Array.isArray(roomRes.members) ? roomRes.members : [];
+                renderBotCollabMentionBar();
+                const preview = (Array.isArray(roomRes.messages) ? roomRes.messages : [])
+                  .slice(-3)
+                  .map((m) => ({
+                    messageId: m.messageId,
+                    role: m.senderKind === "operator" ? "user" : m.senderId || "assistant",
+                    content: m.body,
+                    createdAt: m.createdAt || "",
+                  }));
+                renderRecentMessages(preview);
+                return;
+              }
+            } catch {
+              // Ignore room preview fetch errors
+            }
+          }
+          renderRecentMessages([]);
+          return;
+        }
+        activeRoomMembers = [];
+        renderBotCollabMentionBar();
+        if (target.kind === "bot-mail") {
+          resetLiveWorkersState();
+          renderRecentMessages([]);
+          return;
+        }
         void refreshRouteEventsForCurrentTarget();
         const activeTaskId = getActiveTaskIdForTarget(target);
         if (activeTaskId) {
@@ -3773,13 +3914,32 @@
 
       async function refreshContext() {
         try {
-          const [targetsRes, gatesRes, workItemsRes] = await Promise.all([
+          const [targetsRes, gatesRes, workItemsRes, botCollabRes] = await Promise.all([
             api.getQuickAskTargets(),
             api.getQuickAskPendingGates(),
             typeof api.listWorkItems === "function"
               ? api.listWorkItems({ needsYouOnly: true, limit: 10 }).catch(() => null)
               : Promise.resolve(null),
+            typeof api.getBotCollabSummary === "function"
+              ? api.getBotCollabSummary({ limit: 12 }).catch(() => null)
+              : Promise.resolve(null),
           ]);
+          if (botCollabRes && botCollabRes.ok) {
+            botCollabRoomsEnabled = Boolean(botCollabRes.roomsEnabled);
+            botCollabMailEnabled = Boolean(botCollabRes.mailEnabled);
+            botCollabRooms = Array.isArray(botCollabRes.rooms) ? botCollabRes.rooms : [];
+            if (botCollabMailEnabled && typeof api.getBotCollabDirectory === "function") {
+              const dirRes = await api.getBotCollabDirectory().catch(() => null);
+              botCollabDirectory = dirRes && dirRes.ok && Array.isArray(dirRes.bots) ? dirRes.bots : [];
+            } else {
+              botCollabDirectory = [];
+            }
+          } else {
+            botCollabRoomsEnabled = false;
+            botCollabMailEnabled = false;
+            botCollabRooms = [];
+            botCollabDirectory = [];
+          }
           if (targetsRes && Array.isArray(targetsRes.targets) && targetsRes.targets.length > 0) {
             targets = targetsRes.targets;
             renderTargets();
@@ -3950,6 +4110,64 @@
         );
 
         try {
+          if (target.kind === "bot-room") {
+            const roomRes = await api.postBotGroupRoomMessage({
+              roomId: target.roomId || target.id,
+              body: text,
+            });
+            if (roomRes && roomRes.ok) {
+              inputEl.value = "";
+              attachments = [];
+              renderChips();
+              resetContextSnapState();
+              autoGrowPrompt();
+              const woken = Array.isArray(roomRes.wokenBots) ? roomRes.wokenBots : [];
+              const wokenSuffix =
+                woken.length > 0
+                  ? tx(`（已唤醒 ${woken.map((b) => "@" + b).join(", ")}）`, ` (woke ${woken.map((b) => "@" + b).join(", ")})`)
+                  : "";
+              setStatus(tx(`已发送到 #${target.name}${wokenSuffix}`, `Posted to #${target.name}${wokenSuffix}`), "ok");
+              if (openAfter) {
+                void api.openWorkspaceHash(`#work?bot_room=${encodeURIComponent(target.roomId || target.id)}`, {
+                  popout: false,
+                });
+                setTimeout(() => api.closeQuickAsk(), 220);
+              } else {
+                await loadRecentForCurrentTarget();
+              }
+            } else {
+              setStatus((roomRes && roomRes.error) || tx("发送失败", "Failed to post to room"), "error");
+            }
+            return;
+          }
+          if (target.kind === "bot-mail") {
+            const firstLine = text.split(/\r?\n/, 1)[0].trim();
+            const subject = firstLine.length > 80 ? `${firstLine.slice(0, 79).trimEnd()}…` : firstLine || "Quick Ask";
+            const mailRes = await api.sendBotMail({
+              fromBotId: "manager",
+              toBotId: target.botId || target.id,
+              kind: "question",
+              subject,
+              body: text,
+            });
+            if (mailRes && mailRes.ok) {
+              inputEl.value = "";
+              attachments = [];
+              renderChips();
+              resetContextSnapState();
+              autoGrowPrompt();
+              setStatus(tx(`已发送异步邮件给 @${target.name}`, `Sent async Bot Mail to @${target.name}`), "ok");
+              if (openAfter && mailRes.thread && mailRes.thread.threadId) {
+                void api.openWorkspaceHash(`#work?bot_mail=${encodeURIComponent(mailRes.thread.threadId)}`, {
+                  popout: false,
+                });
+              }
+              setTimeout(() => api.closeQuickAsk(), 240);
+            } else {
+              setStatus((mailRes && mailRes.error) || tx("发送邮件失败", "Failed to send Bot Mail"), "error");
+            }
+            return;
+          }
           const targetSessionId =
             target.kind === "session"
               ? target.sessionId || currentSessionId

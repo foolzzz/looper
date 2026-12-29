@@ -156,7 +156,11 @@ import {
 import {
   type DesktopRealtimeEvent,
   MainSseClient,
+  isBotMailOperatorEscalation,
+  isBotRoomOperatorEscalation,
   isFleetPulseTopic,
+  parseBotMailUpdatedEvent,
+  parseBotRoomMessageEvent,
   parseContractGateBlockedEvent,
   parseWorkItemNeedsYouEvent,
   parseWorkItemUpdatedEvent,
@@ -164,6 +168,11 @@ import {
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
 } from "./sse-client";
+import {
+  type BotCollabSummaryResult,
+  fetchBotCollabSummary,
+  registerBotCollabIpc,
+} from "./ipc-bot-collab";
 import {
   type WorkItem,
   type WorkItemAnswerInput,
@@ -339,6 +348,7 @@ let latestWaitingUserGates: TrayGateItem[] = [];
 let latestWaitingUserGatesTotal = 0;
 let latestNeedsYouWorkItems: WorkItem[] = [];
 let latestNeedsYouWorkItemsTotal = 0;
+let latestBotCollabSummary: BotCollabSummaryResult | null = null;
 const latestBlockedContractGates = new Map<
   string,
   {
@@ -1294,6 +1304,8 @@ function getCurrentNeedsYouCount(): number {
     attentionTasksCount: latestSummary.attentionTasks,
     needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
     blockedContractGatesCount: latestBlockedContractGates.size,
+    pendingBotHandoffsCount: latestBotCollabSummary?.pendingHandoffCount ?? 0,
+    circuitBrokenBotMailCount: latestBotCollabSummary?.circuitBrokenCount ?? 0,
   });
 }
 
@@ -1324,6 +1336,7 @@ function buildShellState() {
     needsYouWorkItems: latestNeedsYouWorkItems,
     needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
     blockedContractGatesCount: latestBlockedContractGates.size,
+    botCollabSummary: latestBotCollabSummary,
     preferredIdeApp: preferredIdeApp ?? null,
     shortcuts: shortcutManager?.getState(),
     standaloneEngine: standaloneEngine?.getSnapshot() ?? null,
@@ -1699,6 +1712,46 @@ function handleM1RealtimeEvent(ev: DesktopRealtimeEvent): void {
         targetHash,
       });
     }
+    return;
+  }
+
+  if (ev.type === "bot_mail.updated") {
+    const parsed = parseBotMailUpdatedEvent(ev);
+    if (parsed && isBotMailOperatorEscalation(parsed)) {
+      const targetHash = parsed.workItemId
+        ? `#work?work_item=${encodeURIComponent(parsed.workItemId)}&bot_mail=${encodeURIComponent(parsed.threadId)}`
+        : `#work?bot_mail=${encodeURIComponent(parsed.threadId)}`;
+      const routePair =
+        parsed.fromBotId && parsed.toBotId
+          ? `${parsed.fromBotId} → ${parsed.toBotId}`
+          : parsed.threadId;
+      dispatchQuietAwareNotification({
+        title: `Looper · ${serverDisplayName}`,
+        body: tx(
+          `跨 Bot 邮件已熔断，需要人工介入 (${routePair})`,
+          `Bot Mail circuit-broken — operator review needed (${routePair})`,
+        ),
+        eventKind: "bot_mail",
+        targetHash,
+      });
+    }
+    return;
+  }
+
+  if (ev.type === "bot_room.message") {
+    const parsed = parseBotRoomMessageEvent(ev);
+    if (parsed && isBotRoomOperatorEscalation(parsed)) {
+      const targetHash = `#work?bot_room=${encodeURIComponent(parsed.roomId)}`;
+      dispatchQuietAwareNotification({
+        title: `Looper · ${serverDisplayName}`,
+        body: tx(
+          `多 Bot 协作群已达自动轮次上限，需要人工介入 (${parsed.roomId})`,
+          `Bot Group Room hit auto-round limit — operator review needed (${parsed.roomId})`,
+        ),
+        eventKind: "bot_mail",
+        targetHash,
+      });
+    }
   }
 }
 
@@ -1946,35 +1999,38 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   latestSummary = summary;
 
   if (summary.reachable) {
-    const [gatesResult, attentionCount, runningTasks, fleetPulse, workItemsRes] = await Promise.all([
-      fetchWaitingUserGates({
-        baseUrl,
-        bearerToken,
-        cookieHeader,
-        pinnedSha256,
-        limit: 10,
-      }),
-      fetchAttentionCountIfEnabled({
-        baseUrl,
-        bearerToken,
-        cookieHeader,
-        pinnedSha256,
-      }),
-      fetchRunningTasksForTray(auth, 8),
-      fetchFleetPulseSnapshot({ ...auth, limit: 30 }),
-      listWorkItems({ ...auth, needsYouOnly: true, limit: 10 }).catch(() => ({
-        supported: false,
-        items: [] as WorkItem[],
-        total: 0,
-        nextCursor: null,
-      })),
-    ]);
+    const [gatesResult, attentionCount, runningTasks, fleetPulse, workItemsRes, botCollabRes] =
+      await Promise.all([
+        fetchWaitingUserGates({
+          baseUrl,
+          bearerToken,
+          cookieHeader,
+          pinnedSha256,
+          limit: 10,
+        }),
+        fetchAttentionCountIfEnabled({
+          baseUrl,
+          bearerToken,
+          cookieHeader,
+          pinnedSha256,
+        }),
+        fetchRunningTasksForTray(auth, 8),
+        fetchFleetPulseSnapshot({ ...auth, limit: 30 }),
+        listWorkItems({ ...auth, needsYouOnly: true, limit: 10 }).catch(() => ({
+          supported: false,
+          items: [] as WorkItem[],
+          total: 0,
+          nextCursor: null,
+        })),
+        fetchBotCollabSummary(auth, { limit: 12 }).catch(() => null),
+      ]);
     latestWaitingUserGates = gatesResult.gates;
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
     latestRunningTasks = runningTasks;
     latestNeedsYouWorkItems = workItemsRes.supported ? workItemsRes.items : [];
     latestNeedsYouWorkItemsTotal = workItemsRes.supported ? workItemsRes.total : 0;
+    latestBotCollabSummary = botCollabRes && botCollabRes.ok ? botCollabRes : null;
     if (fleetPulse) {
       fleetPulseStore.applySnapshot(fleetPulse);
     }
@@ -1990,6 +2046,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
     latestAttentionTotal = null;
     latestNeedsYouWorkItems = [];
     latestNeedsYouWorkItemsTotal = 0;
+    latestBotCollabSummary = null;
     latestBlockedContractGates.clear();
     latestRunningTasks = [];
     latestConsensusConcernsByTask.clear();
@@ -3214,6 +3271,9 @@ function updateTrayMenu(): void {
     needsYouWorkItems: latestNeedsYouWorkItems,
     needsYouWorkItemsTotal: latestNeedsYouWorkItemsTotal,
     blockedContractGatesCount: latestBlockedContractGates.size,
+    pendingBotMailCount: latestBotCollabSummary?.openMailCount ?? 0,
+    pendingBotHandoffsCount: latestBotCollabSummary?.pendingHandoffCount ?? 0,
+    circuitBrokenBotMailCount: latestBotCollabSummary?.circuitBrokenCount ?? 0,
     runningTasks: runningTasksWithConsensus,
     activeSessions: fleetSnap.activeSessions,
     activeWorkers: fleetSnap.activeWorkers,
@@ -5464,6 +5524,21 @@ function registerIpcHandlers(): void {
     onServiceRunningChange: (running) => {
       latestDesktopServiceRunning = running;
       updateTrayMenu();
+    },
+  });
+
+  registerBotCollabIpc({
+    ipcMain,
+    isTrustedShellSender,
+    getActiveServerAuthParams,
+    onSummaryUpdated: (summary) => {
+      latestBotCollabSummary = summary;
+      if (process.platform === "darwin" && app.dock) {
+        const nextCount = getCurrentNeedsYouCount();
+        app.dock.setBadge(latestSummary.reachable && nextCount > 0 ? String(nextCount) : "");
+      }
+      updateTrayMenu();
+      broadcastShellState();
     },
   });
 

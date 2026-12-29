@@ -5,6 +5,7 @@ export type DesktopNotificationEventKind =
   | "chat"
   | "work_item"
   | "contract_gate"
+  | "bot_mail"
   | "generic";
 
 /** Operator is actively interacting with the machine (< 60s since last input). */
@@ -174,7 +175,8 @@ export function shouldSuppressDesktopNotification(input: NotificationSuppression
     if (
       input.eventKind === "gate" ||
       input.eventKind === "work_item" ||
-      input.eventKind === "contract_gate"
+      input.eventKind === "contract_gate" ||
+      input.eventKind === "bot_mail"
     ) {
       if (!active) {
         return false;
@@ -214,7 +216,8 @@ export function shouldSuppressDesktopNotification(input: NotificationSuppression
     target?.section === "gates" ||
     input.eventKind === "gate" ||
     input.eventKind === "work_item" ||
-    input.eventKind === "contract_gate"
+    input.eventKind === "contract_gate" ||
+    input.eventKind === "bot_mail"
   ) {
     return active.section === "gates" || active.section === "work";
   }

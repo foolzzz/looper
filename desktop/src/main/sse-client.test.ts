@@ -7,8 +7,12 @@ import {
   SseFrameParser,
   buildSseStreamUrl,
   computeSseBackoffMs,
+  isBotMailOperatorEscalation,
+  isBotRoomOperatorEscalation,
   isFleetPulseTopic,
   parseAutomationRunUpdatedEvent,
+  parseBotMailUpdatedEvent,
+  parseBotRoomMessageEvent,
   parseContractGateBlockedEvent,
   parseWorkItemNeedsYouEvent,
   parseWorkItemUpdatedEvent,
@@ -123,6 +127,8 @@ describe("SseFrameParser and topic helpers", () => {
       "work_item.needs_you",
       "automation.run_updated",
       "contract_gate.blocked",
+      "bot_mail.updated",
+      "bot_room.message",
     ]) {
       expect(shouldRefreshTrayForEvent(topic)).toBe(true);
       expect(shouldForwardEventToRenderers(topic)).toBe(true);
@@ -218,6 +224,100 @@ describe("SseFrameParser and topic helpers", () => {
       gateReasons: ["protected_path_touched"],
       workItemId: "wi_456",
     });
+
+    const mailRoutine = parseBotMailUpdatedEvent({
+      type: "bot_mail.updated",
+      event: "bot_mail.updated",
+      id: "ep1:5",
+      data: {
+        thread_id: "bmt_1",
+        message_id: "bmm_1",
+        kind: "question",
+        status: "open",
+        from_bot_id: "bot-architect",
+        to_bot_id: "bot-reviewer",
+        work_item_id: "wi_456",
+        wakes_target: true,
+        wake_suppressed_reason: null,
+        updated_at: "2026-12-29T12:00:00Z",
+      },
+    });
+    expect(mailRoutine).toEqual({
+      threadId: "bmt_1",
+      messageId: "bmm_1",
+      kind: "question",
+      status: "open",
+      fromBotId: "bot-architect",
+      toBotId: "bot-reviewer",
+      workItemId: "wi_456",
+      wakesTarget: true,
+      wakeSuppressedReason: null,
+      updatedAt: "2026-12-29T12:00:00Z",
+    });
+    expect(isBotMailOperatorEscalation(mailRoutine!)).toBe(false);
+
+    const mailBroken = parseBotMailUpdatedEvent({
+      type: "bot_mail.updated",
+      event: "bot_mail.updated",
+      id: "ep1:6",
+      data: {
+        thread_id: "bmt_2",
+        message_id: "bmm_4",
+        kind: "question",
+        status: "circuit_broken",
+        from_bot_id: "bot-architect",
+        to_bot_id: "bot-reviewer",
+        wakes_target: false,
+        wake_suppressed_reason: "hop_limit_reached",
+      },
+    });
+    expect(isBotMailOperatorEscalation(mailBroken!)).toBe(true);
+
+    const roomMsg = parseBotRoomMessageEvent({
+      type: "bot_room.message",
+      event: "bot_room.message",
+      id: "ep1:7",
+      data: {
+        room_id: "bgr_1",
+        message_id: "bgrm_1",
+        sender_kind: "bot",
+        sender_id: "bot-architect",
+        mentions: ["bot-reviewer"],
+        woken_bots: ["bot-reviewer"],
+        suppressed_bots: [],
+        wake_suppressed_reason: null,
+        auto_round_count: 1,
+        created_at: "2026-12-29T12:01:00Z",
+      },
+    });
+    expect(roomMsg).toEqual({
+      roomId: "bgr_1",
+      messageId: "bgrm_1",
+      senderKind: "bot",
+      senderId: "bot-architect",
+      mentions: ["bot-reviewer"],
+      wokenBots: ["bot-reviewer"],
+      suppressedBots: [],
+      wakeSuppressedReason: null,
+      autoRoundCount: 1,
+      createdAt: "2026-12-29T12:01:00Z",
+    });
+    expect(isBotRoomOperatorEscalation(roomMsg!)).toBe(false);
+
+    const roomEscalated = parseBotRoomMessageEvent({
+      type: "bot_room.message",
+      event: "bot_room.message",
+      id: "ep1:8",
+      data: {
+        room_id: "bgr_1",
+        message_id: "bgrm_6",
+        sender_kind: "system",
+        sender_id: "system",
+        wake_suppressed_reason: "auto_round_limit",
+        auto_round_count: 6,
+      },
+    });
+    expect(isBotRoomOperatorEscalation(roomEscalated!)).toBe(true);
   });
 });
 
