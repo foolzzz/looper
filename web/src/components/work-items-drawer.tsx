@@ -6,8 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Link2,
   ListChecks,
   Loader2,
+  Mail,
+  MessagesSquare,
   PlayCircle,
   RefreshCw,
   X,
@@ -19,10 +22,13 @@ import { NeedsYouCard } from "@/components/needs-you-card";
 import {
   cancelWorkItem,
   doneWorkItem,
+  getWorkItem,
   isFeatureUnavailableError,
   isVersionConflictError,
   listWorkItems,
   type WorkItem,
+  type WorkItemEvent,
+  type WorkItemLink,
 } from "@/lib/api-work-items";
 import { useWorkLocale } from "@/lib/i18n";
 import { useRealtimeTopic } from "@/lib/polling";
@@ -36,6 +42,8 @@ export interface WorkItemsDrawerProps {
   onClose: () => void;
   managerId?: string | null;
   projectId?: string | null;
+  onOpenBotMail?: (threadId: string, workItemId?: string) => void;
+  onOpenBotRoom?: (roomId: string, workItemId?: string) => void;
 }
 
 function formatCountdown(iso: string | null, tx: (zh: string, en: string) => string): string {
@@ -72,7 +80,14 @@ function wakeSourceLabel(kind: string | null, tx: (zh: string, en: string) => st
  * Zero startup requests: fetches `/api/v1/work_items/list` and subscribes to SSE ONLY while `open` is true.
  * Groups items in strict priority order: Needs you -> In progress -> Waiting -> Planned -> Done.
  */
-export function WorkItemsDrawer({ open, onClose, managerId = null, projectId = null }: WorkItemsDrawerProps) {
+export function WorkItemsDrawer({
+  open,
+  onClose,
+  managerId = null,
+  projectId = null,
+  onOpenBotMail,
+  onOpenBotRoom,
+}: WorkItemsDrawerProps) {
   const { tx } = useWorkLocale();
   const [items, setItems] = useState<WorkItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -309,12 +324,18 @@ export function WorkItemsDrawer({ open, onClose, managerId = null, projectId = n
                 ) : (
                   <div className="space-y-2.5">
                     {groups.needsYou.map((item) => (
-                      <NeedsYouCard
-                        key={`${item.item_id}-${item.version}`}
-                        item={item}
-                        onAnswered={handleAnswered}
-                        onReload={() => void loadItems()}
-                      />
+                      <div key={`${item.item_id}-${item.version}`} className="space-y-1">
+                        <NeedsYouCard
+                          item={item}
+                          onAnswered={handleAnswered}
+                          onReload={() => void loadItems()}
+                        />
+                        <WorkItemCollabLinks
+                          item={item}
+                          onOpenBotMail={onOpenBotMail}
+                          onOpenBotRoom={onOpenBotRoom}
+                        />
+                      </div>
                     ))}
                   </div>
                 )}
@@ -336,6 +357,8 @@ export function WorkItemsDrawer({ open, onClose, managerId = null, projectId = n
                         busy={busyId === item.item_id}
                         onDone={() => void handleStatusAction(item, "done")}
                         onCancel={() => void handleStatusAction(item, "cancel")}
+                        onOpenBotMail={onOpenBotMail}
+                        onOpenBotRoom={onOpenBotRoom}
                       />
                     ))}
                   </ul>
@@ -367,6 +390,8 @@ export function WorkItemsDrawer({ open, onClose, managerId = null, projectId = n
                         }
                         onDone={() => void handleStatusAction(item, "done")}
                         onCancel={() => void handleStatusAction(item, "cancel")}
+                        onOpenBotMail={onOpenBotMail}
+                        onOpenBotRoom={onOpenBotRoom}
                       />
                     ))}
                   </ul>
@@ -387,6 +412,8 @@ export function WorkItemsDrawer({ open, onClose, managerId = null, projectId = n
                         busy={busyId === item.item_id}
                         onDone={() => void handleStatusAction(item, "done")}
                         onCancel={() => void handleStatusAction(item, "cancel")}
+                        onOpenBotMail={onOpenBotMail}
+                        onOpenBotRoom={onOpenBotRoom}
                       />
                     ))}
                   </ul>
@@ -443,49 +470,234 @@ function WorkItemCompactRow({
   subtitle,
   onDone,
   onCancel,
+  onOpenBotMail,
+  onOpenBotRoom,
 }: {
   item: WorkItem;
   busy: boolean;
   subtitle?: string;
   onDone: () => void;
   onCancel: () => void;
+  onOpenBotMail?: (threadId: string, workItemId?: string) => void;
+  onOpenBotRoom?: (roomId: string, workItemId?: string) => void;
 }) {
   const { tx } = useWorkLocale();
   return (
     <li
       data-work-item-row={item.item_id}
-      className="flex items-start justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-xs"
+      className="rounded-md border border-border bg-card px-3 py-2 text-xs"
     >
-      <div className="min-w-0 flex-1">
-        <p className="break-words font-medium text-foreground">{item.title}</p>
-        {subtitle ? (
-          <p className="mt-0.5 break-words text-[11px] text-muted-foreground">{subtitle}</p>
-        ) : item.summary ? (
-          <p className="mt-0.5 line-clamp-2 break-words text-[11px] text-muted-foreground">{item.summary}</p>
-        ) : null}
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="break-words font-medium text-foreground">{item.title}</p>
+          {subtitle ? (
+            <p className="mt-0.5 break-words text-[11px] text-muted-foreground">{subtitle}</p>
+          ) : item.summary ? (
+            <p className="mt-0.5 line-clamp-2 break-words text-[11px] text-muted-foreground">{item.summary}</p>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onDone}
+            aria-label={tx(`标记完成：${item.title}`, `Mark done: ${item.title}`)}
+            title={tx("标记完成", "Mark done")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onCancel}
+            aria-label={tx(`取消事项：${item.title}`, `Cancel: ${item.title}`)}
+            title={tx("取消", "Cancel")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11"
+          >
+            <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onDone}
-          aria-label={tx(`标记完成：${item.title}`, `Mark done: ${item.title}`)}
-          title={tx("标记完成", "Mark done")}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onCancel}
-          aria-label={tx(`取消事项：${item.title}`, `Cancel: ${item.title}`)}
-          title={tx("取消", "Cancel")}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45 pointer-coarse:h-11 pointer-coarse:w-11"
-        >
-          <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-      </div>
+      <WorkItemCollabLinks
+        item={item}
+        onOpenBotMail={onOpenBotMail}
+        onOpenBotRoom={onOpenBotRoom}
+      />
     </li>
+  );
+}
+
+function WorkItemCollabLinks({
+  item,
+  onOpenBotMail,
+  onOpenBotRoom,
+}: {
+  item: WorkItem;
+  onOpenBotMail?: (threadId: string, workItemId?: string) => void;
+  onOpenBotRoom?: (roomId: string, workItemId?: string) => void;
+}) {
+  const { tx } = useWorkLocale();
+  const [expanded, setExpanded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [links, setLinks] = useState<WorkItemLink[] | null>(null);
+  const [events, setEvents] = useState<WorkItemEvent[] | null>(null);
+
+  const directMailRef =
+    item.source_kind === "bot_mail_thread" && item.source_ref ? item.source_ref : null;
+  const directRoomRef =
+    item.source_kind === "bot_group_room" && item.source_ref ? item.source_ref : null;
+
+  const toggleExpand = async () => {
+    const next = !expanded;
+    setExpanded(next);
+    if (next && links === null && !loading) {
+      setLoading(true);
+      try {
+        const res = await getWorkItem(item.item_id, { include_links: true, include_events: true });
+        setLinks(res.links ?? []);
+        setEvents(res.events ?? []);
+      } catch {
+        setLinks([]);
+        setEvents([]);
+      } finally {
+        setLoading(false);
+      }
+    }
+  };
+
+  const collabLinks = useMemo(
+    () => (links ?? []).filter((l) => l.target_kind === "bot_mail_thread" || l.target_kind === "bot_group_room"),
+    [links],
+  );
+
+  const collabEvents = useMemo(
+    () =>
+      (events ?? []).filter(
+        (ev) =>
+          typeof ev.payload?.thread_id === "string"
+          || typeof ev.payload?.handoff_to === "string"
+          || typeof ev.payload?.room_id === "string",
+      ),
+    [events],
+  );
+
+  if (!onOpenBotMail && !onOpenBotRoom && !directMailRef && !directRoomRef) return null;
+
+  return (
+    <div className="mt-1.5 space-y-1.5 border-t border-border/50 pt-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {directMailRef && (
+          <button
+            type="button"
+            onClick={() => onOpenBotMail?.(directMailRef, item.item_id)}
+            data-work-item-bot-mail={directMailRef}
+            className="inline-flex items-center gap-1 rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <Mail className="h-2.5 w-2.5" aria-hidden="true" />
+            {directMailRef}
+          </button>
+        )}
+        {directRoomRef && (
+          <button
+            type="button"
+            onClick={() => onOpenBotRoom?.(directRoomRef, item.item_id)}
+            data-work-item-bot-room={directRoomRef}
+            className="inline-flex items-center gap-1 rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <MessagesSquare className="h-2.5 w-2.5" aria-hidden="true" />
+            {directRoomRef}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => void toggleExpand()}
+          aria-expanded={expanded}
+          data-work-item-collab-toggle={item.item_id}
+          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
+          {expanded ? tx("收起协作关联", "Hide collaboration") : tx("协作关联", "Collaboration")}
+        </button>
+      </div>
+
+      {expanded && (
+        <div data-work-item-collab-details={item.item_id} className="space-y-1.5 pl-1 text-[11px]">
+          {loading ? (
+            <span className="inline-flex items-center gap-1 text-muted-foreground">
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              {tx("加载关联…", "Loading links…")}
+            </span>
+          ) : collabLinks.length === 0 && collabEvents.length === 0 ? (
+            <p className="text-muted-foreground">
+              {tx("暂无关联的 Bot 邮件或协作群。", "No linked Bot Mail threads or Group Rooms.")}
+            </p>
+          ) : (
+            <>
+              {collabLinks.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {collabLinks.map((link) => {
+                    const isMail = link.target_kind === "bot_mail_thread";
+                    return (
+                      <button
+                        key={link.link_id}
+                        type="button"
+                        onClick={() =>
+                          isMail
+                            ? onOpenBotMail?.(link.target_ref, item.item_id)
+                            : onOpenBotRoom?.(link.target_ref, item.item_id)
+                        }
+                        data-work-item-link-kind={link.target_kind}
+                        data-work-item-link-ref={link.target_ref}
+                        className="inline-flex items-center gap-1 rounded border border-primary/35 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        {isMail ? (
+                          <Mail className="h-2.5 w-2.5" aria-hidden="true" />
+                        ) : (
+                          <MessagesSquare className="h-2.5 w-2.5" aria-hidden="true" />
+                        )}
+                        <span>{link.target_ref}</span>
+                        {link.relation && (
+                          <span className="text-[9px] opacity-75">({link.relation})</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {collabEvents.length > 0 && (
+                <ul className="space-y-1 text-[10px] text-muted-foreground">
+                  {collabEvents.slice(-3).map((ev) => {
+                    const handoffFrom = typeof ev.payload?.handoff_from === "string" ? ev.payload.handoff_from : null;
+                    const handoffTo = typeof ev.payload?.handoff_to === "string" ? ev.payload.handoff_to : null;
+                    const threadId = typeof ev.payload?.thread_id === "string" ? ev.payload.thread_id : null;
+                    return (
+                      <li key={ev.event_id} className="flex flex-wrap items-center gap-1">
+                        {handoffFrom && handoffTo ? (
+                          <span>
+                            {tx(`交接：${handoffFrom} → ${handoffTo}`, `Handoff: ${handoffFrom} → ${handoffTo}`)}
+                          </span>
+                        ) : (
+                          <span>{ev.event_type}</span>
+                        )}
+                        {threadId && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenBotMail?.(threadId, item.item_id)}
+                            className="font-mono text-primary underline-offset-2 hover:underline"
+                          >
+                            {threadId}
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, ListChecks, Maximize2, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, ListChecks, Mail, Maximize2, MessagesSquare, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -35,6 +35,8 @@ import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
 import { WorkBrainstormModal } from "@/components/work-brainstorm-modal";
 import { WorkItemsDrawer } from "@/components/work-items-drawer";
+import { BotMailDrawer } from "@/components/bot-mail-drawer";
+import { BotGroupRoomPanel } from "@/components/bot-group-room-panel";
 import { WorkQuickSquadModal } from "@/components/work-quick-squad-modal";
 import { WorkRoomPanel } from "@/components/work-room-panel";
 import {
@@ -528,11 +530,31 @@ function WorkPageContent({
   const [quickSquadOpen, setQuickSquadOpen] = useState(false);
   const [brainstormOpen, setBrainstormOpen] = useState(false);
   const [workItemsOpen, setWorkItemsOpen] = useState(false);
+  const [botMailOpen, setBotMailOpen] = useState(false);
+  const [botMailThreadId, setBotMailThreadId] = useState<string | null>(null);
+  const [botRoomsOpen, setBotRoomsOpen] = useState(false);
+  const [botRoomId, setBotRoomId] = useState<string | null>(null);
 
   useEffect(() => {
     const onOpenWorkItems = () => setWorkItemsOpen(true);
+    const onOpenBotMail = (event: Event) => {
+      const detail = (event as CustomEvent<{ threadId?: string }>).detail;
+      setBotMailThreadId(detail?.threadId ?? null);
+      setBotMailOpen(true);
+    };
+    const onOpenBotRooms = (event: Event) => {
+      const detail = (event as CustomEvent<{ roomId?: string }>).detail;
+      setBotRoomId(detail?.roomId ?? null);
+      setBotRoomsOpen(true);
+    };
     window.addEventListener("looper:open-work-items", onOpenWorkItems);
-    return () => window.removeEventListener("looper:open-work-items", onOpenWorkItems);
+    window.addEventListener("looper:open-bot-mail", onOpenBotMail);
+    window.addEventListener("looper:open-bot-rooms", onOpenBotRooms);
+    return () => {
+      window.removeEventListener("looper:open-work-items", onOpenWorkItems);
+      window.removeEventListener("looper:open-bot-mail", onOpenBotMail);
+      window.removeEventListener("looper:open-bot-rooms", onOpenBotRooms);
+    };
   }, []);
   const [finder, setFinder] = useState(true);
   const [drawers, setDrawers] = useState<Drawer[]>([]);
@@ -2432,6 +2454,32 @@ function WorkPageContent({
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      setBotMailThreadId(null);
+                      setBotMailOpen(true);
+                    }}
+                    aria-label={tx("Bot 异步邮件", "Bot Mail")}
+                    title={tx("Bot 异步邮件", "Bot Mail")}
+                    data-open-bot-mail=""
+                    className={cn(ICON_BTN, botMailOpen && ICON_BTN_ACTIVE)}
+                  >
+                    <Mail className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBotRoomId(null);
+                      setBotRoomsOpen(true);
+                    }}
+                    aria-label={tx("多 Bot 协作群", "Bot Group Rooms")}
+                    title={tx("多 Bot 协作群", "Bot Group Rooms")}
+                    data-open-bot-rooms=""
+                    className={cn(ICON_BTN, botRoomsOpen && ICON_BTN_ACTIVE)}
+                  >
+                    <MessagesSquare className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setBrainstormOpen(true)}
                     aria-label={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
                     title={tx("多模型脑暴圆桌", "Multi-model brainstorm")}
@@ -3385,6 +3433,34 @@ function WorkPageContent({
       <WorkItemsDrawer
         open={workItemsOpen}
         onClose={() => setWorkItemsOpen(false)}
+        onOpenBotMail={(threadId) => {
+          setWorkItemsOpen(false);
+          setBotMailThreadId(threadId);
+          setBotMailOpen(true);
+        }}
+        onOpenBotRoom={(roomId) => {
+          setWorkItemsOpen(false);
+          setBotRoomId(roomId);
+          setBotRoomsOpen(true);
+        }}
+      />
+      <BotMailDrawer
+        open={botMailOpen}
+        initialThreadId={botMailThreadId}
+        onClose={() => setBotMailOpen(false)}
+        onOpenWorkItem={() => {
+          setBotMailOpen(false);
+          setWorkItemsOpen(true);
+        }}
+      />
+      <BotGroupRoomPanel
+        open={botRoomsOpen}
+        initialRoomId={botRoomId}
+        onClose={() => setBotRoomsOpen(false)}
+        onOpenWorkItem={() => {
+          setBotRoomsOpen(false);
+          setWorkItemsOpen(true);
+        }}
       />
       <WorkShortcutsHelpDialog
         open={shortcutsHelpOpen}
