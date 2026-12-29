@@ -36,11 +36,11 @@ REFUSE = [
     ("browser", "cookies", ["import-chrome", "--domain", "app.test"]),
     *(("desktop-service", sub, []) for sub in (
         "serve", "status", "stop", "print-launchd-plist",
-        "doctor", "install-agent", "uninstall-agent", "restart", "smoke",
+        "doctor", "install-agent", "uninstall-agent", "restart", "request-permissions", "smoke",
     )),
     *(("desktop", sub, []) for sub in (
         "serve", "status", "stop", "print-launchd-plist",
-        "doctor", "install-agent", "uninstall-agent", "restart", "smoke",
+        "doctor", "install-agent", "uninstall-agent", "restart", "request-permissions", "smoke",
     )),
     ("relay", "serve", []),
     ("relay", "token-create", ["--slug", "alice-mac"]),

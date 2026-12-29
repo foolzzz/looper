@@ -224,4 +224,55 @@ describe("DesktopDoctorChecklist", () => {
 
     expect(stopMock).toHaveBeenCalledTimes(1);
   });
+
+  it("triggers one-click requestPermissions registration from TCC permission rows", async () => {
+    const requestPermissionsMock = vi.fn(async () => ({
+      ok: true,
+      prompted: true,
+      accessibilityTrusted: false,
+      screenRecordingTrusted: false,
+    }));
+    const doctorMock = vi.fn(async () =>
+      makeSevenChecks({
+        accessibility_permission: {
+          status: "fail",
+          ok: false,
+          trusted: false,
+          detail: "Accessibility (AX) permission not granted",
+        },
+        screen_recording_permission: {
+          status: "fail",
+          ok: false,
+          trusted: false,
+          detail: "Screen Recording permission not granted",
+        },
+      }),
+    );
+
+    const bridge: DesktopDoctorBridge = {
+      doctor: doctorMock,
+      requestPermissions: requestPermissionsMock,
+      openSystemSettings: vi.fn(async () => ({ ok: true })),
+    };
+
+    await act(async () => {
+      root.render(<DesktopDoctorChecklist bridge={bridge} />);
+    });
+    await settle();
+
+    const registerBtn = host.querySelector<HTMLButtonElement>(
+      '[data-doctor-action="request-permissions-accessibility"]',
+    )!;
+    expect(registerBtn).toBeTruthy();
+    expect(registerBtn.textContent).toContain("请求系统授权");
+
+    await act(async () => {
+      registerBtn.click();
+    });
+    await settle();
+
+    expect(requestPermissionsMock).toHaveBeenCalledTimes(1);
+    expect(host.querySelector("[data-doctor-notice]")?.textContent).toContain("Looper Computer Use");
+    expect(doctorMock).toHaveBeenCalledTimes(2);
+  });
 });

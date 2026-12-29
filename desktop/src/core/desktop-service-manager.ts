@@ -5,7 +5,42 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { type ExecFileWithOutput, locateLooperBinary } from "./local-service";
+
+export const COMPUTER_USE_APP_NAME = "Looper Computer Use.app";
+export const COMPUTER_USE_EXECUTABLE_NAME = "Looper Computer Use";
+export const DEFAULT_INSTALLED_COMPUTER_USE_APP = `/Applications/Looper.app/Contents/Resources/${COMPUTER_USE_APP_NAME}`;
+
+export function resolveBundledComputerUseApp(
+  resourcesPath?: string | null,
+  existsFn: (p: string) => boolean = fs.existsSync,
+): string | null {
+  const candidates: string[] = [];
+  if (typeof resourcesPath === "string" && resourcesPath.trim()) {
+    candidates.push(path.join(resourcesPath.trim(), COMPUTER_USE_APP_NAME));
+  }
+  if (!candidates.includes(DEFAULT_INSTALLED_COMPUTER_USE_APP)) {
+    candidates.push(DEFAULT_INSTALLED_COMPUTER_USE_APP);
+  }
+  for (const appDir of candidates) {
+    const exe = path.join(appDir, "Contents", "MacOS", COMPUTER_USE_EXECUTABLE_NAME);
+    if (existsFn(exe)) {
+      return appDir;
+    }
+  }
+  return null;
+}
+
+export interface DesktopPermissionRequestResult {
+  ok: boolean;
+  prompted?: boolean;
+  method?: string;
+  accessibilityTrusted?: boolean;
+  screenRecordingTrusted?: boolean;
+  bundleId?: string;
+  error?: string;
+}
 
 export interface DesktopServiceStatus {
   running: boolean;
@@ -86,6 +121,7 @@ export type SpawnDetachedFn = (
 
 export interface DesktopServiceManagerOptions {
   env?: NodeJS.ProcessEnv;
+  resourcesPath?: string | null;
   existsFn?: (p: string) => boolean;
   execFileFn?: ExecFileWithOutput;
   spawnFn?: SpawnDetachedFn;
@@ -229,6 +265,7 @@ export function parseDesktopDoctorOutput(
  */
 export class DesktopServiceManager {
   private readonly env: NodeJS.ProcessEnv;
+  private readonly resourcesPath: string | null;
   private readonly existsFn: (p: string) => boolean;
   private readonly execFileFn: ExecFileWithOutput;
   private readonly spawnFn: SpawnDetachedFn;
@@ -238,6 +275,10 @@ export class DesktopServiceManager {
 
   constructor(options?: DesktopServiceManagerOptions) {
     this.env = options?.env ?? process.env;
+    this.resourcesPath =
+      options?.resourcesPath !== undefined
+        ? options.resourcesPath
+        : ((process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null);
     this.existsFn = options?.existsFn ?? fs.existsSync;
     this.execFileFn = options?.execFileFn ?? defaultExecFile;
     this.spawnFn = options?.spawnFn ?? ((file, args, opts) => nodeSpawn(file, args, opts));
@@ -249,10 +290,29 @@ export class DesktopServiceManager {
     return locateLooperBinary(this.env, this.existsFn);
   }
 
+  resolveBundledApp(): string | null {
+    return resolveBundledComputerUseApp(this.resourcesPath, this.existsFn);
+  }
+
+  private buildExecEnv(): NodeJS.ProcessEnv {
+    if (this.env.LOOPER_COMPUTER_USE_APP !== undefined) {
+      return this.env;
+    }
+    const bundled = this.resolveBundledApp();
+    if (!bundled) {
+      return this.env;
+    }
+    return {
+      ...this.env,
+      LOOPER_COMPUTER_USE_APP: bundled,
+    };
+  }
+
   private execCli(args: readonly string[]): Promise<{ err: Error | null; stdout: string; stderr: string }> {
     const bin = this.resolveBinary();
+    const env = this.buildExecEnv();
     return new Promise((resolve) => {
-      this.execFileFn(bin, args, { timeout: 10_000, env: this.env }, (err, stdout, stderr) => {
+      this.execFileFn(bin, args, { timeout: 10_000, env }, (err, stdout, stderr) => {
         resolve({ err, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
       });
     });
@@ -270,13 +330,14 @@ export class DesktopServiceManager {
     }
 
     const bin = this.resolveBinary();
+    const env = this.buildExecEnv();
     let spawnError: string | null = null;
     try {
       const child = this.spawnFn(bin, ["desktop-service", "serve"], {
         detached: true,
         stdio: "ignore",
         shell: false,
-        env: this.env,
+        env,
       });
       this.spawnedChild = child;
       child.once?.("error", (err: Error) => {
@@ -374,6 +435,40 @@ export class DesktopServiceManager {
   async restart(): Promise<DesktopAgentActionResult> {
     const { err, stdout, stderr } = await this.execCli(["desktop", "restart", "--json"]);
     return this.parseAgentActionResult(stdout, stderr, err);
+  }
+
+  async requestPermissions(): Promise<DesktopPermissionRequestResult> {
+    const { err, stdout, stderr } = await this.execCli(["desktop", "request-permissions", "--json"]);
+    const trimmed = stdout.trim();
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof parsed.ok === "boolean") {
+          return {
+            ok: parsed.ok,
+            prompted: typeof parsed.prompted === "boolean" ? parsed.prompted : undefined,
+            method: typeof parsed.method === "string" ? parsed.method : undefined,
+            accessibilityTrusted:
+              typeof parsed.accessibility_trusted === "boolean"
+                ? parsed.accessibility_trusted
+                : undefined,
+            screenRecordingTrusted:
+              typeof parsed.screen_recording_trusted === "boolean"
+                ? parsed.screen_recording_trusted
+                : undefined,
+            bundleId: typeof parsed.bundle_id === "string" ? parsed.bundle_id : undefined,
+            error: typeof parsed.error === "string" ? parsed.error : undefined,
+          };
+        }
+      } catch {
+        // Fall through to error string.
+      }
+    }
+    const msg = (stderr || (err ? err.message : "")).trim();
+    return {
+      ok: false,
+      error: msg || undefined,
+    };
   }
 
   private parseAgentActionResult(

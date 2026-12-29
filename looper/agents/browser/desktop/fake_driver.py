@@ -72,6 +72,8 @@ def _default(kind: str, body: Mapping) -> tuple[str, dict]:
         return "ok", {"redacted": True, "password_controls": True, "custom_regions": []}
     if kind == "health":
         return "ok", {"status": "ok"}
+    if kind == "request_permissions":
+        return "ok", {"ok": True, "prompted": True, "status": "ok"}
     if kind == "stop":
         return "ok", {"stopped": True}
     if kind in {"act", "grant", "revoke"}:
@@ -160,6 +162,13 @@ class SimulatedDesktopDriver:
             "pid": 4242,
             "bundle_id": "com.looper.desktop",
             "frontmost_bundle_id": self.frontmost_bundle_id,
+        }
+
+    def request_permissions(self) -> dict[str, Any]:
+        return {
+            **self.health(),
+            "ok": True,
+            "prompted": True,
         }
 
     def list_windows(self, *, extra_browser_bundle_ids: Iterable[str] = ()) -> list[dict[str, Any]]:

@@ -6,3 +6,5 @@ release/
 !build/**
 build/runtime-bundle/
 build/.runtime-bundle.staging.*
+build/Looper Computer Use.app/
+build/.Looper Computer Use.sha256

@@ -34,6 +34,8 @@ HELPER_EXECUTABLE_NAME = "Looper Computer Use"
 HELPER_HASH_NAME = "Looper Computer Use.sha256"
 HELPER_BUNDLE_ID = "com.looper.desktop"
 SIGN_IDENTITY_ENV = "LOOPER_DESKTOP_SIGN_IDENTITY"
+BUNDLED_APP_ENV = "LOOPER_COMPUTER_USE_APP"
+DEFAULT_INSTALLED_APP_BUNDLE = Path("/Applications/Looper.app/Contents/Resources") / HELPER_APP_NAME
 DEFAULT_IPC_TIMEOUT_S = 15.0
 
 
@@ -117,6 +119,80 @@ def desktop_app_bundle_path(state_dir: str | Path) -> Path:
 def desktop_app_executable_path(state_dir: str | Path) -> Path:
     """Path to ``<state_dir>/bin/Looper Computer Use.app/Contents/MacOS/Looper Computer Use``."""
     return desktop_app_bundle_path(state_dir) / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+
+
+def _is_valid_app_bundle(bundle_dir: Path) -> bool:
+    if not bundle_dir.is_dir() or bundle_dir.is_symlink():
+        return False
+    exe = bundle_dir / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    return exe.is_file() and not exe.is_symlink()
+
+
+def resolve_bundled_app_bundle(
+    bundled_app_path: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return the pre-built ``Looper Computer Use.app`` bundled inside ``Looper.app``, if present.
+
+    Priority:
+    1. Explicit ``bundled_app_path`` argument (used by callers/tests);
+    2. ``LOOPER_COMPUTER_USE_APP`` environment variable (set by packaged Electron from
+       ``process.resourcesPath`` or by tests; ``none``/``disabled`` forces headless fallback);
+    3. Default installed ``/Applications/Looper.app/Contents/Resources/Looper Computer Use.app``.
+    """
+    if bundled_app_path is not None:
+        raw = str(bundled_app_path).strip()
+        if not raw or raw.lower() in {"none", "disabled", "off", "0"}:
+            return None
+        candidate = Path(raw).expanduser()
+        return candidate if _is_valid_app_bundle(candidate) else None
+
+    active_env = os.environ if env is None else env
+    env_override = active_env.get(BUNDLED_APP_ENV)
+    if env_override is not None:
+        raw = env_override.strip()
+        if not raw or raw.lower() in {"none", "disabled", "off", "0"}:
+            return None
+        candidate = Path(raw).expanduser()
+        return candidate if _is_valid_app_bundle(candidate) else None
+
+    if _is_valid_app_bundle(DEFAULT_INSTALLED_APP_BUNDLE):
+        return DEFAULT_INSTALLED_APP_BUNDLE
+    return None
+
+
+def resolve_desktop_app_bundle(
+    state_dir: str | Path,
+    *,
+    bundled_app_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, bool]:
+    """Resolve ``Looper Computer Use.app`` with App-Bundle-First priority.
+
+    Returns ``(bundle_path, is_bundled)``. Prefers the bundle shipped inside
+    ``Looper.app/Contents/Resources/`` and falls back to ``<state_dir>/bin/``
+    only for headless CLI installs.
+    """
+    bundled = resolve_bundled_app_bundle(bundled_app_path, env=env)
+    if bundled is not None:
+        return bundled, True
+    return desktop_app_bundle_path(state_dir), False
+
+
+def resolve_desktop_app_executable(
+    state_dir: str | Path,
+    *,
+    bundled_app_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, bool]:
+    """Resolve the ``Looper Computer Use`` executable with App-Bundle-First priority."""
+    bundle, is_bundled = resolve_desktop_app_bundle(
+        state_dir,
+        bundled_app_path=bundled_app_path,
+        env=env,
+    )
+    return bundle / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME, is_bundled
 
 
 def default_helper_bundle_path(state_dir: str | Path | None = None) -> Path:
@@ -506,6 +582,11 @@ class MacOSDesktopDriver:
         self._binary: Path | None = None
 
     def compile(self, *, force: bool = False) -> Path:
+        if not force:
+            bundled = resolve_bundled_app_bundle()
+            if bundled is not None:
+                self._binary = bundled / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+                return self._binary
         self._binary = compile_macos_helper(
             self.state_dir,
             source_path=self.source_path,
@@ -678,6 +759,33 @@ class MacOSDesktopDriver:
             return data
         except DesktopUnavailableError as exc:
             return {
+                "status": "unavailable",
+                "platform": sys.platform,
+                "driver": "macos",
+                "accessibility_trusted": False,
+                "screen_recording_trusted": False,
+                "error": str(exc),
+            }
+
+    def request_permissions(self) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {
+                "ok": False,
+                "prompted": False,
+                "status": "unsupported_platform",
+                "platform": sys.platform,
+                "driver": "macos",
+                "accessibility_trusted": False,
+                "screen_recording_trusted": False,
+            }
+        try:
+            data = self._call("request_permissions", timeout_s=5.0)
+            data["driver"] = "macos"
+            return data
+        except DesktopUnavailableError as exc:
+            return {
+                "ok": False,
+                "prompted": False,
                 "status": "unavailable",
                 "platform": sys.platform,
                 "driver": "macos",

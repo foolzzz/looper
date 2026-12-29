@@ -15,6 +15,7 @@ from looper import cli
 from looper.agents.browser.desktop.doctor import (
     DEFAULT_DESKTOP_LABEL,
     install_launch_agent,
+    request_desktop_permissions,
     restart_launch_agent,
     run_doctor,
     uninstall_launch_agent,
@@ -37,7 +38,11 @@ def _socket() -> Path:
     return Path("/tmp") / f"looper-desktop-doc-{uuid.uuid4().hex[:8]}.sock"
 
 
-def test_doctor_reports_all_seven_checks_green_when_healthy(tmp_path: Path) -> None:
+def test_doctor_reports_all_seven_checks_green_when_healthy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOOPER_COMPUTER_USE_APP", "none")
     state_dir = tmp_path / "state"
     audit_dir = tmp_path / "audit"
     plist_path = tmp_path / "LaunchAgents" / f"{DEFAULT_DESKTOP_LABEL}.plist"
@@ -277,6 +282,150 @@ def test_doctor_flags_legacy_python_wrapped_plist_and_install_cleans_stale_binar
     )
     assert installed["ok"] is True
     assert not stale_bin.exists()
+
+
+def test_install_agent_and_doctor_prefer_bundled_app_and_clean_stale_state_bin(
+    tmp_path: Path,
+) -> None:
+    bundled_app = tmp_path / "Applications" / "Looper.app" / "Contents" / "Resources" / HELPER_APP_NAME
+    bundled_exe = bundled_app / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    bundled_exe.parent.mkdir(parents=True)
+    bundled_exe.write_bytes(b"#!/bin/sh\n")
+
+    state_dir = tmp_path / "state"
+    stale_app = desktop_app_bundle_path(state_dir)
+    stale_exe = stale_app / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    stale_exe.parent.mkdir(parents=True)
+    stale_exe.write_bytes(b"old")
+    stale_bin = state_dir / "bin" / HELPER_BINARY_NAME
+    stale_bin.write_text("stale", encoding="utf-8")
+
+    plist_path = tmp_path / "LaunchAgents" / f"{DEFAULT_DESKTOP_LABEL}.plist"
+    sock = _socket()
+
+    installed = install_launch_agent(
+        label=DEFAULT_DESKTOP_LABEL,
+        socket_path=sock,
+        state_dir=state_dir,
+        plist_path=plist_path,
+        app_bundle=bundled_app,
+        load=False,
+        platform="darwin",
+    )
+    assert installed["ok"] is True
+    assert installed["bundled"] is True
+    assert installed["app_bundle"] == str(bundled_app)
+    assert installed["executable"] == str(bundled_exe)
+    assert not stale_app.exists()
+    assert not stale_bin.exists()
+
+    parsed_plist = plistlib.loads(plist_path.read_bytes())
+    assert parsed_plist["ProgramArguments"][0] == str(bundled_exe)
+
+    inspected_paths: list[Path] = []
+
+    def fake_sig(path: Path) -> dict[str, object]:
+        inspected_paths.append(path)
+        return {
+            "path": str(path),
+            "exists": True,
+            "signed": True,
+            "identifier": HELPER_BUNDLE_ID,
+            "authority": "adhoc",
+            "cdhash": "cafebabe",
+            "sha256": "1" * 64,
+        }
+
+    driver = SimulatedDesktopDriver(accessibility_trusted=True, screen_recording_trusted=True)
+    with DesktopService(sock, driver, lease_dir=state_dir, audit_dir=tmp_path / "audit", enabled=True):
+        report = run_doctor(
+            socket_path=sock,
+            state_dir=state_dir,
+            plist_path=plist_path,
+            uid=501,
+            platform="darwin",
+            run_cmd=lambda _argv, _t: (0, "state = running\npid = 9001\n", ""),
+            signature_inspector=fake_sig,
+        )
+
+    assert report["ok"] is True
+    assert inspected_paths == [bundled_app]
+    sock.unlink(missing_ok=True)
+
+
+def test_request_desktop_permissions_rpc_and_binary_fallback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_dir = tmp_path / "state"
+    sock = _socket()
+
+    # 1. RPC path against a live DesktopService.
+    driver = SimulatedDesktopDriver(accessibility_trusted=False, screen_recording_trusted=False)
+    with DesktopService(sock, driver, lease_dir=state_dir, audit_dir=tmp_path / "audit", enabled=True):
+        res_rpc = request_desktop_permissions(
+            socket_path=sock,
+            state_dir=state_dir,
+            platform="darwin",
+        )
+        assert res_rpc["ok"] is True
+        assert res_rpc["prompted"] is True
+        assert res_rpc["method"] == "rpc"
+        assert res_rpc["accessibility_trusted"] is False
+        assert res_rpc["screen_recording_trusted"] is False
+
+        if sys.platform == "darwin":
+            rc = cli.main([
+                "desktop",
+                "request-permissions",
+                "--socket",
+                str(sock),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ])
+            assert rc == 0
+            cli_payload = json.loads(capsys.readouterr().out)
+            assert cli_payload["ok"] is True
+            assert cli_payload["method"] == "rpc"
+
+    sock.unlink(missing_ok=True)
+
+    # 2. Fallback to binary --request-permissions when socket is unreachable.
+    bundled_app = tmp_path / "Looper.app" / "Contents" / "Resources" / HELPER_APP_NAME
+    bundled_exe = bundled_app / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    bundled_exe.parent.mkdir(parents=True)
+    bundled_exe.write_bytes(b"#!/bin/sh\n")
+    invoked: list[list[str]] = []
+
+    def fake_run_cmd(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+        invoked.append(list(argv))
+        return (
+            0,
+            json.dumps({
+                "ok": True,
+                "prompted": True,
+                "accessibility_trusted": True,
+                "screen_recording_trusted": False,
+                "bundle_id": HELPER_BUNDLE_ID,
+            }),
+            "",
+        )
+
+    res_bin = request_desktop_permissions(
+        socket_path=sock,
+        state_dir=state_dir,
+        app_bundle=bundled_app,
+        platform="darwin",
+        run_cmd=fake_run_cmd,
+    )
+    assert res_bin["ok"] is True
+    assert res_bin["prompted"] is True
+    assert res_bin["method"] == "binary"
+    assert res_bin["bundled"] is True
+    assert res_bin["accessibility_trusted"] is True
+    assert res_bin["screen_recording_trusted"] is False
+    assert invoked == [[str(bundled_exe), "--request-permissions"]]
 
 
 @pytest.mark.darwin_kernel

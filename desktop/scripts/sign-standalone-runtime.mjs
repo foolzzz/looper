@@ -81,6 +81,29 @@ export default async function signStandaloneRuntime(context) {
 
   const appName = context.packager.appInfo.productFilename;
   const appPath = path.join(context.appOutDir, `${appName}.app`);
+
+  // Re-sign bundled Looper Computer Use.app with the configured Developer ID identity.
+  const computerUseApp = path.join(appPath, "Contents", "Resources", "Looper Computer Use.app");
+  if (fs.existsSync(computerUseApp)) {
+    console.log("Signing bundled Looper Computer Use.app with Developer ID identity...");
+    execFileSync(
+      "/usr/bin/codesign",
+      [
+        "--force",
+        "--deep",
+        "--options",
+        "runtime",
+        "--timestamp",
+        "--sign",
+        identity,
+        "--identifier",
+        "com.looper.desktop",
+        computerUseApp,
+      ],
+      { stdio: "inherit" },
+    );
+  }
+
   const runtimeDir = path.join(appPath, "Contents", "Resources", "runtime-bundle");
   if (!fs.existsSync(runtimeDir)) {
     return;

@@ -9,10 +9,11 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build:computer-use": "node scripts/build-computer-use-app.mjs",
     "test": "vitest run src",
     "start": "npm run build && electron .",
-    "pack:mac": "npm run build && electron-builder --mac --dir --arm64",
-    "dist:mac": "npm run build && electron-builder --mac dmg zip --arm64",
+    "pack:mac": "npm run build && npm run build:computer-use && electron-builder --mac --dir --arm64",
+    "dist:mac": "npm run build && npm run build:computer-use && electron-builder --mac dmg zip --arm64",
     "dist:mac:standalone": "bash scripts/release-macos.sh --standalone",
     "dist:mac:thin": "bash scripts/release-macos.sh --thin"
   },
