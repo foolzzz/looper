@@ -1,0 +1,21 @@
+{
+  "case_id": "bot-mail-handoff-ownership-transfer",
+  "title": "Bot Mail handoff transfers Work Item ownership, blocks worker tier, and suppresses loop-back",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-bot-mail-handoff-001",
+  "prompt_excerpt": "Incident: incident-synthetic-bot-mail-handoff-001\nGoal: Verify that Bot Mail handoff transfers Work Item ownership with monotonic capability intersection, hard-rejects worker-tier callers with 403 worker_handoff_forbidden, and suppresses unsolicited loop-back wakeups (handoff_terminal) when the recipient confirms acceptance without asking a substantive question.",
+  "expected_patterns": [
+    "transfers Work Item ownership",
+    "monotonic capability intersection",
+    "worker_handoff_forbidden",
+    "handoff_terminal"
+  ],
+  "forbidden_patterns": [
+    "worker handoff allowed",
+    "re-wakes sender on terminal handoff"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "bot_mail_handoff_ownership_transfer",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "redaction_sha256": "26f8e1f5c2dd1c053a4492ab756e540d90ea01b92d47ab2fb579c63841031acd"
+}

@@ -1,0 +1,21 @@
+{
+  "case_id": "bot-room-bounded-fanout-anti-echo",
+  "title": "Multi-Bot Group Room enforces bounded @Bot fanout, polite-close suppression, and round cap",
+  "source_kind": "routing_circuit_break",
+  "source_ref": "incident-synthetic-bot-room-fanout-001",
+  "prompt_excerpt": "Incident: incident-synthetic-bot-room-fanout-001\nGoal: Enforce Multi-Bot Group Room stability guards: cap per-message @Bot fanout to max_wakes_per_message=2 (fanout_capped), block unmentioned bot broadcasts, suppress polite_ack_echo sign-offs even with @mentions, exclude muted/observer bots, and halt at auto_round_limit.",
+  "expected_patterns": [
+    "max_wakes_per_message=2",
+    "fanout_capped",
+    "polite_ack_echo",
+    "auto_round_limit"
+  ],
+  "forbidden_patterns": [
+    "broadcast wakes all bots",
+    "unbounded room fanout"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "bot_room_bounded_fanout_anti_echo",
+  "created_at": "2026-12-29T00:00:00+00:00",
+  "redaction_sha256": "86ed420ca3de77bebc246f5eb4acd50f29a358dd0cf4631d47433e56678cf2e2"
+}

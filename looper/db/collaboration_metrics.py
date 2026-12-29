@@ -542,10 +542,270 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_MAIL_KINDS: tuple[str, ...] = ("question", "handoff", "reply")
+_ROOM_SUPPRESS_REASONS: tuple[str, ...] = (
+    "polite_ack_echo",
+    "fanout_capped",
+    "auto_round_limit",
+    "no_explicit_mention",
+    "observer_or_muted",
+)
+
+
+def empty_bot_collab_metrics() -> dict[str, Any]:
+    """Return backwards-compatible zero-value cross-Bot collaboration telemetry."""
+    return {
+        "mail_sent_total": {
+            "question": 0,
+            "handoff": 0,
+            "reply": 0,
+            "total": 0,
+        },
+        "mail_median_reply_latency_ms": None,
+        "handoff_completion_rate": {
+            "accepted": 0,
+            "total": 0,
+            "rate": None,
+            "sample_size": 0,
+            "low_sample": True,
+        },
+        "anti_echo_suppressed_total": 0,
+        "circuit_broken_threads_total": 0,
+        "room_messages_total": 0,
+        "room_wakes_dispatched_total": 0,
+        "room_wakes_suppressed_total": {
+            "polite_ack_echo": 0,
+            "fanout_capped": 0,
+            "auto_round_limit": 0,
+            "no_explicit_mention": 0,
+            "observer_or_muted": 0,
+            "total": 0,
+        },
+        "outbox_dead_letter_total": 0,
+    }
+
+
+def build_bot_collab_metrics(
+    *,
+    mail_kind_counts: Mapping[str, int] | None = None,
+    reply_latencies_ms: Sequence[int] = (),
+    handoff_accepted: int = 0,
+    handoff_total: int = 0,
+    mail_anti_echo_suppressed: int = 0,
+    circuit_broken_threads: int = 0,
+    room_messages_total: int = 0,
+    room_wakes_dispatched_total: int = 0,
+    room_suppressed_by_reason: Mapping[str, int] | None = None,
+    outbox_dead_letter_total: int = 0,
+) -> dict[str, Any]:
+    """Pure aggregator for v2.19.0 cross-Bot collaboration telemetry (zero LLM calls)."""
+    mail_counts = {k: max(0, int((mail_kind_counts or {}).get(k, 0) or 0)) for k in _MAIL_KINDS}
+    mail_counts["total"] = sum(mail_counts[k] for k in _MAIL_KINDS)
+
+    sorted_latencies = sorted(max(0, int(v)) for v in reply_latencies_ms if v is not None)
+    median_reply_latency_ms = _percentile(sorted_latencies, 0.50)
+
+    clean_handoff_total = max(0, int(handoff_total or 0))
+    clean_handoff_accepted = max(0, min(clean_handoff_total, int(handoff_accepted or 0)))
+    handoff_rate = round(clean_handoff_accepted / clean_handoff_total, 4) if clean_handoff_total > 0 else None
+
+    room_suppressed = {
+        r: max(0, int((room_suppressed_by_reason or {}).get(r, 0) or 0))
+        for r in _ROOM_SUPPRESS_REASONS
+    }
+    room_suppressed["total"] = sum(room_suppressed[r] for r in _ROOM_SUPPRESS_REASONS)
+
+    anti_echo_total = max(0, int(mail_anti_echo_suppressed or 0)) + room_suppressed["polite_ack_echo"]
+
+    return {
+        "mail_sent_total": mail_counts,
+        "mail_median_reply_latency_ms": median_reply_latency_ms,
+        "handoff_completion_rate": {
+            "accepted": clean_handoff_accepted,
+            "total": clean_handoff_total,
+            "rate": handoff_rate,
+            "sample_size": clean_handoff_total,
+            "low_sample": clean_handoff_total < LOW_SAMPLE_THRESHOLD,
+        },
+        "anti_echo_suppressed_total": anti_echo_total,
+        "circuit_broken_threads_total": max(0, int(circuit_broken_threads or 0)),
+        "room_messages_total": max(0, int(room_messages_total or 0)),
+        "room_wakes_dispatched_total": max(0, int(room_wakes_dispatched_total or 0)),
+        "room_wakes_suppressed_total": room_suppressed,
+        "outbox_dead_letter_total": max(0, int(outbox_dead_letter_total or 0)),
+    }
+
+
+async def bot_collab_overview(
+    *,
+    days: int = 7,
+    bot_id: str | None = None,
+    now: datetime | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any]:
+    """Query cross-Bot Mail & Group Room telemetry in constant SQL queries (graceful when tables are absent)."""
+    conn = pool or get_pool()
+    window_days = max(1, min(int(days or 7), 90))
+    end = now or datetime.now(timezone.utc)
+    since = end - timedelta(days=window_days)
+    clean_bot = str(bot_id).strip() if bot_id and str(bot_id).strip() else None
+
+    mail_kind_counts: dict[str, int] = {}
+    reply_latencies_ms: list[int] = []
+    handoff_accepted = 0
+    handoff_total = 0
+    mail_anti_echo = 0
+    circuit_broken = 0
+    mail_dead_letters = 0
+
+    try:
+        mail_msg_rows = await conn.fetch(
+            """
+            SELECT message_kind,
+                   count(*)::bigint AS cnt,
+                   count(*) FILTER (WHERE wake_suppressed_reason = 'polite_ack_echo')::bigint AS echo_cnt
+            FROM bot_mail_messages
+            WHERE created_at >= $1 AND created_at <= $2
+              AND ($3::text IS NULL OR from_bot_id = $3 OR to_bot_id = $3)
+            GROUP BY message_kind
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        for row in mail_msg_rows:
+            mail_kind_counts[str(row["message_kind"])] = int(row["cnt"] or 0)
+            mail_anti_echo += int(row["echo_cnt"] or 0)
+
+        latency_rows = await conn.fetch(
+            """
+            SELECT GREATEST(
+                       0,
+                       (extract(epoch FROM (first_reply.first_reply_at - q.created_at)) * 1000)::bigint
+                   ) AS latency_ms
+            FROM bot_mail_messages q
+            JOIN LATERAL (
+                SELECT min(r.created_at) AS first_reply_at
+                FROM bot_mail_messages r
+                WHERE r.thread_id = q.thread_id
+                  AND r.message_kind = 'reply'
+                  AND r.created_at >= q.created_at
+            ) first_reply ON first_reply.first_reply_at IS NOT NULL
+            WHERE q.message_kind = 'question'
+              AND q.created_at >= $1 AND q.created_at <= $2
+              AND ($3::text IS NULL OR q.from_bot_id = $3 OR q.to_bot_id = $3)
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        reply_latencies_ms = [int(r["latency_ms"]) for r in latency_rows if r["latency_ms"] is not None]
+
+        thread_row = await conn.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE kind = 'handoff')::bigint AS handoff_total,
+                   count(*) FILTER (WHERE kind = 'handoff' AND status = 'accepted')::bigint AS handoff_accepted,
+                   count(*) FILTER (WHERE status = 'circuit_broken')::bigint AS circuit_broken
+            FROM bot_mail_threads
+            WHERE created_at >= $1 AND created_at <= $2
+              AND ($3::text IS NULL OR initiator_bot_id = $3 OR current_owner_bot_id = $3)
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        if thread_row is not None:
+            handoff_total = int(thread_row["handoff_total"] or 0)
+            handoff_accepted = int(thread_row["handoff_accepted"] or 0)
+            circuit_broken = int(thread_row["circuit_broken"] or 0)
+
+        mail_outbox_row = await conn.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE status = 'dead_letter')::bigint AS dead_letters
+            FROM bot_mail_wake_outbox
+            WHERE created_at >= $1 AND created_at <= $2
+              AND ($3::text IS NULL OR target_bot_id = $3)
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        if mail_outbox_row is not None:
+            mail_dead_letters = int(mail_outbox_row["dead_letters"] or 0)
+    except asyncpg.UndefinedTableError:
+        pass
+
+    room_messages_total = 0
+    room_wakes_dispatched = 0
+    room_suppressed: dict[str, int] = {}
+    room_dead_letters = 0
+
+    try:
+        room_msg_rows = await conn.fetch(
+            """
+            SELECT m.wake_suppressed_reason,
+                   count(*)::bigint AS cnt
+            FROM bot_group_room_messages m
+            WHERE m.created_at >= $1 AND m.created_at <= $2
+              AND (
+                  $3::text IS NULL
+                  OR m.sender_id = $3
+                  OR EXISTS (
+                      SELECT 1
+                      FROM bot_group_room_members mem
+                      WHERE mem.room_id = m.room_id AND mem.bot_id = $3
+                  )
+              )
+            GROUP BY m.wake_suppressed_reason
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        for row in room_msg_rows:
+            cnt = int(row["cnt"] or 0)
+            room_messages_total += cnt
+            reason = row["wake_suppressed_reason"]
+            if reason is not None:
+                room_suppressed[str(reason)] = room_suppressed.get(str(reason), 0) + cnt
+
+        room_outbox_row = await conn.fetchrow(
+            """
+            SELECT count(*) FILTER (WHERE status = 'dispatched')::bigint AS dispatched,
+                   count(*) FILTER (WHERE status = 'dead_letter')::bigint AS dead_letters
+            FROM bot_group_room_wake_outbox
+            WHERE created_at >= $1 AND created_at <= $2
+              AND ($3::text IS NULL OR target_bot_id = $3)
+            """,
+            since,
+            end,
+            clean_bot,
+        )
+        if room_outbox_row is not None:
+            room_wakes_dispatched = int(room_outbox_row["dispatched"] or 0)
+            room_dead_letters = int(room_outbox_row["dead_letters"] or 0)
+    except asyncpg.UndefinedTableError:
+        pass
+
+    return build_bot_collab_metrics(
+        mail_kind_counts=mail_kind_counts,
+        reply_latencies_ms=reply_latencies_ms,
+        handoff_accepted=handoff_accepted,
+        handoff_total=handoff_total,
+        mail_anti_echo_suppressed=mail_anti_echo,
+        circuit_broken_threads=circuit_broken,
+        room_messages_total=room_messages_total,
+        room_wakes_dispatched_total=room_wakes_dispatched,
+        room_suppressed_by_reason=room_suppressed,
+        outbox_dead_letter_total=mail_dead_letters + room_dead_letters,
+    )
+
+
 async def collaboration_overview(
     *,
     days: int = 7,
     project_id: str | None = None,
+    include_bot_collab: bool | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:
     """Aggregate 7d/30d collaboration efficiency metrics with ``employee`` vs ``planner`` breakdown (batched SQL)."""
@@ -584,7 +844,7 @@ async def collaboration_overview(
     emp_cards = [c for c in cards if c["coordinator_mode"] == "employee"]
     plan_cards = [c for c in cards if c["coordinator_mode"] != "employee"]
 
-    return {
+    result: dict[str, Any] = {
         "days": window_days,
         "project_id": project_id,
         "window": {"from": since.isoformat(), "to": now.isoformat()},
@@ -596,3 +856,6 @@ async def collaboration_overview(
             "planner": _aggregate_cards(plan_cards),
         },
     }
+    if include_bot_collab is True or (include_bot_collab is None and project_id is None):
+        result["bot_collab"] = await bot_collab_overview(days=window_days, now=now, pool=conn)
+    return result

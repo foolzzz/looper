@@ -2727,10 +2727,15 @@ Zero-LLM, zero-network, zero-database regression cases exported under
    guard logic (both negative fail-closed and positive control assertions) and checks the result
    against `expected_patterns` and `forbidden_patterns`.
 
-Registered deterministic flywheel cases (8 total):
+Registered deterministic flywheel cases (13 total):
 
 | case_id | source_kind | contract_target | what it guards |
 |---|---|---|---|
+| `bot-mail-anti-echo-hop-cap` | `routing_circuit_break` | `bot_mail_anti_echo_hop_cap` | Suppresses polite ack echoes (`polite_ack_echo`), trips `circuit_broken` at `max_hops` (`hop_limit_reached`), and rejects self-mail (`self_mail_forbidden`) |
+| `bot-mail-handoff-ownership-transfer` | `incident` | `bot_mail_handoff_ownership_transfer` | Transfers Work Item ownership with monotonic capability intersection, blocks `worker_handoff_forbidden` (`403`), and suppresses unsolicited loop-back wakeups (`handoff_terminal`) |
+| `bot-mail-question-async-wake-reply` | `incident` | `bot_mail_question_async_wake_reply` | Keeps sender ownership on `question` mail, wakes recipient via outbox, deduplicates idempotency keys, and re-wakes sender on substantive reply |
+| `bot-mail-status-never-wakes` | `incident` | `bot_mail_status_never_wakes` | Enforces status never-wakes invariant by rejecting `kind=status` (`status_never_mailed_use_work_item`) and directing progress to Work Item comments |
+| `bot-room-bounded-fanout-anti-echo` | `routing_circuit_break` | `bot_room_bounded_fanout_anti_echo` | Caps Multi-Bot Group Room `@Bot` fanout to `max_wakes_per_message=2` (`fanout_capped`), blocks unmentioned broadcasts, suppresses `polite_ack_echo`, and halts at `auto_round_limit` |
 | `browser-verify-console-error-blocks-merge` | `task_rework` | `browser_verify_console_error_blocks_merge` | Blocks `ChangePackage` merge when browser self-verification reports `console_error_cnt > 0` or missing evidence |
 | `interrupted-run-failure-classification` | `incident` | `interrupted_run_classification` | Classifies interrupted worker runs explicitly as `interrupted` / `aborted_no_result`, never `completed` |
 | `remote-exec-broker-fail-closed` | `incident` | `remote_exec_broker_fail_closed` | Fails closed (`RemoteBrokerRequiredError` / `plaintext_secret_refused`) when a remote host requires a Credential Broker tunnel |
