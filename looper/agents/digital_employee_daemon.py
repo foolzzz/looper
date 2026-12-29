@@ -156,7 +156,9 @@ async def run_heartbeat_sweep(
             str(d.get("item_id") or d.get("id") or d.get("title") or "")
             for d in escalated_dicts
         )
-        if seen_fingerprints is not None and seen_fingerprints.get(mgr_id) == fingerprint:
+        prev_seen = seen_fingerprints.get(mgr_id) if seen_fingerprints is not None else None
+        if prev_seen is not None and fingerprint <= prev_seen:
+            seen_fingerprints[mgr_id] = fingerprint
             logger.debug(
                 "digital employee heartbeat unchanged escalation: manager=%s checked=%d overdue=%d",
                 mgr_id,

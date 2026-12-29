@@ -2151,28 +2151,41 @@ class LiveWorkerPool:
             )
             from . import credential_broker
 
+            dispatch_id = spec.dispatch_id
+
+            def _worker_alive() -> bool:
+                handle = self._handles.get(dispatch_id)
+                if handle is None:
+                    return dispatch_id not in self._archived_events
+                return handle.state != "released"
+
             launch = await credential_broker.attach_broker_route(
                 launch,
-                run_id=f"live-{spec.dispatch_id}",
-                session_key=spec.task_id or spec.dispatch_id,
+                run_id=f"live-{dispatch_id}",
+                session_key=spec.task_id or dispatch_id,
+                is_alive=_worker_alive,
             )
-            if spec.task_id is not None:
-                session_path = self._safe_seat_path(spec.task_id, spec.seat_key, "session")
-                label = f"live-{spec.task_id}-{_safe_slug(spec.seat_key)}"
-            else:
-                session_path = self._safe_direct_chat_path(spec.dispatch_id, "session")
-                label = f"live-direct-{spec.dispatch_id}"
-            session_dir = await asyncio.to_thread(_ensure_dir, session_path)
-            session = await asyncio.to_thread(
-                build_live_session,
-                launch=launch,
-                work_dir=spec.work_dir,
-                prompt_file=spec.prompt_file,
-                label=label,
-                signature=spec.prompt_signature,
-                resume_session_id=spec.resume_session_id,
-                session_dir=session_dir,
-            )
+            try:
+                if spec.task_id is not None:
+                    session_path = self._safe_seat_path(spec.task_id, spec.seat_key, "session")
+                    label = f"live-{spec.task_id}-{_safe_slug(spec.seat_key)}"
+                else:
+                    session_path = self._safe_direct_chat_path(dispatch_id, "session")
+                    label = f"live-direct-{dispatch_id}"
+                session_dir = await asyncio.to_thread(_ensure_dir, session_path)
+                session = await asyncio.to_thread(
+                    build_live_session,
+                    launch=launch,
+                    work_dir=spec.work_dir,
+                    prompt_file=spec.prompt_file,
+                    label=label,
+                    signature=spec.prompt_signature,
+                    resume_session_id=spec.resume_session_id,
+                    session_dir=session_dir,
+                )
+            except BaseException:
+                await credential_broker.release_broker_route(launch, reason="session_start_failed")
+                raise
             setattr(session, "_looper_launch_settings", settings)
             setattr(session, "_looper_launch", launch)
             return session
