@@ -43,11 +43,13 @@ def _op(op_id: str):
 
 
 def test_migration_2840_rollback_and_reapply(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.db.migrations import bot_group_rooms as mig_2950
     from looper.db.migrations import bot_mail_and_directory as mig_2940
 
     async def test(pool: Any) -> None:
         async with pool.acquire() as conn:
             assert await mig_2840.pending(conn) is False
+            await conn.execute(mig_2950.rollback_ddl)
             await conn.execute(mig_2940.rollback_ddl)
             await conn.execute(mig_2840.rollback_ddl)
             assert await mig_2840.pending(conn) is True
@@ -56,6 +58,7 @@ def test_migration_2840_rollback_and_reapply(monkeypatch: pytest.MonkeyPatch) ->
             # Second apply is idempotent no-op.
             assert await mig_2840.apply(conn, sql="", state="clean") is False
             await mig_2940.apply(conn, sql="", state="clean")
+            await mig_2950.apply(conn, sql="", state="clean")
 
     run_db(test, monkeypatch)
 

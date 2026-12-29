@@ -541,7 +541,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Async Bot Mail & Peer Bot Directory (v2.19.0 Track A, default-off); no static Manager tool.
         "bot_mail.settings_get", "bot_mail.settings_set", "bot_mail.directory",
         "bot_mail.threads_list", "bot_mail.thread_get", "bot_mail.send",
-        "bot_mail.reply", "bot_mail.thread_close"}
+        "bot_mail.reply", "bot_mail.thread_close",
+        # Multi-Bot Group Rooms (v2.19.0 Track B, default-off); no static Manager tool.
+        "bot_rooms.settings_get", "bot_rooms.settings_set", "bot_rooms.list",
+        "bot_rooms.create", "bot_rooms.get", "bot_rooms.members_update",
+        "bot_rooms.post", "bot_rooms.archive"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

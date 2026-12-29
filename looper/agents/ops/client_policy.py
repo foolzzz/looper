@@ -183,6 +183,12 @@ _LATER_PLAIN = {
     "bot_mail.send": "an Async Bot Mail thread and wakeup",
     "bot_mail.reply": "a reply on an Async Bot Mail thread",
     "bot_mail.thread_close": "an Async Bot Mail thread's closed state",
+    # multi-bot group rooms (v2.19.0 Track B)
+    "bot_rooms.settings_set": "the Multi-Bot Group Rooms feature switch and fanout/round defaults",
+    "bot_rooms.create": "a Multi-Bot Group Room and its initial membership",
+    "bot_rooms.members_update": "a Multi-Bot Group Room's membership, roles, or mute settings",
+    "bot_rooms.post": "a message and bounded wakeup in a Multi-Bot Group Room",
+    "bot_rooms.archive": "a Multi-Bot Group Room's archived state",
 }
 
 POLICY: Mapping[str, Rule] = MappingProxyType({
