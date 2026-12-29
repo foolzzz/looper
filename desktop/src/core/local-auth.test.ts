@@ -5,17 +5,25 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_LOCAL_URL,
+  LocalAutoAuthGuard,
   createDirectTask,
+  decryptSecretSafe,
   discoverLocalServerUrl,
+  encryptSecretSafe,
+  exchangeLocalSessionCookie,
   fetchAttentionCountIfEnabled,
   fetchOperatorChatTargets,
   fetchServerSummary,
   fetchTargetRecentMessages,
   fetchWaitingUserGates,
+  isLoginRedirectUrl,
+  isLoopbackUrl,
+  parseSetCookieHeader,
   readOperatorToken,
   replyToGate,
   requestLocalSignInUrl,
   sendQuickAskMessage,
+  shouldAutoAuthLocalServer,
 } from "./local-auth";
 
 const tempDirs: string[] = [];
@@ -446,5 +454,217 @@ describe("local-auth", () => {
         delivery: "steer",
       },
     ]);
+  });
+
+  it("strictly allows loopback hosts and refuses non-loopback hosts for local auto-auth", () => {
+    expect(isLoopbackUrl("http://127.0.0.1:8767")).toBe(true);
+    expect(isLoopbackUrl("http://localhost:8767")).toBe(true);
+    expect(isLoopbackUrl("http://[::1]:8767")).toBe(true);
+    expect(isLoopbackUrl("https://127.0.0.1:8767")).toBe(true);
+
+    const rejected = [
+      "https://looper.example.com",
+      "http://192.168.1.10:8767",
+      "http://100.64.0.1:8767",
+      "http://localhost.evil.com:8767",
+      "http://127.0.0.1.evil.com:8767",
+      "http://0.0.0.0:8767",
+      "http://localhost@evil.com:8767",
+      "file:///etc/passwd",
+      "not-a-url",
+    ];
+    for (const badUrl of rejected) {
+      expect(isLoopbackUrl(badUrl)).toBe(false);
+      expect(shouldAutoAuthLocalServer({ kind: "local", authMode: "local_operator" }, badUrl)).toBe(false);
+      expect(shouldAutoAuthLocalServer({ kind: "remote", authMode: "cookie" }, badUrl)).toBe(false);
+    }
+
+    expect(shouldAutoAuthLocalServer({ kind: "local", authMode: "local_operator" }, "http://127.0.0.1:8767")).toBe(true);
+    expect(shouldAutoAuthLocalServer({ kind: "remote", authMode: "cookie" }, "http://localhost:8767")).toBe(true);
+    expect(shouldAutoAuthLocalServer({ kind: "remote", authMode: "device_token" }, "http://127.0.0.1:8767")).toBe(false);
+  });
+
+  it("refuses local sign-in and session cookie exchange for non-loopback hosts", async () => {
+    const nonLoopbackHosts = [
+      "https://looper.example.com",
+      "http://192.168.1.10:8767",
+      "http://100.64.0.1:8767",
+      "http://localhost.evil.com:8767",
+    ];
+    for (const host of nonLoopbackHosts) {
+      await expect(requestLocalSignInUrl(host, "op-token")).rejects.toThrow(/non-loopback/i);
+      await expect(exchangeLocalSessionCookie({ baseUrl: host, token: "op-token" })).rejects.toThrow(/non-loopback/i);
+    }
+  });
+
+  it("exchanges local operator-token for a fresh HttpOnly session cookie without sending stale cookies", async () => {
+    let sawCookieHeaderOnLogin = false;
+    const { url } = await startTestServer((req, res) => {
+      if (req.url === "/api/sign_in_link" && req.method === "POST") {
+        if (req.headers.authorization !== "Bearer local-op-secret") {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "forbidden" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ path: "/login?code=fresh-code-123", expires_in: 60 }));
+        return;
+      }
+      if (req.url === "/login?code=fresh-code-123" && req.method === "GET") {
+        sawCookieHeaderOnLogin = Boolean(req.headers.cookie);
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Set-Cookie": [
+            "looper_operator_8767=; Path=/; HttpOnly; Max-Age=0",
+            "looper_session_8767=sess_abc123; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+          ],
+        });
+        res.end("<p>Signed in</p>");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const nowMs = 1_700_000_000_000;
+    const cookie = await exchangeLocalSessionCookie({
+      baseUrl: url,
+      token: "local-op-secret",
+      nowMs,
+    });
+    expect(sawCookieHeaderOnLogin).toBe(false);
+    expect(cookie).toEqual({
+      url,
+      name: "looper_session_8767",
+      value: "sess_abc123",
+      path: "/",
+      httpOnly: true,
+      secure: false,
+      sameSite: "strict",
+      expirationDate: Math.floor(nowMs / 1000) + 604800,
+    });
+
+    // Also verify localhost alias against the same loopback listener.
+    const localhostUrl = url.replace("127.0.0.1", "localhost");
+    const cookieViaLocalhost = await exchangeLocalSessionCookie({
+      baseUrl: localhostUrl,
+      token: "local-op-secret",
+      nowMs,
+    });
+    expect(cookieViaLocalhost.name).toBe("looper_session_8767");
+    expect(cookieViaLocalhost.url).toBe(localhostUrl);
+  });
+
+  it("parses Set-Cookie headers and detects same-origin /login redirects", () => {
+    expect(parseSetCookieHeader("looper_operator_8767=; Path=/; Max-Age=0", "http://127.0.0.1:8767")).toBeNull();
+    expect(
+      parseSetCookieHeader(
+        "looper_session_8767=tok123; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600",
+        "https://127.0.0.1:8767",
+        1_700_000_000_000,
+      ),
+    ).toEqual({
+      url: "https://127.0.0.1:8767",
+      name: "looper_session_8767",
+      value: "tok123",
+      path: "/",
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+      expirationDate: 1_700_003_600,
+    });
+
+    expect(isLoginRedirectUrl("http://127.0.0.1:8767/login", "http://127.0.0.1:8767/#work")).toBe(true);
+    expect(isLoginRedirectUrl("http://127.0.0.1:8767/login?code=abc", "http://127.0.0.1:8767")).toBe(false);
+    expect(isLoginRedirectUrl("http://127.0.0.1:8767/#work", "http://127.0.0.1:8767")).toBe(false);
+    expect(isLoginRedirectUrl("https://evil.example/login", "http://127.0.0.1:8767")).toBe(false);
+  });
+
+  it("prevents infinite reload loops with bounded retry and in-flight deduplication", async () => {
+    let clock = 10_000;
+    let calls = 0;
+    const guard = new LocalAutoAuthGuard({
+      maxAttempts: 2,
+      windowMs: 30_000,
+      cooldownMs: 1_500,
+      now: () => clock,
+    });
+
+    // Concurrent calls while one is in flight are deduplicated.
+    let releaseFirst!: () => void;
+    const firstPromise = guard.run(
+      () =>
+        new Promise<boolean>((resolve) => {
+          calls += 1;
+          releaseFirst = () => resolve(false);
+        }),
+    );
+    const concurrentResult = await guard.run(async () => {
+      calls += 1;
+      return false;
+    });
+    expect(concurrentResult).toEqual({ ok: false, skipped: "in_flight" });
+    releaseFirst();
+    expect(await firstPromise).toEqual({ ok: false });
+    expect(calls).toBe(1);
+
+    // Immediate retry within cooldown is skipped.
+    clock += 500;
+    expect(await guard.run(async () => { calls += 1; return false; })).toEqual({
+      ok: false,
+      skipped: "rate_limited",
+    });
+    expect(calls).toBe(1);
+
+    // Second attempt after cooldown runs.
+    clock += 2_000;
+    expect(await guard.run(async () => { calls += 1; return false; })).toEqual({ ok: false });
+    expect(calls).toBe(2);
+
+    // Third attempt within the 30s window is blocked to prevent infinite loops.
+    clock += 2_000;
+    expect(await guard.run(async () => { calls += 1; return true; })).toEqual({
+      ok: false,
+      skipped: "rate_limited",
+    });
+    expect(calls).toBe(2);
+
+    // After the window expires, recovery is allowed again.
+    clock += 31_000;
+    expect(await guard.run(async () => { calls += 1; return true; })).toEqual({ ok: true });
+    expect(calls).toBe(3);
+
+    // Explicit reset clears the rate limit immediately.
+    guard.reset();
+    expect(await guard.run(async () => { calls += 1; return true; })).toEqual({ ok: true });
+    expect(calls).toBe(4);
+  });
+
+  it("handles safeStorage Keychain failures gracefully after ad-hoc rebuilds", () => {
+    const brokenStorage = {
+      isEncryptionAvailable: () => true,
+      encryptString: () => {
+        throw new Error("Keychain access denied after cdhash change");
+      },
+      decryptString: () => {
+        throw new Error("Keychain decryption failed after cdhash change");
+      },
+    };
+
+    const encoded = encryptSecretSafe("remote-device-token", brokenStorage);
+    expect(Buffer.from(encoded, "base64").toString("utf8")).toBe("remote-device-token");
+    expect(decryptSecretSafe(encoded, brokenStorage)).toBeNull();
+    expect(decryptSecretSafe(null, brokenStorage)).toBeNull();
+
+    const throwingAvailability = {
+      isEncryptionAvailable: () => {
+        throw new Error("safeStorage unavailable");
+      },
+      encryptString: () => Buffer.alloc(0),
+      decryptString: () => "",
+    };
+    const fallback = encryptSecretSafe("secret", throwingAvailability);
+    expect(Buffer.from(fallback, "base64").toString("utf8")).toBe("secret");
+    expect(decryptSecretSafe(fallback, throwingAvailability)).toBeNull();
   });
 });
