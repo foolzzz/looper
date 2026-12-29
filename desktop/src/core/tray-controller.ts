@@ -121,6 +121,12 @@ export interface TrayStatusInput {
   needsYouWorkItemsTotal?: number;
   /** Number of recently blocked code-level contract gates. */
   blockedContractGatesCount?: number;
+  /** Pending cross-Bot handoff mail threads awaiting action. */
+  pendingBotHandoffsCount?: number;
+  /** Circuit-broken cross-Bot mail threads requiring operator intervention. */
+  circuitBrokenBotMailCount?: number;
+  /** Total active (open + circuit-broken) cross-Bot mail threads for menu display. */
+  pendingBotMailCount?: number;
   runningTasks?: TrayRunningTaskItem[];
   /** Active Bot Sessions from Fleet Pulse (grouped recursively with activeWorkers). */
   activeSessions?: FleetPulseSessionItem[];
@@ -501,6 +507,8 @@ export function computeNeedsYouCount(input: Pick<
   | "attentionTasksCount"
   | "needsYouWorkItemsTotal"
   | "blockedContractGatesCount"
+  | "pendingBotHandoffsCount"
+  | "circuitBrokenBotMailCount"
 >): number {
   if (!input.reachable) {
     return 0;
@@ -508,11 +516,13 @@ export function computeNeedsYouCount(input: Pick<
   const waitingGates = Math.max(0, Math.round(input.waitingUserGatesTotal || 0));
   const workItemsCount = Math.max(0, Math.round(input.needsYouWorkItemsTotal || 0));
   const blockedGatesCount = Math.max(0, Math.round(input.blockedContractGatesCount || 0));
+  const pendingHandoffs = Math.max(0, Math.round(input.pendingBotHandoffsCount || 0));
+  const circuitBrokenMail = Math.max(0, Math.round(input.circuitBrokenBotMailCount || 0));
   const baseCount =
     typeof input.attentionTotal === "number" && Number.isFinite(input.attentionTotal)
       ? Math.max(0, Math.round(input.attentionTotal), waitingGates, workItemsCount)
       : Math.max(waitingGates, workItemsCount, Math.max(0, Math.round(input.attentionTasksCount || 0)));
-  return baseCount + blockedGatesCount;
+  return baseCount + blockedGatesCount + pendingHandoffs + circuitBrokenMail;
 }
 
 /**
@@ -569,6 +579,25 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
       action: { type: "open-workbench" },
     },
   ];
+
+  const pendingBotMail = Math.max(0, Math.round(input.pendingBotMailCount || 0));
+  const circuitBrokenMail = Math.max(0, Math.round(input.circuitBrokenBotMailCount || 0));
+  if (input.reachable && (pendingBotMail > 0 || circuitBrokenMail > 0)) {
+    const mailLabel =
+      circuitBrokenMail > 0
+        ? tx(
+            `跨 Bot 邮件: ${pendingBotMail} 待处理（${circuitBrokenMail} 熔断）`,
+            `Bot Mail: ${pendingBotMail} pending (${circuitBrokenMail} circuit-broken)`,
+          )
+        : tx(
+            `跨 Bot 邮件: ${pendingBotMail} 待处理`,
+            `Bot Mail: ${pendingBotMail} pending`,
+          );
+    items.push({
+      label: mailLabel,
+      action: { type: "open-workbench", hash: "#work?tab=bot_mail" },
+    });
+  }
 
   // Actionable Pending Gates section
   items.push({ type: "separator" });

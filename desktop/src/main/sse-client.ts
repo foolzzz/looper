@@ -17,6 +17,8 @@ export const TRAY_REFRESH_TOPICS = new Set<string>([
   "work_item.needs_you",
   "automation.run_updated",
   "contract_gate.blocked",
+  "bot_mail.updated",
+  "bot_room.message",
 ]);
 
 export const RENDERER_FORWARD_TOPICS = new Set<string>([
@@ -28,6 +30,8 @@ export const RENDERER_FORWARD_TOPICS = new Set<string>([
   "work_item.needs_you",
   "automation.run_updated",
   "contract_gate.blocked",
+  "bot_mail.updated",
+  "bot_room.message",
 ]);
 
 export const FLEET_PULSE_TOPICS = new Set<string>([
@@ -72,6 +76,32 @@ export interface ContractGateBlockedEventPayload {
   gateDecision: string;
   gateReasons: string[];
   workItemId: string | null;
+}
+
+export interface BotMailUpdatedEventPayload {
+  threadId: string;
+  messageId: string;
+  kind: string;
+  status: string;
+  fromBotId: string;
+  toBotId: string;
+  workItemId: string | null;
+  wakesTarget: boolean;
+  wakeSuppressedReason: string | null;
+  updatedAt: string | null;
+}
+
+export interface BotRoomMessageEventPayload {
+  roomId: string;
+  messageId: string;
+  senderKind: string;
+  senderId: string;
+  mentions: string[];
+  wokenBots: string[];
+  suppressedBots: string[];
+  wakeSuppressedReason: string | null;
+  autoRoundCount: number;
+  createdAt: string | null;
 }
 
 export interface SseFrame {
@@ -381,6 +411,74 @@ export function parseContractGateBlockedEvent(
     gateReasons,
     workItemId,
   };
+}
+
+function readEventStringArray(data: Record<string, unknown>, key: string): string[] {
+  const raw = data[key];
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map((item) => item.trim());
+}
+
+export function parseBotMailUpdatedEvent(
+  event: DesktopRealtimeEvent,
+): BotMailUpdatedEventPayload | null {
+  if (event.type !== "bot_mail.updated") return null;
+  const threadId = readEventString(event.data, "thread_id");
+  if (!threadId) return null;
+  return {
+    threadId,
+    messageId: readEventString(event.data, "message_id"),
+    kind: readEventString(event.data, "kind") || "question",
+    status: readEventString(event.data, "status") || "open",
+    fromBotId: readEventString(event.data, "from_bot_id"),
+    toBotId: readEventString(event.data, "to_bot_id"),
+    workItemId: readEventString(event.data, "work_item_id") || null,
+    wakesTarget: event.data.wakes_target === true,
+    wakeSuppressedReason: readEventString(event.data, "wake_suppressed_reason") || null,
+    updatedAt: readEventString(event.data, "updated_at") || null,
+  };
+}
+
+export function parseBotRoomMessageEvent(
+  event: DesktopRealtimeEvent,
+): BotRoomMessageEventPayload | null {
+  if (event.type !== "bot_room.message") return null;
+  const roomId = readEventString(event.data, "room_id");
+  if (!roomId) return null;
+  return {
+    roomId,
+    messageId: readEventString(event.data, "message_id"),
+    senderKind: readEventString(event.data, "sender_kind") || "bot",
+    senderId: readEventString(event.data, "sender_id"),
+    mentions: readEventStringArray(event.data, "mentions"),
+    wokenBots: readEventStringArray(event.data, "woken_bots"),
+    suppressedBots: readEventStringArray(event.data, "suppressed_bots"),
+    wakeSuppressedReason: readEventString(event.data, "wake_suppressed_reason") || null,
+    autoRoundCount: Math.max(0, readEventInt(event.data, "auto_round_count", 0)),
+    createdAt: readEventString(event.data, "created_at") || null,
+  };
+}
+
+/**
+ * Returns true only for operator-relevant Bot Mail escalations (circuit-broken
+ * threads or hop-limit suppression), preventing notification spam on routine
+ * bot-to-bot question/reply traffic.
+ */
+export function isBotMailOperatorEscalation(payload: BotMailUpdatedEventPayload): boolean {
+  return (
+    payload.status === "circuit_broken" ||
+    payload.wakeSuppressedReason === "hop_limit_reached"
+  );
+}
+
+/**
+ * Returns true only when a Bot Group Room hits its automatic convergence round
+ * limit and requests operator intervention.
+ */
+export function isBotRoomOperatorEscalation(payload: BotRoomMessageEventPayload): boolean {
+  return payload.wakeSuppressedReason === "auto_round_limit";
 }
 
 export function buildSseStreamUrl(baseUrl: string, topics?: string[]): string {

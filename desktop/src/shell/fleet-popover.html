@@ -476,6 +476,95 @@
         color: var(--accent);
         font-weight: 600;
       }
+      .bot-mail-section {
+        display: none;
+        flex-direction: column;
+        gap: 5px;
+        padding: 7px 8px 6px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg);
+        flex-shrink: 0;
+        max-height: 170px;
+        overflow-y: auto;
+      }
+      .bot-mail-section.visible {
+        display: flex;
+      }
+      .bot-mail-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--accent);
+      }
+      .bot-mail-header-badges {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .bot-mail-pill {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--muted);
+      }
+      .bot-mail-pill.broken {
+        color: var(--err);
+        background: var(--err-bg);
+        border-color: transparent;
+      }
+      .bot-mail-pill.handoff {
+        color: var(--warn);
+        background: var(--warn-bg);
+        border-color: transparent;
+      }
+      .bot-mail-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 7px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--card);
+        cursor: pointer;
+        transition: background-color 110ms ease;
+      }
+      .bot-mail-row:hover {
+        background: var(--card-hover);
+      }
+      .bot-mail-row:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      .bot-mail-row-main {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .bot-mail-subject {
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--fg);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .bot-mail-meta {
+        font-size: 10px;
+        color: var(--muted);
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
       .health-strip {
         display: none;
         flex-direction: column;
@@ -595,6 +684,7 @@
 
       <div id="health-strip" class="health-strip" role="region" aria-label="Intelligence Loop Health"></div>
       <div id="needs-you-section" class="needs-you-section" role="region" aria-label="Needs You Work Items"></div>
+      <div id="bot-mail-section" class="bot-mail-section" role="region" aria-label="Bot Mail Activity"></div>
       <div id="tree-scroll" class="tree-scroll" role="tree" aria-label="Bot sessions and workers"></div>
 
       <div class="footer">
@@ -612,6 +702,7 @@
       const treeScrollEl = document.getElementById("tree-scroll");
       const healthStripEl = document.getElementById("health-strip");
       const needsYouSectionEl = document.getElementById("needs-you-section");
+      const botMailSectionEl = document.getElementById("bot-mail-section");
       const footerStatusEl = document.getElementById("footer-status");
       const footerHintEl = document.getElementById("footer-hint");
 
@@ -624,6 +715,7 @@
       let latestHealthSummary = null;
       let healthStripExpanded = false;
       let latestNeedsYouWorkItems = [];
+      let latestBotCollabSummary = null;
       let answeringWorkItemIds = new Set();
       let isLocalServer = false;
       let installedApps = [];
@@ -1575,6 +1667,120 @@
           .catch(() => {});
       }
 
+      function renderBotMailSection() {
+        if (!botMailSectionEl) return;
+        botMailSectionEl.textContent = "";
+        const summary = latestBotCollabSummary;
+        const threads =
+          summary && summary.mailEnabled && Array.isArray(summary.threads)
+            ? summary.threads.filter((t) => t.status === "open" || t.status === "circuit_broken")
+            : [];
+        if (threads.length === 0) {
+          botMailSectionEl.classList.remove("visible");
+          return;
+        }
+        botMailSectionEl.classList.add("visible");
+        botMailSectionEl.setAttribute("aria-label", tx("跨 Bot 邮件动态", "Bot Mail Activity"));
+
+        const hdr = document.createElement("div");
+        hdr.className = "bot-mail-header";
+        const hdrTitle = document.createElement("span");
+        hdrTitle.textContent = tx(
+          `✉ 跨 Bot 邮件 (${summary.openMailCount || threads.length})`,
+          `✉ Bot Mail (${summary.openMailCount || threads.length})`,
+        );
+        hdr.appendChild(hdrTitle);
+
+        const badges = document.createElement("span");
+        badges.className = "bot-mail-header-badges";
+        if ((summary.circuitBrokenCount || 0) > 0) {
+          const b = document.createElement("span");
+          b.className = "bot-mail-pill broken";
+          b.textContent = tx(
+            `⚡ ${summary.circuitBrokenCount} 熔断`,
+            `⚡ ${summary.circuitBrokenCount} broken`,
+          );
+          badges.appendChild(b);
+        }
+        if ((summary.pendingHandoffCount || 0) > 0) {
+          const h = document.createElement("span");
+          h.className = "bot-mail-pill handoff";
+          h.textContent = tx(
+            `${summary.pendingHandoffCount} 交接`,
+            `${summary.pendingHandoffCount} handoff`,
+          );
+          badges.appendChild(h);
+        }
+        hdr.appendChild(badges);
+        botMailSectionEl.appendChild(hdr);
+
+        for (const thread of threads.slice(0, 4)) {
+          const row = document.createElement("div");
+          row.className = "bot-mail-row";
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+          const threadHash = thread.workItemId
+            ? `#work?work_item=${encodeURIComponent(thread.workItemId)}&bot_mail=${encodeURIComponent(thread.threadId)}`
+            : `#work?bot_mail=${encodeURIComponent(thread.threadId)}`;
+          const openThread = () => {
+            void api.openWorkspaceHash(threadHash, { popout: false });
+            void api.closeFleetPopover();
+          };
+          row.addEventListener("click", openThread);
+          row.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openThread();
+            }
+          });
+
+          const main = document.createElement("div");
+          main.className = "bot-mail-row-main";
+          const subj = document.createElement("div");
+          subj.className = "bot-mail-subject";
+          subj.textContent = thread.subject || thread.threadId;
+          subj.title = thread.subject || thread.threadId;
+          main.appendChild(subj);
+
+          const meta = document.createElement("div");
+          meta.className = "bot-mail-meta";
+          const routeText =
+            thread.initiatorBotId && thread.currentOwnerBotId
+              ? `${thread.initiatorBotId} → ${thread.currentOwnerBotId}`
+              : thread.currentOwnerBotId || thread.threadId;
+          meta.textContent = `${routeText} · hop ${thread.hopCount}/${thread.maxHops}`;
+          main.appendChild(meta);
+          row.appendChild(main);
+
+          const pill = document.createElement("span");
+          if (thread.status === "circuit_broken") {
+            pill.className = "bot-mail-pill broken";
+            pill.textContent = tx("熔断", "broken");
+          } else if (thread.kind === "handoff") {
+            pill.className = "bot-mail-pill handoff";
+            pill.textContent = tx("交接", "handoff");
+          } else {
+            pill.className = "bot-mail-pill";
+            pill.textContent = tx("问答", "question");
+          }
+          row.appendChild(pill);
+          botMailSectionEl.appendChild(row);
+        }
+      }
+
+      function refreshBotCollabSummary() {
+        if (typeof api.getBotCollabSummary !== "function") return Promise.resolve();
+        return api
+          .getBotCollabSummary({ limit: 12 })
+          .then((res) => {
+            if (res && res.ok) {
+              latestBotCollabSummary = res;
+              renderBotMailSection();
+            }
+          })
+          .catch(() => {});
+      }
+
       function refreshNeedsYouWorkItems() {
         if (typeof api.listWorkItems !== "function") return Promise.resolve();
         return api
@@ -1599,6 +1805,9 @@
         if (Array.isArray(s.needsYouWorkItems)) {
           latestNeedsYouWorkItems = s.needsYouWorkItems;
         }
+        if (s.botCollabSummary !== undefined) {
+          latestBotCollabSummary = s.botCollabSummary;
+        }
         if (s.preferredIdeApp) {
           preferredIdeApp = s.preferredIdeApp;
         }
@@ -1617,6 +1826,7 @@
         renderIdeSelector();
         renderHealthStrip();
         renderNeedsYouSection();
+        renderBotMailSection();
         renderTree();
       }
 
@@ -1624,6 +1834,7 @@
       refreshWorktreeApps();
       void refreshIntelligenceHealth(false);
       void refreshNeedsYouWorkItems();
+      void refreshBotCollabSummary();
       api.getFleetPulse().then((pulse) => {
         if (pulse) {
           latestPulse = pulse;
@@ -1639,6 +1850,9 @@
         api.onRealtimeEvent((ev) => {
           if (ev && (ev.type === "work_item.updated" || ev.type === "work_item.needs_you")) {
             void refreshNeedsYouWorkItems();
+          }
+          if (ev && (ev.type === "bot_mail.updated" || ev.type === "bot_room.message")) {
+            void refreshBotCollabSummary();
           }
         });
       }

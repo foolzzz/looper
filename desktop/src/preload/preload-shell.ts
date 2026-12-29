@@ -78,6 +78,34 @@ import type {
   ModeCDoctorCheckSummary,
   ModeCDoctorSummary,
 } from "../core/intelligence-health";
+import type {
+  BotCollabSummaryResult,
+  BotDirectoryEntry,
+  BotDirectoryListResult,
+  BotGroupRoom,
+  BotGroupRoomMember,
+  BotGroupRoomMessage,
+  BotGroupRoomRole,
+  BotGroupRoomStatus,
+  BotMailCloseResult,
+  BotMailMessage,
+  BotMailMessageKind,
+  BotMailReplyInput,
+  BotMailReplyResult,
+  BotMailSendInput,
+  BotMailSendResult,
+  BotMailSettings,
+  BotMailThread,
+  BotMailThreadGetResult,
+  BotMailThreadKind,
+  BotMailThreadStatus,
+  BotMailThreadsListResult,
+  BotRoomGetResult,
+  BotRoomPostInput,
+  BotRoomPostResult,
+  BotRoomSettings,
+  BotRoomsListResult,
+} from "../main/ipc-bot-collab";
 import {
   type ExtractedShellVisualsResult,
   type ShellInlineVisualSpec,
@@ -93,6 +121,32 @@ export type {
   AutomationKind,
   AutomationListResult,
   AutomationRun,
+  BotCollabSummaryResult,
+  BotDirectoryEntry,
+  BotDirectoryListResult,
+  BotGroupRoom,
+  BotGroupRoomMember,
+  BotGroupRoomMessage,
+  BotGroupRoomRole,
+  BotGroupRoomStatus,
+  BotMailCloseResult,
+  BotMailMessage,
+  BotMailMessageKind,
+  BotMailReplyInput,
+  BotMailReplyResult,
+  BotMailSendInput,
+  BotMailSendResult,
+  BotMailSettings,
+  BotMailThread,
+  BotMailThreadGetResult,
+  BotMailThreadKind,
+  BotMailThreadStatus,
+  BotMailThreadsListResult,
+  BotRoomGetResult,
+  BotRoomPostInput,
+  BotRoomPostResult,
+  BotRoomSettings,
+  BotRoomsListResult,
   ContractGatesReadOnlySummary,
   CreatedManagerSessionResult,
   DecisionLedgerEntry,
@@ -311,6 +365,7 @@ export interface ShellStatePayload {
   needsYouWorkItems?: WorkItem[];
   needsYouWorkItemsTotal?: number;
   blockedContractGatesCount?: number;
+  botCollabSummary?: BotCollabSummaryResult | null;
   preferredIdeApp?: WorktreeAppId | null;
   shortcuts?: ShellShortcutsState;
   standaloneEngine?: EngineSnapshot | null;
@@ -633,6 +688,40 @@ contextBridge.exposeInMainWorld("looperShell", {
   }): Promise<
     { ok: boolean; error?: string } & ContractGatesReadOnlySummary
   > => ipcRenderer.invoke("looper-shell:contract-gates-summary", input ?? {}),
+  getBotCollabSummary: (input?: { limit?: number }): Promise<BotCollabSummaryResult> =>
+    ipcRenderer.invoke("botCollab:summary", input ?? {}),
+  getBotCollabDirectory: (input?: { query?: string }): Promise<BotDirectoryListResult> =>
+    ipcRenderer.invoke("botCollab:directory", input ?? {}),
+  listBotMailThreads: (input?: {
+    botId?: string;
+    status?: BotMailThreadStatus;
+    workItemId?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<BotMailThreadsListResult> =>
+    ipcRenderer.invoke("botCollab:listThreads", input ?? {}),
+  getBotMailThread: (input: { threadId: string }): Promise<BotMailThreadGetResult> =>
+    ipcRenderer.invoke("botCollab:getThread", input),
+  sendBotMail: (input: BotMailSendInput): Promise<BotMailSendResult> =>
+    ipcRenderer.invoke("botCollab:sendMail", input),
+  replyBotMail: (input: BotMailReplyInput): Promise<BotMailReplyResult> =>
+    ipcRenderer.invoke("botCollab:replyMail", input),
+  closeBotMailThread: (input: {
+    threadId: string;
+    reason?: string;
+  }): Promise<BotMailCloseResult> => ipcRenderer.invoke("botCollab:closeThread", input),
+  listBotGroupRooms: (input?: {
+    status?: BotGroupRoomStatus;
+    botId?: string;
+    workItemId?: string;
+    limit?: number;
+  }): Promise<BotRoomsListResult> => ipcRenderer.invoke("botCollab:listRooms", input ?? {}),
+  getBotGroupRoom: (input: {
+    roomId: string;
+    limit?: number;
+  }): Promise<BotRoomGetResult> => ipcRenderer.invoke("botCollab:getRoom", input),
+  postBotGroupRoomMessage: (input: BotRoomPostInput): Promise<BotRoomPostResult> =>
+    ipcRenderer.invoke("botCollab:postRoom", input),
   resizeQuickAsk: (height: number): Promise<void> =>
     ipcRenderer.invoke("looper-shell:quick-ask-resize", height),
   captureContextSnap: (): Promise<ContextSnapPayload> =>
