@@ -39,6 +39,8 @@ export const REALTIME_TOPICS = [
   "work_item.needs_you",
   "automation.run_updated",
   "contract_gate.blocked",
+  "bot_mail.updated",
+  "bot_room.message",
 ] as const;
 
 export type RealtimeTopic = (typeof REALTIME_TOPICS)[number];
