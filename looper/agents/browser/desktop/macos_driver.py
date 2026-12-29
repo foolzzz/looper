@@ -26,10 +26,13 @@ from pathlib import Path
 from typing import Any
 
 HELPER_SOURCE = Path(__file__).resolve().parent / "native" / "macos_ax_helper.swift"
+HELPER_ICON_SOURCE = Path(__file__).resolve().parent / "native" / "AppIcon.icns"
+HELPER_ICON_NAME = "AppIcon.icns"
 HELPER_BINARY_NAME = "looper-desktop-helper"
-HELPER_HASH_NAME = "looper-desktop-helper.sha256"
+HELPER_APP_NAME = "Looper Computer Use.app"
+HELPER_EXECUTABLE_NAME = "Looper Computer Use"
+HELPER_HASH_NAME = "Looper Computer Use.sha256"
 HELPER_BUNDLE_ID = "com.looper.desktop"
-HELPER_APP_NAME = "LooperDesktopHelper.app"
 SIGN_IDENTITY_ENV = "LOOPER_DESKTOP_SIGN_IDENTITY"
 DEFAULT_IPC_TIMEOUT_S = 15.0
 
@@ -45,6 +48,39 @@ class DesktopUnavailableError(RuntimeError):
 
 def helper_source_sha256(source_path: Path = HELPER_SOURCE) -> str:
     return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def _resolve_icon_source(icon_path: Path | None = None) -> Path | None:
+    if icon_path is not None:
+        return icon_path if icon_path.is_file() and not icon_path.is_symlink() else None
+    if HELPER_ICON_SOURCE.is_file() and not HELPER_ICON_SOURCE.is_symlink():
+        return HELPER_ICON_SOURCE
+    repo_fallback = Path(__file__).resolve().parents[4] / "desktop" / "assets" / "icon.icns"
+    if repo_fallback.is_file() and not repo_fallback.is_symlink():
+        return repo_fallback
+    return None
+
+
+def helper_bundle_sha256(
+    source_path: Path = HELPER_SOURCE,
+    *,
+    icon_path: Path | None = None,
+    bundle_id: str = HELPER_BUNDLE_ID,
+    sign_identity: str | None = None,
+) -> str:
+    """Compute a deterministic digest covering Swift source, AppIcon, Info.plist, and signing identity."""
+    hasher = hashlib.sha256()
+    hasher.update(b"swift:")
+    hasher.update(source_path.read_bytes())
+    resolved_icon = _resolve_icon_source(icon_path)
+    hasher.update(b"\nicon:")
+    if resolved_icon is not None:
+        hasher.update(resolved_icon.read_bytes())
+    hasher.update(b"\nplist:")
+    hasher.update(_render_helper_info_plist(bundle_id=bundle_id, include_icon=(resolved_icon is not None)))
+    identity = (sign_identity or os.environ.get(SIGN_IDENTITY_ENV) or "-").strip() or "-"
+    hasher.update(f"\nidentity:{identity}\n".encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def _write_atomic_text(path: Path, text: str, mode: int = 0o600) -> None:
@@ -73,28 +109,43 @@ def _write_atomic_text(path: Path, text: str, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
-def default_helper_bundle_path() -> Path:
-    """Stable macOS `.app` bundle location so TCC permissions survive helper rebuilds."""
-    return Path.home() / "Library" / "Application Support" / "Looper" / HELPER_APP_NAME
+def desktop_app_bundle_path(state_dir: str | Path) -> Path:
+    """Path to ``<state_dir>/bin/Looper Computer Use.app``."""
+    return Path(state_dir) / "bin" / HELPER_APP_NAME
+
+
+def desktop_app_executable_path(state_dir: str | Path) -> Path:
+    """Path to ``<state_dir>/bin/Looper Computer Use.app/Contents/MacOS/Looper Computer Use``."""
+    return desktop_app_bundle_path(state_dir) / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+
+
+def default_helper_bundle_path(state_dir: str | Path | None = None) -> Path:
+    """Stable macOS `.app` bundle location so TCC permissions survive helper restarts."""
+    root = Path(state_dir).expanduser() if state_dir is not None else (Path.home() / ".looper" / "desktop-service")
+    return desktop_app_bundle_path(root)
 
 
 def _render_helper_info_plist(
     *,
     bundle_id: str = HELPER_BUNDLE_ID,
-    executable_name: str = HELPER_BINARY_NAME,
+    executable_name: str = HELPER_EXECUTABLE_NAME,
+    display_name: str = HELPER_EXECUTABLE_NAME,
+    include_icon: bool = True,
 ) -> bytes:
     payload: dict[str, Any] = {
         "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": display_name,
         "CFBundleExecutable": executable_name,
         "CFBundleIdentifier": bundle_id,
         "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": "LooperDesktopHelper",
+        "CFBundleName": display_name,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
-        "LSBackgroundOnly": True,
         "LSUIElement": True,
     }
+    if include_icon:
+        payload["CFBundleIconFile"] = Path(HELPER_ICON_NAME).stem
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
@@ -104,21 +155,23 @@ def _sign_path_if_available(
     bundle_id: str = HELPER_BUNDLE_ID,
     sign_identity: str | None = None,
     codesign: str = "/usr/bin/codesign",
+    deep: bool = False,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Apply a stable code signature (developer identity or designated ad-hoc identifier)."""
     identity = (sign_identity or os.environ.get(SIGN_IDENTITY_ENV) or "-").strip() or "-"
     if sys.platform != "darwin" or not Path(codesign).exists():
         return {"signed": False, "identity": identity, "skipped": True}
-    cmd = [
-        codesign,
-        "--force",
+    cmd = [codesign, "--force"]
+    if deep:
+        cmd.append("--deep")
+    cmd.extend([
         "--sign",
         identity,
         "--identifier",
         bundle_id,
         str(target),
-    ]
+    ])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -127,6 +180,24 @@ def _sign_path_if_available(
         detail = (proc.stderr or proc.stdout or "").strip()[:300]
         return {"signed": False, "identity": identity, "error": detail}
     return {"signed": True, "identity": identity, "bundle_id": bundle_id}
+
+
+def _resolve_bundle_executable(bundle_dir: Path) -> Path:
+    info_plist = bundle_dir / "Contents" / "Info.plist"
+    if info_plist.is_file() and not info_plist.is_symlink():
+        try:
+            data = plistlib.loads(info_plist.read_bytes())
+            exe_name = data.get("CFBundleExecutable")
+            if isinstance(exe_name, str) and exe_name.strip():
+                candidate = bundle_dir / "Contents" / "MacOS" / exe_name.strip()
+                if candidate.exists():
+                    return candidate
+        except Exception:
+            pass
+    preferred = bundle_dir / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    if preferred.exists():
+        return preferred
+    return bundle_dir / "Contents" / "MacOS" / HELPER_BINARY_NAME
 
 
 def inspect_code_signature(
@@ -149,11 +220,7 @@ def inspect_code_signature(
     if not result["exists"]:
         return result
 
-    bin_path = (
-        path / "Contents" / "MacOS" / HELPER_BINARY_NAME
-        if path.is_dir()
-        else path
-    )
+    bin_path = _resolve_bundle_executable(path) if path.is_dir() else path
     if bin_path.is_file() and not bin_path.is_symlink():
         try:
             result["sha256"] = hashlib.sha256(bin_path.read_bytes()).hexdigest()
@@ -199,10 +266,11 @@ def ensure_signed_helper_bundle(
     *,
     bundle_path: str | Path | None = None,
     bundle_id: str = HELPER_BUNDLE_ID,
+    icon_path: Path | None = None,
     sign_identity: str | None = None,
     codesign: str = "/usr/bin/codesign",
 ) -> Path:
-    """Wrap a compiled helper binary into a stable signed ``LooperDesktopHelper.app`` bundle."""
+    """Wrap a compiled helper binary into a signed ``Looper Computer Use.app`` bundle."""
     src = Path(binary_path)
     if not src.is_file() or src.is_symlink():
         raise DesktopUnavailableError(f"helper binary missing or unsafe: {src}")
@@ -211,20 +279,41 @@ def ensure_signed_helper_bundle(
         raise DesktopUnavailableError(f"refusing symlink bundle path: {app_dir}")
     contents_dir = app_dir / "Contents"
     macos_dir = contents_dir / "MacOS"
+    resources_dir = contents_dir / "Resources"
+    for d in (app_dir, contents_dir, macos_dir, resources_dir):
+        if d.is_symlink():
+            raise DesktopUnavailableError(f"refusing symlink bundle subdir: {d}")
     macos_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    resources_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
 
-    dst_bin = macos_dir / HELPER_BINARY_NAME
+    dst_bin = macos_dir / HELPER_EXECUTABLE_NAME
     if dst_bin.is_symlink():
         dst_bin.unlink(missing_ok=True)
-    tmp_bin = macos_dir / f".{HELPER_BINARY_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    shutil.copy2(src, tmp_bin)
-    os.chmod(tmp_bin, 0o700)
-    os.replace(tmp_bin, dst_bin)
+    if src.resolve() != dst_bin.resolve() if dst_bin.exists() else True:
+        tmp_bin = macos_dir / f".{HELPER_EXECUTABLE_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        shutil.copy2(src, tmp_bin)
+        os.chmod(tmp_bin, 0o700)
+        os.replace(tmp_bin, dst_bin)
+    else:
+        os.chmod(dst_bin, 0o700)
+
+    resolved_icon = _resolve_icon_source(icon_path)
+    if resolved_icon is not None:
+        dst_icon = resources_dir / HELPER_ICON_NAME
+        if dst_icon.is_symlink():
+            dst_icon.unlink(missing_ok=True)
+        tmp_icon = resources_dir / f".{HELPER_ICON_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        shutil.copy2(resolved_icon, tmp_icon)
+        os.chmod(tmp_icon, 0o644)
+        os.replace(tmp_icon, dst_icon)
 
     info_plist = contents_dir / "Info.plist"
     _write_atomic_text(
         info_plist,
-        _render_helper_info_plist(bundle_id=bundle_id).decode("utf-8"),
+        _render_helper_info_plist(
+            bundle_id=bundle_id,
+            include_icon=(resolved_icon is not None),
+        ).decode("utf-8"),
         mode=0o644,
     )
     _sign_path_if_available(
@@ -232,6 +321,7 @@ def ensure_signed_helper_bundle(
         bundle_id=bundle_id,
         sign_identity=sign_identity,
         codesign=codesign,
+        deep=True,
     )
     return app_dir
 
@@ -240,6 +330,7 @@ def compile_macos_helper(
     state_dir: str | Path,
     *,
     source_path: Path = HELPER_SOURCE,
+    icon_path: Path | None = None,
     swiftc: str = "/usr/bin/swiftc",
     codesign: str = "/usr/bin/codesign",
     sign_identity: str | None = None,
@@ -247,7 +338,12 @@ def compile_macos_helper(
     force: bool = False,
     timeout_s: float = 120.0,
 ) -> Path:
-    """Compile ``macos_ax_helper.swift`` into ``<state_dir>/bin/looper-desktop-helper`` (0700)."""
+    """Compile and sign ``Looper Computer Use.app`` under ``<state_dir>/bin/``.
+
+    Idempotent: hashes Swift source + AppIcon.icns + Info.plist + sign identity and skips
+    recompilation/re-signing when unchanged so macOS TCC ``cdhash`` grants stay intact.
+    Returns the executable path inside the ``.app`` bundle.
+    """
     if sys.platform != "darwin":
         raise DesktopUnavailableError(
             "native macOS desktop helper requires darwin",
@@ -267,25 +363,52 @@ def compile_macos_helper(
 
     bin_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(bin_dir, 0o700)
-    binary = bin_dir / HELPER_BINARY_NAME
+
+    app_dir = desktop_app_bundle_path(state_root)
+    executable = desktop_app_executable_path(state_root)
     hash_file = bin_dir / HELPER_HASH_NAME
 
-    if binary.is_symlink():
-        binary.unlink(missing_ok=True)
+    if app_dir.is_symlink():
+        app_dir.unlink(missing_ok=True)
+    if executable.is_symlink():
+        executable.unlink(missing_ok=True)
     if hash_file.is_symlink():
         hash_file.unlink(missing_ok=True)
 
-    digest = helper_source_sha256(source_path)
+    digest = helper_bundle_sha256(
+        source_path,
+        icon_path=icon_path,
+        bundle_id=bundle_id,
+        sign_identity=sign_identity,
+    )
 
-    if not force and binary.is_file() and not binary.is_symlink() and hash_file.is_file() and not hash_file.is_symlink():
+    if (
+        not force
+        and app_dir.is_dir()
+        and not app_dir.is_symlink()
+        and executable.is_file()
+        and not executable.is_symlink()
+        and (app_dir / "Contents" / "Info.plist").is_file()
+        and hash_file.is_file()
+        and not hash_file.is_symlink()
+    ):
         try:
             if hash_file.read_text(encoding="utf-8").strip() == digest:
-                os.chmod(binary, 0o700)
-                return binary
+                os.chmod(executable, 0o700)
+                return executable
         except OSError:
             pass
 
-    tmp_binary = bin_dir / f".{HELPER_BINARY_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    contents_dir = app_dir / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    resources_dir = contents_dir / "Resources"
+    for d in (app_dir, contents_dir, macos_dir, resources_dir):
+        if d.is_symlink():
+            raise DesktopUnavailableError(f"refusing symlink bundle path: {d}")
+    macos_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    resources_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+
+    tmp_binary = macos_dir / f".{HELPER_EXECUTABLE_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     cmd = [
         swiftc,
         "-O",
@@ -318,15 +441,35 @@ def compile_macos_helper(
         tmp_binary.unlink(missing_ok=True)
         raise DesktopUnavailableError("compiled output unexpectedly became a symlink")
     os.chmod(tmp_binary, 0o700)
-    os.replace(tmp_binary, binary)
+    os.replace(tmp_binary, executable)
+
+    resolved_icon = _resolve_icon_source(icon_path)
+    if resolved_icon is not None:
+        dst_icon = resources_dir / HELPER_ICON_NAME
+        if dst_icon.is_symlink():
+            dst_icon.unlink(missing_ok=True)
+        tmp_icon = resources_dir / f".{HELPER_ICON_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        shutil.copy2(resolved_icon, tmp_icon)
+        os.chmod(tmp_icon, 0o644)
+        os.replace(tmp_icon, dst_icon)
+
+    _write_atomic_text(
+        contents_dir / "Info.plist",
+        _render_helper_info_plist(
+            bundle_id=bundle_id,
+            include_icon=(resolved_icon is not None),
+        ).decode("utf-8"),
+        mode=0o644,
+    )
     _sign_path_if_available(
-        binary,
+        app_dir,
         bundle_id=bundle_id,
         sign_identity=sign_identity,
         codesign=codesign,
+        deep=True,
     )
     _write_atomic_text(hash_file, digest + "\n", mode=0o600)
-    return binary
+    return executable
 
 
 def _drain_stderr(stream: Any, ring: collections.deque[str]) -> None:
