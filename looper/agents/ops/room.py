@@ -381,13 +381,14 @@ class RoomOps:
                         "Post a message to this task's single room. Address teammates naturally with @mention in body "
                         "(@seat, @role, @lead, @all) or via `to` (optional when body @mentions someone). "
                         "kind: question, answer (reply_to auto-binds if omitted), interface, announce, info. "
-                        "Set resolved=true when your reply settles the peer thread."
+                        "Set resolved=true when your reply settles the peer thread so idle peers are not woken, "
+                        "and do not send thank-you or confirmed/closed replies to closing messages."
                     )
                     tool["inputSchema"]["properties"] = {
                         **tool["inputSchema"]["properties"],
                         "resolved": {
                             "type": "boolean",
-                            "description": "Set true when this message resolves the peer question or review concern.",
+                            "description": "Set true when this message resolves the peer question, concern, or aligned thread.",
                         },
                     }
         if grant.mode is not RoomInput.PULL:

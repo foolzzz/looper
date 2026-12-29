@@ -2996,11 +2996,32 @@ class ManagerAgent:
             raw_payload = getattr(envelope, "payload", None) if envelope is not None else None
             raw_text = raw_payload.get("text") if isinstance(raw_payload, Mapping) else None
             routing_hint = raw_text.strip()[:1000] if isinstance(raw_text, str) else ""
+            routing_task_id = _coordinator_task_id(envelope, self._session_now())
+            routing_project_id: str | None = None
+            raw_meta = envelope.metadata if envelope is not None and isinstance(envelope.metadata, Mapping) else {}
+            for candidate in (
+                raw_meta.get("project_id"),
+                (raw_meta.get("live_worker_wake") or {}).get("project_id")
+                if isinstance(raw_meta.get("live_worker_wake"), Mapping)
+                else None,
+                (raw_meta.get("delegated_handoff") or {}).get("project_id")
+                if isinstance(raw_meta.get("delegated_handoff"), Mapping)
+                else None,
+                raw_payload.get("project_id") if isinstance(raw_payload, Mapping) else None,
+                (raw_payload.get("channel_context") or {}).get("project_id")
+                if isinstance(raw_payload, Mapping) and isinstance(raw_payload.get("channel_context"), Mapping)
+                else None,
+            ):
+                if isinstance(candidate, str) and candidate.strip():
+                    routing_project_id = candidate.strip()
+                    break
             agent_settings = await token.step(
                 "agent_settings",
                 self._load_agent_settings(
                     fallback=False,
                     routing_text=routing_hint or None,
+                    project_id=routing_project_id,
+                    task_id=routing_task_id,
                 ),
             )
             if agent_settings.error:  # the session's choice may be among what could not be read
@@ -4052,7 +4073,9 @@ class ManagerAgent:
     async def _load_agent_settings(self, *, fallback: bool = True, wait: bool = True,
                                    operator_thread: str | None = None,
                                    routing_text: str | None = None,
-                                   routing_phase: str | None = None) -> AgentSettings:
+                                   routing_phase: str | None = None,
+                                   project_id: str | None = None,
+                                   task_id: str | None = None) -> AgentSettings:
         """The Manager's agent settings (system and role layers), read now; the last ones read when they
         cannot be read (the built-in defaults before any). Without ``fallback`` the read error stays, so a turn
         never runs on a profile the user did not choose."""
@@ -4084,8 +4107,19 @@ class ManagerAgent:
         effective_session_key = matched_pin_key or f"{self.agent_id}:{session.key}"
         routing_kwargs: dict[str, Any] = {}
         if not has_existing_session and (routing_text is not None or routing_phase is not None):
+            resolved_project_id = project_id
+            if resolved_project_id is None and task_id:
+                try:
+                    task_row = await db_tasks.get_task(task_id)
+                    if isinstance(task_row, Mapping) and task_row.get("project_id"):
+                        resolved_project_id = str(task_row["project_id"])
+                except Exception:
+                    pass
             routing_kwargs["routing_text"] = routing_text
             routing_kwargs["routing_phase"] = routing_phase
+            if resolved_project_id is not None:
+                routing_kwargs["project_id"] = resolved_project_id
+            routing_kwargs["task_id"] = task_id or session.key
         agent_settings = await load_agent_settings(
             AgentType.MANAGER,
             manager_id=self.agent_id,

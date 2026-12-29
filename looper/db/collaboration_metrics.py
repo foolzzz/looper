@@ -38,6 +38,18 @@ def _percentile(sorted_values: list[int], p: float) -> int | None:
     return int(round(sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac))
 
 
+def _is_interactive_peer_thread(group: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True when a peer thread requires or involves interaction (question/escalation or >= 2 peers)."""
+    if any(m.get("kind") in ("question", "escalation") for m in group):
+        return True
+    distinct_peers = {
+        str(m["sender_seat"])
+        for m in group
+        if m.get("sender_kind") in ("work", "review") and m.get("sender_seat")
+    }
+    return len(distinct_peers) >= 2
+
+
 def _thread_open_concern(group: Sequence[Mapping[str, Any]], answered_ids: set[int]) -> Mapping[str, Any] | None:
     """Return the latest unresolved peer concern in a room thread, even after earlier rounds were resolved."""
     unresolved = [m for m in group if m.get("resolved_by") is None]
@@ -179,11 +191,13 @@ def _build_task_card(
         for qid in (r["reply_to"], *(r["answers_ids"] or ()))
         if qid is not None
     }
-    peer_threads = [
+    all_peer_threads = [
         (tid, grp)
         for tid, grp in by_thread.items()
         if any(m["sender_kind"] in ("work", "review") for m in grp)
     ]
+    peer_threads = [(tid, grp) for tid, grp in all_peer_threads if _is_interactive_peer_thread(grp)]
+    peer_broadcast_count = len(all_peer_threads) - len(peer_threads)
     peer_thread_count = len(peer_threads)
     peer_resolved_threads = sum(
         1
@@ -324,6 +338,7 @@ def _build_task_card(
             "room_message_count": room_message_count,
             "peer_message_count": peer_message_count,
             "peer_thread_count": peer_thread_count,
+            "peer_broadcast_count": peer_broadcast_count,
             "peer_resolved_threads": peer_resolved_threads,
             "peer_resolution_rate": peer_resolution_rate,
             "mention_to_action_p50_ms": _percentile(mention_latencies_ms, 0.50),
@@ -466,6 +481,7 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
     room_messages = sum(c["collaboration_autonomy"]["room_message_count"] for c in cards)
     peer_messages = sum(c["collaboration_autonomy"]["peer_message_count"] for c in cards)
     peer_threads = sum(c["collaboration_autonomy"]["peer_thread_count"] for c in cards)
+    peer_broadcasts = sum(c["collaboration_autonomy"].get("peer_broadcast_count", 0) for c in cards)
     peer_resolved = sum(c["collaboration_autonomy"]["peer_resolved_threads"] for c in cards)
     cb_count = sum(c["collaboration_autonomy"]["circuit_break_count"] for c in cards)
     attempted_mentions = sum(c["collaboration_autonomy"]["attempted_mention_count"] for c in cards)
@@ -508,6 +524,7 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
         "room_message_count": room_messages,
         "peer_message_count": peer_messages,
         "peer_thread_count": peer_threads,
+        "peer_broadcast_count": peer_broadcasts,
         "peer_resolution_rate": peer_resolution_rate,
         "coordination_tax_pct": coordination_tax_pct,
         "effective_concurrency_ratio": ecr,
