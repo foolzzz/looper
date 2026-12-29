@@ -21,8 +21,12 @@ from looper.agents.browser.desktop.doctor import (
 )
 from looper.agents.browser.desktop.fake_driver import SimulatedDesktopDriver
 from looper.agents.browser.desktop.macos_driver import (
+    HELPER_APP_NAME,
+    HELPER_BINARY_NAME,
     HELPER_BUNDLE_ID,
+    HELPER_EXECUTABLE_NAME,
     compile_macos_helper,
+    desktop_app_bundle_path,
     ensure_signed_helper_bundle,
     inspect_code_signature,
 )
@@ -46,6 +50,7 @@ def test_doctor_reports_all_seven_checks_green_when_healthy(tmp_path: Path) -> N
         state_dir=state_dir,
         plist_path=plist_path,
         load=False,
+        build_helper=False,
         platform="darwin",
     )
     assert installed["ok"] is True
@@ -53,6 +58,11 @@ def test_doctor_reports_all_seven_checks_green_when_healthy(tmp_path: Path) -> N
     parsed_plist = plistlib.loads(plist_path.read_bytes())
     assert parsed_plist["LimitLoadToSessionType"] == "Aqua"
     assert parsed_plist["Label"] == DEFAULT_DESKTOP_LABEL
+    assert parsed_plist["ProgramArguments"][0].endswith(
+        f"/bin/{HELPER_APP_NAME}/Contents/MacOS/{HELPER_EXECUTABLE_NAME}"
+    )
+    assert "--serve" in parsed_plist["ProgramArguments"]
+    assert "desktop-service" not in parsed_plist["ProgramArguments"]
 
     driver = SimulatedDesktopDriver(accessibility_trusted=True, screen_recording_trusted=True)
     with DesktopService(sock, driver, lease_dir=state_dir, audit_dir=audit_dir, enabled=True):
@@ -144,6 +154,7 @@ def test_install_restart_and_uninstall_launch_agent_commands(tmp_path: Path) -> 
         plist_path=plist_path,
         uid=501,
         load=True,
+        build_helper=False,
         platform="darwin",
         run_cmd=fake_run_cmd,
     )
@@ -223,6 +234,51 @@ def test_looper_desktop_cli_alias_parses_and_outputs_json(
     assert doc_payload["label"] == DEFAULT_DESKTOP_LABEL
 
 
+def test_doctor_flags_legacy_python_wrapped_plist_and_install_cleans_stale_binary(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    bin_dir = state_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    stale_bin = bin_dir / HELPER_BINARY_NAME
+    stale_bin.write_text("stale", encoding="utf-8")
+
+    plist_path = tmp_path / "LaunchAgents" / f"{DEFAULT_DESKTOP_LABEL}.plist"
+    plist_path.parent.mkdir(parents=True)
+    legacy_plist = {
+        "Label": DEFAULT_DESKTOP_LABEL,
+        "LimitLoadToSessionType": "Aqua",
+        "ProgramArguments": ["/usr/bin/python3", "-m", "looper.cli", "desktop-service", "serve"],
+    }
+    plist_path.write_bytes(plistlib.dumps(legacy_plist, fmt=plistlib.FMT_XML))
+
+    report = run_doctor(
+        socket_path=_socket(),
+        state_dir=state_dir,
+        plist_path=plist_path,
+        uid=501,
+        platform="darwin",
+        run_cmd=lambda _argv, _t: (113, "", "not loaded"),
+        signature_inspector=lambda p: {"path": str(p), "exists": False, "signed": False, "identifier": None},
+    )
+    plist_check = next(c for c in report["checks"] if c["id"] == "launch_agent_plist")
+    assert plist_check["ok"] is False
+    assert "Legacy Python-wrapped" in plist_check["detail"]
+    assert "install-agent" in (plist_check["remediation"] or "")
+
+    installed = install_launch_agent(
+        label=DEFAULT_DESKTOP_LABEL,
+        socket_path=_socket(),
+        state_dir=state_dir,
+        plist_path=plist_path,
+        load=False,
+        build_helper=False,
+        platform="darwin",
+    )
+    assert installed["ok"] is True
+    assert not stale_bin.exists()
+
+
 @pytest.mark.darwin_kernel
 @pytest.mark.skipif(
     sys.platform != "darwin" or shutil.which("/usr/bin/swiftc") is None or shutil.which("/usr/bin/codesign") is None,
@@ -231,15 +287,32 @@ def test_looper_desktop_cli_alias_parses_and_outputs_json(
 def test_signed_helper_bundle_has_stable_identifier(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     binary = compile_macos_helper(state_dir)
-    sig_bin = inspect_code_signature(binary)
-    assert sig_bin["exists"] is True
-    assert sig_bin["signed"] is True
-    assert sig_bin["identifier"] == HELPER_BUNDLE_ID
-    assert isinstance(sig_bin["sha256"], str) and len(sig_bin["sha256"]) == 64
+    app_dir = desktop_app_bundle_path(state_dir)
+    assert binary == app_dir / "Contents" / "MacOS" / HELPER_EXECUTABLE_NAME
+    assert (app_dir / "Contents" / "Resources" / "AppIcon.icns").is_file()
+    info = plistlib.loads((app_dir / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleName"] == HELPER_EXECUTABLE_NAME
+    assert info["CFBundleDisplayName"] == HELPER_EXECUTABLE_NAME
+    assert info["CFBundleExecutable"] == HELPER_EXECUTABLE_NAME
+    assert info["CFBundleIdentifier"] == HELPER_BUNDLE_ID
+    assert info["LSUIElement"] is True
+    assert info["CFBundleIconFile"] == "AppIcon"
+
+    sig_app = inspect_code_signature(app_dir)
+    assert sig_app["exists"] is True
+    assert sig_app["signed"] is True
+    assert sig_app["identifier"] == HELPER_BUNDLE_ID
+    assert isinstance(sig_app["sha256"], str) and len(sig_app["sha256"]) == 64
+
+    # Idempotent rebuild must not churn cdhash.
+    cdhash_first = sig_app["cdhash"]
+    binary_second = compile_macos_helper(state_dir)
+    assert binary_second == binary
+    assert inspect_code_signature(app_dir)["cdhash"] == cdhash_first
 
     bundle_dir = ensure_signed_helper_bundle(
         binary,
-        bundle_path=tmp_path / "LooperDesktopHelper.app",
+        bundle_path=tmp_path / HELPER_APP_NAME,
     )
     sig_bundle = inspect_code_signature(bundle_dir)
     assert sig_bundle["exists"] is True

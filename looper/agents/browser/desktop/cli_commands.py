@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import plistlib
-import shutil
 import signal
 import stat
 import sys
@@ -32,7 +31,11 @@ from .doctor import (
 )
 from .fake_driver import SimulatedDesktopDriver
 from .lease import MachineLease
-from .macos_driver import MacOSDesktopDriver
+from .macos_driver import (
+    MacOSDesktopDriver,
+    compile_macos_helper,
+    desktop_app_executable_path,
+)
 from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopService
 from .smoke import DEFAULT_SMOKE_TARGET_BUNDLE, run_smoke
 
@@ -55,27 +58,25 @@ def render_launchd_plist(
     state_dir: str | Path | None = None,
     log_dir: str | Path | None = None,
 ) -> str:
-    """Render an Aqua GUI LaunchAgent plist for ``com.looper.desktop``."""
+    """Render an Aqua GUI LaunchAgent plist for ``com.looper.desktop``.
+
+    Points ``ProgramArguments[0]`` directly at the native ``Looper Computer Use.app``
+    executable with zero Python wrapper so macOS TCC attributes permissions exclusively
+    to ``Looper Computer Use`` (``com.looper.desktop``).
+    """
+    del looper_bin  # Retained for CLI/API signature compatibility; plist always launches the native Swift bundle.
     resolved_state = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
     resolved_socket = Path(socket_path).expanduser().resolve() if socket_path else (resolved_state / "desktop.sock")
     resolved_logs = Path(log_dir).expanduser().resolve() if log_dir else (resolved_state / "logs")
-    if looper_bin is not None:
-        exe = str(Path(looper_bin).expanduser())
-    else:
-        exe = shutil.which("looper") or sys.executable
-    program_args = (
-        [exe, "-m", "looper.cli"]
-        if Path(exe).name.startswith("python")
-        else [exe]
-    )
-    program_args.extend([
-        "desktop-service",
-        "serve",
+    executable = desktop_app_executable_path(resolved_state)
+    program_args = [
+        str(executable),
+        "--serve",
         "--socket",
         str(resolved_socket),
         "--state-dir",
         str(resolved_state),
-    ])
+    ]
     plist: dict[str, Any] = {
         "Label": label,
         "LimitLoadToSessionType": "Aqua",
@@ -305,6 +306,22 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             print(f"error: desktop-service already running on {socket_path} ({probe.code})", file=sys.stderr)
             return 1
         socket_path.unlink(missing_ok=True)
+
+    if not args.fake_driver and sys.platform == "darwin":
+        executable = compile_macos_helper(state_dir)
+        argv = [
+            str(executable),
+            "--serve",
+            "--socket",
+            str(socket_path),
+            "--state-dir",
+            str(state_dir),
+            "--audit-dir",
+            str(audit_dir),
+            "--idle-timeout",
+            str(idle_timeout_s),
+        ]
+        os.execv(str(executable), argv)
 
     driver: Any
     if args.fake_driver:

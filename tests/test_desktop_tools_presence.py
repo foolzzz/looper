@@ -275,8 +275,12 @@ def test_desktop_service_cli_plist_non_socket_refusal_and_daemon_emergency_stop(
     plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
     assert plist["Label"] == "com.looper.desktop"
     assert plist["LimitLoadToSessionType"] == "Aqua"
-    assert "desktop-service" in plist["ProgramArguments"]
-    assert "serve" in plist["ProgramArguments"]
+    assert plist["ProgramArguments"][0].endswith(
+        "/bin/Looper Computer Use.app/Contents/MacOS/Looper Computer Use"
+    )
+    assert "--serve" in plist["ProgramArguments"]
+    assert "desktop-service" not in plist["ProgramArguments"]
+    assert not Path(plist["ProgramArguments"][0]).name.startswith("python")
 
     # 2. serve refuses to unlink a non-socket file at --socket.
     regular_file = tmp_path / "not-a-socket.txt"

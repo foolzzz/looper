@@ -26,9 +26,13 @@ from typing import Any
 from .client import DesktopClient
 from .lease import MachineLease
 from .macos_driver import (
+    HELPER_APP_NAME,
     HELPER_BINARY_NAME,
     HELPER_BUNDLE_ID,
-    default_helper_bundle_path,
+    HELPER_EXECUTABLE_NAME,
+    compile_macos_helper,
+    desktop_app_bundle_path,
+    desktop_app_executable_path,
     inspect_code_signature,
 )
 
@@ -88,6 +92,32 @@ def _write_atomic_plist(path: Path, xml: str) -> None:
     os.replace(tmp, path)
 
 
+def _is_native_desktop_program_args(program_args: Any) -> tuple[bool, str]:
+    if not isinstance(program_args, list) or not program_args or not all(isinstance(x, str) for x in program_args):
+        return False, "LaunchAgent ProgramArguments is missing or invalid"
+    exe = program_args[0]
+    exe_name = Path(exe).name
+    is_legacy_python = (
+        exe_name.startswith("python")
+        or exe_name == "looper"
+        or "desktop-service" in program_args
+        or "-m" in program_args
+    )
+    if is_legacy_python:
+        return (
+            False,
+            f"Legacy Python-wrapped LaunchAgent detected ({exe}); upgrade to native {HELPER_APP_NAME}",
+        )
+    if exe_name != HELPER_EXECUTABLE_NAME or f"{HELPER_APP_NAME}/Contents/MacOS/{HELPER_EXECUTABLE_NAME}" not in exe:
+        return (
+            False,
+            f"LaunchAgent ProgramArguments[0] does not point to {HELPER_APP_NAME} ({exe})",
+        )
+    if "--serve" not in program_args:
+        return False, f"LaunchAgent ProgramArguments missing --serve ({program_args})"
+    return True, f"Native Aqua LaunchAgent plist installed ({HELPER_APP_NAME})"
+
+
 def _check_launch_agent_plist(plist_path: Path, *, expected_label: str) -> dict[str, Any]:
     if not plist_path.exists() or plist_path.is_symlink():
         return {
@@ -111,7 +141,19 @@ def _check_launch_agent_plist(plist_path: Path, *, expected_label: str) -> dict[
         }
     session_type = data.get("LimitLoadToSessionType")
     label = data.get("Label")
-    ok = session_type == "Aqua" and label == expected_label
+    program_args = data.get("ProgramArguments")
+    header_ok = session_type == "Aqua" and label == expected_label
+    native_ok, native_detail = _is_native_desktop_program_args(program_args)
+    ok = header_ok and native_ok
+    if not header_ok:
+        detail = f"Expected Label={expected_label!r} and LimitLoadToSessionType='Aqua' (got {label!r}, {session_type!r})"
+        remediation = "Run `looper desktop install-agent` to repair the Aqua LaunchAgent plist."
+    elif not native_ok:
+        detail = native_detail
+        remediation = f"Run `looper desktop install-agent` to upgrade to native {HELPER_APP_NAME} (zero Python daemon)."
+    else:
+        detail = native_detail
+        remediation = None
     return {
         "id": "launch_agent_plist",
         "status": "ok" if ok else "fail",
@@ -119,12 +161,9 @@ def _check_launch_agent_plist(plist_path: Path, *, expected_label: str) -> dict[
         "path": str(plist_path),
         "label": label,
         "session_type": session_type,
-        "detail": (
-            "Aqua LaunchAgent plist installed"
-            if ok
-            else f"Expected Label={expected_label!r} and LimitLoadToSessionType='Aqua' (got {label!r}, {session_type!r})"
-        ),
-        "remediation": None if ok else "Run `looper desktop install-agent` to repair the Aqua LaunchAgent plist.",
+        "program_arguments": program_args if isinstance(program_args, list) else None,
+        "detail": detail,
+        "remediation": remediation,
     }
 
 
@@ -239,9 +278,7 @@ def _check_helper_signature(
     expected_bundle_id: str,
     signature_inspector: Callable[[Path], dict[str, Any]],
 ) -> dict[str, Any]:
-    bundle_candidate = helper_bundle_path if helper_bundle_path is not None else default_helper_bundle_path()
-    bin_candidate = state_dir / "bin" / HELPER_BINARY_NAME
-    target = bundle_candidate if bundle_candidate.exists() else bin_candidate
+    target = helper_bundle_path if helper_bundle_path is not None else desktop_app_bundle_path(state_dir)
     info = signature_inspector(target)
     exists = bool(info.get("exists"))
     signed = bool(info.get("signed"))
@@ -249,16 +286,16 @@ def _check_helper_signature(
     id_matches = identifier == expected_bundle_id
     ok = exists and signed and id_matches
     if not exists:
-        detail = f"Helper binary not built yet ({target})"
-        remediation = "Run `looper desktop restart` or trigger a helper build to compile and sign the helper."
+        detail = f"{HELPER_EXECUTABLE_NAME} bundle not built yet ({target})"
+        remediation = f"Run `looper desktop install-agent` to build and sign {HELPER_APP_NAME}."
     elif not signed:
-        detail = f"Helper binary is unsigned ({target})"
-        remediation = "Re-sign the helper via `looper desktop install-agent` (set LOOPER_DESKTOP_SIGN_IDENTITY for a developer cert)."
+        detail = f"{HELPER_EXECUTABLE_NAME} bundle is unsigned ({target})"
+        remediation = f"Re-sign {HELPER_APP_NAME} via `looper desktop install-agent` (set LOOPER_DESKTOP_SIGN_IDENTITY for a developer cert)."
     elif not id_matches:
-        detail = f"Helper identifier mismatch: expected {expected_bundle_id!r}, got {identifier!r}"
-        remediation = "Re-sign the helper with identifier com.looper.desktop via `looper desktop install-agent`."
+        detail = f"{HELPER_EXECUTABLE_NAME} identifier mismatch: expected {expected_bundle_id!r}, got {identifier!r}"
+        remediation = f"Re-sign {HELPER_APP_NAME} with identifier {expected_bundle_id} via `looper desktop install-agent`."
     else:
-        detail = f"Signed helper verified ({identifier}, authority={info.get('authority') or 'adhoc'})"
+        detail = f"Signed {HELPER_EXECUTABLE_NAME} verified ({identifier}, authority={info.get('authority') or 'adhoc'})"
         remediation = None
     return {
         "id": "helper_signature",
@@ -299,7 +336,10 @@ def _check_tcc_permission(
             "ok": False,
             "trusted": False,
             "detail": f"{label} permission not granted",
-            "remediation": f"Grant {label} to com.looper.desktop in System Settings > Privacy & Security > {settings_pane}.",
+            "remediation": (
+                f"Grant {label} to \"{HELPER_EXECUTABLE_NAME}\" ({HELPER_BUNDLE_ID}) in "
+                f"System Settings > Privacy & Security > {settings_pane}."
+            ),
         }
     return {
         "id": check_id,
@@ -440,10 +480,11 @@ def install_launch_agent(
     plist_path: str | Path | None = None,
     uid: int | None = None,
     load: bool = True,
+    build_helper: bool | None = None,
     platform: str | None = None,
     run_cmd: CommandRunner = _default_run_cmd,
 ) -> dict[str, Any]:
-    """Install the Aqua GUI LaunchAgent plist and bootstrap it via ``launchctl``."""
+    """Install ``Looper Computer Use.app``, write the Aqua LaunchAgent plist, and bootstrap it."""
     from .cli_commands import default_state_dir, render_launchd_plist
 
     resolved_state = Path(state_dir).expanduser().resolve() if state_dir else default_state_dir()
@@ -460,6 +501,25 @@ def install_launch_agent(
     resolved_logs.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(resolved_logs, 0o700)
 
+    # Remove stale bare looper-desktop-helper binary if present (replaced by Looper Computer Use.app).
+    bin_dir = resolved_state / "bin"
+    for stale_name in (HELPER_BINARY_NAME, f"{HELPER_BINARY_NAME}.sha256"):
+        stale_path = bin_dir / stale_name
+        if stale_path.exists() or stale_path.is_symlink():
+            try:
+                stale_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    should_build = (resolved_platform == "darwin" and sys.platform == "darwin") if build_helper is None else build_helper
+    built_executable: Path | None = None
+    build_error: str | None = None
+    if should_build:
+        try:
+            built_executable = compile_macos_helper(resolved_state, bundle_id=label)
+        except Exception as exc:
+            build_error = str(exc)
+
     xml = render_launchd_plist(
         label=label,
         looper_bin=looper_bin,
@@ -470,8 +530,8 @@ def install_launch_agent(
     _write_atomic_plist(resolved_plist, xml)
 
     loaded = False
-    error: str | None = None
-    if load and resolved_platform == "darwin":
+    error: str | None = build_error
+    if error is None and load and resolved_platform == "darwin":
         domain = f"gui/{resolved_uid}"
         run_cmd(["launchctl", "bootout", f"{domain}/{label}"], 5.0)
         rc, stdout, stderr = run_cmd(["launchctl", "bootstrap", domain, str(resolved_plist)], 10.0)
@@ -479,15 +539,17 @@ def install_launch_agent(
             loaded = True
         else:
             error = (stderr or stdout or f"launchctl bootstrap failed ({rc})").strip()
-    elif load and resolved_platform != "darwin":
+    elif error is None and load and resolved_platform != "darwin":
         error = f"launchctl bootstrap skipped on non-darwin platform ({resolved_platform})"
 
     return {
-        "ok": error is None or not load,
+        "ok": error is None or (not load and build_error is None),
         "installed": True,
         "loaded": loaded,
         "label": label,
         "plist_path": str(resolved_plist),
+        "app_bundle": str(desktop_app_bundle_path(resolved_state)),
+        "executable": str(built_executable or desktop_app_executable_path(resolved_state)),
         "socket": str(resolved_socket),
         "state_dir": str(resolved_state),
         "error": error,
