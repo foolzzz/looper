@@ -226,6 +226,133 @@ def test_heartbeat_sweep_isolates_single_manager_failure(monkeypatch):
     assert len(audit_calls) == 1
 
 
+def test_heartbeat_sweep_ignores_inactive_task_sources_and_keeps_active_overdue(monkeypatch):
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+    audit_calls: list[dict[str, Any]] = []
+
+    async def _list_managers(*, include_deleted=False, pool=None):
+        return [{"id": "manager", "enabled": True}]
+
+    # Historical failed/stopped/init/draft task-sourced items still carry ledger status="open",
+    # but they are not active running commitments and must not trigger overdue escalation spam.
+    items_only_inactive = [
+        {
+            "id": "L-1001",
+            "status": "open",
+            "title": "Historical failed task",
+            "source": {"kind": "task", "ref": "task-failed-1", "state": "failed"},
+            "updated_at": (now - timedelta(days=4)).isoformat(),
+        },
+        {
+            "id": "L-1002",
+            "status": "open",
+            "title": "Historical stopped task",
+            "source": {"kind": "task", "ref": "task-stopped-1", "state": "stopped"},
+            "updated_at": (now - timedelta(days=6)).isoformat(),
+        },
+        {
+            "id": "L-1003",
+            "status": "open",
+            "title": "Unstarted ready task",
+            "source": {"kind": "task", "ref": "task-init-1", "state": "init"},
+            "updated_at": (now - timedelta(days=5)).isoformat(),
+        },
+        {
+            "id": "L-1004",
+            "status": "open",
+            "title": "Draft task",
+            "source": {"kind": "task", "ref": "task-draft-1", "state": "draft"},
+            "updated_at": (now - timedelta(days=5)).isoformat(),
+        },
+        {
+            "id": "L-1005",
+            "status": "open",
+            "title": "Fresh executing task",
+            "source": {"kind": "task", "ref": "task-exec-1", "state": "executing"},
+            "updated_at": (now - timedelta(minutes=10)).isoformat(),
+        },
+    ]
+
+    async def _list_items_inactive(*, status="open", manager_id=None, limit=50, db=None):
+        return (items_only_inactive, 0)
+
+    async def _record_run(**kwargs):
+        audit_calls.append(kwargs)
+        return {"run_id": f"hb-reg-{len(audit_calls)}"}
+
+    monkeypatch.setattr(db_managers, "list_managers", _list_managers)
+    monkeypatch.setattr(db_ledger, "list_items", _list_items_inactive)
+    monkeypatch.setattr(db_collab, "record_ledger_heartbeat_run", _record_run)
+
+    res_ok = _run(daemon_mod.run_heartbeat_sweep(now=now))
+    assert res_ok["checked"] == 1
+    assert res_ok["overdue"] == 0
+    assert res_ok["outcome"] == "heartbeat_ok"
+    assert audit_calls == []
+
+    # Genuine active overdue tasks (executing/waiting) and own open items still escalate.
+    items_with_real_overdue = items_only_inactive + [
+        {
+            "id": "L-1006",
+            "status": "open",
+            "title": "Stuck executing task past SLA",
+            "source": {"kind": "task", "ref": "task-exec-stuck", "state": "executing"},
+            "updated_at": (now - timedelta(hours=30)).isoformat(),
+        },
+        {
+            "id": "L-1007",
+            "status": "open",
+            "title": "Own open commitment past SLA",
+            "source": None,
+            "updated_at": (now - timedelta(hours=36)).isoformat(),
+        },
+    ]
+
+    async def _list_items_mixed(*, status="open", manager_id=None, limit=50, db=None):
+        return (items_with_real_overdue, 0)
+
+    monkeypatch.setattr(db_ledger, "list_items", _list_items_mixed)
+    seen: dict[str, frozenset[str]] = {}
+    res_esc = _run(daemon_mod.run_heartbeat_sweep(now=now, seen_fingerprints=seen))
+    assert res_esc["checked"] == 3
+    assert res_esc["overdue"] == 2
+    assert res_esc["outcome"] == "escalated"
+    assert {item["item_id"] for item in res_esc["escalated"]} == {"L-1006", "L-1007"}
+    assert len(audit_calls) == 1
+
+    # When one overdue item resolves and only an already-escalated item remains, suppress re-escalation.
+    async def _list_items_shrunk(*, status="open", manager_id=None, limit=50, db=None):
+        return (items_with_real_overdue[:-1], 0)
+
+    monkeypatch.setattr(db_ledger, "list_items", _list_items_shrunk)
+    res_suppressed = _run(daemon_mod.run_heartbeat_sweep(now=now, seen_fingerprints=seen))
+    assert res_suppressed["overdue"] == 1
+    assert res_suppressed["managers"][0]["suppressed"] is True
+    assert len(audit_calls) == 1
+
+    # When a brand-new overdue item appears, escalate immediately.
+    async def _list_items_new(*, status="open", manager_id=None, limit=50, db=None):
+        return (
+            items_with_real_overdue[:-1]
+            + [
+                {
+                    "id": "L-1008",
+                    "status": "open",
+                    "title": "New waiting task past SLA",
+                    "source": {"kind": "task", "ref": "task-wait-new", "state": "waiting"},
+                    "updated_at": (now - timedelta(hours=26)).isoformat(),
+                }
+            ],
+            0,
+        )
+
+    monkeypatch.setattr(db_ledger, "list_items", _list_items_new)
+    res_new = _run(daemon_mod.run_heartbeat_sweep(now=now, seen_fingerprints=seen))
+    assert res_new["overdue"] == 2
+    assert res_new["managers"][0].get("suppressed") is not True
+    assert len(audit_calls) == 2
+
+
 # ---------------------------------------------------------------------------
 # 3. 24h Zero-Tool Scratchpad Tidy with Undoable Batch & Zero Redundant Writes
 # ---------------------------------------------------------------------------

@@ -33,7 +33,7 @@ def test_credential_broker_config_default_off_and_validation(monkeypatch):
         cfg = await db_broker.get_config(pool=pool)
         assert cfg == {
             "enabled": False,
-            "default_ttl_seconds": 900,
+            "default_ttl_seconds": 3600,
             "listen_mode": "both",
         }
 

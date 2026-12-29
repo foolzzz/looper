@@ -13,6 +13,8 @@ import logging
 import os
 import re
 import secrets
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,6 +38,7 @@ BROKER_DIR_REL = Path(".local") / "broker"
 BROKER_SOCK_NAME = "broker.sock"
 BROKER_META_NAME = "broker.json"
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_RENEWAL_LIFETIME_SECONDS = 4 * 3600
 _ROUTE_PREFIX_RE = re.compile(r"^/r/(cbl_[0-9a-f]{12})(/.*)?$")
 _RESP_HOP_HEADERS = frozenset({
     "connection",
@@ -178,6 +181,7 @@ class HostCredentialBrokerServer:
         self._uds_server: asyncio.Server | None = None
         self._client: httpx.AsyncClient | None = None
         self._handlers: set[asyncio.Task[None]] = set()
+        self._renewal_tasks: dict[str, asyncio.Task[None]] = {}
         self._started = False
         self._stats: dict[str, int] = {
             "requests_total": 0,
@@ -274,6 +278,9 @@ class HostCredentialBrokerServer:
     async def close(self, grace_s: float = 5.0) -> None:
         """Stop listeners, cancel in-flight handlers after grace, and clean up socket file."""
         self._started = False
+        renewal_tasks = self.stop_all_lease_renewals()
+        if renewal_tasks:
+            await asyncio.gather(*renewal_tasks, return_exceptions=True)
         if self._tcp_server is not None:
             self._tcp_server.close()
             self._tcp_server = None
@@ -294,6 +301,91 @@ class HostCredentialBrokerServer:
             await asyncio.to_thread(_unlink_if_exists, self.uds_path)
             self.uds_path = None
         await asyncio.to_thread(_unlink_if_exists, self.broker_dir / BROKER_META_NAME)
+
+    def start_lease_renewal(
+        self,
+        lease_id: str,
+        *,
+        ttl_seconds: int,
+        max_lifetime_seconds: float | None = None,
+        is_alive: Callable[[], bool] | None = None,
+        renew_interval_seconds: float | None = None,
+    ) -> asyncio.Task[None] | None:
+        """Start a bounded background renewal loop for an active lease.
+
+        Extends ``expires_at`` periodically while the lease remains active,
+        ``is_alive`` (when provided) returns True, and total lifetime stays
+        below ``max_lifetime_seconds``. Cancelled automatically on
+        ``stop_lease_renewal`` or ``close()``.
+        """
+        self.stop_lease_renewal(lease_id)
+        if not self._started:
+            return None
+        ttl = max(1, int(ttl_seconds))
+        interval = (
+            max(0.05, float(renew_interval_seconds))
+            if renew_interval_seconds is not None
+            else max(0.05, float(ttl) * 0.5)
+        )
+        cap = (
+            float(max_lifetime_seconds)
+            if max_lifetime_seconds is not None
+            else max(float(ttl) * 4.0, float(DEFAULT_MAX_RENEWAL_LIFETIME_SECONDS))
+        )
+        if cap <= 0:
+            return None
+
+        async def _loop() -> None:
+            while self._started:
+                await asyncio.sleep(interval)
+                if not self._started:
+                    return
+                lease = self.lease_store.get_lease(lease_id)
+                if lease is None or lease.state != "active":
+                    return
+                if is_alive is not None:
+                    try:
+                        if not is_alive():
+                            return
+                    except Exception:
+                        return
+                now = datetime.now(timezone.utc)
+                max_expires_at = lease.issued_at + timedelta(seconds=cap)
+                if now >= max_expires_at:
+                    return
+                renewed = await self.lease_store.renew_lease(
+                    lease_id,
+                    extend_seconds=ttl,
+                    max_expires_at=max_expires_at,
+                    now=now,
+                )
+                if renewed is None:
+                    return
+
+        task = asyncio.create_task(_loop(), name=f"broker-lease-renew-{lease_id}")
+        self._renewal_tasks[lease_id] = task
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if self._renewal_tasks.get(lease_id) is done_task:
+                self._renewal_tasks.pop(lease_id, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    def stop_lease_renewal(self, lease_id: str) -> None:
+        """Cancel any active background renewal task for ``lease_id``."""
+        task = self._renewal_tasks.pop(lease_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def stop_all_lease_renewals(self) -> list[asyncio.Task[None]]:
+        """Cancel all active background lease renewal tasks and return them."""
+        tasks = list(self._renewal_tasks.values())
+        self._renewal_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        return tasks
 
     def _spawn_handler(
         self,

@@ -487,6 +487,45 @@ class LeaseStore:
 
         return lease
 
+    async def renew_lease(
+        self,
+        lease_id: str,
+        *,
+        extend_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+        max_expires_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> BrokerLease | None:
+        """Extend expiration for a single active non-expired lease."""
+        current = now or datetime.now(timezone.utc)
+        lease = self._by_id.get(lease_id)
+        if lease is None or lease.state != "active" or current >= lease.expires_at:
+            return None
+        bounded = max(1, min(MAX_LEASE_TTL_SECONDS, int(extend_seconds)))
+        new_expiry = current + timedelta(seconds=bounded)
+        if max_expires_at is not None and new_expiry > max_expires_at:
+            new_expiry = max_expires_at
+        if new_expiry <= lease.expires_at:
+            return None
+        lease.expires_at = new_expiry
+        await self._append_audit(
+            "renewed",
+            lease_id=lease.lease_id,
+            run_id=lease.run_id,
+            provider_id=lease.provider_id,
+            detail={"extend_seconds": bounded},
+        )
+        if self._pool is not None:
+            try:
+                await db_broker.renew_lease(
+                    lease_id,
+                    expires_at=lease.expires_at,
+                    now=current,
+                    pool=self._pool,
+                )
+            except Exception:
+                pass
+        return lease
+
     async def renew_run(
         self,
         run_id: str,

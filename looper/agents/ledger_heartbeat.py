@@ -33,6 +33,18 @@ ACTIVE_PATROL_STATUSES: frozenset[str] = frozenset({
     "in_progress",
 })
 
+# Task-sourced ledger items whose underlying task is already ended or never
+# started still surface as ``status="open"`` in the Work Ledger so operators
+# can review or restart them, but they are not active SLA-patrolled runs.
+INACTIVE_TASK_SOURCE_STATES: frozenset[str] = frozenset({
+    "failed",
+    "stopped",
+    "completed",
+    "cancelled",
+    "init",
+    "draft",
+})
+
 _SEVERITY_RANK: Mapping[str, int] = {
     "critical": 4,
     "high": 3,
@@ -186,6 +198,11 @@ def evaluate_ledger_heartbeat(
         status = str(raw.get("status") or "").strip().lower()
         if status not in ACTIVE_PATROL_STATUSES:
             continue
+        source = raw.get("source")
+        if isinstance(source, Mapping) and str(source.get("kind") or "").strip().lower() == "task":
+            source_state = str(source.get("state") or "").strip().lower()
+            if source_state in INACTIVE_TASK_SOURCE_STATES:
+                continue
         scanned_count += 1
 
         item_id = str(raw.get("item_id") or raw.get("id") or "").strip() or f"item-{scanned_count}"

@@ -8,7 +8,7 @@ broker route is attached to a launch, all runtimes keep byte-identical behavior.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -216,6 +216,9 @@ async def attach_broker_route(
     *,
     run_id: str,
     session_key: str = "",
+    is_alive: Callable[[], bool] | None = None,
+    max_lifetime_seconds: float | None = None,
+    auto_renew: bool = True,
 ) -> Any:
     """Attach a short-lived Host Credential Broker route to ``launch`` when eligible.
 
@@ -313,6 +316,14 @@ async def attach_broker_route(
         )
         return launch
 
+    if auto_renew:
+        broker.start_lease_renewal(
+            issued.lease.lease_id,
+            ttl_seconds=ttl_seconds,
+            max_lifetime_seconds=max_lifetime_seconds,
+            is_alive=is_alive,
+        )
+
     route = BrokerRoute(
         lease_id=issued.lease.lease_id,
         token=issued.token,
@@ -334,6 +345,7 @@ async def release_broker_route(launch: Any, *, reason: str = "run_finished") -> 
     broker = get_global_broker()
     if broker is None:
         return False
+    broker.stop_lease_renewal(route.lease_id)
     try:
         return (await broker.lease_store.revoke_lease(route.lease_id, reason=reason)) is not None
     except Exception:

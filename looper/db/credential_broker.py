@@ -17,7 +17,7 @@ DEFAULT_TTL_KEY = "credential_broker.default_ttl_seconds"
 LISTEN_MODE_KEY = "credential_broker.listen_mode"
 
 DEFAULT_ENABLED = False
-DEFAULT_TTL_SECONDS = 900
+DEFAULT_TTL_SECONDS = 3600
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 3600
 DEFAULT_LISTEN_MODE = "both"
@@ -285,19 +285,22 @@ async def renew_lease(
     lease_id: str,
     *,
     expires_at: datetime,
+    now: datetime | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any] | None:
     """Extend ``expires_at`` on an active lease."""
     pool = pool or get_pool()
+    current = now or datetime.now(timezone.utc)
     row = await pool.fetchrow(
         """
         UPDATE credential_broker_leases
         SET expires_at = GREATEST(expires_at, $2)
-        WHERE lease_id = $1 AND state = 'active' AND expires_at > now()
+        WHERE lease_id = $1 AND state = 'active' AND expires_at > $3
         RETURNING *
         """,
         lease_id,
         expires_at,
+        current,
     )
     return _row_to_lease(row) if row is not None else None
 
