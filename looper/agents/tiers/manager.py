@@ -3015,13 +3015,6 @@ class ManagerAgent:
                 if isinstance(candidate, str) and candidate.strip():
                     routing_project_id = candidate.strip()
                     break
-            if routing_project_id is None and routing_task_id:
-                try:
-                    task_row = await db_tasks.get_task(routing_task_id)
-                    if isinstance(task_row, Mapping) and task_row.get("project_id"):
-                        routing_project_id = str(task_row["project_id"])
-                except Exception:
-                    pass
             agent_settings = await token.step(
                 "agent_settings",
                 self._load_agent_settings(
@@ -4114,10 +4107,18 @@ class ManagerAgent:
         effective_session_key = matched_pin_key or f"{self.agent_id}:{session.key}"
         routing_kwargs: dict[str, Any] = {}
         if not has_existing_session and (routing_text is not None or routing_phase is not None):
+            resolved_project_id = project_id
+            if resolved_project_id is None and task_id:
+                try:
+                    task_row = await db_tasks.get_task(task_id)
+                    if isinstance(task_row, Mapping) and task_row.get("project_id"):
+                        resolved_project_id = str(task_row["project_id"])
+                except Exception:
+                    pass
             routing_kwargs["routing_text"] = routing_text
             routing_kwargs["routing_phase"] = routing_phase
-            if project_id is not None:
-                routing_kwargs["project_id"] = project_id
+            if resolved_project_id is not None:
+                routing_kwargs["project_id"] = resolved_project_id
             routing_kwargs["task_id"] = task_id or session.key
         agent_settings = await load_agent_settings(
             AgentType.MANAGER,

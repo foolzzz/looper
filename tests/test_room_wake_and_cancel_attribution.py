@@ -70,7 +70,6 @@ class _StubSession:
         (MemberKind.WORK, {"kind": MessageKind.INFO.value, "resolved_by": "peer"}, False, False),
         (MemberKind.WORK, {"kind": MessageKind.ANNOUNCE.value, "resolved_by": "peer"}, False, False),
         (MemberKind.WORK, {"kind": MessageKind.INFO.value, "reply_to": 10, "round_no": 2}, False, False),
-        (MemberKind.WORK, {"kind": MessageKind.INFO.value, "reply_to": None, "round_no": 2}, False, False),
         (MemberKind.WORK, {"kind": MessageKind.ANNOUNCE.value, "reply_to": 10, "round_no": 3}, False, False),
         (MemberKind.WORK, {"kind": MessageKind.INFO.value, "reply_to": None, "round_no": 1, "body": "Confirmed, no reply needed."}, False, False),
         (MemberKind.WORK, {"kind": MessageKind.INFO.value, "reply_to": None, "round_no": 1, "body": "确认结案，无需再回复"}, False, False),
@@ -272,15 +271,15 @@ def test_cancelled_turn_records_model_session_and_structured_reason(
 
 
 def test_room_post_tool_schema_accepts_resolved_flag() -> None:
-    from looper.agents.ops import check_arguments
     from looper.agents.ops import room as room_ops
 
-    post_tool = next(t for t in room_ops.TOOLS if t.name == room_ops.POST)
-    checked = check_arguments(
-        post_tool.schema,
-        {"kind": "info", "body": "@peer aligned and settled.", "to": ["peer"], "resolved": True},
-    )
-    assert checked["resolved"] is True
+    ops = room_ops.RoomOps(RoomService(), url="http://127.0.0.1:0")
+    token = ops.issue("task-1", Seat("lane_a", "lane_a", MemberKind.WORK, run="r1"), live_worker=True)
+    listed = ops.listing(f"Bearer {token}")
+    post_tool = next(t for t in listed if t["name"] == room_ops.POST)
+    assert "resolved" in post_tool["inputSchema"]["properties"]
+    assert post_tool["inputSchema"]["properties"]["resolved"]["type"] == "boolean"
+    assert "do not send thank-you" in post_tool["description"]
 
 
 def test_room_post_resolved_info_does_not_wake_idle_peer_and_round4_nudges(

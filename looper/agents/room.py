@@ -340,8 +340,6 @@ WORK_ROOM_SECTION = _ROOM_INTRO + """\
 - When you need a decision another seat owns, ask that seat (kind question);
   a seat whose step ended answers from its last session (read only), else
   the Planner does. {question_wait}
-- Once a peer discussion is aligned, close it with `resolved=true` and do not
-  send thank-you or "confirmed/closed" replies to closing messages.
 - Do not message Reviewers: the Planner decides what is reviewed."""
 REVIEW_ROOM_SECTION = _ROOM_INTRO + """\
 - You are a Reviewer: read the room (looper_room_inbox, looper_room_read),
@@ -877,6 +875,7 @@ class RoomService:
         breaker_notice: dict[str, Any] | None = None
         circuit_broken = False
         convergence_nudge: str | None = None
+        peer_info_alternation = False
         async with db_room.task_transaction(task_id) as conn:
             if sender.kind is not MemberKind.PLANNER:
                 await self._check_rates(task_id, sender, everyone, limits, pool=conn)
@@ -923,6 +922,13 @@ class RoomService:
                     )
                     involved_peers.update(str(r["sender_seat"]) for r in peer_since_reset)
                     involved_peers.update(target_seats)
+                    prior_peer_senders = {str(r["sender_seat"]) for r in peer_since_reset}
+                    peer_info_alternation = (
+                        message_kind in (MessageKind.INFO, MessageKind.ANNOUNCE)
+                        and sender.kind in (MemberKind.WORK, MemberKind.REVIEW)
+                        and round_no >= 2
+                        and any(s != sender.key for s in prior_peer_senders)
+                    )
                     if employee_mode and sender.kind in (MemberKind.WORK, MemberKind.REVIEW) and target_seats and not to_planner:
                         max_pair_msgs = max(2, int(limits.ping_pong_rounds))
                         max_rounds = max(1, max_pair_msgs // 2)
@@ -1049,7 +1055,16 @@ class RoomService:
         if to_planner or circuit_broken:
             self._wake_planner(task_id)
         try:
-            delivery = await self._deliver(task_id, context, sender, stored, targets, everyone, mode=mode)
+            delivery = await self._deliver(
+                task_id,
+                context,
+                sender,
+                stored,
+                targets,
+                everyone,
+                mode=mode,
+                peer_info_alternation=peer_info_alternation,
+            )
             await self._after_post(task_id, context, sender, stored, reply, targets)
         except Exception:
             # Stored: the readers find it; what delivery adds is help, not the message.
@@ -1234,14 +1249,15 @@ class RoomService:
         message: Mapping[str, Any],
         *,
         everyone: bool,
+        peer_info_alternation: bool = False,
     ) -> bool:
         """Return whether a room message should wake an idle/released live seat or queue a new turn.
 
         Authoritative posts (operator/planner/looper) and actionable peer posts (``question``/``escalation``/``interface``)
         always wake. Peer ``info``/``announce`` broadcasts, resolved-thread closing notes, multi-round
-        ``info``/``announce`` follow-ups (with or without explicit ``reply_to``), and pure closing/ack sign-offs
-        stay in the room inbox (or steer an active steerable turn) instead of triggering polite acknowledgement
-        ping-pong loops.
+        ``info``/``announce`` replies (explicit ``reply_to`` or peer-to-peer alternation), and pure closing/ack
+        sign-offs stay in the room inbox (or steer an active steerable turn) instead of triggering polite
+        acknowledgement ping-pong loops.
         """
         if sender.kind in (MemberKind.OPERATOR, MemberKind.PLANNER, MemberKind.LOOPER):
             return True
@@ -1253,7 +1269,9 @@ class RoomService:
                 return False
             if message.get("resolved_by") is not None:
                 return False
-            if int(message.get("round_no") or 1) >= 2:
+            if message.get("reply_to") is not None and int(message.get("round_no") or 1) >= 2:
+                return False
+            if peer_info_alternation:
                 return False
             if cls._is_closing_ack_body(str(message.get("body") or "")):
                 return False
@@ -1290,7 +1308,8 @@ class RoomService:
         return res
 
     async def _deliver(self, task_id: str, context: _Context, sender: Seat, message: Mapping[str, Any],
-                       targets: Sequence[Target], everyone: bool, *, mode: RoomInput = RoomInput.PULL
+                       targets: Sequence[Target], everyone: bool, *, mode: RoomInput = RoomInput.PULL,
+                       peer_info_alternation: bool = False,
                        ) -> list[dict[str, Any]]:
         """Remind/deliver to seats a message is for, and give a question for non-live offline seats to the Planner."""
         if message.get("delivery_state") == "circuit_broken":
@@ -1300,7 +1319,12 @@ class RoomService:
         has_inline_live = (
             self.live_worker_pool is not None and hasattr(self.live_worker_pool, "deliver_room_message")
         )
-        wake_idle = self._should_wake_idle_live_seat(sender, message, everyone=everyone)
+        wake_idle = self._should_wake_idle_live_seat(
+            sender,
+            message,
+            everyone=everyone,
+            peer_info_alternation=peer_info_alternation,
+        )
         if everyone:
             reached = [m for m in context.members if m.seat != sender.key]
             delivery = [{"to": EVERYONE, "online": [m.seat for m in reached if m.presence is Presence.ONLINE]}]

@@ -74,8 +74,7 @@ TOOLS: tuple[Tool, ...] = (
         description="Post a short message to this task's room. kind: question (you need an answer from whoever "
                     "decides it), answer (with reply_to, the question's id), interface (something others build "
                     "against is set or changed: an API, a schema, a field, a port; point to files or commits), "
-                    "announce (a status others need), info. Pass resolved=true when a thread is aligned/settled "
-                    "so idle peers are not woken for a closing acknowledgement. Most steps need no message.",
+                    "announce (a status others need), info. Most steps need no message.",
         schema={"type": "object", "required": ["kind", "body"], "additionalProperties": False, "properties": {
             "to": {**_NAMES, "description": _NAMES["description"] + " An answer without it goes to the asker."},
             "kind": {"type": "string", "enum": [k.value for k in POSTABLE]},
@@ -83,7 +82,6 @@ TOOLS: tuple[Tool, ...] = (
             "reply_to": {"type": "integer", "minimum": 1, "description": "The id of the message this replies to."},
             "files": {"type": "array", "items": {"type": "string"}, "description": "Paths, relative to your working directory."},
             "commits": {"type": "array", "items": {"type": "string"}, "description": "Commit ids (others read them with git show)."},
-            "resolved": {"type": "boolean", "description": "Set true when the thread or concern is settled so idle peers are not woken."},
         }},
         risk=Risk.WRITE, run=_never,
     ),
@@ -383,13 +381,14 @@ class RoomOps:
                         "Post a message to this task's single room. Address teammates naturally with @mention in body "
                         "(@seat, @role, @lead, @all) or via `to` (optional when body @mentions someone). "
                         "kind: question, answer (reply_to auto-binds if omitted), interface, announce, info. "
-                        "Set resolved=true when your reply settles the peer thread."
+                        "Set resolved=true when your reply settles the peer thread so idle peers are not woken, "
+                        "and do not send thank-you or confirmed/closed replies to closing messages."
                     )
                     tool["inputSchema"]["properties"] = {
                         **tool["inputSchema"]["properties"],
                         "resolved": {
                             "type": "boolean",
-                            "description": "Set true when this message resolves the peer question or review concern.",
+                            "description": "Set true when this message resolves the peer question, concern, or aligned thread.",
                         },
                     }
         if grant.mode is not RoomInput.PULL:
