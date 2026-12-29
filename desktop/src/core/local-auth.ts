@@ -9,6 +9,217 @@ import { type RawGateListRow, type TrayGateItem, extractTrayGateItem } from "./t
 
 export const DEFAULT_LOCAL_URL = "http://127.0.0.1:8767";
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export interface ParsedSessionCookie {
+  url: string;
+  name: string;
+  value: string;
+  path: string;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: "strict" | "lax" | "no_restriction";
+  expirationDate?: number;
+}
+
+export interface SafeStorageLike {
+  isEncryptionAvailable(): boolean;
+  encryptString(plaintext: string): Buffer;
+  decryptString(encrypted: Buffer): string;
+}
+
+/**
+ * Strictly checks whether a URL targets the local machine's loopback interface
+ * (`127.0.0.1`, `localhost`, or `[::1]`) over http/https.
+ * Local operator credentials must NEVER be sent to any non-loopback host.
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether a server entry is eligible for zero-login local loopback auto-auth.
+ * Strictly refuses any non-loopback host and preserves explicit paired `device_token` servers.
+ */
+export function shouldAutoAuthLocalServer(
+  server: { kind: string; authMode: string },
+  targetUrl: string,
+): boolean {
+  if (!isLoopbackUrl(targetUrl)) {
+    return false;
+  }
+  return server.kind === "local" || server.authMode === "cookie";
+}
+
+/**
+ * Returns true when `navUrl` is a redirect/navigation to the server's `/login` page
+ * (without a one-time `?code=` query parameter) on the exact same origin as `targetUrl`.
+ */
+export function isLoginRedirectUrl(navUrl: string, targetUrl: string): boolean {
+  try {
+    const nav = new URL(navUrl);
+    const target = new URL(targetUrl);
+    if (nav.origin !== target.origin) {
+      return false;
+    }
+    return nav.pathname === "/login" && !nav.searchParams.has("code");
+  } catch {
+    return false;
+  }
+}
+
+export function encryptSecretSafe(plaintext: string, storage: SafeStorageLike): string {
+  try {
+    if (storage.isEncryptionAvailable()) {
+      return storage.encryptString(plaintext).toString("base64");
+    }
+  } catch {
+    // Fall back to base64 if OS keychain access fails (e.g. after ad-hoc rebuild cdhash change).
+  }
+  return Buffer.from(plaintext, "utf8").toString("base64");
+}
+
+export function decryptSecretSafe(
+  encoded: string | null | undefined,
+  storage: SafeStorageLike,
+): string | null {
+  if (!encoded) return null;
+  try {
+    const buf = Buffer.from(encoded, "base64");
+    if (storage.isEncryptionAvailable()) {
+      return storage.decryptString(buf);
+    }
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+export function parseSetCookieHeader(
+  rawHeader: string,
+  originUrl: string,
+  nowMs: number = Date.now(),
+): ParsedSessionCookie | null {
+  const parts = rawHeader.split(";").map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  const eqIdx = parts[0].indexOf("=");
+  if (eqIdx <= 0) return null;
+  const name = parts[0].slice(0, eqIdx).trim();
+  const value = parts[0].slice(eqIdx + 1).trim();
+  if (!name || !value) return null;
+
+  let cookiePath = "/";
+  let httpOnly = false;
+  let secure = false;
+  let sameSite: "strict" | "lax" | "no_restriction" = "strict";
+  let expirationDate: number | undefined;
+
+  for (let i = 1; i < parts.length; i += 1) {
+    const attr = parts[i];
+    const attrEq = attr.indexOf("=");
+    const attrName = (attrEq >= 0 ? attr.slice(0, attrEq) : attr).trim().toLowerCase();
+    const attrVal = attrEq >= 0 ? attr.slice(attrEq + 1).trim() : "";
+
+    if (attrName === "httponly") {
+      httpOnly = true;
+    } else if (attrName === "secure") {
+      secure = true;
+    } else if (attrName === "path" && attrVal) {
+      cookiePath = attrVal;
+    } else if (attrName === "samesite") {
+      const lower = attrVal.toLowerCase();
+      if (lower === "strict") sameSite = "strict";
+      else if (lower === "lax") sameSite = "lax";
+      else if (lower === "none") sameSite = "no_restriction";
+    } else if (attrName === "max-age") {
+      const seconds = Number(attrVal);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        return null;
+      }
+      expirationDate = Math.floor(nowMs / 1000) + Math.floor(seconds);
+    } else if (attrName === "expires" && expirationDate === undefined) {
+      const parsedTs = Date.parse(attrVal);
+      if (Number.isFinite(parsedTs)) {
+        if (parsedTs <= nowMs) {
+          return null;
+        }
+        expirationDate = Math.floor(parsedTs / 1000);
+      }
+    }
+  }
+
+  return {
+    url: new URL(originUrl).origin,
+    name,
+    value,
+    path: cookiePath,
+    httpOnly,
+    secure,
+    sameSite,
+    ...(expirationDate !== undefined ? { expirationDate } : {}),
+  };
+}
+
+export class LocalAutoAuthGuard {
+  private readonly maxAttempts: number;
+  private readonly windowMs: number;
+  private readonly cooldownMs: number;
+  private readonly now: () => number;
+  private attemptTimestamps: number[] = [];
+  private lastAttemptAt = 0;
+  private inFlight = false;
+
+  constructor(options?: {
+    maxAttempts?: number;
+    windowMs?: number;
+    cooldownMs?: number;
+    now?: () => number;
+  }) {
+    this.maxAttempts = Math.max(1, options?.maxAttempts ?? 2);
+    this.windowMs = Math.max(1000, options?.windowMs ?? 30_000);
+    this.cooldownMs = Math.max(0, options?.cooldownMs ?? 1_500);
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  reset(): void {
+    this.attemptTimestamps = [];
+    this.lastAttemptAt = 0;
+  }
+
+  async run(
+    action: () => Promise<boolean>,
+  ): Promise<{ ok: boolean; skipped?: "in_flight" | "rate_limited" }> {
+    if (this.inFlight) {
+      return { ok: false, skipped: "in_flight" };
+    }
+    const now = this.now();
+    this.attemptTimestamps = this.attemptTimestamps.filter((ts) => now - ts < this.windowMs);
+    if (
+      this.attemptTimestamps.length >= this.maxAttempts ||
+      (this.lastAttemptAt > 0 && now - this.lastAttemptAt < this.cooldownMs)
+    ) {
+      return { ok: false, skipped: "rate_limited" };
+    }
+    this.attemptTimestamps.push(now);
+    this.lastAttemptAt = now;
+    this.inFlight = true;
+    try {
+      const ok = await action();
+      return { ok };
+    } finally {
+      this.inFlight = false;
+    }
+  }
+}
+
 export interface PoolProviderSummary {
   providerId: string;
   activeCount: number;
@@ -201,7 +412,14 @@ export function directHttpRequest(params: {
   });
 }
 
-export async function requestLocalSignInUrl(baseUrl: string, token: string): Promise<string> {
+export async function requestLocalSignInUrl(
+  baseUrl: string,
+  token: string,
+  pinnedSha256?: string | null,
+): Promise<string> {
+  if (!isLoopbackUrl(baseUrl)) {
+    throw new Error("Refusing local operator sign-in for non-loopback host");
+  }
   const origin = new URL(baseUrl).origin;
   const res = await directHttpRequest({
     url: `${origin}/api/sign_in_link`,
@@ -213,6 +431,7 @@ export async function requestLocalSignInUrl(baseUrl: string, token: string): Pro
     },
     body: "{}",
     timeoutMs: 4000,
+    pinnedSha256,
   });
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new Error(`sign_in_link failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
@@ -222,6 +441,55 @@ export async function requestLocalSignInUrl(baseUrl: string, token: string): Pro
     throw new Error("sign_in_link returned an unexpected login path");
   }
   return `${origin}${parsed.path}`;
+}
+
+/**
+ * Exchanges the local loopback operator token for a fresh `HttpOnly` browser session cookie
+ * via `/api/sign_in_link` -> `GET /login?code=...` without sending any stale cookies.
+ * Strictly refuses any non-loopback target URL.
+ */
+export async function exchangeLocalSessionCookie(params: {
+  baseUrl: string;
+  token: string;
+  timeoutMs?: number;
+  pinnedSha256?: string | null;
+  nowMs?: number;
+}): Promise<ParsedSessionCookie> {
+  const { baseUrl, token, timeoutMs = 4000, pinnedSha256, nowMs = Date.now() } = params;
+  if (!isLoopbackUrl(baseUrl)) {
+    throw new Error("Refusing local session cookie exchange for non-loopback host");
+  }
+  const signInUrl = await requestLocalSignInUrl(baseUrl, token, pinnedSha256);
+  const res = await directHttpRequest({
+    url: signInUrl,
+    method: "GET",
+    headers: {
+      Accept: "text/html,application/xhtml+xml",
+    },
+    timeoutMs,
+    pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 400) {
+    throw new Error(`sign-in code redemption failed with HTTP ${res.statusCode}`);
+  }
+  const rawSetCookie = res.headers["set-cookie"];
+  const headerList = Array.isArray(rawSetCookie)
+    ? rawSetCookie
+    : typeof rawSetCookie === "string"
+      ? [rawSetCookie]
+      : [];
+  const parsedCookies = headerList
+    .map((entry) => parseSetCookieHeader(entry, baseUrl, nowMs))
+    .filter((cookie): cookie is ParsedSessionCookie => cookie !== null);
+
+  const preferred =
+    parsedCookies.find((c) => c.name.startsWith("looper_session_")) ??
+    parsedCookies.find((c) => c.httpOnly) ??
+    parsedCookies[0];
+  if (!preferred) {
+    throw new Error("sign-in code redemption did not return a session cookie");
+  }
+  return preferred;
 }
 
 function buildAuthHeaders(bearerToken?: string | null, cookieHeader?: string | null): Record<string, string> {

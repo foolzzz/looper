@@ -24,23 +24,28 @@ import {
 } from "electron";
 import {
   type ChatMessagePreview,
+  LocalAutoAuthGuard,
   type QuickAskAttachmentPayload,
   type QuickAskTargetRef,
   type ServerAuthParams,
   type ServerLiveSummary,
   createDirectTask,
+  decryptSecretSafe,
   directHttpRequest,
   discoverLocalServerUrl,
+  encryptSecretSafe,
+  exchangeLocalSessionCookie,
   fetchAttentionCountIfEnabled,
   fetchOperatorChatTargets,
   fetchServerSummary,
   fetchTargetRecentMessages,
   fetchWaitingUserGates,
+  isLoginRedirectUrl,
   readOperatorToken,
   replyToGate,
-  requestLocalSignInUrl,
   resolveRuntimeRoot,
   sendQuickAskMessage,
+  shouldAutoAuthLocalServer,
 } from "../core/local-auth";
 import { registerDesktopDoctorIpc } from "./ipc-desktop-doctor";
 import { resolveSystemSettingsUrl } from "../core/desktop-service-manager";
@@ -283,6 +288,11 @@ let pollTimer: NodeJS.Timeout | null = null;
 let trayRefreshDebounceTimer: NodeJS.Timeout | null = null;
 let fleetResyncDebounceTimer: NodeJS.Timeout | null = null;
 let mainSseClient: MainSseClient | null = null;
+const localAutoAuthGuard = new LocalAutoAuthGuard({
+  maxAttempts: 2,
+  windowMs: 30_000,
+  cooldownMs: 1_500,
+});
 const fleetPulseStore = new FleetPulseStore({
   coalesceMs: 250,
   onEmit: (snapshot) => {
@@ -943,23 +953,11 @@ function createTrayIcon(variant: "normal" | "attention" = "normal"): Electron.Na
 }
 
 function encryptSecret(plaintext: string): string {
-  if (safeStorage.isEncryptionAvailable()) {
-    return safeStorage.encryptString(plaintext).toString("base64");
-  }
-  return Buffer.from(plaintext, "utf8").toString("base64");
+  return encryptSecretSafe(plaintext, safeStorage);
 }
 
 function decryptSecret(encoded?: string | null): string | null {
-  if (!encoded) return null;
-  try {
-    const buf = Buffer.from(encoded, "base64");
-    if (safeStorage.isEncryptionAvailable()) {
-      return safeStorage.decryptString(buf);
-    }
-    return buf.toString("utf8");
-  } catch {
-    return null;
-  }
+  return decryptSecretSafe(encoded, safeStorage);
 }
 
 function getActiveServer(): LooperServerEntry {
@@ -985,7 +983,8 @@ function getEffectiveUrl(server: LooperServerEntry): string {
 }
 
 function getBearerForServer(server: LooperServerEntry): string | null {
-  if (server.kind === "local") {
+  const effectiveUrl = getEffectiveUrl(server);
+  if (shouldAutoAuthLocalServer(server, effectiveUrl)) {
     return readOperatorToken(getActiveLocalRuntimeRoot());
   }
   if (server.authMode === "device_token") {
@@ -998,6 +997,96 @@ function getBearerForServer(server: LooperServerEntry): string | null {
     }
   }
   return null;
+}
+
+async function ensureLocalSessionCookieForPartition(
+  server: LooperServerEntry,
+  targetUrl: string,
+  partSession: Electron.Session,
+): Promise<{ authenticated: boolean; tokenPresent: boolean; error?: string }> {
+  if (!shouldAutoAuthLocalServer(server, targetUrl)) {
+    return { authenticated: false, tokenPresent: false };
+  }
+  const token = readOperatorToken(getActiveLocalRuntimeRoot());
+  if (!token) {
+    return { authenticated: false, tokenPresent: false, error: "local operator-token missing" };
+  }
+  try {
+    const cookie = await exchangeLocalSessionCookie({
+      baseUrl: targetUrl,
+      token,
+      pinnedSha256: server.certSha256,
+    });
+    await partSession.cookies.set({
+      url: cookie.url,
+      name: cookie.name,
+      value: cookie.value,
+      path: cookie.path,
+      httpOnly: cookie.httpOnly,
+      secure: cookie.secure,
+      sameSite: cookie.sameSite,
+      ...(cookie.expirationDate !== undefined ? { expirationDate: cookie.expirationDate } : {}),
+    });
+    return { authenticated: true, tokenPresent: true };
+  } catch (err) {
+    return {
+      authenticated: false,
+      tokenPresent: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function recoverLocalLoopbackSession(
+  server: LooperServerEntry,
+  targetUrl: string,
+  webContents: Electron.WebContents,
+  fallbackUrl?: string,
+): Promise<boolean> {
+  if (isQuitting || webContents.isDestroyed() || !shouldAutoAuthLocalServer(server, targetUrl)) {
+    return false;
+  }
+  const partSession = session.fromPartition(`persist:looper-${server.id}`);
+  const outcome = await localAutoAuthGuard.run(async () => {
+    const res = await ensureLocalSessionCookieForPartition(server, targetUrl, partSession);
+    if (!res.authenticated) {
+      return false;
+    }
+    if (!webContents.isDestroyed()) {
+      const currentUrl = webContents.getURL();
+      const destination =
+        !currentUrl || isLoginRedirectUrl(currentUrl, targetUrl)
+          ? (fallbackUrl ?? defaultWorkLandingUrl(targetUrl))
+          : currentUrl;
+      try {
+        await webContents.loadURL(destination);
+      } catch {
+        // Ignore navigation aborted by a concurrent user navigation.
+      }
+    }
+    void pollSummaryNow();
+    ensureMainSseClientStarted(true);
+    return true;
+  });
+  return outcome.ok;
+}
+
+function attachLoopbackLoginRecoveryListeners(
+  webContents: Electron.WebContents,
+  server: LooperServerEntry,
+  targetUrl: string,
+  fallbackUrl?: string,
+): void {
+  if (!shouldAutoAuthLocalServer(server, targetUrl)) {
+    return;
+  }
+  const onMaybeLogin = (_ev: Electron.Event, navUrl: string) => {
+    if (isLoginRedirectUrl(navUrl, targetUrl)) {
+      void recoverLocalLoopbackSession(server, targetUrl, webContents, fallbackUrl);
+    }
+  };
+  webContents.on("did-navigate", onMaybeLogin);
+  webContents.on("did-redirect-navigation", onMaybeLogin);
 }
 
 function configureServerPartition(server: LooperServerEntry, targetUrl: string): Electron.Session {
@@ -1038,6 +1127,36 @@ function configureServerPartition(server: LooperServerEntry, targetUrl: string):
     );
   } else {
     partSession.webRequest.onBeforeSendHeaders(null);
+  }
+
+  // On loopback servers only, silently recover from 401 API responses (e.g. expired session
+  // or post-upgrade cookie store reset) using the bounded auto-auth guard.
+  if (shouldAutoAuthLocalServer(server, targetUrl)) {
+    partSession.webRequest.onCompleted({ urls: [`${origin}/api/*`] }, (details) => {
+      if (details.statusCode !== 401) {
+        return;
+      }
+      let targetWc: Electron.WebContents | null = null;
+      if (
+        workspaceView &&
+        !workspaceView.webContents.isDestroyed() &&
+        (details.webContentsId === undefined || workspaceView.webContents.id === details.webContentsId)
+      ) {
+        targetWc = workspaceView.webContents;
+      } else if (details.webContentsId !== undefined) {
+        for (const win of popOutWindows) {
+          if (!win.isDestroyed() && !win.webContents.isDestroyed() && win.webContents.id === details.webContentsId) {
+            targetWc = win.webContents;
+            break;
+          }
+        }
+      }
+      if (targetWc) {
+        void recoverLocalLoopbackSession(server, targetUrl, targetWc);
+      }
+    });
+  } else {
+    partSession.webRequest.onCompleted(null);
   }
 
   return partSession;
@@ -1420,6 +1539,12 @@ function recreateWorkspaceViewForServer(server: LooperServerEntry, targetUrl: st
   });
 
   view.webContents.setWindowOpenHandler(({ url }) => handleWorkspaceWindowOpen(url));
+  attachLoopbackLoginRecoveryListeners(
+    view.webContents,
+    server,
+    targetUrl,
+    defaultWorkLandingUrl(targetUrl),
+  );
 
   workspaceView = view;
   activeWorkspacePartitionId = partitionName;
@@ -1629,6 +1754,7 @@ function defaultWorkLandingUrl(baseUrl: string): string {
 
 async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated: boolean }> {
   clearOfflineRetry();
+  localAutoAuthGuard.reset();
   const server = getActiveServer();
   let targetUrl = getEffectiveUrl(server);
 
@@ -1645,40 +1771,44 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
 
   const landingUrl = defaultWorkLandingUrl(targetUrl);
   const view = recreateWorkspaceViewForServer(server, targetUrl);
+  const partSession = session.fromPartition(`persist:looper-${server.id}`);
 
-  if (server.kind === "local") {
-    const token = readOperatorToken(getActiveLocalRuntimeRoot());
-    if (token) {
+  if (shouldAutoAuthLocalServer(server, targetUrl)) {
+    const cookieAuth = await ensureLocalSessionCookieForPartition(server, targetUrl, partSession);
+    if (cookieAuth.authenticated) {
       try {
-        const signInUrl = await requestLocalSignInUrl(targetUrl, token);
-        await view.webContents.loadURL(signInUrl);
-        if (!view.webContents.isDestroyed()) {
-          await view.webContents.loadURL(landingUrl);
-        }
+        await view.webContents.loadURL(landingUrl);
         await pollSummaryNow();
         ensureMainSseClientStarted(true);
         return { loadedUrl: view.webContents.getURL(), authenticated: true };
       } catch {
-        // Check if server is unreachable vs token rejected.
-        const summary = await fetchServerSummary({ baseUrl: targetUrl, bearerToken: token });
-        latestSummary = summary;
-        broadcastShellState();
-        if (!summary.reachable) {
-          await showOfflineStatusPage();
-          if (!IS_HEADLESS_MODE) {
-            offlineRetryTimer = setTimeout(() => {
-              void attachActiveServer();
-            }, OFFLINE_RETRY_MS);
-          }
-          return { loadedUrl: "offline://local", authenticated: false };
-        }
+        // Fall through to reachability check below.
       }
     }
+
+    const token = readOperatorToken(getActiveLocalRuntimeRoot());
+    const summary = await fetchServerSummary({
+      baseUrl: targetUrl,
+      bearerToken: token,
+      pinnedSha256: server.certSha256,
+    });
+    latestSummary = summary;
+    broadcastShellState();
+    if (!summary.reachable) {
+      await showOfflineStatusPage();
+      if (!IS_HEADLESS_MODE) {
+        offlineRetryTimer = setTimeout(() => {
+          void attachActiveServer();
+        }, OFFLINE_RETRY_MS);
+      }
+      return { loadedUrl: "offline://local", authenticated: false };
+    }
+
     try {
       await view.webContents.loadURL(landingUrl);
       await pollSummaryNow();
       ensureMainSseClientStarted(true);
-      return { loadedUrl: view.webContents.getURL(), authenticated: false };
+      return { loadedUrl: view.webContents.getURL(), authenticated: cookieAuth.authenticated };
     } catch {
       await showOfflineStatusPage();
       if (!IS_HEADLESS_MODE) {
@@ -2332,22 +2462,13 @@ async function openRegisteredPopoutWindow(options: {
       }
     });
 
-    if (server.kind === "local") {
+    attachLoopbackLoginRecoveryListeners(win.webContents, server, targetUrl, fullUrl);
+
+    if (shouldAutoAuthLocalServer(server, targetUrl)) {
       const existingCookies = await getCookieHeaderForServer(server, targetUrl);
       if (!existingCookies) {
-        const token = readOperatorToken(getActiveLocalRuntimeRoot());
-        if (token) {
-          try {
-            const signInUrl = await requestLocalSignInUrl(targetUrl, token);
-            await win.loadURL(signInUrl);
-            if (!win.isDestroyed()) {
-              await win.loadURL(fullUrl);
-            }
-            return { ok: true, reused: false, windowId };
-          } catch {
-            // Fall through to direct loadURL
-          }
-        }
+        const partSession = session.fromPartition(`persist:looper-${server.id}`);
+        await ensureLocalSessionCookieForPartition(server, targetUrl, partSession);
       }
     }
 
