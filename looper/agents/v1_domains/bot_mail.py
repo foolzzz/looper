@@ -84,7 +84,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/settings/get",
         "Get Async Bot Mail settings.",
-        "Read the Async Bot Mail feature switch (bot_collab.mail.enabled) and max_hops limit.",
+        "Get Async Bot Mail settings. Returns bot_collab.mail.enabled and max_hops.",
         _object({}, [], closed=True),
         BOT_MAIL_SETTINGS_VIEW,
         risk="read",
@@ -95,7 +95,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/settings/set",
         "Update Async Bot Mail settings.",
-        "Update bot_collab.mail.enabled and/or bot_collab.mail.max_hops (1..10).",
+        "Update Async Bot Mail settings. Configures bot_collab.mail.enabled and/or max_hops (1..10).",
         _object(
             {
                 "enabled": _BOOL,
@@ -113,7 +113,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/directory",
         "List active peer Bots in the Bot Mail directory.",
-        "List enabled, non-archived peer Bots with optional search query.",
+        "List active peer Bots in the Bot Mail directory. Supports an optional search query.",
         _object({"query": _NULL_STR}, [], closed=True),
         _object({"bots": _array(BOT_DIRECTORY_ENTRY_VIEW), "total": _INT}, closed=True),
         risk="read",
@@ -124,7 +124,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/threads/list",
         "List Bot Mail threads.",
-        "List Bot Mail threads filtered by bot_id, status, or work_item_id with cursor pagination.",
+        "List Bot Mail threads. Supports bot_id, status, work_item_id filters and cursor pagination.",
         _object(
             {
                 "bot_id": _NULL_STR,
@@ -145,7 +145,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/threads/get",
         "Get a Bot Mail thread and its messages.",
-        "Fetch a single Bot Mail thread together with its ordered message history.",
+        "Get a Bot Mail thread and its messages. Returns thread metadata and ordered message history.",
         _object({"thread_id": _NON_EMPTY}, ["thread_id"], closed=True),
         _object({"thread": BOT_MAIL_THREAD_VIEW, "messages": _array(BOT_MAIL_MESSAGE_VIEW)}, closed=True),
         risk="read",
@@ -156,7 +156,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/send",
         "Send a Bot Mail message.",
-        "Send an async 'question' or 'handoff' mail between two active Bots. 'status' is rejected (use Work Items).",
+        "Send a Bot Mail message. Supports async 'question' or 'handoff'; rejects 'status' (use Work Items).",
         _object(
             {
                 "from_bot_id": _NON_EMPTY,
@@ -188,7 +188,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/reply",
         "Reply to a Bot Mail message.",
-        "Reply to an existing Bot Mail message with anti-echo suppression and hop-cap circuit breaking.",
+        "Reply to a Bot Mail message. Applies anti-echo suppression and hop-cap circuit breaking.",
         _object(
             {
                 "message_id": _NON_EMPTY,
@@ -216,7 +216,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/bot_mail/threads/close",
         "Close a Bot Mail thread.",
-        "Mark a Bot Mail thread as closed so no further automatic wakeups occur.",
+        "Close a Bot Mail thread. Marks the thread closed so no further automatic wakeups occur.",
         _object(
             {
                 "thread_id": _NON_EMPTY,

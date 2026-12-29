@@ -178,6 +178,11 @@ _LATER_PLAIN = {
     "work_items.answer": "a needs-you work item's human decision",
     "work_items.done": "a work item's completion state",
     "work_items.cancel": "a work item's cancellation state",
+    # async bot mail settings and threads (v2.19.0 Track A)
+    "bot_mail.settings_set": "the Async Bot Mail feature switch and max_hops limit",
+    "bot_mail.send": "an Async Bot Mail thread and wakeup",
+    "bot_mail.reply": "a reply on an Async Bot Mail thread",
+    "bot_mail.thread_close": "an Async Bot Mail thread's closed state",
 }
 
 POLICY: Mapping[str, Rule] = MappingProxyType({
