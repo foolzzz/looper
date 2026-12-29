@@ -1,3 +1,0 @@
-### Added
-
-- **Bundle `Looper Computer Use.app` inside `Looper.app` with one-click macOS TCC permission registration**: pre-build and sign `Looper Computer Use.app` (`com.looper.desktop`) into `Looper.app/Contents/Resources/Looper Computer Use.app` during macOS Electron packaging, prefer the bundled app in `looper desktop install-agent` / `print-launchd-plist` / `doctor` / `serve` (cleaning up legacy `~/.looper/desktop-service/bin/` copies), and add `request_permissions` (`--request-permissions`, `looper desktop request-permissions`, `looper desktop doctor --prompt`, and the Mode C doctor UI button) so macOS registers `Looper Computer Use` directly in Accessibility and Screen Recording settings.

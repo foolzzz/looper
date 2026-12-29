@@ -1,3 +1,0 @@
-### Added
-
-- **Multi-Bot Group Rooms & Bounded Fanout (`v2.19.0` Track B)**: added Migration `2950` (`bot_group_rooms`, `bot_group_room_members`, `bot_group_room_messages`, `bot_group_room_wake_outbox`), default-off `bot_collab.rooms.enabled` feature switch, explicit `@Bot` mention routing with bounded per-message fanout (`max_wakes_per_message = 2`), anti-echo polite-ack suppression and auto-round convergence circuit breaker, durable PG wake outbox, optional Work Item linkage (`bot_group_room`), three dynamic room tools (`looper_bot_room_post`, `looper_bot_room_read`, `looper_bot_room_members`), `/api/v1/bot_rooms/*` endpoints with `bot_room.message` SSE events, and `loopercli bot-rooms` commands.
