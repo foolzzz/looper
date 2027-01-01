@@ -21,7 +21,7 @@ from . import eval_flywheel, metrics
 from .bot_memory import PROMPT_MAX_CHARS
 from .log_redaction import redact, redact_diagnostic, strip_ansi
 from .run_usage import CostStatus
-from .runtimes.pricing import BUILTIN_PRICES, CLAUDE_CODE_ALIASES, DEEPSEEK_MODEL_ALIASES, base_model
+from .runtimes.pricing import BUILTIN_PRICES, CLAUDE_CODE_ALIASES, DEEPSEEK_MODEL_ALIASES, _deepseek_alias, base_model
 
 UNPRICED_CAUSES: tuple[str, ...] = (
     "missing_catalog_price",
@@ -251,6 +251,8 @@ def _suggest_canonical_model(
             return True, CLAUDE_CODE_ALIASES[candidate]
         if candidate in DEEPSEEK_MODEL_ALIASES and has_prefix_or_suffix:
             return True, DEEPSEEK_MODEL_ALIASES[candidate]
+        if (ds_target := _deepseek_alias(candidate)) is not None and has_prefix_or_suffix:
+            return True, ds_target
 
     # Unresolved gateway prefix (e.g. "openrouter/custom-model-20261201") where a catalog entry shares stem.
     if has_prefix_or_suffix:

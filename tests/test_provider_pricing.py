@@ -928,8 +928,16 @@ def test_gpt_6_2_and_deepseek_alias_builtin_prices_keep_prices_as_of() -> None:
     for alias, target in (
         ("deepseek-v4.1-flash", "deepseek-flash"),
         ("deepseek-v4.1-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4.1-flash-1214", "deepseek-flash"),
+        ("deepseek-v4.1-flash-1214[1m]", "deepseek-flash"),
+        ("deepseek-v4.1-flash-0115", "deepseek-flash"),
         ("deepseek-v4-flash", "deepseek-flash"),
         ("deepseek-v4-flash[1m]", "deepseek-flash"),
+        ("deepseek-v4-flash-vision-exp", "deepseek-flash"),
+        ("deepseek-v4-flash-vision-exp[1m]", "deepseek-flash"),
+        ("deepseek-v4-pro-0813", "deepseek-v4-pro"),
+        ("deepseek-v4-pro-0813[1m]", "deepseek-v4-pro"),
+        ("deepseek-v4-pro-0901", "deepseek-v4-pro"),
         ("deepseek-v4.1-pro", "deepseek-v4-pro"),
         ("deepseek-v4.1-pro[1m]", "deepseek-v4-pro"),
     ):
@@ -952,3 +960,27 @@ def test_gpt_6_2_and_deepseek_alias_builtin_prices_keep_prices_as_of() -> None:
     hosted = LegacyProviderSpec("prov-coco", "coco", AuthKind.OAUTH, frozenset({ApiProtocol.OPENAI_RESPONSES}),
                                 oauth_runtime_type="coco")
     assert not model_price(hosted, "deepseek-v4.1-flash").complete
+    assert not model_price(hosted, "deepseek-v4-pro-0813").complete
+
+
+def test_deepseek_dated_models_calculate_spend_and_enforce_run_cap() -> None:
+    bare = _provider()
+    # Peak rates: flash = ($0.30 in, $1.20 out, $0.006 cache hit, $0.30 cache write)
+    flash_usage = Usage(input_tokens=500_000, output_tokens=250_000, cache_read_tokens=1_000_000,
+                        cache_creation_tokens=100_000)
+    expected_flash = round((500_000 * 0.30 + 250_000 * 1.20 + 1_000_000 * 0.006 + 100_000 * 0.30) / 1_000_000, 10)
+    assert price_cost(flash_usage, bare, "deepseek-v4.1-flash-1214").usage.cost_usd == pytest.approx(expected_flash)
+    assert price_cost(flash_usage, bare, "deepseek-v4-flash-vision-exp").usage.cost_usd == pytest.approx(expected_flash)
+
+    # Peak rates: v4-pro = ($1.32 in, $3.96 out, $0.044 cache hit, $1.32 cache write)
+    pro_usage = Usage(input_tokens=250_000, output_tokens=100_000, cache_read_tokens=500_000,
+                      cache_creation_tokens=50_000)
+    expected_pro = round((250_000 * 1.32 + 100_000 * 3.96 + 500_000 * 0.044 + 50_000 * 1.32) / 1_000_000, 10)
+    assert price_cost(pro_usage, bare, "deepseek-v4-pro-0813").usage.cost_usd == pytest.approx(expected_pro)
+
+    spend = RunSpend(bare, "deepseek-v4.1-flash-1214", cap=0.40)
+    assert spend.add(usage_event("deepseek-v4.1-flash-1214", flash_usage)) is True
+    assert not spend.unknown_models
+    assert not spend.budget_unverifiable
+    assert spend.exceeded is True
+    assert spend.usage.cost_usd == pytest.approx(expected_flash)

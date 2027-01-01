@@ -316,3 +316,18 @@ def test_settlement_prices_subscription_runs_outside_dollars(monkeypatch):
         assert counter["spent_usd"] == 0 and counter["subscription_unpriced_runs"] == 1
         assert not counter["unpriced_models"]
     asyncio.run(check())
+
+
+@pytest.mark.parametrize(("model_name", "expected_usd"), [
+    ("deepseek-v4.1-flash-1214", 0.30 + 1.20 + 0.006),
+    ("deepseek-v4-flash-vision-exp", 0.30 + 1.20 + 0.006),
+    ("deepseek-v4-pro-0813", 1.32 + 3.96 + 0.044),
+])
+def test_cost_guard_estimates_deepseek_dated_and_legacy_models(model_name, expected_usd):
+    coverage, gap_models = cg.classify_unpriced_row(
+        row(model=model_name, input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000),
+        subscription=False,
+    )
+    assert coverage.status is CostStatus.ESTIMATED
+    assert coverage.estimated_usd == pytest.approx(expected_usd)
+    assert gap_models == ()
