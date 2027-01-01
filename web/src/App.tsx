@@ -702,6 +702,24 @@ function App() {
             </div>
           )}
           {route.page === "tasks" && route.sub && (() => {
+            const subQueryIdx = route.sub.indexOf("?");
+            const subQuery = subQueryIdx >= 0 ? route.sub.slice(subQueryIdx + 1) : "";
+            const legacyTab = (
+              new URLSearchParams(subQuery).get("tab")
+              ?? new URLSearchParams(route.query).get("tab")
+              ?? ""
+            ).toLowerCase();
+            if (legacyTab === "pipeline" || legacyTab === "sessions") {
+              return (
+                <div className="relative h-full overflow-y-auto overscroll-contain">
+                  <TasksPage
+                    sub={route.sub}
+                    query={route.query}
+                    onNavigate={(sub, query) => navigateSub("tasks", sub, query)}
+                  />
+                </div>
+              );
+            }
             const parsed = parseTaskWorkspaceRoute(route.sub, route.query);
             return (
               <div className="relative h-full overflow-hidden">

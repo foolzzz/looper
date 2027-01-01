@@ -666,7 +666,13 @@ export function TaskWorkspaceDetailPage({
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <AlertCircle className="h-6 w-6 text-destructive" aria-hidden="true" />
         <p className="text-sm text-destructive">{error}</p>
-        <Button type="button" variant="outline" size="sm" onClick={onBack}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-label="Back to tasks"
+          onClick={onBack}
+        >
           <ArrowLeft className="mr-1.5 h-3.5 w-3.5" />
           {tx("返回看板", "Back to Dashboard")}
         </Button>
@@ -692,6 +698,7 @@ export function TaskWorkspaceDetailPage({
             variant="ghost"
             size="sm"
             data-back-to-dashboard=""
+            aria-label="Back to tasks"
             onClick={onBack}
             className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
           >

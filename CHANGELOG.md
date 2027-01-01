@@ -18,6 +18,40 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.20.1] - 2027-01-01
+
+### Added
+
+- **Cross-route LLM trace deduplication & PostgreSQL full-text search (Migration `2970`)**: added content-addressed, zlib-compressed, pre-hash secret-redacted `llmrec_blobs` storage with reference-counted GC and GIN `tsvector` search indexes on `llm_requests`.
+- **Magpie-style LLM Trace Inspector API & Agent/MCP self-debug tools**: added `/api/v1/llm_traces/{search,waterfall,request_detail,diff_turns}` for full-text trace search, multi-worker Gantt waterfalls, structured turn inspection, and KV-cache prefix Prompt Diff, plus 3 default-off read-only secret-redacted tools (`looper_trace_search`, `looper_trace_get_request`, `looper_trace_diff_turns`).
+- **Unified Linear-style Dashboard Aggregation API**: added `/api/v1/dashboard/{task_board,task_workspace}` projecting `tasks`, `work_items`, live worker micro-status, PR/CI status, diff counts, and inline `Needs You` payloads into 5 board columns (`planned`, `in_progress`, `needs_you`, `waiting`, `done`) with `dashboard.task_board.updated` SSE events.
+- **Remote Devbox read-only Diff & loopback SSH Port-Forwarding API**: added `/api/v1/remote_worktree/{diff_files,file_patch,port_forward_start,port_forward_stop,port_forward_list}` gated behind `remote_execution.enabled` and `remote_execution.worktree_preview.enabled` with strict allowlist, path-traversal, and `127.0.0.1`-only loopback enforcement.
+
+- **Unified Single Task Workspace Detail page (`web/`)**: converged legacy `#tasks/:id` and `#tasks/:id/:legacyTab` routes onto a single 3-zone Task Workspace Detail page with a slim top status/action bar, center 4-pane keep-alive workbench (`Chat / Live Diff / Terminal / Embedded Browser`), and a collapsible 3-tab right inspector (`Workers & Progress` with inline mid-turn steer/queue, `LLM Trace`, and `Links & Activity`).
+- **Linear-style Task Progress Dashboard (`web/`)**: added a `List ⇄ Board` task dashboard (`Planned`, `In Progress`, pinned `Needs You`, `Waiting`, `Done`) with active worker micro-status, project/bot tags, PR/CI & changed-files jump badges, inline 1-click `Needs You` actions, `J`/`K`/`Enter`/`B`/`L`/`F` keyboard navigation, live SSE column updates, and persisted filter/scroll state.
+- **Magpie-style Raw LLM Trace Inspector (`web/`)**: added multi-worker Gantt waterfall timeline, per-turn structured viewer (System Prompt, Tools Schema, Messages, Thinking, Raw JSON copy, Context Window & Prompt Cache bars), adjacent-turn Prompt Diff highlighting cache prefix breaks, full-text trace search inside the inspector and `Cmd+K` palette, and an expandable modal view.
+- **Rich Interactive Chat Cards & Transparent Remote Execution Host UI (`web/`)**: added structured multi-choice `Needs You` decision cards, inline visual templates (`diff_summary`, `test_results`, `architecture_preview`), cross-bot collaboration progress bars, `Local Mac` vs `Remote Execution Host` selection during task creation, remote worktree diff fallback, and a loopback port-forward preview popover for the Embedded Browser pane.
+
+- **macOS Desktop unified deep-links, Task Progress Board shortcut & remote Devbox preview**:
+  added `Cmd+Shift+B` Task Progress Board menu/tray shortcut, unified `looper://dashboard`
+  and `looper://task/<taskId>` deep-link routing (with pane and Magpie LLM Trace inspector
+  targets), Fleet Popover and Quick Ask LLM Trace quick-jump buttons,
+  `dashboard.task_board.updated` SSE forwarding, remote Devbox SSH port-forward Embedded
+  Browser preview integration with strict loopback validation and automatic teardown, and
+  allowlist-gated remote SSH terminal support.
+
+- **iOS Swift 6 Mobile Relay & Compact Linear Task Progress List (v2.20.1 Track D, RFC 0003)**:
+  - Added `TaskBoardModels` (`TaskBoardColumn`, `TaskBoardItem`, `TaskBoardResponse`, `TaskBoardUpdatedEvent`, `MidTurnSteerReceipt`, and `LLMTraceSummarySnapshot`) in `LooperKit` consuming `/api/v1/dashboard/task_board`, `/api/v1/llm_traces/waterfall`, `/api/v1/llm_traces/request_detail`, `/api/v1/work_items/answer`, `/api/v1/live_workers/send`, and SSE `dashboard.task_board.updated`, with graceful fallback on servers older than `2.20.1`.
+  - Added `TaskBoardSectionView` in `LooperApp` rendering a compact Linear-style grouped task progress list (`Needs You` pinned at top with 1-tap decision buttons and recommended badge → `In Progress` with active worker progress and tool micro-status → `Waiting` → `Planned` → collapsible `Done`), PR/CI and changed-files badges, and tap-to-open unified task workspace sheet.
+  - Upgraded `TaskWorkspaceDetailView` with inline 1-tap `Needs You` approval, a Quick Mid-Turn `Steer` / `Queue` composer for active workers with delivery receipt feedback, and a read-only Magpie LLM Trace summary card (turn count, cache hit %, total tokens/cost, and sanitized system prompt preview).
+
+- **Zero-LLM Eval CI Gate (`17 → 21` SHA256-signed regression cases)**: added 4 public-safe deterministic backend contract cases covering cross-route `llmrec_blobs` deduplication & pre-hash zero-secret scrubbing (`llmrec-blob-dedup-zero-secret`), Magpie trace FTS & adjacent-turn `diff_turns` KV-cache prefix break detection (`llm-trace-fts-and-prompt-diff`), Remote Devbox allowlist/path-traversal/loopback SSH port-forward fail-closed enforcement (`remote-devbox-host-allowlist-fail-closed`), and Unified Linear Dashboard task/work-item deduplication & `Needs You` pinning (`dashboard-unified-task-work-item-aggregation`).
+- **v2.20.1 Security & Performance Regression Suite**: added `tests/test_v2201_dashboard_trace_devbox_security.py` covering trace secret scrubbing across capture/blobs/diff/MCP tools, 20-worker cross-route dedup & compression ratio (>=5x), loopback-only SSH port-forwarding and remote path-traversal rejection, mobile read-only op enforcement, and unified dashboard query bounds & aggregation latency.
+
+### Fixed
+
+- **`loopercli worktree-diff` command dispatch**: fixed the inverted `(ctx, args)` parameter order on `_worktree_diff` so `loopercli worktree-diff {files,patch,comments,inject}` dispatches cleanly.
+
 ## [2.20.0] - 2027-01-01
 
 ### Added
