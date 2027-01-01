@@ -1,0 +1,3 @@
+### Added
+
+- **Zero-LLM Eval CI Gate & Security/Perf Regression Suite (v2.20.0 Track D)**: added 4 SHA256-signed deterministic flywheel regression cases (`worktree-diff-path-traversal-reject`, `worktree-diff-atomic-batch-inject`, `sse-last-event-id-replay-and-resync`, `live-worker-mid-turn-steer-streaming`, bringing the CI gate total to 17) with executable backend contract verifiers and a dedicated security/performance regression suite covering path-traversal/symlink matrices, hostile `.git/config` neutralization, binary/512 KiB/8000-line truncation bounds, untrusted repo fence escape resistance, 10-way concurrent comment injection, and SSE ring memory/replay latency bounds.

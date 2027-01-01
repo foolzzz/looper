@@ -2727,7 +2727,7 @@ Zero-LLM, zero-network, zero-database regression cases exported under
    guard logic (both negative fail-closed and positive control assertions) and checks the result
    against `expected_patterns` and `forbidden_patterns`.
 
-Registered deterministic flywheel cases (13 total):
+Registered deterministic flywheel cases (17 total):
 
 | case_id | source_kind | contract_target | what it guards |
 |---|---|---|---|
@@ -2738,12 +2738,16 @@ Registered deterministic flywheel cases (13 total):
 | `bot-room-bounded-fanout-anti-echo` | `routing_circuit_break` | `bot_room_bounded_fanout_anti_echo` | Caps Multi-Bot Group Room `@Bot` fanout to `max_wakes_per_message=2` (`fanout_capped`), blocks unmentioned broadcasts, suppresses `polite_ack_echo`, and halts at `auto_round_limit` |
 | `browser-verify-console-error-blocks-merge` | `task_rework` | `browser_verify_console_error_blocks_merge` | Blocks `ChangePackage` merge when browser self-verification reports `console_error_cnt > 0` or missing evidence |
 | `interrupted-run-failure-classification` | `incident` | `interrupted_run_classification` | Classifies interrupted worker runs explicitly as `interrupted` / `aborted_no_result`, never `completed` |
+| `live-worker-mid-turn-steer-streaming` | `incident` | `live_worker_mid_turn_steer_streaming` | Delivers mid-turn `steer` immediately when runtime supports `MID_TURN_INPUT`, degrades cleanly to `queued_after_turn` (`runtime_no_mid_turn_input` / `worker_idle`) otherwise, and redacts tool timeline summaries |
 | `remote-exec-broker-fail-closed` | `incident` | `remote_exec_broker_fail_closed` | Fails closed (`RemoteBrokerRequiredError` / `plaintext_secret_refused`) when a remote host requires a Credential Broker tunnel |
 | `room-peer-ack-loop-guard` | `incident` | `room_peer_ack_loop_guard` | Suppresses idle peer wakeups on `info`/`announce` broadcasts, `resolved_by=peer` notes, and multi-round replies (`round_no >= 2`) |
 | `sample-unpriced-guard` | `task_rework` | `unpriced_cost_guard` | Keeps `cost_status=unknown` for `cost_usd IS NULL` unpriced runs without coercing NULL to `$0.00` |
+| `sse-last-event-id-replay-and-resync` | `incident` | `sse_last_event_id_replay_and_resync` | Replays missed SSE events in monotonic order within bounded ring/TTL and emits `resync_required` on `epoch_mismatch`, `stale_cursor`, or `ttl_expired` alongside `server_draining` hints |
 | `terminal-task-wake-rejection` | `incident` | `terminal_task_wake_rejection` | Rejects implicit wakeups or status transitions on terminal (`done`/`cancelled`) work items with `terminal_requires_reopen` unless `reopen=true` |
 | `unattended-failure-no-blocking-gate` | `task_rework` | `unattended_failure_no_gate` | Classifies unattended task timeout/failure without opening a blocking user gate |
 | `unpriced-runs-four-cause-diagnosis` | `task_rework` | `unpriced_runs_four_cause_diagnosis` | Classifies all ended `cost_usd IS NULL` runs mutually exclusively across 4 causes (`missing_catalog_price`, `subscription_oauth`, `aborted_no_result`, `model_alias_mismatch`) with `cost_status=unknown` |
+| `worktree-diff-atomic-batch-inject` | `incident` | `worktree_diff_atomic_batch_inject` | Claims `open` inline comments atomically via `FOR UPDATE SKIP LOCKED` with zero duplicate delivery under concurrency, wraps repo excerpts in `[UNTRUSTED REPO CONTENT]` fences, and compensates back to `open` on failure |
+| `worktree-diff-path-traversal-reject` | `incident` | `worktree_diff_path_traversal_reject` | Enforces `git_safe` read-only isolation, fails closed when `feature_disabled`, rejects path traversal and escaping symlinks (`path_traversal_rejected`), blocks unallowlisted worktrees, and truncates oversized files (`size_limit_exceeded`) |
 
 Run the zero-LLM flywheel CI gate locally:
 

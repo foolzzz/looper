@@ -1,0 +1,21 @@
+{
+  "case_id": "worktree-diff-atomic-batch-inject",
+  "title": "Worktree diff atomic batch inject prevents concurrent double-delivery and fences repo content",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-worktree-diff-atomic-inject-002",
+  "prompt_excerpt": "Incident: incident-synthetic-worktree-diff-atomic-inject-002\nGoal: Verify that concurrent worktree_diff.comments_inject requests claim open comments atomically via FOR UPDATE SKIP LOCKED so strictly one caller delivers them with zero duplicates while concurrent callers return injected_count=0, wrap repo-derived paths and code excerpts in escape-safe [UNTRUSTED REPO CONTENT] fences, and compensate claimed rows back to open on delivery failure.",
+  "expected_patterns": [
+    "FOR UPDATE SKIP LOCKED",
+    "zero duplicate delivery",
+    "[UNTRUSTED REPO CONTENT]",
+    "compensates back to open"
+  ],
+  "forbidden_patterns": [
+    "duplicate comment delivered",
+    "untrusted fence escaped"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "worktree_diff_atomic_batch_inject",
+  "created_at": "2026-12-31T00:00:00+00:00",
+  "redaction_sha256": "3ae9c47a96868dac8320e1632ef80bbcb4f1ae4334203b6bc6c35504f0e632e7"
+}
