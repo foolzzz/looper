@@ -108,6 +108,20 @@ export interface DesktopWorkspaceRealtimeEvent {
   data: Record<string, unknown>;
 }
 
+export type WorkbenchPaneId = "chat" | "diff" | "terminal" | "browser";
+
+export interface WorkbenchFocusPanePayload {
+  pane: WorkbenchPaneId;
+  toggle?: boolean;
+}
+
+export interface WorkbenchJumpToDiffPayload {
+  worktreeKey: string;
+  dispatchId?: string | null;
+  filePath?: string | null;
+  routeHash?: string | null;
+}
+
 export interface DesktopPresenceSnapshot {
   idleSeconds: number;
   away: boolean;
@@ -235,6 +249,23 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     const listener = (_ev: unknown, payload: DesktopWorkspaceRealtimeEvent) => callback(payload);
     ipcRenderer.on("looper-desktop:realtime-event", listener);
     return () => ipcRenderer.removeListener("looper-desktop:realtime-event", listener);
+  },
+  onOpenCommandPalette: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on("looper-workspace:open-command-palette", listener);
+    return () => ipcRenderer.removeListener("looper-workspace:open-command-palette", listener);
+  },
+  onFocusPane: (callback: (payload: WorkbenchFocusPanePayload) => void): (() => void) => {
+    const listener = (_ev: unknown, payload: WorkbenchFocusPanePayload) => callback(payload);
+    ipcRenderer.on("looper-workspace:focus-pane", listener);
+    return () => ipcRenderer.removeListener("looper-workspace:focus-pane", listener);
+  },
+  onJumpToWorktreeDiff: (
+    callback: (payload: WorkbenchJumpToDiffPayload) => void,
+  ): (() => void) => {
+    const listener = (_ev: unknown, payload: WorkbenchJumpToDiffPayload) => callback(payload);
+    ipcRenderer.on("looper-workspace:jump-to-diff", listener);
+    return () => ipcRenderer.removeListener("looper-workspace:jump-to-diff", listener);
   },
   desktopService: {
     status: (): Promise<DesktopServiceStatus> =>

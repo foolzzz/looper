@@ -144,6 +144,8 @@ import {
   GlobalShortcutManager,
   type ShortcutSetInput,
   type ShortcutStateSnapshot,
+  type WorkbenchPaneId,
+  getWorkbenchMenuShortcuts,
 } from "../core/shortcut-manager";
 import {
   type ContextSnapPayload,
@@ -173,6 +175,11 @@ import {
   fetchBotCollabSummary,
   registerBotCollabIpc,
 } from "./ipc-bot-collab";
+import {
+  type WorkbenchFocusPaneInput,
+  type WorkbenchJumpToDiffInput,
+  registerWorkbenchIpc,
+} from "./ipc-workbench";
 import {
   type WorkItem,
   type WorkItemAnswerInput,
@@ -1776,6 +1783,10 @@ function ensureMainSseClientStarted(resetCursor = false): void {
           ensureFallbackPolling();
         }
       },
+      onResyncRequired: () => {
+        scheduleFleetPulseResync();
+        scheduleTraySummaryRefresh();
+      },
       onEvent: (ev) => {
         handleM1RealtimeEvent(ev);
         if (isFleetPulseTopic(ev.type)) {
@@ -3355,6 +3366,82 @@ function getActiveViewWebContents(): Electron.WebContents | null {
   return null;
 }
 
+function getTargetWorkbenchWebContents(): Electron.WebContents | null {
+  const focused = BrowserWindow.getFocusedWindow();
+  if (
+    focused &&
+    !focused.isDestroyed() &&
+    popOutWindows.has(focused) &&
+    !focused.webContents.isDestroyed()
+  ) {
+    return focused.webContents;
+  }
+  showAndFocusMainWindow();
+  if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+    return workspaceView.webContents;
+  }
+  return null;
+}
+
+function dispatchWorkspaceCustomEvent(
+  wc: Electron.WebContents,
+  eventName: string,
+  detail?: Record<string, unknown>,
+): void {
+  if (wc.isDestroyed()) return;
+  const script =
+    detail === undefined
+      ? `window.dispatchEvent(new CustomEvent(${JSON.stringify(eventName)}));`
+      : `window.dispatchEvent(new CustomEvent(${JSON.stringify(eventName)}, { detail: ${JSON.stringify(detail)} }));`;
+  void wc.executeJavaScript(script).catch(() => {});
+}
+
+function openWorkbenchCommandPalette(): void {
+  const wc = getTargetWorkbenchWebContents();
+  if (!wc) return;
+  wc.send("looper-workspace:open-command-palette");
+  dispatchWorkspaceCustomEvent(wc, "looper:open-command-palette");
+}
+
+function focusWorkbenchPane(input: WorkbenchFocusPaneInput): void {
+  const wc = getTargetWorkbenchWebContents();
+  if (!wc) return;
+  const payload = { pane: input.pane, toggle: Boolean(input.toggle) };
+  wc.send("looper-workspace:focus-pane", payload);
+  dispatchWorkspaceCustomEvent(wc, "looper:switch-pane", payload);
+}
+
+function jumpToWorkbenchWorktreeDiff(input: WorkbenchJumpToDiffInput): void {
+  showAndFocusMainWindow();
+  if (input.routeHash) {
+    navigateMainWindowToHash(input.routeHash);
+  }
+  if (!workspaceView || workspaceView.webContents.isDestroyed()) {
+    return;
+  }
+  const wc = workspaceView.webContents;
+  const payload = {
+    worktreeKey: input.worktreeKey,
+    dispatchId: input.dispatchId ?? null,
+    filePath: input.filePath ?? null,
+    routeHash: input.routeHash ?? null,
+  };
+  const emitJump = () => {
+    if (wc.isDestroyed()) return;
+    wc.send("looper-workspace:jump-to-diff", payload);
+    dispatchWorkspaceCustomEvent(wc, "looper:jump-to-diff", payload);
+    dispatchWorkspaceCustomEvent(wc, "looper:switch-pane", {
+      pane: "diff" as WorkbenchPaneId,
+      ...payload,
+    });
+  };
+  emitJump();
+  if (input.routeHash) {
+    // Re-emit shortly after hash navigation in case the target workspace view mounts asynchronously.
+    setTimeout(emitJump, 180);
+  }
+}
+
 function setupApplicationMenu(): void {
   const isMac = process.platform === "darwin";
   const isZh = currentLocale === "zh";
@@ -3478,6 +3565,46 @@ function setupApplicationMenu(): void {
         },
         { type: "separator" },
         { role: "togglefullscreen", ...(isZh ? { label: "切换全屏" } : {}) },
+      ],
+    },
+    {
+      label: tx("工作台", "Workbench"),
+      submenu: [
+        ...getWorkbenchMenuShortcuts(process.platform).flatMap(
+          (shortcut): Electron.MenuItemConstructorOptions[] => {
+            if (shortcut.id === "command_palette") {
+              return [
+                {
+                  label: isZh ? shortcut.labelZh : shortcut.labelEn,
+                  accelerator: shortcut.accelerator,
+                  click: () => openWorkbenchCommandPalette(),
+                },
+                { type: "separator" },
+              ];
+            }
+            if (shortcut.id === "toggle_diff") {
+              return [
+                { type: "separator" },
+                {
+                  label: isZh ? shortcut.labelZh : shortcut.labelEn,
+                  accelerator: shortcut.accelerator,
+                  click: () => focusWorkbenchPane({ pane: "diff", toggle: true }),
+                },
+              ];
+            }
+            if (shortcut.pane) {
+              const targetPane = shortcut.pane;
+              return [
+                {
+                  label: isZh ? shortcut.labelZh : shortcut.labelEn,
+                  accelerator: shortcut.accelerator,
+                  click: () => focusWorkbenchPane({ pane: targetPane }),
+                },
+              ];
+            }
+            return [];
+          },
+        ),
       ],
     },
     {
@@ -5542,6 +5669,15 @@ function registerIpcHandlers(): void {
     },
   });
 
+  registerWorkbenchIpc({
+    ipcMain,
+    isTrustedShellSender,
+    getActiveServerAuthParams,
+    onOpenCommandPalette: openWorkbenchCommandPalette,
+    onFocusPane: focusWorkbenchPane,
+    onJumpToWorktreeDiff: jumpToWorkbenchWorktreeDiff,
+  });
+
   // Track A embedded shared browser — strictly gated to Local Looper server workspace views.
   const ensureEmbeddedBrowserManager = (): EmbeddedBrowserManager => {
     if (!embeddedBrowserManager) {
@@ -6141,6 +6277,7 @@ app.whenReady().then(async () => {
     powerMonitor.on("resume", () => {
       systemLockedOrSuspended = false;
       broadcastPresenceSnapshot();
+      mainSseClient?.handleSystemResume();
     });
     powerMonitor.on("unlock-screen", () => {
       systemLockedOrSuspended = false;
