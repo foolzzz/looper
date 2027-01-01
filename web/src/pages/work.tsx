@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, Layers, ListChecks, Mail, Maximize2, MessagesSquare, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
+import { AlertTriangle, Archive, ArrowLeft, Bot, CheckCircle2, ChevronRight, Columns2, Cpu, FileCode2, Layers, ListChecks, Mail, Maximize2, MessagesSquare, Minimize2, Network, OctagonX, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { MarkdownArtifactRef } from "@/components/markdown";
@@ -45,6 +45,7 @@ import { WorkLivePreview } from "@/components/work-live-preview";
 import { WorkBrainstormModal } from "@/components/work-brainstorm-modal";
 import { WorkItemsDrawer } from "@/components/work-items-drawer";
 import { BotMailDrawer } from "@/components/bot-mail-drawer";
+import { SessionPromptInspectorDrawer } from "@/components/session-prompt-inspector";
 import { BotGroupRoomPanel } from "@/components/bot-group-room-panel";
 import { WorkQuickSquadModal } from "@/components/work-quick-squad-modal";
 import { WorkRoomPanel } from "@/components/work-room-panel";
@@ -540,6 +541,7 @@ function WorkPageContent({
   const [brainstormOpen, setBrainstormOpen] = useState(false);
   const [workItemsOpen, setWorkItemsOpen] = useState(false);
   const [botMailOpen, setBotMailOpen] = useState(false);
+  const [promptInspectorOpen, setPromptInspectorOpen] = useState(false);
   const [botMailThreadId, setBotMailThreadId] = useState<string | null>(null);
   const [botRoomsOpen, setBotRoomsOpen] = useState(false);
   const [botRoomId, setBotRoomId] = useState<string | null>(null);
@@ -2502,6 +2504,16 @@ function WorkPageContent({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setPromptInspectorOpen(true)}
+                    aria-label={tx("查看 System & First User Prompt", "Inspect System & First User Prompt")}
+                    title={tx("提示词检查器 (System & First User Prompt)", "Prompt Inspector (System & First User Prompt)")}
+                    data-open-prompt-inspector=""
+                    className={cn(ICON_BTN, promptInspectorOpen && ICON_BTN_ACTIVE)}
+                  >
+                    <FileCode2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setWorkItemsOpen(true)}
                     aria-label={tx("工作事项", "Work Items")}
                     title={tx("工作事项", "Work Items")}
@@ -3519,6 +3531,12 @@ function WorkPageContent({
           setBotMailOpen(false);
           setWorkItemsOpen(true);
         }}
+      />
+      <SessionPromptInspectorDrawer
+        open={promptInspectorOpen}
+        onClose={() => setPromptInspectorOpen(false)}
+        botId={activeManagerId}
+        sessionKey={selection.kind === "manager" ? resolveSessionKeyForPicker(selection.sessionId) : undefined}
       />
       <BotGroupRoomPanel
         open={botRoomsOpen}

@@ -504,7 +504,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Session-first Bot sessions, recursive Worker session trees & Project cross-Bot work summary; no Manager tool.
         "sessions.list", "sessions.get", "sessions.create", "sessions.update",
         "sessions.tree", "sessions.send", "sessions.archive", "sessions.restore",
-        "sessions.spawn_workers", "projects.work_summary",
+        "sessions.spawn_workers", "sessions.prompt_inspect", "projects.work_summary",
         # Session-level routing events, Route Capsule reroute/recall, proposal confirmation & Bot ownership transfer.
         "session_routing.events_list", "session_routing.reroute", "session_routing.recall",
         "session_routing.reassign_bot", "session_routing.confirm_proposal",

@@ -398,6 +398,41 @@ OPERATIONS = (
         operator_only=True,
         level=ActionLevel.INSIDE,
     ),
+    Operation(
+        "sessions.prompt_inspect",
+        "POST",
+        "/api/v1/sessions/prompt_inspect",
+        "Inspect effective system prompt and Turn-1 user prompt for any Bot, Coordinator, or Live Worker session.",
+        "Inspect effective system prompt and Turn-1 user prompt for any Bot, Coordinator, or Live Worker session. Returns chunked sections, honest runtime delivery_mode, revision diff, and matching llmrec HTTP trace link.",
+        _object(
+            {
+                "session_key": {"type": "string", "minLength": 1, "maxLength": 256},
+                "task_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "worker_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "bot_id": {"type": "string", "minLength": 1, "maxLength": 96},
+                "revision": {"type": "integer", "minimum": 1},
+                "compare_revision": {"type": "integer", "minimum": 1},
+            },
+            [],
+            closed=True,
+        ),
+        _object(
+            {
+                "source": {"type": "string", "enum": ["snapshot", "legacy_fallback", "empty"]},
+                "session": {"anyOf": [_OBJ, {"type": "null"}]},
+                "system_prompt": _OBJ,
+                "first_user_prompt": _OBJ,
+                "available_sessions": _array(_OBJ),
+                "revisions": _array(_OBJ),
+                "diff": {"anyOf": [_OBJ, {"type": "null"}]},
+                "llmrec": _OBJ,
+            },
+            ["source", "session", "system_prompt", "first_user_prompt", "available_sessions", "revisions", "diff", "llmrec"],
+        ),
+        risk="read",
+        operator_only=True,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
@@ -794,6 +829,20 @@ async def run(server, operation, arguments, principal, headers):
             work_dir=arguments.get("work_dir"),
             project_id=arguments.get("project_id"),
             parent_dispatch_id=arguments.get("parent_dispatch_id"),
+        )
+
+    if op_id == "sessions.prompt_inspect":
+        from .. import session_prompts as _session_prompts
+
+        runtime_root = getattr(server, "_runtime_root", None) if server is not None else None
+        return await _session_prompts.inspect_session_prompt(
+            session_key=arguments.get("session_key"),
+            task_id=arguments.get("task_id"),
+            worker_id=arguments.get("worker_id"),
+            bot_id=arguments.get("bot_id"),
+            revision=arguments.get("revision"),
+            compare_revision=arguments.get("compare_revision"),
+            runtime_root=runtime_root,
         )
 
     if op_id == "projects.work_summary":

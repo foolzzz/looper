@@ -567,6 +567,45 @@ def format_room_message_payload(message: Mapping[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _split_worker_prompt_sections(content: str) -> list[dict[str, str]]:
+    """Split a rendered Live Worker ``prompt.md`` into ordered source sections."""
+    if not content.strip():
+        return []
+    sections: list[dict[str, str]] = []
+    current_key = "base_persona"
+    current_label = "Base Persona & Role Charter"
+    buf: list[str] = []
+
+    def _flush() -> None:
+        text = "\n".join(buf).strip()
+        if not text:
+            return
+        if sections and sections[-1]["key"] == current_key:
+            sections[-1]["text"] = sections[-1]["text"] + "\n\n" + text
+        else:
+            sections.append({"key": current_key, "label": current_label, "text": text})
+
+    for line in content.splitlines():
+        if line.startswith("## "):
+            heading = line[3:].strip().lower()
+            next_key, next_label = current_key, current_label
+            if "role charter" in heading:
+                next_key, next_label = "base_persona", "Base Persona & Role Charter"
+            elif "owned paths" in heading or "knowledge" in heading or "vault" in heading or "workspace" in heading:
+                next_key, next_label = "workspace_context", "Workspace & Owned Paths"
+            elif "memory" in heading or "lesson" in heading:
+                next_key, next_label = "bot_memory", "Bot Memory & Lessons"
+            elif "protocol" in heading or "direct workbench" in heading or "collaboration" in heading:
+                next_key, next_label = "tool_and_collab_rules", "Tool & Collaboration Rules"
+            if next_key != current_key:
+                _flush()
+                buf.clear()
+                current_key, current_label = next_key, next_label
+        buf.append(line)
+    _flush()
+    return sections
+
+
 def _render_system_prompt(
     *,
     seat_key: str,
@@ -3765,6 +3804,47 @@ class LiveWorkerPool:
                 llmrec_route = getattr(handle.launch, "llmrec", None)
                 if isinstance(llmrec_route, LlmrecRoute):
                     llmrec_control.bind(llmrec_route.id, llm_record_id)
+
+            try:
+                from . import session_prompts as _session_prompts
+
+                _prompt_path = handle.session_spec.prompt_file if handle.session_spec is not None else None
+                _sys_text = (
+                    await asyncio.to_thread(_read_prompt_file_bounded, _prompt_path)
+                    if _prompt_path is not None
+                    else None
+                )
+                _rt = (
+                    handle.launch.runtime.type
+                    if handle.launch is not None
+                    else str(record_meta.get("runtime_type") or "") or None
+                )
+                _model = (
+                    getattr(handle.launch, "model", None)
+                    if handle.launch is not None
+                    else record_meta.get("model")
+                )
+                _sp_mode = getattr(handle.launch, "system_prompt_mode", None) if handle.launch is not None else None
+                _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                    _rt,
+                    system_prompt_mode=_sp_mode,
+                    native_system_prompt_sent=getattr(handle.session, "_native_system_prompt_sent", None),
+                )
+                await _session_prompts.record_session_prompt_snapshot(
+                    session_key=f"worker:{handle.dispatch_id}",
+                    session_kind="worker",
+                    task_id=handle.task_id,
+                    bot_id=handle.role_key,
+                    agent_id=f"live-worker-{handle.seat_key}",
+                    runtime_type=_rt,
+                    model=str(_model) if _model else None,
+                    delivery_mode=_d_mode,
+                    system_prompt=_sys_text,
+                    system_prompt_sections=_split_worker_prompt_sections(_sys_text) if _sys_text else None,
+                    first_user_prompt=current_prompt if handle.turn_seq == 1 else None,
+                )
+            except Exception:
+                logger.debug("could not record session prompt snapshot for live worker %s", handle.dispatch_id, exc_info=True)
 
             trace_seq = 0
             trace_buf: list[tuple[int, dict[str, Any]]] = []
