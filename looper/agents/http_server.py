@@ -3409,7 +3409,54 @@ class AgentHTTPServer:
             except Exception:
                 logger.exception("status check failed: claude")
 
+        _PROVIDER_LIMITS_TTL_SECONDS = 45.0
+
+        def provider_limits_finished(task):
+            self._check_tasks.pop("provider_limits", None)
+            try:
+                fresh = [check.to_dict() for check in (task.result() or ())]
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.debug("status check failed: provider_limits", exc_info=True)
+                return
+            self._provider_limits_cache = fresh
+            self._provider_limits_cache_at = asyncio.get_running_loop().time()
+
+        async def provider_limits_now() -> list[dict[str, str]] | None:
+            limit_entries = [
+                check for check in self._self_checks
+                if str(check.get("id") or "") == "provider_limits"
+                or str(check.get("id") or "").startswith("provider_limits:")
+            ]
+            if not limit_entries or any(
+                check.get("status") == self_check.PENDING
+                and check.get("detail") == "Startup check in progress"
+                for check in limit_entries
+            ):
+                return None
+            now_mono = asyncio.get_running_loop().time()
+            cached = getattr(self, "_provider_limits_cache", None)
+            cached_at = getattr(self, "_provider_limits_cache_at", None)
+            if cached is not None and cached_at is not None and (now_mono - cached_at) < _PROVIDER_LIMITS_TTL_SECONDS:
+                return list(cached)
+            task = self._check_tasks.get("provider_limits")
+            if task is None:
+                task = self._check_tasks["provider_limits"] = asyncio.create_task(
+                    self_check.provider_limit_checks())
+                task.add_done_callback(provider_limits_finished)
+            try:
+                async with asyncio.timeout(1.0):
+                    result = await asyncio.shield(task)
+                fresh = [check.to_dict() for check in (result or ())]
+                self._provider_limits_cache = fresh
+                self._provider_limits_cache_at = asyncio.get_running_loop().time()
+                return list(fresh)
+            except Exception:  # still running or DB unavailable: keep last cached or startup snapshot
+                return list(cached) if cached is not None else None
+
         await claude_now()
+        live_provider_limits = await provider_limits_now()
         refreshable = [check for check in self._self_checks if check.get("id") in self_check.LOGIN_CHECKS
                        and not (check.get("status") == self_check.PENDING
                                 and check.get("detail") == "Startup check in progress")]
@@ -3419,6 +3466,17 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
+        if live_provider_limits is not None:
+            def _is_provider_limit(item: dict[str, str]) -> bool:
+                cid = str(item.get("id") or "")
+                return cid == "provider_limits" or cid.startswith("provider_limits:")
+
+            insert_at = next((idx for idx, item in enumerate(checks) if _is_provider_limit(item)), None)
+            checks = [item for item in checks if not _is_provider_limit(item)]
+            if insert_at is None:
+                checks.extend(live_provider_limits)
+            else:
+                checks[insert_at:insert_at] = live_provider_limits
         dashboard_assets_check: self_check.Check | None = getattr(self, "_dashboard_assets_check", None)
         if dashboard_assets_check is not None:
             checks.append(dashboard_assets_check.to_dict())

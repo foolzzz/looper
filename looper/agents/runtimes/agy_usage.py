@@ -94,16 +94,14 @@ def _check_model_free(document: Mapping[str, Any]) -> bool:
 
 def _build_fields(*, used: float, minutes: int, reset: datetime | None, now: datetime) -> dict[str, Any]:
     clamped = max(0.0, min(1.0, used))
-    fields: dict[str, Any] = {
+    return {
         "status": "rejected" if clamped >= 1.0 else "warning" if clamped >= 0.9 else "allowed",
         "source": SOURCE,
         "observed_at": now,
         "utilization": clamped,
         "window_minutes": minutes,
+        "resets_at": reset if (reset is not None and reset > now) else None,
     }
-    if reset is not None and reset > now:
-        fields["resets_at"] = reset
-    return fields
 
 
 def window_quota_group(window_name: str) -> str:
@@ -221,9 +219,10 @@ def _verified_semver(version: str | None) -> tuple[int, int, int] | None:
     if not match:
         return None
     parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-    # 1.5.25 did not establish model-free usage; 1.5.29 and 1.5.30+ were empirically verified
-    # to exit 0 with num_turns=0 and zero tokens via ``agy usage --json``.
-    if parsed[0] == 1 and parsed[1] == 5 and parsed[2] >= 29:
+    # 1.5.25 did not establish model-free usage; 1.5.29+ and 1.6.x+ were empirically verified
+    # to exit 0 with num_turns=0 and zero tokens via ``agy usage --json`` (enforced at runtime
+    # by ``_check_model_free``).
+    if parsed[0] == 1 and (parsed[1], parsed[2]) >= (5, 29):
         return parsed
     return None
 

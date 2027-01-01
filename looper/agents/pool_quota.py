@@ -52,13 +52,17 @@ _CODEX_USAGE_TIMEOUT_SECONDS = 10.0
 _GROK_USAGE_TIMEOUT_SECONDS = 10.0
 _AGY_USAGE_TIMEOUT_SECONDS = 15.0
 
+_MIRROR_WARN_INTERVAL_SECONDS = 300.0
+
 _last_polled: dict[str, float] = {}
+_last_mirror_warn: dict[str, float] = {}
 _in_flight: dict[str, asyncio.Task[dict[str, Any]]] = {}
 _tasks: set[asyncio.Task[dict[str, Any]]] = set()
 
 
 def reset_state() -> None:
     _last_polled.clear()
+    _last_mirror_warn.clear()
     for task in tuple(_tasks):
         if not task.done():
             task.cancel()
@@ -270,9 +274,8 @@ def _parse_codex_windows(payload: dict[str, Any], *, now: datetime) -> list[tupl
             "window_minutes": minutes,
             "source": "codex_wham_usage",
             "observed_at": now,
+            "resets_at": reset,
         }
-        if reset is not None:
-            fields["resets_at"] = reset
         found.append((window_name, fields))
     return found
 
@@ -325,9 +328,8 @@ def _parse_grok_windows(payload: dict[str, Any], *, now: datetime) -> list[tuple
             "window_minutes": minutes,
             "source": "grok_billing",
             "observed_at": now,
+            "resets_at": reset if (reset is not None and reset > now) else None,
         }
-        if reset is not None and reset > now:
-            fields["resets_at"] = reset
         return [(window_name, fields)]
 
     monthly_limit = config.get("monthlyLimit") if config.get("monthlyLimit") is not None else payload.get("monthlyLimit")
@@ -353,9 +355,8 @@ def _parse_grok_windows(payload: dict[str, Any], *, now: datetime) -> list[tuple
             "window_minutes": 30 * 24 * 60,
             "source": "grok_billing",
             "observed_at": now,
+            "resets_at": reset if (reset is not None and reset > now) else None,
         }
-        if reset is not None and reset > now:
-            fields["resets_at"] = reset
         return [("grok_monthly", fields)]
 
     return []
@@ -440,8 +441,18 @@ async def _mirror_primary_windows(
             }
             legacy_fields["record_id"] = record_id
             await db_limits.upsert(provider_id, name, legacy_fields)
-    except Exception:
-        logger.debug("could not mirror pooled windows into provider_limit_windows", exc_info=True)
+    except Exception as exc:
+        now_mono = time.monotonic()
+        last_warn = _last_mirror_warn.get(provider_id)
+        if last_warn is None or (now_mono - last_warn) >= _MIRROR_WARN_INTERVAL_SECONDS:
+            _last_mirror_warn[provider_id] = now_mono
+            logger.warning(
+                "could not mirror pooled windows into provider_limit_windows for %s (%s)",
+                provider_id,
+                type(exc).__name__,
+            )
+        else:
+            logger.debug("could not mirror pooled windows into provider_limit_windows", exc_info=True)
 
 
 async def poll_account_usage(
