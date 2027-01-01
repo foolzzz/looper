@@ -115,10 +115,18 @@ class _ResponseBuffer:
         self.too_large = False
         self.failed = False
         self.decoder = None
+        self.zstd = False
         encoding = (encoding or '').strip().lower()
         self.gzip = encoding == 'gzip'
         if encoding in ('gzip', 'deflate'):
             self.decoder = zlib.decompressobj(47)
+        elif encoding in ('zstd', 'x-zstd'):
+            try:
+                from compression import zstd as _zstd
+                self.decoder = _zstd.ZstdDecompressor()
+                self.zstd = True
+            except Exception:
+                self.failed = True
         elif encoding not in ('', 'identity'):
             self.failed = True
 
@@ -138,22 +146,32 @@ class _ResponseBuffer:
                         chunk = chunk.lstrip(b'\0')
                     if not chunk:
                         break
-                    self.decoder = zlib.decompressobj(47)
-                data = self.decoder.decompress(chunk, 16 * MIB + 1 - len(self.decoded)) if self.decoder else chunk
+                    if self.zstd:
+                        from compression import zstd as _zstd
+                        self.decoder = _zstd.ZstdDecompressor()
+                    else:
+                        self.decoder = zlib.decompressobj(47)
+                if self.decoder:
+                    remaining = 16 * MIB + 1 - len(self.decoded)
+                    data = (self.decoder.decompress(chunk, max_length=remaining)
+                            if self.zstd else self.decoder.decompress(chunk, remaining))
+                else:
+                    data = chunk
                 if len(self.decoded) + len(data) > 16 * MIB:
                     self.too_large = True
                     return
                 self.decoded.extend(data)
                 chunk = self.decoder.unused_data if self.decoder else b''
-        except zlib.error:
+        except Exception:
             self.failed = True
 
     def finish(self):
         if self.decoder and not self.failed and not self.too_large:
             try:
-                self.decoded.extend(self.decoder.flush(16 * MIB + 1 - len(self.decoded)))
+                if not self.zstd:
+                    self.decoded.extend(self.decoder.flush(16 * MIB + 1 - len(self.decoded)))
                 self.failed = not self.decoder.eof
-            except zlib.error:
+            except Exception:
                 self.failed = True
 
 

@@ -29,7 +29,7 @@ _AUTH_HEADER_RE = re.compile(
 _KNOWN_TOKEN_RE = re.compile(
     r'\b(?:sk-ant-[A-Za-z0-9_\-]{8,}|sk-proj-[A-Za-z0-9_\-]{8,}|'
     r'(?:sk|rk|pk|ghp|gho|github_pat|xox[baprs]|looper_dev|AKIA)[-_][A-Za-z0-9_\-]{8,}|'
-    r'AIza[0-9A-Za-z_\-]{20,})\b',
+    r'AIza[0-9A-Za-z_\-]{20,}|ya29\.[A-Za-z0-9\-._~+/=]{16,})\b',
     re.ASCII,
 )
 _JWT_RE = re.compile(
@@ -47,9 +47,10 @@ _SECRET_ASSIGN_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _SECRET_DICT_KEYS = frozenset({
-    'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'api_key', 'apikey',
-    'access_token', 'refresh_token', 'id_token', 'auth_token', 'client_secret',
-    'secret_key', 'private_key', 'password', 'passwd', 'cookie', 'set-cookie',
+    'authorization', 'proxy-authorization', 'x-api-key', 'x-goog-api-key', 'x_goog_api_key',
+    'api-key', 'api_key', 'apikey', 'access_token', 'refresh_token', 'id_token', 'auth_token',
+    'oauth_token', 'client_secret', 'secret_key', 'private_key', 'password', 'passwd',
+    'cookie', 'set-cookie', 'session_cookie',
 })
 REQUEST_VALUES = frozenset({'content-type', 'content-length', 'content-encoding', 'accept', 'accept-encoding', 'user-agent',
                             'anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'x-app',
@@ -86,16 +87,32 @@ def redact_query(path):
     return urlunsplit(('', '', split.path, urlencode(query, safe='<>'), ''))
 
 
+def is_gemini_generate(path: str) -> bool:
+    endpoint = urlsplit(path).path
+    return endpoint.endswith((':streamGenerateContent', ':generateContent'))
+
+
 def kind_of(path):
     path = urlsplit(path).path
     if path.endswith('/messages/count_tokens'):
         return 'count_tokens'
+    if is_gemini_generate(path):
+        return 'model'
     return 'model' if path.endswith(('/messages', '/responses', '/chat/completions')) else 'other'
 
 
 def _positions(body, path):
     path = urlsplit(path).path
     if not isinstance(body, dict):
+        return
+    if is_gemini_generate(path):
+        target = body.get('request') if isinstance(body.get('request'), dict) else body
+        for key in ('systemInstruction', 'tools'):
+            if key in target:
+                yield target, key
+        if isinstance(target.get('contents'), list):
+            for index in range(len(target['contents'])):
+                yield target['contents'], index
         return
     if path.endswith(('/messages', '/messages/count_tokens')):
         single, arrays = ('system', 'tools'), ('messages',)
@@ -176,8 +193,9 @@ def split_request(body, path):
 
 
 def _blob_kind_for(container, key, root_body) -> str:
-    if container is root_body:
-        if key in ('system', 'instructions'):
+    req = root_body.get('request') if isinstance(root_body, dict) else None
+    if container is root_body or (isinstance(req, dict) and container is req):
+        if key in ('system', 'instructions', 'systemInstruction'):
             return 'system'
         if key == 'tools':
             return 'tools'
@@ -244,6 +262,12 @@ def decode(data, encoding):
     encoding = (encoding or '').strip().lower()
     if encoding in ('', 'identity'):
         return data
+    if encoding in ('zstd', 'x-zstd'):
+        try:
+            from compression import zstd as _zstd
+            return _zstd.decompress(data)
+        except Exception:
+            return None
     if encoding in ('gzip', 'deflate'):
         try:
             decoded = bytearray()
@@ -356,10 +380,59 @@ def _chat(events):
     return body
 
 
+def _gemini_sse(events):
+    body: dict[str, Any] = {}
+    candidates: dict[int, dict[str, Any]] = {}
+    for raw in events:
+        if not isinstance(raw, dict):
+            continue
+        if isinstance(raw.get('traceId'), str):
+            body['traceId'] = raw['traceId']
+        chunk = raw.get('response') if isinstance(raw.get('response'), dict) else raw
+        for key in ('responseId', 'modelVersion', 'usageMetadata', 'promptFeedback', 'error'):
+            if chunk.get(key) is not None:
+                body[key] = deepcopy(chunk[key])
+        for idx, cand in enumerate(chunk.get('candidates') or []):
+            if not isinstance(cand, dict):
+                continue
+            c_index = cand.get('index', idx)
+            target = candidates.setdefault(c_index, {'index': c_index, 'content': {'role': 'model', 'parts': []}})
+            for key in ('finishReason', 'safetyRatings', 'groundingMetadata'):
+                if cand.get(key) is not None:
+                    target[key] = deepcopy(cand[key])
+            content = cand.get('content')
+            if isinstance(content, dict):
+                if isinstance(content.get('role'), str):
+                    target['content']['role'] = content['role']
+                out_parts = target['content']['parts']
+                for part in content.get('parts') or []:
+                    if not isinstance(part, dict):
+                        continue
+                    if (isinstance(part.get('text'), str) and set(part) <= {'text', 'thought'}
+                            and out_parts and isinstance(out_parts[-1], dict)
+                            and set(out_parts[-1]) == set(part)
+                            and out_parts[-1].get('thought') == part.get('thought')):
+                        out_parts[-1]['text'] += part['text']
+                    else:
+                        out_parts.append(deepcopy(part))
+    if candidates:
+        body['candidates'] = [candidates[k] for k in sorted(candidates)]
+    return body
+
+
+def _looks_like_sse(content_type: str | None, text: str) -> bool:
+    if 'text/event-stream' in (content_type or '').lower():
+        return True
+    if not (content_type or '').strip():
+        stripped = text.lstrip()
+        return stripped.startswith(('event:', 'data:'))
+    return False
+
+
 def assemble(path, content_type, data):
     text = data.decode('utf-8', errors='replace')
     try:
-        if 'text/event-stream' not in (content_type or '').lower():
+        if not _looks_like_sse(content_type, text):
             return Assembled(body=json.loads(text))
         # SSE data lines form one event, possibly spread over several lines.
         events, lines = [], []
@@ -384,6 +457,8 @@ def assemble(path, content_type, data):
             body = final[-1]
         elif endpoint.endswith('/chat/completions'):
             body = _chat(events)
+        elif is_gemini_generate(endpoint):
+            body = _gemini_sse(events)
         else:
             raise ValueError('unknown SSE protocol')
         return Assembled(body=body)
@@ -392,17 +467,40 @@ def assemble(path, content_type, data):
 
 
 def tokens(path, body):
+    def count(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+    endpoint = urlsplit(path).path
+    if is_gemini_generate(endpoint) and isinstance(body, dict):
+        meta = body.get('usageMetadata')
+        if meta is None and isinstance(body.get('response'), dict):
+            meta = body['response'].get('usageMetadata')
+        if not isinstance(meta, dict):
+            return None, None, None, None, None
+        prompt = count(meta.get('promptTokenCount'))
+        cached = count(meta.get('cachedContentTokenCount'))
+        cand = count(meta.get('candidatesTokenCount'))
+        thoughts = count(meta.get('thoughtsTokenCount'))
+        if prompt is not None and cached is not None:
+            incoming = max(0, prompt - cached)
+            written = 0
+        else:
+            incoming = prompt
+            written = None
+        if cand is not None or thoughts is not None:
+            out_tokens = (cand or 0) + (thoughts or 0)
+        else:
+            out_tokens = None
+        return incoming, out_tokens, cached, written, meta
+
     usage = body.get('usage') if isinstance(body, dict) else None
-    if urlsplit(path).path.endswith('/messages/count_tokens') and isinstance(body, dict) and usage is None:
+    if endpoint.endswith('/messages/count_tokens') and isinstance(body, dict) and usage is None:
         usage = body
     if not isinstance(usage, dict):
         return None, None, None, None, None
-    endpoint = urlsplit(path).path
     if endpoint.endswith(('/messages', '/messages/count_tokens')):
         value = request_tokens(usage)
         return value.input_tokens, value.output_tokens, value.cache_read_tokens, value.cache_creation_tokens, usage
-    def count(value):
-        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
     if endpoint.endswith('/responses'):
         details = usage.get('input_tokens_details')
@@ -499,14 +597,22 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
                 if sanitized_changed:
                     capture.body_sanitized = True
             else:
-                capture.skeleton, capture.parts = split_request(body, capture.path)
+                sanitized_body, sanitized_changed = sanitize_payload(body)
+                if sanitized_changed:
+                    capture.body_sanitized = True
+                capture.skeleton, capture.parts = split_request(sanitized_body, capture.path)
             if kind_of(capture.path) == 'other' and len(canonical(body)) > 64 * 1024:
                 capture.record_gap = 'request_too_large'
             if isinstance(body, dict):
                 model, stream = body.get('model'), body.get('stream')
                 if isinstance(model, str):
                     capture.model = model
-                capture.stream = stream if isinstance(stream, bool) else None
+                if isinstance(stream, bool):
+                    capture.stream = stream
+                elif urlsplit(capture.path).path.endswith(':streamGenerateContent'):
+                    capture.stream = True
+                else:
+                    capture.stream = None
     except (ValueError, TypeError):
         capture.record_gap = 'unparsable_request'
     if not response_data and capture.error:

@@ -37,10 +37,11 @@ _STATE_MAX_BYTES = 1 << 20  # Larger than any proxy state; a bigger file takes t
 _SECRET_MARKERS = ("token", "secret", "key", "auth", "cookie")
 # Stable explanations for run metadata and the recording viewer.
 NOT_COVERED_DETAILS = {
+    ("codex", "api_key"): "codex picks request details from the endpoint URL; "
+                          "recording through the proxy would change its requests",
     **{(runtime, auth): f"{runtime} picks request details from the endpoint URL; "
                         "recording through the proxy would change its requests"
-       for runtime in ("codex", "omp", "pi", "dsh") for auth in ("oauth", "api_key")},
-    ("grok", "oauth"): "Grok has no known endpoint override",
+       for runtime in ("omp", "pi", "dsh") for auth in ("oauth", "api_key")},
     ("cursor-agent", "oauth"): "Cursor's servers make the model requests",
     ("coco", "oauth"): "TRAE's servers make the model requests",
     **{(runtime, auth): "TTADK manages its own provider"
@@ -540,15 +541,16 @@ class ProxyControl:
             return launch
         provider = launch.profile.provider
         runtime_type = launch.profile.runtime.type
-        if (provider.auth == AuthKind.OAUTH and runtime_type == "claude-code"
-                and launch.profile.runtime.launcher is not Launcher.TTADK and not self.include_oauth):
-            return launch
         upstream = launch.runtime.llmrec_upstream(launch)
         if upstream is None:
             coverage_type = f"ttadk-{runtime_type}" if launch.profile.runtime.launcher is Launcher.TTADK else runtime_type
             detail = NOT_COVERED_DETAILS.get((coverage_type, provider.auth.value),
                                              f"{runtime_type} has no model endpoint override")
             return replace(launch, llmrec=LlmrecSkip(SkipReason.NOT_COVERED, detail))
+        if (provider.auth == AuthKind.OAUTH
+                and launch.profile.runtime.launcher is not Launcher.TTADK
+                and not self.include_oauth):
+            return launch
         try:
             url = urlsplit(upstream)
             credentials = url.username is not None or url.password is not None or any(
