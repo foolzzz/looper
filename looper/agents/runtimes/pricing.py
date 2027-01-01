@@ -161,6 +161,7 @@ BUILTIN_PRICES: Mapping[str, ModelPrice] = {
     "glm-4.6": _p(0.60, 2.20, 0.11, 0.60),
     "glm-4.5-air": _p(0.20, 1.10, 0.03, 0.20),
     # DeepSeek, peak hours (off-peak is half): a cache miss is input, a cache hit the read price.
+    # checked 2027-01-01: DeepSeek-V4.1-Flash-1214 (deepseek-flash) & DeepSeek-V4-Pro-0813 (deepseek-v4-pro)
     "deepseek-flash": _p(0.30, 1.20, 0.006, 0.30),
     "deepseek-v4-pro": _p(1.32, 3.96, 0.044, 1.32),
     # Moonshot (Kimi), international platform: only kimi-k3 bills a cache write (5 minutes) beyond input.
@@ -183,6 +184,8 @@ DEEPSEEK_MODEL_ALIASES: Mapping[str, str] = {
     "deepseek-v4.1-flash": "deepseek-flash",
     "deepseek-v4.1-flash-1214": "deepseek-flash",
     "deepseek-v4-flash": "deepseek-flash",
+    "deepseek-v4-flash-vision-exp": "deepseek-flash",
+    "deepseek-v4-pro-0813": "deepseek-v4-pro",
     "deepseek-v4.1-pro": "deepseek-v4-pro",
 }
 _DEEPSEEK_SHORT_DATE = re.compile(r"^(deepseek-v\d+(?:\.\d+)?-(?:flash|pro))-\d{4}$")
@@ -194,7 +197,11 @@ def _deepseek_alias(base: str) -> str | None:
         return canonical
     match = _DEEPSEEK_SHORT_DATE.match(base)
     if match is not None:
-        return DEEPSEEK_MODEL_ALIASES.get(match.group(1))
+        stem = match.group(1)
+        if stem in DEEPSEEK_MODEL_ALIASES:
+            return DEEPSEEK_MODEL_ALIASES[stem]
+        if stem in BUILTIN_PRICES:
+            return stem
     return None
 _CLAUDE_CODE = "claude-code"  # the Claude Code runtime's type, whose own login a provider may be
 
