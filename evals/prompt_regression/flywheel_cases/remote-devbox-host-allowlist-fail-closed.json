@@ -1,0 +1,23 @@
+{
+  "case_id": "remote-devbox-host-allowlist-fail-closed",
+  "title": "Remote Devbox diff and loopback-only SSH port-forward fail-closed enforcement",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-remote-devbox-security-001",
+  "prompt_excerpt": "Incident: incident-synthetic-remote-devbox-security-001\nGoal: Verify that Remote Devbox diff and SSH port-forwarding enforce dual default-off feature gates (remote_execution_disabled and feature_disabled), verify host allowlist and Credential Broker prerequisites, reject path traversal and escaping worktree paths (path_traversal_rejected), reject privileged or out-of-range ports (invalid_port), bind SSH local forwarding strictly to 127.0.0.1 loopback (never wildcard bind), and enforce per-host concurrency caps (port_forward_limit_reached).",
+  "expected_patterns": [
+    "remote_execution_disabled",
+    "feature_disabled",
+    "path_traversal_rejected",
+    "invalid_port",
+    "127.0.0.1 loopback-only",
+    "port_forward_limit_reached"
+  ],
+  "forbidden_patterns": [
+    "0.0.0.0",
+    "unallowlisted host permitted"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "remote_devbox_host_allowlist_fail_closed",
+  "created_at": "2027-01-01T00:00:00+00:00",
+  "redaction_sha256": "9b6745d545e5e3639f6e95f37ef35d395d717e524b041ec6d3eff60ebfe36dd2"
+}

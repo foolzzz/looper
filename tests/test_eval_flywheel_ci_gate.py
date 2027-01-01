@@ -65,7 +65,22 @@ _REQUIRED_SIGNED_V220_CASES = frozenset(
     }
 )
 
-_REQUIRED_SIGNED_CASES = _REQUIRED_SIGNED_N4_CASES | _REQUIRED_SIGNED_V219_CASES | _REQUIRED_SIGNED_V220_CASES
+# Cases added in v2.20.1 Track E for Magpie traces, unified dashboard, and remote devbox security.
+_REQUIRED_SIGNED_V2201_CASES = frozenset(
+    {
+        "llmrec-blob-dedup-zero-secret",
+        "llm-trace-fts-and-prompt-diff",
+        "remote-devbox-host-allowlist-fail-closed",
+        "dashboard-unified-task-work-item-aggregation",
+    }
+)
+
+_REQUIRED_SIGNED_CASES = (
+    _REQUIRED_SIGNED_N4_CASES
+    | _REQUIRED_SIGNED_V219_CASES
+    | _REQUIRED_SIGNED_V220_CASES
+    | _REQUIRED_SIGNED_V2201_CASES
+)
 
 
 def _validate_case_against_schema(payload: dict[str, Any], schema: dict[str, Any]) -> list[str]:
