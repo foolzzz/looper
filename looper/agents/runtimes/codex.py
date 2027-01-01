@@ -286,13 +286,9 @@ class CodexRuntime(RuntimeAdapter):
     def environment(self, launch: Launch) -> dict[str, str]:
         """``child_env.inherited()``, then the settings' variables and the provider's binding (its own variables
         and its key)."""
-        from ..llmrec import LlmrecRoute, no_proxy
-
         binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         env = {**{k: v for k, v in child_env.inherited().items() if k not in binding.unset}, **dict(launch.env),
                **dict(binding.env)}
-        if isinstance(launch.llmrec, LlmrecRoute):
-            no_proxy(env)
         return ttadk.environment(env) if launch.profile.runtime.launcher is Launcher.TTADK else env
 
     def _program(self, executable: str, launch: Launch) -> list[str]:
@@ -389,6 +385,7 @@ class CodexRuntime(RuntimeAdapter):
         """Stable launch fingerprint for sharing a persistent ``codex app-server`` across turns."""
         from ..llmrec import LlmrecRoute
 
+        llmrec = getattr(launch, "llmrec", None)
         parts = [
             self.type,
             executable,
@@ -396,7 +393,7 @@ class CodexRuntime(RuntimeAdapter):
             launch.profile.provider.id,
             launch.effort or "",
             str(home) if home is not None else "",
-            launch.llmrec.url if isinstance(launch.llmrec, LlmrecRoute) else "",
+            llmrec.url if isinstance(llmrec, LlmrecRoute) else "",
         ]
         return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
 
@@ -643,7 +640,8 @@ def config_toml(launch: Launch, *, shell_home: Path | None = None,
         from ..llmrec import LlmrecRoute
 
         assert shell_home is not None
-        llmrec_url = launch.llmrec.url if isinstance(launch.llmrec, LlmrecRoute) else None
+        llmrec = getattr(launch, "llmrec", None)
+        llmrec_url = llmrec.url if isinstance(llmrec, LlmrecRoute) else None
         lines = _login_config(shell_home, launcher=launch.profile.runtime.launcher, home=home,
                               llmrec_url=llmrec_url)
         if model_instructions_file is not None:

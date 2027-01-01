@@ -250,14 +250,9 @@ class GrokRuntime(RuntimeAdapter):
         """``child_env.inherited()`` and the settings' variables, less what the binding removes, then the
         provider's own variables and what every run sets (``FIXED_ENV``). ``GROK_HOME`` and ``HOME`` come with the
         command."""
-        from ..llmrec import LlmrecRoute, no_proxy
-
         binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         visible = {**child_env.inherited(), **dict(launch.env)}
-        env = {**_grok_env(visible), **dict(binding.env), **dict(FIXED_ENV)}
-        if isinstance(launch.llmrec, LlmrecRoute):
-            no_proxy(env)
-        return env
+        return {**_grok_env(visible), **dict(binding.env), **dict(FIXED_ENV)}
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch, max_turns: int) -> list[str]:
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
@@ -610,8 +605,9 @@ def config_toml(launch: Launch, *, shell_home: Path) -> str:
     ]
     from ..llmrec import LlmrecRoute
 
-    if isinstance(launch.llmrec, LlmrecRoute):
-        lines += ["", "[endpoints]", f"cli_chat_proxy_base_url = {_toml_value(launch.llmrec.url)}"]
+    llmrec = getattr(launch, "llmrec", None)
+    if isinstance(llmrec, LlmrecRoute):
+        lines += ["", "[endpoints]", f"cli_chat_proxy_base_url = {_toml_value(llmrec.url)}"]
     if skill_dirs := materialize(launch.library).skill_dirs:
         lines += ["", "# The skills of the plugins installed for the run.", "[skills]",
                   f"paths = {_toml_value(list(skill_dirs))}"]

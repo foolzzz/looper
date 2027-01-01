@@ -992,8 +992,9 @@ class AgyRuntime(RuntimeAdapter):
         from ..llmrec import LlmrecRoute
 
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
-        endpoint_args = (["--cloud_code_endpoint", launch.llmrec.url]
-                         if isinstance(launch.llmrec, LlmrecRoute) else [])
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         if launch.no_tools:
             return ["acp", *endpoint_args, *NO_TOOLS_FLAGS, *ARGV_TAIL]
         if launch.platform_tools_only:
@@ -1005,8 +1006,6 @@ class AgyRuntime(RuntimeAdapter):
         return ["acp", *endpoint_args, *ARGV_TAIL]
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        from ..llmrec import LlmrecRoute, no_proxy
-
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         env = _base_env(dict(launch.env))
         if getattr(launch, "pool_account", None) is not None:
@@ -1015,8 +1014,6 @@ class AgyRuntime(RuntimeAdapter):
                     env.pop(key, None)
             env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
             env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        if isinstance(launch.llmrec, LlmrecRoute):
-            no_proxy(env)
         return env
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:
@@ -1047,8 +1044,9 @@ class AgyRuntime(RuntimeAdapter):
         from ..llmrec import LlmrecRoute
 
         pool_acct = getattr(launch, "pool_account", None)
-        endpoint_args = (["--cloud_code_endpoint", launch.llmrec.url]
-                         if isinstance(launch.llmrec, LlmrecRoute) else [])
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         return [
             executable,
             "acp",
@@ -1152,8 +1150,9 @@ class AgyRuntime(RuntimeAdapter):
         os.chmod(meta, 0o600)
         from ..llmrec import LlmrecRoute
 
-        endpoint_args = (["--cloud_code_endpoint", launch.llmrec.url]
-                         if isinstance(launch.llmrec, LlmrecRoute) else [])
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         return [executable, "acp", "--gemini-dir", str(fork_gemini), "--log-file", str(fork_gemini / "cli.log"),
                 *endpoint_args, *ARGV_TAIL]
 
