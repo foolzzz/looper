@@ -162,6 +162,7 @@ class GrokRuntime(RuntimeAdapter):
     probe_env_vars = ("XAI_BASE_URL", "OPENAI_BASE_URL")
     default_probe_url = "https://api.x.ai"
     oauth_probe_url = "https://api.x.ai"
+    oauth_llmrec_upstream = "https://cli-chat-proxy.grok.com/v1"
 
     def reported_model(self, event: Mapping[str, Any]) -> str | None:
         if (event.get("type") != "assistant" or event.get("parent_tool_use_id")
@@ -238,6 +239,12 @@ class GrokRuntime(RuntimeAdapter):
             *(["--tools", READ_ONLY_TOOLS] if launch.read_only else []),
             *binding.args,
         ]
+
+    def llmrec_upstream(self, launch: Launch) -> str | None:
+        if (launch.profile.provider.auth is AuthKind.OAUTH
+                and launch.profile.runtime.launcher is not Launcher.TTADK):
+            return self.oauth_llmrec_upstream
+        return None
 
     def environment(self, launch: Launch) -> dict[str, str]:
         """``child_env.inherited()`` and the settings' variables, less what the binding removes, then the
@@ -596,6 +603,11 @@ def config_toml(launch: Launch, *, shell_home: Path) -> str:
         "[shell_environment_policy]",
         f"set = {_toml_value(shell)}",
     ]
+    from ..llmrec import LlmrecRoute
+
+    llmrec = getattr(launch, "llmrec", None)
+    if isinstance(llmrec, LlmrecRoute):
+        lines += ["", "[endpoints]", f"cli_chat_proxy_base_url = {_toml_value(llmrec.url)}"]
     if skill_dirs := materialize(launch.library).skill_dirs:
         lines += ["", "# The skills of the plugins installed for the run.", "[skills]",
                   f"paths = {_toml_value(list(skill_dirs))}"]

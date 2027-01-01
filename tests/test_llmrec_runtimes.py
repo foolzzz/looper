@@ -126,12 +126,9 @@ def test_api_openai_recording_upstream_keeps_the_saved_base_url(base_url, monkey
 
 
 @pytest.mark.parametrize("runtime_type,oauth,launcher,detail", [
-    ("codex", True, Launcher.NATIVE, "codex picks request details from the endpoint URL; "
-     "recording through the proxy would change its requests"),
     ("codex", True, Launcher.TTADK, "TTADK manages its own provider"),
     ("claude-code", True, Launcher.TTADK, "TTADK manages its own provider"),
     ("claude-code", False, Launcher.TTADK, "TTADK manages its own provider"),
-    ("grok", True, Launcher.NATIVE, "Grok has no known endpoint override"),
     ("cursor-agent", True, Launcher.NATIVE, "Cursor's servers make the model requests"),
     ("coco", True, Launcher.NATIVE, "TRAE's servers make the model requests"),
 ])

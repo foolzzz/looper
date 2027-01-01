@@ -19,6 +19,9 @@ OPTIONAL_LAZY_IMPORTS = {
     ("looper/agents/runtimes/api/messages.py", "httpx2"),
     ("looper/agents/runtimes/api/responses.py", "httpx2"),
     ("looper/agents/browser/playwright_driver.py", "playwright"),
+    ("looper/agents/llmrec/capture.py", "compression"),
+    ("looper/agents/llmrec/capture.py", "zstandard"),
+    ("looper/agents/llmrec/proxy.py", "compression"),
 }
 
 

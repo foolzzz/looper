@@ -1,0 +1,3 @@
+### Added
+
+- **Explicit local endpoint recording for `agy`, `codex`, and `grok` OAuth runtimes**: when request recording is enabled with `include_oauth=true`, Looper routes `agy` (`--cloud_code_endpoint`), `codex` (isolated OAuth `model_providers` with HTTP SSE transport), and `grok` (`[endpoints] cli_chat_proxy_base_url`) through the loopback `llmrec` proxy with zero MITM root CA certificates, strict secret redaction, `zstd` request/response decompression, Gemini/CCPA SSE assembly, and full Trace Inspector (`request-detail` / `diff-turns`) parsing for system prompts, tools, messages, and usage.

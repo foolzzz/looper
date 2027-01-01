@@ -662,15 +662,17 @@ class RuntimeAdapter(ABC):
         def environment(self: RuntimeAdapter, launch: Launch) -> dict[str, str]:
             env = child_env.without_vault(own(self, launch))
             from .. import credential_broker
-            from ..llmrec import LlmrecRoute, RouteKind
+            from ..llmrec import LlmrecRoute, RouteKind, no_proxy
 
+            llmrec_route = getattr(launch, "llmrec", None)
+            if isinstance(llmrec_route, LlmrecRoute):
+                no_proxy(env)
             broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
             if broker_route is not None:
                 if self.type == "dsh":
                     env.pop("NODE_OPTIONS", None)
                 elif self.type == "agy":
                     env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
-                llmrec_route = getattr(launch, "llmrec", None)
                 base_url_override = (
                     llmrec_route.url
                     if isinstance(llmrec_route, LlmrecRoute) and llmrec_route.kind is RouteKind.RECORD

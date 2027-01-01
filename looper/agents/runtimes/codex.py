@@ -100,6 +100,9 @@ PROVIDER_ID = "looper"
 KEY_ENV = "LOOPER_PROVIDER_API_KEY"
 # Where an API key provider without a base_url sends its requests: OpenAI's own endpoint.
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
+# Explicit loopback recording upstream for native Codex OAuth (ChatGPT backend Responses API).
+OAUTH_LLMREC_UPSTREAM = "https://chatgpt.com/backend-api/codex"
+OAUTH_LLMREC_PROVIDER_ID = "looper_oauth"
 # Names the layout of a generated home in each run's record; change it when the layout changes.
 HOME_LAYOUT_ID = "codex-home/v1"
 # What Codex reads in a directory without AGENTS.md (project_doc_fallback_filenames): a project's CLAUDE.md.
@@ -273,6 +276,13 @@ class CodexRuntime(RuntimeAdapter):
             *(arg for directory in dict.fromkeys(mounts) for arg in ("--add-dir", directory)),
         ]
 
+    def llmrec_upstream(self, launch: Launch) -> str | None:
+        if (self.type == "codex"
+                and launch.profile.provider.auth is AuthKind.OAUTH
+                and launch.profile.runtime.launcher is not Launcher.TTADK):
+            return OAUTH_LLMREC_UPSTREAM
+        return None
+
     def environment(self, launch: Launch) -> dict[str, str]:
         """``child_env.inherited()``, then the settings' variables and the provider's binding (its own variables
         and its key)."""
@@ -373,6 +383,9 @@ class CodexRuntime(RuntimeAdapter):
         home: Path | None = None,
     ) -> str:
         """Stable launch fingerprint for sharing a persistent ``codex app-server`` across turns."""
+        from ..llmrec import LlmrecRoute
+
+        llmrec = getattr(launch, "llmrec", None)
         parts = [
             self.type,
             executable,
@@ -380,6 +393,7 @@ class CodexRuntime(RuntimeAdapter):
             launch.profile.provider.id,
             launch.effort or "",
             str(home) if home is not None else "",
+            llmrec.url if isinstance(llmrec, LlmrecRoute) else "",
         ]
         return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
 
@@ -623,8 +637,13 @@ def config_toml(launch: Launch, *, shell_home: Path | None = None,
     commands get), see ``_login_config``."""
     launch.runtime.bind_provider(launch.profile.provider, launch.model, launch.effort)
     if launch.profile.provider.auth is AuthKind.OAUTH:
+        from ..llmrec import LlmrecRoute
+
         assert shell_home is not None
-        lines = _login_config(shell_home, launcher=launch.profile.runtime.launcher, home=home)
+        llmrec = getattr(launch, "llmrec", None)
+        llmrec_url = llmrec.url if isinstance(llmrec, LlmrecRoute) else None
+        lines = _login_config(shell_home, launcher=launch.profile.runtime.launcher, home=home,
+                              llmrec_url=llmrec_url)
         if model_instructions_file is not None:
             lines.insert(lines.index(home.login.CONFIG_MARKER) + 1 + len(home.top_config),
                          f"model_instructions_file = {_toml_value(str(model_instructions_file))}")
@@ -658,14 +677,16 @@ def config_toml(launch: Launch, *, shell_home: Path | None = None,
     return _with_mcp(lines, launch)
 
 
-def _login_config(shell_home: Path, *, launcher: Launcher = Launcher.NATIVE, home: CodexHome = CODEX) -> list[str]:
+def _login_config(shell_home: Path, *, launcher: Launcher = Launcher.NATIVE, home: CodexHome = CODEX,
+                  llmrec_url: str | None = None) -> list[str]:
     """A login home's config: Codex's built-in OpenAI provider (no ``model_provider``) and its login read from
     this home's ``auth.json`` (a link to the operator's login file), ChatGPT's apps off, and a ``CODEX_HOME``
     without the login for the agent's shell commands."""
-    return [
+    lines = [
         f"# Written by Looper for its {home.title} runs. Only this file, AGENTS.md and the auth.json link come from Looper.",
         f"# {home.title}'s own login: auth.json here links to the operator's login file, never a copy.",
         home.login.CONFIG_MARKER,
+        *([f"model_provider = {_toml_value(OAUTH_LLMREC_PROVIDER_ID)}"] if llmrec_url else []),
         *home.top_config,
         *_instruction_lines(),
         "",
@@ -677,6 +698,7 @@ def _login_config(shell_home: Path, *, launcher: Launcher = Launcher.NATIVE, hom
         "[features]",
         "plugins = false",
         "apps = false",
+        *(["responses_websockets = false", "responses_websockets_v2 = false"] if llmrec_url else []),
         *home.features,
         "",
         f"# The agent's shell commands get a {home.env} without the login, so a {home.runtime} command there cannot use it",
@@ -685,6 +707,16 @@ def _login_config(shell_home: Path, *, launcher: Launcher = Launcher.NATIVE, hom
         *(['exclude = ["TTADK_OPENAI_API_KEY"]'] if launcher is Launcher.TTADK else []),
         f"set = {_toml_value({home.env: str(shell_home)})}",
     ]
+    if llmrec_url:
+        lines += [
+            "",
+            f"[model_providers.{OAUTH_LLMREC_PROVIDER_ID}]",
+            'name = "OpenAI"',
+            f"base_url = {_toml_value(llmrec_url)}",
+            'wire_api = "responses"',
+            "requires_openai_auth = true",
+        ]
+    return lines
 
 
 def _instruction_lines() -> list[str]:

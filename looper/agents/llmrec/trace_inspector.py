@@ -20,7 +20,7 @@ from looper.db import llm_requests as db_llm_requests
 from looper.db import system_settings as db_settings
 from looper.db.connection import get_pool
 from ..ops import ErrorCode, PublicOpError
-from .capture import canonical, redact_secret_text, sanitize_payload
+from .capture import canonical, is_gemini_generate, redact_secret_text, sanitize_payload
 
 logger = logging.getLogger(__name__)
 
@@ -190,14 +190,49 @@ def _flatten_text(value: Any, *, max_chars: int = 8000) -> str:
     return str(value)[:max_chars]
 
 
+def _gemini_target(body: Any, path: str) -> dict[str, Any] | None:
+    if not isinstance(body, dict):
+        return None
+    if is_gemini_generate(path):
+        return body.get("request") if isinstance(body.get("request"), dict) else body
+    req = body.get("request")
+    if isinstance(req, dict) and any(k in req for k in ("systemInstruction", "contents")):
+        return req
+    if "systemInstruction" in body or "contents" in body:
+        return body
+    return None
+
+
 def _extract_system_blocks(body: Any, path: str) -> list[dict[str, Any]]:
     if not isinstance(body, dict):
         return []
+    gemini = _gemini_target(body, path)
+    if gemini is not None:
+        raw = gemini.get("systemInstruction")
+        if raw is None:
+            return []
+        if isinstance(raw, dict) and isinstance(raw.get("parts"), list):
+            items = raw["parts"]
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            items = [raw]
+        blocks: list[dict[str, Any]] = []
+        for item in items:
+            text = _flatten_text(item, max_chars=64_000)
+            kind = item.get("type", "text") if isinstance(item, dict) else "text"
+            blocks.append({
+                "kind": str(kind),
+                "text": text,
+                "char_count": len(text),
+                "content_hash": _hash_value(item),
+            })
+        return blocks
     key = "instructions" if urlsplit(path).path.endswith("/responses") else "system"
     raw = body.get(key)
     if raw is None:
         return []
-    blocks: list[dict[str, Any]] = []
+    blocks = []
     items = raw if isinstance(raw, list) else [raw]
     for item in items:
         text = _flatten_text(item, max_chars=64_000)
@@ -212,11 +247,27 @@ def _extract_system_blocks(body: Any, path: str) -> list[dict[str, Any]]:
 
 
 def _extract_tools_schema(body: Any) -> list[dict[str, Any]]:
-    if not isinstance(body, dict) or not isinstance(body.get("tools"), list):
+    if not isinstance(body, dict):
+        return []
+    raw_tools = body.get("tools")
+    if not isinstance(raw_tools, list) and isinstance(body.get("request"), dict):
+        raw_tools = body["request"].get("tools")
+    if not isinstance(raw_tools, list):
         return []
     out: list[dict[str, Any]] = []
-    for tool in body["tools"]:
+    for tool in raw_tools:
         if not isinstance(tool, dict):
+            continue
+        if isinstance(tool.get("functionDeclarations"), list):
+            for decl in tool["functionDeclarations"]:
+                if not isinstance(decl, dict):
+                    continue
+                out.append({
+                    "name": str(decl.get("name") or ""),
+                    "description": str(decl.get("description") or ""),
+                    "input_schema": decl.get("parameters") or decl.get("parametersJsonSchema") or {},
+                    "content_hash": _hash_value(decl),
+                })
             continue
         if isinstance(tool.get("function"), dict):
             fn = tool["function"]
@@ -239,15 +290,45 @@ def _extract_tools_schema(body: Any) -> list[dict[str, Any]]:
 def _extract_messages(body: Any, path: str) -> list[dict[str, Any]]:
     if not isinstance(body, dict):
         return []
+    gemini = _gemini_target(body, path)
+    if gemini is not None:
+        raw = gemini.get("contents")
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for idx, msg in enumerate(raw):
+            role = str(msg.get("role") or "user") if isinstance(msg, dict) else "user"
+            parts = msg.get("parts") if isinstance(msg, dict) else msg
+            blocks = parts if isinstance(parts, list) else ([{"type": "text", "text": str(parts)}] if parts is not None else [])
+            text = _flatten_text(parts, max_chars=32_000)
+            out.append({
+                "index": idx,
+                "role": role,
+                "blocks": blocks,
+                "char_count": len(text),
+                "content_hash": _hash_value(msg),
+            })
+        return out
     key = "input" if urlsplit(path).path.endswith("/responses") else "messages"
     raw = body.get(key)
     if raw is None:
         return []
     items = raw if isinstance(raw, list) else [{"role": "user", "content": raw}]
-    out: list[dict[str, Any]] = []
+    out = []
     for idx, msg in enumerate(items):
-        role = str(msg.get("role") or "unknown") if isinstance(msg, dict) else "user"
-        content = msg.get("content") if isinstance(msg, dict) else msg
+        if isinstance(msg, dict):
+            role = str(msg.get("role") or msg.get("type") or "unknown")
+            if "content" in msg:
+                content = msg.get("content")
+            elif "output" in msg:
+                content = msg.get("output")
+            elif "arguments" in msg:
+                content = msg.get("arguments")
+            else:
+                content = msg
+        else:
+            role = "user"
+            content = msg
         if isinstance(content, list):
             blocks = content
         elif content is None:
@@ -280,6 +361,53 @@ def _extract_thinking_and_response(response_body: Any) -> tuple[list[dict[str, A
                 t_text = str(block.get("thinking") or "")
                 thinking.append({"index": idx, "text": t_text, "char_count": len(t_text)})
             blocks.append(block)
+        return thinking, blocks
+    # Gemini / CCPA candidates[].content.parts[]
+    gemini_resp = response_body.get("response") if isinstance(response_body.get("response"), dict) else response_body
+    candidates = gemini_resp.get("candidates") if isinstance(gemini_resp, dict) else None
+    if isinstance(candidates, list):
+        for cand in candidates:
+            c_content = cand.get("content") if isinstance(cand, dict) else None
+            parts = c_content.get("parts") if isinstance(c_content, dict) else None
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("thought") is True and isinstance(part.get("text"), str):
+                    t_text = part["text"]
+                    thinking.append({"index": len(thinking), "text": t_text, "char_count": len(t_text)})
+                    blocks.append({"type": "thinking", "thinking": t_text})
+                elif isinstance(part.get("text"), str):
+                    blocks.append({"type": "text", "text": part["text"]})
+                elif isinstance(part.get("functionCall"), dict):
+                    blocks.append({"type": "tool_use", "tool_call": part["functionCall"]})
+                else:
+                    blocks.append(part)
+        return thinking, blocks
+    # OpenAI Responses API output[]
+    output = response_body.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "")
+            if itype == "reasoning":
+                summary = item.get("summary")
+                t_text = _flatten_text(summary, max_chars=32_000) if summary else ""
+                if t_text:
+                    thinking.append({"index": len(thinking), "text": t_text, "char_count": len(t_text)})
+                blocks.append(item)
+            elif itype == "message":
+                for part in item.get("content") or []:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        blocks.append({"type": "text", "text": part["text"]})
+                    elif isinstance(part, dict):
+                        blocks.append(part)
+            elif itype == "function_call":
+                blocks.append({"type": "tool_use", "tool_call": item})
+            else:
+                blocks.append(item)
         return thinking, blocks
     choices = response_body.get("choices")
     if isinstance(choices, list):

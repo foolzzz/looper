@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from .channel import RunChannel
 
 HOME_LAYOUT_ID = "agy-home-v1"
+DEFAULT_CLOUD_CODE_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com"
 # Not found through PATH: another tool's wrapper of the same name can sit first there and brings its own hooks.
 DEFAULT_EXECUTABLE = str(Path.home() / ".local" / "bin" / "agy")
 # What would make agy authenticate or bill another way than the operator's login, or move its home.
@@ -691,6 +692,7 @@ def parse_resident_command(
     session_id: str | None = None
     pool_relpath: str | None = None
     pool_slot: str | None = None
+    cloud_code_endpoint: str | None = None
 
     args = command[2:]
     i = 0
@@ -705,7 +707,7 @@ def parse_resident_command(
             platform_tools_only = True
             i += 1
         elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume",
-                      "--pool-relpath", "--pool-slot") and i + 1 < len(args):
+                      "--pool-relpath", "--pool-slot", "--cloud_code_endpoint") and i + 1 < len(args):
             value = args[i + 1]
             if flag == "--prompt-file":
                 prompt_file = Path(value)
@@ -726,6 +728,8 @@ def parse_resident_command(
                 pool_relpath = value
             elif flag == "--pool-slot":
                 pool_slot = value
+            elif flag == "--cloud_code_endpoint":
+                cloud_code_endpoint = value
             i += 2
         else:
             raise AcpUnavailable(f"unsupported Agy resident flag: {flag}")
@@ -771,6 +775,7 @@ def parse_resident_command(
         str(home),
         "--log-file",
         str(home / "cli.log"),
+        *(["--cloud_code_endpoint", cloud_code_endpoint] if cloud_code_endpoint else []),
         *(NO_TOOLS_FLAGS if platform_tools_only else ()),
         *ARGV_TAIL,
     ]
@@ -977,17 +982,28 @@ class AgyRuntime(RuntimeAdapter):
             raise RuntimeUnsupported(f"Agy runs with its own login only; provider {provider.name!r} is not it")
         return ProviderBinding(unset=CREDENTIAL_VARS)
 
+    def llmrec_upstream(self, launch: Launch) -> str | None:
+        if (launch.profile.provider.auth is AuthKind.OAUTH
+                and launch.profile.runtime.launcher is not Launcher.TTADK):
+            return DEFAULT_CLOUD_CODE_ENDPOINT
+        return None
+
     def launch_args(self, launch: Launch) -> list[str]:
+        from ..llmrec import LlmrecRoute
+
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         if launch.no_tools:
-            return ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
+            return ["acp", *endpoint_args, *NO_TOOLS_FLAGS, *ARGV_TAIL]
         if launch.platform_tools_only:
             from ..agent_settings import AgentType
 
             if launch.role is not AgentType.MANAGER:
                 raise RuntimeUnsupported("Agy restricts only a Manager session to platform tools")
-            return ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
-        return ["acp", *ARGV_TAIL]
+            return ["acp", *endpoint_args, *NO_TOOLS_FLAGS, *ARGV_TAIL]
+        return ["acp", *endpoint_args, *ARGV_TAIL]
 
     def environment(self, launch: Launch) -> dict[str, str]:
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
@@ -1025,10 +1041,16 @@ class AgyRuntime(RuntimeAdapter):
         refusal = workspace_hooks_refusal([cwd, *directories])
         if refusal is not None:
             raise refusal
+        from ..llmrec import LlmrecRoute
+
         pool_acct = getattr(launch, "pool_account", None)
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         return [
             executable,
             "acp",
+            *endpoint_args,
             *ARGV_TAIL,
             "--prompt-file",
             str(prompt_file),
@@ -1126,8 +1148,13 @@ class AgyRuntime(RuntimeAdapter):
             encoding="utf-8",
         )
         os.chmod(meta, 0o600)
+        from ..llmrec import LlmrecRoute
+
+        llmrec = getattr(launch, "llmrec", None)
+        endpoint_args = (["--cloud_code_endpoint", llmrec.url]
+                         if isinstance(llmrec, LlmrecRoute) else [])
         return [executable, "acp", "--gemini-dir", str(fork_gemini), "--log-file", str(fork_gemini / "cli.log"),
-                *ARGV_TAIL]
+                *endpoint_args, *ARGV_TAIL]
 
     def run_channel(self, process: asyncio.subprocess.Process, *, launch: Launch, cwd: str | Path,
                     session_dir: Path | None = None, prompt_file: Path | None = None, max_turns: int = 0) -> RunChannel:
