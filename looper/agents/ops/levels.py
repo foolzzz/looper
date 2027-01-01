@@ -148,6 +148,8 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     # The knowledge vault: reading, or writing and committing the operator's notes (never pushed); a write to an
     # obs-srv service that is not on this machine leaves it. A read sends only its query and stays inside.
     "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": _vault_write,
+    # Secret-redacted read-only LLM trace self-debug tools stay inside Looper.
+    "looper_trace_search": INSIDE, "looper_trace_get_request": INSIDE, "looper_trace_diff_turns": INSIDE,
 }
 
 

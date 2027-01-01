@@ -199,6 +199,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "worktree_diff.comment_create",
     "worktree_diff.comment_update",
     "worktree_diff.comments_inject",
+    "remote_worktree.port_forward_start",
+    "remote_worktree.port_forward_stop",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

@@ -816,5 +816,16 @@
  "worktree_diff.comment_create": "inside",
  "worktree_diff.comment_list": "inside",
  "worktree_diff.comment_update": "inside",
- "worktree_diff.comments_inject": "inside"
+ "worktree_diff.comments_inject": "inside",
+ "dashboard.task_board": "inside",
+ "dashboard.task_workspace": "inside",
+ "llm_traces.search": "inside",
+ "llm_traces.waterfall": "inside",
+ "llm_traces.request_detail": "inside",
+ "llm_traces.diff_turns": "inside",
+ "remote_worktree.diff_files": "machine",
+ "remote_worktree.file_patch": "machine",
+ "remote_worktree.port_forward_start": "machine",
+ "remote_worktree.port_forward_stop": "machine",
+ "remote_worktree.port_forward_list": "machine"
 }

@@ -66,7 +66,28 @@ def sse_resume_enabled() -> bool:
     return worktree_diff.sse_resume_enabled_sync()
 
 
-def v1_state_key() -> tuple[bool, bool, bool, bool, bool, bool]:
+def trace_inspector_enabled() -> bool:
+    """Return True when ``workbench.trace_inspector.enabled`` is on (default True)."""
+    from ..llmrec import trace_inspector
+
+    return trace_inspector.trace_inspector_enabled_sync()
+
+
+def trace_mcp_tools_enabled() -> bool:
+    """Return True when ``workbench.trace_mcp_tools.enabled`` is on (default False)."""
+    from ..llmrec import trace_inspector
+
+    return trace_inspector.trace_mcp_tools_enabled_sync()
+
+
+def remote_worktree_preview_enabled() -> bool:
+    """Return True when ``remote_execution.worktree_preview.enabled`` is on (default False)."""
+    from .. import remote_worktree
+
+    return remote_worktree.remote_worktree_preview_enabled_sync()
+
+
+def v1_state_key() -> tuple[bool, bool, bool, bool, bool, bool, bool, bool, bool]:
     """Cache key for switch-gated v1 operations and OpenAPI document generation."""
     return (
         browser_v1_enabled(),
@@ -75,6 +96,9 @@ def v1_state_key() -> tuple[bool, bool, bool, bool, bool, bool]:
         browser_annotations_v1_enabled(),
         worktree_diff_v1_enabled(),
         sse_resume_enabled(),
+        trace_inspector_enabled(),
+        trace_mcp_tools_enabled(),
+        remote_worktree_preview_enabled(),
     )
 
 

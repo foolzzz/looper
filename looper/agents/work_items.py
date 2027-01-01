@@ -166,6 +166,15 @@ async def emit_work_item_sse(
                 "needs_you_count": needs_you_count,
             },
         )
+        from .v1_domains.dashboard import classify_board_column, publish_task_board_updated
+
+        publish_task_board_updated(
+            broadcaster,
+            task_id=None,
+            next_column=classify_board_column(work_item_status=str(item.get("status") or "")),
+            needs_you_count=needs_you_count,
+            active_worker_count=0,
+        )
         if item["status"] == "needs_you":
             broadcaster.publish_topic(
                 "work_item.needs_you",

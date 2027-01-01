@@ -8,6 +8,7 @@ from copy import copy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+import zlib
 
 import asyncpg
 
@@ -84,12 +85,119 @@ async def _lock_request_routes(conn, rows) -> list[int]:
     return [row["id"] for row in rows]
 
 
+def _extract_blob_hashes(skeleton: Any) -> list[str]:
+    hashes: list[str] = []
+    pending = [skeleton]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if set(value) == {"$llmrec_blob"} and isinstance(value["$llmrec_blob"], str):
+                hashes.append(value["$llmrec_blob"])
+            else:
+                pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return hashes
+
+
+async def _decrement_blob_refs(conn, deleted_bodies: list[Any]) -> None:
+    counts: dict[str, int] = {}
+    for body in deleted_bodies:
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                continue
+        for h in _extract_blob_hashes(body):
+            counts[h] = counts.get(h, 0) + 1
+    if not counts:
+        return
+    hashes = list(counts.keys())
+    deltas = [counts[h] for h in hashes]
+    await conn.execute("""
+        UPDATE llmrec_blobs AS blob
+        SET ref_count = GREATEST(blob.ref_count - d.delta, 0),
+            last_seen_at = CASE WHEN blob.ref_count - d.delta <= 0 THEN now() ELSE blob.last_seen_at END
+        FROM unnest($1::text[], $2::int[]) AS d(content_hash, delta)
+        WHERE blob.content_hash = d.content_hash
+    """, hashes, deltas)
+
+
+async def gc_unreferenced_blobs(conn, *, grace_minutes: int = 10, batch: int = 500) -> int:
+    """Safely delete unreferenced llmrec_blobs past the grace window using FOR UPDATE SKIP LOCKED."""
+    rows = await conn.fetch("""
+        DELETE FROM llmrec_blobs
+        WHERE content_hash IN (
+            SELECT content_hash FROM llmrec_blobs
+            WHERE ref_count = 0
+              AND last_seen_at < now() - make_interval(mins => $1)
+            ORDER BY last_seen_at ASC
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING content_hash
+    """, max(0, int(grace_minutes)), max(1, min(int(batch), 2000)))
+    return len(rows)
+
+
+async def blob_dedup_stats(conn, *, task_id: str | None = None) -> dict[str, Any]:
+    """Return cross-route blob deduplication and compression statistics."""
+    if task_id is not None:
+        rows = await conn.fetch(
+            "SELECT request_body FROM llm_requests WHERE task_id = $1 AND request_body IS NOT NULL",
+            task_id,
+        )
+        ref_counts: dict[str, int] = {}
+        for row in rows:
+            body = row["request_body"]
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except ValueError:
+                    continue
+            for h in _extract_blob_hashes(body):
+                ref_counts[h] = ref_counts.get(h, 0) + 1
+        if not ref_counts:
+            return {"logical_bytes": 0, "compressed_bytes": 0, "saving_ratio": 0.0, "blob_count": 0}
+        blobs = await conn.fetch(
+            "SELECT content_hash, raw_bytes, compressed_bytes FROM llmrec_blobs WHERE content_hash = ANY($1::text[])",
+            list(ref_counts.keys()),
+        )
+        logical = sum(int(b["raw_bytes"]) * ref_counts.get(b["content_hash"], 1) for b in blobs)
+        compressed = sum(int(b["compressed_bytes"]) for b in blobs)
+        ratio = round(1.0 - (compressed / logical), 4) if logical > 0 else 0.0
+        return {
+            "logical_bytes": logical,
+            "compressed_bytes": compressed,
+            "saving_ratio": max(0.0, ratio),
+            "blob_count": len(blobs),
+        }
+    row = await conn.fetchrow("""
+        SELECT COALESCE(SUM(raw_bytes::bigint * GREATEST(ref_count, 1)), 0) AS logical_bytes,
+               COALESCE(SUM(compressed_bytes::bigint), 0) AS compressed_bytes,
+               COUNT(*)::int AS blob_count
+        FROM llmrec_blobs
+    """)
+    logical = int(row["logical_bytes"] or 0) if row else 0
+    compressed = int(row["compressed_bytes"] or 0) if row else 0
+    ratio = round(1.0 - (compressed / logical), 4) if logical > 0 else 0.0
+    return {
+        "logical_bytes": logical,
+        "compressed_bytes": compressed,
+        "saving_ratio": max(0.0, ratio),
+        "blob_count": int(row["blob_count"] or 0) if row else 0,
+    }
+
+
 async def prune_older(conn, before: datetime, batch: int = 2000) -> int:
     candidates = await conn.fetch("SELECT id, route_id FROM llm_requests WHERE started_at < $1 ORDER BY id LIMIT $2",
                                   before, batch)
     ids = await _lock_request_routes(conn, candidates)
-    rows = await conn.fetch("DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id", ids)
+    rows = await conn.fetch(
+        "DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id, request_body", ids
+    )
     await _prune_unused_parts(conn, sorted({row["route_id"] for row in rows}))
+    await _decrement_blob_refs(conn, [row["request_body"] for row in rows if row["request_body"] is not None])
     return len(rows)
 
 
@@ -122,8 +230,11 @@ async def prune_oldest(conn, batch: int = 2000, *, byte_budget: int | None = Non
         WHERE $2::bigint IS NULL OR cumulative_bytes - evicted_bytes < $2 ORDER BY id
         """, min(batch, 2000), byte_budget)
     ids = await _lock_request_routes(conn, candidates)
-    rows = await conn.fetch("DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id", ids)
+    rows = await conn.fetch(
+        "DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id, request_body", ids
+    )
     await _prune_unused_parts(conn, sorted({row["route_id"] for row in rows}))
+    await _decrement_blob_refs(conn, [row["request_body"] for row in rows if row["request_body"] is not None])
     return len(rows)
 
 
@@ -151,6 +262,8 @@ async def purge(conn, *, task_id: str | None = None, agent_id: str | None = None
         requests = await count_requests(conn)
         routes = await conn.fetchval("SELECT count(*) FROM llm_request_routes")
         await conn.execute("TRUNCATE llm_request_parts, llm_requests, llm_request_routes")
+        if await conn.fetchval("SELECT to_regclass('llmrec_blobs') IS NOT NULL"):
+            await conn.execute("TRUNCATE llmrec_blobs")
         return {"requests": requests, "routes": routes}
     if agent_id is not None:
         candidates = await conn.fetch("""SELECT request.id, request.route_id FROM llm_requests request
@@ -158,9 +271,12 @@ async def purge(conn, *, task_id: str | None = None, agent_id: str | None = None
     else:
         candidates = await conn.fetch("SELECT id, route_id FROM llm_requests WHERE task_id = $1", task_id)
     ids = await _lock_request_routes(conn, candidates)
-    rows = await conn.fetch("DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id", ids)
+    rows = await conn.fetch(
+        "DELETE FROM llm_requests WHERE id = ANY($1::bigint[]) RETURNING route_id, request_body", ids
+    )
     affected = sorted({row["route_id"] for row in rows})
     await _prune_unused_parts(conn, affected)
+    await _decrement_blob_refs(conn, [row["request_body"] for row in rows if row["request_body"] is not None])
     result = await conn.execute("""DELETE FROM llm_request_routes route WHERE id = ANY($1::text[])
         AND NOT EXISTS (SELECT 1 FROM llm_requests WHERE route_id = route.id)""", affected)
     requests, routes = len(rows), int(result.split()[-1])
@@ -203,7 +319,8 @@ def _time(value: datetime | str) -> datetime:
 
 def _row(row: asyncpg.Record) -> dict[str, Any]:
     result = dict(row)
-    result.pop("stored_bytes", None)
+    for internal in ("stored_bytes", "search_tsv", "system_blob_hash", "tool_names", "has_error", "cache_miss"):
+        result.pop(internal, None)
     for name, value in result.items():
         if isinstance(value, datetime):
             result[name] = value.isoformat()
@@ -212,16 +329,180 @@ def _row(row: asyncpg.Record) -> dict[str, Any]:
     return result
 
 
+def _extract_text_chunks(value: Any, *, max_chars: int = 4096) -> str:
+    """Extract human-readable text snippets from structured message/system payloads."""
+    chunks: list[str] = []
+    total = 0
+
+    def walk(node: Any) -> None:
+        nonlocal total
+        if total >= max_chars:
+            return
+        if isinstance(node, str):
+            take = node[: max_chars - total]
+            if take:
+                chunks.append(take)
+                total += len(take)
+        elif isinstance(node, list):
+            for item in node:
+                if total >= max_chars:
+                    break
+                walk(item)
+        elif isinstance(node, dict):
+            for key in ("text", "content", "thinking", "name", "message", "error"):
+                if key in node and total < max_chars:
+                    walk(node[key])
+
+    walk(value)
+    return " ".join(chunks)
+
+
+def _extract_tool_names(capture: Capture, resolved_parts: dict[str, Any]) -> list[str]:
+    names: set[str] = set()
+    skeleton = getattr(capture, "skeleton", None)
+    if isinstance(skeleton, dict):
+        tools_ref = skeleton.get("tools")
+        tools_val = tools_ref
+        if isinstance(tools_ref, dict):
+            if set(tools_ref) == {"$llmrec_blob"}:
+                tools_val = resolved_parts.get(tools_ref["$llmrec_blob"])
+            elif set(tools_ref) == {"$llmrec_part"}:
+                tools_val = resolved_parts.get(tools_ref["$llmrec_part"])
+        if isinstance(tools_val, list):
+            for tool in tools_val:
+                if isinstance(tool, dict):
+                    name = tool.get("name")
+                    if not name and isinstance(tool.get("function"), dict):
+                        name = tool["function"].get("name")
+                    if isinstance(name, str) and name.strip():
+                        names.add(name.strip()[:128])
+    response = getattr(capture, "response_body", None)
+    if isinstance(response, dict):
+        content = response.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = block.get("name")
+                    if isinstance(name, str) and name.strip():
+                        names.add(name.strip()[:128])
+        choices = response.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                msg = choice.get("message") if isinstance(choice, dict) else None
+                tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        name = fn.get("name") if isinstance(fn, dict) else None
+                        if isinstance(name, str) and name.strip():
+                            names.add(name.strip()[:128])
+    return sorted(names)
+
+
+def _compute_index_fields(capture: Capture) -> tuple[str | None, list[str], bool, bool, str]:
+    """Derive Migration 2970 index fields strictly from sanitized content."""
+    from looper.agents.llmrec.capture import redact_secret_text, sanitize_payload
+
+    blobs: dict[str, tuple[str, Any]] = getattr(capture, "blobs", None) or {}
+    parts: dict[str, Any] = getattr(capture, "parts", None) or {}
+    resolved: dict[str, Any] = {}
+    for sha, (_kind, val) in blobs.items():
+        resolved[sha] = val
+    for sha, val in parts.items():
+        if sha not in resolved:
+            sanitized_val, _ = sanitize_payload(val)
+            resolved[sha] = sanitized_val
+
+    system_blob_hash = getattr(capture, "system_blob_hash", None)
+    tool_names = _extract_tool_names(capture, resolved)
+    status = getattr(capture, "status", None)
+    outcome = getattr(capture, "outcome", "completed")
+    error_text = getattr(capture, "error", None)
+    has_error = bool(
+        outcome != "completed"
+        or (isinstance(error_text, str) and error_text.strip())
+        or (isinstance(status, int) and status >= 400)
+    )
+
+    cache_read = getattr(capture, "cache_read_tokens", None)
+    cache_write = getattr(capture, "cache_write_tokens", None)
+    input_tokens = getattr(capture, "input_tokens", None)
+    cache_miss = bool(
+        (cache_read is not None and cache_read == 0 and (cache_write or 0) > 0)
+        or (cache_read == 0 and (input_tokens or 0) > 0 and (cache_write or 0) > 0)
+    )
+
+    summary_parts: list[str] = []
+    model = getattr(capture, "model", None)
+    if isinstance(model, str) and model:
+        summary_parts.append(model)
+    if isinstance(error_text, str) and error_text:
+        clean_err, _ = redact_secret_text(error_text[:1024])
+        summary_parts.append(clean_err)
+    if tool_names:
+        summary_parts.append(" ".join(tool_names))
+
+    skeleton = getattr(capture, "skeleton", None)
+    if isinstance(skeleton, dict):
+        for sys_key in ("system", "instructions"):
+            if sys_key in skeleton:
+                ref = skeleton[sys_key]
+                val = ref
+                if isinstance(ref, dict):
+                    val = resolved.get(ref.get("$llmrec_blob") or ref.get("$llmrec_part") or "", ref)
+                sys_text = _extract_text_chunks(val, max_chars=4096)
+                if sys_text:
+                    clean_sys, _ = redact_secret_text(sys_text)
+                    summary_parts.append(clean_sys)
+        for msg_key in ("messages", "input"):
+            msgs = skeleton.get(msg_key)
+            if isinstance(msgs, list) and msgs:
+                sample = [msgs[0]] if len(msgs) == 1 else [msgs[0], msgs[-1]]
+                for item in sample:
+                    val = item
+                    if isinstance(item, dict):
+                        if set(item) == {"$llmrec_blob"}:
+                            val = resolved.get(item["$llmrec_blob"], item)
+                        elif set(item) == {"$llmrec_part"}:
+                            val = resolved.get(item["$llmrec_part"], item)
+                    msg_text = _extract_text_chunks(val, max_chars=2048)
+                    if msg_text:
+                        clean_msg, _ = redact_secret_text(msg_text)
+                        summary_parts.append(clean_msg)
+
+    response_body = getattr(capture, "response_body", None)
+    if response_body is not None:
+        resp_text = _extract_text_chunks(response_body, max_chars=2048)
+        if resp_text:
+            clean_resp, _ = redact_secret_text(resp_text)
+            summary_parts.append(clean_resp)
+
+    search_text = " ".join(part for part in summary_parts if part)[:12000]
+    return system_blob_hash, tool_names, has_error, cache_miss, search_text
+
+
 async def write_batch(captures: list[Capture], *, pool: asyncpg.Pool) -> None:
     """Commit a batch with rejected bodies isolated; sequence retries are harmless."""
     if not captures:
         return
+    base_len = len(_COLUMNS)
     values = [f"${i}::jsonb" if name in _JSON_COLUMNS else f"${i}"
               for i, name in enumerate(_COLUMNS, 1)]
     record_position = _COLUMNS.index("record_id") + 1
     values[record_position - 1] = f"(SELECT id FROM llm_records WHERE id = ${record_position})"
-    statement = (f"INSERT INTO llm_requests ({', '.join(_COLUMNS)}) VALUES ({', '.join(values)}) "
-                 "ON CONFLICT (proxy_instance, proxy_seq) DO NOTHING")
+    extra_cols = ("system_blob_hash", "tool_names", "has_error", "cache_miss", "search_tsv")
+    extra_vals = [
+        f"${base_len + 1}",
+        f"${base_len + 2}::text[]",
+        f"${base_len + 3}",
+        f"${base_len + 4}",
+        f"to_tsvector('simple', ${base_len + 5})",
+    ]
+    statement = (
+        f"INSERT INTO llm_requests ({', '.join((*_COLUMNS, *extra_cols))}) "
+        f"VALUES ({', '.join((*values, *extra_vals))}) "
+        "ON CONFLICT (proxy_instance, proxy_seq) DO NOTHING RETURNING id"
+    )
     async with pool.acquire() as conn, conn.transaction():
         async def write(capture):
             route = capture.route
@@ -268,7 +549,32 @@ async def write_batch(captures: list[Capture], *, pool: asyncpg.Pool) -> None:
                 elif name == "started_at":
                     value = _time(value)
                 args.append(value)
-            await conn.execute(statement, *args)
+            system_blob_hash, tool_names, has_error, cache_miss, search_text = _compute_index_fields(capture)
+            args.extend([system_blob_hash, tool_names, has_error, cache_miss, search_text])
+            inserted_id = await conn.fetchval(statement, *args)
+            blobs = getattr(capture, "blobs", None) or {}
+            if inserted_id is not None and blobs:
+                blob_rows = []
+                for content_hash, (kind, sanitized_body) in blobs.items():
+                    raw_json = _json(sanitized_body, capture) or "null"
+                    raw_bytes_data = raw_json.encode("utf-8")
+                    compressed = zlib.compress(raw_bytes_data, level=6)
+                    blob_rows.append((
+                        content_hash,
+                        kind if kind in ("system", "tools", "message", "block") else "block",
+                        "zlib",
+                        compressed,
+                        len(raw_bytes_data),
+                        len(compressed),
+                    ))
+                await conn.executemany("""
+                    INSERT INTO llmrec_blobs
+                        (content_hash, kind, codec, body_compressed, raw_bytes, compressed_bytes, sanitized, ref_count)
+                    VALUES ($1, $2, $3, $4, $5, $6, TRUE, 1)
+                    ON CONFLICT (content_hash) DO UPDATE
+                        SET ref_count = llmrec_blobs.ref_count + 1,
+                            last_seen_at = now()
+                """, blob_rows)
 
         for capture in captures:
             capture.body_sanitized = getattr(capture, "body_sanitized", False)
@@ -281,6 +587,8 @@ async def write_batch(captures: list[Capture], *, pool: asyncpg.Pool) -> None:
                 capture.error = type(error).__name__
                 fallback = copy(capture)
                 fallback.skeleton, fallback.parts = None, {}
+                fallback.blobs = {}
+                fallback.system_blob_hash = None
                 fallback.response_body = fallback.response_raw = fallback.usage = None
                 try:
                     async with conn.transaction():
@@ -347,14 +655,25 @@ def _new_from_index(skeleton: Any, previous: Any, path: str) -> int | None:
         if not isinstance(body, dict) or not isinstance(body.get(key), list):
             return None
         messages = body[key]
-        if not all(isinstance(part, dict) and set(part) == {"$llmrec_part"} for part in messages):
-            return None
-        return [part["$llmrec_part"] for part in messages]
+        out = []
+        for part in messages:
+            if isinstance(part, dict) and set(part) == {"$llmrec_part"}:
+                out.append(part["$llmrec_part"])
+            elif isinstance(part, dict) and set(part) == {"$llmrec_blob"}:
+                out.append(part["$llmrec_blob"])
+            else:
+                return None
+        return out
     current, before = hashes(skeleton), hashes(previous)
     if current is None or before is None:
         return None
     return next((index for index, sha in enumerate(current)
                  if index >= len(before) or sha != before[index]), None)
+
+
+def _decode_blob(codec: str, body_compressed: bytes) -> Any:
+    raw = zlib.decompress(body_compressed) if codec == "zlib" else bytes(body_compressed)
+    return json.loads(raw.decode("utf-8"))
 
 
 async def _restore(rows, conn) -> list[dict[str, Any]]:
@@ -364,6 +683,7 @@ async def _restore(rows, conn) -> list[dict[str, Any]]:
         return []
     items = [_row(row) for row in rows]
     references = set()
+    blob_hashes = set()
     for item in items:
         pending = [item["request_body"]]
         while pending:
@@ -371,6 +691,8 @@ async def _restore(rows, conn) -> list[dict[str, Any]]:
             if isinstance(value, dict):
                 if set(value) == {"$llmrec_part"}:
                     references.add((item["route_id"], value["$llmrec_part"]))
+                elif set(value) == {"$llmrec_blob"}:
+                    blob_hashes.add(value["$llmrec_blob"])
                 else:
                     pending.extend(value.values())
             elif isinstance(value, list):
@@ -383,12 +705,22 @@ async def _restore(rows, conn) -> list[dict[str, Any]]:
     for part in parts:
         by_route.setdefault(part["route_id"], {})[part["sha256"]] = (json.loads(part["body"])
             if isinstance(part["body"], str) else part["body"])
+    blobs_map: dict[str, Any] = {}
+    if blob_hashes:
+        blob_rows = await conn.fetch(
+            "SELECT content_hash, codec, body_compressed FROM llmrec_blobs WHERE content_hash = ANY($1::text[])",
+            list(blob_hashes),
+        )
+        for brow in blob_rows:
+            blobs_map[brow["content_hash"]] = _decode_blob(brow["codec"], brow["body_compressed"])
     result = []
     for item in items:
         skeleton = item["request_body"]
         item["new_from_index"] = _new_from_index(skeleton, item.pop("previous_body"), item["path"])
         try:
-            item["request_body"] = join_request(skeleton, by_route.get(item["route_id"], {}), item["path"])
+            item["request_body"] = join_request(
+                skeleton, by_route.get(item["route_id"], {}), item["path"], blobs=blobs_map
+            )
         except KeyError:
             raise MissingRequestPart(item["id"]) from None
         result.append(item)
