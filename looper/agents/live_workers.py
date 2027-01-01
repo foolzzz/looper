@@ -2195,8 +2195,9 @@ class LiveWorkerPool:
             except BaseException:
                 from .llmrec import LlmrecRoute
 
-                if isinstance(launch.llmrec, LlmrecRoute):
-                    llmrec_control.end_route(launch.llmrec.id)
+                llmrec_route = getattr(launch, "llmrec", None)
+                if isinstance(llmrec_route, LlmrecRoute):
+                    llmrec_control.end_route(llmrec_route.id)
                 await credential_broker.release_broker_route(launch, reason="session_start_failed")
                 raise
             setattr(session, "_looper_launch_settings", settings)
@@ -3705,8 +3706,9 @@ class LiveWorkerPool:
             if llm_record_id is not None and handle.launch is not None:
                 from .llmrec import LlmrecRoute, control as llmrec_control
 
-                if isinstance(handle.launch.llmrec, LlmrecRoute):
-                    llmrec_control.bind(handle.launch.llmrec.id, llm_record_id)
+                llmrec_route = getattr(handle.launch, "llmrec", None)
+                if isinstance(llmrec_route, LlmrecRoute):
+                    llmrec_control.bind(llmrec_route.id, llm_record_id)
 
             trace_seq = 0
             trace_buf: list[tuple[int, dict[str, Any]]] = []
@@ -4770,8 +4772,9 @@ class LiveWorkerPool:
                 from . import credential_broker
                 from .llmrec import LlmrecRoute, control as llmrec_control
 
-                if isinstance(handle.launch.llmrec, LlmrecRoute):
-                    llmrec_control.end_route(handle.launch.llmrec.id)
+                llmrec_route = getattr(handle.launch, "llmrec", None)
+                if isinstance(llmrec_route, LlmrecRoute):
+                    llmrec_control.end_route(llmrec_route.id)
                 await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
             if self._room_ops is not None:
                 self._room_ops.revoke_run(handle.run_id)
