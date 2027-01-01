@@ -55,7 +55,17 @@ _REQUIRED_SIGNED_V219_CASES = frozenset(
     }
 )
 
-_REQUIRED_SIGNED_CASES = _REQUIRED_SIGNED_N4_CASES | _REQUIRED_SIGNED_V219_CASES
+# Cases added in v2.20.0 Track D for the heavy interactive workbench that must carry a verified SHA256 digest.
+_REQUIRED_SIGNED_V220_CASES = frozenset(
+    {
+        "worktree-diff-path-traversal-reject",
+        "worktree-diff-atomic-batch-inject",
+        "sse-last-event-id-replay-and-resync",
+        "live-worker-mid-turn-steer-streaming",
+    }
+)
+
+_REQUIRED_SIGNED_CASES = _REQUIRED_SIGNED_N4_CASES | _REQUIRED_SIGNED_V219_CASES | _REQUIRED_SIGNED_V220_CASES
 
 
 def _validate_case_against_schema(payload: dict[str, Any], schema: dict[str, Any]) -> list[str]:

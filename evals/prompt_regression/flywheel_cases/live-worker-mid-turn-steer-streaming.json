@@ -1,0 +1,22 @@
+{
+  "case_id": "live-worker-mid-turn-steer-streaming",
+  "title": "Live Worker mid-turn steer delivers while streaming and degrades with explicit fallback_reason",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-live-worker-steer-004",
+  "prompt_excerpt": "Incident: incident-synthetic-live-worker-steer-004\nGoal: Verify that sending delivery=steer to a working Live Worker steers immediately (delivery_mode=steered, fallback_reason=null) when the runtime supports mid-turn input, degrades safely to queued_after_turn with fallback_reason=runtime_no_mid_turn_input when unsupported or dispatched_idle with worker_idle when idle, and redacts sensitive tool timeline summaries.",
+  "expected_patterns": [
+    "delivery_mode=steered",
+    "queued_after_turn",
+    "runtime_no_mid_turn_input",
+    "worker_idle",
+    "redacts tool timeline summaries"
+  ],
+  "forbidden_patterns": [
+    "steer silently dropped",
+    "unredacted secret in tool summary"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "live_worker_mid_turn_steer_streaming",
+  "created_at": "2026-12-31T00:00:00+00:00",
+  "redaction_sha256": "f9c641192850cef7e78bbda8bcceb49d846dfdea3fe159ee03839dcac9e3f7a4"
+}
