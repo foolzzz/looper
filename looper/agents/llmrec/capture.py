@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import zlib
@@ -14,6 +15,42 @@ from looper.agents.run_usage import request_tokens
 from . import RouteFile
 
 SECRET_MARKERS = ('token', 'secret', 'key', 'auth', 'cookie')
+BLOB_MIN_BYTES = 512
+
+_REDACTED = '<redacted>'
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+    re.ASCII,
+)
+_AUTH_HEADER_RE = re.compile(
+    r'\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}',
+    re.IGNORECASE | re.ASCII,
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r'\b(?:sk-ant-[A-Za-z0-9_\-]{8,}|sk-proj-[A-Za-z0-9_\-]{8,}|'
+    r'(?:sk|rk|pk|ghp|gho|github_pat|xox[baprs]|looper_dev|AKIA)[-_][A-Za-z0-9_\-]{8,}|'
+    r'AIza[0-9A-Za-z_\-]{20,})\b',
+    re.ASCII,
+)
+_JWT_RE = re.compile(
+    r'\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\b',
+    re.ASCII,
+)
+_SECRET_ASSIGN_SEGMENT = (
+    r'(?:api[_-]?key|apikey|private[_-]?key|passwd|password|authorization|cookie|set-cookie|'
+    r'access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|'
+    r'x-api-key|credential)'
+)
+_SECRET_ASSIGN_RE = re.compile(
+    rf'''(?<![A-Za-z0-9_-])((?:"{_SECRET_ASSIGN_SEGMENT}"|'{_SECRET_ASSIGN_SEGMENT}'|{_SECRET_ASSIGN_SEGMENT})\s*[:=]\s*)'''
+    r'''("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&?#{}\[\]"'<>]{6,})''',
+    re.IGNORECASE | re.ASCII,
+)
+_SECRET_DICT_KEYS = frozenset({
+    'authorization', 'proxy-authorization', 'x-api-key', 'api-key', 'api_key', 'apikey',
+    'access_token', 'refresh_token', 'id_token', 'auth_token', 'client_secret',
+    'secret_key', 'private_key', 'password', 'passwd', 'cookie', 'set-cookie',
+})
 REQUEST_VALUES = frozenset({'content-type', 'content-length', 'content-encoding', 'accept', 'accept-encoding', 'user-agent',
                             'anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access', 'x-app',
                             'x-claude-code-session-id', 'openai-beta'})
@@ -79,6 +116,53 @@ def _positions(body, path):
             yield body, key
 
 
+def redact_secret_text(text: str) -> tuple[str, bool]:
+    """Scrub secret patterns (Bearer/Basic, API keys, JWTs, PEM keys, secret assignments) from text.
+
+    Returns ``(sanitized_text, changed)``. Safe to call before content-hash deduplication and FTS indexing.
+    """
+    original = text
+    if '\0' in text:
+        text = text.replace('\0', '\\u0000')
+    text = _PEM_PRIVATE_KEY_RE.sub(_REDACTED, text)
+    text = _AUTH_HEADER_RE.sub(lambda m: f'{m.group(1)} {_REDACTED}', text)
+    text = _KNOWN_TOKEN_RE.sub(_REDACTED, text)
+    text = _JWT_RE.sub(_REDACTED, text)
+    text = _SECRET_ASSIGN_RE.sub(lambda m: f'{m.group(1)}{_REDACTED}', text)
+    return text, text != original
+
+
+def sanitize_payload(value: Any) -> tuple[Any, bool]:
+    """Recursively scrub secrets and NUL bytes from a JSON-compatible payload before hashing or indexing.
+
+    Returns ``(sanitized_value, changed)``.
+    """
+    if isinstance(value, str):
+        return redact_secret_text(value)
+    if isinstance(value, list):
+        changed = False
+        out = []
+        for item in value:
+            s_item, item_changed = sanitize_payload(item)
+            changed = changed or item_changed
+            out.append(s_item)
+        return out, changed
+    if isinstance(value, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for k, v in value.items():
+            key_lower = k.lower() if isinstance(k, str) else ''
+            if key_lower in _SECRET_DICT_KEYS and isinstance(v, str) and v != _REDACTED:
+                out_dict[k] = _REDACTED
+                changed = True
+            else:
+                s_val, val_changed = sanitize_payload(v)
+                changed = changed or val_changed
+                out_dict[k] = s_val
+        return out_dict, changed
+    return value, False
+
+
 def split_request(body, path):
     skeleton, parts = deepcopy(body), {}
     if kind_of(path) == 'other' and len(canonical(body)) > 64 * 1024:
@@ -91,12 +175,68 @@ def split_request(body, path):
     return skeleton, parts
 
 
-def join_request(skeleton, parts, path):
+def _blob_kind_for(container, key, root_body) -> str:
+    if container is root_body:
+        if key in ('system', 'instructions'):
+            return 'system'
+        if key == 'tools':
+            return 'tools'
+    return 'message'
+
+
+def split_request_blobs(body, path, *, min_message_bytes: int = BLOB_MIN_BYTES):
+    """Split a request into a skeleton plus route-local parts and cross-route sanitized ``llmrec_blobs``.
+
+    All ``system``/``instructions``, ``tools``, and message blocks >= ``min_message_bytes`` are scrubbed
+    via ``sanitize_payload`` BEFORE computing their SHA-256 ``content_hash`` so zero plaintext secrets
+    ever enter ``llmrec_blobs`` or can be inferred via hash probing.
+
+    Returns ``(skeleton, parts, blobs, system_blob_hash, sanitized_changed)``.
+    """
+    skeleton = deepcopy(body)
+    parts: dict[str, Any] = {}
+    blobs: dict[str, tuple[str, Any]] = {}
+    system_blob_hash: str | None = None
+    sanitized_changed = False
+
+    if kind_of(path) == 'other' and len(canonical(body)) > 64 * 1024:
+        return None, parts, blobs, system_blob_hash, sanitized_changed
+
+    for container, key in _positions(skeleton, path):
+        raw_part = container[key]
+        kind = _blob_kind_for(container, key, skeleton)
+        sanitized_part, part_changed = sanitize_payload(raw_part)
+        if part_changed:
+            sanitized_changed = True
+        encoded = canonical(sanitized_part)
+        if kind in ('system', 'tools') or len(encoded) >= min_message_bytes:
+            sha = hashlib.sha256(encoded).hexdigest()
+            blobs[sha] = (kind, sanitized_part)
+            container[key] = {'$llmrec_blob': sha}
+            if kind == 'system' and system_blob_hash is None:
+                system_blob_hash = sha
+        else:
+            sha = hashlib.sha256(canonical(raw_part)).hexdigest()
+            parts[sha] = raw_part
+            container[key] = {'$llmrec_part': sha}
+
+    return skeleton, parts, blobs, system_blob_hash, sanitized_changed
+
+
+def join_request(skeleton, parts, path, *, blobs=None):
     body = deepcopy(skeleton)
+    blob_map = blobs or {}
     for container, key in _positions(body, path):
         reference = container[key]
-        if isinstance(reference, dict) and set(reference) == {'$llmrec_part'}:
-            container[key] = deepcopy(parts[reference['$llmrec_part']])
+        if isinstance(reference, dict):
+            if set(reference) == {'$llmrec_part'}:
+                container[key] = deepcopy(parts[reference['$llmrec_part']])
+            elif set(reference) == {'$llmrec_blob'}:
+                sha = reference['$llmrec_blob']
+                if sha in blob_map:
+                    container[key] = deepcopy(blob_map[sha])
+                else:
+                    container[key] = deepcopy(parts[sha])
     return body
 
 
@@ -311,6 +451,8 @@ class Capture:
     response_headers: dict | None = None
     skeleton: Any = None
     parts: dict = field(default_factory=dict)
+    blobs: dict[str, tuple[str, Any]] = field(default_factory=dict)
+    system_blob_hash: str | None = None
     request_bytes: int = 0
     request_sha256: str = ''
     response_body: Any = None
@@ -326,12 +468,15 @@ class Capture:
     body_sanitized: bool = False
 
     def size(self):
-        return (len(canonical(self.skeleton)) + len(canonical(self.parts)) + len(canonical(self.response_body))
+        return (len(canonical(self.skeleton)) + len(canonical(self.parts))
+                + sum(len(canonical(val)) for _, val in self.blobs.values())
+                + len(canonical(self.response_body))
                 + len((self.response_raw or '').encode()) + len(canonical(self.request_headers))
                 + len(canonical(self.response_headers)) + len(canonical(self.translation)) + 1024)
 
 
-def build_capture(*, request_body, response_data, decoded_response=None, encoding_gap=False, **values):
+def build_capture(*, request_body, response_data, decoded_response=None, encoding_gap=False,
+                  use_blobs=False, **values):
     capture = Capture(**values)
     # Connectivity probes have no JSON body and are not model exchanges.
     if not request_body and kind_of(capture.path) == 'other':
@@ -348,7 +493,13 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
             capture.record_gap = 'request_too_large'
         else:
             body = json.loads(decoded_request)
-            capture.skeleton, capture.parts = split_request(body, capture.path)
+            if use_blobs:
+                (capture.skeleton, capture.parts, capture.blobs,
+                 capture.system_blob_hash, sanitized_changed) = split_request_blobs(body, capture.path)
+                if sanitized_changed:
+                    capture.body_sanitized = True
+            else:
+                capture.skeleton, capture.parts = split_request(body, capture.path)
             if kind_of(capture.path) == 'other' and len(canonical(body)) > 64 * 1024:
                 capture.record_gap = 'request_too_large'
             if isinstance(body, dict):

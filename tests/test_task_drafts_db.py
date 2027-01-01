@@ -549,7 +549,13 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Worktree Live Diff & Inline Comments (v2.20.0 Track A, default-off); operator-only, no Manager tool.
         "worktree_diff.files", "worktree_diff.file_patch",
         "worktree_diff.comment_create", "worktree_diff.comment_list",
-        "worktree_diff.comment_update", "worktree_diff.comments_inject"}
+        "worktree_diff.comment_update", "worktree_diff.comments_inject",
+        # Unified Linear-style Task Board, Magpie Trace Inspector, and Remote Devbox Diff/Port-Forward (v2.20.1 Track A).
+        "dashboard.task_board", "dashboard.task_workspace",
+        "llm_traces.search", "llm_traces.waterfall", "llm_traces.request_detail", "llm_traces.diff_turns",
+        "remote_worktree.diff_files", "remote_worktree.file_patch",
+        "remote_worktree.port_forward_start", "remote_worktree.port_forward_stop",
+        "remote_worktree.port_forward_list"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

@@ -2663,7 +2663,7 @@ def _worktree_diff_arguments(parser: argparse.ArgumentParser) -> None:
     p_inject.add_argument("--delivery", choices=("steer", "queue"), default="steer")
 
 
-def _worktree_diff(ctx: Context, args: argparse.Namespace) -> int:
+def _worktree_diff(args: argparse.Namespace, ctx: Context) -> int:
     cmd = args.wt_cmd
     if cmd == "files":
         body: dict[str, Any] = {

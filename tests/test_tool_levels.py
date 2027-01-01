@@ -65,6 +65,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_agent_spawn": INSIDE, "looper_agent_wait": INSIDE, "looper_agent_cancel": INSIDE,
     "looper_vault_search": INSIDE, "looper_vault_read": INSIDE, "looper_vault_write": "args",
     "looper_bot_memory_read": INSIDE, "looper_bot_memory_write": MACHINE,
+    "looper_trace_search": INSIDE, "looper_trace_get_request": INSIDE, "looper_trace_diff_turns": INSIDE,
 }
 
 
@@ -356,6 +357,11 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "onboarding.apply_soul_draft": MACHINE,  # writes confirmed SOUL.md into Bot operational memory and local mirror
     "worktree_diff.files": MACHINE,  # reads local worktree git status/diff via read-only git_safe
     "worktree_diff.file_patch": MACHINE,  # reads local worktree file patch via read-only git_safe
+    "remote_worktree.diff_files": MACHINE,  # runs read-only git diff over SSH on an allowlisted execution host
+    "remote_worktree.file_patch": MACHINE,  # reads bounded file patch over SSH on an allowlisted execution host
+    "remote_worktree.port_forward_start": MACHINE,  # spawns loopback-only SSH local port forward process
+    "remote_worktree.port_forward_stop": MACHINE,  # stops loopback-only SSH local port forward process
+    "remote_worktree.port_forward_list": MACHINE,  # inspects local machine SSH port forward processes
 }
 
 
