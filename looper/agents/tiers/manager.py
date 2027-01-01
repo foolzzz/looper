@@ -4808,29 +4808,34 @@ class ManagerAgent:
                         can_steer=mid_turn_input.can_steer(self),
                     )
                 try:
-                    from .. import session_prompts as _session_prompts
+                    try:
+                        from .. import session_prompts as _session_prompts
 
-                    _coord_tid = _coordinator_task_id(context_envelope, prepared.session)
-                    _raw_skey = str(getattr(prepared.session, "key", None) or "main")
-                    _snap_key = _raw_skey if _coord_tid else _session_prompts.canonical_bot_session_key(self.agent_id, _raw_skey)
-                    _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
-                        launch.runtime.type,
-                        system_prompt_mode=launch.system_prompt_mode,
-                        native_system_prompt_sent=getattr(self._claude, "_native_system_prompt_sent", None),
-                    )
-                    await _session_prompts.record_session_prompt_snapshot(
-                        session_key=_snap_key,
-                        session_kind="coordinator" if _coord_tid else "bot",
-                        task_id=_coord_tid,
-                        bot_id=self.agent_id,
-                        agent_id=self.agent_id,
-                        runtime_type=launch.runtime.type,
-                        model=getattr(launch, "model", None),
-                        delivery_mode=_d_mode,
-                        system_prompt=prepared.system_prompt.text,
-                        system_prompt_sections=prepared.system_prompt.sections,
-                        first_user_prompt=turn_text,
-                    )
+                        _coord_tid = _coordinator_task_id(context_envelope, prepared.session)
+                        _raw_skey = str(getattr(prepared.session, "key", None) or "main")
+                        _snap_key = _raw_skey if _coord_tid else _session_prompts.canonical_bot_session_key(self.agent_id, _raw_skey)
+                        _rt_obj = getattr(launch, "runtime", None)
+                        _rt_type = getattr(_rt_obj, "type", None) if _rt_obj is not None else None
+                        _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                            _rt_type,
+                            system_prompt_mode=getattr(launch, "system_prompt_mode", None),
+                            native_system_prompt_sent=getattr(self._claude, "_native_system_prompt_sent", None),
+                        )
+                        await _session_prompts.record_session_prompt_snapshot(
+                            session_key=_snap_key,
+                            session_kind="coordinator" if _coord_tid else "bot",
+                            task_id=_coord_tid,
+                            bot_id=self.agent_id,
+                            agent_id=self.agent_id,
+                            runtime_type=_rt_type,
+                            model=getattr(launch, "model", None),
+                            delivery_mode=_d_mode,
+                            system_prompt=getattr(prepared.system_prompt, "text", None),
+                            system_prompt_sections=getattr(prepared.system_prompt, "sections", None),
+                            first_user_prompt=turn_text,
+                        )
+                    except Exception:
+                        logger.debug("could not record session prompt snapshot for manager %s", self.agent_id, exc_info=True)
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
                                                        stop=lambda: recorder.cap_stop, cancel=token.cancel)
                 finally:
