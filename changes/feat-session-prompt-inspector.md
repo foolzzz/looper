@@ -1,1 +1,3 @@
-- Added universal per-session `System Prompt` and `First User Prompt` snapshot persistence (Migration `2980`) with `llmrec_blobs` content-hash deduplication, secret scrubbing, honest runtime `delivery_mode` attribution, operator API (`POST /api/v1/sessions/prompt_inspect`), CLI (`loopercli sessions prompt-inspect`), and Web `SessionPromptInspector` across Bot chats, Task Coordinators, and Live Workers.
+### Added
+
+- **Universal per-session prompt snapshot & inspector** (#2732): added Migration `2980` (`session_prompt_snapshots`) reusing `llmrec_blobs` for content-hash deduplication and secret scrubbing, source-side capture of `effective_system_prompt` (chunked by source), Turn-1 `first_user_prompt`, and honest runtime `delivery_mode` across Bot chats, Task Coordinators, and Live Workers, exposed via `POST /api/v1/sessions/prompt_inspect`, `loopercli sessions prompt-inspect`, and the Web `SessionPromptInspector`.
