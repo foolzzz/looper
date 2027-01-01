@@ -43,6 +43,7 @@ export const REALTIME_TOPICS = [
   "bot_mail.updated",
   "bot_room.message",
   "worktree_diff.updated",
+  "dashboard.task_board.updated",
 ] as const;
 
 export type RealtimeTopic = (typeof REALTIME_TOPICS)[number];

@@ -1516,6 +1516,8 @@ export async function createTask(
     workspace_mode?: WorkspaceMode;
     /** Where a worktree task's branch starts: a branch, tag or commit; omit for what the directory has checked out. */
     base?: string;
+    /** Optional remote execution host name (--on <host>); omit for Local Mac. */
+    execution_host?: string;
   } & TaskProjectChoice,
 ): Promise<{ task_id: string; status: string; created_at: string; project_id: string; workspace: WorkspaceCheck }> {
   const data = await callV1<{ task_id: string; status: string; created_at: string; project_id: string; workspace: WorkspaceCheck }>(

@@ -27,6 +27,10 @@ const DashboardPage = lazy(() => import("@/pages/dashboard").then((m) => ({ defa
 const WorkItemsPage = lazy(() => import("@/pages/work-items").then((m) => ({ default: m.WorkItemsPage })));
 const AutomationsPage = lazy(() => import("@/pages/automations").then((m) => ({ default: m.AutomationsPage })));
 const TasksPage = lazy(() => import("@/pages/tasks").then((m) => ({ default: m.TasksPage })));
+const TaskWorkspaceDetailPage = lazy(() =>
+  import("@/pages/task-workspace-detail").then((m) => ({ default: m.TaskWorkspaceDetailPage })),
+);
+import { parseTaskWorkspaceRoute } from "@/pages/task-workspace-detail";
 const GatesPage = lazy(() => import("@/pages/gates").then((m) => ({ default: m.GatesPage })));
 const SchedulesPage = lazy(() => import("@/pages/schedules").then((m) => ({ default: m.SchedulesPage })));
 const MessageStreamPage = lazy(() => import("@/pages/message-stream").then((m) => ({ default: m.MessageStreamPage })));
@@ -146,6 +150,11 @@ function retiredHash(shown: string): string {
   }
   if (shown === "todo" || shown.startsWith("todo/") || shown.startsWith("todo?")) {
     return "work/manager";
+  }
+  if (shown === "board" || shown.startsWith("board?")) {
+    const q = shown.indexOf("?");
+    const rest = q >= 0 ? `&${shown.slice(q + 1)}` : "";
+    return `tasks?view=board${rest}`;
   }
   if (shown === "incidents" || shown.startsWith("incidents/") || shown.startsWith("incidents?")) {
     return `work/view/${shown}`;
@@ -460,6 +469,13 @@ function App() {
   useThemePreference();
   const { tx } = useWorkLocale();
   const [route, setRoute] = useState<Route>(readHash);
+  const lastTasksQueryRef = useRef<string>(route.page === "tasks" && !route.sub ? route.query : "");
+
+  useEffect(() => {
+    if (route.page === "tasks" && !route.sub) {
+      lastTasksQueryRef.current = route.query;
+    }
+  }, [route.page, route.sub, route.query]);
 
   useEffect(() => {
     const onHash = () => setRoute(readHash());
@@ -685,7 +701,21 @@ function App() {
               />
             </div>
           )}
-          {route.page === "tasks" && (
+          {route.page === "tasks" && route.sub && (() => {
+            const parsed = parseTaskWorkspaceRoute(route.sub, route.query);
+            return (
+              <div className="relative h-full overflow-hidden">
+                <TaskWorkspaceDetailPage
+                  taskId={parsed.taskId}
+                  initialPane={parsed.initialPane}
+                  initialInspector={parsed.initialInspector}
+                  initialRequestId={parsed.initialRequestId}
+                  onBack={() => navigateSub("tasks", "", lastTasksQueryRef.current)}
+                />
+              </div>
+            );
+          })()}
+          {route.page === "tasks" && !route.sub && (
             <div className="relative h-full overflow-y-auto overscroll-contain">
               <TasksPage
                 sub={route.sub}

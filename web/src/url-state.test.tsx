@@ -132,49 +132,25 @@ describe("the dashboard keeps its place in the URL", () => {
   });
 
   describe("a task's page", () => {
-    it.each(["Pipeline", "Room", "Agents", "Sessions", "Conversation"])("opens the %s tab from the hash", async (label) => {
-      await open(`#tasks/task-a?tab=${label.toLowerCase()}`);
-      expect(selectedTab()).toBe(label);
-    });
-
-    it("opens the Overview with no tab, and writes no default", async () => {
+    it("resolves legacy #tasks/:id and #tasks/:id?tab=... deep-links into the unified Task Workspace Detail page", async () => {
       await open("#tasks/task-a");
-      expect(selectedTab()).toBe("Overview");
-      await click("Room");
-      expect(hash()).toBe("#tasks/task-a?tab=room");
-      await click("Overview");
-      expect(hash()).toBe("#tasks/task-a");
+      expect(container.querySelector('[data-task-workspace-detail="task-a"]')).not.toBeNull();
+      expect(container.querySelector('[data-inspector-tab="workers"]')?.getAttribute("aria-selected")).toBe("true");
+
+      await goto("#tasks/task-a?tab=sessions");
+      expect(container.querySelector('[data-inspector-tab="trace"]')?.getAttribute("aria-selected")).toBe("true");
+
+      await goto("#tasks/task-a?tab=room");
+      expect(container.querySelector('[data-inspector-tab="collab"]')?.getAttribute("aria-selected")).toBe("true");
+
+      await goto("#tasks/task-a?tab=nonsense");
+      expect(container.querySelector('[data-inspector-tab="workers"]')?.getAttribute("aria-selected")).toBe("true");
     });
 
-    it("falls back to the Overview for an unknown tab", async () => {
-      await open("#tasks/task-a?tab=nonsense");
-      expect(selectedTab()).toBe("Overview");
-    });
-
-    it("moves between tabs with Back and Forward", async () => {
-      await open("#tasks/task-a");
-      await click("Pipeline");
-      await click("Agents");
-      expect(selectedTab()).toBe("Agents");
-      await goto("#tasks/task-a?tab=pipeline");
-      expect(selectedTab()).toBe("Pipeline");
-      await goto("#tasks/task-a");
-      expect(selectedTab()).toBe("Overview");
-    });
-
-    it("still opens the gate a link names, on the Overview", async () => {
-      vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
-      await open("#tasks/task-a?gate=choice");
-      expect(selectedTab()).toBe("Overview");
-      await click("Pipeline");
-      expect(hash()).toBe("#tasks/task-a?tab=pipeline");
-      expect(selectedTab()).toBe("Pipeline");
-    });
-
-    it("keeps the Overview when a gate link names a tab too", async () => {
-      vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
-      await open("#tasks/task-a?gate=choice&tab=pipeline");
-      expect(selectedTab()).toBe("Overview");
+    it("focuses the requested workbench pane and inspector tab from query params", async () => {
+      await open("#tasks/task-a?pane=diff&inspector=trace");
+      expect(container.querySelector('[data-task-workspace-detail="task-a"]')).not.toBeNull();
+      expect(container.querySelector('[data-inspector-tab="trace"]')?.getAttribute("aria-selected")).toBe("true");
     });
   });
 
@@ -298,7 +274,10 @@ describe("the dashboard keeps its place in the URL", () => {
     it("returns from a task to the list it was opened from, status included", async () => {
       await open("#tasks?status=failed");
       await goto("#tasks/task-a");
-      await click("Back to tasks");
+      const backBtn = container.querySelector<HTMLButtonElement>('[data-back-to-dashboard=""]');
+      expect(backBtn).toBeTruthy();
+      await act(async () => backBtn!.click());
+      await settle();
       expect(hash()).toBe("#tasks?status=failed");
     });
   });
@@ -311,35 +290,6 @@ describe("the dashboard keeps its place in the URL", () => {
       expect(hash()).toBe("#work/manager");
       await goto("#todo");
       expect(hash()).toBe("#work/manager");
-    });
-  });
-
-  describe("the room's filters", () => {
-    const pressed = (label: string) => button(label)?.getAttribute("aria-pressed");
-    const roleSelect = () => container.querySelector<HTMLSelectElement>('select[aria-label="From or to a role"]');
-
-    it("keeps the kind and role filters when selecting Room again", async () => {
-      await open("#tasks/task-a?tab=room&filter=unanswered&role=planner");
-      await click("Room");
-      expect(hash()).toBe("#tasks/task-a?tab=room&filter=unanswered&role=planner");
-      expect(pressed("Unanswered")).toBe("true");
-      expect(roleSelect()?.value).toBe("planner");
-    });
-
-    it("opens the kind and role filters from the hash", async () => {
-      await open("#tasks/task-a?tab=room&filter=unanswered&role=planner");
-      expect(pressed("Unanswered")).toBe("true");
-      expect(roleSelect()?.value).toBe("planner");
-    });
-
-    it("writes the chosen kind and keeps the role, and writes no default", async () => {
-      await open("#tasks/task-a?tab=room&role=planner");
-      await click("Interface");
-      expect(hash()).toBe("#tasks/task-a?tab=room&filter=interface&role=planner");
-      await click("All");
-      expect(hash()).toBe("#tasks/task-a?tab=room&role=planner");
-      await goto("#tasks/task-a?tab=room&filter=bogus");
-      expect(pressed("All")).toBe("true");
     });
   });
 

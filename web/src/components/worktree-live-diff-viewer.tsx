@@ -20,6 +20,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { listPageAnnotations } from "@/lib/api-browser-annotations";
 import {
+  fetchRemoteWorktreeDiffFiles,
+  fetchRemoteWorktreeFilePatch,
+  isRemoteWorktreeUnavailableError,
+} from "@/lib/api-remote-worktree";
+import {
   createWorktreeDiffComment,
   fetchWorktreeDiffFilePatch,
   fetchWorktreeDiffFiles,
@@ -109,6 +114,8 @@ export interface WorktreeLiveDiffViewerProps {
   dispatchId?: string | null;
   initialPath?: string | null;
   baseRef?: string;
+  remoteHostId?: string | null;
+  remoteWorktreePath?: string | null;
   hub?: RealtimeHub;
   onSummaryChange?: (summary: WorktreeLiveDiffSummary) => void;
   onFeatureDisabled?: () => void;
@@ -130,6 +137,8 @@ export function WorktreeLiveDiffViewer({
   dispatchId,
   initialPath,
   baseRef,
+  remoteHostId = null,
+  remoteWorktreePath = null,
   hub = realtimeHub,
   onSummaryChange,
   onFeatureDisabled,
@@ -170,10 +179,20 @@ export function WorktreeLiveDiffViewer({
     async (signal?: AbortSignal) => {
       setError("");
       try {
-        const [filesRes, commentsRes] = await Promise.all([
-          fetchWorktreeDiffFiles({ worktree_key: worktreeKey, base_ref: baseRef }, signal),
-          listWorktreeDiffComments({ worktree_key: worktreeKey }, signal),
-        ]);
+        const filesPromise = remoteHostId
+          ? fetchRemoteWorktreeDiffFiles(
+              {
+                host_id: remoteHostId,
+                worktree_path: remoteWorktreePath || worktreeKey,
+                base_ref: baseRef,
+              },
+              signal,
+            )
+          : fetchWorktreeDiffFiles({ worktree_key: worktreeKey, base_ref: baseRef }, signal);
+        const commentsPromise = remoteHostId
+          ? Promise.resolve({ comments: [] as WorktreeDiffComment[], open_count: 0 })
+          : listWorktreeDiffComments({ worktree_key: worktreeKey }, signal);
+        const [filesRes, commentsRes] = await Promise.all([filesPromise, commentsPromise]);
         if (signal?.aborted) return;
         setDisabled(false);
         setFilesData(filesRes);
@@ -194,7 +213,7 @@ export function WorktreeLiveDiffViewer({
       } catch (err) {
         if (signal?.aborted) return;
         setLoadingFiles(false);
-        if (isWorktreeDiffDisabledError(err)) {
+        if (isWorktreeDiffDisabledError(err) || (remoteHostId && isRemoteWorktreeUnavailableError(err))) {
           setDisabled(true);
           onFeatureDisabledRef.current?.();
           return;
@@ -202,7 +221,7 @@ export function WorktreeLiveDiffViewer({
         setError(errorText(err));
       }
     },
-    [worktreeKey, baseRef],
+    [worktreeKey, baseRef, remoteHostId, remoteWorktreePath],
   );
 
   // Initial + manual refresh load
@@ -257,16 +276,29 @@ export function WorktreeLiveDiffViewer({
     const ctrl = new AbortController();
     setLoadingPatch(true);
     setPatchError("");
-    fetchWorktreeDiffFilePatch(
-      {
-        worktree_key: worktreeKey,
-        file_path: selectedPath,
-        base_ref: baseRef,
-        mode: viewMode,
-        context_lines: 3,
-      },
-      ctrl.signal,
-    )
+    const patchPromise = remoteHostId
+      ? fetchRemoteWorktreeFilePatch(
+          {
+            host_id: remoteHostId,
+            worktree_path: remoteWorktreePath || worktreeKey,
+            file_path: selectedPath,
+            base_ref: baseRef,
+            mode: viewMode,
+            context_lines: 3,
+          },
+          ctrl.signal,
+        )
+      : fetchWorktreeDiffFilePatch(
+          {
+            worktree_key: worktreeKey,
+            file_path: selectedPath,
+            base_ref: baseRef,
+            mode: viewMode,
+            context_lines: 3,
+          },
+          ctrl.signal,
+        );
+    patchPromise
       .then((res) => {
         if (ctrl.signal.aborted) return;
         setPatchData(res);
@@ -275,7 +307,7 @@ export function WorktreeLiveDiffViewer({
       .catch((err) => {
         if (ctrl.signal.aborted) return;
         setLoadingPatch(false);
-        if (isWorktreeDiffDisabledError(err)) {
+        if (isWorktreeDiffDisabledError(err) || (remoteHostId && isRemoteWorktreeUnavailableError(err))) {
           setDisabled(true);
           onFeatureDisabledRef.current?.();
           return;
@@ -283,7 +315,7 @@ export function WorktreeLiveDiffViewer({
         setPatchError(errorText(err));
       });
     return () => ctrl.abort();
-  }, [worktreeKey, selectedPath, baseRef, viewMode, disabled, revision]);
+  }, [worktreeKey, selectedPath, baseRef, viewMode, disabled, revision, remoteHostId, remoteWorktreePath]);
 
   const files: WorktreeDiffFileEntry[] = filesData?.files ?? [];
   const filteredFiles = useMemo(() => {
