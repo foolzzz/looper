@@ -483,9 +483,11 @@ def test_v2201_db_dedup_zero_secret_fts_and_dashboard_perf() -> None:
             for k in range(10)
         ]
 
+        buckets = ("alpha", "beta", "gamma", "delta")
         captures = []
         seq = 1
         for worker in range(20):
+            bucket = buckets[worker % 4]
             for turn in range(5):
                 now = base_time + timedelta(seconds=seq)
                 req_body = {
@@ -495,7 +497,7 @@ def test_v2201_db_dedup_zero_secret_fts_and_dashboard_perf() -> None:
                     "messages": [
                         {
                             "role": "user",
-                            "content": f"worker_{worker} turn_{turn} needle_fts_perf_{worker % 4} "
+                            "content": f"worker_{worker} turn_{turn} ftsbucket{bucket} "
                             + ("detail " * 80)
                             + f" api_key={SYNTHETIC_SECRETS[2]}",
                         }
@@ -566,7 +568,7 @@ def test_v2201_db_dedup_zero_secret_fts_and_dashboard_perf() -> None:
         # 3. FTS search latency check (< 200ms generous CI bound; local P99 < 50ms)
         t_fts = time.perf_counter()
         fts_res = await trace_inspector.search_traces(
-            query="needle_fts_perf_2", task_id="task-perf-sec", limit=30, pool=pool
+            query="ftsbucketgamma", task_id="task-perf-sec", limit=30, pool=pool
         )
         fts_ms = (time.perf_counter() - t_fts) * 1000.0
         assert len(fts_res["items"]) == 25
