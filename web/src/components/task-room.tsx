@@ -316,9 +316,11 @@ export function RoomMessageItem({ message, known, onShow }: {
           ? tx("已恢复", "Resumed")
           : message.delivery_state === "queued"
             ? tx("已排队", "Queued")
-            : message.delivery_state === "ignored"
-              ? tx("未送达", "Ignored")
-              : null;
+            : message.delivery_state === "suppressed"
+              ? tx("静默入箱", "Suppressed")
+              : message.delivery_state === "ignored"
+                ? tx("未送达", "Ignored")
+                : null;
   const resolvedLabel =
     message.resolved_by === "peer"
       ? tx("同伴闭环", "Resolved by peer")

@@ -1288,7 +1288,7 @@ class RoomService:
     ) -> str | None:
         """Deliver an inline room message to a Live Worker seat if ``live_worker_pool`` owns it.
 
-        Returns the resulting ``delivery_state`` (``steered``/``woken``/``resumed``/``queued``/``ignored``)
+        Returns the resulting ``delivery_state`` (``steered``/``woken``/``resumed``/``queued``/``suppressed``/``ignored``)
         or ``None`` when ``member`` is not managed by ``live_worker_pool``.
         """
         pool = self.live_worker_pool
@@ -1342,7 +1342,7 @@ class RoomService:
                         await self._remind(task_id, member)
                 if live_states:
                     best = next(
-                        (s for s in ("steered", "woken", "resumed", "queued", "ignored") if s in live_states),
+                        (s for s in ("steered", "woken", "resumed", "queued", "suppressed", "ignored") if s in live_states),
                         live_states[0],
                     )
                     with contextlib.suppress(Exception):
@@ -1414,7 +1414,7 @@ class RoomService:
             delivery.append(entry)
         if recorded_states:
             best = next(
-                (s for s in ("steered", "woken", "resumed", "queued", "ignored") if s in recorded_states),
+                (s for s in ("steered", "woken", "resumed", "queued", "suppressed", "ignored") if s in recorded_states),
                 recorded_states[0],
             )
             with contextlib.suppress(Exception):

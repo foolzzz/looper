@@ -45,7 +45,7 @@ _MESSAGE = _object({
     "files": _array(_STR), "commits": _array(_STR), "reason": _enum(room.Reason),
     "via": {"type": "string", "enum": ["planner_reply", "looper", "consult", "operator_direct"]},
     "thread_id": _INT, "round_no": _INT,
-    "delivery_state": {"type": "string", "enum": ["pending", "steered", "woken", "resumed", "queued", "circuit_broken", "ignored"]},
+    "delivery_state": {"type": "string", "enum": ["pending", "steered", "woken", "resumed", "queued", "circuit_broken", "suppressed", "ignored"]},
     "resolved_by": {"type": ["string", "null"], "enum": ["peer", "coordinator", "operator", "timed_out", None]},
     "at": _STR, "cc_planner": _BOOL, "answered": _BOOL},
     ["id", "from", "to", "kind", "body", "cc_planner", "answered"])

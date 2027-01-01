@@ -57,6 +57,7 @@ export interface TaskCollaborationMetrics {
   circuit_break_count?: number;
   ignored_mention_count?: number;
   ignored_mention_rate?: number | null;
+  suppressed_mention_count?: number;
   human_interventions?: number;
   // Dimension 3: Outcome Quality
   first_pass_rate?: number | null;
@@ -94,6 +95,7 @@ export interface CollaborationModeGroup {
   circuit_break_count?: number;
   ignored_mention_count?: number;
   ignored_mention_rate?: number | null;
+  suppressed_mention_count?: number;
   first_pass_rate?: number | null;
   review_rejection_count?: number;
   review_rejections?: number;
@@ -181,6 +183,7 @@ function normalizeModeGroup(raw: unknown): CollaborationModeGroup {
     circuit_break_count: asInt(obj.circuit_break_count),
     ignored_mention_count: asInt(obj.ignored_mention_count),
     ignored_mention_rate: asNum(obj.ignored_mention_rate),
+    suppressed_mention_count: asInt(obj.suppressed_mention_count),
     first_pass_rate: asNum(obj.first_pass_rate),
     review_rejection_count: reviewRejections,
     review_rejections: reviewRejections,
@@ -269,6 +272,7 @@ export async function fetchTaskCollaborationMetrics(
       circuit_break_count: circuitBreaks,
       ignored_mention_count: asInt(autonomy.ignored_mention_count ?? raw.ignored_mention_count),
       ignored_mention_rate: ignoredMentionRate,
+      suppressed_mention_count: asInt(autonomy.suppressed_mention_count ?? raw.suppressed_mention_count),
       human_interventions: asInt(autonomy.human_interventions ?? raw.human_interventions),
       first_pass_rate: asNum(quality.first_pass_rate ?? raw.first_pass_rate),
       review_rejection_count: reviewRejections,

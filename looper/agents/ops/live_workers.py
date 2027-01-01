@@ -159,6 +159,10 @@ _WORKER_SPEC_SCHEMA: dict[str, Any] = {
         "title": {"type": "string", "maxLength": 160},
         "spec": {"type": "string", "minLength": 1, "maxLength": 16000},
         "profile_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "allow_smart_routing": {
+            "type": "boolean",
+            "description": "Opt-in flag allowing Smart Tiered Routing to override an explicit profile_id for this seat (defaults to false).",
+        },
         "worktree_mode": {"type": "string", "enum": ["shared", "worktree"]},
         "work_dir": {"type": "string", "minLength": 1, "maxLength": 512},
         "owned_paths": {

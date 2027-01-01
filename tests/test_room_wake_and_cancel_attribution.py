@@ -167,7 +167,7 @@ def test_deliver_room_message_respects_wake_idle_and_ended_tasks(tmp_path: Path,
         assert res == "steered"
         assert len(s_steer.steers) == 1
 
-        # 2. Working + can_steer=False with wake_idle=False -> ignored (NOT queued)
+        # 2. Working + can_steer=False with wake_idle=False -> suppressed (NOT queued or ignored)
         s_nosteer = _StubSession(can_steer=False)
         h_nosteer = _LiveHandle(
             dispatch_id="lw-nosteer",
@@ -186,17 +186,22 @@ def test_deliver_room_message_respects_wake_idle_and_ended_tasks(tmp_path: Path,
         pool._by_seat[("task-1", "seat_nosteer")] = "lw-nosteer"
 
         res2 = await pool.deliver_room_message("task-1", "seat_nosteer", msg, wake_idle=False)
-        assert res2 == "ignored"
+        assert res2 == "suppressed"
         assert len(h_nosteer.pending_prompts) == 0
 
-        # 3. Idle handle with wake_idle=False -> ignored (does NOT launch turn)
+        # 3. Idle handle with wake_idle=False -> suppressed (does NOT launch turn)
         h_nosteer.state = "idle"
         res3 = await pool.deliver_room_message("task-1", "seat_nosteer", msg, wake_idle=False)
-        assert res3 == "ignored"
+        assert res3 == "suppressed"
         assert h_nosteer.state == "idle"
         assert h_nosteer.turn_task is None
 
-        # 4. Ended task -> ignored even when wake_idle=True
+        # 4. Cold/released seat (no handle) with wake_idle=False -> suppressed
+        pool._by_seat[("task-1", "seat_cold")] = "lw-cold"
+        res_cold = await pool.deliver_room_message("task-1", "seat_cold", msg, wake_idle=False)
+        assert res_cold == "suppressed"
+
+        # 5. Ended task -> ignored even when wake_idle=True (genuine delivery failure)
         pool._mark_task_ended("task-1")
         res4 = await pool.deliver_room_message("task-1", "seat_nosteer", msg, wake_idle=True)
         assert res4 == "ignored"

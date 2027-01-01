@@ -43,10 +43,33 @@ DEFAULT_LOCK_DEEP_PHASES: tuple[str, ...] = (
     "security_or_migration",
 )
 
-FAST_MAX_CHARS = 180
+FAST_MAX_CHARS = 500
 DEEP_MIN_SPEC_CHARS = 800
 DEEP_MIN_FILE_COUNT = 4
 MODERATE_MIN_FILE_COUNT = 2
+
+_INJECTED_CONTEXT_TAGS: tuple[str, ...] = (
+    "matched_playbooks",
+    "system-reminder",
+    "system_context",
+    "resume_brief",
+    "project_knowledge",
+    "memory_lessons",
+    "memory_context",
+    "operational_memory",
+    "playbook_directory",
+    "bound_project_docs",
+    "context_receipts",
+)
+_INJECTED_TAGS_ALT = "|".join(re.escape(tag) for tag in _INJECTED_CONTEXT_TAGS)
+_INJECTED_PAIRED_RE = re.compile(
+    rf"<(?P<tag>{_INJECTED_TAGS_ALT})(?:\s[^>]*)?>.*?</(?P=tag)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_INJECTED_UNCLOSED_RE = re.compile(
+    rf"<(?:{_INJECTED_TAGS_ALT})(?:\s[^>]*)?>.*$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _PHASE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -77,7 +100,7 @@ _FAST_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"get\s+status|version|help)\b",
         re.IGNORECASE,
     ),
-    re.compile(r"(?:状态|列表|汇总|总结|查一下|查看|健康检查)"),
+    re.compile(r"(?:状态|列表|汇总|总结|查一下|查看|查询|巡检|统计|概况|进展|健康检查)"),
 )
 
 _MUTATION_INTENT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -338,6 +361,7 @@ class SmartRoutingConfig:
 
     enabled: bool = False
     rollout_percent: int = 0
+    allow_upgrade: bool = False
     fast_profile_id: str | None = None
     standard_profile_id: str | None = None
     deep_profile_id: str | None = None
@@ -353,6 +377,7 @@ class SmartRoutingConfig:
         return {
             "enabled": self.enabled,
             "rollout_percent": self.rollout_percent,
+            "allow_upgrade": self.allow_upgrade,
             "fast_profile_id": self.fast_profile_id,
             "standard_profile_id": self.standard_profile_id,
             "deep_profile_id": self.deep_profile_id,
@@ -378,6 +403,9 @@ class SmartRoutingConfig:
         enabled_raw = raw.get("enabled", False)
         if not isinstance(enabled_raw, bool):
             raise SmartRoutingError("enabled must be a boolean")
+        allow_upgrade_raw = raw.get("allow_upgrade", False)
+        if not isinstance(allow_upgrade_raw, bool):
+            raise SmartRoutingError("allow_upgrade must be a boolean")
         rollout_raw = raw.get("rollout_percent", 0)
         rollout_percent = _normalize_int_range(rollout_raw, "rollout_percent", minimum=0, maximum=100)
         project_opt_in = _normalize_project_opt_in(raw.get("project_opt_in"))
@@ -394,6 +422,7 @@ class SmartRoutingConfig:
         return cls(
             enabled=enabled_raw,
             rollout_percent=rollout_percent,
+            allow_upgrade=allow_upgrade_raw,
             fast_profile_id=_normalize_optional_profile_id(raw.get("fast_profile_id"), "fast_profile_id"),
             standard_profile_id=_normalize_optional_profile_id(raw.get("standard_profile_id"), "standard_profile_id"),
             deep_profile_id=_normalize_optional_profile_id(raw.get("deep_profile_id"), "deep_profile_id"),
@@ -417,6 +446,59 @@ class ComplexityDecision:
             "score": self.score,
             "reasons": list(self.reasons),
         }
+
+
+def strip_injected_routing_context(text: str) -> str:
+    """Strip system-injected XML context blocks (e.g. ``<matched_playbooks>``) before complexity classification."""
+    if not text:
+        return ""
+    stripped = _INJECTED_PAIRED_RE.sub(" ", text)
+    stripped = _INJECTED_UNCLOSED_RE.sub(" ", stripped)
+    return re.sub(r"[ \t]+\n", "\n", re.sub(r"\n{3,}", "\n\n", stripped)).strip()
+
+
+def _profile_tier_rank(
+    profile_id: str | None,
+    *,
+    fast_profile_id: str | None,
+    standard_profile_id: str | None,
+    deep_profile_id: str | None,
+) -> int | None:
+    if not profile_id:
+        return None
+    if fast_profile_id is not None and profile_id == fast_profile_id:
+        return 0
+    if standard_profile_id is not None and profile_id == standard_profile_id:
+        return 1
+    if deep_profile_id is not None and profile_id == deep_profile_id:
+        return 2
+    return None
+
+
+def is_reverse_upgrade(
+    *,
+    baseline_profile_id: str | None,
+    target_profile_id: str | None,
+    fast_profile_id: str | None,
+    standard_profile_id: str | None,
+    deep_profile_id: str | None,
+) -> bool:
+    """Return True when routing would upgrade a known lower-tier baseline to a higher-tier profile."""
+    if not baseline_profile_id or not target_profile_id or baseline_profile_id == target_profile_id:
+        return False
+    base_rank = _profile_tier_rank(
+        baseline_profile_id,
+        fast_profile_id=fast_profile_id,
+        standard_profile_id=standard_profile_id,
+        deep_profile_id=deep_profile_id,
+    )
+    target_rank = _profile_tier_rank(
+        target_profile_id,
+        fast_profile_id=fast_profile_id,
+        standard_profile_id=standard_profile_id,
+        deep_profile_id=deep_profile_id,
+    )
+    return base_rank is not None and target_rank is not None and target_rank > base_rank
 
 
 def _has_stack_trace_text(text: str) -> bool:
@@ -451,7 +533,7 @@ def classify_turn_complexity(
     if isinstance(prior_failures, bool) or not isinstance(prior_failures, int) or prior_failures < 0:
         raise SmartRoutingError("prior_failures must be a non-negative integer")
 
-    cleaned = text.strip()
+    cleaned = strip_injected_routing_context(text)
     deep_reasons: list[str] = []
 
     if has_stack_trace or _has_stack_trace_text(cleaned):
@@ -513,44 +595,47 @@ def resolve_routed_profile(
         }
 
     tier = decision.tier
+    selected_profile: str | None = None
+    selected_reason = "fallback_unconfigured"
     if tier == RoutingTier.DEEP.value:
         if config.deep_profile_id is not None:
-            return {
-                "routed": True,
-                "tier": tier,
-                "profile_id": config.deep_profile_id,
-                "reason": "tier_match:deep",
-            }
-        if config.standard_profile_id is not None:
-            return {
-                "routed": True,
-                "tier": tier,
-                "profile_id": config.standard_profile_id,
-                "reason": "fallback_to_standard",
-            }
+            selected_profile = config.deep_profile_id
+            selected_reason = "tier_match:deep"
+        elif config.standard_profile_id is not None:
+            selected_profile = config.standard_profile_id
+            selected_reason = "fallback_to_standard"
     elif tier == RoutingTier.FAST.value:
         if config.fast_profile_id is not None:
-            return {
-                "routed": True,
-                "tier": tier,
-                "profile_id": config.fast_profile_id,
-                "reason": "tier_match:fast",
-            }
-        if config.standard_profile_id is not None:
-            return {
-                "routed": True,
-                "tier": tier,
-                "profile_id": config.standard_profile_id,
-                "reason": "fallback_to_standard",
-            }
+            selected_profile = config.fast_profile_id
+            selected_reason = "tier_match:fast"
+        elif config.standard_profile_id is not None:
+            selected_profile = config.standard_profile_id
+            selected_reason = "fallback_to_standard"
     elif tier == RoutingTier.STANDARD.value:
         if config.standard_profile_id is not None:
+            selected_profile = config.standard_profile_id
+            selected_reason = "tier_match:standard"
+
+    if selected_profile is not None:
+        if not config.allow_upgrade and is_reverse_upgrade(
+            baseline_profile_id=fallback_profile_id,
+            target_profile_id=selected_profile,
+            fast_profile_id=config.fast_profile_id,
+            standard_profile_id=config.standard_profile_id,
+            deep_profile_id=config.deep_profile_id,
+        ):
             return {
-                "routed": True,
+                "routed": False,
                 "tier": tier,
-                "profile_id": config.standard_profile_id,
-                "reason": "tier_match:standard",
+                "profile_id": fallback_profile_id,
+                "reason": "upgrade_disallowed",
             }
+        return {
+            "routed": True,
+            "tier": tier,
+            "profile_id": selected_profile,
+            "reason": selected_reason,
+        }
 
     return {
         "routed": False,
@@ -625,6 +710,7 @@ async def update_config(
     *,
     enabled: Any = _UNSET,
     rollout_percent: Any = _UNSET,
+    allow_upgrade: Any = _UNSET,
     fast_profile_id: Any = _UNSET,
     standard_profile_id: Any = _UNSET,
     deep_profile_id: Any = _UNSET,
@@ -644,6 +730,8 @@ async def update_config(
         merged["enabled"] = enabled
     if rollout_percent is not _UNSET:
         merged["rollout_percent"] = rollout_percent
+    if allow_upgrade is not _UNSET:
+        merged["allow_upgrade"] = allow_upgrade
     if fast_profile_id is not _UNSET:
         merged["fast_profile_id"] = fast_profile_id
     if standard_profile_id is not _UNSET:
