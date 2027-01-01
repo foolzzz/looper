@@ -223,6 +223,12 @@ public final class LooperStore {
     public private(set) var botGroupRooms: [BotGroupRoom] = []
     public private(set) var botRoomsSupported: Bool = true
     public private(set) var isLoadingBotRooms: Bool = false
+    public private(set) var taskBoardItems: [TaskBoardItem] = []
+    public private(set) var taskBoardColumnCounts: TaskBoardColumnCounts = TaskBoardColumnCounts()
+    public private(set) var taskBoardSupported: Bool = true
+    public private(set) var taskBoardUsingFallback: Bool = false
+    public private(set) var isLoadingTaskBoard: Bool = false
+    public var taskTraceSummaryByTaskId: [String: OptionalCapabilityResult<LLMTraceSummarySnapshot>] = [:]
     public private(set) var sseResyncRevision: Int = 0
     public private(set) var taskChangedRevision: Int = 0
 
@@ -245,6 +251,7 @@ public final class LooperStore {
     private var contractGatesRefreshTask: Task<Void, Never>?
     private var botMailRefreshTask: Task<Void, Never>?
     private var botRoomsRefreshTask: Task<Void, Never>?
+    private var taskBoardRefreshTask: Task<Void, Never>?
     private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
@@ -1268,6 +1275,8 @@ public final class LooperStore {
                             self.botMailRefreshTask = nil
                             self.botRoomsRefreshTask?.cancel()
                             self.botRoomsRefreshTask = nil
+                            self.taskBoardRefreshTask?.cancel()
+                            self.taskBoardRefreshTask = nil
                             await self.refreshBootstrap()
                             if self.fleetPulseSupported {
                                 await self.refreshFleetPulse()
@@ -1281,6 +1290,7 @@ public final class LooperStore {
                             if self.botRoomsSupported {
                                 await self.refreshBotGroupRooms()
                             }
+                            await self.refreshTaskBoard()
                         case .event(let event):
                             didReceiveEvent = true
                             consecutiveStaleResyncs = 0
@@ -1364,6 +1374,24 @@ public final class LooperStore {
         botMailRefreshTask = nil
         botRoomsRefreshTask?.cancel()
         botRoomsRefreshTask = nil
+        taskBoardRefreshTask?.cancel()
+        taskBoardRefreshTask = nil
+    }
+
+    private func scheduleTaskBoardRefresh(for serverId: UUID) {
+        taskBoardRefreshTask?.cancel()
+        let debounceNs = activityDebounceNanoseconds
+        taskBoardRefreshTask = Task { [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
+            await self.refreshTaskBoard()
+        }
     }
 
     private func scheduleWorkItemsRefresh(for serverId: UUID) {
@@ -1504,6 +1532,7 @@ public final class LooperStore {
             if let resolvedServerId {
                 scheduleActivityRefresh(for: resolvedServerId)
                 scheduleFleetPulseRefresh(for: resolvedServerId)
+                scheduleTaskBoardRefresh(for: resolvedServerId)
             }
         case .sessionChanged:
             if let resolvedServerId {
@@ -1527,6 +1556,7 @@ public final class LooperStore {
                 workItemsSupported = true
                 scheduleWorkItemsRefresh(for: resolvedServerId)
                 scheduleActivityRefresh(for: resolvedServerId)
+                scheduleTaskBoardRefresh(for: resolvedServerId)
             }
         case .automationRunUpdated:
             if let resolvedServerId {
@@ -1553,6 +1583,12 @@ public final class LooperStore {
             if let resolvedServerId {
                 botRoomsSupported = true
                 scheduleBotRoomsRefresh(for: resolvedServerId)
+            }
+        case .taskBoardUpdated:
+            if let resolvedServerId {
+                taskBoardSupported = true
+                taskBoardUsingFallback = false
+                scheduleTaskBoardRefresh(for: resolvedServerId)
             }
         case .unknown:
             break
@@ -3144,6 +3180,288 @@ public final class LooperStore {
         await refreshContractGateDecisions()
         await refreshBotMailThreads()
         await refreshBotGroupRooms()
+        await refreshTaskBoard()
+    }
+
+    // MARK: - v2.20.1 Unified Task Board, 1-Tap Needs You, Mid-Turn Steer & Magpie Trace Summary
+
+    /// Refreshes the Linear-style grouped task board via `POST /api/v1/dashboard/task_board`.
+    /// Gracefully falls back to synthesizing board items from existing `workbenchTasks`,
+    /// `activeWorkItems`, and `fleetPulse` when connected to a server older than `2.20.1`.
+    public func refreshTaskBoard(
+        projectId: String? = nil,
+        botId: String? = nil,
+        needsYouOnly: Bool? = nil,
+        includeDone: Bool? = true,
+        search: String? = nil,
+        limit: Int? = 200
+    ) async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        isLoadingTaskBoard = true
+        defer {
+            if activeServerId == serverId {
+                isLoadingTaskBoard = false
+            }
+        }
+
+        do {
+            let response = try await client.fetchTaskBoard(
+                projectId: projectId,
+                botId: botId,
+                needsYouOnly: needsYouOnly,
+                includeDone: includeDone,
+                search: search,
+                limit: limit
+            )
+            guard activeServerId == serverId else { return }
+            if response.supported {
+                taskBoardSupported = true
+                taskBoardUsingFallback = false
+                taskBoardItems = response.items
+                taskBoardColumnCounts = response.columns
+            } else {
+                taskBoardSupported = false
+                taskBoardUsingFallback = true
+                rebuildFallbackTaskBoard()
+            }
+        } catch let apiError as LooperAPIError where Self.isUnsupportedEndpointError(apiError) {
+            guard activeServerId == serverId else { return }
+            taskBoardSupported = false
+            taskBoardUsingFallback = true
+            rebuildFallbackTaskBoard()
+        } catch {
+            guard activeServerId == serverId else { return }
+            if taskBoardItems.isEmpty {
+                taskBoardUsingFallback = true
+                rebuildFallbackTaskBoard()
+            }
+        }
+    }
+
+    /// Synthesizes `taskBoardItems` from legacy endpoints when server < `2.20.1` does not serve `/api/v1/dashboard/task_board`.
+    public func rebuildFallbackTaskBoard() {
+        var synthesized: [TaskBoardItem] = []
+        var seenTaskIds: Set<String> = []
+
+        let activeWorkersByTaskId: [String: [TaskBoardActiveWorker]] = {
+            guard let pulse = fleetPulse else { return [:] }
+            var grouped: [String: [TaskBoardActiveWorker]] = [:]
+            for worker in pulse.activeWorkers where worker.isActive {
+                guard let workerTaskId = worker.taskId, !workerTaskId.isEmpty else { continue }
+                grouped[workerTaskId, default: []].append(
+                    TaskBoardActiveWorker(
+                        dispatchId: worker.dispatchId,
+                        role: worker.roleKind,
+                        label: worker.title.isEmpty ? worker.displaySeatName : worker.title,
+                        state: worker.state,
+                        toolName: worker.currentActivityKind,
+                        argsSummary: worker.currentActivity,
+                        elapsedSeconds: nil
+                    )
+                )
+            }
+            return grouped
+        }()
+
+        let workItemByTaskRef: [String: WorkItem] = {
+            var map: [String: WorkItem] = [:]
+            for item in activeWorkItems {
+                if let ref = item.sourceRef, !ref.isEmpty {
+                    map[ref] = item
+                }
+            }
+            return map
+        }()
+
+        for task in workbenchTasks {
+            guard !seenTaskIds.contains(task.taskId) else { continue }
+            seenTaskIds.insert(task.taskId)
+            let matchedWorkItem = workItemByTaskRef[task.taskId]
+            let workers = activeWorkersByTaskId[task.taskId] ?? []
+            let needsYouAction = matchedWorkItem.flatMap { Self.makeNeedsYouAction(from: $0) }
+            let column: TaskBoardColumn
+            if needsYouAction != nil || task.group == "needs_you" || task.hasCostHold {
+                column = .needsYou
+            } else if !workers.isEmpty || task.group == "in_progress" {
+                column = .inProgress
+            } else {
+                column = TaskBoardColumn.from(rawStatus: task.status)
+            }
+            synthesized.append(
+                TaskBoardItem(
+                    taskId: task.taskId,
+                    workItemId: matchedWorkItem?.itemId,
+                    title: task.name,
+                    status: task.status,
+                    column: column,
+                    projectTag: task.projectName,
+                    botTag: task.managerName ?? task.managerId,
+                    managerId: task.managerId,
+                    activeWorkers: workers,
+                    prStatus: nil,
+                    diffChangedFiles: 0,
+                    needsYou: needsYouAction,
+                    elapsedSeconds: nil,
+                    costUsd: task.costUsd,
+                    latestProgress: task.latestProgress,
+                    updatedAt: task.updatedAt
+                )
+            )
+        }
+
+        // Include standalone Needs You / active Work Items that are not yet linked to a task in workbenchTasks.
+        for item in activeWorkItems where item.parsedStatus == .needsYou {
+            let refTaskId = item.sourceRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !refTaskId.isEmpty && seenTaskIds.contains(refTaskId) { continue }
+            synthesized.append(
+                TaskBoardItem(
+                    taskId: refTaskId,
+                    workItemId: item.itemId,
+                    title: item.title,
+                    status: item.status,
+                    column: .needsYou,
+                    projectTag: item.projectId,
+                    botTag: item.managerId,
+                    managerId: item.managerId,
+                    activeWorkers: [],
+                    prStatus: nil,
+                    diffChangedFiles: 0,
+                    needsYou: Self.makeNeedsYouAction(from: item),
+                    elapsedSeconds: nil,
+                    costUsd: nil,
+                    latestProgress: item.summary.isEmpty ? nil : item.summary,
+                    updatedAt: item.updatedAt
+                )
+            )
+        }
+
+        taskBoardItems = synthesized
+        taskBoardColumnCounts = TaskBoardColumnCounts.from(items: synthesized)
+    }
+
+    private static func makeNeedsYouAction(from item: WorkItem) -> TaskBoardNeedsYouAction? {
+        guard item.parsedStatus == .needsYou else { return nil }
+        let firstAsk = item.asks.first
+        let options = (firstAsk?.options ?? []).enumerated().map { idx, opt in
+            TaskBoardNeedsYouOption(
+                key: opt.key,
+                label: opt.label,
+                description: opt.description,
+                isRecommended: firstAsk?.recommendedIndex == idx
+            )
+        }
+        return TaskBoardNeedsYouAction(
+            itemId: item.itemId,
+            askId: firstAsk?.id ?? "ask-1",
+            question: firstAsk?.question ?? item.summary,
+            options: options,
+            recommendedIndex: firstAsk?.recommendedIndex,
+            expectedVersion: item.version,
+            multiSelect: firstAsk?.multiSelect ?? false,
+            allowFreeText: firstAsk?.allowFreeText ?? true
+        )
+    }
+
+    /// 1-Tap `Needs You` decision resolution from the mobile task board or task detail sheet.
+    /// Applies an optimistic board transition and rolls back if the server rejects the request.
+    @discardableResult
+    public func submitNeedsYouDecision(
+        item: TaskBoardItem,
+        choiceId: String,
+        note: String? = nil
+    ) async -> Result<WorkItemAnswerResult, LooperAPIError> {
+        guard let server = activeServer else {
+            return .failure(.missingToken)
+        }
+        guard server.scope.allowsWrites else {
+            let err = LooperAPIError.deviceReadOnly("")
+            lastErrorMessage = err.localizedDescription
+            return .failure(err)
+        }
+        guard let action = item.needsYou, !action.itemId.isEmpty else {
+            return .failure(.apiError(code: "missing_needs_you", message: "No Needs You action available", statusCode: 400))
+        }
+
+        let serverId = server.id
+        let previousItems = taskBoardItems
+        let previousCounts = taskBoardColumnCounts
+
+        // Optimistic update: move item from Needs You -> In Progress.
+        if let idx = taskBoardItems.firstIndex(where: { $0.id == item.id }) {
+            taskBoardItems[idx] = item.resolvingNeedsYou(nextColumn: .inProgress)
+            taskBoardColumnCounts = TaskBoardColumnCounts.from(items: taskBoardItems)
+        }
+
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.submitNeedsYouDecision(
+                itemId: action.itemId,
+                askId: action.askId,
+                choiceId: choiceId,
+                note: note,
+                expectedVersion: action.expectedVersion
+            )
+            guard activeServerId == serverId else { return .success(result) }
+            upsertLocalWorkItem(result.item)
+            lastErrorMessage = nil
+            await refreshTaskBoard()
+            return .success(result)
+        } catch let error as LooperAPIError {
+            guard activeServerId == serverId else { return .failure(error) }
+            taskBoardItems = previousItems
+            taskBoardColumnCounts = previousCounts
+            if case .workItemConflict = error {
+                return .failure(error)
+            }
+            handleAPIError(error)
+            return .failure(error)
+        } catch {
+            let wrapped = LooperAPIError.networkError(error.localizedDescription)
+            if activeServerId == serverId {
+                taskBoardItems = previousItems
+                taskBoardColumnCounts = previousCounts
+                lastErrorMessage = wrapped.localizedDescription
+            }
+            return .failure(wrapped)
+        }
+    }
+
+    /// Sends a quick Mid-Turn Steer or Queue instruction to an active worker on a task.
+    @discardableResult
+    public func sendMidTurnSteer(
+        taskId: String,
+        dispatchId: String,
+        message: String,
+        deliveryMode: MidTurnSteerDeliveryMode = .steer
+    ) async throws -> MidTurnSteerReceipt {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        guard server.scope.allowsWrites else { throw LooperAPIError.deviceReadOnly("") }
+        let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            throw LooperAPIError.apiError(code: "empty_message", message: "Message cannot be empty", statusCode: 400)
+        }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.sendMidTurnSteer(
+            taskId: taskId,
+            dispatchId: dispatchId,
+            message: cleaned,
+            deliveryMode: deliveryMode
+        )
+    }
+
+    /// Fetches the read-only Magpie trace summary card for a task (RFC 0003).
+    /// Silently marks `.unsupported` when connected to a server older than `2.20.1` or when trace inspector is disabled.
+    public func refreshTaskTraceSummary(taskId: String) async {
+        let cleanedTaskId = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTaskId.isEmpty, let server = activeServer else { return }
+        let serverId = server.id
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        let result = await client.fetchTaskTraceSummary(taskId: cleanedTaskId)
+        guard activeServerId == serverId else { return }
+        taskTraceSummaryByTaskId[cleanedTaskId] = result
     }
 
     /// Loads and caches collaboration request details for a delegation receipt capsule.
@@ -4241,6 +4559,12 @@ public final class LooperStore {
         botGroupRooms = []
         botRoomsSupported = true
         isLoadingBotRooms = false
+        taskBoardItems = []
+        taskBoardColumnCounts = TaskBoardColumnCounts()
+        taskBoardSupported = true
+        taskBoardUsingFallback = false
+        isLoadingTaskBoard = false
+        taskTraceSummaryByTaskId = [:]
         messages = []
         lastEventId = nil
         lastErrorMessage = nil
@@ -4391,6 +4715,9 @@ public final class LooperStore {
         }
 
         workbenchTasks = merged
+        if taskBoardUsingFallback {
+            rebuildFallbackTaskBoard()
+        }
     }
 
     private static func mergeTaskSummary(primary: TaskSummary, fallback: TaskSummary) -> TaskSummary {

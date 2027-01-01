@@ -416,6 +416,29 @@ public protocol LooperClientProtocol: Sendable {
         tabId: String?
     ) async -> OptionalCapabilityResult<BrowserVerificationSummary?>
 
+    func fetchTaskBoard(
+        projectId: String?,
+        botId: String?,
+        needsYouOnly: Bool?,
+        includeDone: Bool?,
+        search: String?,
+        limit: Int?
+    ) async throws -> TaskBoardResponse
+    func submitNeedsYouDecision(
+        itemId: String,
+        askId: String,
+        choiceId: String,
+        note: String?,
+        expectedVersion: Int?
+    ) async throws -> WorkItemAnswerResult
+    func sendMidTurnSteer(
+        taskId: String,
+        dispatchId: String,
+        message: String,
+        deliveryMode: MidTurnSteerDeliveryMode
+    ) async throws -> MidTurnSteerReceipt
+    func fetchTaskTraceSummary(taskId: String) async -> OptionalCapabilityResult<LLMTraceSummarySnapshot>
+
     func sendOperatorChat(
         text: String,
         target: OperatorChatTarget,
@@ -819,6 +842,72 @@ public extension LooperClientProtocol {
         taskId: String,
         tabId: String? = nil
     ) async -> OptionalCapabilityResult<BrowserVerificationSummary?> {
+        .unsupported
+    }
+
+    func fetchTaskBoard(
+        projectId: String? = nil,
+        botId: String? = nil,
+        needsYouOnly: Bool? = nil,
+        includeDone: Bool? = nil,
+        search: String? = nil,
+        limit: Int? = nil
+    ) async throws -> TaskBoardResponse {
+        TaskBoardResponse.unsupported()
+    }
+
+    func submitNeedsYouDecision(
+        itemId: String,
+        askId: String = "ask-1",
+        choiceId: String,
+        note: String? = nil,
+        expectedVersion: Int? = nil
+    ) async throws -> WorkItemAnswerResult {
+        try await answerWorkItem(
+            WorkItemAnswerRequest(
+                itemId: itemId,
+                answers: [
+                    WorkItemAnswer(
+                        askId: askId,
+                        selected: choiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [choiceId],
+                        freeText: note
+                    ),
+                ],
+                expectedVersion: expectedVersion,
+                via: "ios"
+            )
+        )
+    }
+
+    func sendMidTurnSteer(
+        taskId: String,
+        dispatchId: String,
+        message: String,
+        deliveryMode: MidTurnSteerDeliveryMode = .steer
+    ) async throws -> MidTurnSteerReceipt {
+        let response = try await sendToLiveWorker(
+            LiveWorkerSendRequest(
+                taskId: taskId,
+                to: dispatchId,
+                body: message,
+                kind: "steer",
+                delivery: deliveryMode.wireDeliveryValue,
+                interrupt: deliveryMode == .steer
+            )
+        )
+        let resolvedMode = response.deliveryMode.isEmpty
+            ? deliveryMode
+            : MidTurnSteerDeliveryMode(fromWire: response.deliveryMode)
+        return MidTurnSteerReceipt(
+            taskId: response.taskId.isEmpty ? taskId : response.taskId,
+            dispatchId: response.matchedDispatches.first ?? dispatchId,
+            deliveryMode: resolvedMode,
+            interruptStatus: response.interruptStatus,
+            messageId: response.messageId
+        )
+    }
+
+    func fetchTaskTraceSummary(taskId: String) async -> OptionalCapabilityResult<LLMTraceSummarySnapshot> {
         .unsupported
     }
 
@@ -2711,6 +2800,116 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             return .unsupported
         } catch {
             return .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: - v2.20.1 Unified Task Board, 1-Tap Needs You, Mid-Turn Steer & Magpie Trace Summary
+
+    public func fetchTaskBoard(
+        projectId: String? = nil,
+        botId: String? = nil,
+        needsYouOnly: Bool? = nil,
+        includeDone: Bool? = nil,
+        search: String? = nil,
+        limit: Int? = nil
+    ) async throws -> TaskBoardResponse {
+        struct Payload: Encodable {
+            let project_id: String?
+            let bot_id: String?
+            let needs_you_only: Bool?
+            let include_done: Bool?
+            let search: String?
+            let limit: Int?
+        }
+        func clean(_ raw: String?) -> String? {
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let clampedLimit = limit.map { min(max($0, 1), 200) }
+        do {
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/dashboard/task_board",
+                body: Payload(
+                    project_id: clean(projectId),
+                    bot_id: clean(botId),
+                    needs_you_only: needsYouOnly,
+                    include_done: includeDone,
+                    search: clean(search),
+                    limit: clampedLimit
+                )
+            )
+            return try await execute(request, expecting: TaskBoardResponse.self)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return TaskBoardResponse.unsupported()
+        }
+    }
+
+    public func fetchTaskTraceSummary(taskId: String) async -> OptionalCapabilityResult<LLMTraceSummarySnapshot> {
+        struct WaterfallPayload: Encodable {
+            let task_id: String
+            let include_subworkers: Bool
+            let limit: Int
+        }
+        struct RequestDetailPayload: Encodable {
+            let request_id: Int
+            let include_raw_json: Bool
+        }
+        let cleanedTaskId = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedTaskId.isEmpty else { return .unsupported }
+        do {
+            let waterfallRequest = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/llm_traces/waterfall",
+                body: WaterfallPayload(
+                    task_id: cleanedTaskId,
+                    include_subworkers: true,
+                    limit: 200
+                )
+            )
+            let waterfall = try await execute(waterfallRequest, expecting: LLMTraceWaterfallResponse.self)
+
+            var latestPreview: LLMTraceRequestDetailPreview? = nil
+            let allSpans = waterfall.lanes.flatMap(\.spans)
+            if let latestSpan = allSpans.max(by: { lhs, rhs in
+                if lhs.requestId != rhs.requestId { return lhs.requestId < rhs.requestId }
+                return lhs.turnIndex < rhs.turnIndex
+            }), latestSpan.requestId > 0 {
+                if let detailRequest = try? authenticatedRequest(
+                    method: "POST",
+                    path: "/api/v1/llm_traces/request_detail",
+                    body: RequestDetailPayload(
+                        request_id: latestSpan.requestId,
+                        include_raw_json: false
+                    )
+                ) {
+                    latestPreview = try? await execute(detailRequest, expecting: LLMTraceRequestDetailPreview.self)
+                }
+            }
+
+            let summary = LLMTraceSummarySnapshot.from(
+                waterfall: waterfall,
+                latestPreview: latestPreview,
+                fallbackTaskId: cleanedTaskId
+            )
+            return .available(summary)
+        } catch let apiError as LooperAPIError where Self.isNotFoundOrUnsupportedError(apiError) {
+            return .unsupported
+        } catch let apiError as LooperAPIError where Self.isForbiddenFeatureDisabled(apiError) {
+            return .unsupported
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private static func isForbiddenFeatureDisabled(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .forbidden(let code, _):
+            return code == "forbidden" || code == "feature_disabled" || code == "disabled"
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 403 && (code == "forbidden" || code == "feature_disabled" || code == "disabled")
+        default:
+            return false
         }
     }
 

@@ -51,6 +51,21 @@ public struct SSEEvent: Sendable, Equatable {
         }
         return (try? decodeJSON(BotRoomMessageEvent.self, decoder: decoder)) ?? BotRoomMessageEvent()
     }
+
+    /// Parses a `dashboard.task_board.updated` SSE frame (matching either `event: dashboard.task_board.updated`
+    /// or a JSON envelope with `"type": "dashboard.task_board.updated"`).
+    public func decodeTaskBoardUpdatedEvent(decoder: JSONDecoder = JSONDecoder()) -> TaskBoardUpdatedEvent? {
+        if event == "dashboard.task_board.updated" {
+            return (try? decodeJSON(TaskBoardUpdatedEvent.self, decoder: decoder)) ?? TaskBoardUpdatedEvent()
+        }
+        guard event.isEmpty || event == "message" else { return nil }
+        struct TypeProbe: Decodable { let type: String? }
+        guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
+              probe.type == "dashboard.task_board.updated" else {
+            return nil
+        }
+        return (try? decodeJSON(TaskBoardUpdatedEvent.self, decoder: decoder)) ?? TaskBoardUpdatedEvent()
+    }
 }
 
 /// High-level output emitted by `SSEStreamClient`.

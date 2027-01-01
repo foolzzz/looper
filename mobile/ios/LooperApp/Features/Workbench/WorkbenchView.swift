@@ -64,6 +64,13 @@ struct WorkbenchView: View {
         return store.workbenchTasks.filter { ($0.managerId ?? "manager") == empId }
     }
 
+    private var filteredTaskBoardItems: [TaskBoardItem] {
+        guard let empId = store.selectedWorkbenchManagerFilter else {
+            return store.taskBoardItems
+        }
+        return store.taskBoardItems.filter { ($0.managerId ?? $0.botTag ?? "manager") == empId }
+    }
+
     private var projectGroups: [ProjectTaskGroup] {
         let unassignedLabel = store.tx("未归属项目", "Unassigned")
         var grouped: [String: [TaskSummary]] = [:]
@@ -225,7 +232,7 @@ struct WorkbenchView: View {
 
     private var isConnectedOrLoaded: Bool {
         if store.activeServer == nil { return false }
-        if !store.workbenchTasks.isEmpty || !store.activeBots.isEmpty || store.fleetPulse != nil || !store.activeWorkItems.isEmpty {
+        if !store.workbenchTasks.isEmpty || !store.taskBoardItems.isEmpty || !store.activeBots.isEmpty || store.fleetPulse != nil || !store.activeWorkItems.isEmpty {
             return true
         }
         return store.connectionState == .connected || store.snapshot != nil
@@ -496,7 +503,7 @@ struct WorkbenchView: View {
 
     @ViewBuilder
     private var workbenchTaskListContent: some View {
-        if filteredTasks.isEmpty && fleetPulseSessionTrees.isEmpty && filteredWorkItems.isEmpty {
+        if filteredTasks.isEmpty && filteredTaskBoardItems.isEmpty && fleetPulseSessionTrees.isEmpty && filteredWorkItems.isEmpty {
             ScrollView {
                 VStack(spacing: 16) {
                     if let error = activeErrorMessage {
@@ -633,7 +640,24 @@ struct WorkbenchView: View {
                     }
                 )
 
-                if !filteredTasks.isEmpty {
+                if !filteredTaskBoardItems.isEmpty && store.workbenchGroupingMode == .status {
+                    TaskBoardSectionView(
+                        store: store,
+                        items: filteredTaskBoardItems,
+                        onSelectTask: { boardItem in
+                            if let existing = store.workbenchTasks.first(where: { $0.taskId == boardItem.taskId }) {
+                                selectedTask = existing
+                            } else {
+                                selectedTask = boardItem.toTaskSummary()
+                            }
+                        },
+                        onOpenWorkItem: { workItemId in
+                            if let existing = store.activeWorkItems.first(where: { $0.itemId == workItemId }) {
+                                selectedWorkItem = existing
+                            }
+                        }
+                    )
+                } else if !filteredTasks.isEmpty {
                     switch store.workbenchGroupingMode {
                     case .status:
                         let attentionTasks = filteredTasks.filter { $0.group == "needs_you" || $0.hasCostHold }

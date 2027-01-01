@@ -60,10 +60,17 @@ struct TaskWorkspaceDetailView: View {
     @State private var isScorecardExpanded = false
     @State private var isConcernsExpanded = false
 
-    // Quick instruction & voice dictation composer state
+    // Quick instruction, Mid-Turn Steer/Queue & voice dictation composer state
     @State private var instructionDraft = ""
     @State private var dictationController = VoiceDictationController()
     @FocusState private var isInstructionFocused: Bool
+    @State private var steerDeliveryMode: MidTurnSteerDeliveryMode = .steer
+    @State private var selectedSteerDispatchId: String?
+    @State private var isSendingSteer = false
+    @State private var steerFeedbackMessage: String?
+    @State private var steerFeedbackIsError = false
+    @State private var submittingNeedsYouKey: String?
+    @State private var needsYouFeedbackError: String?
 
     init(task: TaskSummary, store: LooperStore) {
         self.initialTask = task
@@ -78,6 +85,48 @@ struct TaskWorkspaceDetailView: View {
     }
     private var resolvedScorecard: TaskCollaborationScorecard? {
         store.taskCollaborationByTaskId[initialTask.taskId] ?? collaborationScorecard
+    }
+    private var activeLiveWorkers: [LiveWorkerSummary] {
+        (resolvedLiveWorkersResponse?.workers ?? []).filter { worker in
+            switch worker.state.lowercased() {
+            case "starting", "working", "idle":
+                return true
+            default:
+                return false
+            }
+        }
+    }
+    private var resolvedTaskBoardItem: TaskBoardItem? {
+        store.taskBoardItems.first(where: { $0.taskId == initialTask.taskId })
+    }
+    private var resolvedNeedsYouAction: TaskBoardNeedsYouAction? {
+        if let boardAction = resolvedTaskBoardItem?.needsYou {
+            return boardAction
+        }
+        guard let item = store.activeWorkItems.first(where: {
+            $0.parsedStatus == .needsYou && $0.sourceRef == initialTask.taskId
+        }) else {
+            return nil
+        }
+        let firstAsk = item.asks.first
+        let options = (firstAsk?.options ?? []).enumerated().map { idx, opt in
+            TaskBoardNeedsYouOption(
+                key: opt.key,
+                label: opt.label,
+                description: opt.description,
+                isRecommended: firstAsk?.recommendedIndex == idx
+            )
+        }
+        return TaskBoardNeedsYouAction(
+            itemId: item.itemId,
+            askId: firstAsk?.id ?? "ask-1",
+            question: firstAsk?.question ?? item.summary,
+            options: options,
+            recommendedIndex: firstAsk?.recommendedIndex,
+            expectedVersion: item.version,
+            multiSelect: firstAsk?.multiSelect ?? false,
+            allowFreeText: firstAsk?.allowFreeText ?? true
+        )
     }
 
     var body: some View {
@@ -130,7 +179,8 @@ struct TaskWorkspaceDetailView: View {
                 async let workersLoad: Void = loadLiveWorkers()
                 async let collabLoad: Void = loadCollaborationScorecard()
                 async let browserLoad: Void = store.refreshTaskBrowserSummary(taskId: initialTask.taskId)
-                _ = await (detailLoad, workersLoad, collabLoad, browserLoad)
+                async let traceLoad: Void = store.refreshTaskTraceSummary(taskId: initialTask.taskId)
+                _ = await (detailLoad, workersLoad, collabLoad, browserLoad, traceLoad)
             }
             .onChange(of: store.sseResyncRevision) { _, _ in
                 Task {
@@ -138,7 +188,8 @@ struct TaskWorkspaceDetailView: View {
                     async let workersLoad: Void = loadLiveWorkers()
                     async let collabLoad: Void = loadCollaborationScorecard()
                     async let browserLoad: Void = store.refreshTaskBrowserSummary(taskId: initialTask.taskId)
-                    _ = await (detailLoad, workersLoad, collabLoad, browserLoad)
+                    async let traceLoad: Void = store.refreshTaskTraceSummary(taskId: initialTask.taskId)
+                    _ = await (detailLoad, workersLoad, collabLoad, browserLoad, traceLoad)
                 }
             }
             .onChange(of: store.taskChangedRevision) { _, _ in
@@ -317,6 +368,22 @@ struct TaskWorkspaceDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
+                // 1-Tap Needs You Decision Card (when task requires operator approval)
+                if let needsYouAction = resolvedNeedsYouAction {
+                    NeedsYouOneTapCardView(
+                        action: needsYouAction,
+                        isReadOnly: isReadOnly,
+                        submittingOptionKey: submittingNeedsYouKey,
+                        feedbackMessage: needsYouFeedbackError,
+                        store: store,
+                        onSelectOption: { option in
+                            Task {
+                                await submitDetailNeedsYou(action: needsYouAction, option: option)
+                            }
+                        }
+                    )
+                }
+
                 // Quick task controls
                 detailSection(title: store.tx("任务控制", "Task Controls")) {
                     VStack(spacing: 10) {
@@ -404,6 +471,11 @@ struct TaskWorkspaceDetailView: View {
                 }
 
                 browserSummarySection
+
+                if case .available(let traceSummary) = store.taskTraceSummaryByTaskId[initialTask.taskId],
+                   traceSummary.turnCount > 0 {
+                    MagpieTraceSummaryCard(summary: traceSummary, store: store)
+                }
 
                 if resolvedLiveWorkersResponse != nil || liveWorkersError != nil || isLoadingLiveWorkers {
                     liveWorkersSection
@@ -823,18 +895,109 @@ struct TaskWorkspaceDetailView: View {
     // MARK: - Data Loaders
 
     private var canSendInstruction: Bool {
-        !isReadOnly && !instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isReadOnly && !isSendingSteer && !instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var effectiveSteerTargetDispatchId: String? {
+        guard !activeLiveWorkers.isEmpty else { return nil }
+        if let selected = selectedSteerDispatchId,
+           selected == "all" || activeLiveWorkers.contains(where: { $0.dispatchId == selected }) {
+            return selected
+        }
+        return activeLiveWorkers.first?.dispatchId
     }
 
     private var taskComposerBar: some View {
         VStack(spacing: 6) {
             Divider()
             VoiceDictationStatusStrip(controller: dictationController)
+
+            if let feedback = steerFeedbackMessage, !feedback.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: steerFeedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(steerFeedbackIsError ? LooperTheme.danger : LooperTheme.success)
+                    Text(feedback)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        steerFeedbackMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    (steerFeedbackIsError ? LooperTheme.danger : LooperTheme.success).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .padding(.horizontal, 12)
+            }
+
+            if !activeLiveWorkers.isEmpty {
+                HStack(spacing: 8) {
+                    Picker(store.tx("投递模式", "Delivery Mode"), selection: $steerDeliveryMode) {
+                        Text(store.tx("实时纠偏", "Steer")).tag(MidTurnSteerDeliveryMode.steer)
+                        Text(store.tx("排队", "Queue")).tag(MidTurnSteerDeliveryMode.queued)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 168)
+
+                    Spacer(minLength: 4)
+
+                    if activeLiveWorkers.count > 1 {
+                        Menu {
+                            ForEach(activeLiveWorkers) { worker in
+                                Button {
+                                    selectedSteerDispatchId = worker.dispatchId
+                                } label: {
+                                    Text(worker.title.isEmpty ? worker.seatKey : worker.title)
+                                }
+                            }
+                            Divider()
+                            Button {
+                                selectedSteerDispatchId = "all"
+                            } label: {
+                                Text(store.tx("全部活跃 Worker", "All Active Workers"))
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cpu.fill")
+                                    .font(.caption2)
+                                Text(selectedSteerTargetLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8))
+                            }
+                            .foregroundStyle(LooperTheme.info)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(LooperTheme.info.opacity(0.12), in: Capsule())
+                        }
+                    } else if let onlyWorker = activeLiveWorkers.first {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(LooperTheme.info)
+                                .frame(width: 6, height: 6)
+                            Text(onlyWorker.title.isEmpty ? onlyWorker.seatKey : onlyWorker.title)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(
-                    isReadOnly
-                        ? store.tx("只读设备", "Read-only device")
-                        : store.tx("给任务发送语音或文字指令...", "Send voice or text instruction to task..."),
+                    composerPlaceholder,
                     text: $instructionDraft,
                     axis: .vertical
                 )
@@ -843,24 +1006,37 @@ struct TaskWorkspaceDetailView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .disabled(isReadOnly)
+                .disabled(isReadOnly || isSendingSteer)
                 .focused($isInstructionFocused)
 
                 VoiceDictationPill(
                     controller: dictationController,
                     text: $instructionDraft,
-                    isDisabled: isReadOnly
+                    isDisabled: isReadOnly || isSendingSteer
                 )
 
                 Button {
                     sendTaskInstructionDraft()
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(canSendInstruction ? LooperTheme.accent : Color.secondary.opacity(0.4))
+                    if isSendingSteer {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: !activeLiveWorkers.isEmpty && steerDeliveryMode == .steer ? "bolt.circle.fill" : "arrow.up.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(
+                                canSendInstruction
+                                    ? (!activeLiveWorkers.isEmpty && steerDeliveryMode == .steer ? LooperTheme.warning : LooperTheme.accent)
+                                    : Color.secondary.opacity(0.4)
+                            )
+                    }
                 }
                 .disabled(!canSendInstruction)
-                .accessibilityLabel(store.tx("发送任务指令", "Send task instruction"))
+                .accessibilityLabel(
+                    !activeLiveWorkers.isEmpty
+                        ? (steerDeliveryMode == .steer ? store.tx("实时纠偏", "Steer Worker") : store.tx("排队指令", "Queue Instruction"))
+                        : store.tx("发送任务指令", "Send task instruction")
+                )
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
@@ -868,10 +1044,69 @@ struct TaskWorkspaceDetailView: View {
         .background(LooperTheme.background)
     }
 
+    private var selectedSteerTargetLabel: String {
+        guard let targetId = effectiveSteerTargetDispatchId else {
+            return store.tx("Worker", "Worker")
+        }
+        if targetId == "all" {
+            return store.tx("全部 (\(activeLiveWorkers.count))", "All (\(activeLiveWorkers.count))")
+        }
+        if let worker = activeLiveWorkers.first(where: { $0.dispatchId == targetId }) {
+            return worker.title.isEmpty ? worker.seatKey : worker.title
+        }
+        return targetId
+    }
+
+    private var composerPlaceholder: String {
+        if isReadOnly {
+            return store.tx("只读设备", "Read-only device")
+        }
+        if !activeLiveWorkers.isEmpty {
+            return steerDeliveryMode == .steer
+                ? store.tx("实时纠偏运行中的 Worker...", "Steer active worker mid-turn...")
+                : store.tx("排队发送下一轮指令...", "Queue instruction for next turn...")
+        }
+        return store.tx("给任务发送语音或文字指令...", "Send voice or text instruction to task...")
+    }
+
     private func sendTaskInstructionDraft() {
         dictationController.stopRecording()
         let text = instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+
+        if let targetDispatch = effectiveSteerTargetDispatchId {
+            let mode = steerDeliveryMode
+            instructionDraft = ""
+            isInstructionFocused = false
+            isSendingSteer = true
+            steerFeedbackMessage = nil
+            steerFeedbackIsError = false
+            LooperHaptics.impactMedium()
+            Task {
+                defer { isSendingSteer = false }
+                do {
+                    let receipt = try await store.sendMidTurnSteer(
+                        taskId: task.taskId,
+                        dispatchId: targetDispatch,
+                        message: text,
+                        deliveryMode: mode
+                    )
+                    LooperHaptics.success()
+                    steerFeedbackIsError = false
+                    steerFeedbackMessage = receipt.deliveryMode == .steer
+                        ? store.tx("已实时纠偏运行中的 Worker", "Steer delivered mid-turn")
+                        : store.tx("已加入 Worker 下一轮队列", "Queued for worker next turn")
+                    await loadLiveWorkers()
+                } catch {
+                    LooperHaptics.error()
+                    steerFeedbackIsError = true
+                    steerFeedbackMessage = error.localizedDescription
+                    instructionDraft = text
+                }
+            }
+            return
+        }
+
         instructionDraft = ""
         isInstructionFocused = false
         LooperHaptics.impactLight()
@@ -882,13 +1117,39 @@ struct TaskWorkspaceDetailView: View {
         }
     }
 
+    private func submitDetailNeedsYou(action: TaskBoardNeedsYouAction, option: TaskBoardNeedsYouOption) async {
+        guard !isReadOnly else { return }
+        submittingNeedsYouKey = option.key
+        needsYouFeedbackError = nil
+        LooperHaptics.impactMedium()
+        let boardItem = resolvedTaskBoardItem ?? TaskBoardItem(
+            taskId: task.taskId,
+            workItemId: action.itemId,
+            title: task.name,
+            status: task.status,
+            column: .needsYou,
+            needsYou: action
+        )
+        let result = await store.submitNeedsYouDecision(item: boardItem, choiceId: option.key)
+        submittingNeedsYouKey = nil
+        switch result {
+        case .success:
+            LooperHaptics.success()
+            await loadFullDetail()
+        case .failure(let error):
+            LooperHaptics.error()
+            needsYouFeedbackError = error.localizedDescription
+        }
+    }
+
     private func reloadActiveTab() async {
         switch selectedTab {
         case .control:
             async let detailLoad: Void = loadFullDetail()
             async let workersLoad: Void = loadLiveWorkers()
             async let collabLoad: Void = loadCollaborationScorecard()
-            _ = await (detailLoad, workersLoad, collabLoad)
+            async let traceLoad: Void = store.refreshTaskTraceSummary(taskId: initialTask.taskId)
+            _ = await (detailLoad, workersLoad, collabLoad, traceLoad)
         case .diff: await loadDiff()
         case .files: await loadFiles()
         case .gitPR: await loadGitAndPR()
