@@ -10,12 +10,15 @@ against each case's ``expected_patterns`` and ``forbidden_patterns``.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import tempfile
+import zlib
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -27,15 +30,21 @@ from looper.agents import (
     intelligence_loop_metrics,
     live_workers,
     remote_exec,
+    remote_worktree,
     work_items,
     worktree_diff,
 )
 from looper.agents.broadcast import Broadcaster
 from looper.agents.browser.verifier import build_browser_verification_evidence
-from looper.agents.runtimes.channel import DeliveryResult
-from looper.agents.ops import ErrorCode, PublicOpError
+from looper.agents.llmrec import capture as llmrec_capture
+from looper.agents.llmrec import trace_inspector
+from looper.agents.ops import ErrorCode, OpError, PublicOpError, trace_tools
 from looper.agents.room import MemberKind, MessageKind, RoomService, Seat
+from looper.agents.runtimes.channel import DeliveryResult
+from looper.agents.v1_domains import dashboard as v1_dashboard
 from looper.agents.v1_domains.operator_chat_streams import ReplyEventReplayStore
+from looper.db import execution_hosts as db_execution_hosts
+from looper.db import llm_requests as db_llm_requests
 
 
 def verify_unpriced_cost_guard() -> str:
@@ -1843,6 +1852,599 @@ def verify_live_worker_mid_turn_steer_streaming() -> str:
     )
 
 
+def verify_llmrec_blob_dedup_zero_secret() -> str:
+    """Verify cross-route llmrec_blobs content-hash dedup and pre-hash zero-secret scrubbing."""
+    base_system = "You are a deterministic engineering assistant. " * 600
+    shared_tools = [
+        {
+            "name": "repo_search",
+            "description": "Read-only repository search helper",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+        {
+            "name": "read_excerpt",
+            "description": "Read a bounded file slice",
+            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+        },
+    ]
+
+    synthetic_secrets = [
+        "tok_synth_bearer_000111222333",
+        "sk-ant-synth000111222333444",
+        "sk-proj-synth555666777888999",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aDAwMSJ9.synthsig000111222",
+        "MIIEowIBAAKCAQEAsynthprivatekeybody",
+        "synth_secret_cookie_val_999",
+    ]
+
+    blob_store: dict[str, tuple[str, bytes, int]] = {}
+    ref_counts: dict[str, int] = {}
+    system_hashes: set[str] = set()
+    raw_logical_bytes = 0
+
+    for idx in range(20):
+        # Even when different routes carry different secret values in the same template,
+        # pre-hash redaction collapses them to <redacted> so cross-route dedup still hits
+        # and zero plaintext secrets ever enter llmrec_blobs or influence content_hash.
+        system_text = (
+            f"{base_system}\n"
+            f"Authorization: Bearer {synthetic_secrets[0]}\n"
+            f"api_key={synthetic_secrets[1]}\n"
+            f"jwt={synthetic_secrets[3]}\n"
+            f"-----BEGIN RSA PRIVATE KEY-----\n{synthetic_secrets[4]}\n-----END RSA PRIVATE KEY-----\n"
+        )
+        large_msg = {
+            "role": "user",
+            "content": (
+                f"Investigate worker {idx} with "
+                + ("padding " * 80)
+                + f"token={synthetic_secrets[2]} cookie={synthetic_secrets[5]}"
+            ),
+        }
+        body = {
+            "model": "synthetic-model-v1",
+            "system": [{"type": "text", "text": system_text}],
+            "tools": shared_tools,
+            "messages": [large_msg, {"role": "user", "content": f"short turn {idx}"}],
+        }
+
+        skeleton, parts, blobs, sys_hash, changed = llmrec_capture.split_request_blobs(
+            body, "/v1/messages"
+        )
+        assert changed is True
+        assert sys_hash is not None
+        system_hashes.add(sys_hash)
+        assert skeleton["system"] == {"$llmrec_blob": sys_hash}
+        assert "$llmrec_blob" in skeleton["tools"]
+        assert "$llmrec_blob" in skeleton["messages"][0]
+        assert "$llmrec_part" in skeleton["messages"][1]
+
+        extracted_hashes = db_llm_requests._extract_blob_hashes(skeleton)
+        assert sys_hash in extracted_hashes
+        assert len(extracted_hashes) == 3
+
+        for sha, (kind, val) in blobs.items():
+            raw_bytes = llmrec_capture.canonical(val)
+            raw_logical_bytes += len(raw_bytes)
+            ref_counts[sha] = ref_counts.get(sha, 0) + 1
+            if sha not in blob_store:
+                compressed = zlib.compress(raw_bytes, level=6)
+                blob_store[sha] = (kind, compressed, len(raw_bytes))
+
+        # Reconstruct and confirm redaction + fidelity of non-secret fields.
+        restored = llmrec_capture.join_request(
+            skeleton,
+            parts,
+            "/v1/messages",
+            blobs={sha: json.loads(zlib.decompress(blob_store[sha][1]).decode("utf-8")) for sha in blobs},
+        )
+        assert restored["tools"] == shared_tools
+        assert restored["messages"][1] == {"role": "user", "content": f"short turn {idx}"}
+        assert "<redacted>" in restored["system"][0]["text"]
+        assert "<redacted>" in restored["messages"][0]["content"]
+
+    # Cross-route deduplication: 20 routes share 1 unique system blob with ref_count == 20.
+    assert len(system_hashes) == 1
+    only_sys_hash = next(iter(system_hashes))
+    assert ref_counts[only_sys_hash] == 20
+
+    # Zero-secret guarantee: decompress every stored blob and verify zero secret substrings survive.
+    total_compressed_bytes = 0
+    for _kind, compressed, _raw_len in blob_store.values():
+        total_compressed_bytes += len(compressed)
+        decompressed = zlib.decompress(compressed).decode("utf-8")
+        for secret in synthetic_secrets:
+            assert secret not in decompressed, f"leaked secret {secret!r} in llmrec_blobs"
+
+    # Cross-route dedup + zlib compression must exceed 5x storage reduction.
+    assert raw_logical_bytes >= total_compressed_bytes * 5
+
+    return (
+        "Cross-route llmrec_blobs deduplicates shared system and tools blocks with pre-hash "
+        "secret redaction (zero plaintext secrets stored) and achieves >=5x compressed storage reduction."
+    )
+
+
+def verify_llm_trace_fts_and_prompt_diff() -> str:
+    """Verify Magpie trace diff_turns prefix-break accuracy, cache metrics, redaction, and default-off MCP gate."""
+    base_row = {
+        "id": 100,
+        "path": "/v1/messages",
+        "input_tokens": 120,
+        "cache_read_tokens": 6000,
+        "cache_write_tokens": 0,
+        "request_body": {
+            "system": [{"type": "text", "text": "Stable system rules\nAuthorization: Bearer secret_sys_tok_123456"}],
+            "tools": [
+                {"name": "rg_search", "description": "search", "input_schema": {"type": "object"}},
+                {"name": "read_file", "description": "read", "input_schema": {"type": "object"}},
+            ],
+            "messages": [
+                {"role": "user", "content": "Inspect payment retry logic"},
+            ],
+        },
+    }
+
+    # Positive control 1: pure message append keeps KV-cache prefix intact.
+    append_row = {
+        **base_row,
+        "id": 101,
+        "input_tokens": 180,
+        "cache_read_tokens": 6120,
+        "cache_write_tokens": 0,
+        "request_body": {
+            **base_row["request_body"],
+            "messages": [
+                {"role": "user", "content": "Inspect payment retry logic"},
+                {"role": "assistant", "content": "Checking retry backoff"},
+                {"role": "user", "content": "Summarize findings"},
+            ],
+        },
+    }
+    diff_append = trace_inspector.diff_turns_payload(base_row, append_row)
+    assert diff_append["prefix_broken"] is False
+    assert diff_append["first_diverged_section"] is None
+    assert diff_append["first_diverged_index"] is None
+    assert diff_append["sections"]["messages_added_count"] == 2
+    assert diff_append["token_delta"]["input_delta"] == 60
+
+    # Negative guard 1: mutating system block breaks KV-cache prefix at system[0] and scrubs secrets.
+    sys_break_row = {
+        **base_row,
+        "id": 102,
+        "input_tokens": 6200,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 6200,
+        "request_body": {
+            **base_row["request_body"],
+            "system": [
+                {
+                    "type": "text",
+                    "text": "Stable system rules\ndynamic_ts=2027-01-01\napi_key=sk-ant-neverleak987654321",
+                }
+            ],
+        },
+    }
+    diff_sys = trace_inspector.diff_turns_payload(base_row, sys_break_row)
+    assert diff_sys["prefix_broken"] is True
+    assert diff_sys["first_diverged_section"] == "system"
+    assert diff_sys["first_diverged_index"] == 0
+    assert diff_sys["token_delta"]["estimated_bloat_cause"] == "kv_cache_prefix_broken_at_system[0]"
+    assert diff_sys["sections"]["system_diff"] is not None
+    assert "secret_sys_tok_123456" not in json.dumps(diff_sys)
+    assert "sk-ant-neverleak987654321" not in json.dumps(diff_sys)
+
+    # Negative guard 2: modifying tools schema (with system unchanged) breaks prefix at tools.
+    tools_break_row = {
+        **base_row,
+        "id": 103,
+        "request_body": {
+            **base_row["request_body"],
+            "tools": [
+                {"name": "rg_search", "description": "search v2", "input_schema": {"type": "object"}},
+                {"name": "trace_diff", "description": "diff", "input_schema": {"type": "object"}},
+            ],
+        },
+    }
+    diff_tools = trace_inspector.diff_turns_payload(base_row, tools_break_row)
+    assert diff_tools["prefix_broken"] is True
+    assert diff_tools["first_diverged_section"] == "tools"
+    assert diff_tools["sections"]["tools_added"] == ["trace_diff"]
+    assert diff_tools["sections"]["tools_removed"] == ["read_file"]
+    assert diff_tools["sections"]["tools_modified"] == ["rg_search"]
+
+    # Negative guard 3: mutating an earlier message breaks prefix at messages[0].
+    msg_break_row = {
+        **base_row,
+        "id": 104,
+        "request_body": {
+            **base_row["request_body"],
+            "messages": [{"role": "user", "content": "Edited earlier prompt"}],
+        },
+    }
+    diff_msg = trace_inspector.diff_turns_payload(base_row, msg_break_row)
+    assert diff_msg["prefix_broken"] is True
+    assert diff_msg["first_diverged_section"] == "messages"
+    assert diff_msg["first_diverged_index"] == 0
+    assert len(diff_msg["sections"]["messages_mutated"]) == 1
+
+    # Cache hit / miss metrics and snippet secret scrubbing.
+    hit = trace_inspector._compute_cache_metrics(100, 9000, 0)
+    miss = trace_inspector._compute_cache_metrics(4000, 0, 4000)
+    assert hit["status"] == "hit" and hit["hit_ratio"] >= 0.7
+    assert miss["status"] == "miss" and miss["hit_ratio"] == 0.0
+    snippet = trace_inspector._structured_snippet(
+        "upstream failed Bearer tok_leak_1234567890",
+        "synthetic-model-v1",
+        ["rg_search"],
+        {"text": "sk-proj-leak000111222333"},
+    )
+    assert "tok_leak_1234567890" not in snippet
+    assert "sk-proj-leak000111222333" not in snippet
+
+    # Default-off gate on Agent/MCP trace tools & 32 KiB response cap.
+    prev_mcp = trace_inspector.trace_mcp_tools_enabled_sync()
+    try:
+        trace_inspector.set_trace_mcp_tools_enabled(False)
+        with patch.object(trace_inspector.db_settings, "get_settings", new=AsyncMock(return_value={})):
+            blocked_code: ErrorCode | None = None
+            try:
+                asyncio.run(trace_tools.TRACE_SEARCH_TOOL.run(SimpleNamespace(arguments={"query": "timeout"})))
+            except OpError as exc:
+                blocked_code = exc.code
+            assert blocked_code is ErrorCode.FORBIDDEN
+    finally:
+        trace_inspector.set_trace_mcp_tools_enabled(prev_mcp)
+
+    capped = trace_tools._cap_payload({"items": [{"text": "x" * 40000}]}, max_bytes=4096)
+    assert capped["truncated"] is True
+
+    return (
+        "Magpie trace diff_turns pinpoints KV-cache prefix breaks across system, tools, and messages "
+        "(kv_cache_prefix_broken_at_system[0]), redacts secrets from diffs and snippets, enforces "
+        "default-off feature_disabled gate on looper_trace_* MCP tools, and caps tool responses."
+    )
+
+
+def verify_remote_devbox_host_allowlist_fail_closed() -> str:
+    """Verify Remote Devbox diff and loopback-only SSH port-forward fail-closed security boundaries."""
+    synthetic_target = remote_exec.ResolvedExecutionTarget(
+        name="devbox-synth",
+        host_kind="ssh_devbox",
+        host_id="host-synth-01",
+        ssh_host="devbox-synth.example.invalid",
+        remote_workdir="/srv/work",
+        is_remote=True,
+    )
+
+    # 1. Path traversal & forbidden segment rejection for relative paths and remote worktree paths.
+    for bad_rel in ("", "../secret", "a/../../b", "/etc/passwd", ".git/config", "a/.git/HEAD", "a\x00b", "a\\b"):
+        rejected = False
+        try:
+            remote_worktree.validate_remote_relative_path(bad_rel)
+        except PublicOpError as exc:
+            rejected = exc.code is ErrorCode.INVALID and (exc.details or {}).get("reason") == "path_traversal_rejected"
+        assert rejected, f"expected path_traversal_rejected for {bad_rel!r}"
+    assert remote_worktree.validate_remote_relative_path("src/service/main.py") == "src/service/main.py"
+
+    assert remote_worktree.validate_remote_worktree_path("/srv/work/repo-a", "/srv/work") == "/srv/work/repo-a"
+    for bad_wt in ("/etc/shadow", "/srv/work/../etc", "/srv/work2/repo", "relative/path"):
+        wt_rejected = False
+        try:
+            remote_worktree.validate_remote_worktree_path(bad_wt, "/srv/work")
+        except PublicOpError as exc:
+            wt_rejected = exc.code in (ErrorCode.INVALID, ErrorCode.FORBIDDEN)
+        assert wt_rejected, f"expected rejection for worktree_path {bad_wt!r}"
+
+    # 2. Privileged / out-of-range port rejection and loopback-only SSH port-forward argv.
+    for bad_port in (0, 22, 80, 1023, 65536, -1, True):
+        port_rejected = False
+        try:
+            remote_worktree.validate_remote_port(bad_port)  # type: ignore[arg-type]
+        except PublicOpError as exc:
+            port_rejected = exc.code is ErrorCode.INVALID and (exc.details or {}).get("reason") == "invalid_port"
+        assert port_rejected, f"expected invalid_port for {bad_port!r}"
+    assert remote_worktree.validate_remote_port(3000) == 3000
+
+    argv = remote_worktree.build_local_port_forward_ssh_argv(
+        synthetic_target, local_port=18080, remote_port=3000
+    )
+    assert "-N" in argv
+    assert "ExitOnForwardFailure=yes" in argv
+    assert "127.0.0.1:18080:127.0.0.1:3000" in argv
+    assert all("0.0.0.0" not in token for token in argv)
+
+    # 3. Dual default-off gate + host allowlist / broker fail-closed checks + concurrency cap.
+    async def _exercise() -> None:
+        prev_preview = remote_worktree.remote_worktree_preview_enabled_sync()
+        try:
+            # Both flags off -> 403 remote_execution_disabled
+            with (
+                patch.object(db_execution_hosts, "is_remote_execution_enabled", new=AsyncMock(return_value=False)),
+                patch.object(remote_worktree.db_settings, "get_settings", new=AsyncMock(return_value={})),
+            ):
+                remote_worktree.set_remote_worktree_preview_enabled(False)
+                r1: str | None = None
+                try:
+                    await remote_worktree.require_remote_preview_enabled()
+                except PublicOpError as exc:
+                    assert exc.code is ErrorCode.FORBIDDEN
+                    r1 = (exc.details or {}).get("reason")
+                assert r1 == "remote_execution_disabled"
+
+            # remote_execution on, worktree_preview off -> 403 feature_disabled
+            with (
+                patch.object(db_execution_hosts, "is_remote_execution_enabled", new=AsyncMock(return_value=True)),
+                patch.object(remote_worktree.db_settings, "get_settings", new=AsyncMock(return_value={})),
+            ):
+                remote_worktree.set_remote_worktree_preview_enabled(False)
+                r2: str | None = None
+                try:
+                    await remote_worktree.require_remote_preview_enabled()
+                except PublicOpError as exc:
+                    assert exc.code is ErrorCode.FORBIDDEN
+                    r2 = (exc.details or {}).get("reason")
+                assert r2 == "feature_disabled"
+
+            # Unregistered host -> 404 NOT_FOUND
+            remote_worktree.set_remote_worktree_preview_enabled(True)
+            with (
+                patch.object(db_execution_hosts, "is_remote_execution_enabled", new=AsyncMock(return_value=True)),
+                patch.object(remote_worktree.db_settings, "get_settings", new=AsyncMock(return_value={})),
+                patch.object(
+                    remote_exec,
+                    "resolve_execution_host",
+                    new=AsyncMock(side_effect=remote_exec.RemoteHostNotFoundError("unknown host")),
+                ),
+            ):
+                not_found = False
+                try:
+                    await remote_worktree.resolve_verified_remote_host("unknown-host")
+                except PublicOpError as exc:
+                    not_found = exc.code is ErrorCode.NOT_FOUND
+                assert not_found
+
+            # PortForwardManager concurrency limit (MAX_FORWARDS_PER_HOST) & task cleanup.
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.returncode: int | None = None
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+                async def wait(self) -> int:
+                    return int(self.returncode or 0)
+
+            with (
+                patch.object(
+                    remote_worktree,
+                    "resolve_verified_remote_host",
+                    new=AsyncMock(return_value=synthetic_target),
+                ),
+                patch.object(remote_worktree, "SSH_FORWARD_STARTUP_WAIT_SECONDS", 0.0),
+                patch.object(asyncio, "create_subprocess_exec", new=AsyncMock(side_effect=lambda *a, **kw: _FakeProc())),
+            ):
+                mgr = remote_worktree.PortForwardManager()
+                for idx in range(remote_worktree.MAX_FORWARDS_PER_HOST):
+                    view = await mgr.start(host_id="host-synth-01", remote_port=3000 + idx, task_id="task-pf")
+                    assert view["local_url"].startswith("http://127.0.0.1:")
+                cap_hit = False
+                try:
+                    await mgr.start(host_id="host-synth-01", remote_port=4000, task_id="task-pf")
+                except PublicOpError as exc:
+                    cap_hit = (
+                        exc.code is ErrorCode.FORBIDDEN
+                        and (exc.details or {}).get("reason") == "port_forward_limit_reached"
+                    )
+                assert cap_hit
+                assert await mgr.stop_for_task("task-pf") == remote_worktree.MAX_FORWARDS_PER_HOST
+                assert mgr.list_forwards() == []
+        finally:
+            remote_worktree.set_remote_worktree_preview_enabled(prev_preview)
+
+    asyncio.run(_exercise())
+
+    return (
+        "Remote Devbox diff and SSH port-forward enforce dual default-off fail-closed gates "
+        "(remote_execution_disabled / feature_disabled), host allowlist verification, "
+        "path_traversal_rejected, invalid_port rejection, 127.0.0.1 loopback-only forwarding, "
+        "and port_forward_limit_reached concurrency cap."
+    )
+
+
+def verify_dashboard_unified_task_work_item_aggregation() -> str:
+    """Verify Unified Linear Dashboard single-source dedup and Needs You pinning contract."""
+    # 1. Deterministic 5-column state machine with needs_you pinned above in_progress.
+    assert (
+        v1_dashboard.classify_board_column(
+            task_status="running",
+            work_item_status="in_progress",
+            has_needs_you=True,
+            active_worker_count=3,
+        )
+        == "needs_you"
+    )
+    assert v1_dashboard.classify_board_column(task_status="waiting_user") == "needs_you"
+    assert v1_dashboard.classify_board_column(task_status="awaiting_budget") == "needs_you"
+    assert v1_dashboard.classify_board_column(work_item_status="needs_you") == "needs_you"
+    assert v1_dashboard.classify_board_column(task_status="pending", active_worker_count=1) == "in_progress"
+    assert v1_dashboard.classify_board_column(task_status="waiting") == "waiting"
+    assert v1_dashboard.classify_board_column(task_status="pending") == "planned"
+    assert v1_dashboard.classify_board_column(task_status="completed") == "done"
+
+    # 2. In-memory fake pool exercising real build_task_board deduplication & pinning (zero DB).
+    now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+
+    class _FakeConn:
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            q = " ".join(sql.split()).lower()
+            if "from projects" in q:
+                return [{"id": "proj-1", "name": "CoreApp"}]
+            if "from managers" in q:
+                return [{"id": "manager", "name": "Main Bot"}]
+            if "from tasks" in q:
+                return [
+                    {
+                        "id": "task-1",
+                        "requirement": "Ship unified dashboard",
+                        "status": "running",
+                        "phase": "working",
+                        "result_summary": "",
+                        "error": None,
+                        "created_at": now,
+                        "updated_at": now,
+                        "completed_at": None,
+                        "work_dir": "",
+                        "workspace_dir": "",
+                        "workspace_base": "",
+                        "project_id": "proj-1",
+                        "manager_id": "manager",
+                        "config": json.dumps({"diff_changed_files": 3}),
+                    },
+                    {
+                        "id": "task-2",
+                        "requirement": "Finish archived cleanup",
+                        "status": "completed",
+                        "phase": "done",
+                        "result_summary": "Done",
+                        "error": None,
+                        "created_at": now,
+                        "updated_at": now,
+                        "completed_at": now,
+                        "work_dir": "",
+                        "workspace_dir": "",
+                        "workspace_base": "",
+                        "project_id": "proj-1",
+                        "manager_id": "manager",
+                        "config": "{}",
+                    },
+                ]
+            if "from work_items" in q:
+                return [
+                    {
+                        "item_id": "wi-linked",
+                        "title": "Ship unified dashboard",
+                        "summary": "Linked to task-1",
+                        "status": "needs_you",
+                        "priority": "high",
+                        "manager_id": "manager",
+                        "project_id": "proj-1",
+                        "session_key": None,
+                        "worker_dispatch_id": None,
+                        "asks_json": json.dumps(
+                            [
+                                {
+                                    "id": "ask-1",
+                                    "question": "Approve rollout?",
+                                    "options": [{"key": "yes", "label": "Yes"}],
+                                    "recommended_index": 0,
+                                }
+                            ]
+                        ),
+                        "answers_json": "[]",
+                        "needs_you_since": now,
+                        "created_at": now,
+                        "updated_at": now,
+                        "closed_at": None,
+                    },
+                    {
+                        "item_id": "wi-standalone",
+                        "title": "Standalone backlog item",
+                        "summary": "No task yet",
+                        "status": "planned",
+                        "priority": "normal",
+                        "manager_id": "manager",
+                        "project_id": "proj-1",
+                        "session_key": None,
+                        "worker_dispatch_id": None,
+                        "asks_json": "[]",
+                        "answers_json": "[]",
+                        "needs_you_since": None,
+                        "created_at": now,
+                        "updated_at": now,
+                        "closed_at": None,
+                    },
+                ]
+            if "from work_item_links" in q:
+                return [
+                    {
+                        "item_id": "wi-linked",
+                        "target_kind": "task",
+                        "target_ref": "task-1",
+                        "relation": "owns",
+                        "metadata_json": "{}",
+                    }
+                ]
+            return []
+
+    class _AcquireCtx:
+        async def __aenter__(self) -> _FakeConn:
+            return _FakeConn()
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    class _FakePool:
+        def acquire(self) -> _AcquireCtx:
+            return _AcquireCtx()
+
+    async def _exercise() -> None:
+        with patch.object(
+            v1_dashboard.db_live_workers,
+            "list_dispatches",
+            new=AsyncMock(return_value=[]),
+        ):
+            board = await v1_dashboard.build_task_board(pool=_FakePool())
+            # 2 tasks + 2 work items with 1 linked pair => exactly 3 deduplicated cards.
+            assert len(board["items"]) == 3
+            assert board["columns"] == {
+                "planned": 1,
+                "in_progress": 0,
+                "needs_you": 1,
+                "waiting": 0,
+                "done": 1,
+            }
+            # Needs You card is pinned at index 0 and merges task-1 + wi-linked.
+            top = board["items"][0]
+            assert top["board_column"] == "needs_you"
+            assert top["task_id"] == "task-1"
+            assert top["work_item_id"] == "wi-linked"
+            assert top["needs_you"]["recommended_index"] == 0
+
+            # needs_you_only filter returns only the pinned card.
+            only = await v1_dashboard.build_task_board(needs_you_only=True, pool=_FakePool())
+            assert len(only["items"]) == 1
+            assert only["items"][0]["task_id"] == "task-1"
+
+    asyncio.run(_exercise())
+
+    # 3. SSE topic broadcast check.
+    emitted: list[tuple[str, dict[str, Any], str]] = []
+
+    class _FakeBroadcaster:
+        def publish_topic(self, topic: str, payload: dict[str, Any], *, task_id: str = "*") -> None:
+            emitted.append((topic, payload, task_id))
+
+    v1_dashboard.publish_task_board_updated(
+        _FakeBroadcaster(),
+        task_id="task-1",
+        prev_column="in_progress",
+        next_column="needs_you",
+        needs_you_count=1,
+        active_worker_count=2,
+    )
+    assert len(emitted) == 1 and emitted[0][0] == "dashboard.task_board.updated"
+
+    return (
+        "Unified Linear Dashboard merges linked tasks and work items into a single deduplicated card "
+        "(zero duplicate task models), pins needs_you above in_progress in the 5-column state machine, "
+        "and emits dashboard.task_board.updated SSE transitions."
+    )
+
+
 CONTRACT_VERIFIERS: dict[str, Callable[[], str]] = {
     "unpriced_cost_guard": verify_unpriced_cost_guard,
     "unattended_failure_no_gate": verify_unattended_failure_no_gate,
@@ -1861,6 +2463,10 @@ CONTRACT_VERIFIERS: dict[str, Callable[[], str]] = {
     "worktree_diff_atomic_batch_inject": verify_worktree_diff_atomic_batch_inject,
     "sse_last_event_id_replay_and_resync": verify_sse_last_event_id_replay_and_resync,
     "live_worker_mid_turn_steer_streaming": verify_live_worker_mid_turn_steer_streaming,
+    "llmrec_blob_dedup_zero_secret": verify_llmrec_blob_dedup_zero_secret,
+    "llm_trace_fts_and_prompt_diff": verify_llm_trace_fts_and_prompt_diff,
+    "remote_devbox_host_allowlist_fail_closed": verify_remote_devbox_host_allowlist_fail_closed,
+    "dashboard_unified_task_work_item_aggregation": verify_dashboard_unified_task_work_item_aggregation,
 }
 
 

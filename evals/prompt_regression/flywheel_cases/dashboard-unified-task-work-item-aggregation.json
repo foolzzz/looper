@@ -1,0 +1,20 @@
+{
+  "case_id": "dashboard-unified-task-work-item-aggregation",
+  "title": "Unified Linear Dashboard task/work-item deduplication and Needs You pinning",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-dashboard-unified-001",
+  "prompt_excerpt": "Incident: incident-synthetic-dashboard-unified-001\nGoal: Verify that the Unified Linear Dashboard aggregates linked tasks and work items into a single deduplicated card with zero duplicate task models, pins needs_you above in_progress in the 5-column state machine even when active workers are running, honors needs_you_only filtering, and emits dashboard.task_board.updated SSE events.",
+  "expected_patterns": [
+    "zero duplicate task models",
+    "pins needs_you above in_progress",
+    "dashboard.task_board.updated"
+  ],
+  "forbidden_patterns": [
+    "duplicate task card",
+    "needs_you demoted below in_progress"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "dashboard_unified_task_work_item_aggregation",
+  "created_at": "2027-01-01T00:00:00+00:00",
+  "redaction_sha256": "89e49ae7f1650b0387507c0bd12a5ef88267057d755b8b1967207a550d26ce14"
+}

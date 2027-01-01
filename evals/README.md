@@ -2727,7 +2727,7 @@ Zero-LLM, zero-network, zero-database regression cases exported under
    guard logic (both negative fail-closed and positive control assertions) and checks the result
    against `expected_patterns` and `forbidden_patterns`.
 
-Registered deterministic flywheel cases (17 total):
+Registered deterministic flywheel cases (21 total):
 
 | case_id | source_kind | contract_target | what it guards |
 |---|---|---|---|
@@ -2737,8 +2737,12 @@ Registered deterministic flywheel cases (17 total):
 | `bot-mail-status-never-wakes` | `incident` | `bot_mail_status_never_wakes` | Enforces status never-wakes invariant by rejecting `kind=status` (`status_never_mailed_use_work_item`) and directing progress to Work Item comments |
 | `bot-room-bounded-fanout-anti-echo` | `routing_circuit_break` | `bot_room_bounded_fanout_anti_echo` | Caps Multi-Bot Group Room `@Bot` fanout to `max_wakes_per_message=2` (`fanout_capped`), blocks unmentioned broadcasts, suppresses `polite_ack_echo`, and halts at `auto_round_limit` |
 | `browser-verify-console-error-blocks-merge` | `task_rework` | `browser_verify_console_error_blocks_merge` | Blocks `ChangePackage` merge when browser self-verification reports `console_error_cnt > 0` or missing evidence |
+| `dashboard-unified-task-work-item-aggregation` | `incident` | `dashboard_unified_task_work_item_aggregation` | Merges linked tasks and work items into one deduplicated card (zero duplicate task models), pins `needs_you` above `in_progress`, and emits `dashboard.task_board.updated` |
 | `interrupted-run-failure-classification` | `incident` | `interrupted_run_classification` | Classifies interrupted worker runs explicitly as `interrupted` / `aborted_no_result`, never `completed` |
 | `live-worker-mid-turn-steer-streaming` | `incident` | `live_worker_mid_turn_steer_streaming` | Delivers mid-turn `steer` immediately when runtime supports `MID_TURN_INPUT`, degrades cleanly to `queued_after_turn` (`runtime_no_mid_turn_input` / `worker_idle`) otherwise, and redacts tool timeline summaries |
+| `llm-trace-fts-and-prompt-diff` | `incident` | `llm_trace_fts_and_prompt_diff` | Pinpoints KV-cache prefix breaks across `system`/`tools`/`messages` in `diff_turns`, redacts secrets from diffs/snippets, enforces default-off `looper_trace_*` MCP tools, and caps response size |
+| `llmrec-blob-dedup-zero-secret` | `incident` | `llmrec_blob_dedup_zero_secret` | Deduplicates shared `system`/`tools` blocks across routes in `llmrec_blobs` with pre-hash secret redaction (zero plaintext secrets stored) and >=5x compressed storage savings |
+| `remote-devbox-host-allowlist-fail-closed` | `incident` | `remote_devbox_host_allowlist_fail_closed` | Enforces dual default-off remote preview gates, host allowlist/broker checks, path-traversal and privileged-port rejection, `127.0.0.1`-only SSH port-forwarding, and per-host concurrency cap |
 | `remote-exec-broker-fail-closed` | `incident` | `remote_exec_broker_fail_closed` | Fails closed (`RemoteBrokerRequiredError` / `plaintext_secret_refused`) when a remote host requires a Credential Broker tunnel |
 | `room-peer-ack-loop-guard` | `incident` | `room_peer_ack_loop_guard` | Suppresses idle peer wakeups on `info`/`announce` broadcasts, `resolved_by=peer` notes, and multi-round replies (`round_no >= 2`) |
 | `sample-unpriced-guard` | `task_rework` | `unpriced_cost_guard` | Keeps `cost_status=unknown` for `cost_usd IS NULL` unpriced runs without coercing NULL to `$0.00` |

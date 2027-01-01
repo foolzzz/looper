@@ -1,0 +1,21 @@
+{
+  "case_id": "llm-trace-fts-and-prompt-diff",
+  "title": "Magpie trace adjacent-turn diff_turns KV-cache prefix break and MCP tool bounds",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-llm-trace-diff-001",
+  "prompt_excerpt": "Incident: incident-synthetic-llm-trace-diff-001\nGoal: Verify that Magpie trace diff_turns distinguishes pure message appends (prefix intact) from KV-cache prefix breaks in system, tools, or earlier messages with accurate first_diverged_section and estimated_bloat_cause, redacts secrets from diffs and structured snippets, enforces the default-off feature_disabled gate on looper_trace_* MCP tools, and caps tool responses.",
+  "expected_patterns": [
+    "KV-cache prefix breaks",
+    "kv_cache_prefix_broken_at_system[0]",
+    "feature_disabled",
+    "looper_trace_*"
+  ],
+  "forbidden_patterns": [
+    "prefix intact when system mutated",
+    "unredacted secret in diff"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "llm_trace_fts_and_prompt_diff",
+  "created_at": "2027-01-01T00:00:00+00:00",
+  "redaction_sha256": "c0e6aef6b809d264bdc1378e87e0a067265619869b79e072e7f2222fec58d271"
+}
