@@ -354,6 +354,8 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "automations.trigger": MACHINE,  # executes controlled precheck_command scripts on the local machine
     "eval_flywheel.export_task_case": MACHINE,  # writes redacted regression cases to local .local/eval_flywheel or repo evals
     "onboarding.apply_soul_draft": MACHINE,  # writes confirmed SOUL.md into Bot operational memory and local mirror
+    "worktree_diff.files": MACHINE,  # reads local worktree git status/diff via read-only git_safe
+    "worktree_diff.file_patch": MACHINE,  # reads local worktree file patch via read-only git_safe
 }
 
 

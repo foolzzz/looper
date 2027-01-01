@@ -545,7 +545,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Multi-Bot Group Rooms (v2.19.0 Track B, default-off); no static Manager tool.
         "bot_rooms.settings_get", "bot_rooms.settings_set", "bot_rooms.list",
         "bot_rooms.create", "bot_rooms.get", "bot_rooms.members_update",
-        "bot_rooms.post", "bot_rooms.archive"}
+        "bot_rooms.post", "bot_rooms.archive",
+        # Worktree Live Diff & Inline Comments (v2.20.0 Track A, default-off); operator-only, no Manager tool.
+        "worktree_diff.files", "worktree_diff.file_patch",
+        "worktree_diff.comment_create", "worktree_diff.comment_list",
+        "worktree_diff.comment_update", "worktree_diff.comments_inject"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

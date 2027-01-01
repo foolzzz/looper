@@ -3,10 +3,13 @@
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict, deque
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 import logging
 import shutil
+import time
 from uuid import uuid4
 
 from ...db import chat as db_chat
@@ -478,6 +481,107 @@ async def _coalesce_reply_events(
             await asyncio.gather(next_task, return_exceptions=True)
 
 
+_REPLY_RING_SIZE = 200
+_REPLY_RING_TTL_SECONDS = 180.0
+_REPLY_MAX_CORRELATIONS = 512
+
+
+class ReplyEventReplayStore:
+    """Bounded per-``correlation_id`` replay ring for ``operator_chat.reply_events``."""
+
+    def __init__(
+        self,
+        *,
+        ring_size: int = _REPLY_RING_SIZE,
+        ttl_seconds: float = _REPLY_RING_TTL_SECONDS,
+        max_correlations: int = _REPLY_MAX_CORRELATIONS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ring_size = max(1, int(ring_size))
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._max_correlations = max(1, int(max_correlations))
+        self._clock = clock
+        self._rings: OrderedDict[str, deque[tuple[str, int, float, str, dict]]] = OrderedDict()
+        self._seqs: dict[str, int] = {}
+        self._evicted: dict[str, int] = {}
+
+    @staticmethod
+    def parse_cursor(correlation_id: str, last_event_id: str | None) -> int | None:
+        if not isinstance(last_event_id, str):
+            return None
+        raw = last_event_id.strip()
+        prefix = f"{correlation_id}:"
+        if not raw.startswith(prefix):
+            return None
+        seq_str = raw[len(prefix):]
+        return int(seq_str) if seq_str.isdigit() else None
+
+    def _prune_expired(self, now: float) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        for cid in list(self._rings):
+            ring = self._rings[cid]
+            if ring and (now - ring[-1][2]) > self._ttl_seconds:
+                self._rings.pop(cid, None)
+                self._seqs.pop(cid, None)
+                self._evicted.pop(cid, None)
+
+    def record(self, correlation_id: str, kind: str, payload: dict) -> str:
+        now = self._clock()
+        self._prune_expired(now)
+        ring = self._rings.get(correlation_id)
+        if ring is None:
+            while len(self._rings) >= self._max_correlations:
+                old_cid, _ = self._rings.popitem(last=False)
+                self._seqs.pop(old_cid, None)
+                self._evicted.pop(old_cid, None)
+            ring = deque(maxlen=self._ring_size)
+            self._rings[correlation_id] = ring
+        else:
+            self._rings.move_to_end(correlation_id)
+
+        seq = self._seqs.get(correlation_id, 0) + 1
+        self._seqs[correlation_id] = seq
+        event_id = f"{correlation_id}:{seq}"
+        if len(ring) == self._ring_size:
+            self._evicted[correlation_id] = max(self._evicted.get(correlation_id, 0), ring[0][1])
+        ring.append((event_id, seq, now, kind, dict(payload)))
+        return event_id
+
+    def replay_since(
+        self,
+        correlation_id: str,
+        last_event_id: str,
+    ) -> tuple[list[tuple[str, str, dict]], bool, str | None]:
+        """Return ``(missed_frames, needs_resync, reason)`` for ``correlation_id``."""
+        now = self._clock()
+        last_seq = self.parse_cursor(correlation_id, last_event_id)
+        if last_seq is None:
+            return [], True, "stale_cursor"
+        ring = self._rings.get(correlation_id)
+        current_seq = self._seqs.get(correlation_id, 0)
+        if ring is None or last_seq > current_seq:
+            return [], True, "stale_cursor"
+        evicted = self._evicted.get(correlation_id, 0)
+        if last_seq < evicted:
+            return [], True, "stale_cursor"
+        if self._ttl_seconds > 0:
+            for _, s, ts, _, _ in ring:
+                if s == last_seq and (now - ts) > self._ttl_seconds:
+                    return [], True, "ttl_expired"
+        missed = [(eid, s, ts, kind, payload) for (eid, s, ts, kind, payload) in ring if s > last_seq]
+        if self._ttl_seconds > 0 and missed and (now - missed[0][2]) > self._ttl_seconds:
+            return [], True, "ttl_expired"
+        return [(eid, kind, dict(payload)) for (eid, _, _, kind, payload) in missed], False, None
+
+    def current_event_id(self, correlation_id: str) -> str | None:
+        seq = self._seqs.get(correlation_id)
+        return f"{correlation_id}:{seq}" if seq is not None else None
+
+
+_REPLY_REPLAY_STORE = ReplyEventReplayStore()
+
+
 async def stream(server, operation, arguments, principal, headers, writer):
     correlation_id = arguments.get("correlation_id")
     if correlation_id is None:
@@ -487,14 +591,51 @@ async def stream(server, operation, arguments, principal, headers, writer):
                 raise await server._foreign_thread_error(owner)
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                  b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
+    if correlation_id is not None:
+        raw_last_id = (
+            (headers.get("last-event-id") if headers else None)
+            or arguments.get("last_event_id")
+            or ""
+        ).strip()
+        if raw_last_id:
+            from .. import worktree_diff as _worktree_diff
+
+            resume_on = await _worktree_diff.is_sse_resume_enabled()
+            if not resume_on:
+                missed, needs_resync, reason = [], True, "resume_disabled"
+            else:
+                missed, needs_resync, reason = _REPLY_REPLAY_STORE.replay_since(correlation_id, raw_last_id)
+            if needs_resync:
+                resync_payload = json.dumps(
+                    {
+                        "reason": reason or "stale_cursor",
+                        "correlation_id": correlation_id,
+                        "current_event_id": _REPLY_REPLAY_STORE.current_event_id(correlation_id),
+                    },
+                    ensure_ascii=False,
+                )
+                writer.write(f"event: resync_required\ndata: {resync_payload}\n\n".encode("utf-8"))
+                await writer.drain()
+            else:
+                for eid, kind, ev_payload in missed:
+                    payload = json.dumps(ev_payload, ensure_ascii=False)
+                    writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
+                    await writer.drain()
+
     events = (server._web_adapter.iter_chat_events(session_id) if correlation_id is None
               else server._web_adapter.iter_sse_events(correlation_id))
     source = events if correlation_id is None else _coalesce_reply_events(events)
     try:
         # Enter the generator before the first await so cancellation always runs its unsubscribe finally.
         async for event in source:
-            payload = json.dumps(event.get("payload", {}), ensure_ascii=False)
-            writer.write(f"event: {event.get('kind', 'message')}\ndata: {payload}\n\n".encode("utf-8"))
+            kind = event.get("kind", "message")
+            raw_payload = event.get("payload", {})
+            payload = json.dumps(raw_payload, ensure_ascii=False)
+            if correlation_id is not None:
+                eid = _REPLY_REPLAY_STORE.record(correlation_id, kind, raw_payload if isinstance(raw_payload, dict) else {})
+                writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
+            else:
+                writer.write(f"event: {kind}\ndata: {payload}\n\n".encode("utf-8"))
             await writer.drain()
         await writer.drain()
     except ConnectionError:

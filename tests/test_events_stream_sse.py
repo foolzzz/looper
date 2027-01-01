@@ -174,8 +174,9 @@ def test_events_stream_sse_auth_topics_replay_resync_heartbeat_and_cleanup() -> 
             assert connected2["event"] == "connected"
             resync = await _read_sse_frame(r2)
             assert resync["event"] == "resync_required"
-            assert resync["data"]["reason"] == "resync"
+            assert resync["data"]["reason"] == "epoch_mismatch"
             assert resync["data"]["server_epoch"] == "srv42"
+            assert resync["data"]["current_event_id"].startswith("srv42:")
             w2.close()
             await w2.wait_closed()
         finally:
@@ -641,7 +642,14 @@ def test_live_worker_stream_event_tool_call_start_user_tool_result_dedup_and_ste
         tool_ends = [d for d in deltas if d["kind"] == "tool_end"]
         assert len(tool_ends) == 1
         assert tool_ends[0]["text"] == "passed"
-        assert tool_ends[0]["meta"] == {"tool_use_id": "tu-1", "is_error": False, "name": "Bash"}
+        end_meta = tool_ends[0]["meta"]
+        assert end_meta["tool_use_id"] == "tu-1"
+        assert end_meta["tool_call_id"] == "tu-1"
+        assert end_meta["name"] == "Bash"
+        assert end_meta["tool_name"] == "Bash"
+        assert end_meta["is_error"] is False
+        assert end_meta["result_preview"] == "passed"
+        assert isinstance(end_meta["elapsed_ms"], int) and end_meta["elapsed_ms"] >= 0
 
         assistants = [d["text"] for d in deltas if d["kind"] == "assistant"]
         assert assistants == ["All green!"]

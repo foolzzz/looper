@@ -196,6 +196,9 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "bot_rooms.members_update",
     "bot_rooms.post",
     "bot_rooms.archive",
+    "worktree_diff.comment_create",
+    "worktree_diff.comment_update",
+    "worktree_diff.comments_inject",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

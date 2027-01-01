@@ -810,5 +810,11 @@
  "bot_rooms.get": "inside",
  "bot_rooms.members_update": "inside",
  "bot_rooms.post": "inside",
- "bot_rooms.archive": "inside"
+ "bot_rooms.archive": "inside",
+ "worktree_diff.files": "machine",
+ "worktree_diff.file_patch": "machine",
+ "worktree_diff.comment_create": "inside",
+ "worktree_diff.comment_list": "inside",
+ "worktree_diff.comment_update": "inside",
+ "worktree_diff.comments_inject": "inside"
 }

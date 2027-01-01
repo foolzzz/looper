@@ -9,6 +9,7 @@ Pure stdlib asyncio — zero external dependencies. Serves:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import html
 import json
@@ -783,6 +784,8 @@ class AgentHTTPServer:
 
     async def stop(self) -> None:
         self._stopping = True
+        with contextlib.suppress(Exception):
+            self._broadcaster.announce_draining(reason="restart", retry_ms=1500)
         attention.use_status_checks(None, owner=self._checks_now)
         remote_access = getattr(self, "_remote_access", None)
         if remote_access is not None:
@@ -3005,7 +3008,7 @@ class AgentHTTPServer:
         topic_filter: set[str] | None = (
             {item.strip() for item in raw_topics.split(",") if item.strip()} if raw_topics else None
         )
-        last_event_id = (query.get("last_event_id") or headers.get("last-event-id") or "").strip()
+        last_event_id = (headers.get("last-event-id") or query.get("last_event_id") or "").strip()
         device_id = principal.device_id
         sub = self._broadcaster.subscribe_events("*", device_id=device_id)
         try:
@@ -3023,19 +3026,28 @@ class AgentHTTPServer:
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            writer.write(f"id: {current_id}\nevent: connected\ndata: {connected_data}\n\n".encode("utf-8"))
+            writer.write(f"retry: 2000\nid: {current_id}\nevent: connected\ndata: {connected_data}\n\n".encode("utf-8"))
             await writer.drain()
 
             replayed_ids: set[str] = set()
             if last_event_id:
-                missed, needs_resync = self._broadcaster.replay_since(last_event_id)
+                from . import worktree_diff as _worktree_diff
+
+                resume_on = await _worktree_diff.is_sse_resume_enabled()
+                if not resume_on:
+                    missed, needs_resync, resync_reason = [], True, "resume_disabled"
+                else:
+                    missed, needs_resync, resync_reason = self._broadcaster.replay_since_with_reason(last_event_id)
                 if needs_resync:
                     resync_id = self._broadcaster.current_event_id
+                    reason_str = resync_reason or "stale_cursor"
+                    logger.info("sse.replay.resync_required reason=%s last_event_id=%s", reason_str, last_event_id)
                     resync_data = json.dumps(
                         {
-                            "reason": "resync",
+                            "reason": reason_str,
                             "server_epoch": self._broadcaster.server_epoch,
                             "seq": self._broadcaster.seq,
+                            "current_event_id": resync_id,
                         },
                         ensure_ascii=False,
                         separators=(",", ":"),
@@ -3043,6 +3055,7 @@ class AgentHTTPServer:
                     writer.write(f"id: {resync_id}\nevent: resync_required\ndata: {resync_data}\n\n".encode("utf-8"))
                     await writer.drain()
                 else:
+                    logger.info("sse.replay.hit replayed=%d last_event_id=%s", len(missed), last_event_id)
                     for eid, tid, ev in missed:
                         replayed_ids.add(eid)
                         topic = str(ev.get("type") or "task.activity")
