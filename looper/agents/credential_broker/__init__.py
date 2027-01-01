@@ -236,10 +236,19 @@ async def attach_broker_route(
     if broker is None or not broker.running or not broker.loopback_url:
         return launch
 
-    # Avoid colliding with llmrec active translation/recording proxy routes.
+    # Avoid colliding with llmrec active translation routes (which hold their own
+    # local token and resolve upstream API keys on the host).
+    from ..llmrec import LlmrecRoute, RouteKind
+    from ..llmrec.gateway import translated
+
     llmrec = getattr(launch, "llmrec", None)
     if llmrec is not None and getattr(llmrec, "local_token", None):
         return launch
+    try:
+        if getattr(launch, "runtime", None) is not None and translated(launch):
+            return launch
+    except AttributeError:
+        pass
 
     profile = getattr(launch, "profile", None)
     runtime_spec = getattr(profile, "runtime", None)
@@ -334,7 +343,14 @@ async def attach_broker_route(
         uds_path=str(broker.uds_path) if broker.uds_path is not None else None,
         upstream_base_url=upstream_base_url,
     )
-    return replace(launch, credential_broker_route=route)
+    updated = replace(launch, credential_broker_route=route)
+    if isinstance(llmrec, LlmrecRoute) and llmrec.kind is RouteKind.RECORD:
+        from ..llmrec import control as llmrec_control
+
+        chained_upstream = broker_upstream_url(route, protocol=protocol)
+        if llmrec_control.retarget_upstream(llmrec.id, chained_upstream):
+            updated = replace(updated, llmrec=replace(llmrec, upstream=chained_upstream))
+    return updated
 
 
 async def release_broker_route(launch: Any, *, reason: str = "run_finished") -> bool:
@@ -353,31 +369,49 @@ async def release_broker_route(launch: Any, *, reason: str = "run_finished") -> 
         return False
 
 
+def broker_upstream_url(route: BrokerRoute, *, protocol: str = "") -> str:
+    """Return the broker loopback URL that a recording proxy should forward to."""
+    eff_protocol = protocol or route.protocol
+    routed = route.routed_base_url
+    if route.runtime_type in ("claude-code", "agy"):
+        return routed
+    if route.runtime_type == "dsh" and eff_protocol != "openai-chat":
+        return routed
+    return f"{routed}/v1"
+
+
 def build_runtime_broker_env(
     runtime_type: str,
     route: BrokerRoute,
     *,
     protocol: str = "",
+    base_url_override: str | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     """Compute ``(env_to_set, env_to_unset)`` for a brokered child runtime.
 
     Guarantees 0 plaintext real API keys or OAuth tokens remain in the child
-    environment; only the short-lived ``lcb_`` token and local broker route URL
-    are exposed.
+    environment; only the short-lived ``lcb_`` token and local proxy route URL
+    are exposed. When ``base_url_override`` is provided (for example, an active
+    ``llmrec`` recording route chained in front of the broker), the child's
+    base URL points at ``base_url_override`` while keeping the ``lcb_`` token.
     """
-    routed = route.routed_base_url
     eff_protocol = protocol or route.protocol
+    target_base = (
+        base_url_override.rstrip("/")
+        if base_url_override
+        else broker_upstream_url(route, protocol=eff_protocol)
+    )
     unset = set(SENSITIVE_PROVIDER_ENV_VARS)
     to_set: dict[str, str] = {}
 
     if runtime_type == "claude-code":
-        to_set["ANTHROPIC_BASE_URL"] = routed
+        to_set["ANTHROPIC_BASE_URL"] = target_base
         to_set["ANTHROPIC_API_KEY"] = route.token
         unset.discard("ANTHROPIC_API_KEY")
         # Prevent child from reading host/pooled Claude OAuth credentials directly.
         unset.add("CLAUDE_CONFIG_DIR")
     elif runtime_type == "codex":
-        to_set["OPENAI_BASE_URL"] = f"{routed}/v1"
+        to_set["OPENAI_BASE_URL"] = target_base
         to_set["OPENAI_API_KEY"] = route.token
         to_set["LOOPER_PROVIDER_API_KEY"] = route.token
         unset.discard("OPENAI_API_KEY")
@@ -386,20 +420,20 @@ def build_runtime_broker_env(
         to_set["DEEPSEEK_API_KEY"] = route.token
         unset.discard("DEEPSEEK_API_KEY")
         if eff_protocol == "openai-chat":
-            to_set["OPENAI_BASE_URL"] = f"{routed}/v1"
+            to_set["OPENAI_BASE_URL"] = target_base
             unset.add("ANTHROPIC_BASE_URL")
         else:
-            to_set["ANTHROPIC_BASE_URL"] = routed
+            to_set["ANTHROPIC_BASE_URL"] = target_base
             unset.add("OPENAI_BASE_URL")
     elif runtime_type == "agy":
-        to_set["AGY_LLM_GATEWAY_URL"] = routed
+        to_set["AGY_LLM_GATEWAY_URL"] = target_base
         to_set["AGY_LLM_GATEWAY_TOKEN"] = route.token
     elif runtime_type == "grok":
-        to_set["XAI_BASE_URL"] = f"{routed}/v1"
+        to_set["XAI_BASE_URL"] = target_base
         to_set["XAI_API_KEY"] = route.token
         unset.discard("XAI_API_KEY")
     else:
-        to_set["OPENAI_BASE_URL"] = f"{routed}/v1"
+        to_set["OPENAI_BASE_URL"] = target_base
         to_set["OPENAI_API_KEY"] = route.token
         unset.discard("OPENAI_API_KEY")
 
@@ -412,16 +446,23 @@ def apply_broker_env(
     runtime_type: str,
     route: BrokerRoute,
     protocol: str = "",
+    base_url_override: str | None = None,
 ) -> dict[str, str]:
     """Return a copy of ``env`` rewritten to route through ``route`` with zero real secrets."""
-    to_set, to_unset = build_runtime_broker_env(runtime_type, route, protocol=protocol)
+    to_set, to_unset = build_runtime_broker_env(
+        runtime_type,
+        route,
+        protocol=protocol,
+        base_url_override=base_url_override,
+    )
     result = {k: v for k, v in env.items() if k not in to_unset}
     result.update(to_set)
-    # Ensure loopback broker traffic bypasses ambient HTTP(S)_PROXY settings.
+    # Ensure loopback broker/llmrec traffic bypasses ambient HTTP(S)_PROXY settings.
     no_proxy_entries = [part.strip() for part in result.get("NO_PROXY", "").split(",") if part.strip()]
-    for host in ("127.0.0.1", "localhost"):
-        if host not in no_proxy_entries:
-            no_proxy_entries.append(host)
+    if no_proxy_entries != ["*"]:
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in no_proxy_entries:
+                no_proxy_entries.append(host)
     joined = ",".join(no_proxy_entries)
     result["NO_PROXY"] = joined
     result["no_proxy"] = joined
@@ -449,6 +490,7 @@ __all__ = [
     "UpstreamCredentialResolver",
     "apply_broker_env",
     "attach_broker_route",
+    "broker_upstream_url",
     "build_runtime_broker_env",
     "build_upstream_target",
     "current_broker_route",

@@ -2963,13 +2963,13 @@ class WorkerPool:
         from ..llmrec.control import attach
         from .. import credential_broker
 
-        launch = await attach(launch, agent_id=worker_id, task_id=parent_task_id or None,
-                              step_id=payload.get("task_id") or None, cwd=work_dir)
         launch = await credential_broker.attach_broker_route(
             launch,
             run_id=worker_id,
             session_key=parent_task_id or worker_id,
         )
+        launch = await attach(launch, agent_id=worker_id, task_id=parent_task_id or None,
+                              step_id=payload.get("task_id") or None, cwd=work_dir)
         if parent_task_id and outbound_hook.known_enabled() and await db_tasks.untrusted_inputs(parent_task_id):
             # Outside content went into the task: while the review is on, the run's tool calls are checked
             # (RFC section 6.3), or it does not start; the Planner decides what to do then.

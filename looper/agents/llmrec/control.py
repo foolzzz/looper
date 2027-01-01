@@ -703,6 +703,34 @@ class ProxyControl:
             elif route and self._pending_record_ids.get(route.id) == record_id:
                 self._pending_record_ids.pop(route.id)
 
+    def retarget_upstream(self, route_id: str, upstream: str) -> bool:
+        """Atomically update a recording route's upstream URL (e.g. to chain through Credential Broker)."""
+        if not ROUTE_ID.fullmatch(route_id):
+            return False
+        path = self.runtime_root / ROUTES_DIR / f"{route_id}.json"
+        route = RouteFile.read(path)
+        if route is None or route.kind != RouteKind.RECORD:
+            return False
+        updated = replace(route, upstream=upstream)
+        updated.write(path)
+        if self._resident.get(route.agent_id) and self._resident[route.agent_id].id == route_id:
+            self._resident[route.agent_id] = updated
+        return True
+
+    def end_route(self, route_id: str) -> bool:
+        """Mark a recording route as ended (used when a long-lived session stops)."""
+        if not ROUTE_ID.fullmatch(route_id):
+            return False
+        path = self.runtime_root / ROUTES_DIR / f"{route_id}.json"
+        route = RouteFile.read(path, allow_legacy=True)
+        if route is None:
+            return False
+        replace(route, record_id=None, ended_at=route.ended_at or _now()).write(path)
+        self._pending_record_ids.pop(route_id, None)
+        if self._resident.get(route.agent_id) and self._resident[route.agent_id].id == route_id:
+            self._resident.pop(route.agent_id, None)
+        return True
+
     async def cache_reported(self, route_id: str, record_id: int) -> bool | None:
         """Proxy evidence for this run; unavailable or evicted evidence stays unknown."""
         state = await self._read_state()
@@ -757,3 +785,23 @@ def release(record_id, *, end_route):
             _control.release(record_id, end_route=end_route)
         except (OSError, ValueError):
             logger.warning("could not release request recording route")
+
+
+def retarget_upstream(route_id: str, upstream: str) -> bool:
+    if _control is None:
+        return False
+    try:
+        return _control.retarget_upstream(route_id, upstream)
+    except (OSError, ValueError):
+        logger.warning("could not retarget request recording route")
+        return False
+
+
+def end_route(route_id: str) -> bool:
+    if _control is None:
+        return False
+    try:
+        return _control.end_route(route_id)
+    except (OSError, ValueError):
+        logger.warning("could not end request recording route")
+        return False
