@@ -23,6 +23,7 @@ dependencies = [
   "PyYAML>=6,<7",
   "jsonschema>=4.23,<5",
   "cryptography>=46,<47",
+  "zstandard>=0.23,<1; python_version < '3.14'",
 ]
 
 [project.urls]

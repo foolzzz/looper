@@ -228,3 +228,100 @@ def test_unknown_anthropic_content_delta_marks_stream_gap():
     assert result.record_gap == 'unparsable_stream'
     assert result.response_body is None
     assert 'compaction_delta' in result.response_raw
+
+
+def _zstd_compress(data: bytes, *, streaming: bool = False) -> bytes:
+    try:
+        from compression import zstd as _zstd
+        if streaming:
+            comp = _zstd.ZstdCompressor()
+            return comp.compress(data) + comp.flush()
+        return _zstd.compress(data)
+    except ImportError:
+        import zstandard as _zstandard
+        if streaming:
+            comp = _zstandard.ZstdCompressor().compressobj()
+            return comp.compress(data) + comp.flush()
+        return _zstandard.ZstdCompressor().compress(data)
+
+
+@pytest.mark.parametrize('case,encoding,invalid', [
+    ('single_frame', 'zstd', False),
+    ('streaming_no_content_size', 'zstd', False),
+    ('multi_frame', 'zstd', False),
+    ('x_zstd_alias', 'x-zstd', False),
+    ('truncated', 'zstd', True),
+    ('invalid_tail', 'zstd', True),
+])
+def test_zstd_request_capture(case, encoding, invalid):
+    raw_req = json.dumps({
+        'model': 'gpt-5.3-codex',
+        'instructions': 'Be concise.',
+        'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'hello'}]}],
+        'stream': True,
+    }).encode()
+    single = _zstd_compress(raw_req)
+    compressed = {
+        'single_frame': single,
+        'streaming_no_content_size': _zstd_compress(raw_req, streaming=True),
+        'multi_frame': _zstd_compress(raw_req[:40], streaming=True) + _zstd_compress(raw_req[40:]),
+        'x_zstd_alias': single,
+        'truncated': single[:-3],
+        'invalid_tail': single + b'not zstd',
+    }[case]
+    sse = (
+        'event: response.completed\n'
+        'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed",'
+        '"output":[],"usage":{"input_tokens":10,"output_tokens":2}}}\n\n'
+    ).encode()
+    result = build_capture(
+        request_body=compressed,
+        response_data=sse,
+        path='/backend-api/codex/responses',
+        request_headers={'content-type': 'application/json', 'content-encoding': encoding},
+        response_headers={'content-type': ''},
+    )
+    assert result.record_gap == ('body_encoding_unparsed' if invalid else None)
+    if not invalid:
+        assert result.model == 'gpt-5.3-codex'
+        assert result.stream is True
+        assert result.output_tokens == 2
+
+
+@pytest.mark.parametrize('tail', [
+    'single_frame_chunked',
+    'streaming_no_content_size',
+    'second_member',
+    'invalid_tail',
+    'truncated_member',
+])
+def test_zstd_capture_chunk_boundaries(tail):
+    payload = b''.join(f'data: {json.dumps(event)}\n\n'.encode() for event in events())
+    first = _zstd_compress(payload)
+    streaming = _zstd_compress(payload, streaming=True)
+    chunks = {
+        'single_frame_chunked': [first[i:i + 17] for i in range(0, len(first), 17)],
+        'streaming_no_content_size': [streaming[i:i + 13] for i in range(0, len(streaming), 13)],
+        'second_member': [_zstd_compress(payload[:25], streaming=True), _zstd_compress(payload[25:])],
+        'invalid_tail': [first, b'not zstd'],
+        'truncated_member': [first, _zstd_compress(payload)[:10]],
+    }[tail]
+    buffer = _ResponseBuffer('zstd')
+    for chunk in chunks:
+        buffer.append(chunk)
+    buffer.finish()
+    invalid = tail in ('invalid_tail', 'truncated_member')
+    assert buffer.failed is invalid
+    for decoded, gap in [(None, False), (bytes(buffer.decoded), buffer.failed)]:
+        result = build_capture(
+            request_body=b'{}',
+            response_data=b''.join(chunks),
+            decoded_response=decoded,
+            encoding_gap=gap,
+            path='/v1/messages',
+            response_headers={'content-type': 'text/event-stream', 'content-encoding': 'zstd'},
+        )
+        assert result.record_gap == ('body_encoding_unparsed' if invalid else None)
+        if not invalid:
+            assert result.output_tokens == 3
+            assert result.response_body['stop_reason'] == 'end_turn'
