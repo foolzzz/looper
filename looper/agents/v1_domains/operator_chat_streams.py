@@ -92,11 +92,6 @@ SCHEMAS = {
     "OperatorChatMessage": _object({"message_id": _STR, "role": {"const": "assistant"},
         "content": _STR, "created_at": _STR}, closed=True),
     "OperatorChatHeartbeat": _object({}, closed=True),
-    "OperatorChatResyncRequired": _object(
-        {"reason": _STR, "correlation_id": _STR, "current_event_id": _NULL_STR},
-        ["reason"],
-        closed=True,
-    ),
     # The adapter forwards other bus messages with their original payload fields.
     "OperatorChatSystemEvent": _object({"type": _STR}),
 }
@@ -104,8 +99,7 @@ _EVENTS = {kind: {"data": {"$ref": "#/components/schemas/OperatorChat" + name}} 
     ("answer.delta", "AnswerDelta"), ("answer.thinking", "AnswerThinking"), ("answer.final", "AnswerFinal"),
     ("turn.started", "TurnStarted"), ("agent.phase", "AgentPhase"),
     ("agent.tool.start", "AgentToolStart"), ("agent.tool", "AgentTool"), ("task.event", "TaskEvent"),
-    ("chat.message", "Message"), ("heartbeat", "Heartbeat"), ("resync_required", "ResyncRequired"),
-    ("system.event", "SystemEvent"))}
+    ("chat.message", "Message"), ("heartbeat", "Heartbeat"), ("system.event", "SystemEvent"))}
 RESULTS = {}
 
 
@@ -134,10 +128,10 @@ OPERATIONS = (
                     ["filename", "content_base64"], closed=True)), "maxItems": PER_MESSAGE_MAX}},
             ["text"], closed=True), _object({"correlation_id": _STR}, closed=True),
         risk="write", operator_only=True),
-    _stream("reply_events", {"correlation_id": _ID, "last_event_id": _STR}, ["correlation_id"],
+    _stream("reply_events", {"correlation_id": _ID}, ["correlation_id"],
         "Follow one dashboard reply until its final answer or timeout; unknown correlations end immediately.",
         ("answer.delta", "answer.thinking", "answer.final", "turn.started", "agent.phase", "heartbeat",
-         "resync_required", "system.event", "agent.tool.start", "agent.tool", "task.event")),
+         "system.event", "agent.tool.start", "agent.tool", "task.event")),
     _stream("thread_events", {"session_id": _ID, "manager": _STR}, ["session_id"],
         "Follow saved answers and autonomous messages in an open dashboard thread, checking its Manager owner.",
         ("chat.message", "task.event", "heartbeat")),
@@ -598,8 +592,6 @@ async def stream(server, operation, arguments, principal, headers, writer):
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                  b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
     if correlation_id is not None:
-        writer.write(b"retry: 2000\n\n")
-        await writer.drain()
         raw_last_id = (
             (headers.get("last-event-id") if headers else None)
             or arguments.get("last_event_id")
@@ -627,7 +619,7 @@ async def stream(server, operation, arguments, principal, headers, writer):
             else:
                 for eid, kind, ev_payload in missed:
                     payload = json.dumps(ev_payload, ensure_ascii=False)
-                    writer.write(f"id: {eid}\nevent: {kind}\ndata: {payload}\n\n".encode("utf-8"))
+                    writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
                     await writer.drain()
 
     events = (server._web_adapter.iter_chat_events(session_id) if correlation_id is None
@@ -641,7 +633,7 @@ async def stream(server, operation, arguments, principal, headers, writer):
             payload = json.dumps(raw_payload, ensure_ascii=False)
             if correlation_id is not None:
                 eid = _REPLY_REPLAY_STORE.record(correlation_id, kind, raw_payload if isinstance(raw_payload, dict) else {})
-                writer.write(f"id: {eid}\nevent: {kind}\ndata: {payload}\n\n".encode("utf-8"))
+                writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
             else:
                 writer.write(f"event: {kind}\ndata: {payload}\n\n".encode("utf-8"))
             await writer.drain()

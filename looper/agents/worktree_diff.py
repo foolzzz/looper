@@ -255,38 +255,72 @@ def _paths_match(a: str | None, b: str | None) -> bool:
         return False
 
 
-async def _collect_allowed_worktree_roots(*, pool: Any = None) -> dict[str, Path]:
-    """Collect allowlisted worktree roots keyed by aliases (project id/name/dir, dispatch_id, work_dir)."""
+def _build_allowlist_sync(pairs: Sequence[tuple[str | None, str | None]]) -> dict[str, Path]:
     mapping: dict[str, Path] = {}
-
-    def _register(alias: str | None, raw_path: str | None) -> None:
+    for alias, raw_path in pairs:
         if not raw_path or not isinstance(raw_path, str):
-            return
+            continue
         cleaned = raw_path.strip()
         if not cleaned:
-            return
+            continue
         p = Path(cleaned)
         if not p.is_dir():
-            return
+            continue
         resolved = p.resolve()
         mapping[cleaned] = resolved
         mapping[str(resolved)] = resolved
         if alias and alias.strip():
             mapping[alias.strip()] = resolved
+    return mapping
+
+
+def _match_allowed_root_sync(
+    cleaned: str,
+    allowed_roots: Mapping[str, Path] | Sequence[Path],
+) -> Path | None:
+    if isinstance(allowed_roots, Mapping):
+        if cleaned in allowed_roots:
+            return Path(allowed_roots[cleaned]).resolve()
+        for root in allowed_roots.values():
+            if _paths_match(cleaned, str(root)):
+                return Path(root).resolve()
+        return None
+    for root in allowed_roots:
+        rp = Path(root).resolve()
+        if cleaned == str(rp) or cleaned == str(root) or _paths_match(cleaned, str(rp)):
+            return rp
+    return None
+
+
+def _resolve_candidate_in_allowlist_sync(cleaned: str, allowlist: Mapping[str, Path]) -> Path | None:
+    if cleaned in allowlist:
+        return allowlist[cleaned]
+    try:
+        resolved_candidate = str(Path(cleaned).resolve())
+        if resolved_candidate in allowlist:
+            return allowlist[resolved_candidate]
+    except OSError:
+        pass
+    return None
+
+
+async def _collect_allowed_worktree_roots(*, pool: Any = None) -> dict[str, Path]:
+    """Collect allowlisted worktree roots keyed by aliases (project id/name/dir, dispatch_id, work_dir)."""
+    pairs: list[tuple[str | None, str | None]] = []
 
     with contextlib.suppress(Exception):
         projects = await db_projects.list_projects(pool=pool)
         for proj in projects or ():
             proj_dir = proj.get("directory") or proj.get("work_dir") or proj.get("path")
-            _register(proj.get("id"), proj_dir)
-            _register(proj.get("name"), proj_dir)
+            pairs.append((proj.get("id"), proj_dir))
+            pairs.append((proj.get("name"), proj_dir))
 
     with contextlib.suppress(Exception):
         dispatches = await db_live_workers.list_dispatches(states=_ACTIVE_WORKER_STATES, pool=pool)
         for row in dispatches or ():
             wdir = row.get("work_dir")
-            _register(row.get("id"), wdir)
-            _register(row.get("task_id"), wdir)
+            pairs.append((row.get("id"), wdir))
+            pairs.append((row.get("task_id"), wdir))
 
     with contextlib.suppress(Exception):
         from ..db.connection import get_pool
@@ -294,9 +328,9 @@ async def _collect_allowed_worktree_roots(*, pool: Any = None) -> dict[str, Path
         conn = pool or get_pool()
         records = await conn.fetch("SELECT task_id, path FROM step_workspaces WHERE path IS NOT NULL")
         for rec in records or ():
-            _register(rec.get("task_id"), rec.get("path"))
+            pairs.append((rec.get("task_id"), rec.get("path")))
 
-    return mapping
+    return await asyncio.to_thread(_build_allowlist_sync, pairs)
 
 
 async def resolve_worktree_root(
@@ -315,17 +349,9 @@ async def resolve_worktree_root(
         )
 
     if allowed_roots is not None:
-        if isinstance(allowed_roots, Mapping):
-            if cleaned in allowed_roots:
-                return Path(allowed_roots[cleaned]).resolve()
-            for root in allowed_roots.values():
-                if _paths_match(cleaned, str(root)):
-                    return Path(root).resolve()
-        else:
-            for root in allowed_roots:
-                rp = Path(root).resolve()
-                if cleaned == str(rp) or cleaned == str(root) or _paths_match(cleaned, str(rp)):
-                    return rp
+        matched = await asyncio.to_thread(_match_allowed_root_sync, cleaned, allowed_roots)
+        if matched is not None:
+            return matched
         raise PublicOpError(
             ErrorCode.FORBIDDEN,
             f"worktree_key {cleaned!r} is not in the registered worktree allowlist",
@@ -333,14 +359,9 @@ async def resolve_worktree_root(
         )
 
     allowlist = await _collect_allowed_worktree_roots(pool=pool)
-    if cleaned in allowlist:
-        return allowlist[cleaned]
-    try:
-        resolved_candidate = str(Path(cleaned).resolve())
-        if resolved_candidate in allowlist:
-            return allowlist[resolved_candidate]
-    except OSError:
-        pass
+    matched = await asyncio.to_thread(_resolve_candidate_in_allowlist_sync, cleaned, allowlist)
+    if matched is not None:
+        return matched
     raise PublicOpError(
         ErrorCode.FORBIDDEN,
         f"worktree_key {cleaned!r} is not a registered project, step workspace, or active live worker",
@@ -510,27 +531,29 @@ def _parse_numstat_z(raw: bytes) -> dict[str, tuple[int, int, bool]]:
     return stats
 
 
-def _sniff_file_sync(path: Path) -> tuple[bool, int, int]:
-    """Return ``(is_binary, byte_size, line_count_estimate)`` for an untracked file without OOM."""
+def _sniff_untracked_file_sync(path: Path) -> tuple[bool, bool, int, int]:
+    """Return ``(is_regular_file, is_binary, byte_size, line_count_estimate)`` without OOM."""
+    if not path.is_file() or path.is_symlink():
+        return False, False, 0, 0
     try:
         st = path.stat()
     except OSError:
-        return False, 0, 0
+        return False, False, 0, 0
     size = int(st.st_size)
     try:
         with path.open("rb") as fh:
             head = fh.read(BINARY_SNIFF_BYTES)
             if b"\x00" in head:
-                return True, size, 0
+                return True, True, size, 0
             if size <= MAX_FILE_PATCH_BYTES:
                 rest = fh.read(MAX_FILE_PATCH_BYTES - len(head) + 1)
                 data = head + rest
                 lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
-                return False, size, lines
+                return True, False, size, lines
             lines = head.count(b"\n") + (1 if head and not head.endswith(b"\n") else 0)
-            return False, size, lines
+            return True, False, size, lines
     except OSError:
-        return False, size, 0
+        return False, False, 0, 0
 
 
 async def list_worktree_files(
@@ -613,11 +636,10 @@ async def list_worktree_files(
         file_truncated = False
         if entry["status"] == "untracked":
             full_path = repo_root / path
-            if full_path.is_file() and not full_path.is_symlink():
-                is_bin, byte_size, line_est = await asyncio.to_thread(_sniff_file_sync, full_path)
-                if not is_bin:
-                    adds = line_est
-                    file_truncated = byte_size > MAX_FILE_PATCH_BYTES
+            is_reg, is_bin, byte_size, line_est = await asyncio.to_thread(_sniff_untracked_file_sync, full_path)
+            if is_reg and not is_bin:
+                adds = line_est
+                file_truncated = byte_size > MAX_FILE_PATCH_BYTES
         total_additions += adds
         total_deletions += dels
         files_out.append({
@@ -718,22 +740,24 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
     return hunks, additions, deletions
 
 
-def _read_untracked_bounded_sync(full_path: Path) -> tuple[bool, bool, int, str]:
-    """Read an untracked file up to ``MAX_FILE_PATCH_BYTES`` safely.
+def _read_untracked_bounded_sync(full_path: Path) -> tuple[bool, bool, bool, int, str]:
+    """Read an untracked regular file up to ``MAX_FILE_PATCH_BYTES`` safely.
 
-    Returns ``(is_binary, truncated, total_byte_size, text)``.
+    Returns ``(is_regular_file, is_binary, truncated, total_byte_size, text)``.
     """
+    if not full_path.is_file() or full_path.is_symlink():
+        return False, False, False, 0, ""
     st = full_path.stat()
     total_size = int(st.st_size)
     with full_path.open("rb") as fh:
         raw = fh.read(MAX_FILE_PATCH_BYTES + 1)
     if b"\x00" in raw[:BINARY_SNIFF_BYTES]:
-        return True, False, total_size, ""
+        return True, True, False, total_size, ""
     truncated = len(raw) > MAX_FILE_PATCH_BYTES
     if truncated:
         raw = raw[:MAX_FILE_PATCH_BYTES]
     text = raw.decode("utf-8", errors="replace")
-    return False, truncated, total_size, text
+    return True, False, truncated, total_size, text
 
 
 async def get_file_patch(
@@ -842,10 +866,10 @@ async def get_file_patch(
     else:
         # Might be an untracked file on disk.
         full_path = repo_root / clean_path
-        if full_path.is_file() and not full_path.is_symlink():
-            is_bin, file_trunc, total_size, content_text = await asyncio.to_thread(
-                _read_untracked_bounded_sync, full_path
-            )
+        is_reg, is_bin, file_trunc, total_size, content_text = await asyncio.to_thread(
+            _read_untracked_bounded_sync, full_path
+        )
+        if is_reg:
             byte_size = total_size
             status = "untracked"
             if is_bin:
