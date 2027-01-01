@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey } from "react";
 import {
+  Activity,
   BookOpen,
   Bot,
   CalendarClock,
@@ -49,6 +50,10 @@ import {
   listPlaybooks,
   type DigitalEmployeePlaybook,
 } from "@/lib/api-digital-employees";
+import {
+  searchLlmTraces,
+  type LlmTraceSearchItem,
+} from "@/lib/api-llm-traces";
 import { dispatchOpenImportSession } from "@/lib/api-session-import";
 import { applyLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
@@ -95,6 +100,7 @@ type PaletteGroupId =
   | "pool"
   | "playbooks"
   | "tasks"
+  | "traces"
   | "navigation"
   | "theme";
 
@@ -303,6 +309,7 @@ export function CommandPalette({
   const [poolAccounts, setPoolAccounts] = useState<ProviderPoolAccount[]>(() => paletteIndexCache.poolAccounts);
   const [playbooks, setPlaybooks] = useState<DigitalEmployeePlaybook[]>(() => paletteIndexCache.playbooks);
   const [taskMatches, setTaskMatches] = useState<SelectCandidate[]>([]);
+  const [traceMatches, setTraceMatches] = useState<LlmTraceSearchItem[]>([]);
   const [searchingTasks, setSearchingTasks] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -417,22 +424,31 @@ export function CommandPalette({
     const trimmed = query.trim();
     if (!trimmed) {
       setTaskMatches([]);
+      setTraceMatches([]);
       setSearchingTasks(false);
       return;
     }
     const ctrl = new AbortController();
     setSearchingTasks(true);
     const timer = window.setTimeout(() => {
-      tasksSelect({ selection: trimmed }, ctrl.signal).then((res) => {
+      const tasksPromise = tasksSelect({ selection: trimmed }, ctrl.signal).then((res) => {
         if (ctrl.signal.aborted) return;
         const rows = res.kind === "one" && res.task ? [res.task] : res.kind === "candidates" ? (res.candidates ?? []) : [];
         setTaskMatches(rows);
-        setSearchingTasks(false);
       }).catch(() => {
-        if (!ctrl.signal.aborted) {
-          setTaskMatches([]);
-          setSearchingTasks(false);
-        }
+        if (!ctrl.signal.aborted) setTaskMatches([]);
+      });
+      const tracesPromise = trimmed.length >= 2
+        ? searchLlmTraces({ query: trimmed, limit: 8 }, ctrl.signal).then((res) => {
+            if (!ctrl.signal.aborted) setTraceMatches(res.items ?? []);
+          }).catch(() => {
+            if (!ctrl.signal.aborted) setTraceMatches([]);
+          })
+        : Promise.resolve().then(() => {
+            if (!ctrl.signal.aborted) setTraceMatches([]);
+          });
+      void Promise.all([tasksPromise, tracesPromise]).finally(() => {
+        if (!ctrl.signal.aborted) setSearchingTasks(false);
       });
     }, DEBOUNCE_MS);
     return () => {
@@ -453,6 +469,7 @@ export function CommandPalette({
     const groupPool = tx("多账号配额池", "Account Pool");
     const groupPlaybooks = tx("Bot Playbook", "Bot Playbooks");
     const groupTasks = tx("任务", "Tasks");
+    const groupTraces = tx("LLM Traces", "LLM Traces");
     const groupNav = tx("导航与设置", "Navigation & settings");
     const groupTheme = tx("外观主题", "Appearance");
 
@@ -790,6 +807,28 @@ export function CommandPalette({
         keywords: `${task.title ?? ""} ${task.task_id} ${task.project_name ?? ""} ${task.status}`,
         icon: ListTodo,
         run: () => onNavigateWork(`task/${encodeURIComponent(task.task_id)}`),
+      });
+    }
+
+    for (const trace of traceMatches) {
+      const targetTaskId = trace.task_id;
+      out.push({
+        id: `trace:${String(trace.id)}`,
+        groupId: "traces",
+        group: groupTraces,
+        title: `#${String(trace.id)} · ${trace.model || "LLM"}`,
+        subtitle: [trace.snippet, trace.tool_names.slice(0, 3).join(", "), `${trace.duration_ms}ms`]
+          .filter(Boolean)
+          .join(" · "),
+        badge: trace.error ? tx("错误", "Error") : trace.cache_miss ? "Miss" : undefined,
+        badgeTone: trace.error ? "danger" : trace.cache_miss ? "warning" : "default",
+        keywords: `trace llm prompt ${String(trace.id)} ${trace.model} ${trace.snippet} ${trace.tool_names.join(" ")}`,
+        icon: Activity,
+        run: () => {
+          if (targetTaskId) {
+            window.location.hash = `tasks/${encodeURIComponent(targetTaskId)}?inspector=trace&request=${encodeURIComponent(String(trace.id))}`;
+          }
+        },
       });
     }
 

@@ -54,8 +54,10 @@ import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { formatUsd } from "@/lib/usage";
 import { ProjectBackgroundField, backgroundTooLong } from "@/components/project-background-field";
 import { TaskWorkspaceField, type WorkspaceChoice } from "@/components/task-workspace-field";
+import { RemoteHostPicker } from "@/components/remote-host-picker";
 import { WorkflowField, useWorkflows } from "@/components/workflows";
 import { TaskDetailRoute } from "./task-detail";
+import { TaskBoardPage } from "./task-board";
 
 // Chip order only; the backend defines the statuses each filter covers and counts them.
 const STATUS_FILTERS = [
@@ -418,6 +420,8 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const scheduleFilter = params.get("schedule") || "";
   const managerFilter = params.get("manager") || "";
   const searchFilter = params.get("query") || "";
+  const isBoardView = params.get("view") === "board";
+  const [newExecutionHost, setNewExecutionHost] = useState("");
   // A group or schedule link with no status lists every task. `scheduled=include` does not.
   const statusScope = Boolean(groupFilter) || scheduleFilter !== "";
   const selected = parseStatuses(params.get("status"), statusScope);
@@ -855,6 +859,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       advisor_profile_id: createAdvisorOn && newAdvisorProfile ? newAdvisorProfile : undefined,
       workspace_mode: newWorkspace.mode || undefined,
       base: newWorkspace.base.trim() || undefined,
+      ...(newExecutionHost ? { execution_host: newExecutionHost } : {}),
     };
     try {
       const result = await createTask(
@@ -939,6 +944,39 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
     );
   }
 
+  if (isBoardView && !selectedTaskId) {
+    return (
+      <div className="flex h-full flex-col">
+        <div className="flex shrink-0 items-center justify-end border-b border-border/60 bg-card/50 px-4 py-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              const next = new URLSearchParams(query || "");
+              next.delete("view");
+              onNavigate?.("", next.toString());
+            }}
+            className="text-xs text-muted-foreground hover:text-foreground"
+          >
+            {tx("切换传统列表", "Switch to Classic List")}
+          </button>
+        </div>
+        <div className="min-h-0 flex-1">
+          <TaskBoardPage
+            projectId={projectFilter || undefined}
+            onOpenTask={(id, opts) => {
+              const p = new URLSearchParams();
+              if (opts?.pane) p.set("pane", opts.pane);
+              if (opts?.inspector) p.set("inspector", opts.inspector);
+              const suffix = p.toString();
+              onNavigate?.(encodeURIComponent(id), suffix);
+            }}
+            onCreateTask={openCreate}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -951,6 +989,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-open-task-board=""
+            onClick={() => {
+              const next = new URLSearchParams(query || "");
+              next.set("view", "board");
+              onNavigate?.("", next.toString());
+            }}
+            className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
+          >
+            {tx("进度看板", "Board View")}
+          </button>
           <button
             type="button"
             onClick={openCreate}
@@ -1567,6 +1617,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 projectId={isNewProject ? null : newProject || null}
                 value={newWorkspace}
                 onChange={setNewWorkspace}
+              />
+              <RemoteHostPicker
+                value={newExecutionHost}
+                onChange={setNewExecutionHost}
+                lazy
               />
               {workflows.rows.length > 0 && (
                 <details
