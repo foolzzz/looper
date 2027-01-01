@@ -308,6 +308,47 @@
         background: var(--ok-bg);
         border-color: transparent;
       }
+      .pill.diff {
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-color: var(--accent-border);
+        cursor: pointer;
+      }
+      .pill.diff:hover {
+        background: var(--btn-hover);
+      }
+      .steer-inline-row {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin: 2px 4px 4px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        border: 1px solid var(--accent-border);
+        background: var(--bg);
+      }
+      .steer-inline-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 22px;
+        padding: 0 6px;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--fg);
+        font-size: 11px;
+        font-family: inherit;
+        outline: none;
+      }
+      .steer-inline-input:focus {
+        border-color: var(--accent);
+      }
+      .steer-send-btn {
+        height: 22px;
+        padding: 0 7px;
+        font-size: 10.5px;
+      }
       .row-actions {
         display: flex;
         align-items: center;
@@ -723,6 +764,12 @@
       let preferredTerminalApp = null;
       const collapsedGroups = new Set();
       let elapsedTimer = null;
+      let worktreeDiffAvailable = true;
+      const diffSummaryCache = new Map();
+      const diffSummaryInFlight = new Set();
+      let activeSteerDispatchId = null;
+      const steerDraftByDispatch = new Map();
+      let sendingSteerDispatchId = null;
 
       function tx(zh, en) {
         return locale === "zh" ? zh : en;
@@ -967,9 +1014,120 @@
         return hit ? hit.label : tx("终端", "Terminal");
       }
 
+      function ensureWorktreeDiffSummary(worktreeKey) {
+        if (!worktreeKey || !worktreeDiffAvailable || typeof api.getWorktreeDiffSummary !== "function") {
+          return;
+        }
+        if (diffSummaryCache.has(worktreeKey) || diffSummaryInFlight.has(worktreeKey)) {
+          return;
+        }
+        diffSummaryInFlight.add(worktreeKey);
+        void api
+          .getWorktreeDiffSummary({ worktreeKey, limit: 200 })
+          .then((res) => {
+            if (!res) return;
+            if (!res.supported || !res.enabled) {
+              worktreeDiffAvailable = false;
+              diffSummaryCache.clear();
+              return;
+            }
+            if (res.ok) {
+              diffSummaryCache.set(worktreeKey, res);
+              renderTree();
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            diffSummaryInFlight.delete(worktreeKey);
+          });
+      }
+
+      async function submitWorkerQuickSteer(worker) {
+        if (!worker || !worker.dispatchId || sendingSteerDispatchId === worker.dispatchId) return;
+        const body = (steerDraftByDispatch.get(worker.dispatchId) || "").trim();
+        if (!body || typeof api.sendFleetQuickSteer !== "function") return;
+        sendingSteerDispatchId = worker.dispatchId;
+        renderTree();
+        setFooterStatus(tx("正在发送纠偏指令…", "Sending quick steer…"), "");
+        try {
+          const res = await api.sendFleetQuickSteer({
+            taskId: worker.taskId || "*",
+            dispatchId: worker.dispatchId,
+            to: worker.dispatchId,
+            body,
+            delivery: "steer",
+          });
+          if (res && res.ok) {
+            steerDraftByDispatch.delete(worker.dispatchId);
+            activeSteerDispatchId = null;
+            const isQueued = res.deliveryMode === "queued";
+            setFooterStatus(
+              isQueued
+                ? tx("已排队，将在本轮结束后执行", "Queued for next turn")
+                : tx("已实时纠偏 Worker", "Steered worker mid-turn"),
+              "ok",
+            );
+          } else {
+            setFooterStatus(
+              (res && res.error) || tx("纠偏发送失败", "Failed to send steer"),
+              "error",
+            );
+          }
+        } catch (err) {
+          setFooterStatus(
+            err instanceof Error ? err.message : tx("纠偏发送失败", "Failed to send steer"),
+            "error",
+          );
+        } finally {
+          sendingSteerDispatchId = null;
+          renderTree();
+        }
+      }
+
       function makeActionButtons(opts) {
         const wrap = document.createElement("div");
         wrap.className = "row-actions";
+
+        if (opts.dirPath && typeof api.jumpToWorktreeDiff === "function") {
+          const diffBtn = document.createElement("button");
+          diffBtn.type = "button";
+          diffBtn.className = "icon-btn";
+          diffBtn.textContent = "±";
+          diffBtn.title = tx("查看实时 Diff", "Open Live Diff");
+          diffBtn.setAttribute("aria-label", diffBtn.title);
+          diffBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void api.jumpToWorktreeDiff({
+              worktreeKey: opts.dirPath,
+              dispatchId: opts.dispatchId || null,
+              routeHash: opts.routeHash,
+            });
+            void api.closeFleetPopover();
+          });
+          wrap.appendChild(diffBtn);
+        }
+
+        if (opts.worker && typeof api.sendFleetQuickSteer === "function") {
+          const steerBtn = document.createElement("button");
+          steerBtn.type = "button";
+          steerBtn.className = "icon-btn";
+          steerBtn.textContent = "⚡";
+          steerBtn.title = tx("快速纠偏 (Mid-Turn Steer)", "Quick Steer");
+          steerBtn.setAttribute("aria-label", steerBtn.title);
+          steerBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const id = opts.worker.dispatchId;
+            activeSteerDispatchId = activeSteerDispatchId === id ? null : id;
+            renderTree();
+            if (activeSteerDispatchId === id) {
+              requestAnimationFrame(() => {
+                const inp = treeScrollEl.querySelector(`input[data-steer-dispatch="${CSS.escape(id)}"]`);
+                if (inp) inp.focus();
+              });
+            }
+          });
+          wrap.appendChild(steerBtn);
+        }
 
         const popBtn = document.createElement("button");
         popBtn.type = "button";
@@ -1158,6 +1316,30 @@
             wc.textContent = `⚡${group.workingWorkers}/${group.totalWorkers}`;
             top.appendChild(wc);
           }
+          if (group.resolvedWorkDir) {
+            ensureWorktreeDiffSummary(group.resolvedWorkDir);
+            const diffSum = diffSummaryCache.get(group.resolvedWorkDir);
+            if (diffSum && diffSum.enabled && diffSum.fileCount > 0) {
+              const diffPill = document.createElement("span");
+              diffPill.className = "pill diff";
+              diffPill.textContent = tx(`${diffSum.fileCount} 文件`, `${diffSum.fileCount}f`);
+              diffPill.title = tx(
+                `${diffSum.fileCount} 个变更文件 (+${diffSum.totalAdditions}/-${diffSum.totalDeletions})，点击查看 Diff`,
+                `${diffSum.fileCount} changed files (+${diffSum.totalAdditions}/-${diffSum.totalDeletions}) — click for Live Diff`,
+              );
+              diffPill.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (typeof api.jumpToWorktreeDiff === "function") {
+                  void api.jumpToWorktreeDiff({
+                    worktreeKey: group.resolvedWorkDir,
+                    routeHash: group.routeHash,
+                  });
+                  void api.closeFleetPopover();
+                }
+              });
+              top.appendChild(diffPill);
+            }
+          }
 
           main.appendChild(top);
           row.appendChild(main);
@@ -1235,6 +1417,32 @@
                 wTop.appendChild(wt);
               }
 
+              if (resolvedWorkDir) {
+                ensureWorktreeDiffSummary(resolvedWorkDir);
+                const wDiff = diffSummaryCache.get(resolvedWorkDir);
+                if (wDiff && wDiff.enabled && wDiff.fileCount > 0) {
+                  const wDiffPill = document.createElement("span");
+                  wDiffPill.className = "pill diff";
+                  wDiffPill.textContent = `±${wDiff.fileCount}`;
+                  wDiffPill.title = tx(
+                    `${wDiff.fileCount} 个变更文件 (+${wDiff.totalAdditions}/-${wDiff.totalDeletions})`,
+                    `${wDiff.fileCount} changed files (+${wDiff.totalAdditions}/-${wDiff.totalDeletions})`,
+                  );
+                  wDiffPill.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    if (typeof api.jumpToWorktreeDiff === "function") {
+                      void api.jumpToWorktreeDiff({
+                        worktreeKey: resolvedWorkDir,
+                        dispatchId: worker.dispatchId,
+                        routeHash: wHash,
+                      });
+                      void api.closeFleetPopover();
+                    }
+                  });
+                  wTop.appendChild(wDiffPill);
+                }
+              }
+
               const actRow = document.createElement("div");
               actRow.className = "worker-activity";
 
@@ -1268,9 +1476,58 @@
                   title: `${botLabel} › ${seatLabel}`,
                   dirPath: resolvedWorkDir,
                   terminalKey: `worker:${worker.dispatchId}`,
+                  dispatchId: worker.dispatchId,
+                  worker,
                 }),
               );
               list.appendChild(wRow);
+
+              if (activeSteerDispatchId === worker.dispatchId) {
+                const steerRow = document.createElement("div");
+                steerRow.className = "steer-inline-row";
+                steerRow.style.marginLeft = `${6 + indentPx}px`;
+                steerRow.addEventListener("click", (e) => e.stopPropagation());
+
+                const steerInput = document.createElement("input");
+                steerInput.type = "text";
+                steerInput.className = "steer-inline-input";
+                steerInput.dataset.steerDispatch = worker.dispatchId;
+                steerInput.placeholder = tx(
+                  `快速纠偏 ${seatLabel}…`,
+                  `Quick steer ${seatLabel}…`,
+                );
+                steerInput.value = steerDraftByDispatch.get(worker.dispatchId) || "";
+                steerInput.disabled = sendingSteerDispatchId === worker.dispatchId;
+                steerInput.addEventListener("input", () => {
+                  steerDraftByDispatch.set(worker.dispatchId, steerInput.value);
+                });
+                steerInput.addEventListener("keydown", (e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void submitWorkerQuickSteer(worker);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    activeSteerDispatchId = null;
+                    renderTree();
+                  }
+                });
+                steerRow.appendChild(steerInput);
+
+                const sendBtn = document.createElement("button");
+                sendBtn.type = "button";
+                sendBtn.className = "primary steer-send-btn";
+                sendBtn.textContent =
+                  sendingSteerDispatchId === worker.dispatchId
+                    ? tx("发送中…", "Sending…")
+                    : tx("纠偏", "Steer");
+                sendBtn.disabled = sendingSteerDispatchId === worker.dispatchId;
+                sendBtn.addEventListener("click", () => {
+                  void submitWorkerQuickSteer(worker);
+                });
+                steerRow.appendChild(sendBtn);
+                list.appendChild(steerRow);
+              }
             }
             card.appendChild(list);
           }
@@ -1853,6 +2110,19 @@
           }
           if (ev && (ev.type === "bot_mail.updated" || ev.type === "bot_room.message")) {
             void refreshBotCollabSummary();
+          }
+          if (ev && (ev.type === "worktree_diff.updated" || ev.type === "resync_required")) {
+            if (ev.type === "resync_required") {
+              worktreeDiffAvailable = true;
+              diffSummaryCache.clear();
+              void refreshNeedsYouWorkItems();
+              void refreshBotCollabSummary();
+            } else if (ev.data && typeof ev.data.worktree_key === "string") {
+              diffSummaryCache.delete(ev.data.worktree_key);
+            } else {
+              diffSummaryCache.clear();
+            }
+            renderTree();
           }
         });
       }

@@ -314,6 +314,48 @@ describe("fleet-pulse", () => {
     expect(store.ingestEvent({ type: "gate.changed", data: {} })).toEqual({ shouldResync: true });
     expect(store.ingestEvent({ type: "task.changed", data: {} })).toEqual({ shouldResync: true });
 
+    // Structured tool_start / tool_end metadata formatting
+    store.ingestEvent({
+      type: "live_worker.delta",
+      data: {
+        dispatch_id: "lw-2",
+        task_id: "t-2",
+        seat_key: "coder",
+        kind: "tool_start",
+        text: "",
+        meta: {
+          tool_call_id: "tc-1",
+          tool_name: "Bash",
+          args_summary: "npm test",
+        },
+      },
+    });
+    vi.advanceTimersByTime(250);
+    expect(store.getSnapshot().activeWorkers.find((w) => w.dispatchId === "lw-2")?.currentActivity).toBe(
+      "Bash · npm test",
+    );
+
+    store.ingestEvent({
+      type: "live_worker.delta",
+      data: {
+        dispatch_id: "lw-2",
+        task_id: "t-2",
+        seat_key: "coder",
+        kind: "tool_end",
+        text: "",
+        meta: {
+          tool_call_id: "tc-1",
+          tool_name: "Bash",
+          args_summary: "npm test",
+          elapsed_ms: 142,
+        },
+      },
+    });
+    vi.advanceTimersByTime(250);
+    expect(store.getSnapshot().activeWorkers.find((w) => w.dispatchId === "lw-2")?.currentActivity).toBe(
+      "Bash · npm test (142ms)",
+    );
+
     store.dispose();
   });
 });

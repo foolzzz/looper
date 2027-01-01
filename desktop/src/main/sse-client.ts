@@ -26,12 +26,14 @@ export const RENDERER_FORWARD_TOPICS = new Set<string>([
   "live_worker.state",
   "room.message",
   "resync_required",
+  "server_draining",
   "work_item.updated",
   "work_item.needs_you",
   "automation.run_updated",
   "contract_gate.blocked",
   "bot_mail.updated",
   "bot_room.message",
+  "worktree_diff.updated",
 ]);
 
 export const FLEET_PULSE_TOPICS = new Set<string>([
@@ -43,6 +45,7 @@ export const FLEET_PULSE_TOPICS = new Set<string>([
   "work_item.updated",
   "work_item.needs_you",
   "contract_gate.blocked",
+  "worktree_diff.updated",
 ]);
 
 export interface WorkItemUpdatedEventPayload {
@@ -102,6 +105,20 @@ export interface BotRoomMessageEventPayload {
   wakeSuppressedReason: string | null;
   autoRoundCount: number;
   createdAt: string | null;
+}
+
+export interface WorktreeDiffUpdatedEventPayload {
+  worktreeKey: string;
+  action: string;
+  commentIds: string[];
+  injectedRunId: string | null;
+  openCount: number;
+  ts: string | null;
+}
+
+export interface ServerDrainingEventPayload {
+  reason: string;
+  retryMs: number;
 }
 
 export interface SseFrame {
@@ -481,16 +498,70 @@ export function isBotRoomOperatorEscalation(payload: BotRoomMessageEventPayload)
   return payload.wakeSuppressedReason === "auto_round_limit";
 }
 
-export function buildSseStreamUrl(baseUrl: string, topics?: string[]): string {
+export const MIN_DRAIN_RETRY_MS = 500;
+export const MAX_DRAIN_RETRY_MS = 5_000;
+export const DEFAULT_DRAIN_RETRY_MS = 1_500;
+
+export function clampDrainRetryMs(raw: unknown): number {
+  const num =
+    typeof raw === "number" && Number.isFinite(raw)
+      ? Math.floor(raw)
+      : DEFAULT_DRAIN_RETRY_MS;
+  return Math.max(MIN_DRAIN_RETRY_MS, Math.min(MAX_DRAIN_RETRY_MS, num));
+}
+
+export function parseWorktreeDiffUpdatedEvent(
+  event: DesktopRealtimeEvent,
+): WorktreeDiffUpdatedEventPayload | null {
+  if (event.type !== "worktree_diff.updated") return null;
+  const worktreeKey = readEventString(event.data, "worktree_key");
+  if (!worktreeKey) return null;
+  return {
+    worktreeKey,
+    action: readEventString(event.data, "action") || "updated",
+    commentIds: readEventStringArray(event.data, "comment_ids"),
+    injectedRunId: readEventString(event.data, "injected_run_id") || null,
+    openCount: Math.max(0, readEventInt(event.data, "open_count", 0)),
+    ts: readEventString(event.data, "ts") || null,
+  };
+}
+
+export function parseServerDrainingEvent(
+  event: DesktopRealtimeEvent,
+  frameRetryMs?: number | null,
+): ServerDrainingEventPayload | null {
+  if (event.type !== "server_draining") return null;
+  const rawRetry =
+    typeof event.data.retry_ms === "number" && Number.isFinite(event.data.retry_ms)
+      ? event.data.retry_ms
+      : typeof frameRetryMs === "number" && Number.isFinite(frameRetryMs)
+        ? frameRetryMs
+        : DEFAULT_DRAIN_RETRY_MS;
+  return {
+    reason: readEventString(event.data, "reason") || "restart",
+    retryMs: clampDrainRetryMs(rawRetry),
+  };
+}
+
+export function buildSseStreamUrl(
+  baseUrl: string,
+  topics?: string[],
+  lastEventId?: string | null,
+): string {
   const origin = new URL(baseUrl).origin;
   const cleanedTopics = (topics ?? [])
     .map((t) => t.trim())
     .filter((t) => t.length > 0);
-  if (cleanedTopics.length === 0) {
-    return `${origin}/api/v1/events/stream`;
+  const cleanedCursor = typeof lastEventId === "string" ? lastEventId.trim() : "";
+  const params = new URLSearchParams();
+  if (cleanedTopics.length > 0) {
+    params.set("topics", cleanedTopics.join(","));
   }
-  const params = new URLSearchParams({ topics: cleanedTopics.join(",") });
-  return `${origin}/api/v1/events/stream?${params.toString()}`;
+  if (cleanedCursor.length > 0) {
+    params.set("last_event_id", cleanedCursor);
+  }
+  const qs = params.toString();
+  return qs ? `${origin}/api/v1/events/stream?${qs}` : `${origin}/api/v1/events/stream`;
 }
 
 interface StreamingRequestOptions {
@@ -645,6 +716,7 @@ export interface MainSseClientOptions {
   getTarget: () => Promise<SseTargetAuth | null>;
   onEvent: (event: DesktopRealtimeEvent) => void;
   onConnectionChange?: (connected: boolean) => void;
+  onResyncRequired?: (event: DesktopRealtimeEvent) => void;
   backoffScheduleMs?: readonly number[];
   connectTimeoutMs?: number;
 }
@@ -652,13 +724,14 @@ export interface MainSseClientOptions {
 /**
  * Persistent Electron main-process SSE client subscribed to `GET /api/v1/events/stream`.
  * Tracks `Last-Event-ID`, performs exponential reconnect backoff (`1s -> 2s -> 4s -> 8s -> 15s`),
- * handles `connected` and `resync_required`, and notifies connection-state transitions so
- * fallback polling runs only while disconnected.
+ * handles `connected`, `server_draining`, `resync_required`, and macOS sleep/wake resume,
+ * and notifies connection-state transitions so fallback polling runs only while disconnected.
  */
 export class MainSseClient {
   private readonly getTarget: MainSseClientOptions["getTarget"];
   private readonly onEvent: MainSseClientOptions["onEvent"];
   private readonly onConnectionChange?: MainSseClientOptions["onConnectionChange"];
+  private readonly onResyncRequired?: MainSseClientOptions["onResyncRequired"];
   private readonly backoffScheduleMs: readonly number[];
   private readonly connectTimeoutMs: number;
 
@@ -674,6 +747,7 @@ export class MainSseClient {
     this.getTarget = options.getTarget;
     this.onEvent = options.onEvent;
     this.onConnectionChange = options.onConnectionChange;
+    this.onResyncRequired = options.onResyncRequired;
     this.backoffScheduleMs = options.backoffScheduleMs ?? SSE_BACKOFF_SCHEDULE_MS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
   }
@@ -714,6 +788,21 @@ export class MainSseClient {
     void this.connectLoop(this.generation);
   }
 
+  /**
+   * Called on macOS `powerMonitor` resume-from-sleep events. Drops any stale
+   * pre-sleep socket and immediately reconnects while preserving `lastEventId`
+   * so missed frames replay seamlessly (or trigger `resync_required`).
+   */
+  handleSystemResume(): void {
+    if (!this.running) return;
+    this.attempt = 0;
+    this.clearReconnectTimer();
+    this.abortActive();
+    this.setConnected(false);
+    this.generation += 1;
+    void this.connectLoop(this.generation);
+  }
+
   private setConnected(next: boolean): void {
     if (this.connected === next) return;
     this.connected = next;
@@ -735,13 +824,16 @@ export class MainSseClient {
     }
   }
 
-  private scheduleReconnect(gen: number, immediate = false): void {
+  private scheduleReconnect(gen: number, immediate = false, overrideDelayMs?: number): void {
     if (!this.running || gen !== this.generation) return;
     this.clearReconnectTimer();
     this.setConnected(false);
 
     let delayMs: number;
-    if (immediate) {
+    if (typeof overrideDelayMs === "number" && Number.isFinite(overrideDelayMs)) {
+      this.attempt = 0;
+      delayMs = Math.max(0, Math.floor(overrideDelayMs));
+    } else if (immediate) {
       this.attempt = 0;
       delayMs = 50;
     } else {
@@ -775,7 +867,7 @@ export class MainSseClient {
 
     let streamUrl: string;
     try {
-      streamUrl = buildSseStreamUrl(target.baseUrl, target.topics);
+      streamUrl = buildSseStreamUrl(target.baseUrl, target.topics, this.lastEventId);
     } catch {
       this.scheduleReconnect(gen);
       return;
@@ -792,11 +884,11 @@ export class MainSseClient {
     }
 
     let settled = false;
-    const finishAndReconnect = (immediate = false) => {
+    const finishAndReconnect = (immediate = false, overrideDelayMs?: number) => {
       if (settled) return;
       settled = true;
       this.activeAbort = null;
-      this.scheduleReconnect(gen, immediate);
+      this.scheduleReconnect(gen, immediate, overrideDelayMs);
     };
 
     const parser = new SseFrameParser(this.lastEventId);
@@ -843,9 +935,19 @@ export class MainSseClient {
               this.onEvent(parsedEvent);
               continue;
             }
+            if (parsedEvent.type === "server_draining") {
+              const drainInfo = parseServerDrainingEvent(parsedEvent, frame.retryMs);
+              const retryMs = drainInfo ? drainInfo.retryMs : DEFAULT_DRAIN_RETRY_MS;
+              this.attempt = 0;
+              this.onEvent(parsedEvent);
+              res.destroy();
+              finishAndReconnect(false, retryMs);
+              return true;
+            }
             if (parsedEvent.type === "resync_required") {
               this.lastEventId = null;
               parser.lastEventId = null;
+              this.onResyncRequired?.(parsedEvent);
               this.onEvent(parsedEvent);
               res.destroy();
               finishAndReconnect(true);
@@ -892,6 +994,7 @@ export class MainSseClient {
 export interface ReplyEventStreamParams {
   baseUrl: string;
   correlationId: string;
+  lastEventId?: string | null;
   bearerToken?: string | null;
   cookieHeader?: string | null;
   pinnedSha256?: string | null;
@@ -917,9 +1020,16 @@ export function streamOperatorReplyEvents(params: ReplyEventStreamParams): { abo
   } else if (params.cookieHeader && params.cookieHeader.trim()) {
     headers.Cookie = params.cookieHeader.trim();
   }
+  const cleanedLastEventId =
+    typeof params.lastEventId === "string" && params.lastEventId.trim()
+      ? params.lastEventId.trim()
+      : null;
+  if (cleanedLastEventId) {
+    headers["Last-Event-ID"] = cleanedLastEventId;
+  }
 
   let finished = false;
-  const parser = new SseFrameParser();
+  const parser = new SseFrameParser(cleanedLastEventId);
 
   const emitEnd = () => {
     if (finished) return;
@@ -933,11 +1043,16 @@ export function streamOperatorReplyEvents(params: ReplyEventStreamParams): { abo
     params.onError?.(err);
   };
 
+  const reqPayload: Record<string, unknown> = { correlation_id: params.correlationId };
+  if (cleanedLastEventId) {
+    reqPayload.last_event_id = cleanedLastEventId;
+  }
+
   const handle = openStreamingHttpRequest({
     url: `${origin}/api/v1/operator_chat/reply_events`,
     method: "POST",
     headers,
-    body: JSON.stringify({ correlation_id: params.correlationId }),
+    body: JSON.stringify(reqPayload),
     pinnedSha256: params.pinnedSha256,
     connectTimeoutMs: params.connectTimeoutMs ?? 10_000,
     onResponse: (res) => {

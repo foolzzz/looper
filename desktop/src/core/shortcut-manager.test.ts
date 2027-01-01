@@ -6,6 +6,9 @@ import {
   GlobalShortcutManager,
   type GlobalShortcutAdapter,
   type ShortcutStateSnapshot,
+  WORKBENCH_MENU_SHORTCUTS,
+  WORKBENCH_PANE_IDS,
+  getWorkbenchMenuShortcuts,
 } from "./shortcut-manager";
 import { DEFAULT_QUICK_ASK_ACCELERATOR, DEFAULT_WORKBENCH_ACCELERATOR, ShortcutStore } from "./shortcut-store";
 
@@ -369,5 +372,31 @@ describe("GlobalShortcutManager", () => {
     expect(updated.ok).toBe(true);
     expect(updated.state.displayLabel).toBe("⌥⇧Space");
     expect(mock.calls).toHaveLength(0);
+  });
+
+  it("exposes Workbench menu shortcuts for Cmd+K, Cmd+1..4 4-pane switching, and Toggle Live Diff", () => {
+    expect(WORKBENCH_PANE_IDS).toEqual(["chat", "diff", "terminal", "browser"]);
+    expect(WORKBENCH_MENU_SHORTCUTS.map((s) => s.accelerator)).toEqual([
+      "CommandOrControl+K",
+      "CommandOrControl+1",
+      "CommandOrControl+2",
+      "CommandOrControl+3",
+      "CommandOrControl+4",
+      "CommandOrControl+Shift+D",
+    ]);
+
+    const macViews = getWorkbenchMenuShortcuts("darwin");
+    expect(macViews.map((s) => [s.id, s.displayLabel])).toEqual([
+      ["command_palette", "⌘K"],
+      ["pane_chat", "⌘1"],
+      ["pane_diff", "⌘2"],
+      ["pane_terminal", "⌘3"],
+      ["pane_browser", "⌘4"],
+      ["toggle_diff", "⌘⇧D"],
+    ]);
+
+    const winViews = getWorkbenchMenuShortcuts("win32");
+    expect(winViews[0].displayLabel).toBe("Ctrl+K");
+    expect(winViews[2].pane).toBe("diff");
   });
 });

@@ -9,6 +9,92 @@ import {
   validateAccelerator,
 } from "./shortcut-store";
 
+export type WorkbenchPaneId = "chat" | "diff" | "terminal" | "browser";
+
+export const WORKBENCH_PANE_IDS: readonly WorkbenchPaneId[] = [
+  "chat",
+  "diff",
+  "terminal",
+  "browser",
+] as const;
+
+export type WorkbenchMenuShortcutId =
+  | "command_palette"
+  | "pane_chat"
+  | "pane_diff"
+  | "pane_terminal"
+  | "pane_browser"
+  | "toggle_diff";
+
+export interface WorkbenchMenuShortcutDefinition {
+  id: WorkbenchMenuShortcutId;
+  accelerator: string;
+  labelZh: string;
+  labelEn: string;
+  pane?: WorkbenchPaneId;
+  toggle?: boolean;
+}
+
+export interface WorkbenchMenuShortcutView extends WorkbenchMenuShortcutDefinition {
+  displayLabel: string;
+  readableLabel: string;
+}
+
+export const WORKBENCH_MENU_SHORTCUTS: readonly WorkbenchMenuShortcutDefinition[] = [
+  {
+    id: "command_palette",
+    accelerator: "CommandOrControl+K",
+    labelZh: "命令面板…",
+    labelEn: "Command Palette…",
+  },
+  {
+    id: "pane_chat",
+    accelerator: "CommandOrControl+1",
+    labelZh: "切换到对话面板",
+    labelEn: "Focus Chat Pane",
+    pane: "chat",
+  },
+  {
+    id: "pane_diff",
+    accelerator: "CommandOrControl+2",
+    labelZh: "切换到实时 Diff 面板",
+    labelEn: "Focus Live Diff Pane",
+    pane: "diff",
+  },
+  {
+    id: "pane_terminal",
+    accelerator: "CommandOrControl+3",
+    labelZh: "切换到终端面板",
+    labelEn: "Focus Terminal Pane",
+    pane: "terminal",
+  },
+  {
+    id: "pane_browser",
+    accelerator: "CommandOrControl+4",
+    labelZh: "切换到内置浏览器面板",
+    labelEn: "Focus Embedded Browser Pane",
+    pane: "browser",
+  },
+  {
+    id: "toggle_diff",
+    accelerator: "CommandOrControl+Shift+D",
+    labelZh: "切换实时 Diff",
+    labelEn: "Toggle Live Diff",
+    pane: "diff",
+    toggle: true,
+  },
+] as const;
+
+export function getWorkbenchMenuShortcuts(
+  platform: NodeJS.Platform = process.platform,
+): WorkbenchMenuShortcutView[] {
+  return WORKBENCH_MENU_SHORTCUTS.map((item) => ({
+    ...item,
+    displayLabel: formatAcceleratorForDisplay(item.accelerator, platform),
+    readableLabel: formatAcceleratorReadable(item.accelerator, platform),
+  }));
+}
+
 export interface GlobalShortcutAdapter {
   register(accelerator: string, callback: () => void): boolean;
   unregister(accelerator: string): void;

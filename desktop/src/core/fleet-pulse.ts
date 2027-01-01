@@ -910,10 +910,24 @@ export class FleetPulseStore {
 
     const meta =
       data.meta && typeof data.meta === "object" ? (data.meta as Record<string, unknown>) : null;
+    const toolName = asNonEmptyString(meta?.tool_name) ?? asNonEmptyString(meta?.name);
+    const argsSummary = asNonEmptyString(meta?.args_summary);
+    const elapsedMs =
+      typeof meta?.elapsed_ms === "number" && Number.isFinite(meta.elapsed_ms) && meta.elapsed_ms >= 0
+        ? Math.floor(meta.elapsed_ms)
+        : null;
+    const structuredToolSummary =
+      actKind === "tool" && toolName
+        ? rawKind === "tool_end" && elapsedMs !== null
+          ? `${toolName}${argsSummary ? ` · ${argsSummary}` : ""} (${elapsedMs}ms)`
+          : argsSummary
+            ? `${toolName} · ${argsSummary}`
+            : toolName
+        : null;
     const summary =
       actKind === "idle"
         ? null
-        : condenseActivitySummary(meta?.label ?? data.text ?? meta?.name) ??
+        : condenseActivitySummary(meta?.label ?? structuredToolSummary ?? data.text ?? toolName) ??
           (actKind === "thinking" ? "Thinking…" : null);
     const ts = asNonEmptyString(data.ts) ?? new Date().toISOString();
 

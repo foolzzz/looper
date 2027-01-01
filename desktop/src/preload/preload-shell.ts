@@ -106,6 +106,15 @@ import type {
   BotRoomSettings,
   BotRoomsListResult,
 } from "../main/ipc-bot-collab";
+import type {
+  WorkbenchFocusPaneInput,
+  WorkbenchJumpToDiffInput,
+  WorkbenchQuickSteerInput,
+  WorkbenchQuickSteerResult,
+  WorktreeDiffFileSummary,
+  WorktreeDiffSummaryInput,
+  WorktreeDiffSummaryResult,
+} from "../main/ipc-workbench";
 import {
   type ExtractedShellVisualsResult,
   type ShellInlineVisualSpec,
@@ -180,7 +189,14 @@ export type {
   WorkItemStatus,
   WorkItemVia,
   WorkItemWakeSourceKind,
+  WorkbenchFocusPaneInput,
+  WorkbenchJumpToDiffInput,
+  WorkbenchQuickSteerInput,
+  WorkbenchQuickSteerResult,
   WorktreeAppId,
+  WorktreeDiffFileSummary,
+  WorktreeDiffSummaryInput,
+  WorktreeDiffSummaryResult,
 };
 
 export interface ShellGatePreview {
@@ -427,6 +443,24 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:open-worktree-terminal", input),
   getFleetPulse: (): Promise<FleetPulseSnapshot> =>
     ipcRenderer.invoke("looper-shell:get-fleet-pulse"),
+  getWorktreeDiffSummary: (
+    input: WorktreeDiffSummaryInput,
+  ): Promise<WorktreeDiffSummaryResult> =>
+    ipcRenderer.invoke("workbench:worktree-diff-summary", input),
+  sendFleetQuickSteer: (
+    input: WorkbenchQuickSteerInput,
+  ): Promise<WorkbenchQuickSteerResult> =>
+    ipcRenderer.invoke("workbench:quick-steer", input),
+  jumpToWorktreeDiff: (
+    input: WorkbenchJumpToDiffInput,
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("workbench:jump-to-diff", input),
+  openCommandPalette: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("workbench:open-command-palette"),
+  focusWorkbenchPane: (
+    input: WorkbenchFocusPaneInput,
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("workbench:focus-pane", input),
   getIntelligenceHealth: (forceRefresh?: boolean): Promise<IntelligenceHealthSummary> =>
     ipcRenderer.invoke("looper-shell:intelligence-health", Boolean(forceRefresh)),
   openSystemSettingsPane: (

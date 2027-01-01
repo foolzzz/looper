@@ -6,6 +6,7 @@ import {
   SSE_BACKOFF_SCHEDULE_MS,
   SseFrameParser,
   buildSseStreamUrl,
+  clampDrainRetryMs,
   computeSseBackoffMs,
   isBotMailOperatorEscalation,
   isBotRoomOperatorEscalation,
@@ -14,8 +15,10 @@ import {
   parseBotMailUpdatedEvent,
   parseBotRoomMessageEvent,
   parseContractGateBlockedEvent,
+  parseServerDrainingEvent,
   parseWorkItemNeedsYouEvent,
   parseWorkItemUpdatedEvent,
+  parseWorktreeDiffUpdatedEvent,
   shouldForwardEventToRenderers,
   shouldRefreshTrayForEvent,
   streamOperatorReplyEvents,
@@ -136,6 +139,50 @@ describe("SseFrameParser and topic helpers", () => {
     expect(isFleetPulseTopic("work_item.updated")).toBe(true);
     expect(isFleetPulseTopic("work_item.needs_you")).toBe(true);
     expect(isFleetPulseTopic("contract_gate.blocked")).toBe(true);
+    expect(isFleetPulseTopic("worktree_diff.updated")).toBe(true);
+    expect(shouldForwardEventToRenderers("worktree_diff.updated")).toBe(true);
+    expect(shouldForwardEventToRenderers("server_draining")).toBe(true);
+
+    expect(
+      buildSseStreamUrl("http://127.0.0.1:8767", ["worktree_diff.updated"], "ep1:42"),
+    ).toBe(
+      "http://127.0.0.1:8767/api/v1/events/stream?topics=worktree_diff.updated&last_event_id=ep1%3A42",
+    );
+
+    expect(
+      parseWorktreeDiffUpdatedEvent({
+        type: "worktree_diff.updated",
+        event: "worktree_diff.updated",
+        id: "ep1:43",
+        data: {
+          worktree_key: "wt_1",
+          action: "comments_injected",
+          comment_ids: ["wdc_1", "wdc_2"],
+          injected_run_id: "wdr_9",
+          open_count: 0,
+          ts: "2026-12-31T00:00:00Z",
+        },
+      }),
+    ).toEqual({
+      worktreeKey: "wt_1",
+      action: "comments_injected",
+      commentIds: ["wdc_1", "wdc_2"],
+      injectedRunId: "wdr_9",
+      openCount: 0,
+      ts: "2026-12-31T00:00:00Z",
+    });
+
+    expect(clampDrainRetryMs(100)).toBe(500);
+    expect(clampDrainRetryMs(1500)).toBe(1500);
+    expect(clampDrainRetryMs(25000)).toBe(5000);
+    expect(
+      parseServerDrainingEvent({
+        type: "server_draining",
+        event: "server_draining",
+        id: "ep1:44",
+        data: { reason: "restart", retry_ms: 800 },
+      }),
+    ).toEqual({ reason: "restart", retryMs: 800 });
   });
 
   it("parses work_item, automation, and contract_gate SSE payloads", () => {
@@ -419,6 +466,123 @@ describe("MainSseClient", () => {
     expect(connectionStates).toContain(false);
     expect(client.isConnected()).toBe(false);
   });
+
+  it("handles sleep/wake handleSystemResume preserving Last-Event-ID and triggers onResyncRequired on resync_required", async () => {
+    const seenRequests: Array<{ lastEventId?: string; url?: string }> = [];
+    let conn = 0;
+
+    const { url } = await startTestServer((req, res) => {
+      conn += 1;
+      seenRequests.push({
+        lastEventId: req.headers["last-event-id"] as string | undefined,
+        url: req.url,
+      });
+
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+
+      if (conn === 1) {
+        res.write(`id: ep9:10\nevent: worktree_diff.updated\ndata: {"worktree_key":"wt_1","action":"comment_created","open_count":1}\n\n`);
+      } else if (conn === 2) {
+        // After sleep/wake resume, server sends resync_required to trigger snapshot refresh
+        res.write(`event: resync_required\ndata: {"reason":"ttl_expired","server_epoch":"ep9","seq":99}\n\n`);
+      } else {
+        res.write(`id: ep9:100\nevent: work_item.updated\ndata: {"item_id":"wi_1","status":"in_progress"}\n\n`);
+      }
+    });
+
+    const events: DesktopRealtimeEvent[] = [];
+    const resyncEvents: DesktopRealtimeEvent[] = [];
+
+    const client = new MainSseClient({
+      getTarget: async () => ({ baseUrl: url, bearerToken: "tok" }),
+      backoffScheduleMs: [25, 50],
+      onResyncRequired: (ev) => resyncEvents.push(ev),
+      onEvent: (ev) => {
+        events.push(ev);
+        if (ev.type === "worktree_diff.updated") {
+          // Simulate macOS powerMonitor resume-from-sleep event
+          client.handleSystemResume();
+        }
+      },
+    });
+
+    client.start();
+
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error("Timed out waiting for resume+resync")), 4000);
+      const check = setInterval(() => {
+        if (events.some((e) => e.type === "work_item.updated")) {
+          clearTimeout(deadline);
+          clearInterval(check);
+          resolve();
+        }
+      }, 20);
+    });
+
+    client.stop();
+
+    expect(seenRequests.length).toBeGreaterThanOrEqual(3);
+    expect(seenRequests[0].lastEventId).toBeUndefined();
+    // Connection #2 (triggered by handleSystemResume) must carry preserved Last-Event-ID in header + query
+    expect(seenRequests[1].lastEventId).toBe("ep9:10");
+    expect(seenRequests[1].url).toContain("last_event_id=ep9%3A10");
+    // Connection #3 (after resync_required) must clear stale cursor
+    expect(seenRequests[2].lastEventId).toBeUndefined();
+    expect(resyncEvents).toHaveLength(1);
+    expect(resyncEvents[0].data).toMatchObject({ reason: "ttl_expired" });
+  });
+
+  it("handles server_draining by reconnecting with preserved Last-Event-ID", async () => {
+    const seenCursors: Array<string | undefined> = [];
+    let conn = 0;
+
+    const { url } = await startTestServer((req, res) => {
+      conn += 1;
+      seenCursors.push(req.headers["last-event-id"] as string | undefined);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+
+      if (conn === 1) {
+        res.write(`id: ep5:7\nevent: live_worker.delta\ndata: {"type":"live_worker.delta","text":"hi"}\n\n`);
+        res.write(`event: server_draining\ndata: {"reason":"restart","retry_ms":500}\n\n`);
+      } else {
+        res.write(`id: ep5:8\nevent: worktree_diff.updated\ndata: {"worktree_key":"wt_2","action":"updated","open_count":0}\n\n`);
+      }
+    });
+
+    const events: DesktopRealtimeEvent[] = [];
+    const client = new MainSseClient({
+      getTarget: async () => ({ baseUrl: url }),
+      backoffScheduleMs: [5000],
+      onEvent: (ev) => events.push(ev),
+    });
+
+    client.start();
+
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error("Timed out waiting for draining reconnect")), 4000);
+      const check = setInterval(() => {
+        if (events.some((e) => e.type === "worktree_diff.updated")) {
+          clearTimeout(deadline);
+          clearInterval(check);
+          resolve();
+        }
+      }, 20);
+    });
+
+    client.stop();
+
+    expect(seenCursors[0]).toBeUndefined();
+    expect(seenCursors[1]).toBe("ep5:7");
+    expect(events.map((e) => e.type)).toEqual([
+      "live_worker.delta",
+      "server_draining",
+      "worktree_diff.updated",
+    ]);
+  });
 });
 
 describe("streamOperatorReplyEvents", () => {
@@ -473,5 +637,42 @@ describe("streamOperatorReplyEvents", () => {
       name: "Bash",
       label: "Running tests",
     });
+  });
+
+  it("forwards Last-Event-ID header and last_event_id payload when resuming reply_events", async () => {
+    let receivedBody = "";
+    let receivedLastEventId: string | undefined;
+
+    const { url } = await startTestServer((req, res) => {
+      receivedLastEventId = req.headers["last-event-id"] as string | undefined;
+      req.on("data", (chunk) => {
+        receivedBody += chunk;
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`id: corr-xyz:4\nevent: answer.final\ndata: {"text":"Resumed!"}\n\n`);
+        res.end();
+      });
+    });
+
+    const events: DesktopRealtimeEvent[] = [];
+    await new Promise<void>((resolve, reject) => {
+      streamOperatorReplyEvents({
+        baseUrl: url,
+        correlationId: "corr-xyz",
+        lastEventId: "corr-xyz:3",
+        onEvent: (ev) => events.push(ev),
+        onError: reject,
+        onEnd: resolve,
+      });
+    });
+
+    expect(receivedLastEventId).toBe("corr-xyz:3");
+    expect(JSON.parse(receivedBody)).toEqual({
+      correlation_id: "corr-xyz",
+      last_event_id: "corr-xyz:3",
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].id).toBe("corr-xyz:4");
   });
 });
