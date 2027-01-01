@@ -718,6 +718,7 @@
           <div id="subtitle-text" class="subtitle">0 sessions · 0 workers</div>
         </div>
         <div class="header-controls">
+          <button id="btn-open-board" class="ide-cycle-btn" type="button" title="Task Progress Board (⌘⇧B)">Board</button>
           <button id="btn-ide-cycle" class="ide-cycle-btn" type="button" style="display:none" aria-label="Preferred IDE"></button>
           <button id="btn-new-session" class="primary" type="button">+ New</button>
         </div>
@@ -738,6 +739,17 @@
       const api = window.looperShell;
       const titleEl = document.getElementById("title-text");
       const subtitleEl = document.getElementById("subtitle-text");
+      const btnOpenBoard = document.getElementById("btn-open-board");
+      if (btnOpenBoard) {
+        btnOpenBoard.addEventListener("click", () => {
+          if (typeof api.openTaskBoard === "function") {
+            void api.openTaskBoard({ view: "board" });
+          } else {
+            void api.openWorkspaceHash("#tasks?view=board", { popout: false });
+          }
+          void api.closeFleetPopover();
+        });
+      }
       const btnIdeCycle = document.getElementById("btn-ide-cycle");
       const btnNewSession = document.getElementById("btn-new-session");
       const treeScrollEl = document.getElementById("tree-scroll");
@@ -927,6 +939,7 @@
 
           const workingWorkers = bucket.filter((w) => w.state === "working" || w.state === "starting").length;
           const firstChildDir = bucket.find((w) => w.workDir)?.workDir || null;
+          const firstChildTaskId = bucket.find((w) => w.taskId)?.taskId || null;
           if (s) {
             groups.push({
               groupKey: entry.groupKey,
@@ -934,6 +947,7 @@
               botName: s.botName,
               title: s.title,
               projectName: s.projectName,
+              taskId: s.legacyTaskId || firstChildTaskId || null,
               runtimeState: s.runtimeState === "needs_you" ? "needs_you" : (workingWorkers > 0 || s.runtimeState === "working" ? "working" : "idle"),
               waitingGates: s.waitingGates || 0,
               routeHash: sessionHash(s),
@@ -951,6 +965,7 @@
               botName: rw.botName,
               title: rw.taskId || rw.coordinatorSessionKey || rw.title || rw.seatKey,
               projectName: null,
+              taskId: rw.taskId || firstChildTaskId || null,
               runtimeState: workingWorkers > 0 ? "working" : "idle",
               waitingGates: 0,
               routeHash: workerHash(rw),
@@ -1088,6 +1103,26 @@
         const wrap = document.createElement("div");
         wrap.className = "row-actions";
 
+        if (opts.taskId && typeof api.openTaskDetail === "function") {
+          const traceBtn = document.createElement("button");
+          traceBtn.type = "button";
+          traceBtn.className = "icon-btn";
+          traceBtn.textContent = "T";
+          traceBtn.title = tx("查看 LLM Trace", "Inspect LLM Trace");
+          traceBtn.setAttribute("aria-label", traceBtn.title);
+          traceBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            void api.openTaskDetail({
+              taskId: opts.taskId,
+              inspector: "trace",
+              dispatchId: opts.dispatchId || null,
+              worktreeKey: opts.dirPath || null,
+            });
+            void api.closeFleetPopover();
+          });
+          wrap.appendChild(traceBtn);
+        }
+
         if (opts.dirPath && typeof api.jumpToWorktreeDiff === "function") {
           const diffBtn = document.createElement("button");
           diffBtn.type = "button";
@@ -1194,6 +1229,10 @@
         document.title = heading;
         titleEl.textContent = heading;
         btnNewSession.textContent = tx("+ 新建会话", "+ New Session");
+        if (btnOpenBoard) {
+          btnOpenBoard.textContent = tx("看板", "Board");
+          btnOpenBoard.title = tx("任务进度看板 (⌘⇧B)", "Task Progress Board (⌘⇧B)");
+        }
         footerHintEl.textContent = tx("点击或回车跳转 · ⧉ 独立窗 · Esc 关闭", "Click/Enter jump · ⧉ Popout · Esc");
 
         treeScrollEl.textContent = "";
@@ -1245,7 +1284,14 @@
             ? `${botLabel} · ${group.title}\n${group.resolvedWorkDir}`
             : `${botLabel} · ${group.title}`;
           const openGroup = () => {
-            void api.openWorkspaceHash(group.routeHash, { popout: false });
+            if (group.taskId && typeof api.openTaskDetail === "function") {
+              void api.openTaskDetail({
+                taskId: group.taskId,
+                worktreeKey: group.resolvedWorkDir || null,
+              });
+            } else {
+              void api.openWorkspaceHash(group.routeHash, { popout: false });
+            }
             void api.closeFleetPopover();
           };
           row.addEventListener("click", openGroup);
@@ -1349,6 +1395,7 @@
               title: `${botLabel} · ${group.title}`,
               dirPath: group.resolvedWorkDir,
               terminalKey: `session:${group.groupKey}`,
+              taskId: group.taskId || null,
             }),
           );
           card.appendChild(row);
@@ -1477,6 +1524,7 @@
                   dirPath: resolvedWorkDir,
                   terminalKey: `worker:${worker.dispatchId}`,
                   dispatchId: worker.dispatchId,
+                  taskId: worker.taskId || group.taskId || null,
                   worker,
                 }),
               );

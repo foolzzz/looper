@@ -10,6 +10,7 @@ export interface TerminalSessionInfo {
   key?: string;
   reused?: boolean;
   buffer?: string;
+  remoteHost?: string;
 }
 
 export interface TerminalOpenOptions {
@@ -17,6 +18,17 @@ export interface TerminalOpenOptions {
   key?: string;
   /** Reuse an existing live session matching `key` and `cwd` when available (default: true). */
   reuse?: boolean;
+}
+
+export interface RemoteSshTerminalOptions {
+  sshHost: string;
+  remoteWorkdir: string;
+  key?: string;
+  reuse?: boolean;
+  /** Optional explicit allowlist of registered ssh_host entries (fail-closed when provided). */
+  allowedSshHosts?: readonly string[];
+  /** Optional custom ssh binary path for testing or portability (defaults to `ssh`). */
+  sshBin?: string;
 }
 
 export interface TerminalManagerOptions {
@@ -137,6 +149,153 @@ finally:
             pass
 `;
 
+const SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,252}$/;
+const SAFE_REMOTE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SSH_AUTH_SOCK",
+  "LANG",
+  "TERM",
+  "COLORTERM",
+]);
+
+export function validateSshHost(
+  rawHost: string,
+  allowedSshHosts?: readonly string[],
+): string {
+  const host = String(rawHost || "").trim();
+  if (!host || host.startsWith("-") || !SSH_HOST_RE.test(host)) {
+    throw new Error("Invalid SSH host: expected hostname or user@host without leading '-' or spaces");
+  }
+  if (allowedSshHosts && allowedSshHosts.length > 0) {
+    const allowSet = new Set(allowedSshHosts.map((h) => h.trim()).filter(Boolean));
+    if (!allowSet.has(host)) {
+      throw new Error(`SSH host '${host}' is not in the registered execution host allowlist`);
+    }
+  }
+  return host;
+}
+
+export function validateRemoteWorkdir(rawPath: string): string {
+  const dir = String(rawPath || "").trim();
+  if (!dir || (!dir.startsWith("/") && !dir.startsWith("~"))) {
+    throw new Error("Remote working directory must be an absolute or home-relative path");
+  }
+  if (/[\0\r\n]/.test(dir)) {
+    throw new Error("Remote working directory contains invalid control characters");
+  }
+  return dir;
+}
+
+export function buildSafeRemoteSshEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== "string") continue;
+    if (SAFE_REMOTE_ENV_KEYS.has(key) || key.startsWith("LC_")) {
+      out[key] = value;
+    }
+  }
+  out.TERM = "xterm-256color";
+  out.COLORTERM = "truecolor";
+  return out;
+}
+
+function buildSshPtyBridgeScript(sshBin: string, sshArgs: string[]): string {
+  const argvJson = JSON.stringify([sshBin, ...sshArgs]);
+  return `
+import fcntl, json, os, pty, select, signal, struct, sys, termios
+
+ctrl_fd = 3
+argv = json.loads(${JSON.stringify(argvJson)})
+pid, fd = pty.fork()
+if pid == 0:
+    try:
+        os.close(ctrl_fd)
+    except OSError:
+        pass
+    os.execvp(argv[0], argv)
+
+stdin_fd = sys.stdin.fileno()
+stdout_fd = sys.stdout.fileno()
+ctrl_open = True
+ctrl_buf = b""
+
+def _apply_resize(cols, rows):
+    try:
+        winsize = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+        os.kill(pid, signal.SIGWINCH)
+    except OSError:
+        pass
+
+def _handle_term(_sig, _frame):
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, _handle_term)
+
+try:
+    while True:
+        watch = [fd, stdin_fd]
+        if ctrl_open:
+            watch.append(ctrl_fd)
+        r, _, _ = select.select(watch, [], [], 0.2)
+        if fd in r:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            os.write(stdout_fd, data)
+        if stdin_fd in r:
+            data = os.read(stdin_fd, 4096)
+            if not data:
+                break
+            os.write(fd, data)
+        if ctrl_open and ctrl_fd in r:
+            try:
+                chunk = os.read(ctrl_fd, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                ctrl_open = False
+            else:
+                ctrl_buf += chunk
+                while b"\\n" in ctrl_buf:
+                    line, ctrl_buf = ctrl_buf.split(b"\\n", 1)
+                    parts = line.decode("ascii", errors="ignore").strip().split()
+                    if len(parts) == 3 and parts[0] == "resize":
+                        try:
+                            c = int(parts[1])
+                            r_val = int(parts[2])
+                            if 20 <= c <= 500 and 5 <= r_val <= 200:
+                                _apply_resize(c, r_val)
+                        except ValueError:
+                            pass
+        done_pid, status = os.waitpid(pid, os.WNOHANG)
+        if done_pid == pid:
+            break
+finally:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if ctrl_open:
+        try:
+            os.close(ctrl_fd)
+        except OSError:
+            pass
+`;
+}
+
 export function validateTerminalCwd(rawPath: string): string {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed || !path.isAbsolute(trimmed)) {
@@ -156,6 +315,7 @@ interface ManagedTerminalSession {
   ctrl: Writable | null;
   cwd: string;
   key?: string;
+  remoteHost?: string;
   buffer: string;
   lastUsedAt: number;
   exitNotified: boolean;
@@ -337,6 +497,112 @@ export class DesktopTerminalManager {
     });
 
     return { sessionId, cwd, ...(key ? { key } : {}), reused: false, buffer: "" };
+  }
+
+  openRemoteSsh(options: RemoteSshTerminalOptions): TerminalSessionInfo {
+    const sshHost = validateSshHost(options.sshHost, options.allowedSshHosts);
+    const remoteWorkdir = validateRemoteWorkdir(options.remoteWorkdir);
+    const key = options.key?.trim() || undefined;
+    const reuse = options.reuse !== false;
+
+    if (key && reuse) {
+      for (const existing of this.sessions.values()) {
+        if (
+          existing.key === key &&
+          existing.remoteHost === sshHost &&
+          existing.cwd === remoteWorkdir
+        ) {
+          this.promote(existing.sessionId);
+          return {
+            sessionId: existing.sessionId,
+            cwd: existing.cwd,
+            key: existing.key,
+            remoteHost: existing.remoteHost,
+            reused: true,
+            buffer: existing.buffer,
+          };
+        }
+      }
+    }
+
+    while (this.sessions.size >= this.maxSessions) {
+      const oldestKey = this.sessions.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = this.sessions.get(oldestKey);
+      if (!oldest) {
+        this.sessions.delete(oldestKey);
+        continue;
+      }
+      this.terminateEntry(oldest, true);
+    }
+
+    const sessionId = `term-ssh-${crypto.randomBytes(6).toString("hex")}`;
+    const env = buildSafeRemoteSshEnv(process.env);
+    const sshBin = options.sshBin?.trim() || "ssh";
+    // Pass remoteWorkdir via POSIX single-quote escaping inside the remote login shell command.
+    const quotedDir = `'${remoteWorkdir.replace(/'/g, "'\\''")}'`;
+    const sshArgs = [
+      "-tt",
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=10",
+      "--",
+      sshHost,
+      `cd ${quotedDir} && exec "\${SHELL:-/bin/sh}" -l`,
+    ];
+
+    const pythonBin = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+    const bridgeScript = buildSshPtyBridgeScript(sshBin, sshArgs);
+    const proc = spawn(pythonBin, ["-u", "-c", bridgeScript], {
+      env,
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+    });
+    const ctrl = (proc.stdio[3] as Writable | null) ?? null;
+
+    const entry: ManagedTerminalSession = {
+      sessionId,
+      proc,
+      ctrl,
+      cwd: remoteWorkdir,
+      key,
+      remoteHost: sshHost,
+      buffer: "",
+      lastUsedAt: Date.now(),
+      exitNotified: false,
+    };
+    this.sessions.set(sessionId, entry);
+
+    proc.stdout?.on("data", (buf: Buffer) => {
+      const chunk = buf.toString("utf-8");
+      this.appendBuffer(entry, chunk);
+      this.callbacks.onData(sessionId, chunk);
+    });
+    proc.stderr?.on("data", (buf: Buffer) => {
+      const chunk = buf.toString("utf-8");
+      this.appendBuffer(entry, chunk);
+      this.callbacks.onData(sessionId, chunk);
+    });
+    proc.on("exit", (code) => {
+      this.sessions.delete(sessionId);
+      this.notifyExitOnce(entry, code);
+    });
+    proc.on("error", (err) => {
+      const msg = `\r\n[remote terminal error: ${err.message}]\r\n`;
+      this.appendBuffer(entry, msg);
+      this.callbacks.onData(sessionId, msg);
+      this.sessions.delete(sessionId);
+      this.notifyExitOnce(entry, 1);
+    });
+
+    return {
+      sessionId,
+      cwd: remoteWorkdir,
+      ...(key ? { key } : {}),
+      remoteHost: sshHost,
+      reused: false,
+      buffer: "",
+    };
   }
 
   touch(sessionId: string): boolean {

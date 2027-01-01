@@ -109,6 +109,8 @@ export interface DesktopWorkspaceRealtimeEvent {
 }
 
 export type WorkbenchPaneId = "chat" | "diff" | "terminal" | "browser";
+export type TaskInspectorTab = "workers" | "trace" | "collab";
+export type DashboardViewMode = "board" | "list";
 
 export interface WorkbenchFocusPanePayload {
   pane: WorkbenchPaneId;
@@ -122,6 +124,26 @@ export interface WorkbenchJumpToDiffPayload {
   routeHash?: string | null;
 }
 
+export interface WorkbenchOpenDashboardPayload {
+  view?: DashboardViewMode | null;
+  filter?: string | null;
+  projectId?: string | null;
+  botId?: string | null;
+  search?: string | null;
+  toggle?: boolean;
+  routeHash: string;
+}
+
+export interface WorkbenchOpenTaskDetailPayload {
+  taskId: string;
+  pane?: WorkbenchPaneId | null;
+  inspector?: TaskInspectorTab | null;
+  worktreeKey?: string | null;
+  dispatchId?: string | null;
+  filePath?: string | null;
+  routeHash: string;
+}
+
 export interface DesktopPresenceSnapshot {
   idleSeconds: number;
   away: boolean;
@@ -133,13 +155,29 @@ export interface DesktopTerminalOpenOptions {
   reuse?: boolean;
 }
 
+export interface DesktopRemoteTerminalOpenOptions {
+  sshHost: string;
+  remoteWorkdir: string;
+  key?: string;
+  reuse?: boolean;
+  allowedSshHosts?: string[];
+}
+
 export interface DesktopTerminalOpenResult {
   ok: boolean;
   sessionId?: string;
   cwd?: string;
+  remoteHost?: string;
   reused?: boolean;
   buffer?: string;
   error?: string;
+}
+
+export interface EmbeddedBrowserRemotePreviewMeta {
+  forwardId: string;
+  hostId: string;
+  remoteHostLabel?: string;
+  remotePort: number;
 }
 
 export interface EmbeddedBrowserTabSummary {
@@ -153,15 +191,32 @@ export interface EmbeddedBrowserTabSummary {
   state: "open" | "closed";
   humanControl: boolean;
   crashed: boolean;
+  remotePreview?: EmbeddedBrowserRemotePreviewMeta;
 }
 
 export type EmbeddedBrowserTabEvent =
   | { type: "tab-opened"; tab: EmbeddedBrowserTabSummary }
-  | { type: "tab-closed"; tabId: string; worktreeKey: string }
+  | {
+      type: "tab-closed";
+      tabId: string;
+      worktreeKey: string;
+      remotePreview?: EmbeddedBrowserRemotePreviewMeta;
+    }
   | { type: "navigated"; tabId: string; url: string; title: string }
   | { type: "human-control-changed"; tabId: string; active: boolean }
   | { type: "crashed"; tabId: string; reason: string }
   | { type: "cookies-updated"; profileId: string; domains: string[] };
+
+export interface RemotePortForwardInfo {
+  forwardId: string;
+  hostId: string;
+  remotePort: number;
+  localPort: number | null;
+  localUrl: string;
+  taskId?: string | null;
+  worktreeKey?: string | null;
+  healthy?: boolean;
+}
 
 export interface PickedPageElement {
   selectionMode: "element" | "region";
@@ -182,7 +237,42 @@ export interface EmbeddedBrowserBridge {
     sessionKey?: string;
     profileId?: string;
     url: string;
+    remotePreview?: EmbeddedBrowserRemotePreviewMeta;
   }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }>;
+  openRemotePreview(req: {
+    worktreeKey: string;
+    hostId: string;
+    remotePort: number;
+    taskId?: string | null;
+    sessionKey?: string;
+    profileId?: string;
+    remoteHostLabel?: string;
+  }): Promise<{
+    ok: boolean;
+    supported: boolean;
+    enabled: boolean;
+    tab?: EmbeddedBrowserTabSummary;
+    forward?: RemotePortForwardInfo;
+    error?: string;
+    errorCode?: string;
+    reason?: string;
+  }>;
+  stopRemotePreview(
+    forwardId: string,
+  ): Promise<{ ok: boolean; stopped: boolean; tabClosed: boolean; error?: string }>;
+  listRemotePreviews(input?: {
+    hostId?: string | null;
+    taskId?: string | null;
+    worktreeKey?: string | null;
+  }): Promise<{
+    ok: boolean;
+    supported: boolean;
+    enabled: boolean;
+    forwards: RemotePortForwardInfo[];
+    error?: string;
+    errorCode?: string;
+    reason?: string;
+  }>;
   closeTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
   navigate(tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }>;
   reloadTab(tabId: string): Promise<{ ok: boolean; error?: string }>;
@@ -267,6 +357,20 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.on("looper-workspace:jump-to-diff", listener);
     return () => ipcRenderer.removeListener("looper-workspace:jump-to-diff", listener);
   },
+  onOpenDashboard: (
+    callback: (payload: WorkbenchOpenDashboardPayload) => void,
+  ): (() => void) => {
+    const listener = (_ev: unknown, payload: WorkbenchOpenDashboardPayload) => callback(payload);
+    ipcRenderer.on("looper-workspace:open-dashboard", listener);
+    return () => ipcRenderer.removeListener("looper-workspace:open-dashboard", listener);
+  },
+  onOpenTaskDetail: (
+    callback: (payload: WorkbenchOpenTaskDetailPayload) => void,
+  ): (() => void) => {
+    const listener = (_ev: unknown, payload: WorkbenchOpenTaskDetailPayload) => callback(payload);
+    ipcRenderer.on("looper-workspace:open-task-detail", listener);
+    return () => ipcRenderer.removeListener("looper-workspace:open-task-detail", listener);
+  },
   desktopService: {
     status: (): Promise<DesktopServiceStatus> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-status"),
@@ -290,6 +394,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
   terminal: {
     open: (cwd: string, options?: DesktopTerminalOpenOptions): Promise<DesktopTerminalOpenResult> =>
       ipcRenderer.invoke("looper-desktop:terminal-open", cwd, options),
+    openRemote: (options: DesktopRemoteTerminalOpenOptions): Promise<DesktopTerminalOpenResult> =>
+      ipcRenderer.invoke("looper-desktop:terminal-open-remote", options),
     write: (sessionId: string, data: string): Promise<boolean> =>
       ipcRenderer.invoke("looper-desktop:terminal-write", sessionId, data),
     resize: (sessionId: string, cols: number, rows: number): Promise<boolean> =>
@@ -315,8 +421,25 @@ contextBridge.exposeInMainWorld("looperDesktop", {
       sessionKey?: string;
       profileId?: string;
       url: string;
+      remotePreview?: EmbeddedBrowserRemotePreviewMeta;
     }): Promise<{ ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string }> =>
       ipcRenderer.invoke("looper-desktop:browser-open-tab", req),
+    openRemotePreview: (req: {
+      worktreeKey: string;
+      hostId: string;
+      remotePort: number;
+      taskId?: string | null;
+      sessionKey?: string;
+      profileId?: string;
+      remoteHostLabel?: string;
+    }) => ipcRenderer.invoke("looper-desktop:browser-open-remote-preview", req),
+    stopRemotePreview: (forwardId: string) =>
+      ipcRenderer.invoke("looper-desktop:browser-stop-remote-preview", forwardId),
+    listRemotePreviews: (input?: {
+      hostId?: string | null;
+      taskId?: string | null;
+      worktreeKey?: string | null;
+    }) => ipcRenderer.invoke("looper-desktop:browser-list-remote-previews", input),
     closeTab: (tabId: string): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke("looper-desktop:browser-close-tab", tabId),
     navigate: (tabId: string, url: string): Promise<{ ok: boolean; url?: string; error?: string }> =>

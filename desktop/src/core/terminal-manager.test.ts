@@ -3,12 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildSafeRemoteSshEnv,
   clampTerminalSize,
   DesktopTerminalManager,
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_ROWS,
   MIN_TERMINAL_COLS,
   MIN_TERMINAL_ROWS,
+  validateRemoteWorkdir,
+  validateSshHost,
   validateTerminalCwd,
 } from "./terminal-manager.js";
 
@@ -124,6 +127,90 @@ describe("DesktopTerminalManager", () => {
       fs.rmSync(dirA, { recursive: true, force: true });
       fs.rmSync(dirB, { recursive: true, force: true });
       fs.rmSync(dirC, { recursive: true, force: true });
+    }
+  });
+
+  it("validates SSH host allowlist, remote workdir, safe env stripping, and launches remote SSH PTY", async () => {
+    expect(validateSshHost("dev@devbox.example.test", ["dev@devbox.example.test"])).toBe(
+      "dev@devbox.example.test",
+    );
+    expect(() => validateSshHost("-oProxyCommand=evil")).toThrow(/Invalid SSH host/i);
+    expect(() => validateSshHost("host with spaces")).toThrow(/Invalid SSH host/i);
+    expect(() => validateSshHost("unregistered.host", ["dev@devbox.example.test"])).toThrow(
+      /allowlist/i,
+    );
+
+    expect(validateRemoteWorkdir("/workspace/repo")).toBe("/workspace/repo");
+    expect(validateRemoteWorkdir("~/repo")).toBe("~/repo");
+    expect(() => validateRemoteWorkdir("relative/path")).toThrow(/absolute/i);
+    expect(() => validateRemoteWorkdir("/tmp/bad\npath")).toThrow(/control/i);
+
+    const safeEnv = buildSafeRemoteSshEnv({
+      PATH: "/usr/bin:/bin",
+      HOME: "/Users/test",
+      SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+      LC_ALL: "en_US.UTF-8",
+      OPENAI_API_KEY: "sk-secret",
+      AWS_SECRET_ACCESS_KEY: "aws-secret",
+      LOOPER_TOKEN: "tok-secret",
+    });
+    expect(safeEnv.PATH).toBe("/usr/bin:/bin");
+    expect(safeEnv.SSH_AUTH_SOCK).toBe("/tmp/ssh-agent.sock");
+    expect(safeEnv.LC_ALL).toBe("en_US.UTF-8");
+    expect(safeEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(safeEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(safeEnv.LOOPER_TOKEN).toBeUndefined();
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "looper-ssh-stub-"));
+    const fakeSsh = path.join(tmpDir, "fake-ssh");
+    fs.writeFileSync(
+      fakeSsh,
+      "#!/bin/sh\nprintf 'SSH_ARGS:%s\\n' \"$*\"\nexec /bin/sh\n",
+      { mode: 0o755 },
+    );
+
+    let output = "";
+    const manager = new DesktopTerminalManager({
+      onData: (_id, chunk) => {
+        output += chunk;
+      },
+      onExit: () => {},
+    });
+    managers.push(manager);
+
+    try {
+      const info = manager.openRemoteSsh({
+        sshHost: "dev@devbox.example.test",
+        remoteWorkdir: "/workspace/demo",
+        key: "remote:task-1",
+        allowedSshHosts: ["dev@devbox.example.test"],
+        sshBin: fakeSsh,
+      });
+      expect(info.sessionId).toMatch(/^term-ssh-/);
+      expect(info.remoteHost).toBe("dev@devbox.example.test");
+      expect(info.reused).toBe(false);
+
+      const deadline = Date.now() + 4000;
+      while (!output.includes("SSH_ARGS:") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(output).toContain("-tt -o BatchMode=yes -o ConnectTimeout=10 -- dev@devbox.example.test");
+      expect(output).toContain("cd '/workspace/demo'");
+
+      // Reusing by key returns existing session.
+      const reused = manager.openRemoteSsh({
+        sshHost: "dev@devbox.example.test",
+        remoteWorkdir: "/workspace/demo",
+        key: "remote:task-1",
+        allowedSshHosts: ["dev@devbox.example.test"],
+        sshBin: fakeSsh,
+      });
+      expect(reused.sessionId).toBe(info.sessionId);
+      expect(reused.reused).toBe(true);
+
+      expect(manager.close(info.sessionId)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

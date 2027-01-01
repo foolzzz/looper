@@ -15,6 +15,7 @@ import {
   parseBotMailUpdatedEvent,
   parseBotRoomMessageEvent,
   parseContractGateBlockedEvent,
+  parseDashboardTaskBoardUpdatedEvent,
   parseServerDrainingEvent,
   parseWorkItemNeedsYouEvent,
   parseWorkItemUpdatedEvent,
@@ -116,7 +117,33 @@ describe("SseFrameParser and topic helpers", () => {
     expect(shouldRefreshTrayForEvent("desktop_approval.changed")).toBe(true);
     expect(shouldRefreshTrayForEvent("system.changed")).toBe(true);
     expect(shouldRefreshTrayForEvent("resync_required")).toBe(true);
+    expect(shouldRefreshTrayForEvent("dashboard.task_board.updated")).toBe(true);
+    expect(shouldForwardEventToRenderers("dashboard.task_board.updated")).toBe(true);
+    expect(isFleetPulseTopic("dashboard.task_board.updated")).toBe(true);
     expect(shouldRefreshTrayForEvent("live_worker.delta")).toBe(false);
+
+    expect(
+      parseDashboardTaskBoardUpdatedEvent({
+        type: "dashboard.task_board.updated",
+        event: "dashboard.task_board.updated",
+        id: "ep1:50",
+        data: {
+          task_id: "task-99",
+          prev_column: "in_progress",
+          next_column: "needs_you",
+          needs_you_count: 2,
+          active_worker_count: 1,
+          ts: "2027-01-01T00:00:00Z",
+        },
+      }),
+    ).toEqual({
+      taskId: "task-99",
+      prevColumn: "in_progress",
+      nextColumn: "needs_you",
+      needsYouCount: 2,
+      activeWorkerCount: 1,
+      ts: "2027-01-01T00:00:00Z",
+    });
 
     expect(shouldForwardEventToRenderers("live_worker.delta")).toBe(true);
     expect(shouldForwardEventToRenderers("live_worker.state")).toBe(true);

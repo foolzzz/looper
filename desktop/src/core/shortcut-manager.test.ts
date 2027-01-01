@@ -374,10 +374,11 @@ describe("GlobalShortcutManager", () => {
     expect(mock.calls).toHaveLength(0);
   });
 
-  it("exposes Workbench menu shortcuts for Cmd+K, Cmd+1..4 4-pane switching, and Toggle Live Diff", () => {
+  it("exposes Workbench menu shortcuts for Cmd+K, Cmd+Shift+B Task Board, Cmd+1..4 4-pane switching, and Toggle Live Diff", () => {
     expect(WORKBENCH_PANE_IDS).toEqual(["chat", "diff", "terminal", "browser"]);
     expect(WORKBENCH_MENU_SHORTCUTS.map((s) => s.accelerator)).toEqual([
       "CommandOrControl+K",
+      "CommandOrControl+Shift+B",
       "CommandOrControl+1",
       "CommandOrControl+2",
       "CommandOrControl+3",
@@ -388,6 +389,7 @@ describe("GlobalShortcutManager", () => {
     const macViews = getWorkbenchMenuShortcuts("darwin");
     expect(macViews.map((s) => [s.id, s.displayLabel])).toEqual([
       ["command_palette", "⌘K"],
+      ["toggle_task_board", "⌘⇧B"],
       ["pane_chat", "⌘1"],
       ["pane_diff", "⌘2"],
       ["pane_terminal", "⌘3"],
@@ -397,6 +399,7 @@ describe("GlobalShortcutManager", () => {
 
     const winViews = getWorkbenchMenuShortcuts("win32");
     expect(winViews[0].displayLabel).toBe("Ctrl+K");
-    expect(winViews[2].pane).toBe("diff");
+    expect(winViews[1].displayLabel).toBe("Ctrl+Shift+B");
+    expect(winViews[3].pane).toBe("diff");
   });
 });

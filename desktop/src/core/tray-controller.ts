@@ -578,6 +578,11 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
       ...(workbenchAccel ? { accelerator: workbenchAccel } : {}),
       action: { type: "open-workbench" },
     },
+    {
+      label: tx("任务进度看板", "Task Progress Board"),
+      accelerator: "CommandOrControl+Shift+B",
+      action: { type: "open-workbench", hash: "#tasks?view=board" },
+    },
   ];
 
   const pendingBotMail = Math.max(0, Math.round(input.pendingBotMailCount || 0));
@@ -652,6 +657,13 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
           taskId: gate.taskId,
           step: gate.step,
           hash: gateHash,
+        },
+      });
+      submenu.push({
+        label: tx("查看 LLM Trace", "Inspect LLM Trace"),
+        action: {
+          type: "open-workbench",
+          hash: `${gateHash}?inspector=trace`,
         },
       });
       items.push({
