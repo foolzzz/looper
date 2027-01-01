@@ -3446,7 +3446,8 @@ class AgentHTTPServer:
                     self_check.provider_limit_checks())
                 task.add_done_callback(provider_limits_finished)
             try:
-                result = await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+                async with asyncio.timeout(1.0):
+                    result = await asyncio.shield(task)
                 fresh = [check.to_dict() for check in (result or ())]
                 self._provider_limits_cache = fresh
                 self._provider_limits_cache_at = asyncio.get_running_loop().time()
