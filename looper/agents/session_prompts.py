@@ -207,6 +207,30 @@ def _build_diff(
     }
 
 
+def _read_legacy_worker_prompt_sync(
+    runtime_root: Path,
+    raw_tid: Any,
+    did: str,
+    seat_key: str,
+) -> str | None:
+    """Sync helper for legacy Live Worker ``prompt.md`` fallback (call via ``asyncio.to_thread``)."""
+    from .live_workers import _read_prompt_file_bounded, _safe_slug, validate_seat_key
+
+    live_root = (runtime_root / ".local" / "live-workers").resolve()
+    if not live_root.is_dir():
+        return None
+    try:
+        if raw_tid:
+            target = (live_root / str(raw_tid) / _safe_slug(validate_seat_key(seat_key)) / "prompt.md").resolve()
+        else:
+            target = (live_root / "direct" / did / "prompt.md").resolve()
+        if target.is_relative_to(live_root):
+            return _read_prompt_file_bounded(target)
+    except Exception:
+        return None
+    return None
+
+
 async def _legacy_fallback(
     *,
     session_key: str | None,
@@ -233,23 +257,12 @@ async def _legacy_fallback(
                 if rows:
                     dispatch_row = rows[0]
             if dispatch_row is not None and runtime_root is not None:
-                from .live_workers import _read_prompt_file_bounded, _safe_slug, validate_seat_key
-
-                live_root = (runtime_root / ".local" / "live-workers").resolve()
                 raw_tid = dispatch_row.get("task_id")
                 did = str(dispatch_row.get("id") or "")
                 seat_key = str(dispatch_row.get("seat_key") or "")
-                prompt_text: str | None = None
-                if live_root.is_dir():
-                    try:
-                        if raw_tid:
-                            target = (live_root / str(raw_tid) / _safe_slug(validate_seat_key(seat_key)) / "prompt.md").resolve()
-                        else:
-                            target = (live_root / "direct" / did / "prompt.md").resolve()
-                        if target.is_relative_to(live_root):
-                            prompt_text = await asyncio.to_thread(_read_prompt_file_bounded, target)
-                    except Exception:
-                        prompt_text = None
+                prompt_text = await asyncio.to_thread(
+                    _read_legacy_worker_prompt_sync, runtime_root, raw_tid, did, seat_key
+                )
                 if prompt_text:
                     sanitized, _ = redact_secret_text(prompt_text)
                     chars = len(sanitized)

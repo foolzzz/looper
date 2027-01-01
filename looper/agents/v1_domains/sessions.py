@@ -403,7 +403,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/sessions/prompt_inspect",
         "Inspect effective system prompt and Turn-1 user prompt for any Bot, Coordinator, or Live Worker session.",
-        "Inspect the source-captured effective system prompt (chunked by source), Turn-1 user prompt, honest runtime delivery_mode, revision diff, and matching llmrec HTTP trace link for any session.",
+        "Inspect effective system prompt and Turn-1 user prompt for any Bot, Coordinator, or Live Worker session. Returns chunked sections, honest runtime delivery_mode, revision diff, and matching llmrec HTTP trace link.",
         _object(
             {
                 "session_key": {"type": "string", "minLength": 1, "maxLength": 256},
