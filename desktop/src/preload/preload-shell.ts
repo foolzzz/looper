@@ -107,8 +107,19 @@ import type {
   BotRoomsListResult,
 } from "../main/ipc-bot-collab";
 import type {
+  DashboardViewMode,
+  RemotePortForwardInfo,
+  RemotePortForwardListInput,
+  RemotePortForwardListResult,
+  RemotePortForwardStartInput,
+  RemotePortForwardStartResult,
+  RemotePortForwardStopInput,
+  RemotePortForwardStopResult,
+  TaskInspectorTab,
   WorkbenchFocusPaneInput,
   WorkbenchJumpToDiffInput,
+  WorkbenchOpenDashboardInput,
+  WorkbenchOpenTaskDetailInput,
   WorkbenchQuickSteerInput,
   WorkbenchQuickSteerResult,
   WorktreeDiffFileSummary,
@@ -189,8 +200,19 @@ export type {
   WorkItemStatus,
   WorkItemVia,
   WorkItemWakeSourceKind,
+  DashboardViewMode,
+  RemotePortForwardInfo,
+  RemotePortForwardListInput,
+  RemotePortForwardListResult,
+  RemotePortForwardStartInput,
+  RemotePortForwardStartResult,
+  RemotePortForwardStopInput,
+  RemotePortForwardStopResult,
+  TaskInspectorTab,
   WorkbenchFocusPaneInput,
   WorkbenchJumpToDiffInput,
+  WorkbenchOpenDashboardInput,
+  WorkbenchOpenTaskDetailInput,
   WorkbenchQuickSteerInput,
   WorkbenchQuickSteerResult,
   WorktreeAppId,
@@ -461,6 +483,26 @@ contextBridge.exposeInMainWorld("looperShell", {
     input: WorkbenchFocusPaneInput,
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("workbench:focus-pane", input),
+  openTaskBoard: (
+    input?: WorkbenchOpenDashboardInput,
+  ): Promise<{ ok: boolean; routeHash: string }> =>
+    ipcRenderer.invoke("workbench:open-dashboard", input ?? {}),
+  openTaskDetail: (
+    input: WorkbenchOpenTaskDetailInput,
+  ): Promise<{ ok: boolean; routeHash?: string; error?: string }> =>
+    ipcRenderer.invoke("workbench:open-task-detail", input),
+  startRemotePortForward: (
+    input: RemotePortForwardStartInput,
+  ): Promise<RemotePortForwardStartResult> =>
+    ipcRenderer.invoke("workbench:remote-port-forward-start", input),
+  stopRemotePortForward: (
+    input: RemotePortForwardStopInput,
+  ): Promise<RemotePortForwardStopResult> =>
+    ipcRenderer.invoke("workbench:remote-port-forward-stop", input),
+  listRemotePortForwards: (
+    input?: RemotePortForwardListInput,
+  ): Promise<RemotePortForwardListResult> =>
+    ipcRenderer.invoke("workbench:remote-port-forward-list", input ?? {}),
   getIntelligenceHealth: (forceRefresh?: boolean): Promise<IntelligenceHealthSummary> =>
     ipcRenderer.invoke("looper-shell:intelligence-health", Boolean(forceRefresh)),
   openSystemSettingsPane: (

@@ -20,6 +20,7 @@ export const WORKBENCH_PANE_IDS: readonly WorkbenchPaneId[] = [
 
 export type WorkbenchMenuShortcutId =
   | "command_palette"
+  | "toggle_task_board"
   | "pane_chat"
   | "pane_diff"
   | "pane_terminal"
@@ -46,6 +47,12 @@ export const WORKBENCH_MENU_SHORTCUTS: readonly WorkbenchMenuShortcutDefinition[
     accelerator: "CommandOrControl+K",
     labelZh: "命令面板…",
     labelEn: "Command Palette…",
+  },
+  {
+    id: "toggle_task_board",
+    accelerator: "CommandOrControl+Shift+B",
+    labelZh: "任务进度看板",
+    labelEn: "Task Progress Board",
   },
   {
     id: "pane_chat",

@@ -178,7 +178,13 @@ import {
 import {
   type WorkbenchFocusPaneInput,
   type WorkbenchJumpToDiffInput,
+  type WorkbenchOpenDashboardInput,
+  type WorkbenchOpenTaskDetailInput,
+  buildDashboardRouteHash,
+  buildTaskDetailRouteHash,
+  parseLooperDeepLink,
   registerWorkbenchIpc,
+  stopRemotePortForward,
 } from "./ipc-workbench";
 import {
   type WorkItem,
@@ -3411,6 +3417,87 @@ function focusWorkbenchPane(input: WorkbenchFocusPaneInput): void {
   dispatchWorkspaceCustomEvent(wc, "looper:switch-pane", payload);
 }
 
+function openWorkbenchDashboard(input: WorkbenchOpenDashboardInput = {}): void {
+  showAndFocusMainWindow();
+  const routeHash = buildDashboardRouteHash(input);
+  navigateMainWindowToHash(routeHash);
+  if (!workspaceView || workspaceView.webContents.isDestroyed()) {
+    return;
+  }
+  const wc = workspaceView.webContents;
+  const payload = {
+    view: input.view ?? null,
+    filter: input.filter ?? null,
+    projectId: input.projectId ?? null,
+    botId: input.botId ?? null,
+    search: input.search ?? null,
+    toggle: Boolean(input.toggle),
+    routeHash,
+  };
+  const emitOpen = () => {
+    if (wc.isDestroyed()) return;
+    wc.send("looper-workspace:open-dashboard", payload);
+    dispatchWorkspaceCustomEvent(wc, "looper:open-dashboard", payload);
+  };
+  emitOpen();
+  setTimeout(emitOpen, 180);
+}
+
+function openWorkbenchTaskDetail(input: WorkbenchOpenTaskDetailInput): void {
+  showAndFocusMainWindow();
+  const routeHash = buildTaskDetailRouteHash(input);
+  navigateMainWindowToHash(routeHash);
+  if (!workspaceView || workspaceView.webContents.isDestroyed()) {
+    return;
+  }
+  const wc = workspaceView.webContents;
+  const payload = {
+    taskId: input.taskId,
+    pane: input.pane ?? null,
+    inspector: input.inspector ?? null,
+    worktreeKey: input.worktreeKey ?? null,
+    dispatchId: input.dispatchId ?? null,
+    filePath: input.filePath ?? null,
+    routeHash,
+  };
+  const emitOpen = () => {
+    if (wc.isDestroyed()) return;
+    wc.send("looper-workspace:open-task-detail", payload);
+    dispatchWorkspaceCustomEvent(wc, "looper:open-task-detail", payload);
+    if (input.pane) {
+      dispatchWorkspaceCustomEvent(wc, "looper:switch-pane", {
+        pane: input.pane,
+        taskId: input.taskId,
+      });
+    }
+  };
+  emitOpen();
+  setTimeout(emitOpen, 180);
+}
+
+async function handleDeepLinkUri(uri: string): Promise<{ ok: boolean; error?: string }> {
+  const deepLink = parseLooperDeepLink(uri);
+  if (deepLink) {
+    if (deepLink.kind === "dashboard") {
+      openWorkbenchDashboard({
+        view: deepLink.view,
+        filter: deepLink.filter,
+        projectId: deepLink.projectId,
+        botId: deepLink.botId,
+        search: deepLink.search,
+      });
+      return { ok: true };
+    }
+    openWorkbenchTaskDetail({
+      taskId: deepLink.taskId,
+      pane: deepLink.pane,
+      inspector: deepLink.inspector,
+    });
+    return { ok: true };
+  }
+  return handlePairingUri(uri);
+}
+
 function jumpToWorkbenchWorktreeDiff(input: WorkbenchJumpToDiffInput): void {
   showAndFocusMainWindow();
   if (input.routeHash) {
@@ -3578,6 +3665,16 @@ function setupApplicationMenu(): void {
                   label: isZh ? shortcut.labelZh : shortcut.labelEn,
                   accelerator: shortcut.accelerator,
                   click: () => openWorkbenchCommandPalette(),
+                },
+                { type: "separator" },
+              ];
+            }
+            if (shortcut.id === "toggle_task_board") {
+              return [
+                {
+                  label: isZh ? shortcut.labelZh : shortcut.labelEn,
+                  accelerator: shortcut.accelerator,
+                  click: () => openWorkbenchDashboard({ view: "board", toggle: true }),
                 },
                 { type: "separator" },
               ];
@@ -5609,6 +5706,49 @@ function registerIpcHandlers(): void {
     return terminalManager.close(sessionId);
   });
 
+  ipcMain.handle(
+    "looper-desktop:terminal-open-remote",
+    (
+      event,
+      options: {
+        sshHost: string;
+        remoteWorkdir: string;
+        key?: string;
+        reuse?: boolean;
+        allowedSshHosts?: string[];
+      },
+    ) => {
+      if (!isAuthorizedWorkspaceSender(event.sender)) {
+        return { ok: false, error: "Unauthorized sender for remote terminal" };
+      }
+      const active = getActiveServer();
+      if (active.kind !== "local") {
+        return { ok: false, error: "Built-in terminal is only available on the Local Looper server" };
+      }
+      try {
+        const info = terminalManager.openRemoteSsh({
+          sshHost: String(options?.sshHost ?? ""),
+          remoteWorkdir: String(options?.remoteWorkdir ?? ""),
+          key: typeof options?.key === "string" ? options.key : undefined,
+          reuse: typeof options?.reuse === "boolean" ? options.reuse : undefined,
+          allowedSshHosts: Array.isArray(options?.allowedSshHosts)
+            ? options.allowedSshHosts.filter((h): h is string => typeof h === "string")
+            : undefined,
+        });
+        return {
+          ok: true,
+          sessionId: info.sessionId,
+          cwd: info.cwd,
+          remoteHost: info.remoteHost,
+          reused: info.reused === true,
+          buffer: info.buffer ?? "",
+        };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
   // Mode C local desktop-service controls — strictly gated to Local Looper server views!
   ipcMain.handle("looper-desktop:desktop-service-status", async () => {
     const active = getActiveServer();
@@ -5676,6 +5816,8 @@ function registerIpcHandlers(): void {
     onOpenCommandPalette: openWorkbenchCommandPalette,
     onFocusPane: focusWorkbenchPane,
     onJumpToWorktreeDiff: jumpToWorkbenchWorktreeDiff,
+    onOpenDashboard: openWorkbenchDashboard,
+    onOpenTaskDetail: openWorkbenchTaskDetail,
   });
 
   // Track A embedded shared browser — strictly gated to Local Looper server workspace views.
@@ -5701,6 +5843,14 @@ function registerIpcHandlers(): void {
             workspaceView.webContents.send("looper-desktop:browser-tab-event", ev);
           }
         },
+        onRemotePreviewTeardown: async (meta) => {
+          try {
+            const auth = await getActiveServerAuthParams();
+            await stopRemotePortForward(auth, { forwardId: meta.forwardId });
+          } catch {
+            // Best-effort teardown when closing a remote preview tab or window.
+          }
+        },
       });
     }
     return embeddedBrowserManager;
@@ -5713,6 +5863,7 @@ function registerIpcHandlers(): void {
     getManager: () => embeddedBrowserManager,
     ensureManager: ensureEmbeddedBrowserManager,
     resolveRuntimeRoot,
+    getActiveServerAuthParams,
   });
 }
 
@@ -5732,7 +5883,7 @@ if (!IS_HEADLESS_MODE) {
       showAndFocusMainWindow();
       const uri = extractPairingUriFromArgv(commandLine);
       if (uri) {
-        void handlePairingUri(uri);
+        void handleDeepLinkUri(uri);
       }
     });
   }
@@ -5741,7 +5892,7 @@ if (!IS_HEADLESS_MODE) {
 app.on("open-url", (event, url) => {
   event.preventDefault();
   if (app.isReady() && serverStore) {
-    void handlePairingUri(url);
+    void handleDeepLinkUri(url);
   } else {
     pendingDeepLinkUri = url;
   }
@@ -5791,6 +5942,8 @@ app.on("before-quit", (event) => {
     mainSseClient = null;
   }
   stopFallbackPolling();
+  embeddedBrowserManager?.dispose();
+  embeddedBrowserManager = null;
   shortcutManager?.dispose();
   globalShortcut.unregisterAll();
 });
@@ -6288,7 +6441,16 @@ app.whenReady().then(async () => {
   const initialUri = pendingDeepLinkUri || extractPairingUriFromArgv(process.argv);
   if (initialUri) {
     pendingDeepLinkUri = null;
-    await handlePairingUri(initialUri);
+    const initialDeepLink = parseLooperDeepLink(initialUri);
+    if (initialDeepLink) {
+      const shouldAttach = await bootstrapStandaloneBeforeAttach();
+      if (shouldAttach) {
+        await attachActiveServer();
+      }
+      await handleDeepLinkUri(initialUri);
+    } else {
+      await handlePairingUri(initialUri);
+    }
   } else {
     const shouldAttach = await bootstrapStandaloneBeforeAttach();
     if (shouldAttach) {

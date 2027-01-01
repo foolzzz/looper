@@ -7,6 +7,13 @@ export interface EmbeddedBrowserBounds {
   height: number;
 }
 
+export interface EmbeddedBrowserRemotePreviewMeta {
+  forwardId: string;
+  hostId: string;
+  remoteHostLabel?: string;
+  remotePort: number;
+}
+
 export interface EmbeddedBrowserTabSummary {
   tabId: string;
   worktreeKey: string;
@@ -18,11 +25,17 @@ export interface EmbeddedBrowserTabSummary {
   state: "open" | "closed";
   humanControl: boolean;
   crashed: boolean;
+  remotePreview?: EmbeddedBrowserRemotePreviewMeta;
 }
 
 export type EmbeddedBrowserTabEvent =
   | { type: "tab-opened"; tab: EmbeddedBrowserTabSummary }
-  | { type: "tab-closed"; tabId: string; worktreeKey: string }
+  | {
+      type: "tab-closed";
+      tabId: string;
+      worktreeKey: string;
+      remotePreview?: EmbeddedBrowserRemotePreviewMeta;
+    }
   | { type: "navigated"; tabId: string; url: string; title: string }
   | { type: "human-control-changed"; tabId: string; active: boolean }
   | { type: "crashed"; tabId: string; reason: string }
@@ -33,6 +46,7 @@ export interface EmbeddedBrowserOpenRequest {
   sessionKey?: string;
   profileId?: string;
   url: string;
+  remotePreview?: EmbeddedBrowserRemotePreviewMeta;
 }
 
 export interface EmbeddedBrowserSyncBoundsRequest {
@@ -157,6 +171,10 @@ export interface EmbeddedBrowserManagerDeps {
   allowedHosts?: readonly string[];
   allowClipboardPermissions?: boolean;
   onTabEvent?: (ev: EmbeddedBrowserTabEvent) => void;
+  onRemotePreviewTeardown?: (
+    meta: EmbeddedBrowserRemotePreviewMeta,
+    tabId: string,
+  ) => void | Promise<void>;
 }
 
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -214,6 +232,42 @@ export function normalizeAllowedDomain(raw: string): string {
     }
   }
   return domain;
+}
+
+export function validateLoopbackPreviewUrl(
+  rawUrl: string,
+): { ok: true; url: string; hostname: string; port: number } | { ok: false; error: string } {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    return { ok: false, error: "Preview URL must not be empty" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid preview URL format" };
+  }
+  if (parsed.protocol.toLowerCase() !== "http:") {
+    return {
+      ok: false,
+      error: `Remote port-forward preview requires http:// loopback URL (got ${parsed.protocol})`,
+    };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== "127.0.0.1" && hostname !== "localhost") {
+    return {
+      ok: false,
+      error: `Remote port-forward preview must bind loopback 127.0.0.1 or localhost (got ${hostname})`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Preview URL must not embed credentials" };
+  }
+  const port = parsed.port ? Number(parsed.port) : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: "Invalid preview port" };
+  }
+  return { ok: true, url: parsed.toString(), hostname, port };
 }
 
 export function validateNavigationUrl(
@@ -667,9 +721,26 @@ export class EmbeddedBrowserManager {
     const out: EmbeddedBrowserTabSummary[] = [];
     for (const entry of this.tabs.values()) {
       if (filter && entry.summary.worktreeKey !== filter) continue;
-      out.push({ ...entry.summary });
+      out.push({
+        ...entry.summary,
+        ...(entry.summary.remotePreview ? { remotePreview: { ...entry.summary.remotePreview } } : {}),
+      });
     }
     return out;
+  }
+
+  findTabByForwardId(forwardId: string): EmbeddedBrowserTabSummary | null {
+    const cleanId = typeof forwardId === "string" ? forwardId.trim() : "";
+    if (!cleanId) return null;
+    for (const entry of this.tabs.values()) {
+      if (entry.summary.remotePreview?.forwardId === cleanId) {
+        return {
+          ...entry.summary,
+          remotePreview: { ...entry.summary.remotePreview },
+        };
+      }
+    }
+    return null;
   }
 
   async openTab(
@@ -685,9 +756,44 @@ export class EmbeddedBrowserManager {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-    const urlCheck = validateNavigationUrl(req.url, this.deps.allowedHosts);
-    if (!urlCheck.ok) {
-      return { ok: false, error: urlCheck.error };
+
+    let remotePreview: EmbeddedBrowserRemotePreviewMeta | undefined;
+    let resolvedUrl: string;
+    if (req.remotePreview) {
+      const forwardId =
+        typeof req.remotePreview.forwardId === "string" ? req.remotePreview.forwardId.trim() : "";
+      const hostId =
+        typeof req.remotePreview.hostId === "string" ? req.remotePreview.hostId.trim() : "";
+      const remotePort = req.remotePreview.remotePort;
+      if (
+        !forwardId ||
+        !hostId ||
+        !Number.isInteger(remotePort) ||
+        remotePort < 1024 ||
+        remotePort > 65535
+      ) {
+        return { ok: false, error: "Invalid remotePreview metadata" };
+      }
+      const loopbackCheck = validateLoopbackPreviewUrl(req.url);
+      if (!loopbackCheck.ok) {
+        return { ok: false, error: loopbackCheck.error };
+      }
+      resolvedUrl = loopbackCheck.url;
+      remotePreview = {
+        forwardId,
+        hostId,
+        remotePort,
+        ...(typeof req.remotePreview.remoteHostLabel === "string" &&
+        req.remotePreview.remoteHostLabel.trim()
+          ? { remoteHostLabel: req.remotePreview.remoteHostLabel.trim() }
+          : {}),
+      };
+    } else {
+      const urlCheck = validateNavigationUrl(req.url, this.deps.allowedHosts);
+      if (!urlCheck.ok) {
+        return { ok: false, error: urlCheck.error };
+      }
+      resolvedUrl = urlCheck.url;
     }
 
     const partitionName = partitionNameForProfile(profileId);
@@ -710,11 +816,12 @@ export class EmbeddedBrowserManager {
       sessionKey: req.sessionKey,
       profileId,
       partitionName,
-      url: urlCheck.url,
+      url: resolvedUrl,
       title: "",
       state: "open",
       humanControl: false,
       crashed: false,
+      ...(remotePreview ? { remotePreview } : {}),
     };
 
     const entry: TabEntry = {
@@ -785,9 +892,15 @@ export class EmbeddedBrowserManager {
       this.emit({ type: "crashed", tabId, reason });
     });
 
-    await view.webContents.loadURL(urlCheck.url);
-    this.emit({ type: "tab-opened", tab: { ...entry.summary } });
-    return { ok: true, tab: { ...entry.summary } };
+    await view.webContents.loadURL(resolvedUrl);
+    const emittedSummary: EmbeddedBrowserTabSummary = {
+      ...entry.summary,
+      ...(entry.summary.remotePreview
+        ? { remotePreview: { ...entry.summary.remotePreview } }
+        : {}),
+    };
+    this.emit({ type: "tab-opened", tab: emittedSummary });
+    return { ok: true, tab: emittedSummary };
   }
 
   async navigate(tabId: string, rawUrl: string): Promise<{ ok: boolean; url?: string; error?: string }> {
@@ -982,7 +1095,25 @@ export class EmbeddedBrowserManager {
     }
     entry.summary.state = "closed";
     this.tabs.delete(tabId);
-    this.emit({ type: "tab-closed", tabId, worktreeKey: entry.summary.worktreeKey });
+    const closedRemotePreview = entry.summary.remotePreview
+      ? { ...entry.summary.remotePreview }
+      : undefined;
+    if (closedRemotePreview && this.deps.onRemotePreviewTeardown) {
+      try {
+        const res = this.deps.onRemotePreviewTeardown(closedRemotePreview, tabId);
+        if (res && typeof (res as Promise<void>).catch === "function") {
+          void (res as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // Isolate teardown errors so tab closure always completes.
+      }
+    }
+    this.emit({
+      type: "tab-closed",
+      tabId,
+      worktreeKey: entry.summary.worktreeKey,
+      ...(closedRemotePreview ? { remotePreview: closedRemotePreview } : {}),
+    });
     return { ok: true };
   }
 

@@ -2,9 +2,15 @@ import http from "node:http";
 import type { IpcMain, WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildDashboardRouteHash,
+  buildTaskDetailRouteHash,
   fetchWorktreeDiffSummary,
+  listRemotePortForwards,
+  parseLooperDeepLink,
   registerWorkbenchIpc,
   sendWorkbenchQuickSteer,
+  startRemotePortForward,
+  stopRemotePortForward,
 } from "./ipc-workbench";
 
 const servers: http.Server[] = [];
@@ -303,5 +309,233 @@ describe("ipc-workbench", () => {
     expect(
       handlers.get("workbench:focus-pane")!({ sender: trustedSender }, { pane: "invalid" }),
     ).toEqual({ ok: false, error: "Invalid workbench pane" });
+  });
+
+  it("parses looper://dashboard and looper://task deep-links and ignores pairing or invalid URIs", () => {
+    expect(parseLooperDeepLink("looper://dashboard?view=board&filter=needs_you")).toEqual({
+      kind: "dashboard",
+      view: "board",
+      filter: "needs_you",
+      projectId: null,
+      botId: null,
+      search: null,
+      routeHash: "#tasks?view=board&filter=needs_you",
+    });
+
+    expect(
+      parseLooperDeepLink("looper://task/task-42?pane=diff&inspector=trace"),
+    ).toEqual({
+      kind: "task",
+      taskId: "task-42",
+      pane: "diff",
+      inspector: "trace",
+      routeHash: "#tasks/task-42?pane=diff&inspector=trace",
+    });
+
+    // Pairing URIs and malformed task IDs return null so pairing/rejection paths work cleanly.
+    expect(parseLooperDeepLink("looper://pair?url=https://example.test&code=1234")).toBeNull();
+    expect(parseLooperDeepLink("looper://task/..")).toBeNull();
+    expect(parseLooperDeepLink("looper://task/a/b")).toBeNull();
+    expect(parseLooperDeepLink("https://example.test/task/1")).toBeNull();
+
+    expect(buildDashboardRouteHash({ view: "list", projectId: "proj-1" })).toBe(
+      "#tasks?view=list&project=proj-1",
+    );
+    expect(
+      buildTaskDetailRouteHash({ taskId: "task-9", pane: "browser", inspector: "workers" }),
+    ).toBe("#tasks/task-9?pane=browser&inspector=workers");
+  });
+
+  it("handles remote devbox port_forward_start/stop/list with fail-closed validation", async () => {
+    // Client-side validation rejects privileged ports (<1024) before calling server.
+    const badPort = await startRemotePortForward(
+      { baseUrl: "http://127.0.0.1:8767" },
+      { hostId: "devbox-1", remotePort: 80 },
+    );
+    expect(badPort).toMatchObject({ ok: false, errorCode: "INVALID" });
+
+    // Happy path start + list + stop.
+    const { url } = await startMockServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/v1/remote_worktree/port_forward_start") {
+        expect(body).toEqual({
+          host_id: "devbox-1",
+          remote_port: 5173,
+          task_id: "task-1",
+          worktree_key: "/workspace/wt",
+        });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            result: {
+              forward_id: "fwd-100",
+              host_id: "devbox-1",
+              remote_port: 5173,
+              local_port: 49152,
+              local_url: "http://127.0.0.1:49152",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/remote_worktree/port_forward_list") {
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            result: {
+              forwards: [
+                {
+                  forward_id: "fwd-100",
+                  host_id: "devbox-1",
+                  remote_port: 5173,
+                  local_port: 49152,
+                  local_url: "http://127.0.0.1:49152",
+                  healthy: true,
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/remote_worktree/port_forward_stop") {
+        expect(body).toEqual({ forward_id: "fwd-100" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            result: { forward_id: "fwd-100", stopped: true },
+          }),
+        );
+      }
+    });
+
+    const started = await startRemotePortForward(
+      { baseUrl: url, bearerToken: "tok" },
+      { hostId: "devbox-1", remotePort: 5173, taskId: "task-1", worktreeKey: "/workspace/wt" },
+    );
+    expect(started).toMatchObject({
+      ok: true,
+      supported: true,
+      enabled: true,
+      forward: {
+        forwardId: "fwd-100",
+        hostId: "devbox-1",
+        remotePort: 5173,
+        localPort: 49152,
+        localUrl: "http://127.0.0.1:49152/",
+      },
+    });
+
+    const listed = await listRemotePortForwards({ baseUrl: url, bearerToken: "tok" });
+    expect(listed.ok).toBe(true);
+    expect(listed.forwards).toHaveLength(1);
+    expect(listed.forwards[0].forwardId).toBe("fwd-100");
+
+    const stopped = await stopRemotePortForward(
+      { baseUrl: url, bearerToken: "tok" },
+      { forwardId: "fwd-100" },
+    );
+    expect(stopped).toMatchObject({ ok: true, forwardId: "fwd-100", stopped: true });
+
+    // Reject non-loopback local_url returned by a misconfigured server (fail closed).
+    const { url: badUrlServer } = await startMockServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          result: {
+            forward_id: "fwd-evil",
+            host_id: "devbox-1",
+            remote_port: 5173,
+            local_url: "http://0.0.0.0:49152",
+          },
+        }),
+      );
+    });
+    const rejected = await startRemotePortForward(
+      { baseUrl: badUrlServer },
+      { hostId: "devbox-1", remotePort: 5173 },
+    );
+    expect(rejected).toMatchObject({ ok: false, errorCode: "INVALID_LOOPBACK_URL" });
+
+    // Fail closed gracefully on 403 feature_disabled.
+    const { url: disabledServer } = await startMockServer((_req, res) => {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: "error",
+          error: { code: "FORBIDDEN", reason: "feature_disabled", message: "preview disabled" },
+        }),
+      );
+    });
+    const disabled = await startRemotePortForward(
+      { baseUrl: disabledServer },
+      { hostId: "devbox-1", remotePort: 5173 },
+    );
+    expect(disabled).toMatchObject({
+      ok: false,
+      supported: true,
+      enabled: false,
+      reason: "feature_disabled",
+    });
+  });
+
+  it("dispatches workbench:open-dashboard and workbench:open-task-detail IPC handlers", () => {
+    const handlers = new Map<string, (event: { sender: WebContents }, ...args: unknown[]) => unknown>();
+    const fakeIpcMain: Pick<IpcMain, "handle"> = {
+      handle: (channel, listener) => {
+        handlers.set(channel, listener as (event: { sender: WebContents }, ...args: unknown[]) => unknown);
+      },
+    };
+    const trustedSender = { id: 10 } as WebContents;
+    const onOpenDashboard = vi.fn();
+    const onOpenTaskDetail = vi.fn();
+
+    registerWorkbenchIpc({
+      ipcMain: fakeIpcMain,
+      isTrustedShellSender: (s) => s === trustedSender,
+      getActiveServerAuthParams: async () => ({ baseUrl: "http://127.0.0.1:8767" }),
+      onOpenCommandPalette: vi.fn(),
+      onFocusPane: vi.fn(),
+      onJumpToWorktreeDiff: vi.fn(),
+      onOpenDashboard,
+      onOpenTaskDetail,
+    });
+
+    const boardRes = handlers.get("workbench:open-dashboard")!(
+      { sender: trustedSender },
+      { view: "board", filter: "needs_you" },
+    );
+    expect(boardRes).toEqual({ ok: true, routeHash: "#tasks?view=board&filter=needs_you" });
+    expect(onOpenDashboard).toHaveBeenCalledWith({
+      view: "board",
+      filter: "needs_you",
+      projectId: null,
+      botId: null,
+      search: null,
+      toggle: false,
+    });
+
+    const taskRes = handlers.get("workbench:open-task-detail")!(
+      { sender: trustedSender },
+      { taskId: "task-7", pane: "terminal", inspector: "trace" },
+    );
+    expect(taskRes).toEqual({
+      ok: true,
+      routeHash: "#tasks/task-7?pane=terminal&inspector=trace",
+    });
+    expect(onOpenTaskDetail).toHaveBeenCalledWith({
+      taskId: "task-7",
+      pane: "terminal",
+      inspector: "trace",
+      worktreeKey: null,
+      dispatchId: null,
+      filePath: null,
+    });
+
+    expect(
+      handlers.get("workbench:open-task-detail")!({ sender: trustedSender }, { taskId: "" }),
+    ).toEqual({ ok: false, error: "taskId is required" });
   });
 });

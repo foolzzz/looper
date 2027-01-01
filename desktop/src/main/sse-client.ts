@@ -19,6 +19,7 @@ export const TRAY_REFRESH_TOPICS = new Set<string>([
   "contract_gate.blocked",
   "bot_mail.updated",
   "bot_room.message",
+  "dashboard.task_board.updated",
 ]);
 
 export const RENDERER_FORWARD_TOPICS = new Set<string>([
@@ -34,6 +35,7 @@ export const RENDERER_FORWARD_TOPICS = new Set<string>([
   "bot_mail.updated",
   "bot_room.message",
   "worktree_diff.updated",
+  "dashboard.task_board.updated",
 ]);
 
 export const FLEET_PULSE_TOPICS = new Set<string>([
@@ -46,6 +48,7 @@ export const FLEET_PULSE_TOPICS = new Set<string>([
   "work_item.needs_you",
   "contract_gate.blocked",
   "worktree_diff.updated",
+  "dashboard.task_board.updated",
 ]);
 
 export interface WorkItemUpdatedEventPayload {
@@ -113,6 +116,15 @@ export interface WorktreeDiffUpdatedEventPayload {
   commentIds: string[];
   injectedRunId: string | null;
   openCount: number;
+  ts: string | null;
+}
+
+export interface DashboardTaskBoardUpdatedEventPayload {
+  taskId: string;
+  prevColumn: string | null;
+  nextColumn: string | null;
+  needsYouCount: number;
+  activeWorkerCount: number;
   ts: string | null;
 }
 
@@ -522,6 +534,22 @@ export function parseWorktreeDiffUpdatedEvent(
     commentIds: readEventStringArray(event.data, "comment_ids"),
     injectedRunId: readEventString(event.data, "injected_run_id") || null,
     openCount: Math.max(0, readEventInt(event.data, "open_count", 0)),
+    ts: readEventString(event.data, "ts") || null,
+  };
+}
+
+export function parseDashboardTaskBoardUpdatedEvent(
+  event: DesktopRealtimeEvent,
+): DashboardTaskBoardUpdatedEventPayload | null {
+  if (event.type !== "dashboard.task_board.updated") return null;
+  const taskId = readEventString(event.data, "task_id");
+  if (!taskId) return null;
+  return {
+    taskId,
+    prevColumn: readEventString(event.data, "prev_column") || null,
+    nextColumn: readEventString(event.data, "next_column") || null,
+    needsYouCount: Math.max(0, readEventInt(event.data, "needs_you_count", 0)),
+    activeWorkerCount: Math.max(0, readEventInt(event.data, "active_worker_count", 0)),
     ts: readEventString(event.data, "ts") || null,
   };
 }

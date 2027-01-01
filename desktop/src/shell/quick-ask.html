@@ -3588,6 +3588,27 @@
         reviewBtn.addEventListener("click", () => void toggleLiveWorkersReview());
         liveWorkersBarEl.appendChild(reviewBtn);
 
+        if (liveWorkersTaskId && typeof api.openTaskDetail === "function") {
+          const traceBtn = document.createElement("button");
+          traceBtn.id = "btn-live-workers-trace";
+          traceBtn.type = "button";
+          traceBtn.className = "lw-review-pill";
+          traceBtn.textContent = tx("LLM Trace", "LLM Trace");
+          traceBtn.title = tx(
+            "跳转到该任务的 Magpie LLM Trace 检查器",
+            "Jump to this task's Magpie LLM Trace inspector",
+          );
+          traceBtn.addEventListener("click", () => {
+            stopWatchReply(false);
+            void api.openTaskDetail({
+              taskId: liveWorkersTaskId,
+              inspector: "trace",
+            });
+            void api.closeQuickAsk();
+          });
+          liveWorkersBarEl.appendChild(traceBtn);
+        }
+
         liveWorkersBarEl.classList.add("visible");
         applyLiveWorkerInputMode();
         scheduleResize();

@@ -3,6 +3,7 @@ import {
   EmbeddedBrowserManager,
   type EmbeddedBrowserBounds,
   type EmbeddedBrowserHardenedWebPreferences,
+  type EmbeddedBrowserRemotePreviewMeta,
   type EmbeddedBrowserTabEvent,
   type ManagedHostWindow,
   type ManagedPartitionSession,
@@ -11,6 +12,7 @@ import {
   normalizeAllowedDomain,
   partitionNameForProfile,
   sanitizeProfileId,
+  validateLoopbackPreviewUrl,
   validateNavigationUrl,
 } from "./embedded-browser-manager";
 
@@ -41,7 +43,11 @@ interface FakeSessionRecord {
   ) => void;
 }
 
-function createHarness(options?: { allowedHosts?: string[]; chromeHeightOffset?: number }) {
+function createHarness(options?: {
+  allowedHosts?: string[];
+  chromeHeightOffset?: number;
+  onRemotePreviewTeardown?: (meta: EmbeddedBrowserRemotePreviewMeta, tabId: string) => void;
+}) {
   const views: FakeViewRecord[] = [];
   const sessions = new Map<string, FakeSessionRecord>();
   const attachedViews = new Set<ManagedWebContentsView>();
@@ -103,6 +109,7 @@ function createHarness(options?: { allowedHosts?: string[]; chromeHeightOffset?:
     getHostWindow: () => hostWindow,
     getSessionForPartition,
     onTabEvent: (ev) => events.push(ev),
+    onRemotePreviewTeardown: options?.onRemotePreviewTeardown,
     createView: (prefs) => {
       const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
       const rec: FakeViewRecord = {
@@ -365,5 +372,89 @@ describe("EmbeddedBrowserManager", () => {
       ok: false,
       error: "Unknown tab: ebt_unknown",
     });
+  });
+
+  it("enforces loopback-only URLs for remote devbox port-forward previews and tears down on tab close and dispose", async () => {
+    expect(validateLoopbackPreviewUrl("http://127.0.0.1:41234/app")).toMatchObject({
+      ok: true,
+      hostname: "127.0.0.1",
+      port: 41234,
+    });
+    expect(validateLoopbackPreviewUrl("http://localhost:5173")).toMatchObject({
+      ok: true,
+      hostname: "localhost",
+      port: 5173,
+    });
+    expect(validateLoopbackPreviewUrl("http://0.0.0.0:5173").ok).toBe(false);
+    expect(validateLoopbackPreviewUrl("http://192.168.1.20:5173").ok).toBe(false);
+    expect(validateLoopbackPreviewUrl("https://127.0.0.1:5173").ok).toBe(false);
+    expect(validateLoopbackPreviewUrl("http://user:pass@127.0.0.1:5173").ok).toBe(false);
+
+    const tornDown: Array<{ forwardId: string; tabId: string }> = [];
+    const { manager, events } = createHarness({
+      onRemotePreviewTeardown: (meta, tabId) => {
+        tornDown.push({ forwardId: meta.forwardId, tabId });
+      },
+    });
+
+    // Reject non-loopback URL when remotePreview metadata is attached.
+    const badHost = await manager.openTab({
+      worktreeKey: "wt-remote",
+      url: "http://0.0.0.0:3000",
+      remotePreview: { forwardId: "fwd-bad", hostId: "devbox-1", remotePort: 3000 },
+    });
+    expect(badHost.ok).toBe(false);
+
+    // Reject privileged remotePort < 1024.
+    const badPort = await manager.openTab({
+      worktreeKey: "wt-remote",
+      url: "http://127.0.0.1:41000",
+      remotePreview: { forwardId: "fwd-bad-port", hostId: "devbox-1", remotePort: 80 },
+    });
+    expect(badPort.ok).toBe(false);
+
+    // Open two valid remote preview tabs.
+    const t1 = await manager.openTab({
+      worktreeKey: "wt-remote",
+      url: "http://127.0.0.1:41001",
+      remotePreview: {
+        forwardId: "fwd-1",
+        hostId: "devbox-1",
+        remoteHostLabel: "GPU Devbox",
+        remotePort: 5173,
+      },
+    });
+    expect(t1.ok).toBe(true);
+    expect(t1.tab?.remotePreview).toEqual({
+      forwardId: "fwd-1",
+      hostId: "devbox-1",
+      remoteHostLabel: "GPU Devbox",
+      remotePort: 5173,
+    });
+    expect(manager.findTabByForwardId("fwd-1")?.tabId).toBe(t1.tab!.tabId);
+
+    const t2 = await manager.openTab({
+      worktreeKey: "wt-remote",
+      url: "http://127.0.0.1:41002",
+      remotePreview: { forwardId: "fwd-2", hostId: "devbox-1", remotePort: 3000 },
+    });
+    expect(t2.ok).toBe(true);
+
+    // Closing tab 1 tears down fwd-1 and includes remotePreview in tab-closed event.
+    expect(manager.closeTab(t1.tab!.tabId)).toEqual({ ok: true });
+    expect(tornDown).toEqual([{ forwardId: "fwd-1", tabId: t1.tab!.tabId }]);
+    const closedEvent = events.find((e) => e.type === "tab-closed" && e.tabId === t1.tab!.tabId);
+    expect(closedEvent).toMatchObject({
+      type: "tab-closed",
+      tabId: t1.tab!.tabId,
+      remotePreview: { forwardId: "fwd-1", hostId: "devbox-1", remotePort: 5173 },
+    });
+
+    // Disposing manager (window close / app quit) tears down remaining fwd-2 automatically.
+    manager.dispose();
+    expect(tornDown).toEqual([
+      { forwardId: "fwd-1", tabId: t1.tab!.tabId },
+      { forwardId: "fwd-2", tabId: t2.tab!.tabId },
+    ]);
   });
 });

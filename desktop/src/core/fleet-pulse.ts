@@ -168,6 +168,27 @@ export function buildSessionRouteHash(
   return `#work/manager/${botId}`;
 }
 
+export function buildUnifiedTaskRouteHash(
+  taskId: string,
+  options?: {
+    pane?: "chat" | "diff" | "terminal" | "browser";
+    inspector?: "workers" | "trace" | "collab";
+  },
+): string {
+  const cleanId = typeof taskId === "string" ? taskId.trim() : "";
+  if (!cleanId) return "#tasks";
+  const params = new URLSearchParams();
+  if (options?.pane) params.set("pane", options.pane);
+  if (options?.inspector) params.set("inspector", options.inspector);
+  const qs = params.toString();
+  const base = `#tasks/${encodeURIComponent(cleanId)}`;
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function buildTaskTraceRouteHash(taskId: string): string {
+  return buildUnifiedTaskRouteHash(taskId, { inspector: "trace" });
+}
+
 function toTreeDepth(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
   return Math.min(4, Math.max(1, Math.floor(raw)));
