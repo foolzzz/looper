@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from compression import zstd
 from dataclasses import replace
+import gzip
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
+
+
+def _zstd_compress(data: bytes) -> bytes | None:
+    try:
+        from compression import zstd as _zstd
+        return _zstd.compress(data)
+    except ImportError:
+        try:
+            import zstandard as _zstandard
+            return _zstandard.ZstdCompressor().compress(data)
+        except ImportError:
+            return None
 
 import httpx
 import pytest
@@ -184,13 +196,20 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                     'event: response.completed\n'
                     'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checked"}]},{"type":"message","content":[{"type":"output_text","text":"PONG"}]}],"usage":{"input_tokens":500,"output_tokens":7,"input_tokens_details":{"cached_tokens":300}}}}\n\n'
                 ).encode()
-                # Codex OAuth returns empty content-type on /responses SSE; Grok may return zstd.
+                # Codex OAuth returns empty content-type on /responses SSE; Grok may return zstd/gzip.
                 if request.headers.get("x-test-mode") == "codex":
                     return httpx.Response(200, headers={"content-type": ""}, stream=httpx.ByteStream(sse))
+                zstd_sse = _zstd_compress(sse)
+                if zstd_sse is not None:
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
+                        stream=httpx.ByteStream(zstd_sse),
+                    )
                 return httpx.Response(
                     200,
-                    headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
-                    stream=httpx.ByteStream(zstd.compress(sse)),
+                    headers={"content-type": "text/event-stream", "content-encoding": "gzip"},
+                    stream=httpx.ByteStream(gzip.compress(sse)),
                 )
             return httpx.Response(404, json={"error": "not found"})
 
@@ -251,7 +270,7 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                 assert r_agy.status_code == 200
                 assert "PONG" in r_agy.text or '"NG"' in r_agy.text
 
-                # 2. Codex OAuth zstd-compressed /responses with empty content-type SSE response
+                # 2. Codex OAuth compressed /responses with empty content-type SSE response
                 codex_payload = {
                     "model": "gpt-6.3-astra",
                     "instructions": "You are Codex. Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig12345678",
@@ -259,6 +278,10 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                     "input": [{"role": "user", "content": [{"type": "input_text", "text": "Reply PONG"}]}],
                     "stream": True,
                 }
+                raw_codex = json.dumps(codex_payload).encode()
+                zstd_codex = _zstd_compress(raw_codex)
+                req_encoding = "zstd" if zstd_codex is not None else "gzip"
+                req_bytes = zstd_codex if zstd_codex is not None else gzip.compress(raw_codex)
                 r_cdx = await client.post(
                     f"http://127.0.0.1:{proxy.port}/r/{codex_route.id}/responses",
                     headers={
@@ -266,24 +289,24 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                         "cookie": "__Secure-next-auth.session-token=secret_session",
                         "chatgpt-account-id": "acct-secret-id",
                         "content-type": "application/json",
-                        "content-encoding": "zstd",
+                        "content-encoding": req_encoding,
                         "x-test-mode": "codex",
                     },
-                    content=zstd.compress(json.dumps(codex_payload).encode()),
+                    content=req_bytes,
                 )
                 assert r_cdx.status_code == 200
 
-                # 3. Grok OAuth zstd request + zstd SSE response
+                # 3. Grok OAuth compressed request + compressed SSE response
                 r_grok = await client.post(
                     f"http://127.0.0.1:{proxy.port}/r/{codex_route.id}/responses",
                     headers={
                         "authorization": "Bearer grok_secret_oauth_token_123456",
                         "x-xai-token-auth": "secret-xai-auth",
                         "content-type": "application/json",
-                        "content-encoding": "zstd",
+                        "content-encoding": req_encoding,
                         "x-test-mode": "grok",
                     },
-                    content=zstd.compress(json.dumps(codex_payload).encode()),
+                    content=req_bytes,
                 )
                 assert r_grok.status_code == 200
         finally:

@@ -266,6 +266,12 @@ def decode(data, encoding):
         try:
             from compression import zstd as _zstd
             return _zstd.decompress(data)
+        except ImportError:
+            try:
+                import zstandard as _zstandard
+                return _zstandard.ZstdDecompressor().decompress(data)
+            except Exception:
+                return None
         except Exception:
             return None
     if encoding in ('gzip', 'deflate'):
