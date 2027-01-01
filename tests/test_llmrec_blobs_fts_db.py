@@ -73,6 +73,7 @@ def _make_capture(*, route_id: str, agent_id: str, task_id: str, seq: int, syste
         request_headers={"content-type": "application/json"},
         response_headers={"content-type": "application/json"},
         response_bytes=len(capture.canonical(resp_body)),
+        use_blobs=True,
     )
 
 

@@ -475,7 +475,8 @@ class Capture:
                 + len(canonical(self.response_headers)) + len(canonical(self.translation)) + 1024)
 
 
-def build_capture(*, request_body, response_data, decoded_response=None, encoding_gap=False, **values):
+def build_capture(*, request_body, response_data, decoded_response=None, encoding_gap=False,
+                  use_blobs=False, **values):
     capture = Capture(**values)
     # Connectivity probes have no JSON body and are not model exchanges.
     if not request_body and kind_of(capture.path) == 'other':
@@ -492,10 +493,13 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
             capture.record_gap = 'request_too_large'
         else:
             body = json.loads(decoded_request)
-            (capture.skeleton, capture.parts, capture.blobs,
-             capture.system_blob_hash, sanitized_changed) = split_request_blobs(body, capture.path)
-            if sanitized_changed:
-                capture.body_sanitized = True
+            if use_blobs:
+                (capture.skeleton, capture.parts, capture.blobs,
+                 capture.system_blob_hash, sanitized_changed) = split_request_blobs(body, capture.path)
+                if sanitized_changed:
+                    capture.body_sanitized = True
+            else:
+                capture.skeleton, capture.parts = split_request(body, capture.path)
             if kind_of(capture.path) == 'other' and len(canonical(body)) > 64 * 1024:
                 capture.record_gap = 'request_too_large'
             if isinstance(body, dict):
