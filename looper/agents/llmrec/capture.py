@@ -258,18 +258,41 @@ def join_request(skeleton, parts, path, *, blobs=None):
     return body
 
 
+def make_zstd_decompressor():
+    """Return ``(decoder, takes_max_length)`` for incremental zstd decoding.
+
+    Uses Python 3.14+'s stdlib ``compression.zstd`` when available and falls
+    back to ``zstandard`` on Python 3.11-3.13.
+    """
+    try:
+        from compression import zstd as _zstd
+        return _zstd.ZstdDecompressor(), True
+    except ImportError:
+        import zstandard as _zstandard
+        return _zstandard.ZstdDecompressor().decompressobj(), False
+
+
 def decode(data, encoding):
     encoding = (encoding or '').strip().lower()
     if encoding in ('', 'identity'):
         return data
     if encoding in ('zstd', 'x-zstd'):
+        if not data:
+            return b''
         try:
             from compression import zstd as _zstd
             return _zstd.decompress(data)
         except ImportError:
             try:
                 import zstandard as _zstandard
-                return _zstandard.ZstdDecompressor().decompress(data)
+                decoded = bytearray()
+                while data:
+                    decoder = _zstandard.ZstdDecompressor().decompressobj()
+                    decoded.extend(decoder.decompress(data))
+                    if not decoder.eof:
+                        return None
+                    data = decoder.unused_data
+                return bytes(decoded)
             except Exception:
                 return None
         except Exception:

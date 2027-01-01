@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-import gzip
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -196,20 +195,15 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                     'event: response.completed\n'
                     'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checked"}]},{"type":"message","content":[{"type":"output_text","text":"PONG"}]}],"usage":{"input_tokens":500,"output_tokens":7,"input_tokens_details":{"cached_tokens":300}}}}\n\n'
                 ).encode()
-                # Codex OAuth returns empty content-type on /responses SSE; Grok may return zstd/gzip.
+                # Codex OAuth returns empty content-type on /responses SSE; Grok may return zstd.
                 if request.headers.get("x-test-mode") == "codex":
                     return httpx.Response(200, headers={"content-type": ""}, stream=httpx.ByteStream(sse))
                 zstd_sse = _zstd_compress(sse)
-                if zstd_sse is not None:
-                    return httpx.Response(
-                        200,
-                        headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
-                        stream=httpx.ByteStream(zstd_sse),
-                    )
+                assert zstd_sse is not None
                 return httpx.Response(
                     200,
-                    headers={"content-type": "text/event-stream", "content-encoding": "gzip"},
-                    stream=httpx.ByteStream(gzip.compress(sse)),
+                    headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
+                    stream=httpx.ByteStream(zstd_sse),
                 )
             return httpx.Response(404, json={"error": "not found"})
 
@@ -280,8 +274,9 @@ def test_proxy_end_to_end_ccpa_gemini_and_zstd_responses_with_redaction(tmp_path
                 }
                 raw_codex = json.dumps(codex_payload).encode()
                 zstd_codex = _zstd_compress(raw_codex)
-                req_encoding = "zstd" if zstd_codex is not None else "gzip"
-                req_bytes = zstd_codex if zstd_codex is not None else gzip.compress(raw_codex)
+                assert zstd_codex is not None
+                req_encoding = "zstd"
+                req_bytes = zstd_codex
                 r_cdx = await client.post(
                     f"http://127.0.0.1:{proxy.port}/r/{codex_route.id}/responses",
                     headers={

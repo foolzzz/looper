@@ -21,7 +21,6 @@ OPTIONAL_LAZY_IMPORTS = {
     ("looper/agents/browser/playwright_driver.py", "playwright"),
     ("looper/agents/llmrec/capture.py", "compression"),
     ("looper/agents/llmrec/capture.py", "zstandard"),
-    ("looper/agents/llmrec/proxy.py", "compression"),
 }
 
 

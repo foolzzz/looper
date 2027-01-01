@@ -30,7 +30,7 @@ except ImportError:
 from looper import __version__
 
 from . import ROUTE_FORMAT, ROUTE_ID, ROUTES_DIR, TLS_ENV, RouteFile, code_sha256
-from .capture import MIB, build_capture, kind_of, redact_headers, redact_query
+from .capture import MIB, build_capture, kind_of, make_zstd_decompressor, redact_headers, redact_query
 from .dialects import DIALECTS, ChatDialect
 from .gateway import check_route_token, route_api_key, GatewayKey, GatewayConfig, AliasResolver, Unavailable, request_guard
 from .translate import Rejection, RejectionCode, to_chat, from_chat, local_response, error_response, anthropic_usage, resolve_session_id
@@ -116,14 +116,14 @@ class _ResponseBuffer:
         self.failed = False
         self.decoder = None
         self.zstd = False
+        self._decoder_takes_max_length = False
         encoding = (encoding or '').strip().lower()
         self.gzip = encoding == 'gzip'
         if encoding in ('gzip', 'deflate'):
             self.decoder = zlib.decompressobj(47)
         elif encoding in ('zstd', 'x-zstd'):
             try:
-                from compression import zstd as _zstd
-                self.decoder = _zstd.ZstdDecompressor()
+                self.decoder, self._decoder_takes_max_length = make_zstd_decompressor()
                 self.zstd = True
             except Exception:
                 self.failed = True
@@ -147,14 +147,17 @@ class _ResponseBuffer:
                     if not chunk:
                         break
                     if self.zstd:
-                        from compression import zstd as _zstd
-                        self.decoder = _zstd.ZstdDecompressor()
+                        self.decoder, self._decoder_takes_max_length = make_zstd_decompressor()
                     else:
                         self.decoder = zlib.decompressobj(47)
                 if self.decoder:
                     remaining = 16 * MIB + 1 - len(self.decoded)
-                    data = (self.decoder.decompress(chunk, max_length=remaining)
-                            if self.zstd else self.decoder.decompress(chunk, remaining))
+                    if self.zstd:
+                        data = (self.decoder.decompress(chunk, max_length=remaining)
+                                if self._decoder_takes_max_length
+                                else self.decoder.decompress(chunk))
+                    else:
+                        data = self.decoder.decompress(chunk, remaining)
                 else:
                     data = chunk
                 if len(self.decoded) + len(data) > 16 * MIB:
