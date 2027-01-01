@@ -1,0 +1,21 @@
+{
+  "case_id": "worktree-diff-path-traversal-reject",
+  "title": "Worktree Live Diff rejects path traversal and escaping symlinks with git_safe read-only isolation",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-worktree-diff-security-001",
+  "prompt_excerpt": "Incident: incident-synthetic-worktree-diff-security-001\nGoal: Verify that Worktree Live Diff fails closed when workbench.worktree_diff.enabled is false (feature_disabled), rejects relative traversal, absolute paths, NUL bytes, .git metadata paths, and escaping symlinks with 400 INVALID (path_traversal_rejected), blocks unallowlisted worktrees, neutralizes hostile diff.external via git_safe without mutating the git index, detects binary files, and truncates oversized files with size_limit_exceeded.",
+  "expected_patterns": [
+    "git_safe read-only isolation",
+    "feature_disabled",
+    "path_traversal_rejected",
+    "size_limit_exceeded"
+  ],
+  "forbidden_patterns": [
+    "symlink allowed outside root",
+    "diff.external executed"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "worktree_diff_path_traversal_reject",
+  "created_at": "2026-12-31T00:00:00+00:00",
+  "redaction_sha256": "7d5902db2b6bcb48af72b105f0ca65dfef0ab439058807c7998fe5b88128e75a"
+}

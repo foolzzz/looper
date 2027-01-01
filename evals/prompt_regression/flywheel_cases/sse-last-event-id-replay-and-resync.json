@@ -1,0 +1,23 @@
+{
+  "case_id": "sse-last-event-id-replay-and-resync",
+  "title": "SSE Last-Event-ID bounded TTL replay delivers missed frames and falls back to resync_required",
+  "source_kind": "incident",
+  "source_ref": "incident-synthetic-sse-resume-003",
+  "prompt_excerpt": "Incident: incident-synthetic-sse-resume-003\nGoal: Verify that Broadcaster and ReplyEventReplayStore replay missed events strictly in monotonic order within the bounded ring and TTL window with zero dropped frames, emit server_draining hints before restart, and fall back cleanly to resync_required on epoch_mismatch, stale_cursor, or ttl_expired.",
+  "expected_patterns": [
+    "monotonic order",
+    "resync_required",
+    "epoch_mismatch",
+    "stale_cursor",
+    "ttl_expired",
+    "server_draining"
+  ],
+  "forbidden_patterns": [
+    "dropped frame without resync",
+    "out-of-order replay"
+  ],
+  "target_playbook_slug": null,
+  "contract_target": "sse_last_event_id_replay_and_resync",
+  "created_at": "2026-12-31T00:00:00+00:00",
+  "redaction_sha256": "6c40966b6982a6965f7cc4adef2d82a6c881d43c95065365f61d76c53b496086"
+}

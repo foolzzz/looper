@@ -183,6 +183,62 @@ def _condense_activity_text(text: Any, *, max_chars: int = MAX_CURRENT_ACTIVITY_
     return first_nonempty[: max(1, max_chars - 1)].rstrip() + "…"
 
 
+_TOOL_SUMMARY_MAX_CHARS = 240
+_SENSITIVE_ARG_KEYS = frozenset({
+    "token", "secret", "password", "passwd", "api_key", "apikey",
+    "authorization", "auth", "cookie", "cookies", "credential",
+    "credentials", "private_key", "access_token", "refresh_token",
+})
+
+
+def _redact_tool_arg_value(key: str, value: Any) -> Any:
+    low = key.lower()
+    if low in _SENSITIVE_ARG_KEYS or any(tok in low for tok in ("secret", "token", "password", "private_key", "api_key")):
+        return "[redacted]"
+    if isinstance(value, Mapping):
+        return {str(k): _redact_tool_arg_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_tool_arg_value(key, item) for item in value[:8]]
+    return value
+
+
+def _summarize_tool_args(tool_name: str, raw_input: Any = None, label: str = "") -> str:
+    """Return a single-line redacted summary of tool arguments capped at 240 chars."""
+    if isinstance(raw_input, Mapping) and raw_input:
+        redacted: dict[str, Any] = {}
+        for k, v in raw_input.items():
+            ks = str(k)
+            if tool_name == "desktop_type" and ks == "text":
+                redacted[ks] = "[redacted]"
+            elif tool_name == "browser_fill" and ks == "fields" and isinstance(v, list):
+                redacted[ks] = [
+                    {**item, "value": "[redacted]"} if isinstance(item, Mapping) and "value" in item else item
+                    for item in v[:6]
+                ]
+            else:
+                redacted[ks] = _redact_tool_arg_value(ks, v)
+        parts: list[str] = []
+        for k, v in list(redacted.items())[:6]:
+            vs = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+            vs = " ".join(str(vs).split())
+            if len(vs) > 80:
+                vs = vs[:77] + "..."
+            parts.append(f"{k}={vs}")
+        summary = ", ".join(parts)
+    else:
+        summary = " ".join((label or "").split())
+    if len(summary) > _TOOL_SUMMARY_MAX_CHARS:
+        return summary[: _TOOL_SUMMARY_MAX_CHARS - 3] + "..."
+    return summary
+
+
+def _summarize_tool_result_preview(text: str) -> str:
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) > _TOOL_SUMMARY_MAX_CHARS:
+        return collapsed[: _TOOL_SUMMARY_MAX_CHARS - 3] + "..."
+    return collapsed
+
+
 def _extract_activity_update(
     kind: str,
     text: str,
@@ -3775,10 +3831,42 @@ class LiveWorkerPool:
             streamed_text = False
             streamed_thinking = False
             tool_starts_announced: set[str] = set()
+            tool_started_info: dict[str, tuple[float, str]] = {}
             last_tool_activity_at = 0.0
             last_tool_activity_name = ""
             journal_raw_events: list[dict[str, Any]] = []
             from . import session_continuation as _session_continuation
+
+            def _tool_start_meta(tuid: str, tname: str, raw_input: Any = None, label: str = "") -> dict[str, Any]:
+                started_iso = datetime.now(timezone.utc).isoformat()
+                eff_id = tuid or f"tool-{len(tool_started_info) + 1}"
+                tool_started_info[eff_id] = (self._clock(), tname)
+                args_summary = _summarize_tool_args(tname, raw_input, label=label if label != tname else "")
+                return {
+                    "tool_call_id": eff_id,
+                    "tool_name": tname,
+                    "args_summary": args_summary,
+                    "started_at": started_iso,
+                    "tool_use_id": tuid,
+                    "name": tname,
+                    "label": label or tname,
+                }
+
+            def _tool_end_meta(tuid: str, tname: str, res_text: str, is_err: bool) -> dict[str, Any]:
+                started = tool_started_info.pop(tuid, None) if tuid else None
+                elapsed_ms = max(0, int((self._clock() - started[0]) * 1000)) if started is not None else 0
+                eff_name = tname or (started[1] if started is not None else "")
+                meta: dict[str, Any] = {
+                    "tool_call_id": tuid,
+                    "tool_name": eff_name,
+                    "elapsed_ms": elapsed_ms,
+                    "is_error": bool(is_err),
+                    "result_preview": _summarize_tool_result_preview(res_text),
+                    "tool_use_id": tuid,
+                }
+                if eff_name:
+                    meta["name"] = eff_name
+                return meta
 
             async def _maybe_record_tool_activity(tname: str, label: str) -> None:
                 nonlocal last_tool_activity_at, last_tool_activity_name
@@ -3872,30 +3960,35 @@ class LiveWorkerPool:
                         if isinstance(block, Mapping) and block.get("type") == "tool_use":
                             tuid = str(block.get("id") or "")
                             tname = str(block.get("name") or "tool")
+                            raw_in = block.get("input") if isinstance(block.get("input"), Mapping) else {}
                             if not tuid or tuid not in tool_starts_announced:
                                 if tuid:
                                     tool_starts_announced.add(tuid)
+                                start_meta = _tool_start_meta(tuid, tname, raw_in, tname)
                                 self._publish_delta(
                                     task_id=delta_task_id,
                                     dispatch_id=handle.dispatch_id,
                                     seat_key=handle.seat_key,
                                     kind="tool_start",
                                     text=tname,
-                                    meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                    meta=start_meta,
                                 )
+                                handle.append_event("tool", tname[:1000], {"raw_type": "tool_start", **start_meta})
                                 await _sink_notify("on_tool_start", tuid, tname, tname)
                                 await _maybe_record_tool_activity(tname, tname)
                             pending_tool_starts[tuid or f"tool-{len(pending_tool_starts)}"] = {
                                 "type": "tool_use",
                                 "id": tuid,
                                 "name": tname,
-                                "input": dict(block.get("input")) if isinstance(block.get("input"), Mapping) else {},
+                                "input": dict(raw_in),
                             }
                             return
                     if isinstance(inner, Mapping) and inner.get("type") == "tool_call_start":
                         tuid = str(inner.get("tool_use_id") or inner.get("id") or "")
                         tname = str(inner.get("name") or "tool")
                         label = str(inner.get("label") or tname)
+                        raw_in = inner.get("input") if isinstance(inner.get("input"), Mapping) else ({"label": label} if label != tname else {})
+                        start_meta = _tool_start_meta(tuid, tname, raw_in, label)
                         if not tuid or tuid not in tool_starts_announced:
                             if tuid:
                                 tool_starts_announced.add(tuid)
@@ -3905,7 +3998,7 @@ class LiveWorkerPool:
                                 seat_key=handle.seat_key,
                                 kind="tool_start",
                                 text=label,
-                                meta={"tool_use_id": tuid, "name": tname, "label": label},
+                                meta=start_meta,
                             )
                             await _sink_notify("on_tool_start", tuid, tname, label)
                             await _maybe_record_tool_activity(tname, label)
@@ -3913,9 +4006,9 @@ class LiveWorkerPool:
                             "type": "tool_use",
                             "id": tuid,
                             "name": tname,
-                            "input": dict(inner.get("input")) if isinstance(inner.get("input"), Mapping) else ({"label": label} if label != tname else {}),
+                            "input": dict(raw_in),
                         }
-                        handle.append_event("tool", label[:1000], {"raw_type": "tool_call_start"})
+                        handle.append_event("tool", label[:1000], {"raw_type": "tool_call_start", **start_meta})
                         return
                     return
                 if etype == "thinking_delta":
@@ -3937,6 +4030,8 @@ class LiveWorkerPool:
                     tuid = str(event.get("tool_use_id") or event.get("id") or "")
                     tname = str(event.get("name") or "tool")
                     label = str(event.get("label") or tname)
+                    raw_in = event.get("input") if isinstance(event.get("input"), Mapping) else ({"label": label} if label != tname else {})
+                    start_meta = _tool_start_meta(tuid, tname, raw_in, label)
                     if not tuid or tuid not in tool_starts_announced:
                         if tuid:
                             tool_starts_announced.add(tuid)
@@ -3946,7 +4041,7 @@ class LiveWorkerPool:
                             seat_key=handle.seat_key,
                             kind="tool_start",
                             text=label,
-                            meta={"tool_use_id": tuid, "name": tname, "label": label},
+                            meta=start_meta,
                         )
                         await _sink_notify("on_tool_start", tuid, tname, label)
                         await _maybe_record_tool_activity(tname, label)
@@ -3954,9 +4049,9 @@ class LiveWorkerPool:
                         "type": "tool_use",
                         "id": tuid,
                         "name": tname,
-                        "input": dict(event.get("input")) if isinstance(event.get("input"), Mapping) else ({"label": label} if label != tname else {}),
+                        "input": dict(raw_in),
                     }
-                    handle.append_event("tool", label[:1000], {"raw_type": etype})
+                    handle.append_event("tool", label[:1000], {"raw_type": etype, **start_meta})
                     return
                 if etype == "user":
                     _flush_pending_deltas_to_trace()
@@ -3980,9 +4075,7 @@ class LiveWorkerPool:
                                 )
                             else:
                                 res_text = str(raw_content or b.get("result") or "")
-                            meta: dict[str, Any] = {"tool_use_id": tuid, "is_error": is_err}
-                            if tname:
-                                meta["name"] = tname
+                            meta = _tool_end_meta(tuid, tname, res_text, is_err)
                             self._publish_delta(
                                 task_id=delta_task_id,
                                 dispatch_id=handle.dispatch_id,
@@ -3991,7 +4084,7 @@ class LiveWorkerPool:
                                 text=res_text[:1000],
                                 meta=meta,
                             )
-                            await _sink_notify("on_tool_end", tuid, tname, "", res_text[:1000], is_err)
+                            await _sink_notify("on_tool_end", tuid, meta.get("tool_name", tname), "", res_text[:1000], is_err)
                             handle.append_event("tool", res_text[:1000], {"raw_type": "tool_result", **meta})
                     return
                 if etype == "assistant":
@@ -4032,20 +4125,23 @@ class LiveWorkerPool:
                                 ev_kind = "tool"
                                 tuid = str(b.get("id") or "")
                                 tname = str(b.get("name") or "tool")
+                                raw_in = b.get("input") if isinstance(b.get("input"), Mapping) else {}
                                 if tuid:
                                     pending_tool_starts.pop(tuid, None)
                                 parts.append(tname)
                                 if not tuid or tuid not in tool_starts_announced:
                                     if tuid:
                                         tool_starts_announced.add(tuid)
+                                    start_meta = _tool_start_meta(tuid, tname, raw_in, tname)
                                     self._publish_delta(
                                         task_id=delta_task_id,
                                         dispatch_id=handle.dispatch_id,
                                         seat_key=handle.seat_key,
                                         kind="tool_start",
                                         text=tname,
-                                        meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                                        meta=start_meta,
                                     )
+                                    handle.append_event("tool", tname[:1000], {"raw_type": "tool_use", **start_meta})
                                     await _sink_notify("on_tool_start", tuid, tname, tname)
                                     await _maybe_record_tool_activity(tname, tname)
                         text = "\n".join(parts)
@@ -4073,6 +4169,7 @@ class LiveWorkerPool:
                     ev_kind = "tool"
                     tuid = str(event.get("id") or "")
                     tname = str(event.get("name") or "tool")
+                    raw_in = event.get("input") if isinstance(event.get("input"), Mapping) else {}
                     text = tname
                     if tuid:
                         pending_tool_starts.pop(tuid, None)
@@ -4084,7 +4181,7 @@ class LiveWorkerPool:
                                 "type": "tool_use",
                                 "id": tuid,
                                 "name": tname,
-                                "input": dict(event.get("input")) if isinstance(event.get("input"), Mapping) else {},
+                                "input": dict(raw_in),
                             }],
                         },
                     })
@@ -4092,20 +4189,24 @@ class LiveWorkerPool:
                     if not tuid or tuid not in tool_starts_announced:
                         if tuid:
                             tool_starts_announced.add(tuid)
+                        start_meta = _tool_start_meta(tuid, tname, raw_in, tname)
                         self._publish_delta(
                             task_id=delta_task_id,
                             dispatch_id=handle.dispatch_id,
                             seat_key=handle.seat_key,
                             kind="tool_start",
                             text=tname,
-                            meta={"tool_use_id": tuid, "name": tname, "label": tname},
+                            meta=start_meta,
                         )
+                        handle.append_event("tool", tname[:1000], {"raw_type": etype, **start_meta})
                         await _sink_notify("on_tool_start", tuid, tname, tname)
                         await _maybe_record_tool_activity(tname, tname)
+                        return
                 elif etype == "tool_result":
                     ev_kind = "tool"
                     text = str(event.get("content") or event.get("result") or "")
                     tuid = str(event.get("tool_use_id") or "")
+                    tname = str(event.get("name") or "")
                     is_err = bool(event.get("is_error", False))
                     _flush_pending_deltas_to_trace()
                     _push_trace({
@@ -4120,15 +4221,18 @@ class LiveWorkerPool:
                         },
                     })
                     await _flush_trace()
+                    end_meta = _tool_end_meta(tuid, tname, text, is_err)
                     self._publish_delta(
                         task_id=delta_task_id,
                         dispatch_id=handle.dispatch_id,
                         seat_key=handle.seat_key,
                         kind="tool_end",
                         text=text[:1000],
-                        meta={"tool_use_id": tuid, "is_error": is_err},
+                        meta=end_meta,
                     )
-                    await _sink_notify("on_tool_end", tuid, "", "", text[:1000], is_err)
+                    await _sink_notify("on_tool_end", tuid, end_meta.get("tool_name", tname), "", text[:1000], is_err)
+                    handle.append_event("tool", text[:1000], {"raw_type": etype, **end_meta})
+                    return
                 elif etype == "error":
                     ev_kind = "error"
                     text = str(event.get("message") or "")
@@ -5088,6 +5192,7 @@ class LiveWorkerPool:
         matched_ids: list[str] = []
         delivery_modes: list[str] = []
         interrupt_statuses: list[str] = []
+        fallback_reasons: list[str | None] = []
         self._message_seq += 1
         message_id = self._message_seq
 
@@ -5112,6 +5217,7 @@ class LiveWorkerPool:
                             self._publish_state(updated_row)
                         delivery_modes.append("dispatched_idle")
                         interrupt_statuses.append("dispatched_idle")
+                        fallback_reasons.append("worker_idle" if delivery == "steer" else None)
                         continue
 
                     if handle.state == "working":
@@ -5123,6 +5229,7 @@ class LiveWorkerPool:
                             mode = "interrupted" if interrupted else "queued_after_turn"
                             delivery_modes.append(mode)
                             interrupt_statuses.append(mode)
+                            fallback_reasons.append(None)
                             continue
 
                         if delivery == "steer" and handle.session.can_steer:
@@ -5139,11 +5246,13 @@ class LiveWorkerPool:
                                 )
                                 delivery_modes.append("steered")
                                 interrupt_statuses.append("steered")
+                                fallback_reasons.append(None)
                                 continue
                             handle.pending_prompts.append(formatted)
                             handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
                             delivery_modes.append("queued_after_turn")
                             interrupt_statuses.append("queued_after_turn")
+                            fallback_reasons.append("runtime_no_mid_turn_input")
                             continue
 
                         if delivery == "steer" and handle.session.transport_mode == "duplex_chat":
@@ -5153,12 +5262,14 @@ class LiveWorkerPool:
                             handle.append_event("interrupt", formatted[:500], {"stage": "soft_preempt", "interrupted": interrupted, "message_id": message_id})
                             delivery_modes.append("soft_preempted" if interrupted else "queued_after_turn")
                             interrupt_statuses.append("interrupted" if interrupted else "queued_after_turn")
+                            fallback_reasons.append("runtime_no_mid_turn_input")
                             continue
 
                         handle.pending_prompts.append(formatted)
                         handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
                         delivery_modes.append("queued_after_turn")
                         interrupt_statuses.append("queued_after_turn")
+                        fallback_reasons.append("runtime_no_mid_turn_input" if delivery == "steer" else None)
                         continue
 
             # Released or cold row: resume with stored provider_session_id!
@@ -5191,13 +5302,16 @@ class LiveWorkerPool:
             self.clear_coordinator_retry(task_id)
             delivery_modes.append("resumed")
             interrupt_statuses.append("resumed")
+            fallback_reasons.append("worker_idle" if delivery == "steer" else None)
 
+        unique_reasons = [r for r in fallback_reasons if r is not None]
         return {
             "task_id": task_id,
             "to": to,
             "matched_dispatches": matched_ids,
             "delivery_mode": delivery_modes[0] if len(set(delivery_modes)) == 1 else "mixed",
             "interrupt_status": interrupt_statuses[0] if len(set(interrupt_statuses)) == 1 else "mixed",
+            "fallback_reason": unique_reasons[0] if unique_reasons else None,
             "message_id": message_id,
         }
 
