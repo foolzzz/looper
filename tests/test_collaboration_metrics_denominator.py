@@ -120,3 +120,37 @@ def test_only_broadcasts_yields_none_resolution_rate_and_tracks_broadcast_count(
     assert agg["peer_broadcast_count"] == 2
     assert agg["peer_thread_count"] == 0
     assert agg["peer_resolution_rate"] is None
+
+
+def test_suppressed_mentions_are_not_counted_as_ignored_or_alerts() -> None:
+    now = datetime.now(timezone.utc)
+    room_rows = [
+        _msg(1, sender_seat="lane_a", kind="question", delivery_state="woken"),
+        _msg(2, sender_seat="lane_b", kind="answer", thread_id=1, reply_to=1, round_no=2, delivery_state="steered", resolved_by="peer"),
+        _msg(3, sender_seat="lane_a", kind="info", thread_id=1, reply_to=2, round_no=3, delivery_state="suppressed", resolved_by="peer"),
+        _msg(4, sender_seat="lane_b", kind="announce", delivery_state="suppressed"),
+    ]
+
+    card = _build_task_card(_task_row(), [], None, room_rows, active_wall_clock_ms=1000, now=now)
+    autonomy = card["collaboration_autonomy"]
+    assert autonomy["attempted_mention_count"] == 2
+    assert autonomy["ignored_mention_count"] == 0
+    assert autonomy["ignored_mention_rate"] == pytest.approx(0.0)
+    assert autonomy["suppressed_mention_count"] == 2
+    assert card["quality"]["has_alerts"] is False
+
+    agg = _aggregate_cards([card])
+    assert agg["attempted_mention_count"] == 2
+    assert agg["ignored_mention_count"] == 0
+    assert agg["ignored_mention_rate"] == pytest.approx(0.0)
+    assert agg["suppressed_mention_count"] == 2
+
+    # Genuine delivery failure ("ignored") still triggers alert and counts in ignored_mention_rate.
+    room_rows_with_failure = [*room_rows, _msg(5, sender_seat="lane_a", kind="question", delivery_state="ignored")]
+    card_alert = _build_task_card(_task_row(), [], None, room_rows_with_failure, active_wall_clock_ms=1000, now=now)
+    assert card_alert["collaboration_autonomy"]["attempted_mention_count"] == 3
+    assert card_alert["collaboration_autonomy"]["ignored_mention_count"] == 1
+    assert card_alert["collaboration_autonomy"]["suppressed_mention_count"] == 2
+    assert card_alert["collaboration_autonomy"]["ignored_mention_rate"] == pytest.approx(round(1 / 3, 4))
+    assert card_alert["quality"]["has_alerts"] is True
+

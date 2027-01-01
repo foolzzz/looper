@@ -836,6 +836,7 @@ async def load_agent_settings(
     routing_phase: str | None = None, routing_text: str | None = None,
     routing_file_count: int = 0, routing_prior_failures: int = 0,
     routing_has_stack_trace: bool = False, routing_is_readonly: bool = False,
+    allow_smart_routing: bool = False,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -940,7 +941,7 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if (
         not static
-        and profile_id is None
+        and (profile_id is None or allow_smart_routing)
         and (routing_phase is not None or routing_text is not None)
     ):
         from . import smart_routing_engine

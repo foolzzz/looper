@@ -3253,7 +3253,7 @@ export type RoomMessageKind = "info" | "question" | "answer" | "interface" | "an
 /** Why Looper wrote a notice or an escalation. */
 export type RoomReason = "ping_pong" | "ping_pong_circuit_break" | "consult_fallback" | "interface_changed" | "room_full" | "watch";
 
-export type RoomDeliveryState = "pending" | "steered" | "woken" | "resumed" | "queued" | "circuit_broken" | "ignored";
+export type RoomDeliveryState = "pending" | "steered" | "woken" | "resumed" | "queued" | "circuit_broken" | "suppressed" | "ignored";
 export type RoomResolvedBy = "peer" | "coordinator" | "operator" | "timed_out" | null;
 
 /** A step's seat: `<role>@<step key>` (worker@s2, backend_rd@s2, reviewer@s2). Gates have none; the Planner is not

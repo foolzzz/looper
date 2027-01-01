@@ -708,6 +708,7 @@ class WorkerSessionSpec:
     routing_text: str | None = None
     routing_phase: str | None = None
     routing_is_readonly: bool = False
+    allow_smart_routing: bool = False
 
 
 _READONLY_SEAT_EXACT = frozenset({"prep", "status", "status_lookup", "lookup", "read_code", "inspect"})
@@ -715,8 +716,8 @@ _READONLY_SEAT_PREFIXES = ("prep_", "prep-", "status_", "status-")
 
 
 def _infer_live_worker_routing(spec: WorkerSessionSpec) -> tuple[str | None, str | None, bool]:
-    """Derive bounded ``(routing_text, routing_phase, routing_is_readonly)`` when ``profile_id`` is unset."""
-    if spec.profile_id is not None:
+    """Derive bounded ``(routing_text, routing_phase, routing_is_readonly)`` when ``profile_id`` is unset or opted in."""
+    if spec.profile_id is not None and not spec.allow_smart_routing:
         return None, None, False
     cleaned_text = (spec.routing_text or "").strip()[:1000]
     routing_text = cleaned_text if cleaned_text else f"{spec.role_key}\n{spec.seat_key}"
@@ -2163,6 +2164,7 @@ class LiveWorkerPool:
         routing_text: str | None = None,
         routing_phase: str | None = None,
         routing_is_readonly: bool = False,
+        allow_smart_routing: bool = False,
     ) -> agent_settings.AgentSettings:
         is_review = role_kind == "review"
         role = AgentType.REVIEWER if is_review else AgentType.WORKER
@@ -2179,8 +2181,9 @@ class LiveWorkerPool:
                 use_id="reviewer" if is_review else "worker",
                 wait=False,
                 routing_phase=routing_phase or ("final_review" if is_review else None),
-                routing_text=routing_text if profile_id is None else None,
+                routing_text=routing_text if (profile_id is None or allow_smart_routing) else None,
                 routing_is_readonly=bool(routing_is_readonly or is_review),
+                allow_smart_routing=allow_smart_routing,
             )
         except agent_settings.SettingsError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
@@ -2215,6 +2218,7 @@ class LiveWorkerPool:
             routing_text=r_text,
             routing_phase=r_phase,
             routing_is_readonly=r_readonly,
+            allow_smart_routing=spec.allow_smart_routing,
         )
         library = EMPTY_LIBRARY
         if self._room_ops is not None and spec.mcp_token:
@@ -2704,6 +2708,7 @@ class LiveWorkerPool:
                 "title": eff_title,
                 "spec": spec_text,
                 "profile_id": eff_profile,
+                "allow_smart_routing": bool(raw.get("allow_smart_routing", False)),
                 "worktree_mode": worktree_mode,
                 "work_dir": seat_base_dir,
                 "owned_paths": owned_paths,
@@ -3368,6 +3373,7 @@ class LiveWorkerPool:
             memory_version_used=memory_version_used,
             knowledge=proj_knowledge,
             routing_text=str(item.get("spec") or "").strip()[:1000] or None,
+            allow_smart_routing=bool(item.get("allow_smart_routing", False)),
         )
         session = await self._build_session(session_spec)
 
@@ -6064,7 +6070,7 @@ class LiveWorkerPool:
     ) -> str | None:
         """Deliver a full inline room payload to a Live Worker seat with concurrency safety and cold-wake throttling.
 
-        Returns one of ``'steered'``, ``'queued'``, ``'woken'``, ``'resumed'``, ``'ignored'``,
+        Returns one of ``'steered'``, ``'queued'``, ``'woken'``, ``'resumed'``, ``'suppressed'``, ``'ignored'``,
         or ``None`` if ``(task_id, seat_key)`` is not a live worker dispatch.
         """
         did = self._by_seat.get((task_id, seat_key))
@@ -6107,7 +6113,7 @@ class LiveWorkerPool:
                                         await db_room.mark_read(task_id, seat_key, msg_id)
                                 return "steered"
                         if not wake_idle:
-                            return "ignored"
+                            return "suppressed"
                         # NEVER interrupt an active turn for a room message; queue cleanly after current turn!
                         handle.pending_prompts.append(inline_msg)
                         handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "queued"})
@@ -6118,7 +6124,7 @@ class LiveWorkerPool:
 
                     if handle.state == "idle":
                         if not wake_idle:
-                            return "ignored"
+                            return "suppressed"
                         updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
                         handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "woken"})
                         self._launch_turn_locked(handle, inline_msg)
@@ -6130,7 +6136,7 @@ class LiveWorkerPool:
                         return "woken"
 
             if not wake_idle:
-                return "ignored"
+                return "suppressed"
 
             # Cold / released / failed dispatch: check resumability and sliding-window cold-wake cap.
             row = await db_live_workers.get_dispatch_by_seat(task_id, seat_key)
@@ -7400,6 +7406,7 @@ class LiveWorkerPool:
                     mcp_token=None,
                     knowledge=proj_knowledge,
                     routing_text=str(spec_text or "").strip()[:1000] or None,
+                    allow_smart_routing=bool(raw.get("allow_smart_routing", False)),
                 )
             )
             row = await db_live_workers.upsert_session_dispatch({
@@ -7414,6 +7421,7 @@ class LiveWorkerPool:
                 "title": eff_title,
                 "spec": spec_text,
                 "profile_id": eff_profile,
+                "allow_smart_routing": bool(raw.get("allow_smart_routing", False)),
                 "worktree_mode": worktree_mode,
                 "work_dir": effective_work_dir,
                 "workspace_id": workspace_id,

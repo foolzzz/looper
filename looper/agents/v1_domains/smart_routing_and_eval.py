@@ -113,6 +113,7 @@ SMART_ROUTING_CONFIG_VIEW = _object(
     {
         "enabled": _BOOL,
         "rollout_percent": {**_INT, "minimum": 0, "maximum": 100},
+        "allow_upgrade": _BOOL,
         "fast_profile_id": _NULL_STR,
         "standard_profile_id": _NULL_STR,
         "deep_profile_id": _NULL_STR,
@@ -403,6 +404,7 @@ OPERATIONS = (
             {
                 "enabled": _BOOL,
                 "rollout_percent": {**_INT, "minimum": 0, "maximum": 100},
+                "allow_upgrade": _BOOL,
                 "fast_profile_id": _NULL_NON_EMPTY,
                 "standard_profile_id": _NULL_NON_EMPTY,
                 "deep_profile_id": _NULL_NON_EMPTY,
@@ -587,6 +589,7 @@ async def run(server, operation, arguments, principal, headers):
             fields = (
                 "enabled",
                 "rollout_percent",
+                "allow_upgrade",
                 "fast_profile_id",
                 "standard_profile_id",
                 "deep_profile_id",
@@ -597,7 +600,7 @@ async def run(server, operation, arguments, principal, headers):
             if not any(field in arguments for field in fields):
                 raise PublicOpError(
                     ErrorCode.INVALID,
-                    "provide at least one of enabled, rollout_percent, fast_profile_id, "
+                    "provide at least one of enabled, rollout_percent, allow_upgrade, fast_profile_id, "
                     "standard_profile_id, deep_profile_id, project_opt_in, phase_policy, circuit_breaker",
                 )
             kwargs = {field: arguments[field] for field in fields if field in arguments}

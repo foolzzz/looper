@@ -69,6 +69,7 @@ _SPAWN_WORKER_SPEC = _object(
         "title": {"type": "string", "maxLength": 160},
         "spec": {"type": "string", "minLength": 1, "maxLength": 16000},
         "profile_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "allow_smart_routing": _BOOL,
         "worktree_mode": {"type": "string", "enum": ["shared", "worktree"]},
         "work_dir": {"type": "string", "minLength": 1, "maxLength": 512},
         "project_id": {"type": "string", "minLength": 1, "maxLength": 96},

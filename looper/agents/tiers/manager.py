@@ -3016,8 +3016,20 @@ class ManagerAgent:
                     self.on_turned_off(self.agent_id)
                 return Prepared(action=lambda: self._send_reply(envelope, TURNED_OFF_REPLY))
             raw_payload = getattr(envelope, "payload", None) if envelope is not None else None
-            raw_text = raw_payload.get("text") if isinstance(raw_payload, Mapping) else None
-            routing_hint = raw_text.strip()[:1000] if isinstance(raw_text, str) else ""
+            raw_text = None
+            if isinstance(raw_payload, Mapping):
+                for _key in ("original_text", "user_text", "text"):
+                    _val = raw_payload.get(_key)
+                    if isinstance(_val, str) and _val.strip():
+                        raw_text = _val
+                        break
+            from .. import smart_routing as _smart_routing
+
+            routing_hint = (
+                _smart_routing.strip_injected_routing_context(raw_text)[:1000]
+                if isinstance(raw_text, str)
+                else ""
+            )
             routing_task_id = _coordinator_task_id(envelope, self._session_now())
             routing_project_id: str | None = None
             raw_meta = envelope.metadata if envelope is not None and isinstance(envelope.metadata, Mapping) else {}

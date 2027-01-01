@@ -233,6 +233,7 @@ def _build_task_card(
     attempted_mentions = [r for r in room_rows if r["delivery_state"] in delivered_states]
     attempted_mention_count = len(attempted_mentions)
     ignored_mention_count = sum(1 for r in attempted_mentions if r["delivery_state"] == "ignored")
+    suppressed_mention_count = sum(1 for r in room_rows if r["delivery_state"] == "suppressed")
     ignored_mention_rate = (
         round(ignored_mention_count / attempted_mention_count, 4) if attempted_mention_count > 0 else 0.0
     )
@@ -348,6 +349,7 @@ def _build_task_card(
             "attempted_mention_count": attempted_mention_count,
             "ignored_mention_count": ignored_mention_count,
             "ignored_mention_rate": ignored_mention_rate,
+            "suppressed_mention_count": suppressed_mention_count,
             "consensus_status": consensus_status,
             "human_interventions": human_interventions,
         },
@@ -486,6 +488,7 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
     cb_count = sum(c["collaboration_autonomy"]["circuit_break_count"] for c in cards)
     attempted_mentions = sum(c["collaboration_autonomy"]["attempted_mention_count"] for c in cards)
     ignored_count = sum(c["collaboration_autonomy"]["ignored_mention_count"] for c in cards)
+    suppressed_count = sum(c["collaboration_autonomy"].get("suppressed_mention_count", 0) for c in cards)
     human_sum = sum(c["collaboration_autonomy"]["human_interventions"] for c in cards)
 
     coord_ms = sum(c["delivery_speed"]["coordinator_active_ms"] for c in cards)
@@ -536,6 +539,7 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
         "attempted_mention_count": attempted_mentions,
         "ignored_mention_count": ignored_count,
         "ignored_mention_rate": ignored_mention_rate,
+        "suppressed_mention_count": suppressed_count,
         "human_interventions_total": human_sum,
         "human_interventions_avg": round(human_sum / n, 2) if n > 0 else 0.0,
         "total_cost_usd": total_cost_usd,

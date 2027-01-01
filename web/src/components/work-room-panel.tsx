@@ -156,6 +156,8 @@ function deliveryStateBadge(
       return { label: en ? "queued" : "已排队 queued", variant: "secondary" };
     case "circuit_broken":
       return { label: en ? "3-round circuit-break" : "3 轮熔断", variant: "destructive" };
+    case "suppressed":
+      return { label: en ? "suppressed" : "静默入箱 suppressed", variant: "outline" };
     case "ignored":
       return { label: en ? "ignored" : "未送达 ignored", variant: "warning" };
     default:

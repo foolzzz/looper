@@ -137,6 +137,15 @@ def evaluate_routing_sync(
             decision=decision,
         )
 
+    def _blocked_upgrade(target_profile_id: str | None) -> bool:
+        return not config.allow_upgrade and smart_routing.is_reverse_upgrade(
+            baseline_profile_id=ctx.fallback_profile_id,
+            target_profile_id=target_profile_id,
+            fast_profile_id=effective_fast,
+            standard_profile_id=config.standard_profile_id,
+            deep_profile_id=effective_deep,
+        )
+
     # Stage 2: Hard deep-tier phase lock (never downgrade critical roles/phases/retries/crashes).
     phase = (ctx.phase or "").strip() or None
     is_locked_deep = (
@@ -147,6 +156,18 @@ def evaluate_routing_sync(
     )
     if is_locked_deep:
         target = effective_deep if effective_deep is not None else ctx.fallback_profile_id
+        if _blocked_upgrade(target):
+            return RoutingOutcome(
+                routed=False,
+                tier=smart_routing.RoutingTier.DEEP.value,
+                profile_id=ctx.fallback_profile_id,
+                baseline_profile_id=ctx.fallback_profile_id,
+                reason="upgrade_disallowed",
+                bucket=None,
+                effective_rollout_percent=effective_rollout,
+                circuit_state=circuit_state,
+                decision=decision,
+            )
         routed = effective_deep is not None and effective_deep != ctx.fallback_profile_id
         return RoutingOutcome(
             routed=routed,
@@ -163,6 +184,8 @@ def evaluate_routing_sync(
     # Stage 3: Circuit breaker enforcement.
     if circuit_status["blocking"]:
         target = effective_deep if effective_deep is not None else ctx.fallback_profile_id
+        if _blocked_upgrade(target):
+            target = ctx.fallback_profile_id
         return RoutingOutcome(
             routed=False,
             tier=smart_routing.RoutingTier.DEEP.value,
@@ -195,20 +218,39 @@ def evaluate_routing_sync(
         )
 
     # Stage 5: Complexity & phase eligibility matching.
+    def _stage5_outcome(target_tier: smart_routing.TierName, target_profile_id: str, reason: str) -> RoutingOutcome:
+        if _blocked_upgrade(target_profile_id):
+            return RoutingOutcome(
+                routed=False,
+                tier=target_tier,
+                profile_id=ctx.fallback_profile_id,
+                baseline_profile_id=ctx.fallback_profile_id,
+                reason="upgrade_disallowed",
+                bucket=bucket,
+                effective_rollout_percent=probe_rollout,
+                circuit_state=circuit_state,
+                decision=decision,
+            )
+        return RoutingOutcome(
+            routed=target_profile_id != ctx.fallback_profile_id,
+            tier=target_tier,
+            profile_id=target_profile_id,
+            baseline_profile_id=ctx.fallback_profile_id,
+            reason=reason,
+            bucket=bucket,
+            effective_rollout_percent=probe_rollout,
+            circuit_state=circuit_state,
+            decision=decision,
+        )
+
     tier = decision.tier
     if tier == smart_routing.RoutingTier.FAST.value:
         if phase is not None and phase not in config.phase_policy.allow_fast_phases:
             if config.standard_profile_id is not None:
-                return RoutingOutcome(
-                    routed=config.standard_profile_id != ctx.fallback_profile_id,
-                    tier=smart_routing.RoutingTier.STANDARD.value,
-                    profile_id=config.standard_profile_id,
-                    baseline_profile_id=ctx.fallback_profile_id,
-                    reason="phase_not_fast_eligible",
-                    bucket=bucket,
-                    effective_rollout_percent=probe_rollout,
-                    circuit_state=circuit_state,
-                    decision=decision,
+                return _stage5_outcome(
+                    smart_routing.RoutingTier.STANDARD.value,
+                    config.standard_profile_id,
+                    "phase_not_fast_eligible",
                 )
             return RoutingOutcome(
                 routed=False,
@@ -222,67 +264,17 @@ def evaluate_routing_sync(
                 decision=decision,
             )
         if effective_fast is not None:
-            return RoutingOutcome(
-                routed=effective_fast != ctx.fallback_profile_id,
-                tier=tier,
-                profile_id=effective_fast,
-                baseline_profile_id=ctx.fallback_profile_id,
-                reason="tier_match:fast",
-                bucket=bucket,
-                effective_rollout_percent=probe_rollout,
-                circuit_state=circuit_state,
-                decision=decision,
-            )
+            return _stage5_outcome(tier, effective_fast, "tier_match:fast")
         if config.standard_profile_id is not None:
-            return RoutingOutcome(
-                routed=config.standard_profile_id != ctx.fallback_profile_id,
-                tier=tier,
-                profile_id=config.standard_profile_id,
-                baseline_profile_id=ctx.fallback_profile_id,
-                reason="fallback_to_standard",
-                bucket=bucket,
-                effective_rollout_percent=probe_rollout,
-                circuit_state=circuit_state,
-                decision=decision,
-            )
+            return _stage5_outcome(tier, config.standard_profile_id, "fallback_to_standard")
     elif tier == smart_routing.RoutingTier.DEEP.value:
         if effective_deep is not None:
-            return RoutingOutcome(
-                routed=effective_deep != ctx.fallback_profile_id,
-                tier=tier,
-                profile_id=effective_deep,
-                baseline_profile_id=ctx.fallback_profile_id,
-                reason="tier_match:deep",
-                bucket=bucket,
-                effective_rollout_percent=probe_rollout,
-                circuit_state=circuit_state,
-                decision=decision,
-            )
+            return _stage5_outcome(tier, effective_deep, "tier_match:deep")
         if config.standard_profile_id is not None:
-            return RoutingOutcome(
-                routed=config.standard_profile_id != ctx.fallback_profile_id,
-                tier=tier,
-                profile_id=config.standard_profile_id,
-                baseline_profile_id=ctx.fallback_profile_id,
-                reason="fallback_to_standard",
-                bucket=bucket,
-                effective_rollout_percent=probe_rollout,
-                circuit_state=circuit_state,
-                decision=decision,
-            )
+            return _stage5_outcome(tier, config.standard_profile_id, "fallback_to_standard")
     elif tier == smart_routing.RoutingTier.STANDARD.value:
         if config.standard_profile_id is not None:
-            return RoutingOutcome(
-                routed=config.standard_profile_id != ctx.fallback_profile_id,
-                tier=tier,
-                profile_id=config.standard_profile_id,
-                baseline_profile_id=ctx.fallback_profile_id,
-                reason="tier_match:standard",
-                bucket=bucket,
-                effective_rollout_percent=probe_rollout,
-                circuit_state=circuit_state,
-                decision=decision,
-            )
+            return _stage5_outcome(tier, config.standard_profile_id, "tier_match:standard")
 
     return RoutingOutcome(
         routed=False,
