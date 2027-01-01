@@ -486,6 +486,8 @@ class SystemPrompt:
     # The record entries of the project instruction files Looper put in ``text`` itself, when this prompt is the only
     # way they reach the run (a task Manager's direct session); None: the runtime says what the run is given.
     project_instructions: tuple[dict[str, Any], ...] | None = field(default=None, compare=False)
+    # Ordered source-level chunks for the Session Prompt Inspector (key, label, text).
+    sections: tuple[dict[str, str], ...] = field(default=(), compare=False)
 
     @property
     def sha256(self) -> str:
@@ -540,6 +542,7 @@ def build_system_prompt(
     room: str = "",
     vault: str = "",
     lessons: str = "",
+    sections: Sequence[Mapping[str, str]] | None = None,
 ) -> SystemPrompt:
     """An agent's system prompt (harness, role, project and its knowledge index, task, contract) with its layers;
     ``room`` follows the task, then ``vault`` and the optional frozen ``lessons`` block.
@@ -547,6 +550,11 @@ def build_system_prompt(
     The Manager passes neither a project nor a task, so it has no knowledge.
     """
     knowledge = knowledge if project is not None and knowledge is not None else AgentKnowledge()
+    project_block = project_section(
+        str((project or {}).get("name") or ""),
+        str((project or {}).get("background") or ""),
+    )
+    task_block = _with_room(task, room, vault, lessons=lessons)
     text = compose_system_prompt(
         role,
         harness=harness.text,
@@ -554,7 +562,7 @@ def build_system_prompt(
         project_name=str((project or {}).get("name") or ""),
         background=str((project or {}).get("background") or ""),
         knowledge=knowledge.prompt_section,
-        task=_with_room(task, room, vault, lessons=lessons),
+        task=task_block,
         contract=contract,
     )
     layers = prompt_layers(
@@ -562,7 +570,33 @@ def build_system_prompt(
         project=project, task_kind=task_kind, task_id=task_id, step_id=step_id, task=task, harness=harness,
         knowledge=knowledge, custom_prompt=custom_prompt,
     )
-    return SystemPrompt(text, _room_layer(layers, room, vault, lessons=lessons))
+    if sections is not None:
+        resolved_sections = tuple(
+            {
+                "key": str(s.get("key") or "section"),
+                "label": str(s.get("label") or s.get("key") or "Section"),
+                "text": str(s.get("text") or ""),
+            }
+            for s in sections
+            if str(s.get("text") or "").strip()
+        )
+    else:
+        derived: list[dict[str, str]] = []
+        if custom_prompt.strip():
+            derived.append({"key": "custom_prompt", "label": "Custom Profile Prompt", "text": custom_prompt.strip()})
+        if harness.text.strip():
+            derived.append({"key": "harness", "label": "Harness", "text": harness.text.rstrip()})
+        if role.strip():
+            derived.append({"key": "base_persona", "label": "Base Persona", "text": role.rstrip()})
+        ws_parts = [p for p in (project_block.strip(), knowledge.prompt_section.strip()) if p]
+        if ws_parts:
+            derived.append({"key": "workspace_context", "label": "Workspace & Project Context", "text": "\n\n".join(ws_parts)})
+        if task_block.strip():
+            derived.append({"key": "task_context", "label": "Task & Room Context", "text": task_block.strip()})
+        if contract.strip():
+            derived.append({"key": "tool_and_collab_rules", "label": "Tool & Collaboration Rules", "text": contract.strip()})
+        resolved_sections = tuple(derived)
+    return SystemPrompt(text, _room_layer(layers, room, vault, lessons=lessons), sections=resolved_sections)
 
 
 def _with_room(task: str, room: str, vault: str = "", *, lessons: str = "") -> str:

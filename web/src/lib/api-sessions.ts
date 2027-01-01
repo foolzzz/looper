@@ -352,3 +352,133 @@ export function botSessionHref(session: Pick<BotSessionItem, "bot_id" | "chat_se
   }
   return `#work/${workManagerSub(session.bot_id, session.chat_session_id)}`;
 }
+
+export type PromptDeliveryMode =
+  | "native_system_prompt"
+  | "append_system_prompt"
+  | "developer_instructions"
+  | "acp_patch_or_rules_file"
+  | "first_user_prompt_prepend"
+  | "unknown";
+
+export interface SessionPromptSection {
+  key: string;
+  label: string;
+  text: string;
+  blob_hash: string | null;
+  char_count: number;
+  est_tokens: number;
+  pct: number;
+}
+
+export interface SessionPromptMetadata {
+  snapshot_id: string | null;
+  session_key: string;
+  session_kind: "bot" | "coordinator" | "worker";
+  task_id: string | null;
+  bot_id: string | null;
+  agent_id: string | null;
+  runtime_type: string | null;
+  model: string | null;
+  delivery_mode: PromptDeliveryMode | string;
+  delivery_note: string;
+  revision: number;
+  created_at: string | null;
+}
+
+export interface SessionPromptAvailableSession {
+  session_key: string;
+  session_kind: "bot" | "coordinator" | "worker";
+  label: string;
+  bot_id: string | null;
+  agent_id: string | null;
+  worker_id: string | null;
+  runtime_type: string | null;
+  model: string | null;
+  delivery_mode: PromptDeliveryMode | string;
+  latest_revision: number;
+  updated_at: string | null;
+}
+
+export interface SessionPromptRevision {
+  revision: number;
+  snapshot_id: string;
+  system_prompt_char_count: number;
+  system_prompt_est_tokens: number;
+  delivery_mode: PromptDeliveryMode | string;
+  created_at: string | null;
+}
+
+export interface SessionPromptSectionChange {
+  key: string;
+  label: string;
+  status: "added" | "removed" | "modified" | "unchanged";
+  from_chars: number;
+  to_chars: number;
+  delta_chars: number;
+}
+
+export interface SessionPromptDiff {
+  from_revision: number;
+  to_revision: number;
+  unified_diff: string;
+  section_changes: SessionPromptSectionChange[];
+}
+
+export interface SessionPromptInspectResult {
+  source: "snapshot" | "legacy_fallback" | "empty";
+  session: SessionPromptMetadata | null;
+  system_prompt: {
+    text: string;
+    blob_hash: string | null;
+    char_count: number;
+    est_tokens: number;
+    sections: SessionPromptSection[];
+  };
+  first_user_prompt: {
+    text: string;
+    blob_hash: string | null;
+    char_count: number;
+    est_tokens: number;
+    captured: boolean;
+  };
+  available_sessions: SessionPromptAvailableSession[];
+  revisions: SessionPromptRevision[];
+  diff: SessionPromptDiff | null;
+  llmrec: {
+    request_count: number;
+    task_id: string | null;
+    latest_request_id: number | null;
+  };
+}
+
+export interface SessionPromptInspectParams {
+  session_key?: string;
+  task_id?: string;
+  worker_id?: string;
+  bot_id?: string;
+  revision?: number;
+  compare_revision?: number;
+}
+
+export async function inspectSessionPrompt(
+  params: SessionPromptInspectParams,
+  signal?: AbortSignal,
+): Promise<SessionPromptInspectResult> {
+  const payload: Record<string, unknown> = {};
+  if (params.session_key) payload.session_key = params.session_key;
+  if (params.task_id) payload.task_id = params.task_id;
+  if (params.worker_id) payload.worker_id = params.worker_id;
+  if (params.bot_id) payload.bot_id = params.bot_id;
+  if (params.revision !== undefined) payload.revision = params.revision;
+  if (params.compare_revision !== undefined) payload.compare_revision = params.compare_revision;
+  const res = await callV1<SessionPromptInspectResult>(
+    "/api/v1/sessions/prompt_inspect",
+    payload,
+    { signal },
+  );
+  if (!res || typeof res !== "object" || !("source" in res) || !("system_prompt" in res)) {
+    throw new Error("sessions.prompt_inspect returned an unexpected response");
+  }
+  return res;
+}

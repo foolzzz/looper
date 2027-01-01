@@ -1170,6 +1170,26 @@ class TaskManagerAgent:
                                 and _resident_supports_mid_turn(self.resident)
                             )
                             await turn_started_fn(can_stop=True, can_steer=can_steer_now)
+                        from .. import session_prompts as _session_prompts
+
+                        _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                            launch.runtime.type,
+                            system_prompt_mode=launch.system_prompt_mode,
+                            native_system_prompt_sent=getattr(self.resident, "_native_system_prompt_sent", None),
+                        )
+                        await _session_prompts.record_session_prompt_snapshot(
+                            session_key=f"task-manager-{self.task_id}",
+                            session_kind="coordinator",
+                            task_id=self.task_id,
+                            bot_id=None,
+                            agent_id=f"task-manager-{self.task_id}",
+                            runtime_type=launch.runtime.type,
+                            model=getattr(launch, "model", None),
+                            delivery_mode=_d_mode,
+                            system_prompt=prompt.text,
+                            system_prompt_sections=prompt.sections,
+                            first_user_prompt=message,
+                        )
                         result = await self.resident.run_turn(message, on_event, tag=request,
                                                               stop=recorder.cap_stop, cancel=request.cancel)
                         if self.hosted and self.resident.turn_mismatch is not None:

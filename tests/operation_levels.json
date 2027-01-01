@@ -586,6 +586,7 @@
  "sessions.create": "inside",
  "sessions.get": "inside",
  "sessions.list": "inside",
+ "sessions.prompt_inspect": "inside",
  "sessions.restore": "inside",
  "sessions.send": "inside",
  "sessions.spawn_workers": "inside",

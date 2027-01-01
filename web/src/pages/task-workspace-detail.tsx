@@ -8,6 +8,7 @@ import {
   Clock,
   Cpu,
   DollarSign,
+  FileCode2,
   GitBranch,
   GitPullRequest,
   Laptop,
@@ -35,6 +36,7 @@ import {
 } from "@/components/chat-rich-cards";
 import { EmbeddedBrowserPane } from "@/components/embedded-browser-pane";
 import { LlmTraceInspector } from "@/components/llm-trace-inspector";
+import { SessionPromptInspector } from "@/components/session-prompt-inspector";
 import { RemotePortForwardPopover } from "@/components/remote-host-picker";
 import {
   WORKBENCH_FOCUS_PANE_EVENT,
@@ -71,7 +73,7 @@ import { cn } from "@/lib/utils";
 import { callV1, V1Error } from "@/lib/v1";
 import type { WorkbenchPaneId } from "@/lib/workbench-pane-store";
 
-export type TaskInspectorTabId = "workers" | "trace" | "collab";
+export type TaskInspectorTabId = "workers" | "prompt" | "trace" | "collab";
 
 export interface ParsedTaskWorkspaceRoute {
   taskId: string;
@@ -190,6 +192,7 @@ export function TaskWorkspaceDetailPage({
   // Collapsible right inspector state
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<TaskInspectorTabId>(initialInspector);
+  const [promptWorkerId, setPromptWorkerId] = useState<string>("");
 
   // Chat composer & Mid-Turn Steer state
   const [chatDraft, setChatDraft] = useState("");
@@ -875,12 +878,13 @@ export function TaskWorkspaceDetailPage({
               <div
                 role="tablist"
                 aria-label={tx("检查器标签", "Inspector tabs")}
-                className="grid grid-cols-3 gap-1 rounded-lg border border-border/70 bg-background/80 p-0.5"
+                className="grid grid-cols-4 gap-1 rounded-lg border border-border/70 bg-background/80 p-0.5"
               >
                 {([
-                  { id: "workers", zh: "Workers 进度", en: "Workers" },
-                  { id: "trace", zh: "LLM Trace", en: "LLM Trace" },
-                  { id: "collab", zh: "关联与动态", en: "Links & Log" },
+                  { id: "workers", zh: "Workers", en: "Workers" },
+                  { id: "prompt", zh: "Prompt", en: "Prompt" },
+                  { id: "trace", zh: "Trace", en: "Trace" },
+                  { id: "collab", zh: "动态", en: "Log" },
                 ] as const).map((tab) => (
                   <button
                     key={tab.id}
@@ -951,6 +955,21 @@ export function TaskWorkspaceDetailPage({
                             <div className="mt-2 flex items-center justify-end gap-1.5">
                               <Button
                                 type="button"
+                                variant="outline"
+                                size="sm"
+                                data-inspect-worker-prompt={worker.dispatch_id}
+                                onClick={() => {
+                                  setPromptWorkerId(worker.dispatch_id);
+                                  setInspectorOpen(true);
+                                  setInspectorTab("prompt");
+                                }}
+                                className="h-6 gap-1 px-2 text-[10px]"
+                              >
+                                <FileCode2 className="h-3 w-3" aria-hidden="true" />
+                                {tx("Prompt", "Prompt")}
+                              </Button>
+                              <Button
+                                type="button"
                                 variant={selected ? "default" : "outline"}
                                 size="sm"
                                 data-select-steer-worker={worker.dispatch_id}
@@ -1017,6 +1036,16 @@ export function TaskWorkspaceDetailPage({
                       })}
                     </div>
                   )}
+                </div>
+              )}
+
+              {inspectorTab === "prompt" && (
+                <div data-inspector-panel="prompt" className="h-full">
+                  <SessionPromptInspector
+                    taskId={taskId}
+                    workerId={promptWorkerId || undefined}
+                    onOpenTrace={() => setInspectorTab("trace")}
+                  />
                 </div>
               )}
 

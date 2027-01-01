@@ -4308,66 +4308,117 @@ class ManagerAgent:
             return operator_inputs is None or item in operator_inputs.inputs
 
         contract_name, contract = "TOOLS_CONTRACT", root_adjusted(TOOLS_CONTRACT)
+        memory_parts: list[str] = []
+        peer_parts: list[str] = []
+        workspace_parts: list[str] = []
+        rule_parts: list[str] = [root_adjusted(TOOLS_CONTRACT)]
         if self.agent_id != DEFAULT_MANAGER_ID:
             contract_name = "TOOLS_CONTRACT+SCOPE_CONTRACT"
-            contract += "\n" + scope_contract(self._definition, has_templates=self._has_templates)
+            scope_text = scope_contract(self._definition, has_templates=self._has_templates)
+            contract += "\n" + scope_text
+            rule_parts.append(scope_text)
             if getattr(self, "_vault_on", False):
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
+                rule_parts.append(ops_vault.VAULT_CONTRACT)
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+                memory_parts.append(memory)
             if (bot_mem := getattr(self, "_bot_memory_contract", None)):
                 contract_name, contract = contract_name + "+BOT_MEMORY_CONTRACT", contract + "\n" + bot_mem
+                memory_parts.append(bot_mem)
         else:  # a Manager without the switches read has neither
             if getattr(self, "_leads_on", False):
                 contract_name, contract = contract_name + "+LEADS_CONTRACT", contract + "\n" + ops_leads.LEADS_CONTRACT
+                rule_parts.append(ops_leads.LEADS_CONTRACT)
             if getattr(self, "_recognize_on", False):
                 contract_name += "+INTENTS_RECOGNIZE_CONTRACT"
                 contract += "\n" + ops_recognize.CONTRACT
+                rule_parts.append(ops_recognize.CONTRACT)
             if getattr(self, "_vault_on", False):
                 contract_name, contract = contract_name + "+VAULT_CONTRACT", contract + "\n" + ops_vault.VAULT_CONTRACT
+                rule_parts.append(ops_vault.VAULT_CONTRACT)
             if (memory := getattr(self, "_memory_contract", None)):
                 contract_name, contract = contract_name + "+MEMORY_CONTRACT", contract + "\n" + memory
+                memory_parts.append(memory)
             if (bot_mem := getattr(self, "_bot_memory_contract", None)):
                 contract_name, contract = contract_name + "+BOT_MEMORY_CONTRACT", contract + "\n" + bot_mem
+                memory_parts.append(bot_mem)
             if (attention := getattr(self, "_attention_contract", None)):
                 contract_name, contract = contract_name + "+ATTENTION_ACK_CONTRACT", contract + "\n" + attention
+                rule_parts.append(attention)
             if getattr(self, "_delegate_on", False):
                 contract_name, contract = contract_name + "+DELEGATION_CONTRACT", contract + "\n" + ops_delegate.DELEGATION_CONTRACT
+                peer_parts.append(ops_delegate.DELEGATION_CONTRACT)
         if getattr(self, "_session_routing_on", False):
             contract_name, contract = contract_name + "+SESSION_ROUTING_CONTRACT", contract + "\n" + ops_delegate.SESSION_ROUTING_CONTRACT
+            peer_parts.append(ops_delegate.SESSION_ROUTING_CONTRACT)
         if getattr(self, "_live_workers_on", False):
             contract_name, contract = contract_name + "+LIVE_WORKERS_CONTRACT", contract + "\n" + LIVE_WORKERS_CONTRACT
+            rule_parts.append(LIVE_WORKERS_CONTRACT)
         if (research := getattr(self, "_research", None)) is not None:  # the turn's sources (``_prepare_turn``)
             contract_name += f"+{research_order.CONTRACT_NAME}"
-            contract += "\n" + research_order.section(research)
+            research_sec = research_order.section(research)
+            contract += "\n" + research_sec
+            rule_parts.append(research_sec)
         if not allowed(SessionInput.TOOLS_CONTRACT):
             contract_name, contract = "", ""
+            memory_parts.clear()
+            peer_parts.clear()
+            rule_parts.clear()
         if inputs is not None and SessionInput.OPERATOR_CONTRACT in inputs.inputs:
             contract_name += "+OPERATOR_GROUP_CONTRACT"
             contract += "\n" + session_visibility.OPERATOR_GROUP_CONTRACT
+            rule_parts.append(session_visibility.OPERATOR_GROUP_CONTRACT)
         if inputs is not None and SessionInput.SPEAKERS_NOTE in inputs.inputs:
             contract_name += "+SHARED_SPEAKERS"
             contract += "\n" + session_visibility.SHARED_SPEAKERS_NOTE
+            rule_parts.append(session_visibility.SHARED_SPEAKERS_NOTE)
         if getattr(self, "_stable_context", False) and allowed(SessionInput.STABLE_BLOCK):
             contract_name += "+STABLE_CONTEXT_CONTRACT"
             contract += "\n" + state_view.STABLE_CONTEXT_CONTRACT
+            rule_parts.append(state_view.STABLE_CONTEXT_CONTRACT)
         # Operator group inputs omit the shared timezone/language context and its contract together.
         if operator_inputs is None and chat_settings.turn_context_enabled():
             contract_name += "+TURN_CONTEXT_CONTRACT"
             contract += "\n" + TURN_CONTEXT_CONTRACT
+            rule_parts.append(TURN_CONTEXT_CONTRACT)
         if self._config.source_dir is not None and (
                 session_routing.full_capability(self._session_now().route)
                 or (scope is not None and scope.mode is LaunchMode.FULL)):
             contract_name += "+SOURCE_LOCATION"
-            contract += "\n" + manager_work_dir.source_note(self._config.source_dir)
+            src_note = manager_work_dir.source_note(self._config.source_dir)
+            contract += "\n" + src_note
+            workspace_parts.append(src_note)
+        eff_harness = agent_settings.harness if allowed(SessionInput.HARNESS) else Harness("", Layer.BUILTIN)
+        eff_custom = agent_settings.profile.custom_prompt if allowed(SessionInput.PROFILE_PROMPT) else ""
+        eff_role = (
+            (root_adjusted(self._system_prompt) if self._prompt_recommended else self._system_prompt)
+            if allowed(SessionInput.ROLE_PROMPT)
+            else ""
+        )
+        prompt_sections: list[dict[str, str]] = []
+        if eff_custom.strip():
+            prompt_sections.append({"key": "custom_prompt", "label": "Custom Profile Prompt", "text": eff_custom.strip()})
+        if eff_harness.text.strip():
+            prompt_sections.append({"key": "harness", "label": "Harness", "text": eff_harness.text.rstrip()})
+        if eff_role.strip():
+            prompt_sections.append({"key": "base_persona", "label": "Base Persona", "text": eff_role.rstrip()})
+        if memory_parts:
+            prompt_sections.append({"key": "bot_memory", "label": "Bot Memory & Recall", "text": "\n\n".join(memory_parts)})
+        if peer_parts:
+            prompt_sections.append({"key": "peer_directory", "label": "Peer Bot Directory & Routing", "text": "\n\n".join(peer_parts)})
+        if workspace_parts:
+            prompt_sections.append({"key": "workspace_context", "label": "Workspace & Project Context", "text": "\n\n".join(workspace_parts)})
+        if rule_parts:
+            prompt_sections.append({"key": "tool_and_collab_rules", "label": "Tool & Collaboration Rules", "text": "\n\n".join(rule_parts)})
         return build_system_prompt(
-            harness=agent_settings.harness if allowed(SessionInput.HARNESS) else Harness("", Layer.BUILTIN),
-            custom_prompt=agent_settings.profile.custom_prompt if allowed(SessionInput.PROFILE_PROMPT) else "",
+            harness=eff_harness,
+            custom_prompt=eff_custom,
             role_id=self.agent_id,
-            role=(root_adjusted(self._system_prompt) if self._prompt_recommended else self._system_prompt)
-            if allowed(SessionInput.ROLE_PROMPT) else "",
+            role=eff_role,
             recommended=self._prompt_recommended,
             contract_name=contract_name, contract=contract,
+            sections=prompt_sections,
         )
 
     async def _link_turn_task(self, recorder: ClaudeRunRecorder, turn: Turn | None) -> None:
@@ -4757,6 +4808,29 @@ class ManagerAgent:
                         can_steer=mid_turn_input.can_steer(self),
                     )
                 try:
+                    from .. import session_prompts as _session_prompts
+
+                    _coord_tid = _coordinator_task_id(context_envelope, prepared.session)
+                    _raw_skey = str(getattr(prepared.session, "key", None) or "main")
+                    _snap_key = _raw_skey if _coord_tid else _session_prompts.canonical_bot_session_key(self.agent_id, _raw_skey)
+                    _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                        launch.runtime.type,
+                        system_prompt_mode=launch.system_prompt_mode,
+                        native_system_prompt_sent=getattr(self._claude, "_native_system_prompt_sent", None),
+                    )
+                    await _session_prompts.record_session_prompt_snapshot(
+                        session_key=_snap_key,
+                        session_kind="coordinator" if _coord_tid else "bot",
+                        task_id=_coord_tid,
+                        bot_id=self.agent_id,
+                        agent_id=self.agent_id,
+                        runtime_type=launch.runtime.type,
+                        model=getattr(launch, "model", None),
+                        delivery_mode=_d_mode,
+                        system_prompt=prepared.system_prompt.text,
+                        system_prompt_sections=prepared.system_prompt.sections,
+                        first_user_prompt=turn_text,
+                    )
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
                                                        stop=lambda: recorder.cap_stop, cancel=token.cancel)
                 finally:
