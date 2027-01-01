@@ -1,6 +1,0 @@
-### Added
-
-- **iOS Swift 6 Mobile Relay & Compact Linear Task Progress List (v2.20.1 Track D, RFC 0003)**:
-  - Added `TaskBoardModels` (`TaskBoardColumn`, `TaskBoardItem`, `TaskBoardResponse`, `TaskBoardUpdatedEvent`, `MidTurnSteerReceipt`, and `LLMTraceSummarySnapshot`) in `LooperKit` consuming `/api/v1/dashboard/task_board`, `/api/v1/llm_traces/waterfall`, `/api/v1/llm_traces/request_detail`, `/api/v1/work_items/answer`, `/api/v1/live_workers/send`, and SSE `dashboard.task_board.updated`, with graceful fallback on servers older than `2.20.1`.
-  - Added `TaskBoardSectionView` in `LooperApp` rendering a compact Linear-style grouped task progress list (`Needs You` pinned at top with 1-tap decision buttons and recommended badge → `In Progress` with active worker progress and tool micro-status → `Waiting` → `Planned` → collapsible `Done`), PR/CI and changed-files badges, and tap-to-open unified task workspace sheet.
-  - Upgraded `TaskWorkspaceDetailView` with inline 1-tap `Needs You` approval, a Quick Mid-Turn `Steer` / `Queue` composer for active workers with delivery receipt feedback, and a read-only Magpie LLM Trace summary card (turn count, cache hit %, total tokens/cost, and sanitized system prompt preview).
