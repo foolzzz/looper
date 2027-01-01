@@ -344,7 +344,7 @@ def test_the_documented_shape_gives_used_share_reset_and_window_length():
     assert windows["agy_gemini_weekly"]["window_minutes"] == 7 * 24 * 60
     assert windows["agy_claude_gpt_5h"]["status"] == "warning"
     assert windows["agy_claude_gpt_weekly"]["status"] == "rejected" and windows["agy_claude_gpt_weekly"]["utilization"] == 1
-    assert "resets_at" not in windows["agy_claude_gpt_5h"]  # no reset given: none made up
+    assert windows["agy_claude_gpt_5h"]["resets_at"] is None  # no reset given: explicitly cleared
     assert all(set(fields) <= {"status", "source", "observed_at", "utilization", "window_minutes", "resets_at"}
                for fields in windows.values())
 
@@ -373,14 +373,14 @@ def test_one_bad_window_does_not_erase_a_good_sibling_or_invent_a_value(caplog):
     with caplog.at_level(logging.DEBUG, logger=agy_usage.logger.name):
         windows = _windows(text)
     assert list(windows) == ["agy_gemini_weekly"] and windows["agy_gemini_weekly"]["utilization"] == pytest.approx(.2)
-    assert "resets_at" not in windows["agy_gemini_weekly"]
+    assert windows["agy_gemini_weekly"]["resets_at"] is None
     assert [r for r in caplog.records if "five_hour" in r.getMessage()]
 
 
 def test_a_past_or_zoneless_reset_is_not_kept():
     text = json.dumps({"groups": [{"name": "A", "weekly": {"remaining_percent": 50, "resets_at": "2020-01-01T00:00:00Z"},
                                    "five_hour": {"remaining_percent": 50, "resets_at": "2026-12-03T20:00:00"}}]})
-    assert all("resets_at" not in fields for fields in _windows(text).values())
+    assert all(fields["resets_at"] is None for fields in _windows(text).values())
 
 
 def test_window_names_fit_the_limit_signal_name_rule():
@@ -441,8 +441,8 @@ def test_v1_5_29_command_shape_parses_both_groups_and_omitted_resets():
 
     c_5h = windows["agy_claude_and_gpt_models_5h"]
     assert c_5h["utilization"] == 0.0 and c_5h["status"] == "allowed"
-    assert "resets_at" not in c_5h
-    assert "resets_at" not in windows["agy_claude_and_gpt_models_weekly"]
+    assert c_5h["resets_at"] is None
+    assert windows["agy_claude_and_gpt_models_weekly"]["resets_at"] is None
 
 
 @pytest.mark.parametrize("remaining,expected_status", [
@@ -513,7 +513,15 @@ def test_v1_5_29_bad_bucket_does_not_erase_valid_sibling():
     windows = _windows(json.dumps(payload))
     assert list(windows) == ["agy_gemini_models_weekly"]
     assert windows["agy_gemini_models_weekly"]["utilization"] == pytest.approx(0.75)
-    assert "resets_at" not in windows["agy_gemini_models_weekly"]
+    assert windows["agy_gemini_models_weekly"]["resets_at"] is None
+
+
+def test_verified_collector_allows_1_6_x_versions_and_keeps_major_guard():
+    assert agy_usage.has_verified_collector("1.5.29") is True
+    assert agy_usage.has_verified_collector("1.6.0") is True
+    assert agy_usage.has_verified_collector("1.6.7") is True
+    assert agy_usage.has_verified_collector("1.5.28") is False
+    assert agy_usage.has_verified_collector("2.0.0") is False
 
 
 def test_v1_5_29_collector_runs_usage_json_with_isolated_env_and_clean_cwd(tmp_path, monkeypatch):

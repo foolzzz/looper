@@ -1886,3 +1886,48 @@ def test_codex_app_server_teardown_dedicated_kills_orphan_when_cancelled() -> No
             await asyncio.gather(reader_task, stderr_task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_shared_app_server_forwards_rate_limits_updated_as_codex_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from looper.agents import limit_signals
+    from looper.agents.runtimes.codex import CodexStream
+    from looper.agents.runtimes.codex_steer import _SharedAppServer, _ThreadSlot
+
+    monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
+
+    async def run() -> None:
+        payload = {
+            "method": "account/rateLimits/updated",
+            "params": {"rateLimits": {"primary": {"usedPercent": 24, "windowDurationMins": 300}}},
+        }
+        process = _Process(object(), [json.dumps(payload).encode() + b"\n"])
+        process.stdout.feed_eof()
+
+        server = _SharedAppServer(
+            key="test-key",
+            command=["codex", "app-server"],
+            cwd="/tmp",
+            env={},
+            loop=asyncio.get_running_loop(),
+            on_exit=lambda _k, _s: None,
+        )
+        server.process = process  # type: ignore[assignment]
+        slot = _ThreadSlot(thread_id="th-1", stream=CodexStream(), queue=asyncio.Queue())
+        server._slots["th-1"] = slot
+
+        await server._read_loop()
+
+        received = []
+        while not slot.queue.empty():
+            item = slot.queue.get_nowait()
+            if item is not None:
+                received.append(item)
+        assert any(
+            evt.get("type") == limit_signals.CODEX_EVENT
+            and evt.get("rateLimits", {}).get("primary", {}).get("usedPercent") == 24
+            for evt in received
+        )
+
+    asyncio.run(run())

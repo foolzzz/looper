@@ -940,32 +940,93 @@ async def provider_limit_checks(*, pool=None) -> list[Check]:
     now = datetime.now(timezone.utc)
     # Seek idx_llm_records_provider_day: the provider expression is the index's first column.
     signal = [account for account in accounts if account["vendor_type"] in limit_signals.SIGNAL_VENDORS]
-    missing = [account["id"] for account in signal
-               if not any(row["provider_id"] == account["id"] for row in rows)]
+    signal_ids = [account["id"] for account in signal]
     ran: set[str] = set()
-    if missing:
+    last_runs: dict[str, datetime] = {}
+    if signal_ids:
         found = await pool.fetch(
-            "SELECT DISTINCT metadata->'profile'->'provider'->>'id' AS provider_id FROM llm_records "
-            "WHERE created_at >= $1 AND metadata->'profile'->'provider'->>'id' = ANY($2::text[])",
-            now - timedelta(days=7), missing)
-        ran = {row["provider_id"] for row in found if row["provider_id"]}
+            "SELECT metadata->'profile'->'provider'->>'id' AS provider_id, "
+            "max(created_at) AS last_run_at "
+            "FROM llm_records "
+            "WHERE created_at >= $1 AND metadata->'profile'->'provider'->>'id' = ANY($2::text[]) "
+            "GROUP BY 1",
+            now - timedelta(days=7), signal_ids)
+        for row in found:
+            pid = row["provider_id"]
+            if pid:
+                ran.add(pid)
+                last_run_at = row.get("last_run_at") if hasattr(row, "get") else (
+                    row["last_run_at"] if "last_run_at" in row.keys() else None
+                )
+                if isinstance(last_run_at, datetime):
+                    last_runs[pid] = last_run_at
     result = []
     for account in signal:
-        windows = [row for row in rows if row["provider_id"] == account["id"]]
-        if not windows and account["id"] not in ran:
-            result.append(Check("provider_limits:" + account["id"], account["name"] + " quota",
+        account_id = account["id"]
+        raw_windows = [row for row in rows if row["provider_id"] == account_id]
+        if not raw_windows and account_id not in ran:
+            result.append(Check("provider_limits:" + account_id, account["name"] + " quota",
                                 OK, "No runs yet; quota is read from the first run"))
             continue
+        # When a provider has a fresher active observation source (e.g. codex_wham_usage),
+        # ignore superseded expired windows left behind by an older source (e.g. codex_app_server).
+        active_windows = [
+            row for row in raw_windows
+            if row["observed_at"] >= now - timedelta(days=1)
+            and (row["resets_at"] is None or row["resets_at"] > now)
+        ]
+        active_sources = {row.get("source") for row in active_windows if row.get("source")}
+        newest_active_obs = max((row["observed_at"] for row in active_windows), default=None)
+        if active_sources and newest_active_obs is not None:
+            windows = [
+                row for row in raw_windows
+                if not (
+                    row.get("source") not in active_sources
+                    and row["resets_at"] is not None
+                    and row["resets_at"] <= now
+                    and row["observed_at"] < newest_active_obs
+                )
+            ]
+        else:
+            windows = raw_windows
+        last_run_at = last_runs.get(account_id)
         detail, warning = [], not windows
         for row in windows:
             value = row["utilization"]
-            stale = row["observed_at"] < now - timedelta(days=1)
-            expired = row["resets_at"] is not None and row["resets_at"] <= now
-            warning |= value is None or value >= .9 or row["status"] != "allowed" or stale or expired
+            resets_at = row["resets_at"]
+            observed_at = row["observed_at"]
+            stale = observed_at < now - timedelta(days=1)
+            expired = resets_at is not None and resets_at <= now
+            stale_despite_runs = (
+                stale
+                and last_run_at is not None
+                and last_run_at > observed_at + timedelta(hours=1)
+            )
+            expired_despite_runs = (
+                expired
+                and last_run_at is not None
+                and last_run_at > resets_at
+            )
+            if value is None:
+                row_warning = True
+                state = ""
+            elif value == 0.0 or resets_at is None:
+                # 0% used or no reset timestamp means the window is unused/reset; only warn
+                # on explicit high/non-allowed status or active-traffic collection outage.
+                row_warning = row["status"] != "allowed" or value >= .9 or stale_despite_runs
+                state = "; stale" if stale_despite_runs else ""
+            elif expired:
+                # Idle rollover past resets_at means quota has refreshed; only warn if runs
+                # happened after reset/observation without producing a fresh signal.
+                row_warning = expired_despite_runs or stale_despite_runs
+                state = "; expired" if row_warning else "; reset passed"
+            else:
+                row_warning = value >= .9 or row["status"] != "allowed" or stale_despite_runs
+                state = "; stale" if stale_despite_runs else ""
+            warning |= row_warning
             amount = "unknown" if value is None else f"{value:.0%} used"
-            state = "; expired" if expired else "; stale" if stale else ""
             detail.append(f"{row['window_name']}: {amount}{state}")
-        result.append(Check("provider_limits:" + account["id"], account["name"] + " quota",
+        result.append(Check("provider_limits:" + account_id, account["name"] + " quota",
                             WARN if warning else OK, "; ".join(detail) or "No quota signal observed",
                             "Review the account's quota and observation time in Settings → LLM Providers" if warning else ""))
     return result

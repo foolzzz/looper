@@ -684,6 +684,8 @@ class _SharedAppServer:
 
     async def _read_loop(self) -> None:
         assert self.process is not None and self.process.stdout is not None
+        collect_limits = False
+        next_limit_check = 0.0
         try:
             async for line in iter_lines(self.process.stdout):
                 try:
@@ -719,6 +721,26 @@ class _SharedAppServer:
 
                     targets = self._target_slots(method, params)
                     if not targets:
+                        continue
+                    if method == "account/rateLimits/updated":
+                        from .. import limit_signals
+
+                        now_mono = monotonic()
+                        if now_mono >= next_limit_check:
+                            try:
+                                collect_limits = await limit_signals.enabled()
+                            except Exception:
+                                collect_limits = False
+                                limit_signals._warn("setting", "could not read provider limit setting")
+                            next_limit_check = now_mono + 5.0
+                        if collect_limits:
+                            rate_limits = params.get("rateLimits")
+                            for slot in targets:
+                                if slot.queue is not None:
+                                    slot.queue.put_nowait({
+                                        "type": limit_signals.CODEX_EVENT,
+                                        "rateLimits": rate_limits,
+                                    })
                         continue
                     for slot in targets:
                         if method == "thread/tokenUsage/updated":

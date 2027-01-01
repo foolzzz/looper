@@ -129,14 +129,35 @@ def test_database_rejects_invalid_window_fields(field,value):
 
 
 @pytest.mark.parametrize('age,reset', [(timedelta(days=2),timedelta(days=1)),
-                                      (timedelta(),-timedelta(seconds=1))])
-def test_self_check_warns_on_stale_and_expired_observations(age,reset):
+                                      (timedelta(hours=2),-timedelta(minutes=5))])
+def test_self_check_warns_on_stale_and_expired_observations_when_active(age,reset):
     async def check(pool):
         await pool.execute("INSERT INTO system_settings(key,value) VALUES ('engine.limit_signals.enabled','true')")
         await provider_limits.upsert(PROVIDER,'seven_day',dict(status='allowed',utilization=.1,
             source='claude_stream',observed_at=NOW-age,resets_at=NOW+reset),pool=pool)
+        # Idle without runs after observation/reset does not trigger WARN.
+        idle_checks = await self_check.provider_limit_checks(pool=pool)
+        assert next(row for row in idle_checks if row.id == 'provider_limits:'+PROVIDER).status == self_check.OK
+        # Active run after observation/reset triggers WARN.
+        await pool.execute(
+            "INSERT INTO llm_records(agent_id,created_at,metadata) VALUES "
+            "('synthetic', now(), '{\"profile\":{\"provider\":{\"id\":\"prov-claude-subscription\"}}}')")
         checks = await self_check.provider_limit_checks(pool=pool)
         assert next(row for row in checks if row.id == 'provider_limits:'+PROVIDER).status == self_check.WARN
+    run_db(check)
+
+
+@pytest.mark.parametrize('source', ['codex_wham_usage', 'claude_oauth_usage', 'grok_billing'])
+def test_database_accepts_pooled_quota_polling_sources(source):
+    async def check(pool):
+        await provider_limits.upsert(
+            PROVIDER, 'codex_weekly',
+            dict(status='allowed', utilization=.04, resets_at=NOW + timedelta(days=5),
+                 window_minutes=10080, source=source, observed_at=NOW),
+            pool=pool,
+        )
+        rows = await provider_limits.windows(PROVIDER, pool=pool)
+        assert len(rows) == 1 and rows[0]['source'] == source
     run_db(check)
 
 

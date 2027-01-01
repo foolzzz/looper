@@ -198,24 +198,32 @@ def test_explicit_true_keeps_collection_on(monkeypatch):
 
 
 class _Accounts:
-    def __init__(self, accounts, ran):
+    def __init__(self, accounts, ran, last_runs=None):
         self.accounts = accounts
         self.ran = set(ran)
+        self.last_runs = dict(last_runs or {})
 
     async def fetch(self, query, *args):
         if "llm_providers" in query:
             return self.accounts
         assert "llm_records" in query
         ids = set(args[1])
-        return [{"provider_id": provider_id} for provider_id in self.ran if provider_id in ids]
+        rows = []
+        for provider_id in self.ran | set(self.last_runs):
+            if provider_id in ids:
+                row = {"provider_id": provider_id}
+                if provider_id in self.last_runs:
+                    row["last_run_at"] = self.last_runs[provider_id]
+                rows.append(row)
+        return rows
 
 
-def _quota_checks(monkeypatch, accounts, ran, windows=()):
+def _quota_checks(monkeypatch, accounts, ran, windows=(), last_runs=None):
     from looper.agents import self_check
 
     monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
     monkeypatch.setattr("looper.db.provider_limits.windows", AsyncMock(return_value=list(windows)))
-    return asyncio.run(self_check.provider_limit_checks(pool=_Accounts(accounts, ran)))
+    return asyncio.run(self_check.provider_limit_checks(pool=_Accounts(accounts, ran, last_runs=last_runs)))
 
 
 def test_quiet_self_check_omits_accounts_that_cannot_emit_a_signal(monkeypatch):
@@ -247,16 +255,143 @@ def test_no_run_quota_check_is_not_logged(caplog):
     assert caplog.records == []
 
 
-def test_self_check_keeps_a_full_or_expired_window_warning(monkeypatch):
+def test_self_check_keeps_a_full_or_active_expired_window_warning(monkeypatch):
     from looper.agents import self_check
 
     now = datetime.now(timezone.utc)
     account = {"id": "acct-claude", "name": "Claude", "vendor_type": "claude-subscription"}
     full = {"provider_id": "acct-claude", "window_name": "seven_day", "utilization": .95,
-            "observed_at": now, "resets_at": now + timedelta(days=1), "status": "allowed"}
+            "observed_at": now, "resets_at": now + timedelta(days=1), "status": "allowed", "source": "claude_stream"}
     checks = _quota_checks(monkeypatch, [account], [], windows=[full])
     assert len(checks) == 1 and checks[0].status == self_check.WARN
     assert "seven_day: 95% used" in checks[0].detail
-    expired = {**full, "utilization": .2, "resets_at": now - timedelta(seconds=1)}
+
+    # Idle rollover past resets_at with no subsequent runs is healthy (quota refreshed).
+    expired = {**full, "utilization": .2, "resets_at": now - timedelta(minutes=10)}
     checks = _quota_checks(monkeypatch, [account], [], windows=[expired])
+    assert checks[0].status == self_check.OK and checks[0].detail.endswith("; reset passed")
+
+    # Zero-used window with stale historical resets_at is healthy.
+    zero_expired = {**expired, "utilization": 0.0}
+    checks = _quota_checks(monkeypatch, [account], [], windows=[zero_expired])
+    assert checks[0].status == self_check.OK
+
+    # Active runs after resets_at without a fresh observation still trigger WARN.
+    checks = _quota_checks(
+        monkeypatch, [account], ["acct-claude"], windows=[expired],
+        last_runs={"acct-claude": now - timedelta(minutes=1)},
+    )
     assert checks[0].status == self_check.WARN and checks[0].detail.endswith("; expired")
+
+
+def test_self_check_ignores_superseded_expired_window_from_older_source(monkeypatch):
+    from looper.agents import self_check
+
+    now = datetime.now(timezone.utc)
+    account = {"id": "prov-codex-login", "name": "codex-login", "vendor_type": "codex-login"}
+    windows = [
+        {
+            "provider_id": "prov-codex-login",
+            "window_name": "primary",
+            "utilization": 0.57,
+            "observed_at": now - timedelta(days=5),
+            "resets_at": now - timedelta(days=2),
+            "status": "allowed",
+            "source": "codex_app_server",
+        },
+        {
+            "provider_id": "prov-codex-login",
+            "window_name": "codex_weekly",
+            "utilization": 0.04,
+            "observed_at": now - timedelta(minutes=5),
+            "resets_at": now + timedelta(days=6),
+            "status": "allowed",
+            "source": "codex_wham_usage",
+        },
+    ]
+    checks = _quota_checks(
+        monkeypatch, [account], ["prov-codex-login"], windows=windows,
+        last_runs={"prov-codex-login": now - timedelta(minutes=1)},
+    )
+    assert len(checks) == 1
+    assert checks[0].status == self_check.OK
+    assert "codex_weekly: 4% used" in checks[0].detail
+    assert "primary" not in checks[0].detail
+
+
+def test_zero_percent_window_explicitly_clears_resets_at():
+    result = dict(limit_signals.parse({"type": limit_signals.CODEX_EVENT, "rateLimits": {
+        "primary": {"usedPercent": 0}}}, now=NOW))
+    assert "resets_at" in result["primary"] and result["primary"]["resets_at"] is None
+
+
+def test_http_server_checks_now_refreshes_provider_limits_with_cache(monkeypatch):
+    from looper.agents import http_server, self_check
+
+    calls = 0
+
+    async def fake_limits(*, pool=None):
+        nonlocal calls
+        calls += 1
+        return [self_check.Check("provider_limits:prov-agy-login", "agy-login quota", self_check.OK, "healthy")]
+
+    monkeypatch.setattr(self_check, "provider_limit_checks", fake_limits)
+
+    class _DummyLimiter:
+        def recent_failures(self):
+            return 0
+
+    server = http_server.AgentHTTPServer.__new__(http_server.AgentHTTPServer)
+    server._self_checks = [
+        {"id": "provider_limits:prov-agy-login", "label": "agy-login quota", "status": "warn",
+         "detail": "stale startup warn", "fix": ""},
+    ]
+    server._claude_bin = "claude"
+    server._dashboard_assets_check = None
+    server._channels = None
+    server._login_limiter = _DummyLimiter()
+    server._runtime_root = None
+    server._worker_pool = None
+
+    async def run():
+        first = await server._checks_now()
+        second = await server._checks_now()
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert calls == 1  # second call served from 45s in-memory cache
+    assert first[0]["status"] == "ok" and first[0]["detail"] == "healthy"
+    assert second[0]["status"] == "ok"
+
+
+def test_pool_quota_parsers_explicitly_clear_missing_or_expired_resets_and_warn_on_mirror_error(monkeypatch, caplog):
+    import logging
+    from looper.agents import pool_quota
+
+    pool_quota.reset_state()
+    codex_windows = dict(pool_quota._parse_codex_windows(
+        {"rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 3600, "reset_at": 1}}},
+        now=NOW,
+    ))
+    assert "resets_at" in codex_windows["codex_5h"] and codex_windows["codex_5h"]["resets_at"] is None
+
+    grok_windows = dict(pool_quota._parse_grok_windows(
+        {"config": {"creditUsagePercent": 0.0, "currentPeriod": {"type": "WEEKLY", "end": 1}}},
+        now=NOW,
+    ))
+    assert "resets_at" in grok_windows["grok_weekly"] and grok_windows["grok_weekly"]["resets_at"] is None
+
+    monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(pool_quota.db_pool, "list_accounts", AsyncMock(return_value=[{"account_id": "a1", "status": "active"}]))
+    monkeypatch.setattr(pool_quota.db_pool, "list_windows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pool_quota.db_pool, "list_cooldowns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pool_quota.db_limits, "upsert", AsyncMock(side_effect=RuntimeError("check violation")))
+
+    async def trigger_twice():
+        await pool_quota._mirror_primary_windows("prov-codex-login", "a1", list(codex_windows.items()))
+        await pool_quota._mirror_primary_windows("prov-codex-login", "a1", list(codex_windows.items()))
+
+    with caplog.at_level(logging.WARNING, logger=pool_quota.logger.name):
+        asyncio.run(trigger_twice())
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "could not mirror pooled windows" in r.getMessage()]
+    assert len(warnings) == 1  # rate-limited to one warning per interval

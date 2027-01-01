@@ -76,6 +76,8 @@ def _window(raw: Mapping[str, Any], *, status: str, source: str, now: datetime, 
         fields["utilization"] = None if raw[key] is None else min(1., _number(raw[key]) / (100 if codex else 1))
     if "resetsAt" in raw and (reset := _reset(raw["resetsAt"], now)) is not None:
         fields["resets_at"] = reset
+    elif fields.get("utilization") == 0.0:
+        fields["resets_at"] = None
     if codex and "windowDurationMins" in raw:
         minutes = raw["windowDurationMins"]
         if minutes is not None and (type(minutes) is not int or not 0 < minutes <= 2147483647):
