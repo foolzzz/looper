@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/root/.npm \
 
 # --- Stage 2: extract runtime dependency list for layer caching ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
-FROM --platform=$BUILDPLATFORM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS deps-spec
+FROM --platform=$BUILDPLATFORM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS deps-spec
 
 RUN --mount=type=bind,source=pyproject.toml,target=/tmp/pyproject.toml \
     python -c 'import tomllib; print("\n".join(tomllib.load(open("/tmp/pyproject.toml", "rb"))["project"]["dependencies"]))' \
@@ -41,7 +41,7 @@ RUN --mount=type=bind,source=pyproject.toml,target=/tmp/pyproject.toml \
 
 # --- Stage 3: target-architecture uv binary (build-time mount only; not in final image) ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
-FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS uv-tools
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS uv-tools
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu \
@@ -52,7 +52,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # --- Stage 4: build the wheel using the same uv command as release.yml ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
-FROM --platform=$BUILDPLATFORM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS wheel-builder
+FROM --platform=$BUILDPLATFORM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS wheel-builder
 
 WORKDIR /src
 
@@ -91,7 +91,7 @@ RUN set -eu \
 
 # --- Stage 7: non-root runtime image ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
-FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS runtime
 
 ENV TZ=UTC \
     PYTHONUNBUFFERED=1 \
