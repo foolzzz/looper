@@ -206,6 +206,7 @@ export interface SendLiveWorkerResult {
   to: string;
   matched_dispatches: string[];
   delivery_mode: string;
+  fallback_reason?: string | null;
   interrupt_status: LiveWorkerInterruptStatus;
   message_id: number | null;
 }

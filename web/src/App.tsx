@@ -5,11 +5,13 @@ import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
 import { Badge } from "@/components/ui/badge";
-import { CommandPalette } from "@/components/command-palette";
+import { CommandPalette, OPEN_COMMAND_PALETTE_EVENT } from "@/components/command-palette";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
 import { DegradedBanner } from "@/components/degraded-banner";
+import { RealtimeReconnectBanner } from "@/components/realtime-reconnect-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
+import { WORKBENCH_TOGGLE_DIFF_EVENT } from "@/components/workbench-four-pane-shell";
 import { WorkStatusBar } from "@/components/work-status-bar";
 import { intentsSettingsGet } from "@/lib/api-leads";
 import { fetchIncidentSummary, INCIDENTS_CHANGED_EVENT, type IncidentSummary } from "@/lib/api-incidents";
@@ -507,6 +509,9 @@ function App() {
       if (key === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if (key === "d" && e.shiftKey) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent(WORKBENCH_TOGGLE_DIFF_EVENT));
       } else if (key === ",") {
         e.preventDefault();
         setPaletteOpen(false);
@@ -514,8 +519,21 @@ function App() {
         navigateSub("settings", DEFAULT_SETTINGS_PAGE);
       }
     };
+    const onOpenPalette = () => {
+      setNavOpen(false);
+      setPaletteOpen(true);
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+    const desktopBridge = (window as unknown as {
+      looperDesktop?: { onOpenCommandPalette?: (cb: () => void) => (() => void) | void };
+    }).looperDesktop;
+    const unsubDesktopPalette = desktopBridge?.onOpenCommandPalette?.(onOpenPalette);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, onOpenPalette);
+      if (typeof unsubDesktopPalette === "function") unsubDesktopPalette();
+    };
   }, [navigateSub, route.page]);
 
   useEffect(() => {
@@ -604,6 +622,7 @@ function App() {
         </header>
         <ClaudeCheckBanner />
         <DrainBanner />
+        <RealtimeReconnectBanner />
         <DegradedBanner />
         {!hideChrome && WORK_TAB_PAGES.has(route.page) && (
           <WorkTopTabs

@@ -19,6 +19,7 @@ function onSessionEnd(cb: () => void): (() => void) | null {
 }
 
 export const REALTIME_STREAM_URL = "/api/v1/events/stream";
+export const SSE_LAST_EVENT_ID_STORAGE_KEY = "looper.sse.lastEventId.v1";
 
 export const REALTIME_TOPICS = [
   "live_worker.delta",
@@ -41,6 +42,7 @@ export const REALTIME_TOPICS = [
   "contract_gate.blocked",
   "bot_mail.updated",
   "bot_room.message",
+  "worktree_diff.updated",
 ] as const;
 
 export type RealtimeTopic = (typeof REALTIME_TOPICS)[number];
@@ -90,6 +92,16 @@ export interface RoomMessageEvent {
   ts?: string;
 }
 
+export interface WorktreeDiffUpdatedEvent {
+  type: "worktree_diff.updated";
+  worktree_key: string;
+  action: "comment_created" | "comment_updated" | "comments_injected" | string;
+  comment_ids?: string[];
+  injected_run_id?: string | null;
+  open_count?: number;
+  ts?: string;
+}
+
 export interface ConnectedEvent {
   server_epoch: string;
   seq: number;
@@ -100,6 +112,12 @@ export interface ResyncRequiredEvent {
   reason: string;
   server_epoch: string;
   seq: number;
+  current_event_id?: string;
+}
+
+export interface ServerDrainingEvent {
+  reason: string;
+  retry_ms: number;
 }
 
 export type RealtimeEventHandler = (topic: string, data: Record<string, unknown>) => void;
@@ -108,16 +126,45 @@ export type RealtimeConnectionListener = (
   prevState: RealtimeConnectionState,
 ) => void;
 export type RealtimeResyncListener = (payload: ResyncRequiredEvent) => void;
+export type RealtimeDrainingListener = (payload: ServerDrainingEvent) => void;
 
 export interface RealtimeHubOptions {
   endpoint?: string;
   graceDisconnectMs?: number;
   backoffMs?: readonly number[];
+  persistCursor?: boolean;
+  cursorStorageKey?: string;
   eventSourceFactory?: (url: string, init: EventSourceInit) => EventSource;
 }
 
 const DEFAULT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000, 15_000];
 const DEFAULT_GRACE_DISCONNECT_MS = 1500;
+const MIN_DRAIN_RETRY_MS = 500;
+const MAX_DRAIN_RETRY_MS = 5000;
+const DEFAULT_DRAIN_RETRY_MS = 1500;
+
+function readStoredCursor(storageKey: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const val = window.sessionStorage.getItem(storageKey);
+    return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredCursor(storageKey: string, value: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (value && value.trim().length > 0) {
+      window.sessionStorage.setItem(storageKey, value.trim());
+    } else {
+      window.sessionStorage.removeItem(storageKey);
+    }
+  } catch {
+    // Ignore restricted/private storage errors.
+  }
+}
 
 function parseJsonObject(raw: unknown): Record<string, unknown> {
   if (typeof raw !== "string" || !raw.trim()) return {};
@@ -156,6 +203,8 @@ export class RealtimeHub {
   private readonly endpoint: string;
   private readonly graceDisconnectMs: number;
   private readonly backoffMs: readonly number[];
+  private readonly persistCursor: boolean;
+  private readonly cursorStorageKey: string;
   private readonly eventSourceFactory?: (url: string, init: EventSourceInit) => EventSource;
 
   private source: EventSource | null = null;
@@ -172,12 +221,18 @@ export class RealtimeHub {
   private readonly subscriptions = new Set<TopicSubscription>();
   private readonly connectionListeners = new Set<RealtimeConnectionListener>();
   private readonly resyncListeners = new Set<RealtimeResyncListener>();
+  private readonly drainingListeners = new Set<RealtimeDrainingListener>();
 
   constructor(options: RealtimeHubOptions = {}) {
     this.endpoint = options.endpoint ?? REALTIME_STREAM_URL;
     this.graceDisconnectMs = options.graceDisconnectMs ?? DEFAULT_GRACE_DISCONNECT_MS;
     this.backoffMs = options.backoffMs && options.backoffMs.length > 0 ? options.backoffMs : DEFAULT_BACKOFF_MS;
+    this.persistCursor = options.persistCursor ?? true;
+    this.cursorStorageKey = options.cursorStorageKey ?? SSE_LAST_EVENT_ID_STORAGE_KEY;
     this.eventSourceFactory = options.eventSourceFactory;
+    if (this.persistCursor) {
+      this.lastEventId = readStoredCursor(this.cursorStorageKey);
+    }
   }
 
   getState(): RealtimeConnectionState {
@@ -229,6 +284,13 @@ export class RealtimeHub {
     };
   }
 
+  onDraining(cb: RealtimeDrainingListener): () => void {
+    this.drainingListeners.add(cb);
+    return () => {
+      this.drainingListeners.delete(cb);
+    };
+  }
+
   /** Force an immediate reconnect attempt if there are active subscribers and the stream is closed. */
   reconnectNow(): void {
     if (this.subscriptions.size === 0 || sessionEnded()) return;
@@ -247,7 +309,8 @@ export class RealtimeHub {
     this.subscriptions.clear();
     this.connectionListeners.clear();
     this.resyncListeners.clear();
-    this.lastEventId = null;
+    this.drainingListeners.clear();
+    this.setLastEventId(null);
     this.backoffStep = 0;
     this.state = "disconnected";
   }
@@ -365,12 +428,19 @@ export class RealtimeHub {
       const data = parseJsonObject(msg.data);
       // Clear any stale cursor before recording the resync payload's cursor so a
       // payload without a new event ID cannot leave an expired cursor behind.
-      this.lastEventId = null;
+      this.setLastEventId(null);
       this.recordEventId(msg.lastEventId, data);
+      const currentEventId = typeof data.current_event_id === "string" && data.current_event_id.length > 0
+        ? data.current_event_id
+        : undefined;
+      if (currentEventId && !this.lastEventId) {
+        this.setLastEventId(currentEventId);
+      }
       const payload: ResyncRequiredEvent = {
         reason: typeof data.reason === "string" ? data.reason : "resync",
         server_epoch: typeof data.server_epoch === "string" ? data.server_epoch : "",
         seq: typeof data.seq === "number" ? data.seq : 0,
+        ...(currentEventId ? { current_event_id: currentEventId } : {}),
       };
       for (const listener of [...this.resyncListeners]) {
         try {
@@ -379,6 +449,32 @@ export class RealtimeHub {
           // Isolate subscriber errors.
         }
       }
+    });
+
+    es.addEventListener("server_draining", (ev: Event) => {
+      if (this.source !== es) return;
+      const msg = ev as MessageEvent;
+      const data = parseJsonObject(msg.data);
+      this.recordEventId(msg.lastEventId, data);
+      const rawRetry = typeof data.retry_ms === "number" && Number.isFinite(data.retry_ms)
+        ? data.retry_ms
+        : DEFAULT_DRAIN_RETRY_MS;
+      const retryMs = Math.max(MIN_DRAIN_RETRY_MS, Math.min(MAX_DRAIN_RETRY_MS, Math.round(rawRetry)));
+      const payload: ServerDrainingEvent = {
+        reason: typeof data.reason === "string" && data.reason ? data.reason : "restart",
+        retry_ms: retryMs,
+      };
+      for (const listener of [...this.drainingListeners]) {
+        try {
+          listener(payload);
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
+      this.closeSource();
+      this.setState("disconnected");
+      this.backoffStep = 0;
+      this.scheduleReconnectAfter(retryMs);
     });
 
     es.addEventListener("error", () => {
@@ -410,17 +506,28 @@ export class RealtimeHub {
     });
   }
 
+  private setLastEventId(next: string | null): void {
+    this.lastEventId = next;
+    if (this.persistCursor) {
+      writeStoredCursor(this.cursorStorageKey, next);
+    }
+  }
+
   private recordEventId(headerId: unknown, data: Record<string, unknown>): void {
     if (typeof headerId === "string" && headerId.length > 0) {
-      this.lastEventId = headerId;
+      this.setLastEventId(headerId);
       return;
     }
     if (typeof data.event_id === "string" && data.event_id.length > 0) {
-      this.lastEventId = data.event_id;
+      this.setLastEventId(data.event_id);
+      return;
+    }
+    if (typeof data.current_event_id === "string" && data.current_event_id.length > 0) {
+      this.setLastEventId(data.current_event_id);
       return;
     }
     if (typeof data.server_epoch === "string" && typeof data.seq === "number") {
-      this.lastEventId = `${data.server_epoch}:${data.seq}`;
+      this.setLastEventId(`${data.server_epoch}:${data.seq}`);
     }
   }
 
@@ -440,12 +547,18 @@ export class RealtimeHub {
     if (this.reconnectTimer !== undefined) return;
     const delay = this.backoffMs[Math.min(this.backoffStep, this.backoffMs.length - 1)];
     this.backoffStep = Math.min(this.backoffStep + 1, this.backoffMs.length - 1);
+    this.scheduleReconnectAfter(delay);
+  }
+
+  private scheduleReconnectAfter(delayMs: number): void {
+    if (this.subscriptions.size === 0 || sessionEnded()) return;
+    this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       if (this.subscriptions.size > 0 && !sessionEnded()) {
         this.connect();
       }
-    }, delay);
+    }, delayMs);
   }
 
   private readonly handleVisibilityChange = (): void => {
