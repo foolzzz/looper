@@ -35,8 +35,9 @@ describe("shortcuts-registry", () => {
       history_forward: "Mod+]",
       find_in_chat: "Mod+F",
       shortcuts_help: "Mod+/",
+      toggle_live_diff: "Mod+Shift+D",
     });
-    expect(DEFAULT_SHORTCUTS).toHaveLength(12);
+    expect(DEFAULT_SHORTCUTS).toHaveLength(13);
     for (const item of DEFAULT_SHORTCUTS) {
       expect(item.label.trim().length).toBeGreaterThan(0);
       expect(item.labelZh.trim().length).toBeGreaterThan(0);

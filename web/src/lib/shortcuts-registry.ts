@@ -15,7 +15,8 @@ export type ShortcutId =
   | "history_back"
   | "history_forward"
   | "find_in_chat"
-  | "shortcuts_help";
+  | "shortcuts_help"
+  | "toggle_live_diff";
 
 export type ShortcutCategory = "Navigation" | "Workbench" | "Editor";
 
@@ -152,6 +153,15 @@ export const DEFAULT_SHORTCUTS: readonly ShortcutDefinition[] = [
     category: "Workbench",
     defaultBinding: "Mod+/",
   },
+  {
+    id: "toggle_live_diff",
+    label: "Toggle Live Diff",
+    labelZh: "切换 Live Diff",
+    description: "Toggle or focus the active Worktree Live Diff pane.",
+    descriptionZh: "切换或聚焦当前 Worktree 的 Live Diff 审阅面板。",
+    category: "Workbench",
+    defaultBinding: "Mod+Shift+D",
+  },
 ] as const;
 
 export const EXTRA_SHORTCUT_HINTS = [
@@ -163,6 +173,15 @@ export const EXTRA_SHORTCUT_HINTS = [
     labelZh: "直达前 9 个列表项（桌面端）",
     description: "Jump directly to the top 9 visible tasks or sessions in the Work list (Looper Desktop only).",
     descriptionZh: "直接跳转到工作台列表中前 9 个可见任务或会话（仅 Looper 桌面端生效，避免冲突浏览器标签快捷键）。",
+  },
+  {
+    id: "workbench_four_panes",
+    bindingMac: "⌘1–4",
+    bindingOther: "Ctrl+1–4",
+    label: "Focus 4-Pane Workbench (Desktop)",
+    labelZh: "切换四分屏面板（桌面端）",
+    description: "Focus Chat (1), Live Diff (2), Terminal (3), or Embedded Browser (4) in the active Worktree.",
+    descriptionZh: "在当前 Worktree 中快速聚焦对话 (1)、Live Diff (2)、终端 (3) 或内置浏览器 (4)。",
   },
 ] as const;
 
