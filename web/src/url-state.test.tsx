@@ -137,7 +137,7 @@ describe("the dashboard keeps its place in the URL", () => {
       expect(container.querySelector('[data-task-workspace-detail="task-a"]')).not.toBeNull();
       expect(container.querySelector('[data-inspector-tab="workers"]')?.getAttribute("aria-selected")).toBe("true");
 
-      await goto("#tasks/task-a?tab=sessions");
+      await goto("#tasks/task-a?tab=trace");
       expect(container.querySelector('[data-inspector-tab="trace"]')?.getAttribute("aria-selected")).toBe("true");
 
       await goto("#tasks/task-a?tab=room");
