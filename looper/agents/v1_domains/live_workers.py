@@ -179,6 +179,7 @@ _SEND_RES = _object(
         "matched_dispatches": _array(_STR),
         "delivery_mode": _STR,
         "interrupt_status": _STR,
+        "fallback_reason": _NULL_STR,
         "message_id": {"type": ["integer", "null"]},
     },
     ["task_id", "to", "matched_dispatches", "delivery_mode", "interrupt_status", "message_id"],

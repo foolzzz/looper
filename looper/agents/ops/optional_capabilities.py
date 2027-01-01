@@ -52,13 +52,29 @@ def browser_annotations_v1_enabled() -> bool:
     return browser_settings.enabled() and browser_settings.annotations_enabled()
 
 
-def v1_state_key() -> tuple[bool, bool, bool, bool]:
+def worktree_diff_v1_enabled() -> bool:
+    """Return True only when ``workbench.worktree_diff.enabled`` is on (default False)."""
+    from .. import worktree_diff
+
+    return worktree_diff.worktree_diff_enabled_sync()
+
+
+def sse_resume_enabled() -> bool:
+    """Return True when ``workbench.sse_resume.enabled`` is on (default True)."""
+    from .. import worktree_diff
+
+    return worktree_diff.sse_resume_enabled_sync()
+
+
+def v1_state_key() -> tuple[bool, bool, bool, bool, bool, bool]:
     """Cache key for switch-gated v1 operations and OpenAPI document generation."""
     return (
         browser_v1_enabled(),
         desktop_v1_enabled(),
         embedded_browser_v1_enabled(),
         browser_annotations_v1_enabled(),
+        worktree_diff_v1_enabled(),
+        sse_resume_enabled(),
     )
 
 

@@ -16,13 +16,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _BUFFER_SIZE = 256
 DEFAULT_RING_SIZE = 500
+DEFAULT_RING_TTL_SECONDS = 300.0
 DEFAULT_MAX_TASK_RINGS = 256
 
 
@@ -34,10 +37,14 @@ class Broadcaster:
         *,
         ring_size: int = DEFAULT_RING_SIZE,
         max_task_rings: int = DEFAULT_MAX_TASK_RINGS,
+        ttl_seconds: float = DEFAULT_RING_TTL_SECONDS,
         epoch: str | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ring_size = max(1, int(ring_size))
         self._max_task_rings = max(1, int(max_task_rings))
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._clock = clock
         self._epoch = epoch or secrets.token_hex(6)
         self._seq = 0
         # Per-task queues carrying event dicts (or None on task close).
@@ -48,10 +55,10 @@ class Broadcaster:
         self._id_subs: dict[str, set[asyncio.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
         # Device-owned queues so revoking a mobile device closes all of its live SSE streams immediately.
         self._device_queues: dict[str, set[asyncio.Queue[Any]]] = {}
-        # Bounded ring buffers for Last-Event-ID replay (LRU-capped per-task rings).
-        self._ring: deque[tuple[str, int, str, dict[str, Any]]] = deque(maxlen=self._ring_size)
+        # Bounded ring buffers for Last-Event-ID replay (LRU-capped per-task rings, with monotonic timestamps).
+        self._ring: deque[tuple[str, int, float, str, dict[str, Any]]] = deque(maxlen=self._ring_size)
         self._evicted_seq = 0
-        self._task_rings: OrderedDict[str, deque[tuple[str, int, dict[str, Any]]]] = OrderedDict()
+        self._task_rings: OrderedDict[str, deque[tuple[str, int, float, dict[str, Any]]]] = OrderedDict()
         self._task_evicted_seq: dict[str, int] = {}
         # Queues that dropped at least one event due to backpressure, so consumers know to catch up from DB.
         self._overflowed: set[asyncio.Queue[Any]] = set()
@@ -168,12 +175,13 @@ class Broadcaster:
         """Record the event in the ring buffer with a monotonic ``<epoch>:<seq>`` ID and fan out."""
         self._seq += 1
         seq = self._seq
+        now = self._clock()
         event_id = f"{self._epoch}:{seq}"
         snapshot = dict(activity_row if activity_row is not None else event)
 
         if len(self._ring) == self._ring_size:
             self._evicted_seq = max(self._evicted_seq, self._ring[0][1])
-        self._ring.append((event_id, seq, task_id, snapshot))
+        self._ring.append((event_id, seq, now, task_id, snapshot))
 
         if task_id != "*":
             task_ring = self._task_rings.get(task_id)
@@ -187,7 +195,7 @@ class Broadcaster:
                 self._task_rings.move_to_end(task_id)
             if len(task_ring) == self._ring_size:
                 self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
-            task_ring.append((event_id, seq, snapshot))
+            task_ring.append((event_id, seq, now, snapshot))
 
         subs = self._subs.get(task_id)
         if subs:
@@ -225,6 +233,73 @@ class Broadcaster:
         event["type"] = topic
         return self.publish(task_id, event)
 
+    def announce_draining(self, *, reason: str = "restart", retry_ms: int = 1500) -> str:
+        """Broadcast ``server_draining`` to all online SSE subscribers before graceful drain/restart."""
+        return self.publish_topic(
+            "server_draining",
+            {
+                "reason": str(reason or "restart"),
+                "retry_ms": max(500, min(int(retry_ms), 10000)),
+                "server_epoch": self._epoch,
+                "seq": self._seq,
+            },
+            task_id="*",
+        )
+
+    def replay_since_with_reason(
+        self,
+        last_event_id: str,
+        *,
+        task_id: str | None = None,
+    ) -> tuple[list[tuple[str, str, dict[str, Any]]], bool, str | None]:
+        """Replay events strictly after ``last_event_id``, returning ``(events, resync_required, reason)``.
+
+        Reasons when ``resync_required`` is True:
+        - ``"epoch_mismatch"``: server restarted with a new epoch.
+        - ``"stale_cursor"``: malformed cursor, future seq, or evicted from bounded ring.
+        - ``"ttl_expired"``: cursor or missed events exceed ``ttl_seconds`` (default 300s).
+        """
+        parsed = self.parse_event_id(last_event_id)
+        if parsed is None:
+            return [], True, "stale_cursor"
+        epoch, last_seq = parsed
+        if epoch != self._epoch:
+            return [], True, "epoch_mismatch"
+        if last_seq > self._seq:
+            return [], True, "stale_cursor"
+
+        now = self._clock()
+        ttl = self._ttl_seconds
+
+        if task_id is not None and task_id != "*":
+            evicted = self._task_evicted_seq.get(task_id, 0)
+            if last_seq < evicted:
+                return [], True, "stale_cursor"
+            ring = self._task_rings.get(task_id)
+            if not ring:
+                return [], False, None
+            if ttl > 0:
+                for _, s, ts, _ in ring:
+                    if s == last_seq and (now - ts) > ttl:
+                        return [], True, "ttl_expired"
+            missed_task = [(eid, s, ts, ev) for (eid, s, ts, ev) in ring if s > last_seq]
+            if ttl > 0 and missed_task and (now - missed_task[0][2]) > ttl:
+                return [], True, "ttl_expired"
+            return [(eid, task_id, dict(ev)) for (eid, _, _, ev) in missed_task], False, None
+
+        if last_seq < self._evicted_seq:
+            return [], True, "stale_cursor"
+        if ttl > 0 and self._ring:
+            for _, s, ts, _, _ in self._ring:
+                if s == last_seq and (now - ts) > ttl:
+                    return [], True, "ttl_expired"
+        if last_seq == self._seq:
+            return [], False, None
+        missed = [(eid, s, ts, tid, ev) for (eid, s, ts, tid, ev) in self._ring if s > last_seq]
+        if ttl > 0 and missed and (now - missed[0][2]) > ttl:
+            return [], True, "ttl_expired"
+        return [(eid, tid, dict(ev)) for (eid, _, _, tid, ev) in missed], False, None
+
     def replay_since(
         self,
         last_event_id: str,
@@ -234,30 +309,12 @@ class Broadcaster:
         """Replay events strictly after ``last_event_id``.
 
         Returns ``(events, resync_required)`` where each item is ``(event_id, task_id, payload)``.
-        When the epoch mismatches (server restarted), ``seq`` is ahead of the server, or events
-        after ``seq`` have already been evicted from the ring buffer, returns ``([], True)``.
+        When the epoch mismatches (server restarted), ``seq`` is ahead of the server, events
+        after ``seq`` have already been evicted from the ring buffer, or the replay window TTL
+        has expired, returns ``([], True)``.
         """
-        parsed = self.parse_event_id(last_event_id)
-        if parsed is None:
-            return [], True
-        epoch, last_seq = parsed
-        if epoch != self._epoch or last_seq > self._seq:
-            return [], True
-        if last_seq == self._seq:
-            return [], False
-
-        if task_id is not None and task_id != "*":
-            evicted = self._task_evicted_seq.get(task_id, 0)
-            if last_seq < evicted:
-                return [], True
-            ring = self._task_rings.get(task_id)
-            if not ring:
-                return [], False
-            return [(eid, task_id, dict(ev)) for (eid, s, ev) in ring if s > last_seq], False
-
-        if last_seq < self._evicted_seq:
-            return [], True
-        return [(eid, tid, dict(ev)) for (eid, s, tid, ev) in self._ring if s > last_seq], False
+        events, needs_resync, _ = self.replay_since_with_reason(last_event_id, task_id=task_id)
+        return events, needs_resync
 
     def close_task(self, task_id: str) -> None:
         """Signal all subscribers for a task that the stream is done."""

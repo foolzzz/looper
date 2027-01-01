@@ -2632,6 +2632,93 @@ def _bot_rooms(args: argparse.Namespace, ctx: Context) -> int:
     raise UsageError(f"unknown bot-rooms command: {cmd}")
 
 
+def _worktree_diff_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="wt_cmd", required=True)
+
+    p_files = sub.add_parser("files", help="List changed files in a registered worktree")
+    p_files.add_argument("worktree_key", help="Registered worktree key or path")
+    p_files.add_argument("--base-ref", default=None, help="Optional base git ref")
+    p_files.add_argument("--no-untracked", action="store_true", help="Exclude untracked files")
+    p_files.add_argument("--limit", type=int, default=200, help="Maximum files to return (1..500)")
+
+    p_patch = sub.add_parser("patch", help="Read structured diff patch for one file in a worktree")
+    p_patch.add_argument("worktree_key", help="Registered worktree key or path")
+    p_patch.add_argument("file_path", help="Repository-relative file path")
+    p_patch.add_argument("--base-ref", default=None, help="Optional base git ref")
+    p_patch.add_argument("--mode", choices=("unified", "split"), default="unified")
+    p_patch.add_argument("--context-lines", type=int, default=3, help="Context lines (0..20)")
+
+    p_comments = sub.add_parser("comments", help="List inline code review comments for a worktree")
+    p_comments.add_argument("worktree_key", help="Registered worktree key or path")
+    p_comments.add_argument("--file-path", default=None, help="Filter by file path")
+    p_comments.add_argument("--status", choices=("open", "injected", "resolved", "dismissed"), default=None)
+    p_comments.add_argument("--limit", type=int, default=100, help="Maximum comments to return (1..200)")
+
+    p_inject = sub.add_parser("inject", help="Atomically inject open inline comments into the active worker")
+    p_inject.add_argument("worktree_key", help="Registered worktree key or path")
+    p_inject.add_argument("--comment-id", action="append", dest="comment_ids", default=None, help="Specific comment ID(s)")
+    p_inject.add_argument("--dispatch-id", default=None, help="Target live worker dispatch ID")
+    p_inject.add_argument("--session-key", default=None, help="Fallback session key")
+    p_inject.add_argument("--task-id", default=None, help="Optional task ID")
+    p_inject.add_argument("--delivery", choices=("steer", "queue"), default="steer")
+
+
+def _worktree_diff(ctx: Context, args: argparse.Namespace) -> int:
+    cmd = args.wt_cmd
+    if cmd == "files":
+        body: dict[str, Any] = {
+            "worktree_key": args.worktree_key,
+            "include_untracked": not bool(args.no_untracked),
+            "limit": int(args.limit),
+        }
+        if args.base_ref:
+            body["base_ref"] = args.base_ref
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/worktree_diff/files", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "patch":
+        body = {
+            "worktree_key": args.worktree_key,
+            "file_path": args.file_path,
+            "mode": args.mode,
+            "context_lines": int(args.context_lines),
+        }
+        if args.base_ref:
+            body["base_ref"] = args.base_ref
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/worktree_diff/file_patch", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "comments":
+        body = {
+            "worktree_key": args.worktree_key,
+            "limit": int(args.limit),
+        }
+        if args.file_path:
+            body["file_path"] = args.file_path
+        if args.status:
+            body["status"] = args.status
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/worktree_diff/comment_list", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    if cmd == "inject":
+        body = {
+            "worktree_key": args.worktree_key,
+            "delivery": args.delivery,
+        }
+        if args.comment_ids:
+            body["comment_ids"] = list(args.comment_ids)
+        if args.dispatch_id:
+            body["dispatch_id"] = args.dispatch_id
+        if args.session_key:
+            body["session_key"] = args.session_key
+        if args.task_id:
+            body["task_id"] = args.task_id
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/worktree_diff/comments_inject", body)
+        return finish(status, answer, ctx.as_json, ctx.session)
+
+    raise UsageError(f"unknown worktree-diff command: {cmd}")
+
+
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
@@ -2668,6 +2755,8 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
                 _bot_mail_arguments, _bot_mail),
     HandCommand("bot-rooms", "Multi-Bot Group Rooms list, create, show, post, archive and settings",
                 _bot_rooms_arguments, _bot_rooms),
+    HandCommand("worktree-diff", "Read-only Worktree Live Diff, inline comments and atomic worker injection",
+                _worktree_diff_arguments, _worktree_diff),
 )}
 
 
