@@ -533,6 +533,7 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
     case contractGateBlocked(ContractGateBlockedEvent)
     case botMailUpdated(BotMailUpdatedEvent)
     case botRoomMessage(BotRoomMessageEvent)
+    case taskBoardUpdated(TaskBoardUpdatedEvent)
     case unknown(String)
 
     public static func decode(from sseEvent: SSEEvent) -> ServerRealtimeEvent {
@@ -603,6 +604,9 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
         case "bot_room.message":
             let decoded = sseEvent.decodeBotRoomMessageEvent() ?? BotRoomMessageEvent()
             return .botRoomMessage(decoded)
+        case "dashboard.task_board.updated":
+            let decoded = sseEvent.decodeTaskBoardUpdatedEvent() ?? TaskBoardUpdatedEvent()
+            return .taskBoardUpdated(decoded)
         default:
             return .unknown(topic)
         }
