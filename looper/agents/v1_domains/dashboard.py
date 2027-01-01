@@ -159,6 +159,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/dashboard/task_board",
         "Get unified Linear-style Task Board projection across tasks, work items, and live workers.",
+        "Get unified Linear-style Task Board projection across tasks, work items, and live workers. "
         "Read-only aggregation merging tasks, linked work items, active worker micro-status, PR/CI status, "
         "diff counts, and inline Needs You decision payloads into 5 board columns.",
         _object(
@@ -183,6 +184,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/dashboard/task_workspace",
         "Get unified single-task workspace header metadata and active workers.",
+        "Get unified single-task workspace header metadata and active workers. "
         "Resolve a task_id or work_item_id into a single workspace header payload (status, branch, worktree_key, "
         "execution_host, PR/CI, cost/elapsed, Needs You, and active workers).",
         _object(

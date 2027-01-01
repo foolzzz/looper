@@ -132,7 +132,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/llm_traces/search",
         "Full-text and structured search over recorded LLM traces.",
-        "Search recorded LLM requests via PostgreSQL GIN tsvector with filters for task, agent, model, tool, error, and cache miss.",
+        "Full-text and structured search over recorded LLM traces. Uses PostgreSQL GIN tsvector with filters for task, agent, model, tool, error, and cache miss.",
         _object(
             {
                 "query": _NULL_STR,
@@ -167,7 +167,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/llm_traces/waterfall",
         "Build a multi-worker Gantt Waterfall timeline for a task's LLM traces.",
-        "Return wall-clock aligned multi-agent LLM trace spans and cross-route blob deduplication stats for a task.",
+        "Build a multi-worker Gantt Waterfall timeline for a task's LLM traces. Returns wall-clock aligned spans and cross-route blob deduplication stats.",
         _object(
             {
                 "task_id": {**_STR, "minLength": 1},
@@ -197,7 +197,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/llm_traces/request_detail",
         "Inspect one recorded LLM request in structured, secret-redacted sections.",
-        "Return system blocks, tools schema, messages, thinking, response, cache hit/miss and context window occupancy.",
+        "Inspect one recorded LLM request in structured, secret-redacted sections. Returns system blocks, tools schema, messages, thinking, response, cache hit/miss and context occupancy.",
         _object(
             {
                 "request_id": {"type": "integer", "minimum": 1},
@@ -216,7 +216,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/llm_traces/diff_turns",
         "Compute an adjacent-turn Prompt Diff to locate KV-cache prefix breaks and token bloat.",
-        "Compare two recorded LLM requests in system -> tools -> messages prefix order and highlight divergence and token deltas.",
+        "Compute an adjacent-turn Prompt Diff to locate KV-cache prefix breaks and token bloat. Compares two recorded LLM requests in system -> tools -> messages prefix order.",
         _object(
             {
                 "base_request_id": {"type": "integer", "minimum": 1},

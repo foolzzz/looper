@@ -76,7 +76,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/remote_worktree/diff_files",
         "List changed files in a remote SSH Devbox worktree.",
-        "Runs read-only git commands over SSH on an allowlisted execution host and returns worktree_diff.files schema.",
+        "List changed files in a remote SSH Devbox worktree. Runs read-only git commands over SSH on an allowlisted execution host and returns worktree_diff.files schema.",
         _object(
             {
                 "host_id": {**_STR, "minLength": 1, "maxLength": 128},
@@ -110,7 +110,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/remote_worktree/file_patch",
         "Read a bounded diff patch for one file in a remote SSH Devbox worktree.",
-        "Rejects path traversal and enforces 512 KiB / 8000-line limits; returns worktree_diff.file_patch schema.",
+        "Read a bounded diff patch for one file in a remote SSH Devbox worktree. Rejects path traversal and enforces 512 KiB / 8000-line limits.",
         _object(
             {
                 "host_id": {**_STR, "minLength": 1, "maxLength": 128},
@@ -147,7 +147,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/remote_worktree/port_forward_start",
         "Start a loopback-only SSH local port forward to a remote Devbox dev-server port.",
-        "Binds 127.0.0.1:<local_port> -> remote 127.0.0.1:<remote_port> for Embedded Browser preview (max 4 per host).",
+        "Start a loopback-only SSH local port forward to a remote Devbox dev-server port. Binds 127.0.0.1:<local_port> -> remote 127.0.0.1:<remote_port> (max 4 per host).",
         _object(
             {
                 "host_id": {**_STR, "minLength": 1, "maxLength": 128},
@@ -168,7 +168,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/remote_worktree/port_forward_stop",
         "Stop an active loopback SSH local port forward.",
-        "Terminates the managed SSH forwarding child process and releases its local loopback port.",
+        "Stop an active loopback SSH local port forward. Terminates the managed SSH forwarding child process and releases its local loopback port.",
         _object(
             {
                 "forward_id": {**_STR, "minLength": 1, "maxLength": 64},
@@ -186,7 +186,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/remote_worktree/port_forward_list",
         "List active managed loopback SSH local port forwards.",
-        "Returns active local loopback forwards and their health status.",
+        "List active managed loopback SSH local port forwards. Returns active local loopback forwards and their health status.",
         _object(
             {
                 "host_id": _NULL_STR,
