@@ -1525,18 +1525,32 @@ class DshAcpRuntime(dsh.DshRuntime):
         if self.unavailable:
             raise RuntimeUnsupported(self.unavailable)
 
+    def llmrec_upstream(self, launch: Launch) -> str | None:
+        if launch.no_tools:
+            return None
+        from .. import credential_broker
+
+        policy = dsh.validate_provider(launch.profile.provider, launch.model, launch.effort)
+        broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        if broker_route is not None:
+            return credential_broker.broker_upstream_url(broker_route, protocol=policy.protocol.value)
+        return policy.base_url
+
     def _patch_for_launch(self, launch: Launch, local_dir: Path, permission_mode: str) -> Path:
         from .. import credential_broker
+        from ..llmrec import LlmrecRoute
 
         provider = launch.profile.provider
         policy = dsh.validate_provider(provider, launch.model, launch.effort)
         broker_route = credential_broker.resolve_route_for_launch(launch, runtime_type=self.type)
+        llmrec_route = launch.llmrec if isinstance(launch.llmrec, LlmrecRoute) else None
         effective_base_url = policy.base_url
-        if broker_route is not None:
-            effective_base_url = (
-                f"{broker_route.routed_base_url}/v1"
-                if policy.protocol is ApiProtocol.OPENAI_CHAT
-                else broker_route.routed_base_url
+        if llmrec_route is not None:
+            effective_base_url = llmrec_route.url
+        elif broker_route is not None:
+            effective_base_url = credential_broker.broker_upstream_url(
+                broker_route,
+                protocol=policy.protocol.value,
             )
         window = launch.settings.resolved_model.model.context_window
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
@@ -1568,10 +1582,15 @@ class DshAcpRuntime(dsh.DshRuntime):
             raise RuntimeUnsupported(str(exc)) from None
         binding = dsh.bind_provider(provider, launch.model, launch.effort)
         visible = dsh._external_environment({**child_env.inherited(), **dict(launch.env)})
-        return {
+        env = {
             **{name: value for name, value in visible.items() if name not in binding.unset},
             **dict(binding.env),
         }
+        from ..llmrec import LlmrecRoute, no_proxy
+
+        if isinstance(launch.llmrec, LlmrecRoute):
+            no_proxy(env)
+        return env
 
     def launch_args(self, launch: Launch) -> list[str]:
         if launch.no_tools:
@@ -1610,12 +1629,13 @@ class DshAcpRuntime(dsh.DshRuntime):
         session_local = Path(prompt_file).absolute().parent.parent
         shared_local = self._shared_local(prompt_file)
         from .. import credential_broker
+        from ..llmrec import LlmrecRoute
 
-        patch_dir = (
-            session_local
-            if credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
-            else shared_local
+        per_session_route = (
+            credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
+            or isinstance(launch.llmrec, LlmrecRoute)
         )
+        patch_dir = session_local if per_session_route else shared_local
         patch_path = self._patch_for_launch(launch, patch_dir, perm_mode)
         prepared_prompt = _write_acp_prompt(session_local, prompt_file, launch, cwd)
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)
@@ -1679,18 +1699,16 @@ class DshAcpRuntime(dsh.DshRuntime):
         perm_mode = permission_mode_for_launch(launch)
         shared_local = self._shared_local(prompt_file)
         from .. import credential_broker
+        from ..llmrec import LlmrecRoute
 
+        per_session_route = (
+            credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
+            or isinstance(launch.llmrec, LlmrecRoute)
+        )
         patch_dir = (
             Path(session_dir).absolute()
-            if (
-                session_dir is not None
-                and credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
-            )
-            else (
-                Path(prompt_file).absolute().parent
-                if credential_broker.resolve_route_for_launch(launch, runtime_type=self.type) is not None
-                else shared_local
-            )
+            if (session_dir is not None and per_session_route)
+            else (Path(prompt_file).absolute().parent if per_session_route else shared_local)
         )
         patch_path = self._patch_for_launch(launch, patch_dir, perm_mode)
         state_provider_id = _acp_provider_state_id(provider.id, policy.protocol)

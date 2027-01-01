@@ -2165,6 +2165,15 @@ class LiveWorkerPool:
                 session_key=spec.task_id or dispatch_id,
                 is_alive=_worker_alive,
             )
+            from .llmrec import control as llmrec_control
+
+            launch = await llmrec_control.attach(
+                launch,
+                agent_id=f"live-{dispatch_id}",
+                task_id=spec.task_id,
+                reuse=True,
+                cwd=spec.work_dir,
+            )
             try:
                 if spec.task_id is not None:
                     session_path = self._safe_seat_path(spec.task_id, spec.seat_key, "session")
@@ -2184,6 +2193,10 @@ class LiveWorkerPool:
                     session_dir=session_dir,
                 )
             except BaseException:
+                from .llmrec import LlmrecRoute
+
+                if isinstance(launch.llmrec, LlmrecRoute):
+                    llmrec_control.end_route(launch.llmrec.id)
                 await credential_broker.release_broker_route(launch, reason="session_start_failed")
                 raise
             setattr(session, "_looper_launch_settings", settings)
@@ -3689,6 +3702,11 @@ class LiveWorkerPool:
                 )
             except Exception:
                 logger.debug("could not start llm_record for live worker %s", handle.dispatch_id, exc_info=True)
+            if llm_record_id is not None and handle.launch is not None:
+                from .llmrec import LlmrecRoute, control as llmrec_control
+
+                if isinstance(handle.launch.llmrec, LlmrecRoute):
+                    llmrec_control.bind(handle.launch.llmrec.id, llm_record_id)
 
             trace_seq = 0
             trace_buf: list[tuple[int, dict[str, Any]]] = []
@@ -4346,6 +4364,9 @@ class LiveWorkerPool:
                     )
                 except Exception:
                     logger.debug("could not finish llm_record %s for live worker %s", llm_record_id, handle.dispatch_id, exc_info=True)
+                from .llmrec import control as llmrec_control
+
+                llmrec_control.release(llm_record_id, end_route=False)
 
             if is_fenced:
                 return
@@ -4747,7 +4768,10 @@ class LiveWorkerPool:
                 logger.debug("error stopping live worker session %s", dispatch_id, exc_info=True)
             if handle.launch is not None:
                 from . import credential_broker
+                from .llmrec import LlmrecRoute, control as llmrec_control
 
+                if isinstance(handle.launch.llmrec, LlmrecRoute):
+                    llmrec_control.end_route(handle.launch.llmrec.id)
                 await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
             if self._room_ops is not None:
                 self._room_ops.revoke_run(handle.run_id)

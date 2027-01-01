@@ -10,6 +10,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import time
@@ -43,6 +44,7 @@ PROXY_SHUTDOWN_CLEANUP_SECONDS = 1.0
 MAX_REQUEST_BODY_BYTES = 256 * MIB
 HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
        'transfer-encoding', 'upgrade'}
+_BROKER_LEASE_PREFIX_RE = re.compile(r'^/r/cbl_[0-9a-f]{12}(?=/|$)')
 
 
 def _upstream_proxy(route, url):
@@ -439,7 +441,8 @@ class Proxy:
         url = urlunsplit((upstream.scheme, upstream.netloc, rest if origin_root else upstream.path.rstrip('/') + rest,
                          path.query if origin_root else '&'.join(query for query in (upstream.query, path.query) if query), ''))
         upstream_path = urlsplit(url)
-        record_path = upstream_path.path + ('?' + upstream_path.query if upstream_path.query else '')
+        clean_path = _BROKER_LEASE_PREFIX_RE.sub('', upstream_path.path) or '/'
+        record_path = clean_path + ('?' + upstream_path.query if upstream_path.query else '')
         _, seq, started_at, started = stamped
         values = dict(route=route, instance=self.instance, seq=seq,
                       record_id=route.record_id, after_record_id=route.last_record_id if route.record_id is None else None,
