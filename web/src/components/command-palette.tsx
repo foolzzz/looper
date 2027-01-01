@@ -4,10 +4,15 @@ import {
   Bot,
   CalendarClock,
   ClipboardList,
+  Columns2,
+  Compass,
+  FileCode2,
   FolderInput,
+  GitBranch,
   KeyRound,
   Languages,
   LayoutDashboard,
+  LayoutGrid,
   Layers,
   ListChecks,
   ListTodo,
@@ -21,6 +26,7 @@ import {
   ShieldAlert,
   Sliders,
   Sun,
+  Terminal,
   Zap,
 } from "lucide-react";
 import type { Page } from "@/components/sidebar";
@@ -49,11 +55,41 @@ import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { taskTitle, tasksSelect, workManagerSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
+import {
+  WORKBENCH_FOCUS_PANE_EVENT,
+  WORKBENCH_JUMP_DIFF_EVENT,
+} from "@/components/workbench-four-pane-shell";
+import { loadWorkspaceTabsState } from "@/lib/workspace-tabs-store";
 import { cn } from "@/lib/utils";
+
+export const OPEN_COMMAND_PALETTE_EVENT = "looper:open-command-palette";
+export const WORKBENCH_OPEN_DIFF_FILE_EVENT = "looper:open-diff-file";
+
+export interface WorkbenchPaletteContext {
+  worktreeKey?: string | null;
+  branch?: string | null;
+  changedFiles?: string[];
+}
+
+let activeWorkbenchPaletteContext: WorkbenchPaletteContext = {};
+
+export function setWorkbenchPaletteContext(ctx: WorkbenchPaletteContext): void {
+  activeWorkbenchPaletteContext = {
+    worktreeKey: ctx.worktreeKey ?? null,
+    branch: ctx.branch ?? null,
+    changedFiles: Array.isArray(ctx.changedFiles) ? ctx.changedFiles.slice(0, 100) : [],
+  };
+}
+
+export function clearWorkbenchPaletteContext(): void {
+  activeWorkbenchPaletteContext = {};
+}
 
 type PaletteGroupId =
   | "gates"
   | "actions"
+  | "worktrees"
+  | "files"
   | "agents"
   | "sessions"
   | "pool"
@@ -410,6 +446,8 @@ export function CommandPalette({
     const roster = managers.length > 0 ? managers : [{ id: "manager", name: tx("秘书", "Secretary"), enabled: true }];
     const groupGates = tx("待审批关卡", "Waiting Gates");
     const groupActions = tx("快捷动作", "Quick Actions");
+    const groupWorktrees = tx("Worktree 工作区", "Worktrees");
+    const groupFiles = tx("当前变更文件", "Changed Files");
     const groupAgents = tx("Bots", "Bots");
     const groupSessions = tx("最近会话", "Recent sessions");
     const groupPool = tx("多账号配额池", "Account Pool");
@@ -521,7 +559,115 @@ export function CommandPalette({
         icon: KeyRound,
         run: () => onOpenSettings("providers"),
       },
+      {
+        id: "action:workbench-open-diff",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("打开 Live Diff 审阅面板", "Open Live Diff Pane"),
+        subtitle: tx("切换或聚焦当前 Worktree 的实时代码 Diff 与行内评论", "Focus Live Git Diff & inline comments in the active worktree"),
+        keywords: "live diff git code review inline comments 改动 代码审阅 差异",
+        icon: FileCode2,
+        run: () => {
+          window.dispatchEvent(new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { pane: "diff" } }));
+        },
+      },
+      {
+        id: "action:workbench-open-terminal",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("切换到工作台终端面板", "Switch to Terminal Pane"),
+        subtitle: tx("聚焦当前 Worktree 的保活终端（保留历史缓冲）", "Focus keep-alive terminal in the active worktree"),
+        keywords: "terminal shell pty console 终端 命令行",
+        icon: Terminal,
+        run: () => {
+          window.dispatchEvent(new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { pane: "terminal" } }));
+        },
+      },
+      {
+        id: "action:workbench-open-browser",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("打开内置浏览器面板", "Open Embedded Browser Pane"),
+        subtitle: tx("在工作台内打开嵌入式浏览器并支持元素标注", "Open embedded browser pane with element annotations"),
+        keywords: "embedded browser preview annotation 浏览器 预览 标注",
+        icon: Compass,
+        run: () => {
+          window.dispatchEvent(new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { pane: "browser" } }));
+        },
+      },
+      {
+        id: "action:workbench-toggle-split",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("切换工作台双分屏布局", "Toggle Split-2 Workbench Layout"),
+        subtitle: tx("并排查看对话与 Live Diff / 终端 / 浏览器", "View Chat side-by-side with Diff, Terminal, or Browser"),
+        keywords: "split pane layout dual two columns 分屏 双分屏 布局",
+        icon: Columns2,
+        run: () => {
+          window.dispatchEvent(new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { layout: "split-2" } }));
+        },
+      },
+      {
+        id: "action:workbench-grid-4",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("切换工作台四分屏布局", "Switch to 4-Pane Workbench Grid"),
+        subtitle: tx("同时展示对话、Live Diff、终端与内置浏览器（Keep-Alive）", "Show Chat, Live Diff, Terminal, and Browser simultaneously"),
+        keywords: "grid four pane 4-pane workbench 四分屏 工作台 多分屏",
+        icon: LayoutGrid,
+        run: () => {
+          window.dispatchEvent(new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { layout: "grid-4" } }));
+        },
+      },
     );
+
+    const workspaceTabs = loadWorkspaceTabsState().tabs;
+    for (const wt of workspaceTabs) {
+      out.push({
+        id: `worktree:${wt.id}`,
+        groupId: "worktrees",
+        group: groupWorktrees,
+        title: wt.title,
+        subtitle: [wt.botName, wt.workDir].filter(Boolean).join(" · ") || wt.sub,
+        badge: wt.runtimeState === "working"
+          ? tx("运行中", "Working")
+          : wt.runtimeState === "needs_you"
+            ? tx("待处理", "Needs you")
+            : undefined,
+        badgeTone: wt.runtimeState === "needs_you" ? "warning" : "default",
+        keywords: `worktree workspace branch tab 工作区 分支 ${wt.title} ${wt.sub} ${wt.workDir ?? ""} ${wt.botName ?? ""}`,
+        icon: GitBranch,
+        run: () => onNavigateWork(wt.sub),
+      });
+    }
+
+    const changedFiles = activeWorkbenchPaletteContext.changedFiles ?? [];
+    for (const filePath of changedFiles) {
+      const shortName = filePath.split("/").pop() || filePath;
+      out.push({
+        id: `changed-file:${filePath}`,
+        groupId: "files",
+        group: groupFiles,
+        title: shortName,
+        subtitle: activeWorkbenchPaletteContext.branch
+          ? `${filePath} · ${activeWorkbenchPaletteContext.branch}`
+          : filePath,
+        keywords: `file diff changed 变更文件 文件 ${filePath} ${shortName}`,
+        icon: FileCode2,
+        run: () => {
+          window.dispatchEvent(
+            new CustomEvent(WORKBENCH_JUMP_DIFF_EVENT, {
+              detail: { worktreeKey: activeWorkbenchPaletteContext.worktreeKey ?? undefined, filePath },
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent(WORKBENCH_OPEN_DIFF_FILE_EVENT, {
+              detail: { filePath },
+            }),
+          );
+        },
+      });
+    }
 
     for (const agent of roster) {
       const displayName = formatEmployeeDisplayName({ id: agent.id, name: agent.name }, locale);
@@ -757,10 +903,12 @@ export function CommandPalette({
 
     const q = query.trim().toLowerCase();
     if (!q) {
-      const dynamicCounts: Record<"sessions" | "pool" | "playbooks", number> = {
+      const dynamicCounts: Record<"sessions" | "pool" | "playbooks" | "worktrees" | "files", number> = {
         sessions: 0,
         pool: 0,
         playbooks: 0,
+        worktrees: 0,
+        files: 0,
       };
       const preview: PaletteItem[] = [];
       for (const item of out) {
@@ -768,6 +916,8 @@ export function CommandPalette({
           item.groupId === "sessions"
           || item.groupId === "pool"
           || item.groupId === "playbooks"
+          || item.groupId === "worktrees"
+          || item.groupId === "files"
         ) {
           if (dynamicCounts[item.groupId] >= EMPTY_QUERY_DYNAMIC_GROUP_CAP) continue;
           dynamicCounts[item.groupId] += 1;

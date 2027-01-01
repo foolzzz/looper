@@ -221,4 +221,50 @@ describe("RealtimeHub", () => {
     unsub2();
     fallbackHub.destroy();
   });
+
+  it("persists lastEventId in sessionStorage across soft reload, handles server_draining, and dispatches worktree_diff.updated", async () => {
+    window.sessionStorage.clear();
+    const hub1 = createRealtimeHub({
+      eventSourceFactory: (url, init) => new FakeEventSource(url, init) as unknown as EventSource,
+    });
+    const received: Array<{ topic: string; data: Record<string, unknown> }> = [];
+    const unsub1 = hub1.subscribe(["worktree_diff.updated"], (topic, data) => received.push({ topic, data }));
+
+    const es1 = FakeEventSource.instances[0];
+    es1.emitEvent("connected", { server_epoch: "ep9", seq: 40, event_id: "ep9:40" });
+    es1.emitEvent(
+      "worktree_diff.updated",
+      { type: "worktree_diff.updated", worktree_key: "wt_demo", action: "comments_injected", open_count: 0 },
+      "ep9:41",
+    );
+    expect(received).toHaveLength(1);
+    expect(received[0].data.worktree_key).toBe("wt_demo");
+    expect(window.sessionStorage.getItem("looper.sse.lastEventId.v1")).toBe("ep9:41");
+
+    // Simulate server_draining triggering fast reconnect after retry_ms
+    const drains: Array<{ reason: string; retry_ms: number }> = [];
+    hub1.onDraining((p) => drains.push(p));
+    es1.emitEvent("server_draining", { reason: "restart", retry_ms: 1200 });
+    expect(drains).toEqual([{ reason: "restart", retry_ms: 1200 }]);
+    expect(es1.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.instances[1].url).toBe(`${REALTIME_STREAM_URL}?last_event_id=ep9%3A41`);
+
+    unsub1();
+    // Simulate soft reload: new hub restores persisted cursor without calling destroy() on hub1
+    const hub2 = createRealtimeHub({
+      eventSourceFactory: (url, init) => new FakeEventSource(url, init) as unknown as EventSource,
+    });
+    expect(hub2.getLastEventId()).toBe("ep9:41");
+    const unsub2 = hub2.subscribe(["worktree_diff.updated"], () => {});
+    expect(FakeEventSource.instances[2].url).toBe(`${REALTIME_STREAM_URL}?last_event_id=ep9%3A41`);
+
+    unsub2();
+    hub2.destroy();
+    hub1.destroy();
+    expect(window.sessionStorage.getItem("looper.sse.lastEventId.v1")).toBeNull();
+  });
 });

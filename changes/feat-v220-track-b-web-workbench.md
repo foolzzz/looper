@@ -1,0 +1,8 @@
+### Added
+
+- **v2.20.0 Track B — Web 4-Pane Keep-Alive Workbench, Live Git Diff + Inline Comments, Super `Cmd+K` Palette, Live Worker Tool Timeline/Steer & SSE Resume**:
+  - Added keep-alive 4-pane Worktree workbench shell (`WorkbenchFourPaneShell` + `workbench-pane-store.ts`) composing Chat, Live Diff, Terminal, and Embedded Browser across Single, Split-2, and 4-Pane Grid layouts without unmounting visited panes, paired with per-session throttled `localStorage` draft persistence (`work-draft-store.ts`).
+  - Added native Worktree Live Diff client (`api-worktree-diff.ts`) and interactive viewer (`WorktreeLiveDiffViewer`, integrated into `WorkDiffViewer`) with changed file tree badges (binary/truncated), Unified & Split diff views, click/Shift-click line range inline comments (`open`/`injected`/`resolved`/`dismissed`), sticky `Steer`/`Queue` batch injection bar, `worktree_diff.updated` SSE sync, and fail-closed degradation when `workbench.worktree_diff.enabled` is off.
+  - Upgraded global `Cmd+K` / `Ctrl+K` Command Palette with Worktrees, active Worktree Changed Files, Workbench 4-pane quick actions, and `looper:open-command-palette` Desktop IPC event handling.
+  - Enhanced `LiveWorkerPanel` with an expandable real-time tool-call timeline (standardized `tool_start`/`tool_end` metadata, elapsed ms, error highlights, result preview) and persisted inline `Steer` vs `Queue` mid-turn composer.
+  - Upgraded `RealtimeHub` with `sessionStorage`-persisted `Last-Event-ID` cursor resume, `server_draining` fast reconnect, `worktree_diff.updated` subscription support, and a non-blocking dismissible `RealtimeReconnectBanner`.

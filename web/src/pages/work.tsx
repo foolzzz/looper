@@ -30,6 +30,15 @@ import {
   liveWorkerStateLabel,
 } from "@/components/live-worker-panel";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
+import {
+  setWorkbenchPaletteContext,
+  WORKBENCH_OPEN_DIFF_FILE_EVENT,
+} from "@/components/command-palette";
+import {
+  WORKBENCH_FOCUS_PANE_EVENT,
+  WORKBENCH_JUMP_DIFF_EVENT,
+  WORKBENCH_TOGGLE_DIFF_EVENT,
+} from "@/components/workbench-four-pane-shell";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
@@ -1271,6 +1280,55 @@ function WorkPageContent({
 
   const showAttention = selection.kind === "manager" && !attentionCollapsed;
   const workspaceTabs = useWorkspaceTabsStore();
+
+  useEffect(() => {
+    const onWorkbenchFocusPane = (event: Event) => {
+      const detail = (event as CustomEvent<{ pane?: string; layout?: string }>).detail;
+      if (detail?.layout === "split-2") {
+        setSplitOpen(true);
+      } else if (detail?.layout === "grid-4") {
+        workspaceTabs.setLayout("grid-4");
+      }
+      if (detail?.pane === "chat") {
+        setTaskCenterTab("conversation");
+      } else if (detail?.pane === "diff") {
+        setSplitTab("diff");
+        setTaskCenterTab("diff");
+      } else if (detail?.pane === "terminal") {
+        setTerminalOpen(true);
+      } else if (detail?.pane === "browser") {
+        setSplitOpen(true);
+        setSplitTab("browser");
+      }
+    };
+    const onWorkbenchToggleDiff = () => {
+      if (splitOpen && splitTab === "diff") {
+        setSplitOpen(false);
+      } else {
+        setSplitOpen(true);
+        setSplitTab("diff");
+        setTaskCenterTab("diff");
+      }
+    };
+    const onWorkbenchOpenDiffFile = (event: Event) => {
+      const detail = (event as CustomEvent<{ filePath?: string }>).detail;
+      if (detail?.filePath) {
+        setDiffFocusPath(detail.filePath);
+      }
+      setSplitTab("diff");
+      setTaskCenterTab("diff");
+    };
+    window.addEventListener(WORKBENCH_FOCUS_PANE_EVENT, onWorkbenchFocusPane);
+    window.addEventListener(WORKBENCH_TOGGLE_DIFF_EVENT, onWorkbenchToggleDiff);
+    window.addEventListener(WORKBENCH_JUMP_DIFF_EVENT, onWorkbenchOpenDiffFile);
+    window.addEventListener(WORKBENCH_OPEN_DIFF_FILE_EVENT, onWorkbenchOpenDiffFile);
+    return () => {
+      window.removeEventListener(WORKBENCH_FOCUS_PANE_EVENT, onWorkbenchFocusPane);
+      window.removeEventListener(WORKBENCH_TOGGLE_DIFF_EVENT, onWorkbenchToggleDiff);
+      window.removeEventListener(WORKBENCH_JUMP_DIFF_EVENT, onWorkbenchOpenDiffFile);
+      window.removeEventListener(WORKBENCH_OPEN_DIFF_FILE_EVENT, onWorkbenchOpenDiffFile);
+    };
+  }, [splitOpen, splitTab, workspaceTabs.setLayout]);
   const taskTerminalCwd =
     (selected?.task_workspace?.worktree?.state === "active" ? selected.task_workspace.worktree.path : "")
     || selected?.task_workspace?.workspace_dir
@@ -3226,9 +3284,18 @@ function WorkPageContent({
                       return (
                         <WorkDiffViewer
                           taskId={taskId}
+                          worktreeKey={selectedLiveWorker?.work_dir || taskTerminalCwd || null}
+                          dispatchId={selectedLiveWorker?.dispatch_id ?? null}
                           initialPath={diffFocusPath}
                           dispatchMode={isEmployeeMode || globalMode === "task" ? "task" : "planner"}
                           onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
+                          onWorktreeSummaryChange={(summary) => {
+                            setWorkbenchPaletteContext({
+                              worktreeKey: summary.worktreeKey,
+                              branch: summary.branch,
+                              changedFiles: summary.files,
+                            });
+                          }}
                         />
                       );
                     }

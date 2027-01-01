@@ -52,6 +52,7 @@ import {
   type RoomMessageEvent,
 } from "@/lib/realtime-hub";
 import { errorText } from "@/lib/use-action";
+import { usePersistedDraft } from "@/lib/work-draft-store";
 import { formatWhen } from "@/lib/work";
 import { cn } from "@/lib/utils";
 import { historyHref } from "@/pages/agent-history";
@@ -149,17 +150,37 @@ export function applyLiveWorkerDelta(
   }
 
   if (delta.kind === "tool_start" || delta.kind === "tool_end") {
-    const toolUseId = typeof meta?.tool_use_id === "string" ? meta.tool_use_id : "";
+    const toolCallId = typeof meta?.tool_call_id === "string" && meta.tool_call_id
+      ? meta.tool_call_id
+      : typeof meta?.tool_use_id === "string" && meta.tool_use_id
+        ? meta.tool_use_id
+        : "";
     const running = delta.kind === "tool_start";
-    const fallbackLabel = typeof meta?.label === "string" && meta.label
-      ? meta.label
+    const toolName = typeof meta?.tool_name === "string" && meta.tool_name
+      ? meta.tool_name
       : typeof meta?.name === "string" && meta.name
         ? meta.name
-        : "";
+        : typeof meta?.label === "string" && meta.label
+          ? meta.label
+          : "";
+    const argsSummary = typeof meta?.args_summary === "string" ? meta.args_summary : "";
+    const fallbackLabel = toolName
+      ? (argsSummary ? `${toolName} · ${argsSummary}` : toolName)
+      : "";
     const resolvedText = capStreamingText(text || fallbackLabel);
-    if (toolUseId) {
+    const normalizedMeta: Record<string, unknown> = {
+      ...(meta ?? {}),
+      ...(toolCallId ? { tool_call_id: toolCallId, tool_use_id: toolCallId } : {}),
+      ...(toolName ? { tool_name: toolName } : {}),
+      ...(argsSummary ? { args_summary: argsSummary } : {}),
+      ...(delta.kind === "tool_start" ? { started_at: typeof meta?.started_at === "string" ? meta.started_at : ts } : {}),
+      running,
+    };
+    if (toolCallId) {
       const idx = events.findIndex(
-        (ev) => ev.kind === "tool" && ev.metadata?.tool_use_id === toolUseId,
+        (ev) =>
+          ev.kind === "tool"
+          && (ev.metadata?.tool_call_id === toolCallId || ev.metadata?.tool_use_id === toolCallId),
       );
       if (idx >= 0) {
         const existing = events[idx];
@@ -170,8 +191,8 @@ export function applyLiveWorkerDelta(
           created_at: ts,
           metadata: {
             ...(existing.metadata ?? {}),
-            ...(meta ?? {}),
-            tool_use_id: toolUseId,
+            ...normalizedMeta,
+            started_at: existing.metadata?.started_at ?? normalizedMeta.started_at,
             running: existing.metadata?.running === false && running ? false : running,
           },
         };
@@ -185,7 +206,7 @@ export function applyLiveWorkerDelta(
         kind: "tool",
         text: resolvedText,
         created_at: ts,
-        metadata: { ...(meta ?? {}), running },
+        metadata: normalizedMeta,
       },
     ]);
   }
@@ -338,12 +359,221 @@ export function formatCacheHitPercent(ratio: number): number {
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
+function formatToolElapsedMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+export interface ToolTimelineEntry {
+  id: string;
+  toolName: string;
+  argsSummary: string;
+  running: boolean;
+  isError: boolean;
+  elapsedMs: number | null;
+  startedAt: string | null;
+  resultPreview: string;
+  turnIndex: number;
+}
+
+export function extractToolTimelineEntries(events: LiveWorkerEvent[]): ToolTimelineEntry[] {
+  const entries: ToolTimelineEntry[] = [];
+  let turnIndex = 0;
+  for (const ev of events) {
+    if (ev.kind === "turn_start") {
+      turnIndex += 1;
+      continue;
+    }
+    if (ev.kind !== "tool") continue;
+    const meta = ev.metadata ?? {};
+    const toolName = typeof meta.tool_name === "string" && meta.tool_name
+      ? meta.tool_name
+      : typeof meta.name === "string" && meta.name
+        ? meta.name
+        : typeof meta.label === "string" && meta.label
+          ? meta.label
+          : ev.text.split(/\s+/)[0] || "tool";
+    const argsSummary = typeof meta.args_summary === "string" && meta.args_summary
+      ? meta.args_summary
+      : ev.text && ev.text !== toolName
+        ? ev.text
+        : "";
+    const running = meta.running === true;
+    const isError = meta.is_error === true;
+    const elapsedMs = typeof meta.elapsed_ms === "number" && Number.isFinite(meta.elapsed_ms)
+      ? meta.elapsed_ms
+      : null;
+    const startedAt = typeof meta.started_at === "string" ? meta.started_at : ev.created_at;
+    const resultPreview = typeof meta.result_preview === "string" ? meta.result_preview : "";
+    const id = typeof meta.tool_call_id === "string" && meta.tool_call_id
+      ? meta.tool_call_id
+      : typeof meta.tool_use_id === "string" && meta.tool_use_id
+        ? meta.tool_use_id
+        : `tool-${ev.seq}`;
+    entries.push({
+      id,
+      toolName,
+      argsSummary,
+      running,
+      isError,
+      elapsedMs,
+      startedAt,
+      resultPreview,
+      turnIndex,
+    });
+  }
+  return entries;
+}
+
+function LiveWorkerToolTimeline({
+  events,
+  locale,
+}: {
+  events: LiveWorkerEvent[];
+  locale: Locale;
+}) {
+  const tx = (zh: string, en: string) => (locale === "en" ? en : zh);
+  const entries = extractToolTimelineEntries(events);
+  const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
+  const [showPastTurns, setShowPastTurns] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasRunning = entries.some((e) => e.running);
+  useEffect(() => {
+    if (!hasRunning) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [hasRunning]);
+
+  if (entries.length === 0) return null;
+
+  const latestTurn = entries[entries.length - 1].turnIndex;
+  const currentTurnEntries = entries.filter((e) => e.turnIndex === latestTurn);
+  const pastTurnEntries = entries.filter((e) => e.turnIndex < latestTurn);
+  const displayed = showPastTurns ? entries : currentTurnEntries;
+
+  const toggleExpand = (id: string) => {
+    setExpandedToolIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  return (
+    <div
+      data-live-worker-tool-timeline=""
+      className="space-y-1.5 rounded-lg border border-border/70 bg-card/60 p-2.5"
+    >
+      <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5">
+          <Wrench className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+          <span>{tx("实时工具时间线", "Live tool timeline")}</span>
+          <span className="rounded bg-muted/80 px-1.5 py-0 font-mono text-[10px] tabular-nums">
+            {entries.length}
+          </span>
+        </span>
+        {pastTurnEntries.length > 0 && (
+          <button
+            type="button"
+            data-tool-timeline-toggle-past=""
+            onClick={() => setShowPastTurns((prev) => !prev)}
+            className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            {showPastTurns
+              ? tx("折叠过往轮次", "Collapse past turns")
+              : tx(`展开过往 ${pastTurnEntries.length} 条`, `Show ${pastTurnEntries.length} earlier`)}
+          </button>
+        )}
+      </div>
+
+      <ol className="space-y-1">
+        {displayed.map((item) => {
+          const liveElapsed = item.elapsedMs !== null
+            ? item.elapsedMs
+            : item.running && item.startedAt
+              ? Math.max(0, nowMs - Date.parse(item.startedAt))
+              : null;
+          const isExpanded = Boolean(expandedToolIds[item.id]);
+          const hasPreview = Boolean(item.resultPreview);
+          return (
+            <li
+              key={item.id}
+              data-tool-timeline-item={item.id}
+              data-tool-timeline-error={item.isError ? "true" : undefined}
+              className={cn(
+                "rounded-md border px-2 py-1 text-[11px]",
+                item.isError
+                  ? "border-destructive/40 bg-destructive/8"
+                  : item.running
+                    ? "border-primary/35 bg-primary/5"
+                    : "border-border/60 bg-background/70",
+              )}
+            >
+              <div className="flex items-center gap-2">
+                {item.running ? (
+                  <Loader2 className="h-3 w-3 shrink-0 text-primary motion-safe:animate-spin" aria-hidden="true" />
+                ) : item.isError ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+                ) : (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-success" aria-hidden="true" />
+                )}
+                <span className="shrink-0 font-mono font-semibold text-foreground">
+                  {item.toolName}
+                </span>
+                {item.argsSummary && (
+                  <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground" title={item.argsSummary}>
+                    {item.argsSummary}
+                  </span>
+                )}
+                {liveElapsed !== null && (
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+                    {formatToolElapsedMs(liveElapsed)}
+                  </span>
+                )}
+                {hasPreview && (
+                  <button
+                    type="button"
+                    data-tool-timeline-expand={item.id}
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleExpand(item.id)}
+                    className="shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    {isExpanded ? tx("收起", "Hide") : tx("结果", "Result")}
+                  </button>
+                )}
+              </div>
+              {isExpanded && hasPreview && (
+                <pre
+                  data-tool-timeline-preview={item.id}
+                  className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap rounded border border-border/60 bg-muted/35 p-2 font-mono text-[10px] text-foreground/90"
+                >
+                  {item.resultPreview}
+                </pre>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 function interruptStatusFeedback(
   status: LiveWorkerInterruptStatus,
   seatKey: string,
   locale: Locale,
+  deliveryMode?: string,
+  fallbackReason?: string | null,
 ): string {
   const en = locale === "en";
+  if (deliveryMode === "queued" && fallbackReason) {
+    return en
+      ? `Queued for ${seatKey} after current turn (${fallbackReason}).`
+      : `已排队等待 ${seatKey} 本轮结束后执行（${fallbackReason}）。`;
+  }
+  if (deliveryMode === "steer") {
+    return en
+      ? `Steered ${seatKey} mid-turn.`
+      : `已向 ${seatKey} 注入实时追改指令。`;
+  }
   switch (status) {
     case "interrupted":
       return en
@@ -661,8 +891,9 @@ export function LiveWorkerPanel({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [systemPromptOpen, setSystemPromptOpen] = useState(false);
   const [systemPromptCopied, setSystemPromptCopied] = useState(false);
-  const [draft, setDraft] = useState("");
-  const [sendingMode, setSendingMode] = useState<"steer" | "interrupt" | null>(null);
+  const [draft, setDraft, clearDraft] = usePersistedDraft(`worker:${worker.dispatch_id}`);
+  const [deliveryPreference, setDeliveryPreference] = useState<"steer" | "queue">("steer");
+  const [sendingMode, setSendingMode] = useState<"steer" | "queue" | "interrupt" | null>(null);
   const [releasing, setReleasing] = useState(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -939,7 +1170,7 @@ export function LiveWorkerPanel({
     }
   };
 
-  const handleSend = async (mode: "steer" | "interrupt") => {
+  const handleSend = async (mode: "steer" | "queue" | "interrupt") => {
     const body = draft.trim();
     if (!body || sendingMode !== null || releasing) return;
     if (mode === "interrupt" && !isWorking) return;
@@ -956,8 +1187,16 @@ export function LiveWorkerPanel({
         interrupt: mode === "interrupt",
       });
       if (!mountedRef.current) return;
-      setDraft("");
-      setStatusNotice(interruptStatusFeedback(res.interrupt_status, detail.seat_key, locale));
+      clearDraft();
+      setStatusNotice(
+        interruptStatusFeedback(
+          res.interrupt_status,
+          detail.seat_key,
+          locale,
+          res.delivery_mode,
+          res.fallback_reason,
+        ),
+      );
       onWorkersChanged?.();
       void fetchSnapshot(undefined, true);
     } catch (err) {
@@ -1470,6 +1709,9 @@ export function LiveWorkerPanel({
           </div>
         )}
 
+        {/* Compact real-time tool-call timeline */}
+        <LiveWorkerToolTimeline events={events} locale={locale} />
+
         {/* Live events */}
         <div data-live-worker-events="" className="space-y-2">
           <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
@@ -1608,7 +1850,7 @@ export function LiveWorkerPanel({
             onKeyDown={(event) => {
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && canSend) {
                 event.preventDefault();
-                void handleSend("steer");
+                void handleSend(deliveryPreference);
               }
             }}
             className={cn(
@@ -1617,17 +1859,54 @@ export function LiveWorkerPanel({
             )}
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-muted-foreground">
-              {isWorking
-                ? tx(
-                    "席位正在运行：可无打断追改，或立即打断当前轮次并转向。",
-                    "Seat is working: steer mid-turn or interrupt and redirect immediately.",
-                  )
-                : tx(
-                    "发送指令将直接投递至当前席位并续接上下文。",
-                    "Sending delivers directly to this seat and resumes its context.",
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label={tx("指令投递方式", "Instruction delivery mode")}
+                className="inline-flex rounded-md border border-border bg-background p-0.5"
+              >
+                <button
+                  type="button"
+                  data-live-worker-delivery-toggle="steer"
+                  aria-pressed={deliveryPreference === "steer"}
+                  onClick={() => setDeliveryPreference("steer")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors",
+                    deliveryPreference === "steer"
+                      ? "bg-primary/15 font-medium text-primary"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
-            </span>
+                >
+                  <Zap className="h-3 w-3" aria-hidden="true" />
+                  <span>{tx("实时纠偏", "Steer")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-live-worker-delivery-toggle="queue"
+                  aria-pressed={deliveryPreference === "queue"}
+                  onClick={() => setDeliveryPreference("queue")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] transition-colors",
+                    deliveryPreference === "queue"
+                      ? "bg-primary/15 font-medium text-primary"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span>{tx("排队", "Queue")}</span>
+                </button>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                {isWorking
+                  ? tx(
+                      "席位正在运行：可实时纠偏、排队或打断转向。",
+                      "Seat is working: steer mid-turn, queue, or interrupt.",
+                    )
+                  : tx(
+                      "发送指令将直接投递至当前席位并续接上下文。",
+                      "Sending delivers directly to this seat and resumes its context.",
+                    )}
+              </span>
+            </div>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <Button
                 type="button"
@@ -1655,15 +1934,19 @@ export function LiveWorkerPanel({
                 size="sm"
                 data-live-worker-steer=""
                 disabled={!canSend}
-                onClick={() => void handleSend("steer")}
+                onClick={() => void handleSend(deliveryPreference)}
                 className="h-8 gap-1.5 px-3 text-xs pointer-coarse:h-11"
               >
-                {sendingMode === "steer" ? (
+                {sendingMode === "steer" || sendingMode === "queue" ? (
                   <Loader2 className="h-3.5 w-3.5 motion-safe:animate-spin" aria-hidden="true" />
                 ) : (
                   <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{tx("发送 / 追改", "Send / Steer")}</span>
+                <span>
+                  {deliveryPreference === "queue"
+                    ? tx("排队发送", "Queue")
+                    : tx("发送 / 追改", "Send / Steer")}
+                </span>
               </Button>
             </div>
           </div>

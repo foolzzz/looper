@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Columns2, FileCode2, Files, MessageSquarePlus, RefreshCw, Rows2, Search, Send, Trash2, X, Zap } from "lucide-react";
+import { WorktreeLiveDiffViewer, type WorktreeLiveDiffSummary } from "@/components/worktree-live-diff-viewer";
 import { Button } from "@/components/ui/button";
 import { sendChat } from "@/lib/api";
 import { useWorkLocale } from "@/lib/i18n";
@@ -374,7 +375,58 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   renamed: { label: "R", cls: "text-primary" },
 };
 
+export { WorktreeLiveDiffViewer, type WorktreeLiveDiffSummary };
+
 export function WorkDiffViewer({
+  taskId,
+  worktreeKey,
+  sessionKey,
+  dispatchId,
+  initialPath,
+  dispatchMode = "planner",
+  onSentToAgent,
+  onWorktreeSummaryChange,
+}: {
+  taskId: string;
+  worktreeKey?: string | null;
+  sessionKey?: string | null;
+  dispatchId?: string | null;
+  initialPath?: string | null;
+  dispatchMode?: "task" | "planner";
+  onSentToAgent?: () => void;
+  onWorktreeSummaryChange?: (summary: WorktreeLiveDiffSummary) => void;
+}) {
+  const [worktreeDisabled, setWorktreeDisabled] = useState(false);
+
+  useEffect(() => {
+    setWorktreeDisabled(false);
+  }, [worktreeKey]);
+
+  if (worktreeKey && !worktreeDisabled) {
+    return (
+      <WorktreeLiveDiffViewer
+        worktreeKey={worktreeKey}
+        taskId={taskId}
+        sessionKey={sessionKey}
+        dispatchId={dispatchId}
+        initialPath={initialPath}
+        onSummaryChange={onWorktreeSummaryChange}
+        onFeatureDisabled={taskId ? () => setWorktreeDisabled(true) : undefined}
+      />
+    );
+  }
+
+  return (
+    <TaskDiffViewerInner
+      taskId={taskId}
+      initialPath={initialPath}
+      dispatchMode={dispatchMode}
+      onSentToAgent={onSentToAgent}
+    />
+  );
+}
+
+function TaskDiffViewerInner({
   taskId,
   initialPath,
   dispatchMode = "planner",
