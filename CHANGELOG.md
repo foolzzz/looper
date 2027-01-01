@@ -18,6 +18,39 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.20.0] - 2027-01-01
+
+### Added
+
+- **Worktree Live Diff, inline code review comments & atomic worker injection (v2.20.0 Track A, migration `2960`)**: added read-only `/api/v1/worktree_diff/*` APIs (`files`, `file_patch`, `comment_create`, `comment_list`, `comment_update`, `comments_inject`) and `loopercli worktree-diff` gated by default-off `workbench.worktree_diff.enabled`, with strict path-traversal and symlink-escape rejection, binary/512 KiB truncation guards, `FOR UPDATE SKIP LOCKED` atomic batch injection, and `[UNTRUSTED REPO CONTENT]` prompt fencing.
+- **SSE `Last-Event-ID` TTL replay & operator chat reply resume**: extended `Broadcaster` with 5-minute TTL window enforcement, typed `resync_required` reasons (`stale_cursor`, `epoch_mismatch`, `ttl_expired`, `resume_disabled`), graceful `server_draining` announcements on shutdown, and per-correlation replay cursors on `operator_chat.reply_events`.
+- **Standardized Live Worker tool micro-timeline & steer receipts**: enriched `live_worker.delta` `tool_start`/`tool_end` and `live_workers.read` events with `tool_call_id`, `tool_name`, redacted `args_summary`, `elapsed_ms`, `is_error`, and `result_preview`, and added explicit `fallback_reason` to `live_workers.send` responses.
+
+- **v2.20.0 Track B — Web 4-Pane Keep-Alive Workbench, Live Git Diff + Inline Comments, Super `Cmd+K` Palette, Live Worker Tool Timeline/Steer & SSE Resume**:
+  - Added keep-alive 4-pane Worktree workbench shell (`WorkbenchFourPaneShell` + `workbench-pane-store.ts`) composing Chat, Live Diff, Terminal, and Embedded Browser across Single, Split-2, and 4-Pane Grid layouts without unmounting visited panes, paired with per-session throttled `localStorage` draft persistence (`work-draft-store.ts`).
+  - Added native Worktree Live Diff client (`api-worktree-diff.ts`) and interactive viewer (`WorktreeLiveDiffViewer`, integrated into `WorkDiffViewer`) with changed file tree badges (binary/truncated), Unified & Split diff views, click/Shift-click line range inline comments (`open`/`injected`/`resolved`/`dismissed`), sticky `Steer`/`Queue` batch injection bar, `worktree_diff.updated` SSE sync, and fail-closed degradation when `workbench.worktree_diff.enabled` is off.
+  - Upgraded global `Cmd+K` / `Ctrl+K` Command Palette with Worktrees, active Worktree Changed Files, Workbench 4-pane quick actions, and `looper:open-command-palette` Desktop IPC event handling.
+  - Enhanced `LiveWorkerPanel` with an expandable real-time tool-call timeline (standardized `tool_start`/`tool_end` metadata, elapsed ms, error highlights, result preview) and persisted inline `Steer` vs `Queue` mid-turn composer.
+  - Upgraded `RealtimeHub` with `sessionStorage`-persisted `Last-Event-ID` cursor resume, `server_draining` fast reconnect, `worktree_diff.updated` subscription support, and a non-blocking dismissible `RealtimeReconnectBanner`.
+
+- **macOS Desktop Workbench Shortcuts, SSE Resume & Fleet Quick-Steer/Diff Deep-Links**:
+  Added native Workbench menu accelerators (`Cmd+K` Command Palette, `Cmd+1..4`
+  4-pane switching for Chat / Live Diff / Terminal / Embedded Browser, and
+  `Cmd+Shift+D` Toggle Live Diff) bridging Electron IPC and renderer custom
+  events (`looper:open-command-palette`, `looper:switch-pane`, `looper:jump-to-diff`);
+  hardened Desktop `MainSseClient` with `Last-Event-ID` header/query replay,
+  macOS sleep/wake resume reconnect (`powerMonitor` `resume`), `server_draining`
+  clamped retry, `resync_required` snapshot refresh hooks, and `worktree_diff.updated`
+  routing; and added typed workbench IPC helpers (`ipc-workbench.ts`) with
+  fail-closed handling for disabled `worktree_diff` plus Fleet Popover
+  changed-file badges, Jump-to-Diff deep-links, and inline Mid-Turn Quick Steer.
+
+- **Zero-LLM Eval CI Gate & Security/Perf Regression Suite (v2.20.0 Track D)**: added 4 SHA256-signed deterministic flywheel regression cases (`worktree-diff-path-traversal-reject`, `worktree-diff-atomic-batch-inject`, `sse-last-event-id-replay-and-resync`, `live-worker-mid-turn-steer-streaming`, bringing the CI gate total to 17) with executable backend contract verifiers and a dedicated security/performance regression suite covering path-traversal/symlink matrices, hostile `.git/config` neutralization, binary/512 KiB/8000-line truncation bounds, untrusted repo fence escape resistance, 10-way concurrent comment injection, and SSE ring memory/replay latency bounds.
+
+### Fixed
+
+- **Credential Broker and `llmrec` recording proxy chaining**: chain `child -> llmrec -> Host Credential Broker -> upstream` when both Credential Broker and `llmrec` request recording are enabled, add `llmrec` recording support for DSH ACP and live worker sessions, and preserve zero plaintext secrets in child environments and recorded `llmrec` headers.
+
 ## [2.19.0] - 2026-12-29
 
 ### Added
