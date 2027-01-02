@@ -200,8 +200,26 @@ def test_needs_you_validation_and_answer_wakeup(monkeypatch: pytest.MonkeyPatch)
         woken_calls: list[dict[str, Any]] = []
 
         class _FakeLiveWorkers:
-            async def send_to_worker(self, *, dispatch_id: str, message: str, sender: str = "") -> None:
-                woken_calls.append({"dispatch_id": dispatch_id, "message": message, "sender": sender})
+            async def send_to_worker(
+                self,
+                *,
+                task_id: str,
+                to: str,
+                body: str,
+                kind: str = "instruct",
+                delivery: str = "steer",
+            ) -> dict[str, Any]:
+                woken_calls.append({"task_id": task_id, "to": to, "body": body, "kind": kind, "delivery": delivery})
+                return {"delivered": True}
+
+        from looper.db import live_workers as db_live_workers
+
+        async def _fake_get_dispatch(dispatch_id: str, *, pool=None):
+            if dispatch_id == "disp_live_001":
+                return {"id": "disp_live_001", "task_id": "task_live_001", "state": "idle"}
+            return None
+
+        monkeypatch.setattr(db_live_workers, "get_dispatch", _fake_get_dispatch)
 
         broadcaster = Broadcaster()
         q = broadcaster.subscribe_events("*")
@@ -263,8 +281,9 @@ def test_needs_you_validation_and_answer_wakeup(monkeypatch: pytest.MonkeyPatch)
         assert ans_res["event"]["event_type"] == "answered"
         assert ans_res["woke"] is True
         assert len(woken_calls) == 1
-        assert woken_calls[0]["dispatch_id"] == "disp_live_001"
-        assert "proceed" in woken_calls[0]["message"]
+        assert woken_calls[0]["task_id"] == "task_live_001"
+        assert woken_calls[0]["to"] == "disp_live_001"
+        assert "proceed" in woken_calls[0]["body"]
 
     run_db(test, monkeypatch)
 

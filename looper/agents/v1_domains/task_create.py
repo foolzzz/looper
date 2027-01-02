@@ -300,15 +300,24 @@ async def run(server, operation, arguments, principal, headers):
                 "task_manager_profile": view}
     chosen = await answered(projects._profile_overrides(arguments.get("profile_overrides")))
     target_manager_id = await _resolve_v1_manager_id(arguments)
+    effective_arguments = dict(arguments)
+    effective_config = dict(arguments.get("config") or {})
+    requested_host = effective_config.get("execution_host") or effective_config.get("execution_host_id")
+    if isinstance(requested_host, str) and requested_host.strip():
+        from .. import remote_exec
+
+        resolved_target = await remote_exec.resolve_execution_host(on_host=requested_host.strip())
+        effective_config["execution_host"] = resolved_target.name
+        effective_arguments["config"] = effective_config
     result = await answered(projects.create_task_core(
-        arguments, profiles=chosen, task_fields={
+        effective_arguments, profiles=chosen, task_fields={
             "manager_id": target_manager_id,
             "client_id": principal.client_id,
             "initiator": "operator" if principal.kind == "operator" else "client",
         }))
     stored = await tasks.get_task(result["task_id"])
     profiles = await agent_setting_layers.profile_overrides(result["task_id"])
-    expected = {"requirement": arguments["requirement"].strip(), "config": arguments.get("config", {}),
+    expected = {"requirement": arguments["requirement"].strip(), "config": effective_config,
                 "goal_id": arguments.get("goal_id", ""), "project_id": result["project_id"],
                 "workspace_dir": result["work_dir"], "workspace_mode": result["workspace"]["requested_mode"],
                 "workspace_base": arguments.get("base", "").strip(), "manager_id": target_manager_id,
