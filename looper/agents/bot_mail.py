@@ -707,6 +707,7 @@ async def reply_mail(
             "increment_hop": True,
         }
 
+    initial_decision = _decide_reply(thread)
     try:
         updated_thread, reply_msg, _outbox, deduplicated = await db_bot_mail.append_reply_message(
             thread_id=thread["thread_id"],
@@ -715,8 +716,14 @@ async def reply_mail(
             to_bot_id=to_bot_id,
             body=clean_body,
             caller_tier=tier.value,
+            hop_no=int(initial_decision["hop_no"]),
+            new_thread_status=str(initial_decision["new_thread_status"]),
+            circuit_break_reason=initial_decision.get("circuit_break_reason"),
             target_host_id=thread.get("target_host_id"),
             idempotency_key=clean_idem,
+            wakes_target=bool(initial_decision["wakes_target"]),
+            wake_suppressed_reason=initial_decision.get("wake_suppressed_reason"),
+            increment_hop=bool(initial_decision["increment_hop"]),
             decision_fn=_decide_reply,
             pool=pool,
         )
