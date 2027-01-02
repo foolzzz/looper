@@ -29,7 +29,7 @@ async def _lock_session_write_order(conn: Any, session_id: str) -> None:
     Serializing inserts per session ensures BIGSERIAL id order matches commit visibility order,
     preventing incremental ``after`` cursor reads from skipping a lower-id row committed late.
     """
-    if not hasattr(conn, "is_in_transaction"):
+    if not isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):
         return
     await conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext('chat_messages_order'), hashtext($1))",
