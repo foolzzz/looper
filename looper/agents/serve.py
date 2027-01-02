@@ -1685,11 +1685,6 @@ async def _run_agent_system_watched(
         await stop_component(bot_collab_outbox_reconciler)
         await stop_component(automation_engine)
         await stop_component(gate_courier)
-        try:
-            from . import credential_broker as _credential_broker
-            await _credential_broker.stop_global_broker()
-        except Exception:
-            logger.warning("credential broker shutdown failed", exc_info=True)
         task_containers.install(None)
         await stop_component(container_steward)
         await stop_component(scheduler)
@@ -1702,6 +1697,11 @@ async def _run_agent_system_watched(
         await default_warm_pool().close_all()
         for runner_supervisor in runner_supervisors:
             await runner_supervisor.stop()
+        try:
+            from . import credential_broker as _credential_broker
+            await _credential_broker.stop_global_broker()
+        except Exception:
+            logger.warning("credential broker shutdown failed", exc_info=True)
         await admission.stop()
         await stop_component(failure_service, "close")
         admission.configure_recovery_recheck(None)

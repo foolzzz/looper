@@ -148,11 +148,12 @@ async def emit_work_item_sse(
     """Publish ``work_item.updated`` (and ``work_item.needs_you`` when applicable)."""
     if broadcaster is None or not hasattr(broadcaster, "publish_topic"):
         return
+    needs_you_count: int | None
     try:
         needs_you_count = await db_work_items.count_needs_you(pool=pool)
     except Exception:
         logger.debug("work_items: failed to count needs_you for SSE", exc_info=True)
-        needs_you_count = 0
+        needs_you_count = None
 
     try:
         broadcaster.publish_topic(
@@ -166,14 +167,19 @@ async def emit_work_item_sse(
                 "needs_you_count": needs_you_count,
             },
         )
-        from .v1_domains.dashboard import classify_board_column, publish_task_board_updated
+        from .v1_domains.dashboard import (
+            publish_task_board_updated,
+            resolve_work_item_board_projection,
+        )
 
+        projection = await resolve_work_item_board_projection(item, pool=pool)
         publish_task_board_updated(
             broadcaster,
-            task_id=None,
-            next_column=classify_board_column(work_item_status=str(item.get("status") or "")),
+            task_id=projection["task_id"],
+            work_item_id=projection["work_item_id"],
+            next_column=projection["next_column"],
             needs_you_count=needs_you_count,
-            active_worker_count=0,
+            active_worker_count=projection["active_worker_count"],
         )
         if item["status"] == "needs_you":
             broadcaster.publish_topic(
