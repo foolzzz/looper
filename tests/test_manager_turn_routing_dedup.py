@@ -377,6 +377,9 @@ def test_manager_routing_keeps_worker_alive_after_settlement_failure(
         done_b = asyncio.Event()
 
         class _FakeBus:
+            async def settle_handled(self, envelope: MessageEnvelope) -> None:
+                await self.settle_handled_many([envelope])
+
             async def settle_handled_many(self, envelopes: list[MessageEnvelope]) -> None:
                 nonlocal fail_remaining
                 if fail_remaining > 0:

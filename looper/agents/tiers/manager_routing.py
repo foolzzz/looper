@@ -599,7 +599,9 @@ class SessionRouter:
         attempts = max(1, _SETTLE_RETRY_ATTEMPTS)
         for attempt in range(attempts):
             try:
-                if callable(settle_many):
+                if len(batch) == 1:
+                    await bus.settle_handled(batch[0])
+                elif callable(settle_many):
                     await settle_many(batch)
                 else:
                     for env in batch:
