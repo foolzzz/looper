@@ -745,6 +745,8 @@ async def _finish_online(conn: asyncpg.Connection) -> None:
         # whose snapshot a concurrent index build could itself be waiting for.
         await asyncio.sleep(min(0.1, remaining))
     lock_wait_s = time.monotonic() - lock_wait_started
+    if lock_wait_s >= 0.05:
+        logger.info("online schema lock acquired after %.3fs", lock_wait_s)
     try:
         # The previous owner may have finished while we waited.
         done = {row["name"] for row in await conn.fetch("SELECT name FROM schema_migrations")}
@@ -767,8 +769,8 @@ async def _finish_online(conn: asyncpg.Connection) -> None:
                 logger.info("online schema index built: %s step=%s in %.3fs",
                             name, step.marker, time.monotonic() - idx_started)
             await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING", step.marker)
-            logger.info("online schema step applied: %s order=%d in %.3fs (lock_wait=%.3fs)",
-                        step.marker, _ONLINE_ORDERS[step.migration], time.monotonic() - started, lock_wait_s)
+            logger.info("online schema step applied: %s order=%d in %.3fs",
+                        step.marker, _ONLINE_ORDERS[step.migration], time.monotonic() - started)
     finally:
         await conn.execute("SELECT pg_advisory_unlock($1)", _ONLINE_LOCK)
 

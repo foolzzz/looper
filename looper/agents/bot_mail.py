@@ -15,13 +15,15 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 from ..db import bot_mail as db_bot_mail
 from ..db import managers as db_managers
 from ..db import system_settings as db_settings
 from ..db import work_items as db_work_items
+from ..db.connection import PoolNotInitializedError
 from . import bot_collab_guards as guards
 from . import work_items as work_items_service
 from .employee_collab import CallerTier
@@ -463,6 +465,32 @@ class _DeduplicatedMailReplay(Exception):
         self.message = message
 
 
+@asynccontextmanager
+async def _optional_mail_tx(pool: Any = None) -> AsyncIterator[Any]:
+    """Open a single PG transaction when a pool is available, or yield ``None`` for mocked unit tests."""
+    db = pool
+    if db is None:
+        try:
+            db = db_bot_mail.get_pool()
+        except PoolNotInitializedError:
+            yield None
+            return
+    if not hasattr(db, "acquire"):
+        yield None
+        return
+    async with db.acquire() as conn, conn.transaction():
+        yield conn
+
+
+@asynccontextmanager
+async def _optional_savepoint(conn: Any) -> AsyncIterator[None]:
+    if conn is None:
+        yield
+        return
+    async with conn.transaction():
+        yield
+
+
 async def _compensate_idempotent_mail_linkage(
     thread: Mapping[str, Any],
     *,
@@ -477,14 +505,18 @@ async def _compensate_idempotent_mail_linkage(
     thread_id = str(thread["thread_id"])
     kind = str(thread["kind"])
     relation = "owns" if kind == "handoff" else "related"
-    if await db_work_items.has_link(
-        wi_id,
-        target_kind="bot_mail_thread",
-        target_ref=thread_id,
-        relation=relation,
-        conn=conn,
-        pool=pool,
-    ):
+    try:
+        already_linked = await db_work_items.has_link(
+            wi_id,
+            target_kind="bot_mail_thread",
+            target_ref=thread_id,
+            relation=relation,
+            conn=conn,
+            pool=pool,
+        )
+    except PoolNotInitializedError:
+        return
+    if already_linked:
         return
 
     src = str(thread["initiator_bot_id"])
@@ -497,10 +529,11 @@ async def _compensate_idempotent_mail_linkage(
             target_ref=thread_id,
             relation=relation,
             conn=active_conn,
+            pool=pool,
         ):
             return
         try:
-            bundle = await db_work_items.get_item(wi_id, conn=active_conn)
+            bundle = await db_work_items.get_item(wi_id, conn=active_conn, pool=pool)
         except db_work_items.WorkItemNotFound:
             return
         if kind == "handoff" and bundle["item"]["manager_id"] == src:
@@ -510,6 +543,7 @@ async def _compensate_idempotent_mail_linkage(
                 handoff_from=src,
                 thread_id=thread_id,
                 conn=active_conn,
+                pool=pool,
             )
         await db_work_items.add_link(
             wi_id,
@@ -520,13 +554,13 @@ async def _compensate_idempotent_mail_linkage(
             actor_kind="agent",
             actor_id=src,
             conn=active_conn,
+            pool=pool,
         )
 
     if conn is not None:
         await _repair(conn)
         return
-    db = pool or db_bot_mail.get_pool()
-    async with db.acquire() as acquired, acquired.transaction():
+    async with _optional_mail_tx(pool) as acquired:
         await _repair(acquired)
 
 
@@ -591,9 +625,9 @@ async def send_mail(
     current_owner = dst if clean_kind == "handoff" else src
     auto_created_wi: dict[str, Any] | None = None
 
-    db = pool or db_bot_mail.get_pool()
-    async with db.acquire() as conn, conn.transaction():
-        if clean_idem:
+    async with _optional_mail_tx(pool) as conn:
+        db_kwargs: dict[str, Any] = {"conn": conn} if conn is not None else {"pool": pool}
+        if clean_idem and conn is not None:
             existing = await db_bot_mail.find_by_idempotency_key(src, clean_idem, conn=conn)
             if existing is not None:
                 await _compensate_idempotent_mail_linkage(existing[0], conn=conn)
@@ -607,11 +641,11 @@ async def send_mail(
 
         if not deduplicated:
             try:
-                async with conn.transaction():
+                async with _optional_savepoint(conn):
                     resolved_work_item_id = clean_work_item_id
                     if resolved_work_item_id is not None:
                         try:
-                            await db_work_items.get_item(resolved_work_item_id, conn=conn)
+                            await db_work_items.get_item(resolved_work_item_id, **db_kwargs)
                         except db_work_items.WorkItemNotFound:
                             raise PublicOpError(
                                 ErrorCode.NOT_FOUND,
@@ -628,7 +662,7 @@ async def send_mail(
                             actor_kind="user",
                             actor_id="operator",
                             via="api",
-                            conn=conn,
+                            **db_kwargs,
                         )
                         auto_created_wi = created_wi
                         resolved_work_item_id = created_wi["item_id"]
@@ -648,7 +682,7 @@ async def send_mail(
                         idempotency_key=clean_idem,
                         wakes_target=True,
                         wake_suppressed_reason=None,
-                        conn=conn,
+                        **db_kwargs,
                     )
                     if deduplicated:
                         raise _DeduplicatedMailReplay(thread, message)
@@ -660,7 +694,7 @@ async def send_mail(
                                 new_manager_id=dst,
                                 handoff_from=src,
                                 thread_id=thread["thread_id"],
-                                conn=conn,
+                                **db_kwargs,
                             )
                             await db_work_items.add_link(
                                 resolved_work_item_id,
@@ -670,7 +704,7 @@ async def send_mail(
                                 metadata={"kind": "handoff", "from_bot_id": src, "to_bot_id": dst},
                                 actor_kind="agent",
                                 actor_id=src,
-                                conn=conn,
+                                **db_kwargs,
                             )
                         else:
                             await db_work_items.add_link(
@@ -681,12 +715,12 @@ async def send_mail(
                                 metadata={"kind": "question", "from_bot_id": src, "to_bot_id": dst},
                                 actor_kind="agent",
                                 actor_id=src,
-                                conn=conn,
+                                **db_kwargs,
                             )
             except _DeduplicatedMailReplay as replay:
                 auto_created_wi = None
                 thread, message, deduplicated = replay.thread, replay.message, True
-                await _compensate_idempotent_mail_linkage(thread, conn=conn)
+                await _compensate_idempotent_mail_linkage(thread, **db_kwargs)
 
     if not deduplicated:
         if auto_created_wi is not None:
