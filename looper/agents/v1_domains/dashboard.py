@@ -674,7 +674,8 @@ async def build_task_board(
             else await db_task_archive.archived_ids(pool=conn)
         )
 
-        # 2. Tasks (associate, filter, and sort before final pagination limit)
+        # 2. Tasks (keep bounded SQL LIMIT for default queries, then backfill linked tasks before final pagination)
+        candidate_limit = limit if (not needs_you_only and not search_lower) else max(limit, 200)
         t_clauses: list[str] = []
         t_args: list[Any] = []
         if project_filter:
@@ -689,6 +690,7 @@ async def build_task_board(
             t_args.append(sorted(archived_task_ids))
             t_clauses.append(f"NOT (id = ANY(${len(t_args)}::text[]))")
         t_where = (" WHERE " + " AND ".join(t_clauses)) if t_clauses else ""
+        t_args.append(candidate_limit)
         raw_task_rows = await conn.fetch(
             f"""
             SELECT id, requirement, status, phase, result_summary, error,
@@ -697,13 +699,14 @@ async def build_task_board(
             FROM tasks
             {t_where}
             ORDER BY updated_at DESC
+            LIMIT ${len(t_args)}
             """,
             *t_args,
         )
         task_rows = [r for r in raw_task_rows if str(r["id"]) not in archived_task_ids]
         fetched_task_ids = {str(r["id"]) for r in task_rows}
 
-        # 3. Work Items (associate before pagination limit)
+        # 3. Work Items
         w_clauses: list[str] = []
         w_args: list[Any] = []
         if project_filter:
@@ -712,9 +715,12 @@ async def build_task_board(
         if bot_filter:
             w_args.append(bot_filter)
             w_clauses.append(f"manager_id = ${len(w_args)}")
-        if not include_done:
+        if needs_you_only:
+            w_clauses.append("status = 'needs_you'")
+        elif not include_done:
             w_clauses.append("status NOT IN ('done', 'cancelled')")
         w_where = (" WHERE " + " AND ".join(w_clauses)) if w_clauses else ""
+        w_args.append(candidate_limit)
         work_item_rows = await conn.fetch(
             f"""
             SELECT item_id, title, summary, status, priority, manager_id, project_id,
@@ -723,6 +729,7 @@ async def build_task_board(
             FROM work_items
             {w_where}
             ORDER BY updated_at DESC
+            LIMIT ${len(w_args)}
             """,
             *w_args,
         )
@@ -744,6 +751,44 @@ async def build_task_board(
             for lr in link_rows:
                 item_id = str(lr["item_id"])
                 links_by_item.setdefault(item_id, []).append(dict(lr))
+
+        # Backfill tasks referenced by fetched work items that fell outside the initial task window
+        missing_linked_task_ids: list[str] = []
+        seen_missing: set[str] = set()
+        for links in links_by_item.values():
+            for lr in links:
+                if lr["target_kind"] == "task":
+                    tid = str(lr["target_ref"])
+                    if tid not in fetched_task_ids and tid not in archived_task_ids and tid not in seen_missing:
+                        seen_missing.add(tid)
+                        missing_linked_task_ids.append(tid)
+        if missing_linked_task_ids:
+            mt_clauses = ["id = ANY($1::text[])"]
+            mt_args: list[Any] = [missing_linked_task_ids]
+            if project_filter:
+                mt_args.append(project_filter)
+                mt_clauses.append(f"project_id = ${len(mt_args)}")
+            if bot_filter:
+                mt_args.append(bot_filter)
+                mt_clauses.append(f"manager_id = ${len(mt_args)}")
+            if not include_done:
+                mt_clauses.append("status NOT IN ('completed', 'failed', 'cancelled', 'stopped')")
+            extra_rows = await conn.fetch(
+                f"""
+                SELECT id, requirement, status, phase, result_summary, error,
+                       created_at, updated_at, completed_at, work_dir, workspace_dir,
+                       workspace_base, project_id, manager_id, config
+                FROM tasks
+                WHERE {' AND '.join(mt_clauses)}
+                """,
+                *mt_args,
+            )
+            for er in extra_rows:
+                etid = str(er["id"])
+                if etid not in fetched_task_ids and etid not in archived_task_ids:
+                    task_rows.append(er)
+                    fetched_task_ids.add(etid)
+
         work_items_by_id = {str(r["item_id"]): dict(r) for r in work_item_rows}
         for item_id, links in links_by_item.items():
             for lr in links:

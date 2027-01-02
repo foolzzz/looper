@@ -2790,23 +2790,14 @@ class Generated:
     has_body: bool
     response_media_type: str = "application/json"
     operator_only: bool = False
-    operation_id: str = ""
-    stream_events: tuple[str, ...] = ()
 
 
 _TERMINAL_STREAM_EVENTS: frozenset[str] = frozenset({"answer.final", "final", "done", "answer"})
-_FINITE_STREAM_OPERATIONS: frozenset[str] = frozenset({
-    "operator_chat.reply_events",
-    "tasks.activity_stream",
-    "chat.send",
-})
 _FINITE_STREAM_SUFFIXES: tuple[str, ...] = ("/reply_events", "/activity_stream", "/chat/send")
 
 
-def _stream_requires_terminal(operation: Generated) -> bool:
-    if set(operation.stream_events) & _TERMINAL_STREAM_EVENTS:
-        return True
-    if operation.operation_id in _FINITE_STREAM_OPERATIONS:
+def _stream_requires_terminal(operation: Generated, stream_events: tuple[str, ...] = ()) -> bool:
+    if set(stream_events) & _TERMINAL_STREAM_EVENTS:
         return True
     return operation.path.endswith(_FINITE_STREAM_SUFFIXES)
 
@@ -2821,8 +2812,7 @@ def generated_operations(document: Mapping[str, Any]) -> list[tuple[str, str, st
             if (not isinstance(operation, dict) or operation.get("x-looper-cli-hand")
                     or operation.get("x-looper-cli") is False or "operationId" not in operation):
                 continue
-            op_id = str(operation["operationId"])
-            head, _, tail = op_id.partition(".")
+            head, _, tail = str(operation["operationId"]).partition(".")
             schema = (((operation.get("requestBody") or {}).get("content") or {}).get("application/json") or {}
                       ).get("schema")
             properties = schema.get("properties") if isinstance(schema, dict) else None
@@ -2830,19 +2820,10 @@ def generated_operations(document: Mapping[str, Any]) -> list[tuple[str, str, st
                            if str(status).startswith("2") for media in response.get("content", {})]
             media_type = "text/event-stream" if "text/event-stream" in media_types else next(
                 iter(media_types), "application/json")
-            stream_events: tuple[str, ...] = ()
-            if media_type == "text/event-stream":
-                for status, response in (operation.get("responses") or {}).items():
-                    if not str(status).startswith("2"):
-                        continue
-                    sse_schema = ((response.get("content") or {}).get("text/event-stream") or {}).get("schema")
-                    if isinstance(sse_schema, Mapping) and isinstance(sse_schema.get("x-looper-events"), Mapping):
-                        stream_events = tuple(str(k) for k in sse_schema["x-looper-events"].keys())
-                        break
             found.append((head.replace("_", "-"), tail.replace("_", "-"), operation.get("summary") or "",
                           operation.get("description") or "",
                           Generated(method.upper(), prefix + path, properties or {}, schema is not None, media_type,
-                                    operation.get("x-looper-operator-only") is True, op_id, stream_events)))
+                                    operation.get("x-looper-operator-only") is True)))
     return found
 
 
@@ -2958,7 +2939,7 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
         _use_operator(args, ctx)
     body = request_body(args, operation) if operation.method == "POST" else None
     if operation.response_media_type == "text/event-stream":
-        requires_terminal = _stream_requires_terminal(operation)
+        requires_terminal = _stream_requires_terminal(operation, getattr(args, "_stream_events", ()))
         saw_terminal = False
         saw_timeout = False
         saw_error = False
