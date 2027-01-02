@@ -261,9 +261,12 @@ class MidTurnInputs:
 
     async def close(self, token: TurnToken) -> None:
         if (running := self._turns.get(token.message_id)) is not None:
-            running.accepting = False
+            async with running.lock:
+                running.accepting = False
+                waiters = tuple(item.settled.wait() for item in running.pending.values())
             # Only the turn owner waits for its receipts, outside the admission lock.
-            await asyncio.gather(*(item.settled.wait() for item in running.pending.values()))
+            if waiters:
+                await asyncio.gather(*waiters)
 
     async def shutdown(self) -> None:
         tasks = tuple(self._tasks)
@@ -418,7 +421,8 @@ class MidTurnInputs:
             # Recheck after identity I/O: result/stop/confirmation may have arrived meanwhile.
             if (not running.accepting or token.phase is not TurnPhase.RUNNING or token.cancel.requested
                     or running.prepared.turn.origin is not TurnOrigin.USER
-                    or len(running.inputs) >= MAX_MERGED or self._pending(original) or self._pending(envelope)
+                    or len(running.inputs) + len(running.pending) >= MAX_MERGED
+                    or self._pending(original) or self._pending(envelope)
                     or (merged_token is not None and merged_token.cancel.requested)):
                 return False
             from .tiers.manager import channel_line

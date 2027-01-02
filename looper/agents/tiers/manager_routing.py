@@ -303,6 +303,11 @@ class ResidentPool:
 pool = ResidentPool()
 
 
+# Bounded retries when persisting a handled-message settlement mark fails.
+_SETTLE_RETRY_ATTEMPTS = 3
+_SETTLE_RETRY_DELAY = 0.05
+
+
 class SessionRouter:
     """The workers of a Manager's sessions, and its resident processes' cap."""
 
@@ -313,6 +318,7 @@ class SessionRouter:
         self._deadlines: set[asyncio.TimerHandle] = set()
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._handling: dict[str, MessageEnvelope] = {}
+        self._failed_settlements: dict[str, MessageEnvelope] = {}
         self._operator_ids: dict[str, tuple[float, str | None]] = {}
         self._resident = asyncio.Condition()
         self._reservations: set[str] = set()
@@ -576,6 +582,53 @@ class SessionRouter:
                 continue
             if self._agent._bus is not None:
                 await self._agent._bus.settle_handled(wake)
+
+    async def _settle_envelopes(self, envelopes: Sequence[MessageEnvelope]) -> bool:
+        """Persist handled marks for ``envelopes`` in one batch without letting a transient write error kill the
+        session worker. Failed ids stay tracked and are retried with bounded attempts and on later settlements."""
+        bus = self._agent._bus
+        if bus is None:
+            return True
+        ordered: dict[str, MessageEnvelope] = dict(self._failed_settlements)
+        for env in envelopes:
+            ordered[env.message_id] = env
+        batch = tuple(ordered.values())
+        if not batch:
+            return True
+        settle_many = getattr(bus, "settle_handled_many", None)
+        attempts = max(1, _SETTLE_RETRY_ATTEMPTS)
+        for attempt in range(attempts):
+            try:
+                if len(batch) == 1:
+                    await bus.settle_handled(batch[0])
+                elif callable(settle_many):
+                    await settle_many(batch)
+                else:
+                    for env in batch:
+                        await bus.settle_handled(env)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                for env in batch:
+                    self._failed_settlements[env.message_id] = env
+                if attempt + 1 < attempts:
+                    logger.warning(
+                        "settlement write failed for %d message(s) (attempt %d/%d); retrying",
+                        len(batch), attempt + 1, attempts, exc_info=True,
+                    )
+                    if _SETTLE_RETRY_DELAY > 0:
+                        await asyncio.sleep(_SETTLE_RETRY_DELAY * (attempt + 1))
+                else:
+                    logger.error(
+                        "settlement write failed for %d message(s) after %d attempts; keeping worker alive",
+                        len(batch), attempts, exc_info=True,
+                    )
+                    return False
+            else:
+                for env in batch:
+                    self._failed_settlements.pop(env.message_id, None)
+                return True
+        return False
 
     def _enqueue(self, session: ManagerSession, item: MessageEnvelope | _Completion) -> None:
         queue = self._queues.setdefault(session.key, _Queues())
@@ -1102,8 +1155,7 @@ class SessionRouter:
             item.note = ARCHIVED_ORIGIN_NOTE
             return await self._redispatch(item)
         await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
-        if agent._bus is not None:
-            await agent._bus.settle_handled(item)
+        await self._settle_envelopes((item,))
         self._principals.pop(item.message_id, None)
         return True
 
@@ -1170,8 +1222,8 @@ class SessionRouter:
                     if target is not session:
                         if isinstance(target, ManagerSession):
                             self._enqueue(target, envelope)
-                        elif target is RouteOutcome.ANSWERED and agent._bus is not None:
-                            await agent._bus.settle_handled(envelope)
+                        elif target is RouteOutcome.ANSWERED:
+                            await self._settle_envelopes((envelope,))
                         if session.retired is not None and self.idle(session):
                             await self._end_retired(session)
                             break
@@ -1207,10 +1259,7 @@ class SessionRouter:
                 if not agent._running:
                     break  # left unsettled: a restart replays it
                 if isinstance(item, _Completion) or not self.holds_completion(envelope):
-                    if agent._bus is not None:
-                        await agent._bus.settle_handled(envelope)
-                        for absorbed_env in absorbed:
-                            await agent._bus.settle_handled(absorbed_env)
+                    await self._settle_envelopes((envelope, *absorbed))
                     self._completion_ids.discard(envelope.message_id)
                 self._principals.pop(envelope.message_id, None)
                 for absorbed_env in absorbed:
@@ -1219,10 +1268,23 @@ class SessionRouter:
                 if session.retired is not None and self.idle(session):
                     await self._end_retired(session)
                     break
+        except asyncio.CancelledError:
+            raise
         finally:
-            if self._workers.get(session.key) is asyncio.current_task():
+            current = asyncio.current_task()
+            if self._workers.get(session.key) is current:
                 del self._workers[session.key]
-            if session.key != MAIN_SESSION and not self._fronts():
+            if (
+                agent._running
+                and session.retired is None
+                and not queue.empty()
+                and session.key not in self._workers
+                and (current is None or not current.cancelling())
+            ):
+                self._workers[session.key] = asyncio.create_task(
+                    self._work(session), name=f"manager-session:{session.key}"
+                )
+            elif session.key != MAIN_SESSION and not self._fronts():
                 await self._stop_idle(session)
 
     async def _collect_coalesced(

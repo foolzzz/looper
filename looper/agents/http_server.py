@@ -456,6 +456,7 @@ class _TaskMessageClaim:
     def __init__(self, text: str) -> None:
         self.text = text
         self.stored_text: str | None = None
+        self.correlation_id: str | None = None
         self.future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
 
 
@@ -3706,20 +3707,49 @@ class AgentHTTPServer:
 
         return await self._one_task_message(task_id, message_id, text, accept)
 
+    def _release_task_claim(self, key: tuple[str, str], claim: _TaskMessageClaim) -> None:
+        """Remove ``claim`` from the dedup map only if it is still the registered instance."""
+        if self._task_message_claims.get(key) is claim:
+            self._task_message_claims.pop(key, None)
+
+    def _task_claim_stream_alive(self, correlation_id: str | None) -> bool:
+        if not correlation_id or self._web_adapter is None:
+            return False
+        has_stream = getattr(self._web_adapter, "has_sse_stream", None)
+        if callable(has_stream):
+            return bool(has_stream(correlation_id))
+        queues = getattr(self._web_adapter, "_sse_queues", None)
+        return isinstance(queues, dict) and correlation_id in queues
+
     async def _one_task_message(self, task_id: str, message_id: str, text: str,
                                 accept: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        """Run ``accept`` once for this message id. The same text waits for that result; a different text conflicts."""
+        """Run ``accept`` once for this message id while acceptance is in flight or its SSE stream is still live.
+        The same text waits for that result; a different text conflicts. Once the stream closes, the claim is
+        released so late retries fall through to the persisted duplicate readback path with a fresh stream."""
         from .task_commands import MESSAGE_TEXT_CONFLICT
 
         key = (task_id, message_id)
         async with self._task_message_claim_lock:
             claim = self._task_message_claims.get(key)
-            if claim is None:
+            if claim is not None:
+                in_flight = not claim.future.done()
+                stream_alive = (
+                    not in_flight
+                    and not claim.future.cancelled()
+                    and claim.future.exception() is None
+                    and self._task_claim_stream_alive(claim.correlation_id)
+                )
+                if in_flight or stream_alive:
+                    leader = False
+                else:
+                    self._release_task_claim(key, claim)
+                    claim = _TaskMessageClaim(text)
+                    self._task_message_claims[key] = claim
+                    leader = True
+            else:
                 claim = _TaskMessageClaim(text)
                 self._task_message_claims[key] = claim
                 leader = True
-            else:
-                leader = False
         if not leader:
             if claim.text != text:
                 raise OpError(ErrorCode.CONFLICT, MESSAGE_TEXT_CONFLICT)
@@ -3733,18 +3763,27 @@ class AgentHTTPServer:
             self._fail_task_claim(key, claim, exc)
             raise
         else:
+            cid = result.get("correlation_id") if isinstance(result, dict) else None
+            claim.correlation_id = cid if isinstance(cid, str) and cid else None
             if not claim.future.done():
                 claim.future.set_result(result)
+            if claim.correlation_id and self._web_adapter is not None:
+                on_closed = getattr(self._web_adapter, "on_sse_stream_closed", None)
+                if callable(on_closed):
+                    on_closed(claim.correlation_id, lambda: self._release_task_claim(key, claim))
+                elif not self._task_claim_stream_alive(claim.correlation_id):
+                    self._release_task_claim(key, claim)
+            else:
+                self._release_task_claim(key, claim)
             return result
 
     def _fail_task_claim(self, key: tuple[str, str], claim: _TaskMessageClaim, exc: BaseException) -> None:
-        """Publish ``exc`` to waiters. A claim that did not keep this text can be retried."""
+        """Publish ``exc`` to waiters and release this claim by identity so subsequent retries can proceed or
+        read back any persisted row."""
         if not claim.future.done():
             claim.future.set_exception(exc)
             claim.future.add_done_callback(_retrieve_future_exception)
-        # A row that already holds this text must not be submitted again. Anything else can be retried.
-        if self._task_message_claims.get(key) is claim and claim.stored_text != claim.text:
-            self._task_message_claims.pop(key, None)
+        self._release_task_claim(key, claim)
 
     async def _accept_task_message(self, *, task_id: str, thread: str, message_id: str, text: str,
                                    command: Any, route: str | None, status: str, pool: Any,

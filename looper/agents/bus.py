@@ -472,6 +472,22 @@ class MessageJournal:
         self._total_lines += 1
         return True
 
+    def mark_consumed_many(self, message_ids: Sequence[str], turn_id: str) -> int:
+        """Record in one journal write that every stored id in ``message_ids`` was consumed into ``turn_id``."""
+        self._ensure_index()
+        targets = [mid for mid in dict.fromkeys(message_ids) if mid in self._live_meta]
+        if not targets:
+            return 0
+        payload = "".join(
+            json.dumps({"_delta": "mark_consumed", "message_id": mid, "turn_id": turn_id}, ensure_ascii=False) + "\n"
+            for mid in targets
+        ).encode("utf-8")
+        self._append_journal(payload, sync=True)
+        for mid in targets:
+            self._live_meta[mid][CONSUMED_INTO] = turn_id
+        self._total_lines += len(targets)
+        return len(targets)
+
     def compact(self) -> None:
         """Remove delivered entries and fold append-only deltas after validating the complete journal."""
         if not self._journal_path.exists():
@@ -560,6 +576,7 @@ class MessageBus:
         self._queued_before_start: set[str] = set()
         self._settling: set[asyncio.Task[bool]] = set()
         self._failed_settlements: set[str] = set()
+        self._batch_settled_skip: set[str] = set()
         self._answer_checkpoints: set[asyncio.Task[None]] = set()
         # A channel send has returned and the outbound loop has not settled yet. A stop during that gap moves the
         # ids into ``_sent_during_shutdown``, so shutdown retries them if the queued write fails.
@@ -648,13 +665,61 @@ class MessageBus:
 
     async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
         """``settle_handled`` for several messages in one journal write."""
-        await self._journal.mark_delivered_many_async([e.message_id for e in envelopes if _journaled(e)])
+        journaled = tuple(e for e in envelopes if _journaled(e))
+        ids = tuple(dict.fromkeys(e.message_id for e in journaled))
+        if not ids:
+            return
+        combined = tuple(dict.fromkeys((*self._failed_settlements, *ids)))
+        try:
+            await self._journal.mark_delivered_many_async(combined)
+        except Exception:
+            self._failed_settlements.update(ids)
+            raise
+        self._clear_settled_state(combined)
+        # If a subclass or test spy overrides ``settle_handled`` without overriding ``settle_handled_many``,
+        # notify it for each settled envelope while skipping duplicate disk writes in ``MessageBus.settle_handled``.
+        has_custom_single = (
+            type(self).settle_handled is not MessageBus.settle_handled
+            or "settle_handled" in self.__dict__
+        )
+        if has_custom_single and type(self).settle_handled_many is MessageBus.settle_handled_many:
+            self._batch_settled_skip.update(ids)
+            try:
+                for env in journaled:
+                    await self.settle_handled(env)
+            finally:
+                self._batch_settled_skip.difference_update(ids)
 
     async def settle_handled(self, envelope: MessageEnvelope) -> None:
         """A message from a ``settle=False`` subscription has been handled: marked delivered as ``subscribe`` would
         have marked it (a transient one never is)."""
-        if _journaled(envelope):
+        if not _journaled(envelope):
+            return
+        if envelope.message_id in self._batch_settled_skip:
+            self._batch_settled_skip.discard(envelope.message_id)
+            return
+        if self._failed_settlements:
+            await self.settle_handled_many((envelope,))
+            return
+        try:
             await self._journal.mark_delivered_async(envelope.message_id)
+        except Exception:
+            self._failed_settlements.add(envelope.message_id)
+            raise
+        self._clear_settled_state((envelope.message_id,))
+
+    async def retry_failed_settlements(self) -> bool:
+        """Retry marking any previously failed settlement ids in one journal write."""
+        pending = tuple(dict.fromkeys(self._failed_settlements))
+        if not pending:
+            return True
+        try:
+            await self._journal.mark_delivered_many_async(pending)
+        except Exception:
+            logger.warning("could not retry %d failed settlement marks", len(pending), exc_info=True)
+            return False
+        self._clear_settled_state(pending)
+        return True
 
     async def _drain_settling(self) -> None:
         while pending := tuple(task for task in self._settling if not task.done()):
@@ -764,6 +829,18 @@ class MessageBus:
         envelope.metadata[CONSUMED_INTO] = turn_id
         async with self._journal_lock:
             await self._journal_io(self._journal.mark_consumed, envelope.message_id, turn_id)
+
+    async def mark_consumed_many(self, envelopes: Sequence[MessageEnvelope], turn_id: str) -> None:
+        """Durably record in one journal write that a running turn consumed every journaled message in ``envelopes``."""
+        ids: list[str] = []
+        for envelope in envelopes:
+            envelope.metadata[CONSUMED_INTO] = turn_id
+            if _journaled(envelope):
+                ids.append(envelope.message_id)
+        if not ids:
+            return
+        async with self._journal_lock:
+            await self._journal_io(self._journal.mark_consumed_many, tuple(ids), turn_id)
 
     def _pop_live_pending_publishes(self) -> list[tuple[MessageEnvelope, asyncio.Future[None]]]:
         if not self._pending_publishes:

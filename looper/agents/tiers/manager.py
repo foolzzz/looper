@@ -1272,6 +1272,9 @@ def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *
     )
 
 
+_UNSET: Any = object()
+
+
 class ManagerAgent:
     """Long-running Manager Agent backed by a resident Claude Code process."""
 
@@ -1551,11 +1554,24 @@ class ManagerAgent:
         except Exception:
             logger.exception("%s: failed to save its session", self._log)
 
-    async def _write_session_state(self, pool: Any = None, *, session: ManagerSession | None = None) -> None:
+    async def _write_session_state(
+        self,
+        pool: Any = None,
+        *,
+        session: ManagerSession | None = None,
+        session_id: Any = _UNSET,
+        session_totals: Usage | None = None,
+        clean_start: bool | None = None,
+        pending_handoff: Any = _UNSET,
+    ) -> None:
         session = self._session_now() if session is None else session
-        handoff = None if session.clean_start else session.pending_handoff
-        if handoff and session.session_runtime == "api" and session.session_id \
-                and await db_api_sessions.last_turn(session.session_id, pool=pool) is not None:
+        effective_session_id = session.session_id if session_id is _UNSET else session_id
+        effective_totals = session.session_totals if session_totals is None else session_totals
+        effective_clean_start = session.clean_start if clean_start is None else clean_start
+        effective_pending_handoff = session.pending_handoff if pending_handoff is _UNSET else pending_handoff
+        handoff = None if effective_clean_start else effective_pending_handoff
+        if handoff and session.session_runtime == "api" and effective_session_id \
+                and await db_api_sessions.last_turn(effective_session_id, pool=pool) is not None:
             # API init can precede a failed request: only committed history owns the brief safely.
             handoff = None
         if session.key != MAIN_SESSION:
@@ -1566,23 +1582,23 @@ class ManagerAgent:
                 policy = session_visibility.inputs_for(scope)  # the operator group session's input allowlist
             await db_manager_sessions.save({
                 "manager_id": self.agent_id, "session_key": session.key, "kind": route.kind.value,
-                "channel_id": route.channel_id, "chat": route.chat, "session_id": session.session_id,
-                "session_totals": session.session_totals.to_dict(), "runtime_type": session.session_runtime,
+                "channel_id": route.channel_id, "chat": route.chat, "session_id": effective_session_id,
+                "session_totals": effective_totals.to_dict(), "runtime_type": session.session_runtime,
                 "profile_id": session.session_profile, "provider_id": session.session_provider,
-                "clean_start": session.clean_start, "pending_handoff": handoff,
+                "clean_start": effective_clean_start, "pending_handoff": handoff,
                 "activity_cursor": session.activity_cursor,
                 "context_policy_version": policy.version if policy is not None else 0,
                 **({"scope_id": scope.resolved.scope_id, "scope_version": scope.version,
                     "audience": scope.resolved.audience.value, "scope_fingerprint": scope.fingerprint}
                    if scope is not None else {})}, pool=pool)
         else:
-            await db_agent_sessions.save_session(self.agent_id, session.session_id, session.session_totals.to_dict(),
+            await db_agent_sessions.save_session(self.agent_id, effective_session_id, effective_totals.to_dict(),
                                                  runtime_type=session.session_runtime,
                                                  provider_id=session.session_provider,
-                                                 profile_id=session.session_profile, clean_start=session.clean_start,
+                                                 profile_id=session.session_profile, clean_start=effective_clean_start,
                                                  pending_handoff=handoff,
                                                  pool=pool)
-        if not session.clean_start and session.pending_handoff and handoff is None:
+        if pending_handoff is _UNSET and not effective_clean_start and session.pending_handoff and handoff is None:
             session.pending_switch = session.pending_handoff = None
 
     async def start(self, bus: MessageBus) -> None:
@@ -2222,6 +2238,24 @@ class ManagerAgent:
             if (child_token := self._turns.find(child.message_id)) is not None:
                 child_token.request_stop(via)
         return ids
+
+    async def _mark_coalesced_consumed(self, original: MessageEnvelope) -> None:
+        """Persist consumed markers for absorbed batch siblings once the primary reply has been published, so a
+        crash before the batch settlement mark does not replay the tail of the batch as fresh input."""
+        children = self._coalesced_children.get(original.message_id)
+        if not children or self._bus is None:
+            return
+        mark_many = getattr(self._bus, "mark_consumed_many", None)
+        mark_one = getattr(self._bus, "mark_consumed", None)
+        try:
+            if callable(mark_many):
+                await mark_many(children, original.message_id)
+            elif callable(mark_one):
+                for child in children:
+                    await mark_one(child, original.message_id)
+        except Exception:
+            logger.warning("%s: could not record coalesced consumption for %s", self._log, original.message_id,
+                           exc_info=True)
 
     async def _reply_coalesced(self, original: MessageEnvelope, text: str, *, error: str | None,
                                outcome: ReplyOutcome) -> None:
@@ -5214,11 +5248,17 @@ class ManagerAgent:
             await self._load_session_state()
         # First: what a stopping Claude still writes (a turn of its own ending) saves the old session again.
         await self._claude.stop()
-        previous = session.session_id, self._session_totals, self._clean_start
-        session.session_id, self._session_totals, self._clean_start = None, Usage(), True
+        previous_session_id = session.session_id
+        candidate_totals = Usage()
         try:
             async with db_connection.transaction() as conn:
-                await self._write_session_state(conn)
+                await self._write_session_state(
+                    conn,
+                    session=session,
+                    session_id=None,
+                    session_totals=candidate_totals,
+                    clean_start=True,
+                )
                 if main:  # the profile chosen for the session is main's
                     await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn,
                         **({"operator": True} if chosen is not None else {}))
@@ -5226,9 +5266,11 @@ class ManagerAgent:
                     await db_operator_sessions.select_profile(self.agent_id, session.route.chat, chosen, conn=conn)
         except Exception as exc:
             # Nothing is dropped: the next message resumes the saved session in a new process.
-            session.session_id, self._session_totals, self._clean_start = previous
             logger.exception("%s: could not drop its session for /new", self._log)
-            return previous[0], exc
+            return previous_session_id, exc
+        session.session_id = None
+        self._session_totals = candidate_totals
+        self._clean_start = True
         self._pending_switch = self._pending_handoff = None
         self._stopped_notes = []
         session.side_run_notes = []
@@ -5246,8 +5288,8 @@ class ManagerAgent:
             if self.ops is not None:
                 self.ops.forget_confirmations()
             ops_leads.forget(self.agent_id)
-        await self._record_new_session(envelope, origin, previous[0], chosen)
-        return previous[0], None
+        await self._record_new_session(envelope, origin, previous_session_id, chosen)
+        return previous_session_id, None
 
     async def reset_named_session(self, key: session_routing.SessionKey) -> None:
         """Drop one session the way ``/new`` does, without posting into its chat. The caller has already checked
@@ -5862,15 +5904,19 @@ class ManagerAgent:
         await self._claude.stop()
         logger.warning("%s: starting a new session (%s)%s", self._log, switch.describe(),
                        "; its previous session wrote a handoff" if handoff else "")
-        previous = session.session_id, self._session_totals, self._pending_switch, self._pending_handoff
-        session.session_id, self._session_totals = None, Usage()
-        self._pending_switch, self._pending_handoff = switch, handoff or self._pending_handoff
-        try:
-            # Persist the summary in the same transaction that removes the old API transcript.
-            await self._write_session_state()
-        except BaseException:
-            session.session_id, self._session_totals, self._pending_switch, self._pending_handoff = previous
-            raise
+        candidate_totals = Usage()
+        candidate_handoff = handoff or self._pending_handoff
+        # Persist the candidate switch before mutating session_id so a failed or cancelled write never clears
+        # sticky account / background notes or fires session-replacement listeners prematurely.
+        await self._write_session_state(
+            session=session,
+            session_id=None,
+            session_totals=candidate_totals,
+            pending_handoff=candidate_handoff,
+        )
+        session.session_id = None
+        self._session_totals = candidate_totals
+        self._pending_switch, self._pending_handoff = switch, candidate_handoff
 
     @cost_manager.maintenance
     async def _handoff(self, switch: SessionSwitch, process: _Process, cancel: TurnCancel) -> str | None:
@@ -7135,6 +7181,7 @@ class ManagerAgent:
             reply = replace(reply, metadata={**reply.metadata, "quote_session": {
                 "manager_id": self.agent_id, "key": self._session_now().key, "session_id": resident_session_id}})
         await self._bus.publish(reply)
+        await self._mark_coalesced_consumed(original)
         await self._mid_turn.reply(original, text, error=error, outcome=outcome)
         await self._reply_coalesced(original, text, error=error, outcome=outcome)
         token = self._turns.find(original.message_id) or self._metrics_reply_tokens.get(original.message_id)

@@ -70,12 +70,28 @@ async def run(agent: ManagerAgent, *, origin: TurnOrigin, deadline_seconds: floa
                 token.settle(token.outcome)
             raise
         if not done:
-            await fallback("turn_timeout")
-            if late is not None:
-                await late(task)
-            else:
-                await end_late(agent, task, target.correlation_id, state, origin=origin,
-                               stop_reason=f"{origin.value}_timeout")
+            fallback_failed = False
+            try:
+                await fallback("turn_timeout")
+            except BaseException:
+                fallback_failed = True
+                raise
+            finally:
+                try:
+                    if late is not None:
+                        await late(task)
+                    else:
+                        await end_late(agent, task, target.correlation_id, state, origin=origin,
+                                       stop_reason=f"{origin.value}_timeout")
+                except BaseException as cleanup_exc:
+                    if not task.done():
+                        task.cancel()
+                        agent._late_turns.add(task)
+                        task.add_done_callback(agent._late_turns.discard)
+                    if not fallback_failed:
+                        raise
+                    logger.warning("%s: late cleanup failed after fallback error: %s",
+                                   agent._log, cleanup_exc, exc_info=True)
         return Result(not done, task)
     finally:
         agent._session_now().turn_ended_at = agent._clock()
@@ -196,6 +212,9 @@ async def end_late(self: ManagerAgent, run: asyncio.Task[str], label: object, st
             done, _ = await asyncio.wait({run}, timeout=completion_events.END_SECONDS)
         except asyncio.CancelledError:
             run.cancel()
+            if not run.done():
+                self._late_turns.add(run)
+                run.add_done_callback(self._late_turns.discard)
             raise
         if done:
             break

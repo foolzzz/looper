@@ -17,6 +17,7 @@ from typing import Any, Literal, Protocol
 
 from ...db import activity, agent_sessions, projects, tasks
 from .. import mid_turn_input, operator_mcp, outbound_hook, step_workspaces, task_budget, task_conversations_settings
+from ..drain import DrainState
 from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials, task_manager_dirs, task_manager_edit,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
@@ -355,6 +356,8 @@ class _Request:
     admitted: asyncio.Future[Submitted]
     cancel: TurnCancel = field(default_factory=TurnCancel)
     delivery: str | None = None
+    accepting_steers: bool = True
+    pending_steers: dict[str, asyncio.Event] = field(default_factory=dict)
     merged_steers: list[_Request] = field(default_factory=list)
     final_outcome: str = "answered"
 
@@ -1304,8 +1307,46 @@ class TaskManagerPool:
         self._closing_tasks: set[str] = set()
         self._close_tasks: dict[str, asyncio.Task[None]] = {}
         self._forgetting: set[str] = set()
+        self._drain: DrainState | None = None
+        self._drain_wake_tasks: set[asyncio.Task[None]] = set()
+        self._starting: int = 0
         self._ticker = asyncio.create_task(self._tick(), name="task-manager-reclaim")
         _pool = self
+
+    def set_drain_state(self, drain: DrainState | None) -> None:
+        self._drain = drain
+        if drain is not None:
+            drain.add_waker(self._on_drain_cancelled)
+
+    def _is_draining(self) -> bool:
+        drain = getattr(self, "_drain", None)
+        return drain is not None and drain.draining
+
+    def _on_drain_cancelled(self) -> None:
+        if self.closing or not self._pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._dispatch_locked(), name="task-manager-drain-wake")
+        self._drain_wake_tasks.add(task)
+        task.add_done_callback(self._drain_wake_tasks.discard)
+
+    async def _dispatch_locked(self) -> None:
+        async with self._lock:
+            await self._dispatch()
+
+    def drain_snapshot(self) -> dict[str, Any]:
+        turns = sorted(
+            {f"task-manager-{task_id}" for task_id in self._active}
+            | {
+                f"task-manager-{task_id}"
+                for task_id, agent in self.agents.items()
+                if agent.busy or (agent.running is not None and not agent.running.done())
+            }
+        )
+        return {"manager_turns": turns, "starting": getattr(self, "_starting", 0)}
 
     def agent(self, task_id: str) -> TaskManagerAgent:
         if task_id not in self.agents:
@@ -1342,18 +1383,23 @@ class TaskManagerPool:
                      history: Sequence[Mapping[str, Any] | str] = (), delivery: str | None = None) -> Submitted:
         request = _Request(task_id, text, message_id, sink, history, asyncio.get_running_loop().create_future(),
                            delivery=delivery)
-        steer_target: tuple[_Request, Any] | None = None
+        steer_target: tuple[_Request, Any, asyncio.Event] | None = None
         async with self._lock:
             reason = (RefuseReason.SHUTTING_DOWN if self.closing or task_id in self._closing_tasks
                       else _off_reason())
             if reason is None:
                 active = self._active.get(task_id)
                 agent = self.agents.get(task_id)
-                if (delivery == "steer" and active is not None and agent is not None and agent.busy
+                if (delivery == "steer" and not self._is_draining()
+                        and active is not None and active.accepting_steers
+                        and agent is not None and agent.busy
                         and mid_turn_input.enabled(f"task-manager-{task_id}")
                         and _resident_supports_mid_turn(agent.resident)
-                        and len(active.merged_steers) < mid_turn_input.MAX_MERGED):
-                    steer_target = (active, agent.resident)
+                        and message_id not in active.pending_steers
+                        and len(active.merged_steers) + len(active.pending_steers) < mid_turn_input.MAX_MERGED):
+                    steer_settled = asyncio.Event()
+                    active.pending_steers[message_id] = steer_settled
+                    steer_target = (active, agent.resident, steer_settled)
                 else:
                     self._enqueue_request(request)
                     await self._dispatch()
@@ -1367,33 +1413,60 @@ class TaskManagerPool:
                                                                   "active": self.working_count()})
                         return Submitted("queued")
         if steer_target is not None:
-            active, resident = steer_target
+            active, resident, steer_settled = steer_target
             steer_msg = (
                 "[Looper] Another message from the user arrived while you were working. "
                 f"Answer it in this same reply.\n{text}"
             )
-            written = await _write_resident_mid_turn(resident, steer_msg, message_id=message_id)
+            written = False
+            try:
+                written = await _write_resident_mid_turn(resident, steer_msg, message_id=message_id)
+            except BaseException:
+                async with self._lock:
+                    if active.pending_steers.get(message_id) is steer_settled:
+                        active.pending_steers.pop(message_id, None)
+                    steer_settled.set()
+                raise
+            settled_outside_turn = False
             async with self._lock:
-                if written and self._active.get(task_id) is active and len(active.merged_steers) < mid_turn_input.MAX_MERGED:
-                    active.merged_steers.append(request)
-                    if not request.admitted.done():
-                        request.admitted.set_result(Submitted("started"))
-                    phase_fn = getattr(sink, "phase", None)
-                    if callable(phase_fn):
-                        await phase_fn("已并入当前回复", steer="merged")
-                    return Submitted("started")
-                # Fallback when write failed or the running turn already ended: enqueue at priority front.
-                self._enqueue_request(request)
-                await self._dispatch()
-                if request in self._pending:
-                    busy = self.in_turn(task_id)
-                    position = self._queue_position(request, busy)
-                    phase_fn = getattr(sink, "phase", None)
-                    if callable(phase_fn):
-                        await phase_fn("已排队", steer="queued")
-                    await sink.event(TaskManagerEvent.QUEUED, {"reason": "turn" if busy else "cap", "position": position,
-                                                              "active": self.working_count()})
-                    return Submitted("queued")
+                try:
+                    if written:
+                        if self._active.get(task_id) is active:
+                            active.merged_steers.append(request)
+                        else:
+                            settled_outside_turn = True
+                        if not request.admitted.done():
+                            request.admitted.set_result(Submitted("started"))
+                    else:
+                        if self.closing or task_id in self._closing_tasks:
+                            reason = RefuseReason.SHUTTING_DOWN
+                        else:
+                            # Fallback only when the mid-turn write was not accepted: enqueue at priority front.
+                            self._enqueue_request(request)
+                            await self._dispatch()
+                            if request in self._pending:
+                                busy = self.in_turn(task_id)
+                                position = self._queue_position(request, busy)
+                                phase_fn = getattr(sink, "phase", None)
+                                if callable(phase_fn):
+                                    await phase_fn("已排队", steer="queued")
+                                await sink.event(TaskManagerEvent.QUEUED, {
+                                    "reason": "turn" if busy else "cap",
+                                    "position": position,
+                                    "active": self.working_count(),
+                                })
+                                return Submitted("queued")
+                finally:
+                    if active.pending_steers.get(message_id) is steer_settled:
+                        active.pending_steers.pop(message_id, None)
+                    steer_settled.set()
+            if written:
+                phase_fn = getattr(sink, "phase", None)
+                if callable(phase_fn):
+                    await phase_fn("已并入当前回复", steer="merged")
+                if settled_outside_turn:
+                    await _settle_merged_steers((request,), active.final_outcome)
+                return Submitted("started")
         if reason is not None:
             await self._refuse(request, reason, "The task Manager is shutting down." if reason is RefuseReason.SHUTTING_DOWN
                                else _off_text(reason))
@@ -1423,18 +1496,29 @@ class TaskManagerPool:
         return self._pending.index(request) + 1
 
     async def _dispatch(self) -> None:
-        if self.closing:
+        if self.closing or self._is_draining():
             return
         for request in list(self._pending):
-            if request.task_id in self._closing_tasks:
+            if self.closing or self._is_draining():
+                return
+            if request.task_id in self._closing_tasks or request not in self._pending:
                 continue
             agent = self.agent(request.task_id)
-            if agent.busy or not await self._slot(agent):
+            if agent.busy:
                 continue
-            self._pending.remove(request)
-            agent.busy = True
-            self._active[request.task_id] = request
-            agent.running = asyncio.create_task(self._drive(agent, request), name=f"task-manager-{request.task_id}")
+            self._starting += 1
+            try:
+                if not await self._slot(agent):
+                    continue
+                if (self.closing or self._is_draining() or request not in self._pending
+                        or request.task_id in self._closing_tasks or agent.busy):
+                    continue
+                self._pending.remove(request)
+                agent.busy = True
+                self._active[request.task_id] = request
+                agent.running = asyncio.create_task(self._drive(agent, request), name=f"task-manager-{request.task_id}")
+            finally:
+                self._starting -= 1
 
     async def _drive(self, agent: TaskManagerAgent, request: _Request) -> None:
         outcome = "answered"
@@ -1469,6 +1553,12 @@ class TaskManagerPool:
                 request.admitted.set_result(Submitted("started"))
             await request.sink.final("The task Manager turn failed; inspect its run record before retrying.", "failed")
         finally:
+            async with self._lock:
+                request.accepting_steers = False
+                pending_steers = tuple(request.pending_steers.values())
+            if pending_steers:
+                await asyncio.gather(*(asyncio.shield(event.wait()) for event in pending_steers),
+                                     return_exceptions=True)
             if request.merged_steers:
                 await _settle_merged_steers(tuple(request.merged_steers), outcome)
             task_manager_refs.close_turn(request.task_id)  # a turn that failed before its ref report
@@ -1575,7 +1665,7 @@ class TaskManagerPool:
             self._available.notify_all()
         for request in queued:
             await self._refuse(request, RefuseReason.SHUTTING_DOWN, "The task Manager is shutting down.")
-        await cancel_tasks([self._ticker])
+        await cancel_tasks([self._ticker, *getattr(self, "_drain_wake_tasks", ())])
         # The runs are cancelled in the gather. A cancel here as well would land while that turn's cleanup runs.
         await asyncio.gather(
             cancel_tasks(running, again_after=RECANCEL_SEC),
