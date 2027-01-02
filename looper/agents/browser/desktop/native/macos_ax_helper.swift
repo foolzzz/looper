@@ -1031,8 +1031,10 @@ private let activeIndicatorText = "正在使用你的桌面"
 private let redactedValueText = "[redacted]"
 private let leaseFilename = "machine.lease"
 private let servicePidFilename = "service.pid"
+private let serviceLockFilename = "service.lock"
 private let defaultIdleTimeoutS: Double = 1800.0
 private let defaultLeaseTTLS: Double = 1800.0
+private let defaultPendingOpenLeaseTTLS: Double = 30.0
 private let defaultCapabilityTTLS: Double = 60.0
 private let defaultObservationTTLS: Double = 120.0
 private let defaultConfirmationTTLS: Double = 120.0
@@ -1411,14 +1413,36 @@ private final class NativeMachineLease {
         return LeaseRecord.fromStorage(data)
     }
 
-    private func writeFD(_ fd: Int32, _ record: LeaseRecord?) {
-        _ = Darwin.lseek(fd, 0, SEEK_SET)
-        _ = Darwin.ftruncate(fd, 0)
-        if let rec = record,
-           let raw = try? JSONSerialization.data(withJSONObject: rec.toStorageDict(), options: [.sortedKeys]) {
-            _ = writeAllFD(fd, raw)
+    private func writeFD(_ fd: Int32, _ record: LeaseRecord?) throws {
+        let raw: Data?
+        if let rec = record {
+            let dict = rec.toStorageDict()
+            guard JSONSerialization.isValidJSONObject(dict) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+            }
+            raw = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+        } else {
+            raw = nil
         }
-        _ = Darwin.fsync(fd)
+
+        if Darwin.lseek(fd, 0, SEEK_SET) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if Darwin.ftruncate(fd, 0) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if let raw = raw {
+            if !writeAllFD(fd, raw) {
+                let writeErr = errno != 0 ? Int(errno) : Int(EIO)
+                _ = Darwin.lseek(fd, 0, SEEK_SET)
+                _ = Darwin.ftruncate(fd, 0)
+                _ = Darwin.fsync(fd)
+                throw NSError(domain: NSPOSIXErrorDomain, code: writeErr)
+            }
+        }
+        if Darwin.fsync(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     private func isStale(_ rec: LeaseRecord, now: Double) -> Bool {
@@ -1431,7 +1455,7 @@ private final class NativeMachineLease {
         guard FileManager.default.fileExists(atPath: path) else { return }
         _ = try? withLockedFD { fd in
             if let existing = readFD(fd), isPidDead(existing.pid) {
-                writeFD(fd, nil)
+                try writeFD(fd, nil)
             }
         }
     }
@@ -1453,7 +1477,7 @@ private final class NativeMachineLease {
                     expiresAt: now + ttlS,
                     ttlS: ttlS
                 )
-                writeFD(fd, rec)
+                try writeFD(fd, rec)
                 return .acquired(token)
             }
         } catch {
@@ -1461,25 +1485,30 @@ private final class NativeMachineLease {
         }
     }
 
-    func renew(sessionId: String, token: String, ttlS: Double) {
-        _ = try? withLockedFD { fd in
-            let now = Date().timeIntervalSince1970
-            guard let existing = readFD(fd),
-                  existing.expiresAt > now,
-                  existing.sessionId == sessionId,
-                  constantTimeEqual(existing.token, token) else {
-                return
+    func renew(sessionId: String, token: String, ttlS: Double) -> Bool {
+        do {
+            return try withLockedFD { fd in
+                let now = Date().timeIntervalSince1970
+                guard let existing = readFD(fd),
+                      existing.expiresAt > now,
+                      existing.sessionId == sessionId,
+                      constantTimeEqual(existing.token, token) else {
+                    return false
+                }
+                let updated = LeaseRecord(
+                    sessionId: existing.sessionId,
+                    owner: existing.owner,
+                    pid: existing.pid,
+                    token: existing.token,
+                    acquiredAt: existing.acquiredAt,
+                    expiresAt: now + ttlS,
+                    ttlS: ttlS
+                )
+                try writeFD(fd, updated)
+                return true
             }
-            let updated = LeaseRecord(
-                sessionId: existing.sessionId,
-                owner: existing.owner,
-                pid: existing.pid,
-                token: existing.token,
-                acquiredAt: existing.acquiredAt,
-                expiresAt: now + ttlS,
-                ttlS: ttlS
-            )
-            writeFD(fd, updated)
+        } catch {
+            return false
         }
     }
 
@@ -1487,7 +1516,7 @@ private final class NativeMachineLease {
         _ = try? withLockedFD { fd in
             guard let existing = readFD(fd) else { return }
             if let target = sessionId, existing.sessionId != target { return }
-            writeFD(fd, nil)
+            try writeFD(fd, nil)
         }
     }
 
@@ -1497,7 +1526,7 @@ private final class NativeMachineLease {
             let now = Date().timeIntervalSince1970
             guard let existing = readFD(fd) else { return nil }
             if isStale(existing, now: now) {
-                writeFD(fd, nil)
+                try? writeFD(fd, nil)
                 return nil
             }
             return existing
@@ -1577,6 +1606,7 @@ private final class NativeSession {
     let openedAt: Double
     var lastActivityAt: Double
     var expiresAt: Double
+    var confirmed: Bool = false
     var actionSeq: Int = 0
     var pausedForTakeover: Bool = false
     var stopped: Bool = false
@@ -1791,6 +1821,10 @@ private final class NativeDesktopServer {
     private let connQueue = DispatchQueue(label: "com.looper.desktop.conn", attributes: .concurrent)
 
     private var listenFD: Int32 = -1
+    private var instanceLockFD: Int32 = -1
+    private var boundSocketDev: dev_t = 0
+    private var boundSocketIno: ino_t = 0
+    private var hasBoundSocketIdentity: Bool = false
     private var stopping = false
     private var sessions: [String: NativeSession] = [:]
     private var byToken: [String: String] = [:]
@@ -1841,14 +1875,57 @@ private final class NativeDesktopServer {
         }
     }
 
-    private func probeExistingSocket(_ path: String) -> Bool {
+    private enum SocketProbeResult {
+        case live
+        case stale
+        case missing
+        case busy
+    }
+
+    private func acquireInstanceLock() -> Bool {
+        let lockPath = (stateDir as NSString).appendingPathComponent(serviceLockFilename)
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        if fd < 0 {
+            return false
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        while posixFlock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            Darwin.close(fd)
+            return false
+        }
+        self.instanceLockFD = fd
+        return true
+    }
+
+    private func releaseInstanceLock() {
+        if instanceLockFD >= 0 {
+            _ = posixFlock(instanceLockFD, LOCK_UN)
+            Darwin.close(instanceLockFD)
+            instanceLockFD = -1
+        }
+    }
+
+    private func unlinkOwnedSocket() {
+        guard hasBoundSocketIdentity else { return }
+        var st = stat()
+        if Darwin.lstat(socketPath, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFSOCK,
+           st.st_dev == boundSocketDev,
+           st.st_ino == boundSocketIno {
+            _ = Darwin.unlink(socketPath)
+        }
+        hasBoundSocketIdentity = false
+    }
+
+    private func probeExistingSocket(_ path: String) -> SocketProbeResult {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        if fd < 0 { return false }
+        if fd < 0 { return .busy }
         defer { Darwin.close(fd) }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let cPath = Array(path.utf8CString)
-        guard cPath.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+        guard cPath.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return .busy }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: cPath.count) { dst in
                 for i in 0..<cPath.count { dst[i] = cPath[i] }
@@ -1859,7 +1936,16 @@ private final class NativeDesktopServer {
                 Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        return rc == 0
+        if rc == 0 {
+            return .live
+        }
+        if errno == ECONNREFUSED {
+            return .stale
+        }
+        if errno == ENOENT {
+            return .missing
+        }
+        return .busy
     }
 
     func startAndRun() -> Int32 {
@@ -1876,25 +1962,47 @@ private final class NativeDesktopServer {
             return 1
         }
 
+        if !acquireInstanceLock() {
+            fputs("error: desktop-service already running on \(socketPath) (instance lock held)\n", stderr)
+            return 1
+        }
+
         // Validate existing path at socketPath.
         var st = stat()
         if Darwin.lstat(socketPath, &st) == 0 {
             let isSock = (st.st_mode & S_IFMT) == S_IFSOCK
             if !isSock {
+                releaseInstanceLock()
                 fputs("error: refusing to overwrite non-socket path \(socketPath)\n", stderr)
                 return 1
             }
-            if probeExistingSocket(socketPath) {
+            switch probeExistingSocket(socketPath) {
+            case .live:
+                releaseInstanceLock()
                 fputs("error: desktop-service already running on \(socketPath)\n", stderr)
                 return 1
+            case .busy:
+                releaseInstanceLock()
+                fputs("error: desktop-service socket \(socketPath) is busy or unverifiable; refusing to remove\n", stderr)
+                return 1
+            case .missing:
+                break
+            case .stale:
+                var stAfter = stat()
+                if Darwin.lstat(socketPath, &stAfter) == 0,
+                   (stAfter.st_mode & S_IFMT) == S_IFSOCK,
+                   stAfter.st_dev == st.st_dev,
+                   stAfter.st_ino == st.st_ino {
+                    _ = Darwin.unlink(socketPath)
+                }
             }
-            _ = Darwin.unlink(socketPath)
         }
 
         lease.clearIfDeadPid()
         do {
             try writePidFile()
         } catch {
+            releaseInstanceLock()
             fputs("error: failed to write pid file: \(error)\n", stderr)
             return 1
         }
@@ -1902,6 +2010,7 @@ private final class NativeDesktopServer {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 {
             removePidFile()
+            releaseInstanceLock()
             fputs("error: socket() failed: \(errno)\n", stderr)
             return 1
         }
@@ -1914,6 +2023,7 @@ private final class NativeDesktopServer {
         guard cPath.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
             Darwin.close(fd)
             removePidFile()
+            releaseInstanceLock()
             fputs("error: socket path too long\n", stderr)
             return 1
         }
@@ -1931,15 +2041,23 @@ private final class NativeDesktopServer {
             let e = errno
             Darwin.close(fd)
             removePidFile()
+            releaseInstanceLock()
             fputs("error: bind(\(socketPath)) failed: \(e)\n", stderr)
             return 1
+        }
+        var boundSt = stat()
+        if Darwin.lstat(socketPath, &boundSt) == 0 {
+            self.boundSocketDev = boundSt.st_dev
+            self.boundSocketIno = boundSt.st_ino
+            self.hasBoundSocketIdentity = true
         }
         _ = Darwin.chmod(socketPath, 0o600)
         if Darwin.listen(fd, 16) != 0 {
             let e = errno
             Darwin.close(fd)
-            _ = Darwin.unlink(socketPath)
+            unlinkOwnedSocket()
             removePidFile()
+            releaseInstanceLock()
             fputs("error: listen() failed: \(e)\n", stderr)
             return 1
         }
@@ -2009,12 +2127,13 @@ private final class NativeDesktopServer {
         stateLock.unlock()
 
         emergencyStopAll()
-        _ = Darwin.unlink(socketPath)
+        unlinkOwnedSocket()
         removePidFile()
         pruneAuditDir()
         if lfd >= 0 {
             Darwin.close(lfd)
         }
+        releaseInstanceLock()
         exit(code)
     }
 
@@ -2085,7 +2204,8 @@ private final class NativeDesktopServer {
         _ = writeExact(fd, Data(bytes))
     }
 
-    private func sendResponse(_ fd: Int32, code: String, message: String, body: [String: Any], nonce: String, kind: String) {
+    @discardableResult
+    private func sendResponse(_ fd: Int32, code: String, message: String, body: [String: Any], nonce: String, kind: String) -> Bool {
         let payload: [String: Any] = [
             "v": Int(rpcProtocolVersion),
             "kind": kind,
@@ -2097,7 +2217,7 @@ private final class NativeDesktopServer {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               jsonData.count >= 1,
               jsonData.count <= rpcMaxFrameBytes else {
-            return
+            return false
         }
         var header = [UInt8](repeating: 0, count: 4)
         let len = UInt32(jsonData.count)
@@ -2107,7 +2227,7 @@ private final class NativeDesktopServer {
         header[3] = UInt8(len & 0xFF)
         var frame = Data(header)
         frame.append(jsonData)
-        _ = writeExact(fd, frame)
+        return writeExact(fd, frame)
     }
 
     private func readPeerCredentials(_ fd: Int32) -> (uid: uid_t, gid: gid_t, pid: pid_t)? {
@@ -2173,7 +2293,10 @@ private final class NativeDesktopServer {
         }
 
         let (code, message, body) = dispatch(req, peer: peer)
-        sendResponse(fd, code: code, message: message, body: body, nonce: req.nonce, kind: req.kind)
+        let sent = sendResponse(fd, code: code, message: message, body: body, nonce: req.nonce, kind: req.kind)
+        if !sent, req.kind == "session.open", code == "ok", let sid = body["session_id"] as? String {
+            revokeSession(sid, reason: "response_write_failed", releaseInputs: false)
+        }
     }
 
     // MARK: Auth & Session Lifecycle
@@ -2190,8 +2313,14 @@ private final class NativeDesktopServer {
 
     private func evictIdleSessions() {
         let now = Date().timeIntervalSince1970
+        let pendingTTL = max(1.0, min(idleTimeoutS, defaultPendingOpenLeaseTTLS))
         stateLock.lock()
-        let expired = sessions.values.filter { now - $0.lastActivityAt >= idleTimeoutS }.map { $0.sessionId }
+        let expired = sessions.values.filter { s in
+            if !s.confirmed && (now - s.openedAt >= pendingTTL) {
+                return true
+            }
+            return now - s.lastActivityAt >= idleTimeoutS
+        }.map { $0.sessionId }
         stateLock.unlock()
         for sid in expired {
             revokeSession(sid, reason: "idle_timeout", releaseInputs: true)
@@ -2249,7 +2378,8 @@ private final class NativeDesktopServer {
             evictIdleSessions()
             let sid = randomHexId(byteCount: 16)
             let owner = "uid:\(peer.uid):pid:\(peer.pid)"
-            switch lease.acquire(sessionId: sid, owner: owner, ttlS: defaultLeaseTTLS) {
+            let pendingTTL = max(1.0, min(defaultLeaseTTLS, min(idleTimeoutS, defaultPendingOpenLeaseTTLS)))
+            switch lease.acquire(sessionId: sid, owner: owner, ttlS: pendingTTL) {
             case .heldBy(let holder):
                 if !holder.isEmpty && isValidSessionId(holder) {
                     return ("in use by \(holder)", "", ["holder_session_id": holder])
@@ -2328,7 +2458,7 @@ private final class NativeDesktopServer {
 
         // One-click macOS TCC registration / permission prompt.
         if req.kind == "request_permissions" {
-            touch(session)
+            if let err = touch(session) { return err }
             return ("ok", "", requestPermissionsPayload())
         }
 
@@ -2342,12 +2472,16 @@ private final class NativeDesktopServer {
         return handleSerialized(req.kind, body: req.body, session: session)
     }
 
-    private func touch(_ session: NativeSession) {
+    private func touch(_ session: NativeSession) -> (String, String, [String: Any])? {
         let now = Date().timeIntervalSince1970
+        guard lease.renew(sessionId: session.sessionId, token: session.leaseToken, ttlS: defaultLeaseTTLS) else {
+            return ("desktop_unavailable", "failed to renew machine lease", ["reason": "lease_renew_failed"])
+        }
         stateLock.lock()
         session.lastActivityAt = now
+        session.confirmed = true
         stateLock.unlock()
-        lease.renew(sessionId: session.sessionId, token: session.leaseToken, ttlS: defaultLeaseTTLS)
+        return nil
     }
 
     private func nextSeq(_ session: NativeSession) -> Int {
@@ -2386,7 +2520,7 @@ private final class NativeDesktopServer {
 
     private func handleHealth(_ session: NativeSession) -> (String, String, [String: Any]) {
         if let err = validateActiveSession(session) { return err }
-        touch(session)
+        if let err = touch(session) { return err }
         var payload = healthPayload()
         payload["driver"] = "macos"
         payload["session_id"] = session.sessionId
@@ -2489,7 +2623,7 @@ private final class NativeDesktopServer {
                 stateLock.unlock()
                 return ("audit_unavailable", "", ["reason": "audit_write_failed"])
             }
-            touch(session)
+            if let err = touch(session) { return err }
             return ("ok", "", [
                 "confirmed": true,
                 "confirmation_id": confId,
@@ -2556,7 +2690,7 @@ private final class NativeDesktopServer {
             controlGrants[session.sessionId, default: [:]][norm] = boundTurn!
         }
         stateLock.unlock()
-        touch(session)
+        if let err = touch(session) { return err }
         return ("ok", "", [
             "bundle_id": bundleId,
             "scope": scope,
@@ -2627,7 +2761,7 @@ private final class NativeDesktopServer {
             result: "ok",
             screenshots: []
         )
-        touch(session)
+        if let err = touch(session) { return err }
         return ("ok", "", ["revoked": revoked])
     }
 
@@ -2800,7 +2934,7 @@ private final class NativeDesktopServer {
             ) {
                 return ("audit_unavailable", "", ["reason": "audit_write_failed"])
             }
-            touch(session)
+            if let err = touch(session) { return err }
             return ("ok", "", ["windows": sanitized, "active_indicator": activeIndicatorText])
         }
 
@@ -2848,7 +2982,7 @@ private final class NativeDesktopServer {
         ) {
             return ("audit_unavailable", "", ["reason": "audit_write_failed"])
         }
-        touch(session)
+        if let err = touch(session) { return err }
         let orderedEls = obs.elementOrder.compactMap { obs.elementsByRef[$0] }
         return ("ok", "", [
             "observation_id": obs.observationId,
@@ -2952,7 +3086,7 @@ private final class NativeDesktopServer {
         ) {
             return ("audit_unavailable", "", ["reason": "audit_write_failed"])
         }
-        touch(session)
+        if let err = touch(session) { return err }
         let orderedEls = obs.elementOrder.compactMap { obs.elementsByRef[$0] }
         return ("ok", "", [
             "observation_id": obs.observationId,
@@ -3077,7 +3211,7 @@ private final class NativeDesktopServer {
                     ) {
                         return ("audit_unavailable", "", ["reason": "audit_write_failed"])
                     }
-                    touch(session)
+                    if let err = touch(session) { return err }
                     return ("ok", "", [
                         "matched": true,
                         "condition": condition,
@@ -3134,7 +3268,7 @@ private final class NativeDesktopServer {
                         ) {
                             return ("audit_unavailable", "", ["reason": "audit_write_failed"])
                         }
-                        touch(session)
+                        if let err = touch(session) { return err }
                         return ("ok", "", [
                             "matched": true,
                             "condition": condition,
@@ -3169,7 +3303,7 @@ private final class NativeDesktopServer {
                     screenshots: [],
                     durationMs: elapsedMs
                 )
-                touch(session)
+                if let err = touch(session) { return err }
                 return ("ok", "", [
                     "reason": "wait_timeout",
                     "matched": false,
@@ -3402,7 +3536,7 @@ private final class NativeDesktopServer {
         ) {
             return ("audit_unavailable", "", ["reason": "audit_write_failed"])
         }
-        touch(session)
+        if let err = touch(session) { return err }
         return ("ok", "", payload)
     }
 
@@ -3775,7 +3909,7 @@ private final class NativeDesktopServer {
         if !auditOk {
             return ("audit_unavailable", "", ["reason": "audit_write_failed"])
         }
-        touch(session)
+        if let err = touch(session) { return err }
         return (resultCode, "", [
             "effect": effect,
             "changed": changed,

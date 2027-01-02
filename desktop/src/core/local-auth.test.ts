@@ -8,6 +8,7 @@ import {
   LocalAutoAuthGuard,
   createDirectTask,
   decryptSecretSafe,
+  decryptSecretSafeDetailed,
   discoverLocalServerUrl,
   encryptSecretSafe,
   exchangeLocalSessionCookie,
@@ -640,7 +641,7 @@ describe("local-auth", () => {
     expect(calls).toBe(4);
   });
 
-  it("handles safeStorage Keychain failures gracefully after ad-hoc rebuilds", () => {
+  it("handles safeStorage Keychain failures gracefully after ad-hoc rebuilds and preserves format tags", () => {
     const brokenStorage = {
       isEncryptionAvailable: () => true,
       encryptString: () => {
@@ -652,8 +653,12 @@ describe("local-auth", () => {
     };
 
     const encoded = encryptSecretSafe("remote-device-token", brokenStorage);
-    expect(Buffer.from(encoded, "base64").toString("utf8")).toBe("remote-device-token");
-    expect(decryptSecretSafe(encoded, brokenStorage)).toBeNull();
+    expect(encoded.startsWith("v1:plain:")).toBe(true);
+    expect(decryptSecretSafe(encoded, brokenStorage)).toBe("remote-device-token");
+    expect(decryptSecretSafeDetailed(encoded, brokenStorage)).toEqual({
+      status: "ok",
+      value: "remote-device-token",
+    });
     expect(decryptSecretSafe(null, brokenStorage)).toBeNull();
 
     const throwingAvailability = {
@@ -664,7 +669,67 @@ describe("local-auth", () => {
       decryptString: () => "",
     };
     const fallback = encryptSecretSafe("secret", throwingAvailability);
-    expect(Buffer.from(fallback, "base64").toString("utf8")).toBe("secret");
-    expect(decryptSecretSafe(fallback, throwingAvailability)).toBeNull();
+    expect(fallback.startsWith("v1:plain:")).toBe(true);
+    expect(decryptSecretSafe(fallback, throwingAvailability)).toBe("secret");
+
+    // When encrypted while safeStorage is available, switching to unavailable must
+    // report unavailable rather than returning garbled UTF-8 ciphertext, and must
+    // decode cleanly once safeStorage becomes available again.
+    let available = true;
+    const toggleStorage = {
+      isEncryptionAvailable: () => available,
+      encryptString: (plain: string) => Buffer.from(`ENC:${plain}`, "utf8"),
+      decryptString: (buf: Buffer) => {
+        const s = buf.toString("utf8");
+        if (!s.startsWith("ENC:")) throw new Error("invalid ciphertext");
+        return s.slice(4);
+      },
+    };
+    const encrypted = encryptSecretSafe("device-tok-99", toggleStorage);
+    expect(encrypted.startsWith("v1:enc:")).toBe(true);
+    expect(decryptSecretSafeDetailed(encrypted, toggleStorage)).toEqual({
+      status: "ok",
+      value: "device-tok-99",
+    });
+
+    available = false;
+    expect(decryptSecretSafeDetailed(encrypted, toggleStorage)).toEqual({
+      status: "unavailable",
+      value: null,
+    });
+    expect(decryptSecretSafe(encrypted, toggleStorage)).toBeNull();
+
+    available = true;
+    expect(decryptSecretSafeDetailed(encrypted, toggleStorage)).toEqual({
+      status: "ok",
+      value: "device-tok-99",
+    });
+  });
+
+  it("coalesces concurrent multi-window local session recoveries onto one exchange", async () => {
+    let clock = 50_000;
+    const guard = new LocalAutoAuthGuard({
+      maxAttempts: 2,
+      windowMs: 30_000,
+      cooldownMs: 1_500,
+      now: () => clock,
+    });
+    let exchangeCalls = 0;
+    let resolveExchange!: (ok: boolean) => void;
+    const exchangeAction = () => {
+      exchangeCalls += 1;
+      return new Promise<boolean>((resolve) => {
+        resolveExchange = resolve;
+      });
+    };
+
+    const win1 = guard.runCoalesced(exchangeAction);
+    const win2 = guard.runCoalesced(exchangeAction);
+    expect(exchangeCalls).toBe(1);
+
+    resolveExchange(true);
+    const [r1, r2] = await Promise.all([win1, win2]);
+    expect(r1).toEqual({ ok: true });
+    expect(r2).toEqual({ ok: true, shared: true });
   });
 });

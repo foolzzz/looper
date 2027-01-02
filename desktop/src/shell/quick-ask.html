@@ -2728,18 +2728,13 @@
           if (!state.receivedFinal) {
             if (eventType === "stream.end") {
               thinkingExpanded = false;
+              renderStreamMeta();
+              setStatus(
+                tx("流已结束但未收到最终确认，正在核对完整回复…", "Stream ended without final confirmation, reconciling…"),
+                "watching",
+              );
             }
-            if (state.assistantText.trim().length > 0 && eventType === "stream.end") {
-              state.receivedFinal = true;
-              stopWatchReply(true);
-              recentBox.classList.add("reply-ready");
-              setStatus(tx("已收到回复", "Reply received"), "ok");
-            } else {
-              if (eventType === "stream.end") {
-                renderStreamMeta();
-              }
-              void recoverWatchedMessagesOnce(state);
-            }
+            void recoverWatchedMessagesOnce(state);
           }
         }
       }

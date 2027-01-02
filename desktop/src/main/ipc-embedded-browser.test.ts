@@ -166,9 +166,158 @@ describe("ipc-embedded-browser remote devbox port-forward preview", () => {
     )) as { ok: boolean; stopped: boolean; tabClosed: boolean };
 
     expect(stopRes).toEqual({ ok: true, stopped: true, tabClosed: true });
-    expect(teardownSpy).toHaveBeenCalledWith("fwd-e2e-1");
-    expect(stoppedIds).toContain("fwd-e2e-1");
+    // Explicit stop owns remote forward termination without firing a duplicate teardown RPC.
+    expect(teardownSpy).not.toHaveBeenCalled();
+    expect(stoppedIds).toEqual(["fwd-e2e-1"]);
     expect(manager.listTabs()).toHaveLength(0);
+  });
+
+  it("rolls back tab and remote forward when initial loadURL fails", async () => {
+    const stoppedIds: string[] = [];
+    const { url } = await startMockServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/api/v1/remote_worktree/port_forward_start") {
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            result: {
+              forward_id: "fwd-nav-fail",
+              host_id: "devbox-a",
+              remote_port: 5173,
+              local_port: 49209,
+              local_url: "http://127.0.0.1:49209",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/v1/remote_worktree/port_forward_stop") {
+        stoppedIds.push(String(body.forward_id || ""));
+        res.end(JSON.stringify({ status: "ok", result: { forward_id: body.forward_id, stopped: true } }));
+      }
+    });
+
+    const handlers = new Map<string, (event: { sender: WebContents }, ...args: unknown[]) => unknown>();
+    const fakeIpcMain: Pick<IpcMain, "handle"> = {
+      handle: (channel, listener) => {
+        handlers.set(channel, listener as (event: { sender: WebContents }, ...args: unknown[]) => unknown);
+      },
+    };
+    const authorizedSender = { id: 1 } as WebContents;
+    const manager = new EmbeddedBrowserManager({
+      getHostWindow: () => null,
+      getSessionForPartition: () => ({
+        setPermissionRequestHandler: vi.fn(),
+        setPermissionCheckHandler: vi.fn(),
+        webRequest: { onBeforeRequest: vi.fn() },
+      }),
+      createView: () => {
+        let destroyed = false;
+        return {
+          setBounds: vi.fn(),
+          webContents: {
+            loadURL: vi.fn(async () => {
+              throw new Error("ERR_CONNECTION_REFUSED");
+            }),
+            reload: vi.fn(),
+            getURL: () => "",
+            getTitle: () => "",
+            executeJavaScript: vi.fn(async () => null),
+            capturePage: vi.fn(async () => ({ toPNG: () => Buffer.alloc(0) })),
+            setWindowOpenHandler: vi.fn(),
+            on: vi.fn(),
+            isDestroyed: () => destroyed,
+            close: vi.fn(() => {
+              destroyed = true;
+            }),
+          },
+        };
+      },
+    });
+
+    registerEmbeddedBrowserIpc({
+      ipcMain: fakeIpcMain,
+      isAuthorizedWorkspaceSender: (s) => s === authorizedSender,
+      isLocalServer: () => true,
+      getManager: () => manager,
+      ensureManager: () => manager,
+      resolveRuntimeRoot: () => "/tmp",
+      getActiveServerAuthParams: async () => ({ baseUrl: url, bearerToken: "tok" }),
+    });
+
+    const res = (await handlers.get("looper-desktop:browser-open-remote-preview")!(
+      { sender: authorizedSender },
+      { worktreeKey: "wt-1", hostId: "devbox-a", remotePort: 5173 },
+    )) as { ok: boolean; errorCode?: string; error?: string };
+
+    expect(res.ok).toBe(false);
+    expect(res.errorCode).toBe("BROWSER_OPEN_FAILED");
+    expect(res.error).toContain("ERR_CONNECTION_REFUSED");
+    expect(manager.listTabs()).toHaveLength(0);
+    expect(stoppedIds).toEqual(["fwd-nav-fail"]);
+  });
+
+  it("deduplicates concurrent stop-remote-preview requests and never mixes ok=true with stop failure", async () => {
+    let stopRequestCount = 0;
+    const { url } = await startMockServer(async (req, res) => {
+      const body = await readJsonBody(req);
+      if (req.url === "/api/v1/remote_worktree/port_forward_stop") {
+        stopRequestCount += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        if (body.forward_id === "fwd-missing") {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "error",
+              error: { code: "NOT_FOUND", message: "Forward not found" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", result: { forward_id: body.forward_id, stopped: true } }));
+      }
+    });
+
+    const handlers = new Map<string, (event: { sender: WebContents }, ...args: unknown[]) => unknown>();
+    const fakeIpcMain: Pick<IpcMain, "handle"> = {
+      handle: (channel, listener) => {
+        handlers.set(channel, listener as (event: { sender: WebContents }, ...args: unknown[]) => unknown);
+      },
+    };
+    const authorizedSender = { id: 1 } as WebContents;
+    const manager = createFakeManager();
+
+    registerEmbeddedBrowserIpc({
+      ipcMain: fakeIpcMain,
+      isAuthorizedWorkspaceSender: (s) => s === authorizedSender,
+      isLocalServer: () => true,
+      getManager: () => manager,
+      ensureManager: () => manager,
+      resolveRuntimeRoot: () => "/tmp",
+      getActiveServerAuthParams: async () => ({ baseUrl: url }),
+    });
+
+    const stopHandler = handlers.get("looper-desktop:browser-stop-remote-preview")!;
+    const [r1, r2] = (await Promise.all([
+      stopHandler({ sender: authorizedSender }, "fwd-concurrent"),
+      stopHandler({ sender: authorizedSender }, "fwd-concurrent"),
+    ])) as Array<{ ok: boolean; stopped: boolean; tabClosed: boolean }>;
+
+    expect(stopRequestCount).toBe(1);
+    expect(r1).toEqual({ ok: true, stopped: true, tabClosed: false });
+    expect(r2).toEqual({ ok: true, stopped: true, tabClosed: false });
+
+    const failRes = (await stopHandler({ sender: authorizedSender }, "fwd-missing")) as {
+      ok: boolean;
+      stopped: boolean;
+      tabClosed: boolean;
+      error?: string;
+    };
+    expect(failRes.ok).toBe(false);
+    expect(failRes.stopped).toBe(false);
+    expect(failRes.error).toContain("Forward not found");
   });
 
   it("rolls back remote port forward if Embedded Browser openTab rejects (fail closed)", async () => {

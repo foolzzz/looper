@@ -233,21 +233,17 @@ export class SseFrameParser {
   }
 
   finish(): SseFrame[] {
+    // Per the SSE spec, an event is only dispatched on a terminating blank line.
+    // Discard any incomplete trailing bytes/frame on EOF so truncated frames
+    // never emit or advance `lastEventId`.
     this.trailingCR = false;
-    const frames: SseFrame[] = [];
-    if (this.lineChunks.length > 0) {
-      const line = Buffer.concat(this.lineChunks).toString("utf8");
-      this.lineChunks = [];
-      const emitted = this.processLine(line);
-      if (emitted) {
-        frames.push(emitted);
-      }
-    }
-    const trailing = this.dispatchCurrentFrame();
-    if (trailing) {
-      frames.push(trailing);
-    }
-    return frames;
+    this.lineChunks = [];
+    this.currentEvent = null;
+    this.currentDataLines = [];
+    this.currentId = null;
+    this.currentRetryMs = null;
+    this.hasIdField = false;
+    return [];
   }
 
   private processLine(line: string): SseFrame | null {
@@ -740,6 +736,8 @@ function openStreamingHttpRequest(opts: StreamingRequestOptions): { abort: () =>
   };
 }
 
+export const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
+
 export interface MainSseClientOptions {
   getTarget: () => Promise<SseTargetAuth | null>;
   onEvent: (event: DesktopRealtimeEvent) => void;
@@ -747,6 +745,85 @@ export interface MainSseClientOptions {
   onResyncRequired?: (event: DesktopRealtimeEvent) => void;
   backoffScheduleMs?: readonly number[];
   connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export class CoalescedRefreshScheduler {
+  private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
+  private readonly task: () => void | Promise<void>;
+  private debounceTimer: NodeJS.Timeout | null = null;
+  private maxWaitTimer: NodeJS.Timeout | null = null;
+  private inFlight = false;
+  private dirtyWhileInFlight = false;
+  private cancelled = false;
+
+  constructor(options: {
+    debounceMs: number;
+    maxWaitMs: number;
+    task: () => void | Promise<void>;
+  }) {
+    this.debounceMs = Math.max(0, options.debounceMs);
+    this.maxWaitMs = Math.max(this.debounceMs, options.maxWaitMs);
+    this.task = options.task;
+  }
+
+  trigger(): void {
+    this.cancelled = false;
+    if (this.inFlight) {
+      this.dirtyWhileInFlight = true;
+      return;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.flush();
+    }, this.debounceMs);
+    if (!this.maxWaitTimer) {
+      this.maxWaitTimer = setTimeout(() => {
+        this.flush();
+      }, this.maxWaitMs);
+    }
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    this.dirtyWhileInFlight = false;
+    this.clearTimers();
+  }
+
+  private clearTimers(): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.maxWaitTimer) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+  }
+
+  private flush(): void {
+    this.clearTimers();
+    if (this.cancelled) return;
+    if (this.inFlight) {
+      this.dirtyWhileInFlight = true;
+      return;
+    }
+    this.inFlight = true;
+    this.dirtyWhileInFlight = false;
+    Promise.resolve()
+      .then(() => this.task())
+      .catch(() => {})
+      .finally(() => {
+        this.inFlight = false;
+        if (!this.cancelled && this.dirtyWhileInFlight) {
+          this.dirtyWhileInFlight = false;
+          this.trigger();
+        }
+      });
+  }
 }
 
 /**
@@ -762,6 +839,7 @@ export class MainSseClient {
   private readonly onResyncRequired?: MainSseClientOptions["onResyncRequired"];
   private readonly backoffScheduleMs: readonly number[];
   private readonly connectTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
 
   private running = false;
   private connected = false;
@@ -778,6 +856,7 @@ export class MainSseClient {
     this.onResyncRequired = options.onResyncRequired;
     this.backoffScheduleMs = options.backoffScheduleMs ?? SSE_BACKOFF_SCHEDULE_MS;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
   }
 
   isConnected(): boolean {
@@ -912,9 +991,17 @@ export class MainSseClient {
     }
 
     let settled = false;
+    let idleTimer: NodeJS.Timeout | null = null;
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
     const finishAndReconnect = (immediate = false, overrideDelayMs?: number) => {
       if (settled) return;
       settled = true;
+      clearIdleTimer();
       this.activeAbort = null;
       this.scheduleReconnect(gen, immediate, overrideDelayMs);
     };
@@ -933,37 +1020,48 @@ export class MainSseClient {
           return;
         }
         const status = res.statusCode ?? 0;
-        if (status < 200 || status >= 300) {
+        const rawContentType = res.headers["content-type"];
+        const contentType = Array.isArray(rawContentType)
+          ? rawContentType.join("; ").toLowerCase()
+          : typeof rawContentType === "string"
+            ? rawContentType.toLowerCase()
+            : "";
+        if (status < 200 || status >= 300 || !contentType.includes("text/event-stream")) {
           res.resume();
           finishAndReconnect(false);
           return;
         }
 
+        const resetIdleTimer = () => {
+          clearIdleTimer();
+          if (this.idleTimeoutMs > 0) {
+            idleTimer = setTimeout(() => {
+              idleTimer = null;
+              if (!this.running || gen !== this.generation || settled) return;
+              res.destroy();
+              finishAndReconnect(false);
+            }, this.idleTimeoutMs);
+          }
+        };
+
         this.attempt = 0;
         this.setConnected(true);
+        resetIdleTimer();
 
         const processFrames = (frames: SseFrame[]): boolean => {
           for (const frame of frames) {
             if (!this.running || gen !== this.generation) return true;
-            if (frame.id !== null) {
-              this.lastEventId = frame.id;
-            }
             const parsedEvent = parseRealtimeEvent(frame);
             if (parsedEvent.type === "connected") {
-              const connectedId =
-                typeof parsedEvent.data.event_id === "string" && parsedEvent.data.event_id.trim()
-                  ? parsedEvent.data.event_id.trim()
-                  : null;
-              if (connectedId) {
-                this.lastEventId = connectedId;
-                parser.lastEventId = connectedId;
-              }
+              // Handshake must not advance the replay cursor before buffered frames arrive.
+              parser.lastEventId = this.lastEventId;
               this.attempt = 0;
               this.setConnected(true);
               this.onEvent(parsedEvent);
               continue;
             }
             if (parsedEvent.type === "server_draining") {
+              parser.lastEventId = this.lastEventId;
               const drainInfo = parseServerDrainingEvent(parsedEvent, frame.retryMs);
               const retryMs = drainInfo ? drainInfo.retryMs : DEFAULT_DRAIN_RETRY_MS;
               this.attempt = 0;
@@ -981,6 +1079,9 @@ export class MainSseClient {
               finishAndReconnect(true);
               return true;
             }
+            if (frame.id !== null) {
+              this.lastEventId = frame.id;
+            }
             this.onEvent(parsedEvent);
           }
           return false;
@@ -988,6 +1089,7 @@ export class MainSseClient {
 
         res.on("data", (chunk: Buffer | string) => {
           if (!this.running || gen !== this.generation) return;
+          resetIdleTimer();
           const frames = parser.feed(chunk);
           processFrames(frames);
         });
@@ -1015,7 +1117,10 @@ export class MainSseClient {
       },
     });
 
-    this.activeAbort = handle.abort;
+    this.activeAbort = () => {
+      clearIdleTimer();
+      handle.abort();
+    };
   }
 }
 
@@ -1072,9 +1177,6 @@ export function streamOperatorReplyEvents(params: ReplyEventStreamParams): { abo
   };
 
   const reqPayload: Record<string, unknown> = { correlation_id: params.correlationId };
-  if (cleanedLastEventId) {
-    reqPayload.last_event_id = cleanedLastEventId;
-  }
 
   const handle = openStreamingHttpRequest({
     url: `${origin}/api/v1/operator_chat/reply_events`,

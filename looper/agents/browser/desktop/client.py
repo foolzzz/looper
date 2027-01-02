@@ -8,11 +8,13 @@ Write actions (``NON_RETRIED``) time out as ``timeout`` after the single send.
 
 from __future__ import annotations
 
+import errno
 import secrets
 import socket
 import struct
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal
 
 from .contract import (
     MAGIC,
@@ -126,6 +128,49 @@ class DesktopClient:
                 return Response(exc.code, exc.message, {}, "", kind)
         finally:
             sock.close()
+
+
+SocketProbeStatus = Literal["live", "stale", "missing", "busy", "error"]
+
+
+def probe_socket_listener(path: str | Path, *, timeout: float = 0.5) -> SocketProbeStatus:
+    """Non-mutating UDS liveness probe.
+
+    A successful ``connect`` proves a live listener owns the socket without
+    opening a session or acquiring the machine lease. Only ``ECONNREFUSED``
+    proves the socket is stale; timeouts, busy errors, or permission errors are
+    classified conservatively so callers never unlink an active listener.
+    """
+    sock_path = str(path)
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return "error"
+    try:
+        if hasattr(socket, "SO_NOSIGPIPE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_NOSIGPIPE, 1)
+        sock.settimeout(timeout)
+        sock.connect(sock_path)
+        return "live"
+    except TimeoutError:
+        return "busy"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "missing"
+        if exc.errno == errno.ECONNREFUSED:
+            return "stale"
+        if exc.errno in (
+            errno.EAGAIN,
+            errno.EWOULDBLOCK,
+            errno.EINPROGRESS,
+            errno.ETIMEDOUT,
+            errno.EACCES,
+            errno.EPERM,
+        ):
+            return "busy"
+        return "error"
+    finally:
+        sock.close()
 
 
 def _unavailable(kind: str) -> Response:

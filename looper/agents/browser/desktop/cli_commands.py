@@ -12,6 +12,8 @@ Runs completely independently of ``looper serve``:
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 import plistlib
@@ -22,7 +24,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .client import DesktopClient
+from .client import DesktopClient, probe_socket_listener
 from .doctor import (
     install_launch_agent,
     request_desktop_permissions,
@@ -41,6 +43,40 @@ from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopServic
 from .smoke import DEFAULT_SMOKE_TARGET_BUNDLE, run_smoke
 
 DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
+SERVICE_LOCK_FILENAME = "service.lock"
+
+
+def _acquire_instance_lock(state_dir: Path) -> int | None:
+    lock_path = state_dir / SERVICE_LOCK_FILENAME
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
+
+
+def _release_instance_lock(lock_fd: int | None) -> None:
+    if lock_fd is None:
+        return
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
 
 
 def default_state_dir() -> Path:
@@ -313,95 +349,119 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state_dir, 0o700)
-    if socket_path.exists() or socket_path.is_symlink():
-        st = socket_path.lstat()
-        if not stat.S_ISSOCK(st.st_mode):
-            print(f"error: refusing to overwrite non-socket path {socket_path}", file=sys.stderr)
-            return 1
-        # Refuse to silently clobber a live listener; only clean stale socket if unconnectable.
-        probe = DesktopClient(socket_path, timeouts={"session.open": 0.5}).open_session()
-        if probe.code == "ok":
-            DesktopClient(socket_path).request(
-                "stop",
-                session_id=probe.body.get("session_id"),
-                capability=probe.body.get("capability"),
-            )
-            print(f"error: desktop-service already running on {socket_path}", file=sys.stderr)
-            return 1
-        if probe.code.startswith("in use by "):
-            print(f"error: desktop-service already running on {socket_path} ({probe.code})", file=sys.stderr)
-            return 1
-        socket_path.unlink(missing_ok=True)
-
-    if not args.fake_driver and sys.platform == "darwin":
-        executable, is_bundled = resolve_desktop_app_executable(state_dir)
-        if not is_bundled:
-            executable = compile_macos_helper(state_dir)
-        argv = [
-            str(executable),
-            "--serve",
-            "--socket",
-            str(socket_path),
-            "--state-dir",
-            str(state_dir),
-            "--audit-dir",
-            str(audit_dir),
-            "--idle-timeout",
-            str(idle_timeout_s),
-        ]
-        os.execv(str(executable), argv)
-
-    driver: Any
-    if args.fake_driver:
-        driver = SimulatedDesktopDriver()
-    else:
-        driver = MacOSDesktopDriver(state_dir)
-
-    service = DesktopService(
-        socket_path,
-        driver,
-        lease_dir=state_dir,
-        audit_dir=audit_dir,
-        idle_timeout_s=idle_timeout_s,
-        enabled=True,
-    )
-    stop_event = threading.Event()
-    emergency_event = threading.Event()
-
-    def _on_shutdown(_signum: int, _frame: Any) -> None:
-        stop_event.set()
-
-    def _on_emergency_stop(_signum: int, _frame: Any) -> None:
-        emergency_event.set()
-
-    prev_int = signal.getsignal(signal.SIGINT)
-    prev_term = signal.getsignal(signal.SIGTERM)
-    has_usr1 = hasattr(signal, "SIGUSR1")
-    prev_usr1 = signal.getsignal(signal.SIGUSR1) if has_usr1 else None
-    signal.signal(signal.SIGINT, _on_shutdown)
-    signal.signal(signal.SIGTERM, _on_shutdown)
-    if has_usr1:
-        signal.signal(signal.SIGUSR1, _on_emergency_stop)
+    lock_fd = _acquire_instance_lock(state_dir)
+    if lock_fd is None:
+        print(
+            f"error: desktop-service already running on {socket_path} (instance lock held)",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
-        service.start()
-        print(f"looper desktop-service listening on {socket_path}", flush=True)
-        while not stop_event.wait(timeout=0.25):
-            if emergency_event.is_set():
-                emergency_event.clear()
-                service.emergency_stop_all()
-            if service.endpoint.failure is not None:
-                print(f"error: desktop listener failed: {service.endpoint.failure}", file=sys.stderr)
+        if socket_path.exists() or socket_path.is_symlink():
+            st = socket_path.lstat()
+            if not stat.S_ISSOCK(st.st_mode):
+                print(f"error: refusing to overwrite non-socket path {socket_path}", file=sys.stderr)
                 return 1
+            # Never mutate session state or unlink a live/busy socket on probe timeout.
+            probe = probe_socket_listener(socket_path, timeout=0.5)
+            if probe == "live":
+                print(f"error: desktop-service already running on {socket_path}", file=sys.stderr)
+                return 1
+            if probe in ("busy", "error"):
+                print(
+                    f"error: desktop-service socket {socket_path} is {probe}; refusing to remove",
+                    file=sys.stderr,
+                )
+                return 1
+            if probe == "stale":
+                try:
+                    st_after = socket_path.lstat()
+                except FileNotFoundError:
+                    st_after = None
+                if (
+                    st_after is not None
+                    and stat.S_ISSOCK(st_after.st_mode)
+                    and st_after.st_dev == st.st_dev
+                    and st_after.st_ino == st.st_ino
+                ):
+                    socket_path.unlink(missing_ok=True)
+
+        if not args.fake_driver and sys.platform == "darwin":
+            executable, is_bundled = resolve_desktop_app_executable(state_dir)
+            if not is_bundled:
+                executable = compile_macos_helper(state_dir)
+            argv = [
+                str(executable),
+                "--serve",
+                "--socket",
+                str(socket_path),
+                "--state-dir",
+                str(state_dir),
+                "--audit-dir",
+                str(audit_dir),
+                "--idle-timeout",
+                str(idle_timeout_s),
+            ]
+            # Release the startup lock right before exec so the native daemon
+            # acquires and holds it for the full process lifetime.
+            _release_instance_lock(lock_fd)
+            lock_fd = None
+            os.execv(str(executable), argv)
+
+        driver: Any
+        if args.fake_driver:
+            driver = SimulatedDesktopDriver()
+        else:
+            driver = MacOSDesktopDriver(state_dir)
+
+        service = DesktopService(
+            socket_path,
+            driver,
+            lease_dir=state_dir,
+            audit_dir=audit_dir,
+            idle_timeout_s=idle_timeout_s,
+            enabled=True,
+        )
+        stop_event = threading.Event()
+        emergency_event = threading.Event()
+
+        def _on_shutdown(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+
+        def _on_emergency_stop(_signum: int, _frame: Any) -> None:
+            emergency_event.set()
+
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        has_usr1 = hasattr(signal, "SIGUSR1")
+        prev_usr1 = signal.getsignal(signal.SIGUSR1) if has_usr1 else None
+        signal.signal(signal.SIGINT, _on_shutdown)
+        signal.signal(signal.SIGTERM, _on_shutdown)
+        if has_usr1:
+            signal.signal(signal.SIGUSR1, _on_emergency_stop)
+
+        try:
+            service.start()
+            print(f"looper desktop-service listening on {socket_path}", flush=True)
+            while not stop_event.wait(timeout=0.25):
+                if emergency_event.is_set():
+                    emergency_event.clear()
+                    service.emergency_stop_all()
+                if service.endpoint.failure is not None:
+                    print(f"error: desktop listener failed: {service.endpoint.failure}", file=sys.stderr)
+                    return 1
+        finally:
+            service.close()
+            if hasattr(driver, "close"):
+                driver.close()
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+            if has_usr1 and prev_usr1 is not None:
+                signal.signal(signal.SIGUSR1, prev_usr1)
+        return 0
     finally:
-        service.close()
-        if hasattr(driver, "close"):
-            driver.close()
-        signal.signal(signal.SIGINT, prev_int)
-        signal.signal(signal.SIGTERM, prev_term)
-        if has_usr1 and prev_usr1 is not None:
-            signal.signal(signal.SIGUSR1, prev_usr1)
-    return 0
+        _release_instance_lock(lock_fd)
 
 
 def _print_output(payload: dict[str, Any], *, as_json: bool) -> None:

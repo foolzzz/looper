@@ -31,6 +31,7 @@ import {
   type ServerLiveSummary,
   createDirectTask,
   decryptSecretSafe,
+  decryptSecretSafeDetailed,
   directHttpRequest,
   discoverLocalServerUrl,
   encryptSecretSafe,
@@ -156,6 +157,7 @@ import {
   readMacFrontmostApp,
 } from "../core/context-snap";
 import {
+  CoalescedRefreshScheduler,
   type DesktopRealtimeEvent,
   MainSseClient,
   isBotMailOperatorEscalation,
@@ -238,6 +240,7 @@ import type { AppQuitPolicy, EngineMode } from "../core/standalone-state";
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
 const SSE_TRAY_REFRESH_DEBOUNCE_MS = 250;
+const SSE_TRAY_REFRESH_MAX_WAIT_MS = 1_500;
 const OFFLINE_RETRY_MS = 3_000;
 const WINDOW_STATE_SAVE_DEBOUNCE_MS = 250;
 const QUICK_ASK_WIDTH = 680;
@@ -307,13 +310,40 @@ let shortcutManager: GlobalShortcutManager | null = null;
 let isQuitting = false;
 let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
-let trayRefreshDebounceTimer: NodeJS.Timeout | null = null;
-let fleetResyncDebounceTimer: NodeJS.Timeout | null = null;
+let activeServerGeneration = 0;
 let mainSseClient: MainSseClient | null = null;
 const localAutoAuthGuard = new LocalAutoAuthGuard({
   maxAttempts: 2,
   windowMs: 30_000,
   cooldownMs: 1_500,
+});
+const inFlightWindowReloads = new Set<number>();
+const traySummaryRefreshScheduler = new CoalescedRefreshScheduler({
+  debounceMs: SSE_TRAY_REFRESH_DEBOUNCE_MS,
+  maxWaitMs: SSE_TRAY_REFRESH_MAX_WAIT_MS,
+  task: async () => {
+    if (IS_HEADLESS_MODE || isQuitting) return;
+    await pollSummaryNow(activeServerGeneration);
+  },
+});
+const fleetPulseResyncScheduler = new CoalescedRefreshScheduler({
+  debounceMs: SSE_TRAY_REFRESH_DEBOUNCE_MS,
+  maxWaitMs: SSE_TRAY_REFRESH_MAX_WAIT_MS,
+  task: async () => {
+    if (IS_HEADLESS_MODE || isQuitting) return;
+    const gen = activeServerGeneration;
+    try {
+      const auth = await getActiveServerAuthParams();
+      if (gen !== activeServerGeneration) return;
+      const snap = await fetchFleetPulseSnapshot({ ...auth, limit: 30 });
+      if (gen !== activeServerGeneration) return;
+      if (snap) {
+        fleetPulseStore.applySnapshot(snap);
+      }
+    } catch {
+      // Ignore transient fleet pulse resync failures
+    }
+  },
 });
 const fleetPulseStore = new FleetPulseStore({
   coalesceMs: 250,
@@ -1013,10 +1043,10 @@ function getBearerForServer(server: LooperServerEntry): string | null {
   if (server.authMode === "device_token") {
     const cached = activeServerTokens.get(server.id);
     if (cached) return cached;
-    const decrypted = decryptSecret(server.encryptedTokenB64);
-    if (decrypted) {
-      activeServerTokens.set(server.id, decrypted);
-      return decrypted;
+    const decoded = decryptSecretSafeDetailed(server.encryptedTokenB64, safeStorage);
+    if (decoded.status === "ok" && decoded.value) {
+      activeServerTokens.set(server.id, decoded.value);
+      return decoded.value;
     }
   }
   return null;
@@ -1069,29 +1099,46 @@ async function recoverLocalLoopbackSession(
   if (isQuitting || webContents.isDestroyed() || !shouldAutoAuthLocalServer(server, targetUrl)) {
     return false;
   }
+  const gen = activeServerGeneration;
   const partSession = session.fromPartition(`persist:looper-${server.id}`);
-  const outcome = await localAutoAuthGuard.run(async () => {
+  const outcome = await localAutoAuthGuard.runCoalesced(async () => {
     const res = await ensureLocalSessionCookieForPartition(server, targetUrl, partSession);
-    if (!res.authenticated) {
-      return false;
+    return res.authenticated;
+  });
+  if (!outcome.ok || isQuitting || gen !== activeServerGeneration) {
+    return false;
+  }
+  if (!webContents.isDestroyed() && !inFlightWindowReloads.has(webContents.id)) {
+    const currentUrl = webContents.getURL();
+    let shouldReload = !currentUrl || isLoginRedirectUrl(currentUrl, targetUrl);
+    if (!shouldReload && currentUrl) {
+      try {
+        shouldReload = new URL(currentUrl).origin === new URL(targetUrl).origin;
+      } catch {
+        shouldReload = false;
+      }
     }
-    if (!webContents.isDestroyed()) {
-      const currentUrl = webContents.getURL();
+    if (shouldReload) {
       const destination =
         !currentUrl || isLoginRedirectUrl(currentUrl, targetUrl)
           ? (fallbackUrl ?? defaultWorkLandingUrl(targetUrl))
           : currentUrl;
+      const wcId = webContents.id;
+      inFlightWindowReloads.add(wcId);
       try {
         await webContents.loadURL(destination);
       } catch {
         // Ignore navigation aborted by a concurrent user navigation.
+      } finally {
+        inFlightWindowReloads.delete(wcId);
       }
     }
-    void pollSummaryNow();
+  }
+  if (!outcome.shared) {
+    void pollSummaryNow(gen);
     ensureMainSseClientStarted(true);
-    return true;
-  });
-  return outcome.ok;
+  }
+  return true;
 }
 
 function attachLoopbackLoginRecoveryListeners(
@@ -1437,23 +1484,7 @@ function broadcastFleetPulse(snapshot: FleetPulseSnapshot): void {
 
 function scheduleFleetPulseResync(): void {
   if (IS_HEADLESS_MODE || isQuitting) return;
-  if (fleetResyncDebounceTimer) {
-    clearTimeout(fleetResyncDebounceTimer);
-  }
-  fleetResyncDebounceTimer = setTimeout(() => {
-    fleetResyncDebounceTimer = null;
-    void (async () => {
-      try {
-        const auth = await getActiveServerAuthParams();
-        const snap = await fetchFleetPulseSnapshot({ ...auth, limit: 30 });
-        if (snap) {
-          fleetPulseStore.applySnapshot(snap);
-        }
-      } catch {
-        // Ignore transient fleet pulse resync failures
-      }
-    })();
-  }, SSE_TRAY_REFRESH_DEBOUNCE_MS);
+  fleetPulseResyncScheduler.trigger();
 }
 
 function broadcastShellState(): void {
@@ -1607,22 +1638,17 @@ function ensureFallbackPolling(): void {
 }
 
 function clearTrayRefreshDebounce(): void {
-  if (trayRefreshDebounceTimer) {
-    clearTimeout(trayRefreshDebounceTimer);
-    trayRefreshDebounceTimer = null;
-  }
+  traySummaryRefreshScheduler.cancel();
+  fleetPulseResyncScheduler.cancel();
 }
 
 function scheduleTraySummaryRefresh(): void {
   if (IS_HEADLESS_MODE || isQuitting) return;
-  clearTrayRefreshDebounce();
-  trayRefreshDebounceTimer = setTimeout(() => {
-    trayRefreshDebounceTimer = null;
-    void pollSummaryNow();
-  }, SSE_TRAY_REFRESH_DEBOUNCE_MS);
+  traySummaryRefreshScheduler.trigger();
 }
 
 function stopQuickAskReplyStream(): void {
+  quickAskReplyStreamSeq += 1;
   const current = activeQuickAskReplyStream;
   activeQuickAskReplyStream = null;
   if (current) {
@@ -1822,9 +1848,34 @@ function defaultWorkLandingUrl(baseUrl: string): string {
   return parsed.hash ? parsed.toString() : `${parsed.origin}/#work`;
 }
 
+function resetActiveServerProjection(): void {
+  latestWaitingUserGates = [];
+  latestWaitingUserGatesTotal = 0;
+  latestAttentionTotal = null;
+  latestNeedsYouWorkItems = [];
+  latestNeedsYouWorkItemsTotal = 0;
+  latestBotCollabSummary = null;
+  latestBlockedContractGates.clear();
+  latestRunningTasks = [];
+  latestConsensusConcernsByTask.clear();
+  lastNeedsYouCount = 0;
+  lastWaitingGateKeys = new Set<string>();
+  lastRunningTasksMap = new Map<string, TrayRunningTaskItem>();
+  lastRunningTasksCount = 0;
+  hasCompletedInitialPoll = false;
+  fleetPulseStore.setOffline();
+}
+
 async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated: boolean }> {
+  const gen = ++activeServerGeneration;
   clearOfflineRetry();
+  clearTrayRefreshDebounce();
+  stopFallbackPolling();
+  mainSseClient?.stop();
+  stopQuickAskReplyStream();
   localAutoAuthGuard.reset();
+  resetActiveServerProjection();
+
   const server = getActiveServer();
   let targetUrl = getEffectiveUrl(server);
 
@@ -1835,6 +1886,9 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       pinnedSha256: server.certSha256,
       timeoutMs: 800,
     });
+    if (gen !== activeServerGeneration) {
+      return { loadedUrl: "", authenticated: false };
+    }
     targetUrl = selected.url;
     activeServerResolvedUrls.set(server.id, targetUrl);
   }
@@ -1845,10 +1899,19 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
 
   if (shouldAutoAuthLocalServer(server, targetUrl)) {
     const cookieAuth = await ensureLocalSessionCookieForPartition(server, targetUrl, partSession);
+    if (gen !== activeServerGeneration) {
+      return { loadedUrl: "", authenticated: false };
+    }
     if (cookieAuth.authenticated) {
       try {
         await view.webContents.loadURL(landingUrl);
-        await pollSummaryNow();
+        if (gen !== activeServerGeneration) {
+          return { loadedUrl: "", authenticated: false };
+        }
+        await pollSummaryNow(gen);
+        if (gen !== activeServerGeneration) {
+          return { loadedUrl: "", authenticated: false };
+        }
         ensureMainSseClientStarted(true);
         return { loadedUrl: view.webContents.getURL(), authenticated: true };
       } catch {
@@ -1862,13 +1925,21 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       bearerToken: token,
       pinnedSha256: server.certSha256,
     });
+    if (gen !== activeServerGeneration) {
+      return { loadedUrl: "", authenticated: false };
+    }
     latestSummary = summary;
     broadcastShellState();
     if (!summary.reachable) {
       await showOfflineStatusPage();
+      if (gen !== activeServerGeneration) {
+        return { loadedUrl: "", authenticated: false };
+      }
       if (!IS_HEADLESS_MODE) {
         offlineRetryTimer = setTimeout(() => {
-          void attachActiveServer();
+          if (gen === activeServerGeneration) {
+            void attachActiveServer();
+          }
         }, OFFLINE_RETRY_MS);
       }
       return { loadedUrl: "offline://local", authenticated: false };
@@ -1876,14 +1947,25 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
 
     try {
       await view.webContents.loadURL(landingUrl);
-      await pollSummaryNow();
+      if (gen !== activeServerGeneration) {
+        return { loadedUrl: "", authenticated: false };
+      }
+      await pollSummaryNow(gen);
+      if (gen !== activeServerGeneration) {
+        return { loadedUrl: "", authenticated: false };
+      }
       ensureMainSseClientStarted(true);
       return { loadedUrl: view.webContents.getURL(), authenticated: cookieAuth.authenticated };
     } catch {
+      if (gen !== activeServerGeneration) {
+        return { loadedUrl: "", authenticated: false };
+      }
       await showOfflineStatusPage();
-      if (!IS_HEADLESS_MODE) {
+      if (!IS_HEADLESS_MODE && gen === activeServerGeneration) {
         offlineRetryTimer = setTimeout(() => {
-          void attachActiveServer();
+          if (gen === activeServerGeneration) {
+            void attachActiveServer();
+          }
         }, OFFLINE_RETRY_MS);
       }
       return { loadedUrl: "offline://local", authenticated: false };
@@ -1891,7 +1973,13 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
   }
 
   await view.webContents.loadURL(landingUrl);
-  await pollSummaryNow();
+  if (gen !== activeServerGeneration) {
+    return { loadedUrl: "", authenticated: false };
+  }
+  await pollSummaryNow(gen);
+  if (gen !== activeServerGeneration) {
+    return { loadedUrl: "", authenticated: false };
+  }
   ensureMainSseClientStarted(true);
   return { loadedUrl: view.webContents.getURL(), authenticated: true };
 }
@@ -1999,7 +2087,7 @@ function dispatchQuietAwareNotification(params: {
   return true;
 }
 
-async function pollSummaryNow(): Promise<ServerLiveSummary> {
+async function pollSummaryNow(expectedGen: number = activeServerGeneration): Promise<ServerLiveSummary> {
   const { server, baseUrl, bearerToken, cookieHeader, pinnedSha256 } = await getActiveServerAuthParams();
   const auth: ServerAuthParams = { baseUrl, bearerToken, cookieHeader, pinnedSha256 };
   const summary = await fetchServerSummary({
@@ -2008,12 +2096,14 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
     cookieHeader,
     pinnedSha256,
   });
+  if (expectedGen !== activeServerGeneration || getActiveServer().id !== server.id) {
+    return summary;
+  }
 
   const previousNeedsYou = lastNeedsYouCount;
   const previousGateKeys = lastWaitingGateKeys;
   const previousRunningMap = lastRunningTasksMap;
   const previousRunningCount = lastRunningTasksCount;
-  latestSummary = summary;
 
   if (summary.reachable) {
     const [gatesResult, attentionCount, runningTasks, fleetPulse, workItemsRes, botCollabRes] =
@@ -2041,6 +2131,10 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
         })),
         fetchBotCollabSummary(auth, { limit: 12 }).catch(() => null),
       ]);
+    if (expectedGen !== activeServerGeneration || getActiveServer().id !== server.id) {
+      return summary;
+    }
+    latestSummary = summary;
     latestWaitingUserGates = gatesResult.gates;
     latestWaitingUserGatesTotal = gatesResult.total;
     latestAttentionTotal = attentionCount;
@@ -2058,6 +2152,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
       }
     }
   } else {
+    latestSummary = summary;
     latestWaitingUserGates = [];
     latestWaitingUserGatesTotal = 0;
     latestAttentionTotal = null;
@@ -5352,10 +5447,24 @@ function registerIpcHandlers(): void {
         return { ok: false, error: "Missing correlationId" };
       }
       stopQuickAskReplyStream();
-      const runId = `qa-stream-${++quickAskReplyStreamSeq}`;
+      const mySeq = ++quickAskReplyStreamSeq;
+      const serverGen = activeServerGeneration;
+      const runId = `qa-stream-${mySeq}`;
       const sender = event.sender;
       try {
         const auth = await getActiveServerAuthParams();
+        const windowAlive =
+          !sender.isDestroyed() &&
+          quickAskWindow !== null &&
+          !quickAskWindow.isDestroyed() &&
+          quickAskWindow.isVisible();
+        if (
+          mySeq !== quickAskReplyStreamSeq ||
+          serverGen !== activeServerGeneration ||
+          !windowAlive
+        ) {
+          return { ok: false, error: "Watch cancelled" };
+        }
         let streamAbort: (() => void) | null = null;
         let abortedBeforeReady = false;
         activeQuickAskReplyStream = {
@@ -5366,7 +5475,13 @@ function registerIpcHandlers(): void {
           },
         };
         const emit = (payload: Record<string, unknown>) => {
-          if (activeQuickAskReplyStream?.runId !== runId) return;
+          if (
+            activeQuickAskReplyStream?.runId !== runId ||
+            mySeq !== quickAskReplyStreamSeq ||
+            serverGen !== activeServerGeneration
+          ) {
+            return;
+          }
           if (!sender.isDestroyed()) {
             sender.send("looper-shell:quick-ask-reply-event", { runId, ...payload });
           }
