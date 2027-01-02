@@ -168,4 +168,111 @@ describe("TaskBoardPage", () => {
 
     expect(container.textContent).toContain("Legacy Task");
   });
+
+  it("renders raw Needs You payloads without top-level options and supports user_gate cards safely", async () => {
+    vi.mocked(fetchTaskBoard).mockResolvedValueOnce({
+      columns: { planned: 0, in_progress: 0, needs_you: 2, waiting: 0, done: 0 },
+      items: [
+        {
+          card_id: "task:t-wi-raw",
+          task_id: "t-wi-raw",
+          work_item_id: "wi-raw",
+          title: "Work item without top-level options",
+          status: "running",
+          board_column: "needs_you",
+          active_workers: [],
+          active_worker_count: 0,
+          diff_changed_files: 0,
+          needs_you: {
+            item_id: "wi-raw",
+            source: "work_item",
+            question: "Ship to staging?",
+            asks: [
+              {
+                id: "ask-raw",
+                question: "Ship to staging?",
+                options: [{ key: "ship", label: "Ship it" }],
+                recommended_index: 0,
+              },
+            ],
+            recommended_index: 0,
+          } as never,
+          elapsed_seconds: 30,
+          cost_usd: 0.1,
+        },
+        {
+          card_id: "task:t-gate-raw",
+          task_id: "t-gate-raw",
+          title: "Open user gate task",
+          status: "waiting_user",
+          board_column: "needs_you",
+          active_workers: [],
+          active_worker_count: 0,
+          diff_changed_files: 0,
+          needs_you: {
+            item_id: null,
+            source: "user_gate",
+            question: "Approve design tradeoff",
+            asks: [],
+            recommended_index: null,
+          } as never,
+          elapsed_seconds: 45,
+          cost_usd: 0.2,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<TaskBoardPage onOpenTask={vi.fn()} />);
+    });
+
+    expect(container.textContent).toContain("Work item without top-level options");
+    expect(container.textContent).toContain("Open user gate task");
+    expect(container.textContent).toContain("Approve design tradeoff");
+  });
+
+  it("handles standalone work items with null task_id during search and click navigation", async () => {
+    const onOpenTask = vi.fn();
+    const onOpenWorkItem = vi.fn();
+    vi.mocked(fetchTaskBoard).mockResolvedValue({
+      columns: { planned: 1, in_progress: 0, needs_you: 0, waiting: 0, done: 0 },
+      items: [
+        {
+          card_id: "work_item:wi-standalone",
+          task_id: null,
+          work_item_id: "wi-standalone",
+          title: "Plan roadmap",
+          summary: "sample standalone work item",
+          status: "planned",
+          board_column: "planned",
+          active_workers: [],
+          active_worker_count: 0,
+          diff_changed_files: 0,
+          elapsed_seconds: 10,
+          cost_usd: 0,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<TaskBoardPage onOpenTask={onOpenTask} onOpenWorkItem={onOpenWorkItem} />);
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('[data-board-search=""]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "sample");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const card = container.querySelector<HTMLElement>('[data-task-board-card="wi-standalone"]')!;
+    expect(card).not.toBeNull();
+
+    await act(async () => {
+      card.click();
+    });
+
+    expect(onOpenTask).not.toHaveBeenCalled();
+    expect(onOpenWorkItem).toHaveBeenCalledWith("wi-standalone");
+  });
 });

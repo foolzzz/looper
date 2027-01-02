@@ -60,15 +60,36 @@ _PR_STATUS = _object(
     closed=True,
 )
 
+_NEEDS_YOU_OPTION = _object(
+    {
+        "key": _STR,
+        "label": _STR,
+        "description": _NULL_STR,
+        "recommended": _BOOL,
+    },
+    ["key", "label"],
+    closed=True,
+)
+
 _NEEDS_YOU_PAYLOAD = _object(
     {
         "item_id": _NULL_STR,
+        "step_id": _NULL_STR,
         "source": _STR,
+        "version": _NULL_INT,
+        "title": _STR,
         "question": _STR,
+        "prompt": _NULL_STR,
+        "ask_id": _NULL_STR,
         "asks": _array(_OPEN_OBJ),
+        "options": _array(_NEEDS_YOU_OPTION),
         "recommended_index": _NULL_INT,
+        "recommended_key": _NULL_STR,
+        "multi_select": _BOOL,
+        "allow_free_text": _BOOL,
         "since": _NULL_STR,
     },
+    ["item_id", "source", "question", "asks", "options", "recommended_index", "since"],
     closed=True,
 )
 
@@ -343,6 +364,45 @@ def _extract_pr_status(links: Sequence[Mapping[str, Any]], config: Mapping[str, 
     return None
 
 
+def _normalize_ask_options(
+    raw_options: Any,
+    recommended_index: int | None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    if not isinstance(raw_options, list):
+        return [], None
+    options: list[dict[str, Any]] = []
+    recommended_key: str | None = None
+    for idx, entry in enumerate(raw_options):
+        if isinstance(entry, Mapping):
+            raw_key = entry.get("key") or entry.get("id") or entry.get("value") or str(idx)
+            raw_label = entry.get("label") or entry.get("title") or raw_key
+            desc = entry.get("description")
+            is_rec = bool(entry.get("recommended")) or (
+                recommended_index is not None and idx == recommended_index
+            )
+            key = str(raw_key)
+            if is_rec and recommended_key is None:
+                recommended_key = key
+            options.append({
+                "key": key,
+                "label": str(raw_label),
+                "description": str(desc) if isinstance(desc, str) and desc else None,
+                "recommended": is_rec,
+            })
+        elif isinstance(entry, str) and entry.strip():
+            key = entry.strip()
+            is_rec = recommended_index is not None and idx == recommended_index
+            if is_rec and recommended_key is None:
+                recommended_key = key
+            options.append({
+                "key": key,
+                "label": key,
+                "description": None,
+                "recommended": is_rec,
+            })
+    return options, recommended_key
+
+
 def _build_needs_you(
     work_item: Mapping[str, Any] | None,
     open_gates: Sequence[Mapping[str, Any]],
@@ -358,23 +418,54 @@ def _build_needs_you(
         ]
         if work_item.get("status") == "needs_you" or pending_asks:
             first_ask = pending_asks[0] if pending_asks else (asks[0] if asks and isinstance(asks[0], Mapping) else {})
-            rec_idx = first_ask.get("recommended_index") if isinstance(first_ask, Mapping) else None
+            raw_rec_idx = first_ask.get("recommended_index") if isinstance(first_ask, Mapping) else None
+            rec_idx = int(raw_rec_idx) if isinstance(raw_rec_idx, int) and not isinstance(raw_rec_idx, bool) else None
+            options, rec_key = _normalize_ask_options(
+                first_ask.get("options") if isinstance(first_ask, Mapping) else None,
+                rec_idx,
+            )
+            title = str(work_item.get("title") or first_ask.get("question") or "Needs your decision")
+            question = str(first_ask.get("question") or work_item.get("title") or "Needs your decision")
+            prompt = str(first_ask.get("question") or work_item.get("summary") or "").strip() or None
+            raw_version = work_item.get("version")
+            version = int(raw_version) if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+            ask_id = str(first_ask.get("id") or "").strip() or None if isinstance(first_ask, Mapping) else None
             return {
                 "item_id": str(work_item["item_id"]),
+                "step_id": None,
                 "source": "work_item",
-                "question": str(first_ask.get("question") or work_item.get("title") or "Needs your decision"),
+                "version": version,
+                "title": title,
+                "question": question,
+                "prompt": prompt,
+                "ask_id": ask_id,
                 "asks": pending_asks or [a for a in asks if isinstance(a, Mapping)],
-                "recommended_index": int(rec_idx) if isinstance(rec_idx, int) else None,
+                "options": options,
+                "recommended_index": rec_idx,
+                "recommended_key": rec_key,
+                "multi_select": bool(first_ask.get("multi_select", False)) if isinstance(first_ask, Mapping) else False,
+                "allow_free_text": bool(first_ask.get("allow_free_text", True)) if isinstance(first_ask, Mapping) else True,
                 "since": _iso(work_item.get("needs_you_since") or work_item.get("updated_at")),
             }
     if open_gates:
         gate = open_gates[0]
+        topic = str(gate.get("topic") or "Waiting for your reply")
+        step_id = str(gate.get("step_id") or "").strip() or None
         return {
             "item_id": None,
+            "step_id": step_id,
             "source": "user_gate",
-            "question": str(gate.get("topic") or "Waiting for your reply"),
+            "version": None,
+            "title": topic,
+            "question": topic,
+            "prompt": topic,
+            "ask_id": None,
             "asks": [],
+            "options": [],
             "recommended_index": None,
+            "recommended_key": None,
+            "multi_select": False,
+            "allow_free_text": False,
             "since": _iso(gate.get("created_at")),
         }
     return None
@@ -469,7 +560,7 @@ async def build_task_board(
         work_item_rows = await conn.fetch(
             f"""
             SELECT item_id, title, summary, status, priority, manager_id, project_id,
-                   session_key, worker_dispatch_id, asks_json, answers_json,
+                   session_key, worker_dispatch_id, version, asks_json, answers_json,
                    needs_you_since, created_at, updated_at, closed_at
             FROM work_items
             {w_where}
@@ -529,7 +620,7 @@ async def build_task_board(
         if task_ids:
             gate_rows = await conn.fetch(
                 """
-                SELECT task_id, topic, created_at
+                SELECT step_id, task_id, topic, created_at
                 FROM task_user_gates
                 WHERE task_id = ANY($1::text[]) AND state IN ('open', 'discussing')
                 ORDER BY created_at ASC
@@ -785,7 +876,7 @@ async def build_task_workspace(
         cost_usd = 0.0
         if tid:
             grows = await conn.fetch(
-                "SELECT task_id, topic, created_at FROM task_user_gates "
+                "SELECT step_id, task_id, topic, created_at FROM task_user_gates "
                 "WHERE task_id = $1 AND state IN ('open', 'discussing') ORDER BY created_at ASC",
                 tid,
             )
@@ -821,7 +912,17 @@ async def build_task_workspace(
                 host_ref.strip(),
             )
             if hrow:
-                execution_host = dict(hrow)
+                execution_host = {
+                    "host_id": str(hrow["host_id"]),
+                    "name": str(hrow["name"] or hrow["host_id"]),
+                    "host_kind": str(hrow["host_kind"]) if hrow.get("host_kind") is not None else None,
+                    "ssh_host": str(hrow["ssh_host"]) if hrow.get("ssh_host") is not None else None,
+                    "remote_workdir": str(hrow["remote_workdir"]) if hrow.get("remote_workdir") is not None else None,
+                    "enabled": bool(hrow.get("enabled", True)),
+                    "last_doctor_status": (
+                        str(hrow["last_doctor_status"]) if hrow.get("last_doctor_status") is not None else None
+                    ),
+                }
 
     needs_you = _build_needs_you(wi, gates)
     board_column = classify_board_column(

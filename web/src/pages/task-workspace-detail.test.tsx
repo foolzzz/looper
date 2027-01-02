@@ -7,8 +7,9 @@ import {
   TaskWorkspaceDetailPage,
 } from "@/pages/task-workspace-detail";
 import { fetchTaskWorkspace } from "@/lib/api-dashboard";
-import { fetchTaskConversation, fetchTaskDetail } from "@/lib/api";
+import { fetchTaskConversation, fetchTaskDetail, sendChat } from "@/lib/api";
 import { listLiveWorkers, sendToLiveWorker } from "@/lib/api-live-workers";
+import { callV1, V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api-dashboard", async (original) => ({
   ...(await original<typeof import("@/lib/api-dashboard")>()),
@@ -18,7 +19,11 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   fetchTaskDetail: vi.fn(),
   fetchTaskConversation: vi.fn(),
-  sendChatMessage: vi.fn(),
+  sendChat: vi.fn(),
+}));
+vi.mock("@/lib/v1", async (original) => ({
+  ...(await original<typeof import("@/lib/v1")>()),
+  callV1: vi.fn(),
 }));
 vi.mock("@/lib/api-live-workers", async (original) => ({
   ...(await original<typeof import("@/lib/api-live-workers")>()),
@@ -29,7 +34,9 @@ vi.mock("@/lib/polling", () => ({
   startRealtimeTopic: vi.fn(() => () => {}),
 }));
 vi.mock("@/components/worktree-live-diff-viewer", () => ({
-  WorktreeLiveDiffViewer: () => <div data-mock-diff="">Mock Diff</div>,
+  WorktreeLiveDiffViewer: ({ remoteHostId }: { remoteHostId?: string | null }) => (
+    <div data-mock-diff="" data-remote-host-id={remoteHostId ?? ""}>Mock Diff</div>
+  ),
 }));
 vi.mock("@/components/embedded-browser-pane", () => ({
   EmbeddedBrowserPane: () => <div data-mock-browser="">Mock Browser</div>,
@@ -158,5 +165,112 @@ describe("TaskWorkspaceDetailPage", () => {
       backBtn.click();
     });
     expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders registered execution_host object safely using host name without crashing", async () => {
+    vi.mocked(fetchTaskWorkspace).mockResolvedValueOnce({
+      task_id: "task-remote",
+      title: "Remote Build Task",
+      status: "running",
+      board_column: "in_progress",
+      work_dir: "/remote/repo",
+      worktree_key: "wt-remote",
+      execution_host: {
+        host_id: "host-devbox-01",
+        name: "devbox-prod",
+        host_kind: "ssh",
+        ssh_host: "devbox.internal",
+        enabled: true,
+      },
+      diff_changed_files: 0,
+      elapsed_seconds: 60,
+      cost_usd: 0.25,
+      active_workers: [],
+    });
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-remote" onBack={vi.fn()} />);
+    });
+
+    const badge = container.querySelector('[data-execution-host-badge=""]');
+    expect(badge?.textContent).toContain("devbox-prod");
+    expect(badge?.textContent).not.toContain("[object Object]");
+  });
+
+  it("renders Needs You payloads without top-level options safely for both work_item and user_gate", async () => {
+    vi.mocked(fetchTaskWorkspace).mockResolvedValueOnce({
+      task_id: "task-gate",
+      title: "Gate Waiting Task",
+      status: "waiting_user",
+      board_column: "needs_you",
+      worktree_key: "wt-gate",
+      diff_changed_files: 0,
+      elapsed_seconds: 30,
+      cost_usd: 0.1,
+      active_workers: [],
+      needs_you: {
+        item_id: null,
+        source: "user_gate",
+        question: "Confirm production cutover",
+        asks: [],
+        recommended_index: null,
+      } as never,
+    });
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-gate" onBack={vi.fn()} />);
+    });
+
+    expect(container.textContent).toContain("Confirm production cutover");
+  });
+
+  it("sends chat composer messages with a structured target object and message_id", async () => {
+    vi.mocked(sendChat).mockResolvedValueOnce({ correlation_id: "corr-123" });
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-99" onBack={vi.fn()} />);
+    });
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="发送任务消息"], input[aria-label="Send task message"]')!;
+    expect(input).not.toBeNull();
+    const form = input.closest("form")!;
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "Check test failures");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(sendChat).toHaveBeenCalledTimes(1);
+    const [text, _sessionId, messageId, target] = vi.mocked(sendChat).mock.calls[0];
+    expect(text).toBe("Check test failures");
+    expect(typeof messageId).toBe("string");
+    expect((messageId ?? "").length).toBeGreaterThan(0);
+    expect(target).toEqual({ kind: "planner", task_id: "task-99" });
+  });
+
+  it("does not fall back to tasks/done when tasks/archive returns 404", async () => {
+    vi.mocked(callV1).mockRejectedValueOnce(new V1Error(404, "not_found", "archive endpoint unavailable"));
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-99" onBack={vi.fn()} />);
+    });
+
+    const archiveBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="归档任务"], button[aria-label="Archive task"]',
+    )!;
+    expect(archiveBtn).not.toBeNull();
+
+    await act(async () => {
+      archiveBtn.click();
+    });
+
+    const calledPaths = vi.mocked(callV1).mock.calls.map((c) => c[0]);
+    expect(calledPaths).toEqual(["/api/v1/tasks/archive"]);
+    expect(calledPaths).not.toContain("/api/v1/tasks/done");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("archive");
   });
 });
