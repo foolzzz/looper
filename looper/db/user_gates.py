@@ -278,22 +278,48 @@ async def gate_state(step_id: str, *, pool: asyncpg.Pool | None = None) -> str |
     return await pool.fetchval("SELECT state FROM task_user_gates WHERE step_id = $1", step_id)
 
 
-async def is_waiting_for_planner(step_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> bool:
-    """Whether the gate currently has an undelivered user message waiting for the Planner."""
+async def is_waiting_for_planner(
+    step_id: str,
+    *,
+    after_message_id: int | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Whether the gate has an undelivered user message waiting for the Planner.
+
+    When ``after_message_id`` is provided, only checks for undelivered user replies
+    created after that message ID (e.g. a reply arriving after a reminder was queued).
+    """
     pool = pool or get_pool()
-    val = await pool.fetchval(
-        """
-        SELECT EXISTS (
-            SELECT 1
-            FROM task_user_gates g
-            JOIN task_user_gate_messages m ON m.step_id = g.step_id
-            WHERE g.step_id = $1
-              AND m.role = 'user'
-              AND m.id > GREATEST(g.delivered_through, g.failed_through)
+    if after_message_id is not None:
+        val = await pool.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM task_user_gates g
+                JOIN task_user_gate_messages m ON m.step_id = g.step_id
+                WHERE g.step_id = $1
+                  AND m.role = 'user'
+                  AND m.id > $2
+                  AND m.id > GREATEST(g.delivered_through, g.failed_through)
+            )
+            """,
+            step_id,
+            int(after_message_id),
         )
-        """,
-        step_id,
-    )
+    else:
+        val = await pool.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM task_user_gates g
+                JOIN task_user_gate_messages m ON m.step_id = g.step_id
+                WHERE g.step_id = $1
+                  AND m.role = 'user'
+                  AND m.id > GREATEST(g.delivered_through, g.failed_through)
+            )
+            """,
+            step_id,
+        )
     return bool(val)
 
 

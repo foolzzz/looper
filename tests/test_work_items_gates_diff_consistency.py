@@ -276,6 +276,7 @@ def test_worktree_diff_no_target_rolls_back_and_suppresses_sse(monkeypatch: pyte
         async def _fake_find_target(**kwargs: Any):
             return None
 
+        monkeypatch.setattr(wt_diff, "is_worktree_diff_enabled", AsyncMock(return_value=True))
         monkeypatch.setattr(db_comments, "claim_open_comments", _fake_claim)
         monkeypatch.setattr(db_comments, "reopen_comments", _fake_reopen)
         monkeypatch.setattr(wt_diff, "_find_target_worker", _fake_find_target)
