@@ -234,6 +234,14 @@ def _blob_kind_for(container, key, root_body) -> str:
     return 'message'
 
 
+class _PartsMap(dict):
+    """Route-local parts dict carrying a non-iterated reference to capture blobs for legacy join_request callers."""
+
+    def __init__(self, blobs: dict[str, tuple[str, Any]] | None = None):
+        super().__init__()
+        self._blobs: dict[str, tuple[str, Any]] = blobs if blobs is not None else {}
+
+
 def split_request_blobs(body, path, *, min_message_bytes: int = BLOB_MIN_BYTES):
     """Split a request into a skeleton plus route-local parts and cross-route sanitized ``llmrec_blobs``.
 
@@ -244,8 +252,8 @@ def split_request_blobs(body, path, *, min_message_bytes: int = BLOB_MIN_BYTES):
     Returns ``(skeleton, parts, blobs, system_blob_hash, sanitized_changed)``.
     """
     skeleton = deepcopy(body)
-    parts: dict[str, Any] = {}
     blobs: dict[str, tuple[str, Any]] = {}
+    parts: dict[str, Any] = _PartsMap(blobs)
     system_blob_hash: str | None = None
     sanitized_changed = False
 
@@ -285,6 +293,10 @@ def join_request(skeleton, parts, path, *, blobs=None):
                 sha = reference['$llmrec_blob']
                 if sha in blob_map:
                     container[key] = deepcopy(blob_map[sha])
+                elif sha in parts:
+                    container[key] = deepcopy(parts[sha])
+                elif isinstance(getattr(parts, '_blobs', None), dict) and sha in parts._blobs:
+                    container[key] = deepcopy(parts._blobs[sha][1])
                 else:
                     container[key] = deepcopy(parts[sha])
     return body
