@@ -15,8 +15,9 @@ from typing import Any
 
 from ..claude_cli import iter_lines
 from ..log_redaction import redact, redact_diagnostic, strip_ansi
+from ..run_usage import Usage
 from .channel import DeliveryAttempt, DeliveryResult, RoomSteerWindow, delivery_attempt
-from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call
+from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream, _tool_call, codex_total_usage
 
 logger = logging.getLogger(__name__)
 _DEFAULT_REQUEST_TIMEOUT_SEC = 4.0
@@ -95,13 +96,15 @@ def exec_events(method: str, params: Mapping[str, Any], usage: Mapping[str, Any]
         if not isinstance(turn, Mapping):
             return []
         if turn.get("status") == "completed":
-            totals = usage or {}
-            return [{"type": "turn.completed", "usage": {
-                "input_tokens": totals.get("inputTokens", 0),
-                "cached_input_tokens": totals.get("cachedInputTokens", 0),
-                "cache_write_input_tokens": totals.get("cacheWriteInputTokens", 0),
-                "output_tokens": totals.get("outputTokens", 0),
-            }}]
+            event: dict[str, Any] = {"type": "turn.completed"}
+            if isinstance(usage, Mapping) and usage:
+                event["usage"] = {
+                    "input_tokens": usage.get("inputTokens", 0),
+                    "cached_input_tokens": usage.get("cachedInputTokens", 0),
+                    "cache_write_input_tokens": usage.get("cacheWriteInputTokens", 0),
+                    "output_tokens": usage.get("outputTokens", 0),
+                }
+            return [event]
         error = turn.get("error") if isinstance(turn.get("error"), Mapping) else {}
         message = "the turn was interrupted" if turn.get("status") == "interrupted" \
             else error.get("message") or "the turn failed"
@@ -746,13 +749,21 @@ class _SharedAppServer:
                         if method == "thread/tokenUsage/updated":
                             token_usage = params.get("tokenUsage")
                             total = token_usage.get("total") if isinstance(token_usage, Mapping) else None
-                            if isinstance(total, Mapping):
+                            if isinstance(total, Mapping) and total:
                                 slot.last_usage = dict(total)
-                                if slot.queue is not None:
+                                cumulative = codex_total_usage(total)
+                                delta = cumulative.since(slot.stream.before)
+                                if slot.queue is not None and delta != Usage():
                                     slot.queue.put_nowait({
                                         "type": "system",
                                         "subtype": "codex_usage",
-                                        "usage": dict(slot.last_usage),
+                                        "usage_scope": "turn_delta",
+                                        "usage": {
+                                            "input_tokens": delta.input_tokens or 0,
+                                            "output_tokens": delta.output_tokens or 0,
+                                            "cache_read_input_tokens": delta.cache_read_tokens or 0,
+                                            "cache_creation_input_tokens": delta.cache_creation_tokens or 0,
+                                        },
                                     })
                             continue
                         translated: list[dict[str, Any]] = []
@@ -1422,13 +1433,21 @@ class CodexAppServerSession:
                     if method == "thread/tokenUsage/updated":
                         token_usage = params.get("tokenUsage")
                         total = token_usage.get("total") if isinstance(token_usage, Mapping) else None
-                        if isinstance(total, Mapping):
+                        if isinstance(total, Mapping) and total:
                             self._last_usage = dict(total)
-                            if self._turn_queue is not None:
+                            cumulative = codex_total_usage(total)
+                            delta = cumulative.since(self._stream.before)
+                            if self._turn_queue is not None and delta != Usage():
                                 self._turn_queue.put_nowait({
                                     "type": "system",
                                     "subtype": "codex_usage",
-                                    "usage": dict(self._last_usage),
+                                    "usage_scope": "turn_delta",
+                                    "usage": {
+                                        "input_tokens": delta.input_tokens or 0,
+                                        "output_tokens": delta.output_tokens or 0,
+                                        "cache_read_input_tokens": delta.cache_read_tokens or 0,
+                                        "cache_creation_input_tokens": delta.cache_creation_tokens or 0,
+                                    },
                                 })
                         continue
                     translated: list[dict[str, Any]] = []
@@ -1535,11 +1554,19 @@ class CodexAppServerSession:
                 yield event
         finally:
             if slot is not None and server is not None:
+                if slot.last_usage:
+                    latest_total = codex_total_usage(slot.last_usage)
+                    if latest_total != Usage():
+                        slot.stream.before = latest_total
                 server.unbind_turn(slot.turn_id)
                 slot.turn_id = None
                 if slot.queue is queue:
                     slot.queue = None
             else:
+                if self._last_usage:
+                    latest_total = codex_total_usage(self._last_usage)
+                    if latest_total != Usage():
+                        self._stream.before = latest_total
                 self._turn_id = None
                 if self._turn_queue is queue:
                     self._turn_queue = None
