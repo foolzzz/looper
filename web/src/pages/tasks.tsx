@@ -964,11 +964,16 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
           <TaskBoardPage
             projectId={projectFilter || undefined}
             onOpenTask={(id, opts) => {
+              if (!id) return;
               const p = new URLSearchParams();
               if (opts?.pane) p.set("pane", opts.pane);
               if (opts?.inspector) p.set("inspector", opts.inspector);
               const suffix = p.toString();
               onNavigate?.(encodeURIComponent(id), suffix);
+            }}
+            onOpenWorkItem={(itemId) => {
+              if (!itemId) return;
+              window.location.hash = `#work-items?item=${encodeURIComponent(itemId)}`;
             }}
             onCreateTask={openCreate}
           />

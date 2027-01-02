@@ -48,14 +48,18 @@ import {
   fetchTaskConversation,
   fetchTaskDetail,
   READY_STATUS,
+  sendChat,
   startReadyTask,
   startTask,
   stopTask,
+  type ChatTarget,
   type TaskDetail,
 } from "@/lib/api";
 import {
   fetchTaskWorkspace,
   isDashboardApiUnavailableError,
+  normalizeExecutionHost,
+  normalizeNeedsYouPayload,
   type TaskWorkspaceResponse,
 } from "@/lib/api-dashboard";
 import {
@@ -70,7 +74,7 @@ import { startRealtimeTopic } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
-import { callV1, V1Error } from "@/lib/v1";
+import { callV1 } from "@/lib/v1";
 import type { WorkbenchPaneId } from "@/lib/workbench-pane-store";
 
 export type TaskInspectorTabId = "workers" | "prompt" | "trace" | "collab";
@@ -172,6 +176,13 @@ export interface TaskWorkspaceDetailPageProps {
   onBack: () => void;
 }
 
+function createClientMessageId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function TaskWorkspaceDetailPage({
   taskId,
   initialPane = "chat",
@@ -183,6 +194,7 @@ export function TaskWorkspaceDetailPage({
   const [workspace, setWorkspace] = useState<TaskWorkspaceResponse | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetail | null>(null);
   const [liveWorkers, setLiveWorkers] = useState<LiveWorkerSummary[]>([]);
+  const [coordinatorMode, setCoordinatorMode] = useState<string | null>(null);
   const [conversation, setConversation] = useState<Array<{ id: string; role: string; text: string; ts?: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -257,6 +269,7 @@ export function TaskWorkspaceDetailPage({
       const workers = Array.isArray(workersListRes?.workers) ? workersListRes.workers : [];
       setTaskDetail(detailRes);
       setLiveWorkers(workers);
+      setCoordinatorMode(workersListRes?.coordinator_mode ?? null);
       if (ws) {
         setWorkspace(ws);
       } else if (detailRes) {
@@ -329,7 +342,16 @@ export function TaskWorkspaceDetailPage({
   const effectiveTitle = workspace?.title || taskDetail?.name || taskDetail?.requirement || taskId;
   const effectiveBranch = workspace?.branch || taskDetail?.task_workspace?.worktree?.branch || null;
   const effectiveWorktreeKey = workspace?.worktree_key || workspace?.work_dir || taskDetail?.work_dir || taskId;
-  const effectiveHost = workspace?.execution_host || null;
+  const effectiveHost = useMemo(
+    () => normalizeExecutionHost(workspace?.execution_host),
+    [workspace?.execution_host],
+  );
+  const effectiveHostId = effectiveHost?.host_id ?? null;
+  const effectiveHostLabel = effectiveHost?.name ?? null;
+  const normalizedNeedsYou = useMemo(
+    () => normalizeNeedsYouPayload(workspace?.needs_you),
+    [workspace?.needs_you],
+  );
   const effectiveCost = workspace?.cost_usd ?? taskDetail?.cost?.cost_usd ?? null;
   const activeWorkerCount = liveWorkers.filter((w) => w.state === "working" || w.state === "starting").length
     || workspace?.active_workers.length
@@ -383,15 +405,7 @@ export function TaskWorkspaceDetailPage({
         await stopTask(taskId).catch(() => {});
         await startTask(taskId);
       } else if (kind === "archive") {
-        try {
-          await callV1("/api/v1/tasks/archive", { task_id: taskId });
-        } catch (err) {
-          if (err instanceof V1Error && err.status === 404) {
-            await callV1("/api/v1/tasks/done", { task_id: taskId });
-          } else {
-            throw err;
-          }
-        }
+        await callV1("/api/v1/tasks/archive", { task_id: taskId });
       }
       await loadAll();
     } catch (err) {
@@ -407,11 +421,18 @@ export function TaskWorkspaceDetailPage({
     setSendingChat(true);
     setActionError("");
     try {
-      await callV1("/api/v1/operator_chat/send", { text, target: `planner-${taskId}` });
+      const useTaskTarget =
+        !taskDetail?.planner_id && Boolean(coordinatorMode) && coordinatorMode !== "planner";
+      const target: ChatTarget = useTaskTarget
+        ? { kind: "task", task_id: taskId }
+        : { kind: "planner", task_id: taskId };
+      const sessionId = useTaskTarget ? `task-chat:${taskId}` : undefined;
+      const messageId = createClientMessageId();
+      const res = await sendChat(text, sessionId, messageId, target);
       setChatDraft("");
       setConversation((prev) => [
         ...prev,
-        { id: `local-${Date.now()}`, role: "user", text, ts: new Date().toISOString() },
+        { id: res?.correlation_id || messageId, role: "user", text, ts: new Date().toISOString() },
       ]);
     } catch (err) {
       setActionError(errorText(err));
@@ -446,8 +467,8 @@ export function TaskWorkspaceDetailPage({
   };
 
   const handleNeedsYouSubmit = async (selection: { selectedKeys: string[]; note?: string }) => {
-    const ny = workspace?.needs_you;
-    if (!ny || decisionBusy) return;
+    const ny = normalizedNeedsYou;
+    if (!ny || !ny.item_id || ny.source === "user_gate" || decisionBusy) return;
     setDecisionBusy(true);
     setDecisionError(null);
     try {
@@ -460,7 +481,10 @@ export function TaskWorkspaceDetailPage({
             free_text: selection.note,
           },
         ],
-        { expected_version: ny.version, via: "dashboard" },
+        {
+          ...(typeof ny.version === "number" ? { expected_version: ny.version } : {}),
+          via: "dashboard",
+        },
       );
       setDecisionResolved(tx("已提交决策", "Submitted"));
       await loadAll();
@@ -486,22 +510,44 @@ export function TaskWorkspaceDetailPage({
         )}
 
         {/* Rich Card 1: Needs You Decision */}
-        {workspace?.needs_you && (
-          <ChatNeedsYouDecisionCard
-            id={workspace.needs_you.item_id}
-            title={workspace.needs_you.title}
-            summary={workspace.needs_you.prompt ?? undefined}
-            options={workspace.needs_you.options.map((opt) => ({
-              key: opt.key,
-              label: opt.label,
-              description: opt.description ?? undefined,
-              recommended: opt.recommended || opt.key === workspace.needs_you?.recommended_key,
-            }))}
-            submitting={decisionBusy}
-            resolvedLabel={decisionResolved}
-            error={decisionError}
-            onSubmit={handleNeedsYouSubmit}
-          />
+        {normalizedNeedsYou && (
+          normalizedNeedsYou.source !== "user_gate" && normalizedNeedsYou.item_id ? (
+            <ChatNeedsYouDecisionCard
+              id={normalizedNeedsYou.item_id}
+              title={normalizedNeedsYou.title}
+              summary={normalizedNeedsYou.prompt ?? undefined}
+              multiSelect={Boolean(normalizedNeedsYou.multi_select)}
+              allowNote={normalizedNeedsYou.allow_free_text !== false}
+              options={normalizedNeedsYou.options.map((opt) => ({
+                key: opt.key,
+                label: opt.label,
+                description: opt.description ?? undefined,
+                recommended: opt.recommended || opt.key === normalizedNeedsYou.recommended_key,
+              }))}
+              submitting={decisionBusy}
+              resolvedLabel={decisionResolved}
+              error={decisionError}
+              onSubmit={handleNeedsYouSubmit}
+            />
+          ) : (
+            <div
+              data-user-gate-banner=""
+              className="rounded-xl border border-warning/45 bg-warning/10 p-3 text-xs"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-warning">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{tx("待你回复门禁", "Waiting for your reply")}</span>
+              </div>
+              <p className="mt-1 whitespace-pre-wrap break-words text-foreground">
+                {normalizedNeedsYou.title}
+              </p>
+              {normalizedNeedsYou.prompt && normalizedNeedsYou.prompt !== normalizedNeedsYou.title && (
+                <p className="mt-0.5 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
+                  {normalizedNeedsYou.prompt}
+                </p>
+              )}
+            </div>
+          )
         )}
 
         {/* Rich Card 2: Cross-Bot Collaboration Progress */}
@@ -591,8 +637,8 @@ export function TaskWorkspaceDetailPage({
     <WorktreeLiveDiffViewer
       worktreeKey={effectiveWorktreeKey}
       taskId={taskId}
-      remoteHostId={effectiveHost}
-      remoteWorktreePath={effectiveHost ? (workspace?.work_dir ?? effectiveWorktreeKey) : null}
+      remoteHostId={effectiveHostId}
+      remoteWorktreePath={effectiveHostId ? (workspace?.work_dir ?? effectiveWorktreeKey) : null}
       onSummaryChange={(summary) => {
         setDiffChangedCount(summary.fileCount);
         setDiffOpenComments(summary.openCommentCount);
@@ -607,18 +653,18 @@ export function TaskWorkspaceDetailPage({
           <Terminal className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
           <span>{tx("工作区终端", "Workspace Terminal")}</span>
         </div>
-        <Badge variant={effectiveHost ? "secondary" : "outline"} className="gap-1 font-mono text-[10px]">
-          {effectiveHost ? <Server className="h-3 w-3" /> : <Laptop className="h-3 w-3" />}
-          <span>{effectiveHost ? `SSH · ${effectiveHost}` : tx("Local Mac", "Local Mac")}</span>
+        <Badge variant={effectiveHostLabel ? "secondary" : "outline"} className="gap-1 font-mono text-[10px]">
+          {effectiveHostLabel ? <Server className="h-3 w-3" /> : <Laptop className="h-3 w-3" />}
+          <span>{effectiveHostLabel ? `SSH · ${effectiveHostLabel}` : tx("Local Mac", "Local Mac")}</span>
         </Badge>
       </div>
       <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-muted-foreground">
         <Terminal className="h-6 w-6 opacity-50" aria-hidden="true" />
         <p className="max-w-sm">
-          {effectiveHost
+          {effectiveHostLabel
             ? tx(
-                `当前任务运行在远程主机 ${effectiveHost}（工作目录：${workspace?.work_dir || effectiveWorktreeKey}）。`,
-                `Task is running on remote host ${effectiveHost} (workdir: ${workspace?.work_dir || effectiveWorktreeKey}).`,
+                `当前任务运行在远程主机 ${effectiveHostLabel}（工作目录：${workspace?.work_dir || effectiveWorktreeKey}）。`,
+                `Task is running on remote host ${effectiveHostLabel} (workdir: ${workspace?.work_dir || effectiveWorktreeKey}).`,
               )
             : tx(
                 `工作区路径：${workspace?.work_dir || effectiveWorktreeKey}。可在桌面端或本地 PTY 会话中直连交互。`,
@@ -631,14 +677,14 @@ export function TaskWorkspaceDetailPage({
 
   const renderBrowserPane = () => (
     <div className="flex h-full min-h-0 flex-col">
-      {effectiveHost && (
+      {effectiveHostId && effectiveHostLabel && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-card/60 px-2.5 py-1.5 text-xs">
           <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
             <Server className="h-3 w-3 text-primary" aria-hidden="true" />
-            <span>{tx(`远程预览主机: ${effectiveHost}`, `Remote preview host: ${effectiveHost}`)}</span>
+            <span>{tx(`远程预览主机: ${effectiveHostLabel}`, `Remote preview host: ${effectiveHostLabel}`)}</span>
           </span>
           <RemotePortForwardPopover
-            hostId={effectiveHost}
+            hostId={effectiveHostId}
             taskId={taskId}
             worktreeKey={effectiveWorktreeKey}
             onOpenLocalUrl={(url) => setPreviewUrl(url)}
@@ -730,12 +776,12 @@ export function TaskWorkspaceDetailPage({
           )}
 
           <Badge
-            variant={effectiveHost ? "secondary" : "outline"}
+            variant={effectiveHostLabel ? "secondary" : "outline"}
             data-execution-host-badge=""
             className="hidden gap-1 font-mono text-[10px] sm:inline-flex"
           >
-            {effectiveHost ? <Server className="h-2.5 w-2.5" /> : <Laptop className="h-2.5 w-2.5" />}
-            <span>{effectiveHost ? effectiveHost : tx("Local Mac", "Local Mac")}</span>
+            {effectiveHostLabel ? <Server className="h-2.5 w-2.5" /> : <Laptop className="h-2.5 w-2.5" />}
+            <span>{effectiveHostLabel ? effectiveHostLabel : tx("Local Mac", "Local Mac")}</span>
           </Badge>
 
           {prCiStatus && (

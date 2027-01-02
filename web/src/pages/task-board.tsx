@@ -29,6 +29,7 @@ import {
   fetchTaskBoard,
   isDashboardApiUnavailableError,
   mapTaskStatusToBoardColumn,
+  normalizeNeedsYouPayload,
   TASK_BOARD_COLUMNS,
   type TaskBoardColumnId,
   type TaskBoardItem,
@@ -92,9 +93,21 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+function getCardKey(item: TaskBoardItem): string {
+  if (item.card_id) return item.card_id;
+  if (item.task_id) return `task:${item.task_id}`;
+  if (item.work_item_id) return `work_item:${item.work_item_id}`;
+  return `card:${item.title}`;
+}
+
+function getCardDomId(item: TaskBoardItem): string {
+  return item.task_id || item.work_item_id || getCardKey(item);
+}
+
 export interface TaskBoardPageProps {
   projectId?: string;
   onOpenTask: (taskId: string, opts?: { pane?: "chat" | "diff" | "terminal" | "browser"; inspector?: "workers" | "trace" | "collab" }) => void;
+  onOpenWorkItem?: (workItemId: string) => void;
   onCreateTask?: () => void;
   className?: string;
 }
@@ -102,6 +115,7 @@ export interface TaskBoardPageProps {
 export function TaskBoardPage({
   projectId: propProjectId,
   onOpenTask,
+  onOpenWorkItem,
   onCreateTask,
   className,
 }: TaskBoardPageProps) {
@@ -218,6 +232,27 @@ export function TaskBoardPage({
     };
   }, [loadBoard]);
 
+  const openCard = useCallback(
+    (
+      item: TaskBoardItem,
+      opts?: { pane?: "chat" | "diff" | "terminal" | "browser"; inspector?: "workers" | "trace" | "collab" },
+    ) => {
+      if (item.task_id) {
+        if (opts) onOpenTask(item.task_id, opts);
+        else onOpenTask(item.task_id);
+        return;
+      }
+      if (item.work_item_id) {
+        if (onOpenWorkItem) {
+          onOpenWorkItem(item.work_item_id);
+        } else if (typeof window !== "undefined") {
+          window.location.hash = `#work-items?item=${encodeURIComponent(item.work_item_id)}`;
+        }
+      }
+    },
+    [onOpenTask, onOpenWorkItem],
+  );
+
   // Filter client-side as well for instant feedback
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -225,8 +260,10 @@ export function TaskBoardPage({
       if (needsYouOnly && item.board_column !== "needs_you") return false;
       if (!q) return true;
       return (
-        item.title.toLowerCase().includes(q)
-        || item.task_id.toLowerCase().includes(q)
+        (item.title ?? "").toLowerCase().includes(q)
+        || (item.summary ?? "").toLowerCase().includes(q)
+        || (item.task_id ?? "").toLowerCase().includes(q)
+        || (item.work_item_id ?? "").toLowerCase().includes(q)
         || (item.project_tag ?? "").toLowerCase().includes(q)
         || (item.bot_tag ?? "").toLowerCase().includes(q)
         || (item.branch ?? "").toLowerCase().includes(q)
@@ -267,17 +304,21 @@ export function TaskBoardPage({
       if (key === "j" || key === "k") {
         if (orderedVisibleItems.length === 0) return;
         e.preventDefault();
-        const idx = orderedVisibleItems.findIndex((i) => i.task_id === focusedTaskId);
+        const idx = orderedVisibleItems.findIndex(
+          (i) => getCardKey(i) === focusedTaskId || (i.task_id && i.task_id === focusedTaskId),
+        );
         const nextIdx =
           key === "j"
             ? idx < 0 ? 0 : Math.min(orderedVisibleItems.length - 1, idx + 1)
             : idx <= 0 ? 0 : idx - 1;
-        setFocusedTaskId(orderedVisibleItems[nextIdx].task_id);
+        setFocusedTaskId(getCardKey(orderedVisibleItems[nextIdx]));
       } else if (key === "enter" && focusedTaskId) {
-        const exists = orderedVisibleItems.some((i) => i.task_id === focusedTaskId);
-        if (exists) {
+        const targetItem = orderedVisibleItems.find(
+          (i) => getCardKey(i) === focusedTaskId || (i.task_id && i.task_id === focusedTaskId),
+        );
+        if (targetItem) {
           e.preventDefault();
-          onOpenTask(focusedTaskId);
+          openCard(targetItem);
         }
       } else if (key === "b") {
         e.preventDefault();
@@ -292,23 +333,27 @@ export function TaskBoardPage({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusedTaskId, onOpenTask, orderedVisibleItems]);
+  }, [focusedTaskId, openCard, orderedVisibleItems]);
 
   const handleQuickDecision = async (item: TaskBoardItem, optionKey: string) => {
-    const ny = item.needs_you;
-    if (!ny || busyDecisionId) return;
-    setBusyDecisionId(item.task_id);
+    const ny = normalizeNeedsYouPayload(item.needs_you);
+    if (!ny || !ny.item_id || ny.source === "user_gate" || busyDecisionId) return;
+    const cardKey = getCardKey(item);
+    setBusyDecisionId(cardKey);
     setDecisionNotice("");
     try {
       await answerWorkItem(
         ny.item_id,
         [{ ask_id: ny.ask_id || "default", selected: [optionKey] }],
-        { expected_version: ny.version, via: "dashboard" },
+        {
+          ...(typeof ny.version === "number" ? { expected_version: ny.version } : {}),
+          via: "dashboard",
+        },
       );
       // Optimistically move card from needs_you to in_progress
       setItems((prev) =>
         prev.map((row) =>
-          row.task_id === item.task_id
+          getCardKey(row) === cardKey
             ? { ...row, board_column: "in_progress", needs_you: null }
             : row,
         ),
@@ -322,26 +367,37 @@ export function TaskBoardPage({
   };
 
   const renderCardSignals = (item: TaskBoardItem, compact = false) => {
-    const primaryWorker = item.active_workers[0];
-    const isBusy = busyDecisionId === item.task_id;
-    const isFocused = focusedTaskId === item.task_id;
+    const cardKey = getCardKey(item);
+    const cardDomId = getCardDomId(item);
+    const primaryWorker = Array.isArray(item.active_workers) ? item.active_workers[0] : undefined;
+    const normalizedNy = normalizeNeedsYouPayload(item.needs_you);
+    const nyOptions = normalizedNy?.options ?? [];
+    const canQuickDecide = Boolean(
+      normalizedNy
+      && normalizedNy.source !== "user_gate"
+      && normalizedNy.item_id
+      && nyOptions.length > 0
+      && !normalizedNy.multi_select,
+    );
+    const isBusy = busyDecisionId === cardKey;
+    const isFocused = focusedTaskId === cardKey || (Boolean(item.task_id) && focusedTaskId === item.task_id);
 
     return (
       <article
-        key={item.task_id}
-        data-task-board-card={item.task_id}
+        key={cardKey}
+        data-task-board-card={cardDomId}
         data-board-column={item.board_column}
         data-focused={isFocused ? "true" : "false"}
         tabIndex={0}
-        onFocus={() => setFocusedTaskId(item.task_id)}
+        onFocus={() => setFocusedTaskId(cardKey)}
         onClick={() => {
-          setFocusedTaskId(item.task_id);
-          onOpenTask(item.task_id);
+          setFocusedTaskId(cardKey);
+          openCard(item);
         }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            onOpenTask(item.task_id);
+            openCard(item);
           }
         }}
         className={cn(
@@ -378,10 +434,10 @@ export function TaskBoardPage({
         {item.active_worker_count > 0 && (
           <button
             type="button"
-            data-card-workers-badge={item.task_id}
+            data-card-workers-badge={cardDomId}
             onClick={(e) => {
               e.stopPropagation();
-              onOpenTask(item.task_id, { inspector: "workers" });
+              openCard(item, { inspector: "workers" });
             }}
             className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary hover:bg-primary/20"
           >
@@ -409,7 +465,7 @@ export function TaskBoardPage({
                   target="_blank"
                   rel="noreferrer"
                   onClick={(e) => e.stopPropagation()}
-                  data-card-pr-badge={item.task_id}
+                  data-card-pr-badge={cardDomId}
                 >
                   <Badge
                     variant={
@@ -426,7 +482,7 @@ export function TaskBoardPage({
                   </Badge>
                 </a>
               ) : (
-                <Badge variant="outline" data-card-pr-badge={item.task_id} className="gap-1 text-[10px]">
+                <Badge variant="outline" data-card-pr-badge={cardDomId} className="gap-1 text-[10px]">
                   <GitPullRequest className="h-2.5 w-2.5" aria-hidden="true" />
                   <span>{item.pr_status.label}</span>
                 </Badge>
@@ -436,10 +492,10 @@ export function TaskBoardPage({
             {item.diff_changed_files > 0 && (
               <button
                 type="button"
-                data-card-diff-badge={item.task_id}
+                data-card-diff-badge={cardDomId}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onOpenTask(item.task_id, { pane: "diff" });
+                  openCard(item, { pane: "diff" });
                 }}
                 className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-primary/50 hover:text-foreground"
               >
@@ -463,11 +519,13 @@ export function TaskBoardPage({
           </div>
         </div>
 
-        {/* Signal 4: Inline 1-Click Needs You decision actions */}
-        {item.needs_you && item.needs_you.options.length > 0 && (
+        {/* Signal 4: Inline 1-Click Needs You decision actions or read-only prompt */}
+        {normalizedNy && (
           <div
-            data-card-needs-you-actions={item.task_id}
-            onClick={(e) => e.stopPropagation()}
+            data-card-needs-you-actions={cardDomId}
+            onClick={(e) => {
+              if (canQuickDecide) e.stopPropagation();
+            }}
             className={cn(
               "flex flex-wrap items-center gap-1.5 border-t border-warning/30 pt-2",
               compact && "w-full",
@@ -475,32 +533,34 @@ export function TaskBoardPage({
           >
             <span className="inline-flex items-center gap-1 text-[10px] font-medium text-warning">
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span className="max-w-[14rem] truncate">{item.needs_you.title}</span>
+              <span className="max-w-[14rem] truncate">{normalizedNy.title}</span>
             </span>
-            <div className="ml-auto flex flex-wrap items-center gap-1">
-              {item.needs_you.options.slice(0, 3).map((opt) => {
-                const isRec = opt.recommended || opt.key === item.needs_you?.recommended_key;
-                return (
-                  <Button
-                    key={opt.key}
-                    type="button"
-                    size="sm"
-                    variant={isRec ? "default" : "outline"}
-                    disabled={isBusy}
-                    data-quick-decision={`${item.task_id}:${opt.key}`}
-                    onClick={() => void handleQuickDecision(item, opt.key)}
-                    className="h-6 gap-1 px-2 text-[10px]"
-                  >
-                    {isBusy ? (
-                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    ) : isRec ? (
-                      <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
-                    ) : null}
-                    <span>{opt.label}</span>
-                  </Button>
-                );
-              })}
-            </div>
+            {canQuickDecide && (
+              <div className="ml-auto flex flex-wrap items-center gap-1">
+                {nyOptions.slice(0, 3).map((opt) => {
+                  const isRec = opt.recommended || opt.key === normalizedNy.recommended_key;
+                  return (
+                    <Button
+                      key={opt.key}
+                      type="button"
+                      size="sm"
+                      variant={isRec ? "default" : "outline"}
+                      disabled={isBusy}
+                      data-quick-decision={`${cardDomId}:${opt.key}`}
+                      onClick={() => void handleQuickDecision(item, opt.key)}
+                      className="h-6 gap-1 px-2 text-[10px]"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : isRec ? (
+                        <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                      ) : null}
+                      <span>{opt.label}</span>
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </article>
