@@ -1319,7 +1319,8 @@ class TaskManagerPool:
             drain.add_waker(self._on_drain_cancelled)
 
     def _is_draining(self) -> bool:
-        return self._drain is not None and self._drain.draining
+        drain = getattr(self, "_drain", None)
+        return drain is not None and drain.draining
 
     def _on_drain_cancelled(self) -> None:
         if self.closing or not self._pending:
@@ -1345,7 +1346,7 @@ class TaskManagerPool:
                 if agent.busy or (agent.running is not None and not agent.running.done())
             }
         )
-        return {"manager_turns": turns, "starting": self._starting}
+        return {"manager_turns": turns, "starting": getattr(self, "_starting", 0)}
 
     def agent(self, task_id: str) -> TaskManagerAgent:
         if task_id not in self.agents:
@@ -1664,7 +1665,7 @@ class TaskManagerPool:
             self._available.notify_all()
         for request in queued:
             await self._refuse(request, RefuseReason.SHUTTING_DOWN, "The task Manager is shutting down.")
-        await cancel_tasks([self._ticker, *self._drain_wake_tasks])
+        await cancel_tasks([self._ticker, *getattr(self, "_drain_wake_tasks", ())])
         # The runs are cancelled in the gather. A cancel here as well would land while that turn's cleanup runs.
         await asyncio.gather(
             cancel_tasks(running, again_after=RECANCEL_SEC),
