@@ -587,7 +587,6 @@ class ClaudeLiveSession:
             interrupted=turn.stopped is not None,
             error=err_msg,
             session_lost=session_lost,
-            native_system_prompt_sent=self.native_system_prompt_sent,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
@@ -1072,7 +1071,6 @@ class ResidentFallbackLiveSession:
             interrupted=turn.stopped is not None,
             error=err_msg,
             session_lost=session_lost,
-            native_system_prompt_sent=self.native_system_prompt_sent,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
