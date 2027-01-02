@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shlex
@@ -1142,6 +1143,17 @@ async def resolve_task_execution_target(
     from . import remote_exec
 
     task_host = str(task.get("execution_host") or task.get("execution_host_id") or "").strip() or None
+    if task_host is None:
+        raw_config = task.get("config")
+        if isinstance(raw_config, str) and raw_config.strip():
+            try:
+                raw_config = json.loads(raw_config)
+            except ValueError:
+                raw_config = None
+        if isinstance(raw_config, Mapping):
+            task_host = (
+                str(raw_config.get("execution_host") or raw_config.get("execution_host_id") or "").strip() or None
+            )
     return await remote_exec.resolve_execution_host(
         on_host=on_host,
         task_host_id=task_host,

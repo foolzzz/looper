@@ -197,6 +197,7 @@ async def wake_work_item_owner(
     answers: Sequence[Mapping[str, Any]] | None = None,
     live_workers: Any = None,
     bus: Any = None,
+    pool=None,
 ) -> bool:
     """Wake the Live Worker or Manager session bound to ``item``."""
     dispatch_id = item.get("worker_dispatch_id")
@@ -219,10 +220,21 @@ async def wake_work_item_owner(
 
     if dispatch_id and live_workers is not None and hasattr(live_workers, "send_to_worker"):
         try:
+            task_id = str(item.get("task_id") or "").strip() or None
+            if task_id is None:
+                from ..db import live_workers as db_live_workers
+
+                dispatch = await db_live_workers.get_dispatch(str(dispatch_id), pool=pool)
+                if dispatch is not None:
+                    task_id = str(dispatch.get("task_id") or "").strip() or None
+            if not task_id:
+                raise LookupError(f"live worker dispatch {dispatch_id!r} not found or has no task_id")
             await live_workers.send_to_worker(
-                dispatch_id=str(dispatch_id),
-                message=wake_text,
-                sender="work_items",
+                task_id=task_id,
+                to=str(dispatch_id),
+                body=wake_text,
+                kind="instruct",
+                delivery="steer",
             )
             return True
         except Exception:
@@ -234,20 +246,38 @@ async def wake_work_item_owner(
 
     if session_key and bus is not None and hasattr(bus, "publish"):
         try:
-            envelope = MessageEnvelope(
-                message_id=f"wi-wake-{item['item_id']}-{item.get('version', 1)}",
+            clean_session_key = str(session_key).strip()
+            is_operator_thread = clean_session_key.startswith("op-")
+            payload: dict[str, Any] = {
+                "kind": "work_item_wakeup",
+                "item_id": item["item_id"],
+                "session_key": clean_session_key,
+                "reason": reason,
+                "text": wake_text,
+                "answers": list(answers) if answers is not None else [],
+            }
+            if is_operator_thread:
+                payload["channel_context"] = {
+                    "chat_id": clean_session_key,
+                    "session_id": clean_session_key,
+                }
+            envelope = MessageEnvelope.create(
                 correlation_id=str(item["item_id"]),
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                source=AgentAddress(agent_type="system", agent_id="work_items", channel="system"),
+                source=AgentAddress(
+                    agent_type="channel" if is_operator_thread else "system",
+                    agent_id="work_items",
+                    channel="web" if is_operator_thread else "system",
+                ),
                 target=manager_address(manager_id),
-                message_type=MessageType.STATUS_UPDATE,
-                payload={
-                    "kind": "work_item_wakeup",
-                    "item_id": item["item_id"],
-                    "session_key": session_key,
-                    "reason": reason,
-                    "text": wake_text,
-                    "answers": list(answers) if answers is not None else [],
+                message_type=MessageType.USER_MESSAGE,
+                payload=payload,
+                metadata={
+                    "target_session_key": clean_session_key,
+                    "work_item_wakeup": {
+                        "item_id": item["item_id"],
+                        "session_key": clean_session_key,
+                        "reason": reason,
+                    },
                 },
             )
             await bus.publish(envelope)
@@ -537,6 +567,7 @@ async def answer_work_item(
         answers=norm_answers,
         live_workers=live_workers,
         bus=bus,
+        pool=pool,
     )
     await emit_work_item_sse(broadcaster, item, pool=pool)
     return item, event, woke

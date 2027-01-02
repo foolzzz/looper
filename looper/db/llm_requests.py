@@ -123,8 +123,55 @@ async def _decrement_blob_refs(conn, deleted_bodies: list[Any]) -> None:
     """, hashes, deltas)
 
 
+_SNAPSHOT_BLOB_REFS_CTE = """
+    WITH snapshot_refs AS (
+        SELECT blob_hash, count(*)::int AS ref_count
+        FROM (
+            SELECT system_prompt_blob_hash AS blob_hash
+            FROM session_prompt_snapshots
+            WHERE system_prompt_blob_hash IS NOT NULL
+            UNION ALL
+            SELECT first_user_prompt_blob_hash AS blob_hash
+            FROM session_prompt_snapshots
+            WHERE first_user_prompt_blob_hash IS NOT NULL
+            UNION ALL
+            SELECT elem->>'blob_hash' AS blob_hash
+            FROM session_prompt_snapshots,
+                 LATERAL jsonb_array_elements(
+                     CASE
+                         WHEN jsonb_typeof(system_prompt_sections_json) = 'array'
+                         THEN system_prompt_sections_json
+                         ELSE '[]'::jsonb
+                     END
+                 ) AS elem
+            WHERE elem ? 'blob_hash' AND NULLIF(elem->>'blob_hash', '') IS NOT NULL
+        ) AS all_refs
+        GROUP BY blob_hash
+    )
+"""
+
+
 async def gc_unreferenced_blobs(conn, *, grace_minutes: int = 10, batch: int = 500) -> int:
     """Safely delete unreferenced llmrec_blobs past the grace window using FOR UPDATE SKIP LOCKED."""
+    has_snapshots = bool(await conn.fetchval("SELECT to_regclass('session_prompt_snapshots') IS NOT NULL"))
+    if has_snapshots:
+        rows = await conn.fetch(f"""
+            {_SNAPSHOT_BLOB_REFS_CTE}
+            DELETE FROM llmrec_blobs
+            WHERE content_hash IN (
+                SELECT blob.content_hash FROM llmrec_blobs AS blob
+                WHERE blob.ref_count = 0
+                  AND blob.last_seen_at < now() - make_interval(mins => $1)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM snapshot_refs ref WHERE ref.blob_hash = blob.content_hash
+                  )
+                ORDER BY blob.last_seen_at ASC
+                LIMIT $2
+                FOR UPDATE OF blob SKIP LOCKED
+            )
+            RETURNING content_hash
+        """, max(0, int(grace_minutes)), max(1, min(int(batch), 2000)))
+        return len(rows)
     rows = await conn.fetch("""
         DELETE FROM llmrec_blobs
         WHERE content_hash IN (
@@ -263,7 +310,26 @@ async def purge(conn, *, task_id: str | None = None, agent_id: str | None = None
         routes = await conn.fetchval("SELECT count(*) FROM llm_request_routes")
         await conn.execute("TRUNCATE llm_request_parts, llm_requests, llm_request_routes")
         if await conn.fetchval("SELECT to_regclass('llmrec_blobs') IS NOT NULL"):
-            await conn.execute("TRUNCATE llmrec_blobs")
+            if await conn.fetchval("SELECT to_regclass('session_prompt_snapshots') IS NOT NULL"):
+                # Serialize against concurrent session_prompt_snapshots writes without inverting their
+                # (session_prompt_snapshots SELECT -> llmrec_blobs INSERT -> session_prompt_snapshots write) order.
+                await conn.execute("LOCK TABLE llmrec_blobs IN EXCLUSIVE MODE")
+                await conn.execute(f"""
+                    {_SNAPSHOT_BLOB_REFS_CTE},
+                    deleted AS (
+                        DELETE FROM llmrec_blobs AS blob
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM snapshot_refs ref WHERE ref.blob_hash = blob.content_hash
+                        )
+                    )
+                    UPDATE llmrec_blobs AS blob
+                    SET ref_count = ref.ref_count
+                    FROM snapshot_refs ref
+                    WHERE blob.content_hash = ref.blob_hash
+                      AND blob.ref_count <> ref.ref_count
+                """)
+            else:
+                await conn.execute("TRUNCATE llmrec_blobs")
         return {"requests": requests, "routes": routes}
     if agent_id is not None:
         candidates = await conn.fetch("""SELECT request.id, request.route_id FROM llm_requests request

@@ -236,7 +236,11 @@ async def run(server, operation, arguments, principal, headers):
     del principal, headers
     op_id = operation.operation_id
     broadcaster = getattr(server, "_broadcaster", None) or getattr(server, "broadcaster", None)
-    bus = getattr(server, "_bus", None) or getattr(server, "bus", None)
+    bus = (
+        getattr(server, "_bus", None)
+        or getattr(server, "bus", None)
+        or getattr(getattr(server, "_web_adapter", None), "_bus", None)
+    )
 
     try:
         if op_id == "bot_mail.settings_get":

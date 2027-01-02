@@ -2632,16 +2632,18 @@ def _bot_rooms(args: argparse.Namespace, ctx: Context) -> int:
     raise UsageError(f"unknown bot-rooms command: {cmd}")
 
 
-def _worktree_diff_arguments(parser: argparse.ArgumentParser) -> None:
+def _worktree_diff_arguments(parser: argparse.ArgumentParser) -> Any:
     sub = parser.add_subparsers(dest="wt_cmd", required=True)
 
     p_files = sub.add_parser("files", help="List changed files in a registered worktree")
+    _operator_arguments(p_files)
     p_files.add_argument("worktree_key", help="Registered worktree key or path")
     p_files.add_argument("--base-ref", default=None, help="Optional base git ref")
     p_files.add_argument("--no-untracked", action="store_true", help="Exclude untracked files")
     p_files.add_argument("--limit", type=int, default=200, help="Maximum files to return (1..500)")
 
     p_patch = sub.add_parser("patch", help="Read structured diff patch for one file in a worktree")
+    _operator_arguments(p_patch)
     p_patch.add_argument("worktree_key", help="Registered worktree key or path")
     p_patch.add_argument("file_path", help="Repository-relative file path")
     p_patch.add_argument("--base-ref", default=None, help="Optional base git ref")
@@ -2649,21 +2651,33 @@ def _worktree_diff_arguments(parser: argparse.ArgumentParser) -> None:
     p_patch.add_argument("--context-lines", type=int, default=3, help="Context lines (0..20)")
 
     p_comments = sub.add_parser("comments", help="List inline code review comments for a worktree")
+    _operator_arguments(p_comments)
     p_comments.add_argument("worktree_key", help="Registered worktree key or path")
     p_comments.add_argument("--file-path", default=None, help="Filter by file path")
     p_comments.add_argument("--status", choices=("open", "injected", "resolved", "dismissed"), default=None)
     p_comments.add_argument("--limit", type=int, default=100, help="Maximum comments to return (1..200)")
 
     p_inject = sub.add_parser("inject", help="Atomically inject open inline comments into the active worker")
+    _operator_arguments(p_inject)
     p_inject.add_argument("worktree_key", help="Registered worktree key or path")
     p_inject.add_argument("--comment-id", action="append", dest="comment_ids", default=None, help="Specific comment ID(s)")
     p_inject.add_argument("--dispatch-id", default=None, help="Target live worker dispatch ID")
     p_inject.add_argument("--session-key", default=None, help="Fallback session key")
     p_inject.add_argument("--task-id", default=None, help="Optional task ID")
     p_inject.add_argument("--delivery", choices=("steer", "queue"), default="steer")
+    return sub
 
 
 def _worktree_diff(args: argparse.Namespace, ctx: Context) -> int:
+    if isinstance(ctx, Context):
+        if (
+            ctx.explicit_client_file
+            and getattr(args, "operator_token_file", None) is None
+            and not os.environ.get("LOOPER_OPERATOR_TOKEN_FILE")
+        ):
+            raise UsageError("an operator token is required; use --url and --operator-token-file")
+        if not ctx.operator and ctx._api is None:
+            _use_operator(args, ctx)
     cmd = args.wt_cmd
     if cmd == "files":
         body: dict[str, Any] = {
@@ -2849,7 +2863,7 @@ def _add_operation(parser: Parser, operation: Generated, *, help_texts: Mapping[
             _operator_arguments(parser)
     if operation.method == "GET" or not operation.has_body:
         return
-    parser.add_argument("--body", metavar="PATH", default=argparse.SUPPRESS,
+    parser.add_argument("--body", dest="_body_source", metavar="PATH", default=argparse.SUPPRESS,
                         help="a JSON object (file, or '-' for stdin) used as the base; options override its keys")
     for name, schema in operation.properties.items():
         if name not in ("body", "help", *omit):
@@ -2880,13 +2894,14 @@ def request_body(args: argparse.Namespace, operation: Generated) -> dict[str, An
     """The JSON body: ``--body`` as the base, the options on top of it."""
     values = vars(args)
     file_options = {name: values[f"{name}__file"] for name in operation.properties if f"{name}__file" in values}
-    sources = [*file_options.values(), *([values["body"]] if "body" in values else [])]
+    body_source = values.get("_body_source")
+    sources = [*file_options.values(), *([body_source] if body_source is not None else [])]
     if sources.count("-") > 1:
         raise UsageError("only one option may read stdin ('-')")
     body: dict[str, Any] = {}
-    if "body" in values:
+    if body_source is not None:
         try:
-            base = json.loads(_read_text(values["body"], "--body"))
+            base = json.loads(_read_text(body_source, "--body"))
         except ValueError as exc:
             raise UsageError(f"--body: not valid JSON ({exc})") from None
         if not isinstance(base, dict):
@@ -3058,6 +3073,14 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
         raise UsageError("this Looper version has no task_control.start operation; upgrade the service")
     resolved_host = _validate_on_host(getattr(args, "on_host", None), ctx)
     body = request_body(args, operation)
+    if resolved_host is not None:
+        if "execution_host" in operation.properties:
+            body["execution_host"] = resolved_host
+        elif resolved_host != "local":
+            raise CliError(
+                f"--on {resolved_host!r} cannot be applied: {operation.path} does not support "
+                "binding a remote execution host"
+            )
     if not isinstance(body.get("project"), str) or not body["project"].strip():
         raise UsageError("--project NAME is required: an existing project or a new one to create", args._usage)
     if "title" not in body:
@@ -3068,12 +3091,27 @@ def _run_create(args: argparse.Namespace, ctx: Context) -> int:
     task_id = result.get("task_id") if isinstance(result, dict) else None
     if answer.get("status") == "ok" and (not isinstance(task_id, str) or not task_id.strip()):
         raise CliError("the create response has no task id; cannot identify the new task")
-    if answer.get("status") == "ok" and resolved_host and isinstance(result, dict):
-        result["execution_host"] = resolved_host
+    confirmed_host = (
+        result.get("execution_host")
+        if isinstance(result, dict) and isinstance(result.get("execution_host"), str)
+        else None
+    )
+    if (
+        answer.get("status") == "ok"
+        and resolved_host is not None
+        and resolved_host != "local"
+        and confirmed_host != resolved_host
+    ):
+        raise CliError(
+            f"server created task {task_id} without confirming execution host {resolved_host!r} "
+            f"(received {confirmed_host!r})"
+        )
     if answer.get("status") == "ok" and not ctx.as_json:
         print(task_id, flush=True)
-        if resolved_host:
-            print(f"execution_host: {resolved_host}", flush=True)
+        if confirmed_host:
+            print(f"execution_host: {confirmed_host}", flush=True)
+        elif resolved_host == "local":
+            print("execution_host: local", flush=True)
         if not args.start_after:
             print(f"ready; start it with: loopercli start {task_id}")
             return EXIT_OK

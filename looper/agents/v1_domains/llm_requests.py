@@ -123,6 +123,11 @@ async def impact(server, operation, arguments, principal, headers):
                                                           if key != "everything"})
     label = (f"task {arguments['task_id']}" if "task_id" in arguments else
              f"agent {arguments['agent_id']}" if "agent_id" in arguments else "all agents and tasks")
+    if scope.get("everything"):
+        return (
+            f"Permanently delete {count} recorded model requests for {label}? "
+            "Session prompt snapshots and their referenced content blobs are preserved. This cannot be undone."
+        )
     return f"Permanently delete {count} recorded model requests for {label}? This cannot be undone."
 
 

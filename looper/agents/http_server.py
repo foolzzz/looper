@@ -479,6 +479,7 @@ class AgentHTTPServer:
         worker_pool: WorkerPool | None = None,
         manager: ManagerAgent | None = None,
         broadcaster: Broadcaster | None = None,
+        bus: Any = None,
         static_dir: Path | None = None,
         runtime_root: Path | None = None,
         operator_token: str | None = None,
@@ -524,6 +525,7 @@ class AgentHTTPServer:
         self._manager = manager
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
+        self._bus = bus if bus is not None else getattr(web_adapter, "_bus", None)
         self._static_dir = static_dir or default_static_dir()
         self._dashboard_assets_check: self_check.Check | None = None
         if (static_dir is None and self._static_dir == _PACKAGED_DASHBOARD
@@ -629,6 +631,11 @@ class AgentHTTPServer:
             self._mutation_listeners.append(listener)
 
     @property
+    def bus(self) -> Any:
+        """The running MessageBus, resolved directly or via the attached web adapter."""
+        return self._bus if self._bus is not None else getattr(self._web_adapter, "_bus", None)
+
+    @property
     def listening(self) -> bool:
         """Whether ``start`` opened a listener that still accepts connections (the degraded start does, before the
         database answers). A listener closed by ``close_listener`` does not count: ``start`` opens a new one."""
@@ -637,6 +644,7 @@ class AgentHTTPServer:
     def attach_services(self, *, drain: DrainState, web_adapter: WebChannelAdapter, task_router: TaskRouter,
                         supervisor: AgentSupervisor, worker_pool: WorkerPool | None = None,
                         manager: ManagerAgent | None = None, broadcaster: Broadcaster | None = None,
+                        bus: Any = None,
                         self_checks: list[dict[str, str]] | None = None, claude_bin: str = "claude",
                         scheduler: Scheduler | None = None, manager_ops: ManagerOps | None = None,
                         managers: ManagerFleet | None = None, planner_ops: PlannerOps | None = None,
@@ -657,6 +665,7 @@ class AgentHTTPServer:
         self._manager = manager
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
+        self._bus = bus if bus is not None else getattr(web_adapter, "_bus", None)
         self._self_checks = self_checks or []
         self._claude_bin = claude_bin
         self._scheduler = scheduler

@@ -26,7 +26,7 @@ from ..db import system_settings as db_settings
 from ..db import work_items as db_work_items
 from . import bot_collab_guards as guards
 from .managers_api import list_archived_manager_ids
-from .message import MessageEnvelope, MessageType, manager_address
+from .message import AgentAddress, MessageEnvelope, MessageType, manager_address
 from .ops import ErrorCode, PublicOpError
 
 logger = logging.getLogger(__name__)
@@ -505,7 +505,11 @@ class BotRoomWakeDispatcher:
             source = (
                 manager_address(str(item["sender_id"]))
                 if str(item.get("sender_kind") or "") == "bot"
-                else f"operator:{item['sender_id']}"
+                else AgentAddress(
+                    agent_type="channel",
+                    agent_id=str(item.get("sender_id") or "operator"),
+                    channel="web",
+                )
             )
             envelope = MessageEnvelope.create(
                 source=source,
