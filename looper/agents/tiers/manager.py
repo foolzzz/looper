@@ -4867,6 +4867,11 @@ class ManagerAgent:
                             system_prompt_mode=getattr(launch, "system_prompt_mode", None),
                             native_system_prompt_sent=getattr(self._claude, "_native_system_prompt_sent", None),
                         )
+                        _is_turn_1 = (
+                            not prepared.session.session_id
+                            and not getattr(prepared.session, "_prompt_turn1_dispatched", False)
+                            and not token.cancel.requested
+                        )
                         await _session_prompts.record_session_prompt_snapshot(
                             session_key=_snap_key,
                             session_kind="coordinator" if _coord_tid else "bot",
@@ -4878,10 +4883,13 @@ class ManagerAgent:
                             delivery_mode=_d_mode,
                             system_prompt=getattr(prepared.system_prompt, "text", None),
                             system_prompt_sections=getattr(prepared.system_prompt, "sections", None),
-                            first_user_prompt=turn_text,
+                            first_user_prompt=turn_text if _is_turn_1 else None,
+                            turn_index=1 if _is_turn_1 else 2,
                         )
                     except Exception:
                         logger.debug("could not record session prompt snapshot for manager %s", self.agent_id, exc_info=True)
+                    if not token.cancel.requested:
+                        setattr(prepared.session, "_prompt_turn1_dispatched", True)
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
                                                        stop=lambda: recorder.cap_stop, cancel=token.cancel)
                 finally:

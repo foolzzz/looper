@@ -31,6 +31,7 @@ DEFAULT_TRACE_INSPECTOR_ENABLED = True
 DEFAULT_TRACE_MCP_TOOLS_ENABLED = False
 DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000
 MAX_DIFF_TEXT_CHARS = 4000
+MAX_TOTAL_COUNT_SCAN = 10_000
 
 _trace_inspector_enabled_mem: bool = DEFAULT_TRACE_INSPECTOR_ENABLED
 _trace_mcp_tools_enabled_mem: bool = DEFAULT_TRACE_MCP_TOOLS_ENABLED
@@ -130,22 +131,13 @@ def _compute_cache_metrics(
     cache_read_tokens: int | None,
     cache_write_tokens: int | None,
 ) -> dict[str, Any]:
-    read = int(cache_read_tokens or 0)
-    write = int(cache_write_tokens or 0)
-    fresh = int(input_tokens or 0)
-    total_prompt = fresh + read + write
-    if cache_read_tokens is None and cache_write_tokens is None:
-        return {"read_tokens": 0, "write_tokens": 0, "hit_ratio": 0.0, "status": "na"}
-    ratio = round(read / total_prompt, 4) if total_prompt > 0 else 0.0
-    if read > 0 and ratio >= 0.7:
-        status = "hit"
-    elif read > 0:
-        status = "partial"
-    elif write > 0 or fresh > 0:
-        status = "miss"
-    else:
-        status = "na"
-    return {"read_tokens": read, "write_tokens": write, "hit_ratio": ratio, "status": status}
+    return db_llm_requests.compute_cache_metrics(
+        input_tokens, cache_read_tokens, cache_write_tokens
+    )
+
+
+def _valid_nonneg_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _compute_context_window(
@@ -155,14 +147,48 @@ def _compute_context_window(
     cache_write_tokens: int | None,
     usage: Any = None,
 ) -> dict[str, Any]:
-    used = int(input_tokens or 0) + int(cache_read_tokens or 0) + int(cache_write_tokens or 0) + int(output_tokens or 0)
+    usage_map = usage if isinstance(usage, Mapping) else {}
+    total_input: int | None
+    if input_tokens is not None:
+        total_input = int(input_tokens) + int(cache_read_tokens or 0) + int(cache_write_tokens or 0)
+    else:
+        # When cache breakdown is absent, protocol-level total input already includes cached tokens.
+        total_input = (
+            _valid_nonneg_int(usage_map.get("input_tokens"))
+            if _valid_nonneg_int(usage_map.get("input_tokens")) is not None
+            else _valid_nonneg_int(usage_map.get("prompt_tokens"))
+        )
+        if total_input is None:
+            total_input = _valid_nonneg_int(usage_map.get("promptTokenCount"))
+        if total_input is None and (cache_read_tokens is not None or cache_write_tokens is not None):
+            total_input = int(cache_read_tokens or 0) + int(cache_write_tokens or 0)
+
+    total_output: int | None = int(output_tokens) if output_tokens is not None else None
+    if total_output is None:
+        total_output = (
+            _valid_nonneg_int(usage_map.get("output_tokens"))
+            if _valid_nonneg_int(usage_map.get("output_tokens")) is not None
+            else _valid_nonneg_int(usage_map.get("completion_tokens"))
+        )
+        if total_output is None:
+            cand = _valid_nonneg_int(usage_map.get("candidatesTokenCount"))
+            thoughts = _valid_nonneg_int(usage_map.get("thoughtsTokenCount"))
+            if cand is not None or thoughts is not None:
+                total_output = (cand or 0) + (thoughts or 0)
+
+    computable = total_input is not None or total_output is not None
+    used = (total_input or 0) + (total_output or 0)
     max_tokens = DEFAULT_CONTEXT_WINDOW_TOKENS
-    if isinstance(usage, Mapping):
-        cand = usage.get("context_window") or usage.get("max_context_tokens")
-        if isinstance(cand, int) and cand > 0:
-            max_tokens = cand
-    ratio = round(min(1.0, used / max_tokens), 4) if max_tokens > 0 else 0.0
-    return {"used_tokens": used, "max_tokens": max_tokens, "occupancy_ratio": ratio}
+    cand = usage_map.get("context_window") or usage_map.get("max_context_tokens")
+    if isinstance(cand, int) and cand > 0:
+        max_tokens = cand
+    ratio = round(min(1.0, used / max_tokens), 4) if (computable and max_tokens > 0) else 0.0
+    return {
+        "used_tokens": used,
+        "max_tokens": max_tokens,
+        "occupancy_ratio": ratio,
+        "computable": computable,
+    }
 
 
 def _flatten_text(value: Any, *, max_chars: int = 8000) -> str:
@@ -455,6 +481,7 @@ async def search_traces(
     until: str | datetime | None = None,
     cursor_id: int | None = None,
     limit: int = 30,
+    include_total: bool | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
     """Full-text & structured search over recorded LLM requests using PG GIN tsvector."""
@@ -478,12 +505,30 @@ async def search_traces(
     if tool_name:
         args.append(tool_name.strip())
         clauses.append(f"${len(args)} = ANY(tool_names)")
-    if has_error is not None:
-        args.append(bool(has_error))
-        clauses.append(f"has_error = ${len(args)}")
-    if cache_miss is not None:
-        args.append(bool(cache_miss))
-        clauses.append(f"cache_miss = ${len(args)}")
+    if has_error is True:
+        clauses.append(
+            "(has_error = TRUE OR (search_tsv IS NULL AND ("
+            "outcome <> 'completed' OR (error IS NOT NULL AND btrim(error) <> '') OR status >= 400)))"
+        )
+    elif has_error is False:
+        clauses.append(
+            "(has_error = FALSE AND (search_tsv IS NOT NULL OR ("
+            "outcome = 'completed' AND (error IS NULL OR btrim(error) = '') AND (status IS NULL OR status < 400))))"
+        )
+    if cache_miss is True:
+        clauses.append(
+            "(cache_miss = TRUE OR (search_tsv IS NULL AND "
+            "(cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) AND "
+            "COALESCE(cache_read_tokens, 0) = 0 AND "
+            "(COALESCE(cache_write_tokens, 0) > 0 OR COALESCE(input_tokens, 0) > 0)))"
+        )
+    elif cache_miss is False:
+        clauses.append(
+            "(cache_miss = FALSE AND (search_tsv IS NOT NULL OR NOT ("
+            "(cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) AND "
+            "COALESCE(cache_read_tokens, 0) = 0 AND "
+            "(COALESCE(cache_write_tokens, 0) > 0 OR COALESCE(input_tokens, 0) > 0))))"
+        )
     since_dt = _parse_iso(since, "since")
     until_dt = _parse_iso(until, "until")
     if since_dt is not None:
@@ -503,8 +548,9 @@ async def search_traces(
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     args.append(limit + 1)
 
-    async with pool.acquire() as conn:
-        total_estimate = int(await conn.fetchval(f"SELECT count(*) FROM llm_requests{count_where}", *count_args) or 0)
+    should_count = (cursor_id is None) if include_total is None else bool(include_total)
+
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
         rows = await conn.fetch(
             f"""
             SELECT id, task_id, agent_id, route_id, started_at, duration_ms, ttfb_ms,
@@ -518,9 +564,23 @@ async def search_traces(
             """,
             *args,
         )
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        if cursor_id is None and not has_more:
+            total_estimate = len(page)
+        elif should_count:
+            count_limit_param = len(count_args) + 1
+            total_estimate = int(
+                await conn.fetchval(
+                    f"SELECT count(*) FROM (SELECT 1 FROM llm_requests{count_where} LIMIT ${count_limit_param}) _bounded",
+                    *count_args,
+                    MAX_TOTAL_COUNT_SCAN,
+                )
+                or 0
+            )
+        else:
+            total_estimate = len(page) + (1 if has_more else 0)
 
-    has_more = len(rows) > limit
-    page = rows[:limit]
     items: list[dict[str, Any]] = []
     for row in page:
         cache = _compute_cache_metrics(row["input_tokens"], row["cache_read_tokens"], row["cache_write_tokens"])
@@ -549,7 +609,7 @@ async def search_traces(
             "cache_read_tokens": row["cache_read_tokens"],
             "cache_write_tokens": row["cache_write_tokens"],
             "cache_hit_ratio": cache["hit_ratio"],
-            "cache_miss": bool(row["cache_miss"]),
+            "cache_miss": cache["status"] == "miss",
             "context_window_ratio": ctx["occupancy_ratio"],
             "snippet": _structured_snippet(err_clean, row["model"], tools, resp),
         })
@@ -575,7 +635,7 @@ async def get_waterfall(
     if not task_id:
         raise PublicOpError(ErrorCode.INVALID, "task_id is required")
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
         rows = await conn.fetch(
             """
             SELECT req.id, req.route_id, req.agent_id, req.started_at, req.duration_ms, req.ttfb_ms,
@@ -591,7 +651,12 @@ async def get_waterfall(
             task_id,
             limit,
         )
-        dedup = await db_llm_requests.blob_dedup_stats(conn, task_id=task_id)
+        if rows:
+            dedup = await db_llm_requests.blob_dedup_stats(
+                conn, request_ids=[int(row["id"]) for row in rows]
+            )
+        else:
+            dedup = {"logical_bytes": 0, "compressed_bytes": 0, "saving_ratio": 0.0, "blob_count": 0}
 
     if not rows:
         return {

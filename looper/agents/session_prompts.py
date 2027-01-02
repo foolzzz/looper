@@ -99,6 +99,7 @@ async def record_session_prompt_snapshot(
     system_prompt: str | None = None,
     system_prompt_sections: Sequence[Mapping[str, Any]] | None = None,
     first_user_prompt: str | None = None,
+    turn_index: int | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any] | None:
     """Fail-open wrapper around ``db.session_prompts.record_snapshot``.
@@ -118,6 +119,7 @@ async def record_session_prompt_snapshot(
             system_prompt=system_prompt,
             system_prompt_sections=system_prompt_sections,
             first_user_prompt=first_user_prompt,
+            turn_index=turn_index,
             pool=pool,
         )
     except PoolNotInitializedError:
@@ -150,6 +152,16 @@ def _session_label(row: Mapping[str, Any]) -> str:
     return key
 
 
+def _blob_availability(blob_hash: str | None, blob_map: Mapping[str, str]) -> tuple[str, str, bool]:
+    """Classify a blob reference as ``available``, ``missing``, or ``empty``."""
+    if not blob_hash:
+        return "", "empty", False
+    key = str(blob_hash)
+    if key in blob_map:
+        return blob_map[key], "available", False
+    return "", "missing", True
+
+
 def _build_diff(
     from_rev: int,
     to_rev: int,
@@ -157,16 +169,23 @@ def _build_diff(
     to_text: str,
     from_sections: Sequence[Mapping[str, Any]],
     to_sections: Sequence[Mapping[str, Any]],
+    *,
+    missing_blob_hashes: Sequence[str] = (),
 ) -> dict[str, Any]:
-    diff_lines = list(
-        difflib.unified_diff(
-            from_text.splitlines(),
-            to_text.splitlines(),
-            fromfile=f"revision-{from_rev}",
-            tofile=f"revision-{to_rev}",
-            lineterm="",
+    missing_list = sorted({str(h) for h in missing_blob_hashes if h})
+    diff_unavailable = bool(missing_list)
+    if diff_unavailable:
+        diff_lines: list[str] = []
+    else:
+        diff_lines = list(
+            difflib.unified_diff(
+                from_text.splitlines(),
+                to_text.splitlines(),
+                fromfile=f"revision-{from_rev}",
+                tofile=f"revision-{to_rev}",
+                lineterm="",
+            )
         )
-    )
     from_map = {str(s.get("key") or ""): s for s in from_sections}
     to_map = {str(s.get("key") or ""): s for s in to_sections}
     ordered_keys: list[str] = []
@@ -204,6 +223,10 @@ def _build_diff(
         "to_revision": to_rev,
         "unified_diff": "\n".join(diff_lines),
         "section_changes": section_changes,
+        "diff_unavailable": diff_unavailable,
+        "blob_missing": diff_unavailable,
+        "unavailable_reason": "blob_missing" if diff_unavailable else None,
+        "missing_blob_hashes": missing_list,
     }
 
 
@@ -532,9 +555,12 @@ async def inspect_session_prompt(
                 blob_hashes.append(str(sec["blob_hash"]))
 
     blob_map = await db_session_prompts.fetch_blob_texts(blob_hashes, pool=pool)
+    missing_hashes: list[str] = []
 
     sys_hash = target_snapshot.get("system_prompt_blob_hash")
-    sys_text = blob_map.get(str(sys_hash), "") if sys_hash else ""
+    sys_text, sys_availability, sys_missing = _blob_availability(sys_hash, blob_map)
+    if sys_missing and sys_hash:
+        missing_hashes.append(str(sys_hash))
     sys_chars = int(target_snapshot.get("system_prompt_char_count") or len(sys_text))
     sys_tokens = int(target_snapshot.get("system_prompt_est_tokens") or db_session_prompts.estimate_tokens(sys_text))
 
@@ -543,7 +569,9 @@ async def inspect_session_prompt(
     hydrated_sections: list[dict[str, Any]] = []
     for sec in raw_sections:
         sec_hash = sec.get("blob_hash")
-        sec_text = blob_map.get(str(sec_hash), "") if sec_hash else ""
+        sec_text, sec_availability, sec_missing = _blob_availability(sec_hash, blob_map)
+        if sec_missing and sec_hash:
+            missing_hashes.append(str(sec_hash))
         sec_chars = int(sec.get("char_count") or len(sec_text))
         sec_tokens = int(sec.get("est_tokens") or db_session_prompts.estimate_tokens(sec_text))
         hydrated_sections.append({
@@ -551,30 +579,41 @@ async def inspect_session_prompt(
             "label": str(sec.get("label") or sec.get("key") or "Section"),
             "text": sec_text,
             "blob_hash": sec_hash,
+            "availability": sec_availability,
+            "blob_missing": sec_missing,
             "char_count": sec_chars,
             "est_tokens": sec_tokens,
             "pct": round((sec_chars / section_total_chars) * 100.0, 1) if section_total_chars > 0 else 0.0,
         })
-    if not hydrated_sections and sys_text:
+    if not hydrated_sections and (sys_text or sys_missing):
         hydrated_sections.append({
             "key": "effective_system_prompt",
             "label": "Effective System Prompt",
             "text": sys_text,
             "blob_hash": sys_hash,
+            "availability": sys_availability,
+            "blob_missing": sys_missing,
             "char_count": sys_chars,
             "est_tokens": sys_tokens,
             "pct": 100.0,
         })
 
     fup_hash = target_snapshot.get("first_user_prompt_blob_hash")
-    fup_text = blob_map.get(str(fup_hash), "") if fup_hash else ""
+    fup_text, fup_availability, fup_missing = _blob_availability(fup_hash, blob_map)
+    if fup_missing and fup_hash:
+        missing_hashes.append(str(fup_hash))
     fup_chars = int(target_snapshot.get("first_user_prompt_char_count") or len(fup_text))
     fup_tokens = int(target_snapshot.get("first_user_prompt_est_tokens") or db_session_prompts.estimate_tokens(fup_text))
 
     diff_payload: dict[str, Any] | None = None
     if compare_snap is not None:
         comp_hash = compare_snap.get("system_prompt_blob_hash")
-        comp_text = blob_map.get(str(comp_hash), "") if comp_hash else ""
+        comp_text, _comp_availability, comp_missing = _blob_availability(comp_hash, blob_map)
+        diff_missing: list[str] = []
+        if comp_missing and comp_hash:
+            diff_missing.append(str(comp_hash))
+        if sys_missing and sys_hash:
+            diff_missing.append(str(sys_hash))
         diff_payload = _build_diff(
             from_rev=int(compare_snap["revision"]),
             to_rev=int(target_snapshot["revision"]),
@@ -582,6 +621,7 @@ async def inspect_session_prompt(
             to_text=sys_text,
             from_sections=compare_snap.get("system_prompt_sections") or (),
             to_sections=raw_sections,
+            missing_blob_hashes=diff_missing,
         )
 
     d_mode = str(target_snapshot.get("delivery_mode") or "unknown")
@@ -612,6 +652,9 @@ async def inspect_session_prompt(
         "system_prompt": {
             "text": sys_text,
             "blob_hash": sys_hash,
+            "availability": sys_availability,
+            "blob_missing": sys_missing,
+            "missing_blob_hashes": sorted(set(missing_hashes)),
             "char_count": sys_chars,
             "est_tokens": sys_tokens,
             "sections": hydrated_sections,
@@ -619,9 +662,11 @@ async def inspect_session_prompt(
         "first_user_prompt": {
             "text": fup_text,
             "blob_hash": fup_hash,
+            "availability": fup_availability,
+            "blob_missing": fup_missing,
             "char_count": fup_chars,
             "est_tokens": fup_tokens,
-            "captured": bool(fup_hash),
+            "captured": bool(fup_hash) and not fup_missing,
         },
         "available_sessions": [
             {
