@@ -792,9 +792,8 @@ class WebChannelAdapter(ChannelAdapter):
             while loop.time() < deadline:
                 remaining = deadline - loop.time()
                 try:
-                    eid, s, event = await asyncio.wait_for(
-                        sub_q.get(), timeout=min(1.0, heartbeat_interval, remaining)
-                    )
+                    async with asyncio.timeout(min(1.0, heartbeat_interval, remaining)):
+                        eid, s, event = await sub_q.get()
                     if s <= last_yielded_seq:
                         continue
                     last_yielded_seq = s
@@ -803,7 +802,7 @@ class WebChannelAdapter(ChannelAdapter):
                     if event.get("kind") in _TERMINAL_SSE_KINDS:
                         saw_terminal = True
                         break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     now = loop.time()
                     if now < deadline and now - last_heartbeat >= heartbeat_interval:
                         yield {"kind": "heartbeat", "payload": {}}
