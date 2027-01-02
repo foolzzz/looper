@@ -31,11 +31,6 @@ _PERMANENT_SCHEMA_ERRORS = (
     asyncpg.InvalidSchemaNameError,
     asyncpg.FeatureNotSupportedError,
 )
-_PERMANENT_ROW_ERRORS = (
-    asyncpg.IntegrityConstraintViolationError,
-    asyncpg.DataError,
-    asyncpg.ProgramLimitExceededError,
-)
 
 
 class DbSink:
@@ -233,35 +228,8 @@ class DbSink:
                     self._release_items(batch)
                     batch.clear()
                     self._active_batch_oldest_monotonic = None
+                    batch_non_transient_attempts = 0
                     backoff = self.initial_backoff_s
-                    continue
-                except _PERMANENT_ROW_ERRORS as error:
-                    self.write_errors += 1
-                    logger.error("model request write row error; error_class=%s", type(error).__name__)
-                    if not recover:
-                        raise
-                    if len(batch) > 1:
-                        batch = await self._isolate_and_drain(batch)
-                        self._active_batch_oldest_monotonic = batch[0][2] if batch else None
-                    else:
-                        capture = batch[0][0]
-                        self.permanent_write_errors += 1
-                        self.dropped += 1
-                        self._mark_failure(degrade=True)
-                        logger.error(
-                            "model request permanently dropped; error_class=%s route_id=%s seq=%s",
-                            type(error).__name__,
-                            getattr(getattr(capture, "route", None), "id", None),
-                            getattr(capture, "seq", None),
-                        )
-                        self._release_items(batch)
-                        batch.clear()
-                        self._active_batch_oldest_monotonic = None
-                    if batch:
-                        await asyncio.sleep(backoff)
-                        backoff = min(backoff * 2, self.max_backoff_s)
-                    else:
-                        backoff = self.initial_backoff_s
                     continue
                 except Exception as error:
                     self.write_errors += 1
