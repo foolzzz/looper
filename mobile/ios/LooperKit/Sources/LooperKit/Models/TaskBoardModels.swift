@@ -139,7 +139,11 @@ public struct TaskBoardActiveWorker: Identifiable, Codable, Sendable, Equatable 
     enum CodingKeys: String, CodingKey {
         case dispatchId = "dispatch_id"
         case role
+        case roleKind = "role_kind"
+        case roleKey = "role_key"
+        case seatKey = "seat_key"
         case label
+        case title
         case state
         case toolName = "tool_name"
         case argsSummary = "args_summary"
@@ -166,13 +170,50 @@ public struct TaskBoardActiveWorker: Identifiable, Codable, Sendable, Equatable 
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        func firstNonEmpty(_ values: String?...) -> String? {
+            for value in values {
+                if let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            return nil
+        }
+
         self.dispatchId = (try? container.decodeIfPresent(String.self, forKey: .dispatchId)) ?? ""
-        self.role = (try? container.decodeIfPresent(String.self, forKey: .role)) ?? "worker"
-        self.label = (try? container.decodeIfPresent(String.self, forKey: .label)) ?? self.role
+        let explicitRole = try? container.decodeIfPresent(String.self, forKey: .role)
+        let roleKey = try? container.decodeIfPresent(String.self, forKey: .roleKey)
+        let roleKind = try? container.decodeIfPresent(String.self, forKey: .roleKind)
+        let seatKey = try? container.decodeIfPresent(String.self, forKey: .seatKey)
+        let explicitLabel = try? container.decodeIfPresent(String.self, forKey: .label)
+        let title = try? container.decodeIfPresent(String.self, forKey: .title)
+
+        let resolvedRole = firstNonEmpty(explicitRole, roleKey, seatKey, roleKind) ?? "worker"
+        self.role = resolvedRole
+        self.label = firstNonEmpty(explicitLabel, title, roleKey, seatKey, explicitRole, roleKind) ?? resolvedRole
         self.state = (try? container.decodeIfPresent(String.self, forKey: .state)) ?? "working"
         self.toolName = try? container.decodeIfPresent(String.self, forKey: .toolName)
         self.argsSummary = try? container.decodeIfPresent(String.self, forKey: .argsSummary)
         self.elapsedSeconds = try? container.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(dispatchId, forKey: .dispatchId)
+        try container.encode(role, forKey: .role)
+        try container.encode(label, forKey: .label)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(toolName, forKey: .toolName)
+        try container.encodeIfPresent(argsSummary, forKey: .argsSummary)
+        try container.encodeIfPresent(elapsedSeconds, forKey: .elapsedSeconds)
+    }
+
+    /// Preferred display name for a single active seat on a task board card.
+    public var displayName: String {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty { return trimmedLabel }
+        let trimmedRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRole.isEmpty { return trimmedRole }
+        return dispatchId.isEmpty ? "worker" : dispatchId
     }
 
     /// Compact micro-status line such as `rg_search · 14s` or `working`.
@@ -520,6 +561,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
     public let activeWorkers: [TaskBoardActiveWorker]
     public let prStatus: TaskBoardPRStatus?
     public let diffChangedFiles: Int
+    public let openCommentCount: Int
+    public let openCommentFiles: Int
     public let needsYou: TaskBoardNeedsYouAction?
     public let elapsedSeconds: Double?
     public let costUsd: Double?
@@ -545,6 +588,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         case activeWorkers = "active_workers"
         case prStatus = "pr_status"
         case diffChangedFiles = "diff_changed_files"
+        case openCommentCount = "open_comment_count"
+        case openCommentFiles = "open_comment_files"
         case needsYou = "needs_you"
         case elapsedSeconds = "elapsed_seconds"
         case costUsd = "cost_usd"
@@ -566,6 +611,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         activeWorkers: [TaskBoardActiveWorker] = [],
         prStatus: TaskBoardPRStatus? = nil,
         diffChangedFiles: Int = 0,
+        openCommentCount: Int = 0,
+        openCommentFiles: Int = 0,
         needsYou: TaskBoardNeedsYouAction? = nil,
         elapsedSeconds: Double? = nil,
         costUsd: Double? = nil,
@@ -592,6 +639,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         self.activeWorkers = activeWorkers
         self.prStatus = prStatus
         self.diffChangedFiles = max(0, diffChangedFiles)
+        self.openCommentCount = max(0, openCommentCount)
+        self.openCommentFiles = max(0, openCommentFiles)
         self.needsYou = needsYou
         self.elapsedSeconds = elapsedSeconds
         self.costUsd = costUsd
@@ -635,6 +684,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         self.managerId = decodedManagerId ?? decodedBotId ?? self.botTag
         self.prStatus = try? container.decodeIfPresent(TaskBoardPRStatus.self, forKey: .prStatus)
         self.diffChangedFiles = max(0, (try? container.decodeIfPresent(Int.self, forKey: .diffChangedFiles)) ?? 0)
+        self.openCommentCount = max(0, (try? container.decodeIfPresent(Int.self, forKey: .openCommentCount)) ?? 0)
+        self.openCommentFiles = max(0, (try? container.decodeIfPresent(Int.self, forKey: .openCommentFiles)) ?? 0)
         self.elapsedSeconds = try? container.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
         self.costUsd = try? container.decodeIfPresent(Double.self, forKey: .costUsd)
         let explicitProgress = try? container.decodeIfPresent(String.self, forKey: .latestProgress)
@@ -661,6 +712,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         try container.encode(activeWorkers, forKey: .activeWorkers)
         try container.encodeIfPresent(prStatus, forKey: .prStatus)
         try container.encode(diffChangedFiles, forKey: .diffChangedFiles)
+        try container.encode(openCommentCount, forKey: .openCommentCount)
+        try container.encode(openCommentFiles, forKey: .openCommentFiles)
         try container.encodeIfPresent(needsYou, forKey: .needsYou)
         try container.encodeIfPresent(elapsedSeconds, forKey: .elapsedSeconds)
         try container.encodeIfPresent(costUsd, forKey: .costUsd)
@@ -699,6 +752,8 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
             activeWorkers: activeWorkers,
             prStatus: prStatus,
             diffChangedFiles: diffChangedFiles,
+            openCommentCount: openCommentCount,
+            openCommentFiles: openCommentFiles,
             needsYou: nil,
             elapsedSeconds: elapsedSeconds,
             costUsd: costUsd,
@@ -819,7 +874,7 @@ public enum MidTurnSteerDeliveryMode: String, Codable, Sendable, Equatable, Case
 
     public init(fromWire raw: String) {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "steer", "steered", "soft_preempted", "dispatched_idle", "resumed", "interrupt", "interrupted", "immediate":
+        case "steer", "steered", "woken", "soft_preempted", "dispatched_idle", "resumed", "interrupt", "interrupted", "immediate":
             self = .steer
         default:
             self = .queued
@@ -832,6 +887,8 @@ public struct MidTurnSteerReceipt: Codable, Sendable, Equatable {
     public let taskId: String
     public let dispatchId: String
     public let deliveryMode: MidTurnSteerDeliveryMode
+    public let rawDeliveryMode: String
+    public let fallbackReason: String?
     public let interruptStatus: String
     public let messageId: Int?
 
@@ -839,14 +896,39 @@ public struct MidTurnSteerReceipt: Codable, Sendable, Equatable {
         taskId: String,
         dispatchId: String,
         deliveryMode: MidTurnSteerDeliveryMode,
+        rawDeliveryMode: String? = nil,
+        fallbackReason: String? = nil,
         interruptStatus: String = "none",
         messageId: Int? = nil
     ) {
         self.taskId = taskId
         self.dispatchId = dispatchId
         self.deliveryMode = deliveryMode
+        let cleanedRaw = rawDeliveryMode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.rawDeliveryMode = cleanedRaw.isEmpty ? deliveryMode.rawValue : cleanedRaw
+        let cleanedReason = fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fallbackReason = (cleanedReason?.isEmpty == false) ? cleanedReason : nil
         self.interruptStatus = interruptStatus
         self.messageId = messageId
+    }
+
+    public var wasSteered: Bool {
+        let normalized = rawDeliveryMode.lowercased()
+        return normalized == "steer" || normalized == "steered"
+    }
+
+    public var wasWokenOrResumed: Bool {
+        let normalized = rawDeliveryMode.lowercased()
+        return normalized == "woken" || normalized == "dispatched_idle" || normalized == "resumed"
+    }
+
+    public var wasPreempted: Bool {
+        let normalized = rawDeliveryMode.lowercased()
+        return normalized == "soft_preempted" || normalized == "interrupt" || normalized == "interrupted" || normalized == "immediate"
+    }
+
+    public var isMixed: Bool {
+        rawDeliveryMode.lowercased() == "mixed"
     }
 }
 

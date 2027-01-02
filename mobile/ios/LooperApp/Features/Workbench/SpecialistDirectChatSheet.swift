@@ -467,9 +467,14 @@ struct SpecialistDirectChatSheet: View {
 
     // MARK: - Actions
 
-    private func loadSpecialistDetail() async {
+    private func loadSpecialistDetail(
+        preserveError: Bool = false,
+        preservingUnconfirmedTurns: [ChatTurnItem] = []
+    ) async {
         isLoadingDetail = true
-        errorMessage = nil
+        if !preserveError {
+            errorMessage = nil
+        }
         defer { isLoadingDetail = false }
         do {
             let loaded = try await store.getSpecialist(specialistId: initialSpecialist.id, revisionsLimit: 10)
@@ -478,14 +483,31 @@ struct SpecialistDirectChatSheet: View {
                !sessionId.isEmpty {
                 let history = try? await store.fetchDirectChatHistory(sessionId: sessionId, limit: 40)
                 if let msgs = history?.messages, !msgs.isEmpty {
-                    turns = msgs.map { msg in
+                    var loadedTurns = msgs.map { msg in
                         let role: ChatRole = (msg.role == "user" || msg.role == "operator") ? .user : .assistant
                         return ChatTurnItem(id: msg.messageId, role: role, content: msg.content)
                     }
+                    if !preservingUnconfirmedTurns.isEmpty {
+                        let lastAssistantContent = loadedTurns.last(where: { $0.role == .assistant })?.content
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let unconfirmedAssistant = preservingUnconfirmedTurns.last(where: { $0.role == .assistant })
+                        let expectedContent = unconfirmedAssistant?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let historyAlreadyHasReply = !expectedContent.isEmpty && lastAssistantContent == expectedContent
+                        if !historyAlreadyHasReply {
+                            for pendingTurn in preservingUnconfirmedTurns {
+                                if !loadedTurns.contains(where: { $0.id == pendingTurn.id }) {
+                                    loadedTurns.append(pendingTurn)
+                                }
+                            }
+                        }
+                    }
+                    turns = loadedTurns
                 }
             }
         } catch {
-            errorMessage = error.localizedDescription
+            if !preserveError {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -527,13 +549,59 @@ struct SpecialistDirectChatSheet: View {
                     delivery: deliveryMode
                 )
 
+                var receivedTerminalEvent = false
+                var terminalOutcome: String?
+                var incompleteReason: String?
                 let stream = store.streamDirectChatReply(correlationId: sent.correlationId)
                 for try await event in stream {
+                    switch event {
+                    case .final(_, let outcome):
+                        receivedTerminalEvent = true
+                        terminalOutcome = outcome
+                    case .incompleteStream(let reason):
+                        incompleteReason = reason
+                    default:
+                        break
+                    }
                     applyStreamEvent(event, toAssistantId: assistantId)
                 }
                 finalizeAssistantTurn(id: assistantId)
-                await loadSpecialistDetail()
-                await store.refreshSpecialists()
+
+                let finalLocalAssistant = turns.first(where: { $0.id == assistantId })
+                let preservedTurns = [userTurn, finalLocalAssistant].compactMap { $0 }
+
+                if !receivedTerminalEvent || incompleteReason != nil {
+                    if let currentAssistant = finalLocalAssistant,
+                       currentAssistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        draft = text
+                    }
+                    errorMessage = store.tx(
+                        "回复流在完成前意外中断，当前内容可能不完整，请刷新历史或重试。",
+                        "Reply stream ended unexpectedly before completion. Content may be incomplete; refresh history or retry."
+                    )
+                    LooperHaptics.error()
+                    await loadSpecialistDetail(preserveError: true, preservingUnconfirmedTurns: preservedTurns)
+                    await store.refreshSpecialists()
+                } else if ManagerReplyEvent.isUnsavedOutcome(terminalOutcome) {
+                    errorMessage = store.tx(
+                        "回复已生成，但服务端未能保存到历史记录，重新打开后可能丢失，请复制保存或重试。",
+                        "Reply generated, but the server could not save it to history. Copy it or retry."
+                    )
+                    LooperHaptics.warning()
+                    await loadSpecialistDetail(preserveError: true, preservingUnconfirmedTurns: preservedTurns)
+                    await store.refreshSpecialists()
+                } else if ManagerReplyEvent.isFailureOutcome(terminalOutcome) {
+                    errorMessage = store.tx(
+                        "专岗执行未能正常完成，请检查回复后重试。",
+                        "Specialist turn ended with an error. Review the response and retry."
+                    )
+                    LooperHaptics.error()
+                    await loadSpecialistDetail(preserveError: true, preservingUnconfirmedTurns: preservedTurns)
+                    await store.refreshSpecialists()
+                } else {
+                    await loadSpecialistDetail(preservingUnconfirmedTurns: preservedTurns)
+                    await store.refreshSpecialists()
+                }
             } catch is CancellationError {
                 finalizeAssistantTurn(id: assistantId)
             } catch {
@@ -601,12 +669,14 @@ struct SpecialistDirectChatSheet: View {
             }
         case .delta(let chunk):
             turns[idx].content.append(chunk)
-        case .final(let text, _):
+        case .final(let text, let outcome):
             if !text.isEmpty {
                 turns[idx].content = text
             }
             turns[idx].isStreaming = false
-            turns[idx].phaseLabel = nil
+            turns[idx].phaseLabel = ManagerReplyEvent.isUnsavedOutcome(outcome)
+                ? store.tx("未保存到历史", "Not saved to history")
+                : nil
             turns[idx].toolActivities = turns[idx].toolActivities.map {
                 ChatToolActivity(
                     id: $0.id,
@@ -617,7 +687,12 @@ struct SpecialistDirectChatSheet: View {
                 )
             }
             expandedThinkingTurnIds.remove(id)
-            LooperHaptics.success()
+            if !ManagerReplyEvent.isUnsavedOutcome(outcome) && !ManagerReplyEvent.isFailureOutcome(outcome) {
+                LooperHaptics.success()
+            }
+        case .incompleteStream:
+            turns[idx].isStreaming = false
+            turns[idx].phaseLabel = store.tx("连接中断，未确认完成", "Stream interrupted before completion")
         case .resyncRequired, .heartbeat:
             break
         }
@@ -626,7 +701,9 @@ struct SpecialistDirectChatSheet: View {
     private func finalizeAssistantTurn(id: String) {
         guard let idx = turns.firstIndex(where: { $0.id == id }) else { return }
         turns[idx].isStreaming = false
-        turns[idx].phaseLabel = nil
+        if turns[idx].phaseLabel == store.tx("正在连线专岗…", "Connecting to specialist…") {
+            turns[idx].phaseLabel = nil
+        }
     }
 
     private func requestCloseSession(force: Bool) async {

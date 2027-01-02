@@ -174,8 +174,27 @@ public enum ManagerReplyEvent: Sendable, Equatable {
     case tool(toolUseId: String? = nil, name: String, isError: Bool)
     case delta(String)
     case final(text: String, outcome: String?)
+    case incompleteStream(reason: String)
     case resyncRequired(reason: String)
     case heartbeat
+
+    /// True when the outcome indicates the server generated a reply but failed to persist it to history.
+    public static func isUnsavedOutcome(_ outcome: String?) -> Bool {
+        guard let normalized = outcome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return false
+        }
+        return ["unsaved", "save_failed", "persistence_failed", "not_saved"].contains(normalized)
+    }
+
+    /// True when the outcome indicates a terminal error or refusal rather than a normal answer.
+    public static func isFailureOutcome(_ outcome: String?) -> Bool {
+        guard let normalized = outcome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return false
+        }
+        return ["error", "failed", "refused", "rejected", "timeout", "timed_out", "interrupted", "cancelled"].contains(normalized)
+    }
 }
 
 /// Client protocol used by `LooperStore` so tests can inject deterministic stubs.
@@ -902,6 +921,8 @@ public extension LooperClientProtocol {
             taskId: response.taskId.isEmpty ? taskId : response.taskId,
             dispatchId: response.matchedDispatches.first ?? dispatchId,
             deliveryMode: resolvedMode,
+            rawDeliveryMode: response.deliveryMode.isEmpty ? deliveryMode.wireDeliveryValue : response.deliveryMode,
+            fallbackReason: response.fallbackReason,
             interruptStatus: response.interruptStatus,
             messageId: response.messageId
         )
@@ -3014,17 +3035,25 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                             body: Payload(correlation_id: correlationId)
                         )
                     }
+                    var receivedTerminalEvent = false
                     for try await output in stream {
                         switch output {
                         case .resyncRequired(let reason):
+                            receivedTerminalEvent = true
                             continuation.yield(.resyncRequired(reason: reason))
                         case .reconnecting:
                             break
                         case .event(let sseEvent):
                             if let mapped = Self.mapManagerReplyEvent(sseEvent) {
+                                if case .final = mapped {
+                                    receivedTerminalEvent = true
+                                }
                                 continuation.yield(mapped)
                             }
                         }
+                    }
+                    if !receivedTerminalEvent && !Task.isCancelled {
+                        continuation.yield(.incompleteStream(reason: "stream_ended_without_final"))
                     }
                     continuation.finish()
                 } catch let error as LooperAPIError where error == .unauthorized {
@@ -3507,6 +3536,10 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             let text: String?
             let response: FinalResponseDTO?
             let outcome: String?
+            let persisted: Bool?
+            let saved: Bool?
+            let save_error: String?
+            let error: String?
         }
         struct TurnStartedDTO: Decodable {
             let can_stop: Bool?
@@ -3556,7 +3589,24 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         case "answer.final", "final":
             guard let dto = try? sseEvent.decodeJSON(FinalDTO.self) else { return nil }
             let text = dto.text ?? dto.response?.message ?? ""
-            return .final(text: text, outcome: dto.outcome)
+            let saveError = dto.save_error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isUnsaved = dto.persisted == false
+                || dto.saved == false
+                || (saveError?.isEmpty == false)
+            let normalizedOutcome: String?
+            if isUnsaved {
+                let rawOutcome = dto.outcome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if rawOutcome == nil || rawOutcome == "" || rawOutcome == "answered" || rawOutcome == "completed" {
+                    normalizedOutcome = "unsaved"
+                } else {
+                    normalizedOutcome = dto.outcome
+                }
+            } else if dto.outcome == nil, let err = dto.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                normalizedOutcome = "error"
+            } else {
+                normalizedOutcome = dto.outcome
+            }
+            return .final(text: text, outcome: normalizedOutcome)
         case "turn.started":
             let dto = try? sseEvent.decodeJSON(TurnStartedDTO.self)
             return .turnStarted(canStop: dto?.can_stop ?? false, canSteer: dto?.can_steer ?? false)

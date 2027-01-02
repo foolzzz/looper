@@ -1093,9 +1093,7 @@ struct TaskWorkspaceDetailView: View {
                     )
                     LooperHaptics.success()
                     steerFeedbackIsError = false
-                    steerFeedbackMessage = receipt.deliveryMode == .steer
-                        ? store.tx("已实时纠偏运行中的 Worker", "Steer delivered mid-turn")
-                        : store.tx("已加入 Worker 下一轮队列", "Queued for worker next turn")
+                    steerFeedbackMessage = formattedSteerReceiptMessage(receipt)
                     await loadLiveWorkers()
                 } catch {
                     LooperHaptics.error()
@@ -1114,6 +1112,35 @@ struct TaskWorkspaceDetailView: View {
         dismiss()
         Task {
             await store.sendTaskInstruction(task: targetTask, instruction: text)
+        }
+    }
+
+    private func formattedSteerReceiptMessage(_ receipt: MidTurnSteerReceipt) -> String {
+        let base: String
+        if receipt.wasSteered {
+            base = store.tx("已实时纠偏运行中的 Worker", "Steered active worker mid-turn")
+        } else if receipt.wasWokenOrResumed {
+            base = store.tx("已唤醒空闲 Worker 执行", "Woke idle worker")
+        } else if receipt.wasPreempted {
+            base = store.tx("已中断当前回合并切入新指令", "Preempted current turn with new instruction")
+        } else if receipt.isMixed {
+            base = store.tx("部分 Worker 已实时纠偏，部分已排队", "Mixed delivery: some steered, some queued")
+        } else if receipt.deliveryMode == .steer {
+            base = store.tx("已实时纠偏运行中的 Worker", "Steered active worker mid-turn")
+        } else {
+            base = store.tx("已加入 Worker 下一轮队列", "Queued for worker next turn")
+        }
+
+        guard let reason = receipt.fallbackReason, !reason.isEmpty else {
+            return base
+        }
+        switch reason.lowercased() {
+        case "runtime_no_mid_turn_input":
+            return base + store.tx("（当前运行时不支持回合中纠偏）", " (runtime does not support mid-turn steer)")
+        case "worker_idle":
+            return base + store.tx("（Worker 原为空闲）", " (worker was idle)")
+        default:
+            return "\(base) (\(reason))"
         }
     }
 

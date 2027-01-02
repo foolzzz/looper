@@ -3995,6 +3995,7 @@ public struct LiveWorkerSendResponse: Codable, Sendable, Equatable {
     public let to: String
     public let matchedDispatches: [String]
     public let deliveryMode: String
+    public let fallbackReason: String?
     public let interruptStatus: String
     public let messageId: Int?
 
@@ -4003,6 +4004,7 @@ public struct LiveWorkerSendResponse: Codable, Sendable, Equatable {
         case to
         case matchedDispatches = "matched_dispatches"
         case deliveryMode = "delivery_mode"
+        case fallbackReason = "fallback_reason"
         case interruptStatus = "interrupt_status"
         case messageId = "message_id"
     }
@@ -4012,6 +4014,7 @@ public struct LiveWorkerSendResponse: Codable, Sendable, Equatable {
         to: String,
         matchedDispatches: [String] = [],
         deliveryMode: String = "steer",
+        fallbackReason: String? = nil,
         interruptStatus: String = "none",
         messageId: Int? = nil
     ) {
@@ -4019,6 +4022,7 @@ public struct LiveWorkerSendResponse: Codable, Sendable, Equatable {
         self.to = to
         self.matchedDispatches = matchedDispatches
         self.deliveryMode = deliveryMode
+        self.fallbackReason = fallbackReason
         self.interruptStatus = interruptStatus
         self.messageId = messageId
     }
@@ -4029,6 +4033,7 @@ public struct LiveWorkerSendResponse: Codable, Sendable, Equatable {
         self.to = try container.decodeIfPresent(String.self, forKey: .to) ?? ""
         self.matchedDispatches = try container.decodeIfPresent([String].self, forKey: .matchedDispatches) ?? []
         self.deliveryMode = try container.decodeIfPresent(String.self, forKey: .deliveryMode) ?? ""
+        self.fallbackReason = try container.decodeIfPresent(String.self, forKey: .fallbackReason)
         self.interruptStatus = try container.decodeIfPresent(String.self, forKey: .interruptStatus) ?? ""
         self.messageId = try container.decodeIfPresent(Int.self, forKey: .messageId)
     }
