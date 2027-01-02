@@ -444,6 +444,90 @@ def _live_worker_pool(server):
     return pool
 
 
+async def _finalize_prompt_inspect_result(
+    result: dict[str, Any],
+    *,
+    arguments: dict[str, Any],
+    llmrec_summary_fn: Any,
+) -> dict[str, Any]:
+    """Normalize prompt-inspect payloads so missing snapshot bodies stay explicit and direct sessions resolve recordings."""
+    out = dict(result)
+    sys_prompt = dict(out.get("system_prompt") or {})
+    sys_hash = sys_prompt.get("blob_hash")
+    sys_text = str(sys_prompt.get("text") or "")
+    sys_chars = int(sys_prompt.get("char_count") or 0)
+    sys_missing = (
+        bool(sys_prompt.get("blob_missing"))
+        or sys_prompt.get("availability") == "missing"
+        or (bool(sys_hash) and not sys_text and sys_chars > 0)
+    )
+    sys_prompt["blob_missing"] = sys_missing
+    sys_prompt["availability"] = "missing" if sys_missing else ("available" if sys_text else "empty")
+    missing_hashes = list(sys_prompt.get("missing_blob_hashes") or [])
+    if sys_missing and sys_hash and str(sys_hash) not in missing_hashes:
+        missing_hashes.append(str(sys_hash))
+    sys_prompt["missing_blob_hashes"] = sorted(set(missing_hashes))
+    out["system_prompt"] = sys_prompt
+
+    fup = dict(out.get("first_user_prompt") or {})
+    fup_hash = fup.get("blob_hash")
+    fup_text = str(fup.get("text") or "")
+    fup_chars = int(fup.get("char_count") or 0)
+    fup_missing = (
+        bool(fup.get("blob_missing"))
+        or fup.get("availability") == "missing"
+        or (bool(fup_hash) and not fup_text and fup_chars > 0)
+    )
+    fup["blob_missing"] = fup_missing
+    fup["availability"] = "missing" if fup_missing else ("available" if fup_text else "empty")
+    if fup_missing:
+        fup["captured"] = False
+    out["first_user_prompt"] = fup
+
+    diff_obj = out.get("diff")
+    if isinstance(diff_obj, dict) and sys_missing and not diff_obj.get("unavailable"):
+        diff_copy = dict(diff_obj)
+        diff_copy["unavailable"] = True
+        diff_copy["reason"] = diff_copy.get("reason") or "missing_blob"
+        diff_missing = list(diff_copy.get("missing_blob_hashes") or [])
+        if sys_hash and str(sys_hash) not in diff_missing:
+            diff_missing.append(str(sys_hash))
+        diff_copy["missing_blob_hashes"] = sorted(set(diff_missing))
+        if "unified_diff" in diff_copy:
+            diff_copy["unified_diff"] = ""
+        if "lines" in diff_copy:
+            diff_copy["lines"] = []
+        out["diff"] = diff_copy
+
+    session_info = out.get("session") if isinstance(out.get("session"), dict) else {}
+    worker_id = str(arguments.get("worker_id") or "").strip()
+    snap_key = str(session_info.get("session_key") or arguments.get("session_key") or "").strip()
+    resolved_agent_id: str | None = None
+    if worker_id:
+        resolved_agent_id = f"live-{worker_id}"
+    elif snap_key.startswith("worker:"):
+        dispatch_id = snap_key.removeprefix("worker:").strip()
+        if dispatch_id:
+            resolved_agent_id = f"live-{dispatch_id}"
+    if not resolved_agent_id:
+        raw_agent = session_info.get("agent_id") or session_info.get("bot_id") or arguments.get("bot_id")
+        resolved_agent_id = str(raw_agent).strip() if raw_agent else None
+
+    resolved_task_id = session_info.get("task_id") or arguments.get("task_id") or None
+    llmrec = dict(out.get("llmrec") or {})
+    if int(llmrec.get("request_count") or 0) == 0 and resolved_agent_id and callable(llmrec_summary_fn):
+        try:
+            refreshed = await llmrec_summary_fn(task_id=resolved_task_id, agent_id=resolved_agent_id)
+            if isinstance(refreshed, dict) and int(refreshed.get("request_count") or 0) > 0:
+                llmrec = dict(refreshed)
+        except Exception:
+            pass
+    if resolved_agent_id and not llmrec.get("agent_id"):
+        llmrec["agent_id"] = resolved_agent_id
+    out["llmrec"] = llmrec
+    return out
+
+
 def _build_planner_handoff_brief(task: dict[str, Any], follow_up: str) -> str:
     """Build a structured context Handoff Brief when resuming a finished legacy Planner task under its Bot."""
     lines = [
@@ -836,9 +920,10 @@ async def run(server, operation, arguments, principal, headers):
 
     if op_id == "sessions.prompt_inspect":
         from .. import session_prompts as _session_prompts
+        from ...db import session_prompts as _db_session_prompts
 
         runtime_root = getattr(server, "_runtime_root", None) if server is not None else None
-        return await _session_prompts.inspect_session_prompt(
+        result = await _session_prompts.inspect_session_prompt(
             session_key=arguments.get("session_key"),
             task_id=arguments.get("task_id"),
             worker_id=arguments.get("worker_id"),
@@ -846,6 +931,11 @@ async def run(server, operation, arguments, principal, headers):
             revision=arguments.get("revision"),
             compare_revision=arguments.get("compare_revision"),
             runtime_root=runtime_root,
+        )
+        return await _finalize_prompt_inspect_result(
+            result,
+            arguments=arguments,
+            llmrec_summary_fn=_db_session_prompts.llmrec_summary,
         )
 
     if op_id == "projects.work_summary":

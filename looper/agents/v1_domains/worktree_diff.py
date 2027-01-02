@@ -249,6 +249,8 @@ _COMMENTS_INJECT_RES = _object(
         "target_dispatch_id": _NULL_STR,
         "target_session_key": _NULL_STR,
         "message_preview": _STR,
+        "comments_version": _INT,
+        "updated_at": _STR,
     },
     [
         "injected_count",
@@ -298,7 +300,11 @@ OPERATIONS = (
         "Create an inline code review comment on a worktree diff line.",
         "Create an inline code review comment on a worktree diff line. Persists the comment for later batch injection.",
         _COMMENT_CREATE_REQ,
-        _object({"comment": _COMMENT}, ["comment"], closed=True),
+        _object(
+            {"comment": _COMMENT, "open_count": _INT, "comments_version": _INT, "updated_at": _STR},
+            ["comment"],
+            closed=True,
+        ),
         risk="write",
         operator_only=True,
         level=ActionLevel.INSIDE,
@@ -310,7 +316,11 @@ OPERATIONS = (
         "List inline code review comments for a worktree.",
         "List inline code review comments for a worktree. Supports filtering by file_path and status.",
         _COMMENT_LIST_REQ,
-        _object({"comments": _array(_COMMENT), "open_count": _INT}, ["comments", "open_count"], closed=True),
+        _object(
+            {"comments": _array(_COMMENT), "open_count": _INT, "comments_version": _INT, "updated_at": _STR},
+            ["comments", "open_count"],
+            closed=True,
+        ),
         risk="read",
         operator_only=True,
         level=ActionLevel.INSIDE,
@@ -322,7 +332,11 @@ OPERATIONS = (
         "Update or resolve/dismiss an inline code review comment.",
         "Update or resolve/dismiss an inline code review comment. Transitions status to open, resolved, or dismissed.",
         _COMMENT_UPDATE_REQ,
-        _object({"comment": _COMMENT}, ["comment"], closed=True),
+        _object(
+            {"comment": _COMMENT, "open_count": _INT, "comments_version": _INT, "updated_at": _STR},
+            ["comment"],
+            closed=True,
+        ),
         risk="write",
         operator_only=True,
         level=ActionLevel.INSIDE,
@@ -343,6 +357,24 @@ OPERATIONS = (
 )
 
 
+_WORKTREE_COMMENT_VERSIONS: dict[str, int] = {}
+_WORKTREE_COMMENT_UPDATED_AT: dict[str, str] = {}
+
+
+def _current_comments_state(worktree_key: str) -> tuple[int, str]:
+    version = _WORKTREE_COMMENT_VERSIONS.get(worktree_key, 0)
+    updated_at = _WORKTREE_COMMENT_UPDATED_AT.get(worktree_key) or datetime.now(timezone.utc).isoformat()
+    return version, updated_at
+
+
+def _bump_comments_state(worktree_key: str) -> tuple[int, str]:
+    version = _WORKTREE_COMMENT_VERSIONS.get(worktree_key, 0) + 1
+    ts = datetime.now(timezone.utc).isoformat()
+    _WORKTREE_COMMENT_VERSIONS[worktree_key] = version
+    _WORKTREE_COMMENT_UPDATED_AT[worktree_key] = ts
+    return version, ts
+
+
 def _publish_worktree_diff_updated(
     server: Any,
     *,
@@ -350,6 +382,8 @@ def _publish_worktree_diff_updated(
     action: str,
     comment_ids: list[str],
     open_count: int,
+    version: int | None = None,
+    ts: str | None = None,
     injected_run_id: str | None = None,
     task_id: str | None = None,
 ) -> None:
@@ -359,14 +393,18 @@ def _publish_worktree_diff_updated(
     publish_topic = getattr(broadcaster, "publish_topic", None) if broadcaster is not None else None
     if not callable(publish_topic):
         return
+    event_ts = ts or datetime.now(timezone.utc).isoformat()
     payload: dict[str, Any] = {
         "worktree_key": worktree_key,
         "action": action,
         "comment_ids": comment_ids,
         "injected_run_id": injected_run_id,
         "open_count": open_count,
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": event_ts,
     }
+    if version is not None:
+        payload["version"] = int(version)
+        payload["comments_version"] = int(version)
     try:
         publish_topic(
             "worktree_diff.updated",
@@ -417,22 +455,29 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             session_key=arguments.get("session_key"),
         )
         open_count = await db_comments.count_open_comments(comment["worktree_key"])
+        version, ts = _bump_comments_state(comment["worktree_key"])
         _publish_worktree_diff_updated(
             server,
             worktree_key=comment["worktree_key"],
             action="comment_created",
             comment_ids=[comment["comment_id"]],
             open_count=open_count,
+            version=version,
+            ts=ts,
         )
-        return {"comment": comment}
+        return {"comment": comment, "open_count": open_count, "comments_version": version, "updated_at": ts}
 
     if op_id == "worktree_diff.comment_list":
-        return await worktree_diff_service.list_comments(
-            worktree_key=str(arguments["worktree_key"]),
+        wt_key = str(arguments["worktree_key"])
+        # Snapshot version before the async query so a concurrent write always receives a strictly higher version.
+        version, ts = _current_comments_state(wt_key)
+        listed = await worktree_diff_service.list_comments(
+            worktree_key=wt_key,
             file_path=arguments.get("file_path"),
             status=arguments.get("status"),
             limit=int(arguments.get("limit") or 100),
         )
+        return {**listed, "comments_version": version, "updated_at": ts}
 
     if op_id == "worktree_diff.comment_update":
         comment = await worktree_diff_service.update_comment(
@@ -441,20 +486,24 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             status=arguments.get("status"),
         )
         open_count = await db_comments.count_open_comments(comment["worktree_key"])
+        version, ts = _bump_comments_state(comment["worktree_key"])
         _publish_worktree_diff_updated(
             server,
             worktree_key=comment["worktree_key"],
             action="comment_updated",
             comment_ids=[comment["comment_id"]],
             open_count=open_count,
+            version=version,
+            ts=ts,
             injected_run_id=comment.get("injected_run_id"),
         )
-        return {"comment": comment}
+        return {"comment": comment, "open_count": open_count, "comments_version": version, "updated_at": ts}
 
     if op_id == "worktree_diff.comments_inject":
         bus = getattr(server, "_bus", None) or getattr(server, "bus", None)
+        wt_key = str(arguments["worktree_key"])
         result = await worktree_diff_service.inject_comments(
-            worktree_key=str(arguments["worktree_key"]),
+            worktree_key=wt_key,
             comment_ids=arguments.get("comment_ids"),
             dispatch_id=arguments.get("dispatch_id"),
             session_key=arguments.get("session_key"),
@@ -464,16 +513,21 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             bus=bus,
         )
         if int(result.get("injected_count") or 0) > 0 and result.get("delivery_channel") not in (None, "", "none"):
-            open_count = await db_comments.count_open_comments(str(arguments["worktree_key"]))
+            open_count = await db_comments.count_open_comments(wt_key)
+            version, ts = _bump_comments_state(wt_key)
             _publish_worktree_diff_updated(
                 server,
-                worktree_key=str(arguments["worktree_key"]),
+                worktree_key=wt_key,
                 action="comments_injected",
                 comment_ids=list(result.get("comment_ids") or ()),
                 open_count=open_count,
+                version=version,
+                ts=ts,
                 injected_run_id=result.get("injected_run_id"),
                 task_id=arguments.get("task_id"),
             )
-        return result
+            return {**result, "comments_version": version, "updated_at": ts}
+        version, ts = _current_comments_state(wt_key)
+        return {**result, "comments_version": version, "updated_at": ts}
 
     raise OpError(ErrorCode.INVALID, f"unknown worktree_diff operation {op_id!r}")

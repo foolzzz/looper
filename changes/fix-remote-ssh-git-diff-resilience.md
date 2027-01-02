@@ -1,0 +1,5 @@
+### Fixed
+
+- **Remote SSH port forwarding and subprocess lifecycle**: wait for loopback TCP readiness with port-conflict retry before returning preview URLs, enforce the per-host forward limit atomically across concurrent starts, reliably terminate and reap forward/reverse SSH and read-only Git/SSH subprocesses on external cancellation, and automatically reclaim active forwards on task end, worktree cleanup, feature disable, and server shutdown.
+- **Worktree diff streaming cap, status accuracy, and hunk parsing**: enforce the 512 KiB patch cap via bounded streaming reads, verify git status before treating empty diffs as untracked files, include committed changes and surface numstat errors in remote base-ref diffs, parse hunk lines starting with `++`/`--` without losing line alignment, and return monotonic versions/timestamps on diff comment mutations.
+- **Session prompt inspect API**: expose missing snapshot body state consistently without falsely reporting captured prompts, and resolve recording links for direct sessions without a task ID.

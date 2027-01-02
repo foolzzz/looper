@@ -228,9 +228,16 @@ async def run(server, operation, arguments, principal, headers):
             return {"host": saved}
 
         if action == "delete":
+            existing = await db_execution_hosts.get_host(arguments["host"])
             deleted = await db_execution_hosts.delete_host(arguments["host"])
             if not deleted:
                 raise PublicOpError(ErrorCode.NOT_FOUND, f"execution host not found: {arguments['host']!r}")
+            if existing is not None:
+                from .. import remote_worktree as _remote_worktree
+
+                mgr = _remote_worktree.get_port_forward_manager()
+                await mgr.stop_for_host(str(existing.get("host_id") or ""))
+                await mgr.stop_for_host(str(existing.get("name") or ""))
             return {"deleted": True}
 
         if action == "doctor":

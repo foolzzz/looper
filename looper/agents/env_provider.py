@@ -20,6 +20,7 @@ complete. ``reap_instance`` transitions through ``'destroying'`` to
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -570,6 +571,10 @@ class SshDevboxDriver:
         except TimeoutError:
             timed_out = True
             out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await workspace_hooks._terminate_subprocess_group(proc)
+            raise
 
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         stdout = workspace_hooks._truncate(out_bytes.decode("utf-8", errors="replace"))
@@ -975,6 +980,10 @@ class ContainerRunnerDriver:
         except TimeoutError:
             timed_out = True
             out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await workspace_hooks._terminate_subprocess_group(proc)
+            raise
 
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
         stdout = workspace_hooks._truncate(out_bytes.decode("utf-8", errors="replace"))
