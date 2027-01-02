@@ -39,6 +39,8 @@ export interface DirectChatMessage {
   thinking?: string;
   delivery?: ChatDelivery;
   streaming?: boolean;
+  unconfirmed?: boolean;
+  unsaved?: boolean;
   createdAt: string;
 }
 
@@ -191,6 +193,8 @@ export function DirectWorkerChatView({
         ? { kind: "live_worker", dispatch_id: activeDispatchId }
         : null;
 
+  const pendingRetryRef = useRef<{ text: string; messageId: string } | null>(null);
+
   const handleSend = useCallback(
     async (delivery: ChatDelivery) => {
       const text = draft.trim();
@@ -200,13 +204,22 @@ export function DirectWorkerChatView({
       setNotice(null);
       setDirtyConflict(null);
 
-      const userMsgId = `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const retryEntry = pendingRetryRef.current;
+      const stableMessageId =
+        retryEntry && retryEntry.text === text
+          ? retryEntry.messageId
+          : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `op-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      pendingRetryRef.current = { text, messageId: stableMessageId };
+
+      const userMsgId = stableMessageId;
       const workerMsgId = `wk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const nowIso = new Date().toISOString();
 
       setDraft("");
       setMessages((prev) => [
-        ...prev,
+        ...prev.filter((m) => m.id !== userMsgId),
         { id: userMsgId, role: "operator", text, delivery, createdAt: nowIso },
         { id: workerMsgId, role: "worker", text: "", streaming: true, createdAt: nowIso },
       ]);
@@ -216,8 +229,10 @@ export function DirectWorkerChatView({
           text,
           target,
           sessionId,
+          messageId: stableMessageId,
           delivery,
         });
+        pendingRetryRef.current = null;
         if (res.session_id) setSessionId(res.session_id);
         if (res.dispatch_id) {
           setActiveDispatchId(res.dispatch_id);
@@ -230,7 +245,9 @@ export function DirectWorkerChatView({
         }
         setStreaming(true);
         stopStreamRef.current?.();
-        stopStreamRef.current = streamChatReply(
+        let receivedTerminal = false;
+        let abortedByClient = false;
+        const stopStream = streamChatReply(
           res.correlation_id,
           (ev) => {
             const payload = (ev.payload ?? {}) as Record<string, unknown>;
@@ -271,6 +288,7 @@ export function DirectWorkerChatView({
               return;
             }
             if (ev.kind === "answer.final" || ev.kind === "done" || ev.kind === "final") {
+              receivedTerminal = true;
               const nestedResp =
                 payload.response && typeof payload.response === "object"
                   ? (payload.response as Record<string, unknown>)
@@ -283,10 +301,23 @@ export function DirectWorkerChatView({
                     : typeof payload.content === "string"
                       ? payload.content
                       : "";
+              const unsaved =
+                payload.persisted === false
+                || payload.saved === false
+                || payload.save_failed === true
+                || Boolean(payload.persistence_error);
+              if (unsaved) {
+                setError(
+                  tx(
+                    "最终回复已生成，但服务端持久化保存失败，刷新后可能丢失。",
+                    "Final reply was generated but failed to persist on the server; it may be missing after reload.",
+                  ),
+                );
+              }
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === workerMsgId
-                    ? { ...m, text: finalText || m.text, streaming: false }
+                    ? { ...m, text: finalText || m.text, streaming: false, unconfirmed: false, unsaved }
                     : m,
                 ),
               );
@@ -295,6 +326,7 @@ export function DirectWorkerChatView({
               return;
             }
             if (ev.kind === "error") {
+              receivedTerminal = true;
               const errMsg =
                 typeof payload.message === "string" && payload.message
                   ? payload.message
@@ -309,14 +341,33 @@ export function DirectWorkerChatView({
           },
           () => {
             setStreaming(false);
-            setMessages((prev) =>
-              prev.map((m) => (m.id === workerMsgId ? { ...m, streaming: false } : m)),
-            );
+            if (!receivedTerminal && !abortedByClient) {
+              setError(
+                tx(
+                  "回复流在收到最终确认前意外中断，内容可能不完整，请核对历史记录或重试。",
+                  "Reply stream ended before final confirmation; the response may be incomplete.",
+                ),
+              );
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === workerMsgId ? { ...m, streaming: false, unconfirmed: true } : m,
+                ),
+              );
+            } else {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === workerMsgId ? { ...m, streaming: false } : m)),
+              );
+            }
             if (specialistId) void refreshSpecialistDispatch(undefined, false);
           },
         );
+        stopStreamRef.current = () => {
+          abortedByClient = true;
+          stopStream();
+        };
       } catch (err) {
         setError(errorText(err));
+        setDraft(text);
         setMessages((prev) => prev.filter((m) => m.id !== workerMsgId));
         setStreaming(false);
       } finally {

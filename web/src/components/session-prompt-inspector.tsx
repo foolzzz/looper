@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -212,6 +212,9 @@ export function SessionPromptInspector({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadSeqRef = useRef(0);
+  const manualAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     setSelectedSessionKey(sessionKey ?? "");
     setSelectedWorkerId(workerId ?? "");
@@ -221,6 +224,14 @@ export function SessionPromptInspector({
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
+      const seq = ++loadSeqRef.current;
+      let effectiveSignal = signal;
+      if (!effectiveSignal) {
+        manualAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        manualAbortRef.current = ctrl;
+        effectiveSignal = ctrl.signal;
+      }
       setLoading(true);
       setError(null);
       try {
@@ -233,9 +244,9 @@ export function SessionPromptInspector({
             revision: selectedRevision,
             compare_revision: compareRevision,
           },
-          signal,
+          effectiveSignal,
         );
-        if (!signal?.aborted) {
+        if (!effectiveSignal.aborted && seq === loadSeqRef.current) {
           setData(res);
           if (
             activeTab === "diff" &&
@@ -252,11 +263,11 @@ export function SessionPromptInspector({
           }
         }
       } catch (err) {
-        if (!signal?.aborted) {
+        if (!effectiveSignal.aborted && seq === loadSeqRef.current) {
           setError(errorText(err));
         }
       } finally {
-        if (!signal?.aborted) {
+        if (!effectiveSignal.aborted && seq === loadSeqRef.current) {
           setLoading(false);
         }
       }
@@ -265,9 +276,15 @@ export function SessionPromptInspector({
   );
 
   useEffect(() => {
+    manualAbortRef.current?.abort();
+    manualAbortRef.current = null;
     const controller = new AbortController();
     void load(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      manualAbortRef.current?.abort();
+      manualAbortRef.current = null;
+    };
   }, [load]);
 
   const deliveryMeta = useMemo(() => {

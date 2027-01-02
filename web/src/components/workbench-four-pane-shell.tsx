@@ -34,6 +34,7 @@ export interface WorkbenchPrCiStatus {
 
 export interface WorkbenchFourPaneShellProps {
   worktreeKey: string;
+  initialPane?: WorkbenchPaneId;
   branch?: string | null;
   changedFileCount?: number | null;
   openCommentCount?: number;
@@ -75,6 +76,7 @@ const LAYOUT_META: { id: WorkbenchLayoutMode; zh: string; en: string; icon: type
  */
 export function WorkbenchFourPaneShell({
   worktreeKey,
+  initialPane,
   branch,
   changedFileCount,
   openCommentCount = 0,
@@ -97,7 +99,7 @@ export function WorkbenchFourPaneShell({
     focusPane,
     togglePane,
     setLayout,
-  } = useWorkbenchPaneStore(worktreeKey);
+  } = useWorkbenchPaneStore(worktreeKey, initialPane);
 
   // Listen for Track C Desktop IPC / custom workbench events.
   useEffect(() => {

@@ -13,10 +13,19 @@ import { cn } from "@/lib/utils";
 const LOW_SAMPLE_THRESHOLD = 10;
 const DAY_OPTIONS = [7, 14, 30] as const;
 
-function formatPercent(value: number | null | undefined): string {
+function formatRatioPercent(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "–";
-  const pct = value <= 1 ? value * 100 : value;
+  const pct = value * 100;
   return `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
+}
+
+function formatPctPoints(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return "–";
+  const clamped = Math.max(0, Math.min(100, value));
+  if (clamped > 0 && clamped < 1) {
+    return `${Number(clamped.toFixed(1))}%`;
+  }
+  return `${Math.round(clamped)}%`;
 }
 
 function formatRatio(value: number | null | undefined): string {
@@ -38,8 +47,12 @@ function formatDurationMs(ms: number | null | undefined, locale: Locale): string
 
 function toPercentWidth(value: number | null | undefined, max = 100): number {
   if (value == null || !Number.isFinite(value) || max <= 0) return 0;
-  const normalized = value <= 1 && max === 100 ? value * 100 : value;
-  return Math.max(0, Math.min(100, Math.round((normalized / max) * 100)));
+  return Math.max(0, Math.min(100, Math.round((value / max) * 100)));
+}
+
+function toRatioPercentWidth(value: number | null | undefined): number {
+  if (value == null || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value * 100)));
 }
 
 function ComparisonRow({
@@ -132,24 +145,24 @@ function ModeComparisonTable({
             />
             <ComparisonRow
               label={tx("协调税占比", "Coordination tax")}
-              employeeText={formatPercent(employee?.coordination_tax_pct)}
-              plannerText={formatPercent(planner?.coordination_tax_pct)}
+              employeeText={formatPctPoints(employee?.coordination_tax_pct)}
+              plannerText={formatPctPoints(planner?.coordination_tax_pct)}
               employeePct={toPercentWidth(employee?.coordination_tax_pct, 100)}
               plannerPct={toPercentWidth(planner?.coordination_tax_pct, 100)}
             />
             <ComparisonRow
               label={tx("同伴闭环率 (PRR)", "Peer resolution (PRR)")}
-              employeeText={formatPercent(employee?.peer_resolution_rate)}
-              plannerText={formatPercent(planner?.peer_resolution_rate)}
-              employeePct={toPercentWidth(employee?.peer_resolution_rate, 100)}
-              plannerPct={toPercentWidth(planner?.peer_resolution_rate, 100)}
+              employeeText={formatRatioPercent(employee?.peer_resolution_rate)}
+              plannerText={formatRatioPercent(planner?.peer_resolution_rate)}
+              employeePct={toRatioPercentWidth(employee?.peer_resolution_rate)}
+              plannerPct={toRatioPercentWidth(planner?.peer_resolution_rate)}
             />
             <ComparisonRow
               label={tx("缓存命中率", "Cache hit ratio")}
-              employeeText={formatPercent(employee?.cache_hit_ratio)}
-              plannerText={formatPercent(planner?.cache_hit_ratio)}
-              employeePct={toPercentWidth(employee?.cache_hit_ratio, 100)}
-              plannerPct={toPercentWidth(planner?.cache_hit_ratio, 100)}
+              employeeText={formatRatioPercent(employee?.cache_hit_ratio)}
+              plannerText={formatRatioPercent(planner?.cache_hit_ratio)}
+              employeePct={toRatioPercentWidth(employee?.cache_hit_ratio)}
+              plannerPct={toRatioPercentWidth(planner?.cache_hit_ratio)}
             />
             <ComparisonRow
               label={tx("均摊成本", "Avg cost")}
@@ -345,7 +358,7 @@ export function CollaborationMetricsSection({
                   <MessagesSquare className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                 </div>
                 <p className="mt-1 text-xl font-bold tabular-nums text-foreground">
-                  {formatPercent(summary?.peer_resolution_rate)}
+                  {formatRatioPercent(summary?.peer_resolution_rate)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
@@ -372,7 +385,7 @@ export function CollaborationMetricsSection({
                   )}
                 </div>
                 <p className="mt-1 text-xl font-bold tabular-nums text-foreground">
-                  {formatPercent(summary?.first_pass_rate)}
+                  {formatRatioPercent(summary?.first_pass_rate)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
@@ -395,18 +408,18 @@ export function CollaborationMetricsSection({
                   <Wallet className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
                 </div>
                 <p className="mt-1 text-xl font-bold tabular-nums text-foreground">
-                  {formatPercent(summary?.coordination_tax_pct)}
+                  {formatPctPoints(summary?.coordination_tax_pct)}
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
-                    `协调税占比 · 缓存命中 ${formatPercent(summary?.cache_hit_ratio)}`,
-                    `Coordination tax · Cache hit ${formatPercent(summary?.cache_hit_ratio)}`,
+                    `协调税占比 · 缓存命中 ${formatRatioPercent(summary?.cache_hit_ratio)}`,
+                    `Coordination tax · Cache hit ${formatRatioPercent(summary?.cache_hit_ratio)}`,
                   )}
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   {tx(
-                    `返工浪费 ${formatPercent(summary?.wasted_work_pct)} · 均摊 ${summary?.avg_cost_usd != null ? formatUsd(summary.avg_cost_usd) : "–"}`,
-                    `Wasted ${formatPercent(summary?.wasted_work_pct)} · Avg ${summary?.avg_cost_usd != null ? formatUsd(summary.avg_cost_usd) : "–"}`,
+                    `返工浪费 ${formatPctPoints(summary?.wasted_work_pct)} · 均摊 ${summary?.avg_cost_usd != null ? formatUsd(summary.avg_cost_usd) : "–"}`,
+                    `Wasted ${formatPctPoints(summary?.wasted_work_pct)} · Avg ${summary?.avg_cost_usd != null ? formatUsd(summary.avg_cost_usd) : "–"}`,
                   )}
                 </p>
               </div>

@@ -48,6 +48,8 @@ export function startPolling(
 export interface RealtimeTopicOptions {
   /** Debounce delay in ms for coalescing bursts of topic/resync events (default 80ms). */
   debounceMs?: number;
+  /** Maximum delay in ms before a continuous event burst must flush a reload (default max(debounceMs * 5, 500)). */
+  maxWaitMs?: number;
   /** Fallback poll interval in ms used ONLY when RealtimeHub is not open (default 15_000ms; 0 disables fallback polling). */
   fallbackPollMs?: number;
   /** When false, subscribes nothing and runs no reload or fallback timer (default true). */
@@ -82,6 +84,7 @@ export function startRealtimeTopic(
 ): () => void {
   const {
     debounceMs = 80,
+    maxWaitMs,
     fallbackPollMs = 15_000,
     enabled = true,
     hub = realtimeHub,
@@ -91,11 +94,17 @@ export function startRealtimeTopic(
 
   if (!enabled) return () => {};
 
+  const effectiveMaxWaitMs = debounceMs > 0
+    ? Math.max(debounceMs, maxWaitMs ?? Math.max(debounceMs * 5, 500))
+    : 0;
+
   const controller = new AbortController();
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let maxWaitTimer: ReturnType<typeof setTimeout> | undefined;
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlight = false;
   let dirty = false;
+  let pendingWhileHidden = false;
   let stopped = false;
   let done = false;
   let hasRun = false;
@@ -104,6 +113,10 @@ export function startRealtimeTopic(
     if (debounceTimer !== undefined) {
       clearTimeout(debounceTimer);
       debounceTimer = undefined;
+    }
+    if (maxWaitTimer !== undefined) {
+      clearTimeout(maxWaitTimer);
+      maxWaitTimer = undefined;
     }
   };
 
@@ -137,27 +150,47 @@ export function startRealtimeTopic(
 
   const scheduleDebounced = () => {
     if (stopped || done) return;
-    clearDebounce();
+    if (isHidden()) {
+      pendingWhileHidden = true;
+      clearDebounce();
+      return;
+    }
     if (debounceMs <= 0) {
+      clearDebounce();
       void run();
       return;
+    }
+    if (debounceTimer !== undefined) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
     }
     debounceTimer = setTimeout(() => {
       debounceTimer = undefined;
       void run();
     }, debounceMs);
+    if (maxWaitTimer === undefined && effectiveMaxWaitMs > 0) {
+      maxWaitTimer = setTimeout(() => {
+        maxWaitTimer = undefined;
+        void run();
+      }, effectiveMaxWaitMs);
+    }
   };
 
   const run = async () => {
     clearDebounce();
     clearFallback();
-    if (stopped || done || isHidden()) return;
+    if (stopped || done) return;
+    if (isHidden()) {
+      pendingWhileHidden = true;
+      return;
+    }
     if (inFlight) {
       dirty = true;
       return;
     }
     inFlight = true;
     dirty = false;
+    pendingWhileHidden = false;
     hasRun = true;
     try {
       const finished = await reload(controller.signal);
@@ -216,7 +249,8 @@ export function startRealtimeTopic(
     if (stopped || done) return;
     if (isHidden()) {
       clearFallback();
-    } else if ((!hasRun && immediate) || hub.getState() !== "open") {
+    } else if (pendingWhileHidden || (!hasRun && immediate) || hub.getState() !== "open") {
+      pendingWhileHidden = false;
       void run();
     }
   };
@@ -260,6 +294,7 @@ export function useRealtimeTopic(
 ): void {
   const {
     debounceMs = 80,
+    maxWaitMs,
     fallbackPollMs = 15_000,
     enabled = true,
     hub = realtimeHub,
@@ -283,6 +318,7 @@ export function useRealtimeTopic(
       (signal) => reloadRef.current(signal),
       {
         debounceMs,
+        maxWaitMs,
         fallbackPollMs,
         enabled,
         hub,
@@ -293,5 +329,5 @@ export function useRealtimeTopic(
       },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topicsKey, debounceMs, fallbackPollMs, enabled, hub, immediate, ...deps]);
+  }, [topicsKey, debounceMs, maxWaitMs, fallbackPollMs, enabled, hub, immediate, ...deps]);
 }

@@ -210,19 +210,56 @@ function isPendingConfirmation(value: unknown): value is V1PendingConfirmation {
 }
 
 /**
+ * Strictly parse a positive safe integer LLM trace request ID.
+ */
+export function parseTraceRequestId(raw: string | number | null | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
  * True when `/api/v1/llm_traces/*` is disabled (`workbench.trace_inspector.enabled = false`,
- * 403 FORBIDDEN / feature_disabled) or not yet available on this server (404 / missing operation).
+ * 403 FORBIDDEN / feature_disabled) or the endpoint itself is not exposed on this server.
+ * A plain 404/NOT_FOUND for an individual expired request record is NOT treated as feature-disabled.
  */
 export function isLlmTracesUnavailableError(err: unknown): boolean {
   if (isMissingOperation(err)) return true;
   if (err instanceof V1Error) {
-    if (err.status === 404 || err.status === 403) return true;
+    if (err.status === 403) return true;
     const msg = (err.message || "").toLowerCase();
-    if (msg.includes("feature_disabled") || msg.includes("trace_inspector") || msg.includes("llm_traces")) {
+    if (msg.includes("feature_disabled") || msg.includes("trace_inspector") || msg.includes("unknown operation")) {
       return err.status >= 400 && err.status < 500;
     }
   }
   return false;
+}
+
+export function isLlmTraceRecordMissingError(err: unknown): boolean {
+  if (isMissingOperation(err)) return false;
+  if (err instanceof V1Error) {
+    return err.status === 404 || err.code === "not_found";
+  }
+  return false;
+}
+
+export function isLlmTraceMissingPartError(err: unknown): boolean {
+  if (!(err instanceof V1Error)) return false;
+  const msg = (err.message || "").toLowerCase();
+  return (
+    msg.includes("missing_part")
+    || msg.includes("missing part")
+    || msg.includes("missing_request_part")
+    || msg.includes("missing request part")
+    || msg.includes("incomplete")
+    || msg.includes("evicted")
+    || (err.code === "unavailable" && (msg.includes("part") || msg.includes("body") || msg.includes("blob")))
+  );
 }
 
 export async function searchLlmTraces(
@@ -270,9 +307,13 @@ export async function fetchLlmTraceRequestDetail(
   req: LlmTraceRequestDetailRequest,
   signal?: AbortSignal,
 ): Promise<LlmTraceRequestDetail> {
+  const numericId = parseTraceRequestId(req.request_id);
+  if (numericId === null) {
+    throw new V1Error(400, "invalid", `Invalid trace request_id: ${String(req.request_id)}`);
+  }
   const res = await callV1<{ request?: LlmTraceRequestDetail } & Partial<LlmTraceRequestDetail>>(
     "/api/v1/llm_traces/request_detail",
-    req as unknown as Record<string, unknown>,
+    { ...req, request_id: numericId } as unknown as Record<string, unknown>,
     { signal },
   );
   if (isPendingConfirmation(res)) {
@@ -323,9 +364,18 @@ export async function diffLlmTraceTurns(
   req: LlmTraceTurnDiffRequest,
   signal?: AbortSignal,
 ): Promise<LlmTraceTurnDiffResponse> {
+  const baseId = parseTraceRequestId(req.base_request_id);
+  const targetId = parseTraceRequestId(req.target_request_id);
+  if (baseId === null || targetId === null) {
+    throw new V1Error(
+      400,
+      "invalid",
+      `Invalid trace diff request IDs: ${String(req.base_request_id)}, ${String(req.target_request_id)}`,
+    );
+  }
   const res = await callV1<LlmTraceTurnDiffResponse>(
     "/api/v1/llm_traces/diff_turns",
-    req as unknown as Record<string, unknown>,
+    { ...req, base_request_id: baseId, target_request_id: targetId } as unknown as Record<string, unknown>,
     { signal },
   );
   if (isPendingConfirmation(res)) {

@@ -414,11 +414,8 @@ export class RealtimeHub {
       this.setState("open");
     });
 
-    es.addEventListener("connected", (ev: Event) => {
+    es.addEventListener("connected", () => {
       if (this.source !== es) return;
-      const msg = ev as MessageEvent;
-      const data = parseJsonObject(msg.data);
-      this.recordEventId(msg.lastEventId, data);
       this.backoffStep = 0;
       this.setState("open");
     });
@@ -502,8 +499,8 @@ export class RealtimeHub {
       if (this.source !== es) return;
       const msg = ev as MessageEvent;
       const data = parseJsonObject(msg.data);
-      this.recordEventId(msg.lastEventId, data);
       this.dispatch(topic, data);
+      this.recordEventId(msg.lastEventId, data);
     });
   }
 

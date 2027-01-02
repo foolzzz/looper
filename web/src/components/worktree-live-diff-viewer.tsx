@@ -164,12 +164,25 @@ export function WorktreeLiveDiffViewer({
   const [injectNotice, setInjectNotice] = useState("");
   const [injectError, setInjectError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [patchRevision, setPatchRevision] = useState(0);
 
   const draftScope = anchor
     ? `diff-comment:${worktreeKey}:${anchor.filePath}:${anchor.side}:${anchor.lineStart}`
     : `diff-comment:${worktreeKey}:idle`;
-  const [draftBody, setDraftBody, clearDraftBody] = usePersistedDraft(draftScope);
+  const [draftBody, setRawDraftBody, clearDraftBody] = usePersistedDraft(draftScope);
+  const draftVersionRef = useRef(0);
+  const currentDraftRef = useRef({ scope: draftScope, body: draftBody });
+  currentDraftRef.current = { scope: draftScope, body: draftBody };
+  const setDraftBody = useCallback(
+    (next: string) => {
+      draftVersionRef.current += 1;
+      currentDraftRef.current = { scope: draftScope, body: next };
+      setRawDraftBody(next);
+    },
+    [draftScope, setRawDraftBody],
+  );
 
+  const filesLoadSeqRef = useRef(0);
   const onSummaryChangeRef = useRef(onSummaryChange);
   onSummaryChangeRef.current = onSummaryChange;
   const onFeatureDisabledRef = useRef(onFeatureDisabled);
@@ -177,6 +190,7 @@ export function WorktreeLiveDiffViewer({
 
   const loadFilesAndComments = useCallback(
     async (signal?: AbortSignal) => {
+      const seq = ++filesLoadSeqRef.current;
       setError("");
       try {
         const filesPromise = remoteHostId
@@ -193,7 +207,7 @@ export function WorktreeLiveDiffViewer({
           ? Promise.resolve({ comments: [] as WorktreeDiffComment[], open_count: 0 })
           : listWorktreeDiffComments({ worktree_key: worktreeKey }, signal);
         const [filesRes, commentsRes] = await Promise.all([filesPromise, commentsPromise]);
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== filesLoadSeqRef.current) return;
         setDisabled(false);
         setFilesData(filesRes);
         setComments(commentsRes.comments);
@@ -211,7 +225,7 @@ export function WorktreeLiveDiffViewer({
           files: filesRes.files.map((f) => f.path),
         });
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || seq !== filesLoadSeqRef.current) return;
         setLoadingFiles(false);
         if (isWorktreeDiffDisabledError(err) || (remoteHostId && isRemoteWorktreeUnavailableError(err))) {
           setDisabled(true);
@@ -253,9 +267,14 @@ export function WorktreeLiveDiffViewer({
       if (topic !== "worktree_diff.updated") return;
       if (typeof data.worktree_key === "string" && data.worktree_key !== worktreeKey) return;
       void loadFilesAndComments();
+      const action = typeof data.action === "string" ? data.action : "";
+      if (action !== "comment_created" && action !== "comment_updated" && action !== "comments_injected") {
+        setPatchRevision((v) => v + 1);
+      }
     });
     const unsubResync = hub.onResync(() => {
       void loadFilesAndComments();
+      setPatchRevision((v) => v + 1);
     });
     return () => {
       unsubTopic();
@@ -315,7 +334,7 @@ export function WorktreeLiveDiffViewer({
         setPatchError(errorText(err));
       });
     return () => ctrl.abort();
-  }, [worktreeKey, selectedPath, baseRef, viewMode, disabled, revision, remoteHostId, remoteWorktreePath]);
+  }, [worktreeKey, selectedPath, baseRef, viewMode, disabled, revision, patchRevision, remoteHostId, remoteWorktreePath]);
 
   const files: WorktreeDiffFileEntry[] = filesData?.files ?? [];
   const filteredFiles = useMemo(() => {
@@ -388,7 +407,10 @@ export function WorktreeLiveDiffViewer({
   };
 
   const handleCreateComment = async () => {
-    if (!anchor || !draftBody.trim() || submittingComment) return;
+    const trimmed = draftBody.trim();
+    if (!anchor || !trimmed || submittingComment) return;
+    const submittedScope = draftScope;
+    const submittedVersion = draftVersionRef.current;
     setSubmittingComment(true);
     setInjectError("");
     try {
@@ -398,13 +420,25 @@ export function WorktreeLiveDiffViewer({
         line_start: anchor.lineStart,
         line_end: anchor.lineEnd,
         side: anchor.side,
-        body: draftBody.trim(),
+        body: trimmed,
         code_excerpt: anchor.codeExcerpt,
         session_key: sessionKey ?? undefined,
       });
-      setComments((prev) => [...prev, created]);
-      clearDraftBody();
-      setAnchor(null);
+      // Invalidate any older in-flight list read so a stale snapshot cannot hide the new comment.
+      filesLoadSeqRef.current += 1;
+      setComments((prev) =>
+        prev.some((c) => c.comment_id === created.comment_id)
+          ? prev.map((c) => (c.comment_id === created.comment_id ? created : c))
+          : [...prev, created],
+      );
+      if (
+        currentDraftRef.current.scope === submittedScope
+        && draftVersionRef.current === submittedVersion
+        && currentDraftRef.current.body.trim() === trimmed
+      ) {
+        clearDraftBody();
+        setAnchor(null);
+      }
     } catch (err) {
       setInjectError(errorText(err));
     } finally {
@@ -418,6 +452,7 @@ export function WorktreeLiveDiffViewer({
   ) => {
     try {
       const updated = await updateWorktreeDiffComment({ comment_id: commentId, status });
+      filesLoadSeqRef.current += 1;
       setComments((prev) => prev.map((c) => (c.comment_id === commentId ? updated : c)));
     } catch (err) {
       setInjectError(errorText(err));
@@ -438,6 +473,7 @@ export function WorktreeLiveDiffViewer({
         task_id: taskId ?? undefined,
         delivery: deliveryMode,
       });
+      filesLoadSeqRef.current += 1;
       const injectedSet = new Set(res.comment_ids);
       setComments((prev) =>
         prev.map((c) =>

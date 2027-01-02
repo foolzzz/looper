@@ -289,4 +289,79 @@ describe("startRealtimeTopic & useRealtimeTopic", () => {
     host.remove();
     hub.destroy();
   });
+
+  it("flushes a catch-up reload when tab becomes visible after events arrived while hidden", async () => {
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+    const reload = vi.fn(async () => {});
+    const stop = startRealtimeTopic(["task.changed"], reload, {
+      hub,
+      debounceMs: 80,
+      fallbackPollMs: 5000,
+    });
+
+    const es = MockEventSource.instances[0];
+    es.emitOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Hide tab while SSE remains open and receive an event
+    visibility("hidden");
+    es.emit("task.changed", { type: "task.changed", task_id: "t1" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Returning to visible must trigger one catch-up reload immediately
+    visibility("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    // Same for resync_required while hidden
+    visibility("hidden");
+    es.emit("resync_required", { reason: "cursor_expired", server_epoch: "e2", seq: 2 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    visibility("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(3);
+
+    stop();
+    hub.destroy();
+  });
+
+  it("enforces maxWaitMs so continuous high-frequency events cannot starve reloads", async () => {
+    const hub = createRealtimeHub({
+      eventSourceFactory: (url, init) => new MockEventSource(url, init) as unknown as EventSource,
+    });
+    const reload = vi.fn(async () => {});
+    const stop = startRealtimeTopic(["task.changed"], reload, {
+      hub,
+      debounceMs: 100,
+      maxWaitMs: 300,
+      fallbackPollMs: 5000,
+    });
+
+    const es = MockEventSource.instances[0];
+    es.emitOpen();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Emit every 50ms (< debounceMs=100ms) for 350ms total
+    for (let i = 0; i < 7; i += 1) {
+      es.emit("task.changed", { type: "task.changed", seq: i });
+      await vi.advanceTimersByTimeAsync(50);
+    }
+    // Must have flushed at least once when maxWaitMs (300ms) elapsed
+    expect(reload.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+    // Trailing debounce after burst ends
+    const beforeTail = reload.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(reload.mock.calls.length).toBe(beforeTail + 1);
+
+    stop();
+    hub.destroy();
+  });
 });

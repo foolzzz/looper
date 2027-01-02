@@ -3,9 +3,9 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskBoardPage } from "@/pages/task-board";
-import { fetchTaskBoard } from "@/lib/api-dashboard";
+import { fetchTaskBoard, mapTaskStatusToBoardColumn } from "@/lib/api-dashboard";
 import { answerWorkItem } from "@/lib/api-work-items";
-import { resetTaskBoardState } from "@/lib/task-board-state";
+import { resetTaskBoardState, saveTaskBoardState } from "@/lib/task-board-state";
 import { V1Error } from "@/lib/v1";
 import { fetchTasks } from "@/lib/api";
 
@@ -274,5 +274,40 @@ describe("TaskBoardPage", () => {
 
     expect(onOpenTask).not.toHaveBeenCalled();
     expect(onOpenWorkItem).toHaveBeenCalledWith("wi-standalone");
+  });
+
+  it("maps active lifecycle statuses to in_progress, restores scroll after items load, and shows open comment counts distinctly", async () => {
+    expect(mapTaskStatusToBoardColumn("planning")).toBe("in_progress");
+    expect(mapTaskStatusToBoardColumn("verifying")).toBe("in_progress");
+    expect(mapTaskStatusToBoardColumn("stopping")).toBe("in_progress");
+    expect(mapTaskStatusToBoardColumn("executing")).toBe("in_progress");
+
+    saveTaskBoardState({ scrollTop: 240 });
+    vi.mocked(fetchTaskBoard).mockResolvedValueOnce({
+      columns: { planned: 0, in_progress: 1, needs_you: 0, waiting: 0, done: 0 },
+      items: [
+        {
+          task_id: "t-comments",
+          title: "Review diff comments",
+          status: "verifying",
+          board_column: "in_progress",
+          active_workers: [],
+          active_worker_count: 0,
+          diff_changed_files: 0,
+          open_comment_count: 3,
+          elapsed_seconds: 60,
+          cost_usd: 0.1,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<TaskBoardPage onOpenTask={vi.fn()} />);
+    });
+
+    const openCommentBadge = container.querySelector('[data-card-open-comments="t-comments"]');
+    expect(openCommentBadge?.textContent).toMatch(/3/);
+    const scrollContainer = container.querySelector<HTMLDivElement>(".overflow-auto");
+    expect(scrollContainer?.scrollTop).toBe(240);
   });
 });

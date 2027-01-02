@@ -214,6 +214,61 @@ describe("SessionPromptInspector", () => {
     );
   });
 
+  it("ignores a late manual refresh response after switching revision", async () => {
+    let resolveManual: ((val: typeof SAMPLE_SNAPSHOT) => void) | undefined;
+    mockedInspect
+      .mockResolvedValueOnce(SAMPLE_SNAPSHOT)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveManual = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ...SAMPLE_SNAPSHOT,
+        session: { ...SAMPLE_SNAPSHOT.session!, revision: 1 },
+        system_prompt: {
+          ...SAMPLE_SNAPSHOT.system_prompt,
+          text: "Revision 1 prompt body",
+        },
+      });
+
+    await act(async () => {
+      root.render(<SessionPromptInspector taskId="t-1" />);
+    });
+
+    // Trigger manual refresh on rev 2
+    const refreshBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="刷新提示词快照"], button[aria-label="Refresh prompt snapshot"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    // Switch revision to 1 while manual refresh is still in flight
+    const revSelect = container.querySelector<HTMLSelectElement>("[data-prompt-revision-select]")!;
+    await act(async () => {
+      revSelect.value = "1";
+      revSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const rawBtn = container.querySelector<HTMLButtonElement>("[data-toggle-raw-system]")!;
+    await act(async () => {
+      rawBtn.click();
+    });
+    expect(container.querySelector("[data-system-prompt-raw]")?.textContent).toContain("Revision 1 prompt body");
+
+    // Late manual refresh for rev 2 resolves -> must be ignored!
+    await act(async () => {
+      resolveManual?.({
+        ...SAMPLE_SNAPSHOT,
+        system_prompt: { ...SAMPLE_SNAPSHOT.system_prompt, text: "Stale rev 2 body" },
+      });
+    });
+    expect(container.querySelector("[data-system-prompt-raw]")?.textContent).toContain("Revision 1 prompt body");
+    expect(container.querySelector("[data-system-prompt-raw]")?.textContent).not.toContain("Stale rev 2 body");
+  });
+
   it("renders clean error state and drawer dialog wrapper", async () => {
     mockedInspect.mockRejectedValue(new Error("endpoint unavailable"));
 

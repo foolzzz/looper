@@ -704,12 +704,14 @@ function App() {
           {route.page === "tasks" && route.sub && (() => {
             const subQueryIdx = route.sub.indexOf("?");
             const subQuery = subQueryIdx >= 0 ? route.sub.slice(subQueryIdx + 1) : "";
-            const legacyTab = (
-              new URLSearchParams(subQuery).get("tab")
-              ?? new URLSearchParams(route.query).get("tab")
-              ?? ""
-            ).toLowerCase();
-            if (legacyTab === "pipeline" || legacyTab === "sessions") {
+            const subParams = new URLSearchParams(subQuery);
+            const routeParams = new URLSearchParams(route.query);
+            const legacyTab = (subParams.get("tab") ?? routeParams.get("tab") ?? "").toLowerCase();
+            const hasGateOrStep = Boolean(
+              subParams.get("gate") || routeParams.get("gate")
+              || subParams.get("step") || routeParams.get("step"),
+            );
+            if (legacyTab === "pipeline" || legacyTab === "sessions" || hasGateOrStep) {
               return (
                 <div className="relative h-full overflow-y-auto overscroll-contain">
                   <TasksPage
@@ -724,6 +726,7 @@ function App() {
             return (
               <div className="relative h-full overflow-hidden">
                 <TaskWorkspaceDetailPage
+                  key={parsed.taskId}
                   taskId={parsed.taskId}
                   initialPane={parsed.initialPane}
                   initialInspector={parsed.initialInspector}

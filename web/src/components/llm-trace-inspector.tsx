@@ -25,7 +25,10 @@ import {
   diffLlmTraceTurns,
   fetchLlmTraceRequestDetail,
   fetchLlmTraceWaterfall,
+  isLlmTraceMissingPartError,
+  isLlmTraceRecordMissingError,
   isLlmTracesUnavailableError,
+  parseTraceRequestId,
   searchLlmTraces,
   type LlmTraceRequestDetail,
   type LlmTraceSearchItem,
@@ -36,6 +39,7 @@ import {
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
+import { V1Error } from "@/lib/v1";
 
 type TraceSubView = "waterfall" | "turn" | "diff";
 
@@ -122,8 +126,12 @@ export function LlmTraceInspector({
   className,
 }: LlmTraceInspectorProps) {
   const { tx } = useWorkLocale();
+  const parsedInitialRequestId = useMemo(
+    () => parseTraceRequestId(initialRequestId),
+    [initialRequestId],
+  );
   const [expandedModal, setExpandedModal] = useState(false);
-  const [subView, setSubView] = useState<TraceSubView>(initialRequestId ? "turn" : "waterfall");
+  const [subView, setSubView] = useState<TraceSubView>(parsedInitialRequestId !== null ? "turn" : "waterfall");
 
   // Waterfall state
   const [waterfall, setWaterfall] = useState<LlmTraceWaterfallResponse | null>(null);
@@ -140,7 +148,7 @@ export function LlmTraceInspector({
   const [searchError, setSearchError] = useState("");
 
   // Selected request detail
-  const [selectedRequestId, setSelectedRequestId] = useState<string | number | null>(initialRequestId);
+  const [selectedRequestId, setSelectedRequestId] = useState<number | null>(parsedInitialRequestId);
   const [detail, setDetail] = useState<LlmTraceRequestDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState("");
@@ -152,11 +160,21 @@ export function LlmTraceInspector({
   const [diffError, setDiffError] = useState("");
 
   useEffect(() => {
-    if (initialRequestId) {
-      setSelectedRequestId(initialRequestId);
+    if (parsedInitialRequestId !== null) {
+      setSelectedRequestId(parsedInitialRequestId);
       setSubView("turn");
+      setDetailError("");
+    } else if (initialRequestId !== null && initialRequestId !== undefined && String(initialRequestId).trim() !== "") {
+      setSelectedRequestId(null);
+      setSubView("waterfall");
+      setDetailError(
+        tx(
+          `无效的 Trace 请求 ID：${String(initialRequestId)}，已返回瀑布图视图。`,
+          `Invalid trace request ID: ${String(initialRequestId)}; returned to waterfall view.`,
+        ),
+      );
     }
-  }, [initialRequestId]);
+  }, [initialRequestId, parsedInitialRequestId, tx]);
 
   const loadWaterfall = useCallback(async (signal?: AbortSignal) => {
     if (!taskId) return;
@@ -170,11 +188,11 @@ export function LlmTraceInspector({
       setSelectedRequestId((prev) => {
         if (prev !== null && prev !== undefined) return prev;
         const firstSpan = res.lanes[0]?.spans[0];
-        return firstSpan ? firstSpan.request_id : null;
+        return firstSpan ? parseTraceRequestId(firstSpan.request_id) : null;
       });
     } catch (err) {
       if (signal?.aborted) return;
-      if (isLlmTracesUnavailableError(err)) {
+      if (isLlmTracesUnavailableError(err) || (err instanceof V1Error && err.status === 404)) {
         setUnavailable(true);
       } else {
         setWaterfallError(errorText(err));
@@ -191,23 +209,51 @@ export function LlmTraceInspector({
   }, [loadWaterfall]);
 
   const loadRequestDetail = useCallback(async (requestId: string | number, signal?: AbortSignal) => {
+    const numericId = parseTraceRequestId(requestId);
+    if (numericId === null) {
+      setDetail(null);
+      setLoadingDetail(false);
+      setDetailError(
+        tx(
+          `无效的 Trace 请求 ID：${String(requestId)}。`,
+          `Invalid trace request ID: ${String(requestId)}.`,
+        ),
+      );
+      return;
+    }
     setLoadingDetail(true);
     setDetailError("");
     try {
-      const res = await fetchLlmTraceRequestDetail({ request_id: requestId, include_raw_json: true }, signal);
+      const res = await fetchLlmTraceRequestDetail({ request_id: numericId, include_raw_json: true }, signal);
       if (signal?.aborted) return;
       setDetail(res);
     } catch (err) {
       if (signal?.aborted) return;
       if (isLlmTracesUnavailableError(err)) {
         setUnavailable(true);
+      } else if (isLlmTraceRecordMissingError(err)) {
+        setDetail(null);
+        setDetailError(
+          tx(
+            `未找到 Trace 请求 #${numericId}（记录可能已过期清理），请从瀑布图选择其他可用记录。`,
+            `Trace request #${numericId} was not found (it may have expired). Select another span from the waterfall.`,
+          ),
+        );
+      } else if (isLlmTraceMissingPartError(err)) {
+        setDetail(null);
+        setDetailError(
+          tx(
+            `Trace 请求 #${numericId} 缺少部分正文分块，无法完整拼装请求详情；仍可在瀑布图查看时间线元数据或选择其他记录。`,
+            `Trace request #${numericId} is missing one or more stored body parts and cannot be reassembled; inspect timeline metadata in the waterfall or pick another span.`,
+          ),
+        );
       } else {
         setDetailError(errorText(err));
       }
     } finally {
       if (!signal?.aborted) setLoadingDetail(false);
     }
-  }, []);
+  }, [tx]);
 
   useEffect(() => {
     if (selectedRequestId === null || selectedRequestId === undefined || unavailable) return;
@@ -259,8 +305,11 @@ export function LlmTraceInspector({
   }, []);
 
   const handleSelectSpan = (span: LlmTraceWaterfallSpan) => {
-    setSelectedRequestId(span.request_id);
-    setSubView("turn");
+    const numericId = parseTraceRequestId(span.request_id);
+    if (numericId !== null) {
+      setSelectedRequestId(numericId);
+      setSubView("turn");
+    }
   };
 
   const handleCopyRaw = async () => {
@@ -481,8 +530,11 @@ export function LlmTraceInspector({
                     type="button"
                     data-trace-search-hit={String(hit.id)}
                     onClick={() => {
-                      setSelectedRequestId(hit.id);
-                      setSubView("turn");
+                      const parsed = parseTraceRequestId(hit.id);
+                      if (parsed !== null) {
+                        setSelectedRequestId(parsed);
+                        setSubView("turn");
+                      }
                     }}
                     className="flex w-full flex-col gap-0.5 rounded-md border border-transparent px-2 py-1 text-left text-[11px] transition-colors hover:border-border/70 hover:bg-accent/60"
                   >
@@ -536,9 +588,22 @@ export function LlmTraceInspector({
                     <span>{tx("加载请求详情…", "Loading request detail…")}</span>
                   </div>
                 ) : detailError ? (
-                  <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-                    {detailError}
-                  </p>
+                  <div
+                    role="alert"
+                    data-trace-detail-error=""
+                    className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                  >
+                    <p>{detailError}</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setSubView("waterfall")}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      {tx("返回瀑布图", "Back to Waterfall")}
+                    </Button>
+                  </div>
                 ) : !detail ? (
                   <div className="flex flex-col items-center justify-center gap-1.5 rounded-lg border border-border/70 bg-card/40 py-8 text-xs text-muted-foreground">
                     <Activity className="h-4 w-4 opacity-70" aria-hidden="true" />
@@ -585,7 +650,10 @@ export function LlmTraceInspector({
                           variant="outline"
                           size="sm"
                           disabled={!detail.prev_request_id}
-                          onClick={() => detail.prev_request_id && setSelectedRequestId(detail.prev_request_id)}
+                          onClick={() => {
+                            const prevId = parseTraceRequestId(detail.prev_request_id);
+                            if (prevId !== null) setSelectedRequestId(prevId);
+                          }}
                           aria-label={tx("上一轮", "Previous turn")}
                           className="h-6 w-6 p-0"
                         >
@@ -596,7 +664,10 @@ export function LlmTraceInspector({
                           variant="outline"
                           size="sm"
                           disabled={!detail.next_request_id}
-                          onClick={() => detail.next_request_id && setSelectedRequestId(detail.next_request_id)}
+                          onClick={() => {
+                            const nextId = parseTraceRequestId(detail.next_request_id);
+                            if (nextId !== null) setSelectedRequestId(nextId);
+                          }}
                           aria-label={tx("下一轮", "Next turn")}
                           className="h-6 w-6 p-0"
                         >
