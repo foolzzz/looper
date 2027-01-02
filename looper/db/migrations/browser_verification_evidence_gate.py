@@ -70,7 +70,36 @@ ALTER TABLE repo_merge_policies
 """
 
 
+async def _required_indexes():
+    from ..connection import IndexSpec
+
+    return (
+        IndexSpec(
+            name="idx_change_packages_browser_run_id",
+            table="change_packages",
+            columns="(browser_verification_run_id)",
+            predicate="browser_verification_run_id is not null",
+        ),
+    )
+
+
+_REQUIRED_CONSTRAINTS = (
+    (
+        "repo_merge_policies",
+        "chk_repo_merge_policies_browser_paths_array",
+        ("jsonb_typeof(browser_verification_paths_json)", "'array'"),
+    ),
+    (
+        "change_packages",
+        "chk_change_packages_browser_evidence_obj",
+        ("browser_verification_evidence_json is null", "jsonb_typeof(browser_verification_evidence_json)", "'object'"),
+    ),
+)
+
+
 async def pending(conn: asyncpg.Connection) -> bool:
+    from .. import connection as db_conn
+
     for table_name, column_name in _COLUMNS:
         exists = await conn.fetchval(
             """
@@ -87,13 +116,34 @@ async def pending(conn: asyncpg.Connection) -> bool:
         )
         if not exists:
             return True
+    for table_name, constraint_name, substrings in _REQUIRED_CONSTRAINTS:
+        if not await db_conn.constraint_ready(
+            conn,
+            table=table_name,
+            name=constraint_name,
+            expected_substrings=substrings,
+        ):
+            return True
+    if await db_conn.missing_or_invalid_indexes(conn, await _required_indexes()):
+        return True
     return False
 
 
 async def apply(conn: asyncpg.Connection, *, sql: str, state: str) -> bool:
+    from .. import connection as db_conn
+
     del sql, state
     if not await pending(conn):
         return False
+    for table_name, constraint_name, substrings in _REQUIRED_CONSTRAINTS:
+        if not await db_conn.constraint_ready(
+            conn,
+            table=table_name,
+            name=constraint_name,
+            expected_substrings=substrings,
+        ):
+            await conn.execute(f"ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}")
+    await db_conn.drop_mismatched_indexes(conn, await _required_indexes())
     await conn.execute(fresh_ddl)
     await conn.execute(
         "INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",

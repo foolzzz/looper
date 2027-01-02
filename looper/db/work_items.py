@@ -5,13 +5,29 @@ from __future__ import annotations
 import base64
 import json
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import asyncpg
 
 from .connection import get_pool
+
+
+@asynccontextmanager
+async def _tx_conn(
+    *,
+    conn: asyncpg.Connection | None = None,
+    pool: asyncpg.Pool | None = None,
+) -> AsyncIterator[asyncpg.Connection]:
+    """Reuse a caller-managed transaction connection, or acquire a connection and transaction."""
+    if conn is not None:
+        yield conn
+        return
+    db = pool or get_pool()
+    async with db.acquire() as acquired, acquired.transaction():
+        yield acquired
 
 VALID_STATUSES: frozenset[str] = frozenset({
     "planned",
@@ -304,6 +320,7 @@ async def create_item(
     actor_id: str = "",
     via: str = "api",
     idempotent_source: bool = False,
+    conn: asyncpg.Connection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Create a Work Item (and optional initial links + created event).
@@ -312,14 +329,13 @@ async def create_item(
     active (non-terminal) Work Item, updates or returns that existing item with
     ``created=False``.
     """
-    db = pool or get_pool()
     now = datetime.now(timezone.utc)
     needs_you_since = now if status == "needs_you" else None
     closed_at = now if status in TERMINAL_STATUSES else None
 
-    async with db.acquire() as conn, conn.transaction():
+    async with _tx_conn(conn=conn, pool=pool) as active_conn:
         if source_kind is not None and source_ref is not None:
-            existing = await conn.fetchrow(
+            existing = await active_conn.fetchrow(
                 """
                 SELECT * FROM work_items
                 WHERE source_kind = $1 AND source_ref = $2
@@ -337,7 +353,7 @@ async def create_item(
                         current_version=int(existing["version"]),
                         current_status=str(existing["status"]),
                     )
-                updated = await conn.fetchrow(
+                updated = await active_conn.fetchrow(
                     """
                     UPDATE work_items
                     SET title = $2,
@@ -368,7 +384,7 @@ async def create_item(
                     wake_reason,
                 )
                 await _insert_event(
-                    conn,
+                    active_conn,
                     item_id=str(existing["item_id"]),
                     event_type="synced_from_source",
                     actor_kind=actor_kind,
@@ -382,8 +398,8 @@ async def create_item(
 
         item_id = new_item_id()
         try:
-            async with conn.transaction():
-                row = await conn.fetchrow(
+            async with active_conn.transaction():
+                row = await active_conn.fetchrow(
                     """
                     INSERT INTO work_items (
                         item_id, title, summary, status, priority,
@@ -426,7 +442,7 @@ async def create_item(
         except asyncpg.UniqueViolationError:
             existing = None
             if source_kind and source_ref:
-                existing = await conn.fetchrow(
+                existing = await active_conn.fetchrow(
                     """
                     SELECT * FROM work_items
                     WHERE source_kind = $1 AND source_ref = $2
@@ -446,7 +462,7 @@ async def create_item(
             ) from None
 
         await _insert_event(
-            conn,
+            active_conn,
             item_id=item_id,
             event_type="created",
             actor_kind=actor_kind,
@@ -458,7 +474,7 @@ async def create_item(
         )
         if status == "needs_you":
             await _insert_event(
-                conn,
+                active_conn,
                 item_id=item_id,
                 event_type="asked",
                 actor_kind=actor_kind,
@@ -470,7 +486,7 @@ async def create_item(
             )
         elif status == "waiting":
             await _insert_event(
-                conn,
+                active_conn,
                 item_id=item_id,
                 event_type="wake_scheduled",
                 actor_kind=actor_kind,
@@ -487,7 +503,7 @@ async def create_item(
             )
 
         for link in links:
-            await conn.execute(
+            await active_conn.execute(
                 """
                 INSERT INTO work_item_links (item_id, target_kind, target_ref, relation, metadata_json)
                 VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -509,9 +525,10 @@ async def get_item(
     include_events: bool = False,
     include_links: bool = False,
     events_limit: int = 100,
+    conn: asyncpg.Connection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
-    db = pool or get_pool()
+    db = conn or pool or get_pool()
     row = await db.fetchrow("SELECT * FROM work_items WHERE item_id = $1", item_id)
     if row is None:
         raise WorkItemNotFound(f"work item not found: {item_id}")
@@ -881,6 +898,35 @@ async def add_comment(
         )
 
 
+async def has_link(
+    item_id: str,
+    *,
+    target_kind: str,
+    target_ref: str,
+    relation: str = "related",
+    conn: asyncpg.Connection | None = None,
+    pool: asyncpg.Pool | None = None,
+) -> bool:
+    db = conn or pool or get_pool()
+    return bool(
+        await db.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM work_item_links
+                WHERE item_id = $1
+                  AND target_kind = $2
+                  AND target_ref = $3
+                  AND relation = $4
+            )
+            """,
+            item_id,
+            target_kind,
+            target_ref,
+            relation,
+        )
+    )
+
+
 async def add_link(
     item_id: str,
     *,
@@ -891,14 +937,14 @@ async def add_link(
     actor_kind: str = "user",
     actor_id: str = "operator",
     via: str = "api",
+    conn: asyncpg.Connection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
-    db = pool or get_pool()
-    async with db.acquire() as conn, conn.transaction():
-        exists = await conn.fetchval("SELECT 1 FROM work_items WHERE item_id = $1", item_id)
+    async with _tx_conn(conn=conn, pool=pool) as active_conn:
+        exists = await active_conn.fetchval("SELECT 1 FROM work_items WHERE item_id = $1", item_id)
         if not exists:
             raise WorkItemNotFound(f"work item not found: {item_id}")
-        row = await conn.fetchrow(
+        row = await active_conn.fetchrow(
             """
             INSERT INTO work_item_links (item_id, target_kind, target_ref, relation, metadata_json)
             VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -913,7 +959,7 @@ async def add_link(
             _json_dumps(dict(metadata or {})),
         )
         await _insert_event(
-            conn,
+            active_conn,
             item_id=item_id,
             event_type="linked",
             actor_kind=actor_kind,
@@ -931,12 +977,12 @@ async def transfer_owner(
     handoff_from: str,
     thread_id: str,
     via: str = "api",
+    conn: asyncpg.Connection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
     """Transfer a Work Item's ``manager_id`` during a Bot Mail ``handoff`` and record an audit event."""
-    db = pool or get_pool()
-    async with db.acquire() as conn, conn.transaction():
-        row = await conn.fetchrow(
+    async with _tx_conn(conn=conn, pool=pool) as active_conn:
+        row = await active_conn.fetchrow(
             """
             UPDATE work_items
             SET manager_id = $2,
@@ -951,7 +997,7 @@ async def transfer_owner(
         if row is None:
             raise WorkItemNotFound(f"work item not found: {item_id}")
         await _insert_event(
-            conn,
+            active_conn,
             item_id=item_id,
             event_type="updated",
             actor_kind="agent",

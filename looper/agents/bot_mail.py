@@ -15,13 +15,15 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 from ..db import bot_mail as db_bot_mail
 from ..db import managers as db_managers
 from ..db import system_settings as db_settings
 from ..db import work_items as db_work_items
+from ..db.connection import PoolNotInitializedError
 from . import bot_collab_guards as guards
 from . import work_items as work_items_service
 from .employee_collab import CallerTier
@@ -454,6 +456,114 @@ async def reconcile_pending_wakes(
     return totals
 
 
+class _DeduplicatedMailReplay(Exception):
+    """Internal control-flow signal to roll back a savepoint when an idempotent write deduplicates."""
+
+    def __init__(self, thread: dict[str, Any], message: dict[str, Any]) -> None:
+        super().__init__("deduplicated")
+        self.thread = thread
+        self.message = message
+
+
+@asynccontextmanager
+async def _optional_mail_tx(pool: Any = None) -> AsyncIterator[Any]:
+    """Open a single PG transaction when a pool is available, or yield ``None`` for mocked unit tests."""
+    db = pool
+    if db is None:
+        try:
+            db = db_bot_mail.get_pool()
+        except PoolNotInitializedError:
+            yield None
+            return
+    if not hasattr(db, "acquire"):
+        yield None
+        return
+    async with db.acquire() as conn, conn.transaction():
+        yield conn
+
+
+@asynccontextmanager
+async def _optional_savepoint(conn: Any) -> AsyncIterator[None]:
+    if conn is None:
+        yield
+        return
+    async with conn.transaction():
+        yield
+
+
+async def _compensate_idempotent_mail_linkage(
+    thread: Mapping[str, Any],
+    *,
+    conn: Any = None,
+    pool: Any = None,
+) -> None:
+    """Repair missing Work Item ownership or link on replay of a partially persisted mail thread."""
+    work_item_id = thread.get("work_item_id")
+    if not work_item_id:
+        return
+    wi_id = str(work_item_id)
+    thread_id = str(thread["thread_id"])
+    kind = str(thread["kind"])
+    relation = "owns" if kind == "handoff" else "related"
+    try:
+        already_linked = await db_work_items.has_link(
+            wi_id,
+            target_kind="bot_mail_thread",
+            target_ref=thread_id,
+            relation=relation,
+            conn=conn,
+            pool=pool,
+        )
+    except PoolNotInitializedError:
+        return
+    if already_linked:
+        return
+
+    src = str(thread["initiator_bot_id"])
+    dst = str(thread["current_owner_bot_id"])
+
+    async def _repair(active_conn: Any) -> None:
+        if await db_work_items.has_link(
+            wi_id,
+            target_kind="bot_mail_thread",
+            target_ref=thread_id,
+            relation=relation,
+            conn=active_conn,
+            pool=pool,
+        ):
+            return
+        try:
+            bundle = await db_work_items.get_item(wi_id, conn=active_conn, pool=pool)
+        except db_work_items.WorkItemNotFound:
+            return
+        if kind == "handoff" and bundle["item"]["manager_id"] == src:
+            await db_work_items.transfer_owner(
+                wi_id,
+                new_manager_id=dst,
+                handoff_from=src,
+                thread_id=thread_id,
+                conn=active_conn,
+                pool=pool,
+            )
+        await db_work_items.add_link(
+            wi_id,
+            target_kind="bot_mail_thread",
+            target_ref=thread_id,
+            relation=relation,
+            metadata={"kind": kind, "from_bot_id": src, "to_bot_id": dst},
+            actor_kind="agent",
+            actor_id=src,
+            conn=active_conn,
+            pool=pool,
+        )
+
+    if conn is not None:
+        await _repair(conn)
+        return
+    async with _optional_mail_tx(pool) as acquired:
+        await _repair(acquired)
+
+
 async def send_mail(
     *,
     from_bot_id: str,
@@ -487,6 +597,7 @@ async def send_mail(
     if clean_idem:
         existing = await db_bot_mail.find_by_idempotency_key(src, clean_idem, pool=pool)
         if existing is not None:
+            await _compensate_idempotent_mail_linkage(existing[0], pool=pool)
             return {"thread": existing[0], "message": existing[1], "deduplicated": True}
 
     limiter = rate_limiter or _MAIL_RATE_LIMITER
@@ -506,79 +617,114 @@ async def send_mail(
         to_capabilities if to_capabilities is not None else _bot_capabilities(dst_row),
     )
 
-    resolved_work_item_id = clean_work_item_id
-    if resolved_work_item_id is not None:
-        try:
-            await db_work_items.get_item(resolved_work_item_id, pool=pool)
-        except db_work_items.WorkItemNotFound:
-            raise PublicOpError(
-                ErrorCode.NOT_FOUND,
-                f"work item {resolved_work_item_id!r} not found",
-                details={"reason": "work_item_not_found"},
-            ) from None
-    elif clean_kind == "handoff" and await work_items_service.enabled(pool=pool):
-        created_wi, _ = await work_items_service.create_work_item(
-            title=clean_subject,
-            summary=clean_body[:2000],
-            status="in_progress",
-            manager_id=dst,
-            created_by=src,
-            broadcaster=broadcaster,
-            pool=pool,
-        )
-        resolved_work_item_id = created_wi["item_id"]
-
-    current_owner = dst if clean_kind == "handoff" else src
-    thread, message, _outbox, deduplicated = await db_bot_mail.create_thread_with_message(
-        subject=clean_subject,
-        kind=clean_kind,
-        from_bot_id=src,
-        to_bot_id=dst,
-        current_owner_bot_id=current_owner,
-        body=clean_body,
-        caller_tier=tier.value,
-        work_item_id=resolved_work_item_id,
-        target_host_id=clean_host_id,
-        max_hops=int(cfg["max_hops"]),
-        effective_capabilities=eff_caps,
-        idempotency_key=clean_idem,
-        wakes_target=True,
-        wake_suppressed_reason=None,
-        pool=pool,
+    should_auto_create_wi = (
+        clean_work_item_id is None
+        and clean_kind == "handoff"
+        and await work_items_service.enabled(pool=pool)
     )
+    current_owner = dst if clean_kind == "handoff" else src
+    auto_created_wi: dict[str, Any] | None = None
 
-    if not deduplicated and resolved_work_item_id is not None:
-        if clean_kind == "handoff":
-            await db_work_items.transfer_owner(
-                resolved_work_item_id,
-                new_manager_id=dst,
-                handoff_from=src,
-                thread_id=thread["thread_id"],
-                pool=pool,
-            )
-            await db_work_items.add_link(
-                resolved_work_item_id,
-                target_kind="bot_mail_thread",
-                target_ref=thread["thread_id"],
-                relation="owns",
-                metadata={"kind": "handoff", "from_bot_id": src, "to_bot_id": dst},
-                actor_kind="agent",
-                actor_id=src,
-                pool=pool,
-            )
+    async with _optional_mail_tx(pool) as conn:
+        db_kwargs: dict[str, Any] = {"conn": conn} if conn is not None else {"pool": pool}
+        if clean_idem and conn is not None:
+            existing = await db_bot_mail.find_by_idempotency_key(src, clean_idem, conn=conn)
+            if existing is not None:
+                await _compensate_idempotent_mail_linkage(existing[0], conn=conn)
+                thread, message, deduplicated = existing[0], existing[1], True
+            else:
+                thread = message = None  # type: ignore[assignment]
+                deduplicated = False
         else:
-            await db_work_items.add_link(
-                resolved_work_item_id,
-                target_kind="bot_mail_thread",
-                target_ref=thread["thread_id"],
-                relation="related",
-                metadata={"kind": "question", "from_bot_id": src, "to_bot_id": dst},
-                actor_kind="agent",
-                actor_id=src,
-                pool=pool,
-            )
+            thread = message = None  # type: ignore[assignment]
+            deduplicated = False
+
+        if not deduplicated:
+            try:
+                async with _optional_savepoint(conn):
+                    resolved_work_item_id = clean_work_item_id
+                    if resolved_work_item_id is not None:
+                        try:
+                            await db_work_items.get_item(resolved_work_item_id, **db_kwargs)
+                        except db_work_items.WorkItemNotFound:
+                            raise PublicOpError(
+                                ErrorCode.NOT_FOUND,
+                                f"work item {resolved_work_item_id!r} not found",
+                                details={"reason": "work_item_not_found"},
+                            ) from None
+                    elif should_auto_create_wi:
+                        created_wi, _ = await db_work_items.create_item(
+                            title=clean_subject,
+                            summary=clean_body[:2000],
+                            status="in_progress",
+                            manager_id=dst,
+                            created_by=src,
+                            actor_kind="user",
+                            actor_id="operator",
+                            via="api",
+                            **db_kwargs,
+                        )
+                        auto_created_wi = created_wi
+                        resolved_work_item_id = created_wi["item_id"]
+
+                    thread, message, _outbox, deduplicated = await db_bot_mail.create_thread_with_message(
+                        subject=clean_subject,
+                        kind=clean_kind,
+                        from_bot_id=src,
+                        to_bot_id=dst,
+                        current_owner_bot_id=current_owner,
+                        body=clean_body,
+                        caller_tier=tier.value,
+                        work_item_id=resolved_work_item_id,
+                        target_host_id=clean_host_id,
+                        max_hops=int(cfg["max_hops"]),
+                        effective_capabilities=eff_caps,
+                        idempotency_key=clean_idem,
+                        wakes_target=True,
+                        wake_suppressed_reason=None,
+                        **db_kwargs,
+                    )
+                    if deduplicated:
+                        raise _DeduplicatedMailReplay(thread, message)
+
+                    if resolved_work_item_id is not None:
+                        if clean_kind == "handoff":
+                            await db_work_items.transfer_owner(
+                                resolved_work_item_id,
+                                new_manager_id=dst,
+                                handoff_from=src,
+                                thread_id=thread["thread_id"],
+                                **db_kwargs,
+                            )
+                            await db_work_items.add_link(
+                                resolved_work_item_id,
+                                target_kind="bot_mail_thread",
+                                target_ref=thread["thread_id"],
+                                relation="owns",
+                                metadata={"kind": "handoff", "from_bot_id": src, "to_bot_id": dst},
+                                actor_kind="agent",
+                                actor_id=src,
+                                **db_kwargs,
+                            )
+                        else:
+                            await db_work_items.add_link(
+                                resolved_work_item_id,
+                                target_kind="bot_mail_thread",
+                                target_ref=thread["thread_id"],
+                                relation="related",
+                                metadata={"kind": "question", "from_bot_id": src, "to_bot_id": dst},
+                                actor_kind="agent",
+                                actor_id=src,
+                                **db_kwargs,
+                            )
+            except _DeduplicatedMailReplay as replay:
+                auto_created_wi = None
+                thread, message, deduplicated = replay.thread, replay.message, True
+                await _compensate_idempotent_mail_linkage(thread, **db_kwargs)
 
     if not deduplicated:
+        if auto_created_wi is not None:
+            await work_items_service.emit_work_item_sse(broadcaster, auto_created_wi, pool=pool)
         emit_bot_mail_sse(broadcaster, thread=thread, message=message)
         if message["wakes_target"] and bus is not None:
             await BotMailWakeDispatcher(bus=bus).dispatch_pending(pool=pool)

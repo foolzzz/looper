@@ -50,18 +50,48 @@ DROP TABLE IF EXISTS worktree_diff_comments;
 """
 
 
+async def _required_indexes():
+    from ..connection import IndexSpec
+
+    return (
+        IndexSpec(
+            name="idx_worktree_diff_comments_wt_status",
+            table="worktree_diff_comments",
+            columns="(worktree_key, status, created_at)",
+        ),
+        IndexSpec(
+            name="idx_worktree_diff_comments_wt_file",
+            table="worktree_diff_comments",
+            columns="(worktree_key, file_path, status)",
+        ),
+        IndexSpec(
+            name="idx_worktree_diff_comments_run",
+            table="worktree_diff_comments",
+            columns="(injected_run_id)",
+            predicate="injected_run_id is not null",
+        ),
+    )
+
+
 async def pending(conn: asyncpg.Connection) -> bool:
+    from .. import connection as db_conn
+
     for table in _TABLES:
         exists = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", table)
         if not exists:
             return True
+    if await db_conn.missing_or_invalid_indexes(conn, await _required_indexes()):
+        return True
     return False
 
 
 async def apply(conn: asyncpg.Connection, *, sql: str, state: str) -> bool:
+    from .. import connection as db_conn
+
     del sql, state
     if not await pending(conn):
         return False
+    await db_conn.drop_mismatched_indexes(conn, await _required_indexes())
     await conn.execute(fresh_ddl)
     await conn.execute(
         "INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",

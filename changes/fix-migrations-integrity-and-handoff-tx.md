@@ -1,0 +1,5 @@
+### Fixed
+
+- **Atomic Bot Mail handoff persistence**: Run Work Item auto-creation, Bot Mail thread/message/outbox insertion, ownership transfer, and link creation in a single database transaction with savepoint rollback on concurrent idempotency deduplication, moving SSE and bus notifications strictly after commit and compensating legacy partial links on idempotent replay.
+- **Migration integrity verification and self-healing**: Verify required constraints and valid/matching index definitions (table, uniqueness, access method, columns, and partial predicates) in recent schema migrations, detect duplicate keys with actionable diagnostics before rebuilding unique indexes, and replace mismatched or invalid indexes during startup repair.
+- **Non-blocking concurrent index builds for `llmrec_blobs_and_fts`**: Keep fresh-database DDL complete while splitting upgrade index creation for the four `llm_requests` indexes into the post-commit `OnlineStep` (`CREATE INDEX CONCURRENTLY IF NOT EXISTS`) with lock-wait and per-index build timing logs.

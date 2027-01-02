@@ -109,18 +109,71 @@ DROP TABLE IF EXISTS bot_group_rooms;
 """
 
 
+async def _required_indexes():
+    from ..connection import IndexSpec
+
+    return (
+        IndexSpec(
+            name="idx_bot_group_rooms_status_updated",
+            table="bot_group_rooms",
+            columns="(status, updated_at desc)",
+        ),
+        IndexSpec(
+            name="idx_bot_group_rooms_work_item",
+            table="bot_group_rooms",
+            columns="(work_item_id)",
+            predicate="work_item_id is not null",
+        ),
+        IndexSpec(
+            name="uq_bot_group_room_messages_idempotency",
+            table="bot_group_room_messages",
+            columns="(room_id, sender_id, idempotency_key)",
+            unique=True,
+            predicate="idempotency_key is not null",
+        ),
+        IndexSpec(
+            name="idx_bot_group_room_messages_room_time",
+            table="bot_group_room_messages",
+            columns="(room_id, created_at)",
+        ),
+        IndexSpec(
+            name="idx_bot_group_room_wake_outbox_pending",
+            table="bot_group_room_wake_outbox",
+            columns="(status, created_at)",
+            predicate="status = 'pending'",
+        ),
+    )
+
+
 async def pending(conn: asyncpg.Connection) -> bool:
+    from .. import connection as db_conn
+
     for table in _TABLES:
         exists = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", table)
         if not exists:
             return True
+    if await db_conn.missing_or_invalid_indexes(conn, await _required_indexes()):
+        return True
     return False
 
 
 async def apply(conn: asyncpg.Connection, *, sql: str, state: str) -> bool:
+    from .. import connection as db_conn
+
     del sql, state
     if not await pending(conn):
         return False
+    indexes = await _required_indexes()
+    idempotency_spec = next(spec for spec in indexes if spec.name == "uq_bot_group_room_messages_idempotency")
+    if not await db_conn.index_ready(conn, idempotency_spec):
+        await db_conn.assert_no_unique_duplicates(
+            conn,
+            table="bot_group_room_messages",
+            index_name="uq_bot_group_room_messages_idempotency",
+            columns=("room_id", "sender_id", "idempotency_key"),
+            where="idempotency_key IS NOT NULL",
+        )
+    await db_conn.drop_mismatched_indexes(conn, indexes)
     await conn.execute(fresh_ddl)
     await conn.execute(
         "INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",
