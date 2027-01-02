@@ -816,27 +816,88 @@ async def list_expired_idle(
     return [_row(record) for record in records]
 
 
+async def release_idle_dispatch_if_still_idle(
+    dispatch_id: str,
+    *,
+    require_expired_before: datetime | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Conditionally release a dispatch only if it is still idle and not ``keep_open``.
+
+    When ``require_expired_before`` is provided, also requires ``idle_expires_at <= require_expired_before``.
+    Returns the updated row when released, or ``None`` if the dispatch was concurrently woken or released.
+    """
+    conn = pool or get_pool()
+    if require_expired_before is not None:
+        record = await conn.fetchrow(
+            f"""
+            UPDATE live_worker_dispatches
+            SET state = 'released',
+                idle_expires_at = NULL,
+                ended_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND state = 'idle'
+              AND NOT keep_open
+              AND idle_expires_at IS NOT NULL
+              AND idle_expires_at <= $2
+            RETURNING {_COLUMNS}
+            """,
+            dispatch_id,
+            require_expired_before,
+        )
+    else:
+        record = await conn.fetchrow(
+            f"""
+            UPDATE live_worker_dispatches
+            SET state = 'released',
+                idle_expires_at = NULL,
+                ended_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND state = 'idle'
+              AND NOT keep_open
+            RETURNING {_COLUMNS}
+            """,
+            dispatch_id,
+        )
+    return None if record is None else _row(record)
+
+
 async def recover_orphaned_on_startup(
     *,
+    exclude_lease_owner: str | None = None,
+    task_id: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> int:
     """Release any live worker rows left in active in-memory states across a server restart.
 
     Preserves ``provider_session_id`` and ``prompt_signature`` so subsequent dispatches can
-    resume the provider session seamlessly.
+    resume the provider session seamlessly. When ``exclude_lease_owner`` is provided, rows owned
+    by the current server instance are preserved so reconciliation can safely retry after new
+    dispatches have started.
     """
     conn = pool or get_pool()
+    clauses = ["state = ANY($1::text[])"]
+    args: list[Any] = [list(_ACTIVE_STATES)]
+    if exclude_lease_owner is not None:
+        args.append(exclude_lease_owner)
+        clauses.append(f"(lease_owner IS NULL OR lease_owner <> ${len(args)})")
+    if task_id is not None:
+        args.append(task_id)
+        clauses.append(f"task_id = ${len(args)}")
+    where = " AND ".join(clauses)
     rows = await conn.fetch(
-        """
+        f"""
         UPDATE live_worker_dispatches
         SET state = 'released',
             idle_expires_at = NULL,
             ended_at = COALESCE(ended_at, now()),
             updated_at = now()
-        WHERE state = ANY($1::text[])
+        WHERE {where}
         RETURNING id
         """,
-        list(_ACTIVE_STATES),
+        *args,
     )
     return len(rows)
 
