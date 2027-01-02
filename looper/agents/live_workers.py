@@ -771,6 +771,17 @@ class _QueuedTurn:
     message_id: str | None = None
     sinks: list[Any] = field(default_factory=list)
 
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str):
+            return self.prompt == other
+        if isinstance(other, _QueuedTurn):
+            return (
+                self.prompt == other.prompt
+                and self.message_id == other.message_id
+                and self.sinks == other.sinks
+            )
+        return NotImplemented
+
 
 def _coerce_queued_turn(item: _QueuedTurn | str) -> _QueuedTurn:
     if isinstance(item, _QueuedTurn):
@@ -3910,19 +3921,28 @@ class LiveWorkerPool:
                 sinks=[chat_sink] if chat_sink is not None else [],
             )
             async with new_handle.lock:
-                launched = self._launch_turn_locked(new_handle, first_turn)
+                can_launch = (
+                    not new_handle.fenced
+                    and new_handle.state not in ("stopping", "released", "failed")
+                    and self._handles.get(dispatch_id) is new_handle
+                    and self._by_seat.get((tid, seat_key)) == dispatch_id
+                )
+                if can_launch:
+                    with contextlib.suppress(Exception):
+                        updated_working = await db_live_workers.update_dispatch(
+                            dispatch_id,
+                            {"state": "working", "lease_owner": self._instance_id},
+                        )
+                        if updated_working is not None:
+                            row = updated_working
+                    launched = self._launch_turn_locked(new_handle, first_turn)
+                else:
+                    launched = False
             if not launched:
                 if chat_sink is not None:
                     await self._finalize_sinks([chat_sink], "", "released")
                 return {**row, "state": new_handle.state}, reused
-            with contextlib.suppress(Exception):
-                updated_working = await db_live_workers.update_dispatch(
-                    dispatch_id,
-                    {"state": "working", "lease_owner": self._instance_id},
-                )
-                if updated_working is not None:
-                    row = updated_working
-                    self._publish_state(row, reused=reused)
+            self._publish_state(row, reused=reused)
             return row, reused
         finally:
             if new_handle is not None and new_handle.starting_task is current_task:
