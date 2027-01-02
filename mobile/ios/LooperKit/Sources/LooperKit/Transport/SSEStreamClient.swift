@@ -147,21 +147,18 @@ public struct SSEParser: Sendable {
         return feed(Data(chunk.utf8))
     }
 
-    /// Flushes any pending buffered frame when the stream reaches EOF.
+    /// Discards any incomplete buffered frame when the stream reaches EOF.
+    /// Per WHATWG EventSource, an event frame is only complete and its `id:` cursor
+    /// only committed when terminated by a blank line.
     public mutating func finish() -> [SSEEvent] {
         trailingCR = false
-        var events: [SSEEvent] = []
-        if !lineBuffer.isEmpty {
-            let line = String(decoding: lineBuffer, as: UTF8.self)
-            lineBuffer.removeAll()
-            if let event = processLine(line) {
-                events.append(event)
-            }
-        }
-        if let event = dispatchCurrentEvent() {
-            events.append(event)
-        }
-        return events
+        lineBuffer.removeAll()
+        currentEvent = nil
+        currentDataLines.removeAll(keepingCapacity: true)
+        currentId = nil
+        currentRetry = nil
+        hasIdField = false
+        return []
     }
 
     private mutating func processLine(_ line: String) -> SSEEvent? {
@@ -217,12 +214,12 @@ public struct SSEParser: Sendable {
             hasIdField = false
         }
 
-        if hasIdField {
-            lastEventId = currentId
-        }
-
         guard !currentDataLines.isEmpty else {
             return nil
+        }
+
+        if hasIdField {
+            lastEventId = currentId
         }
 
         let eventName = (currentEvent?.isEmpty == false) ? currentEvent! : "message"
@@ -242,17 +239,20 @@ public struct SSEReconnectPolicy: Sendable, Equatable {
     public let maxDelaySeconds: TimeInterval
     public let multiplier: Double
     public let maxAttempts: Int?
+    public let healthyWindowSeconds: TimeInterval
 
     public init(
         initialDelaySeconds: TimeInterval = 1.0,
         maxDelaySeconds: TimeInterval = 30.0,
         multiplier: Double = 2.0,
-        maxAttempts: Int? = nil
+        maxAttempts: Int? = nil,
+        healthyWindowSeconds: TimeInterval = 30.0
     ) {
         self.initialDelaySeconds = max(0, initialDelaySeconds)
         self.maxDelaySeconds = max(initialDelaySeconds, maxDelaySeconds)
         self.multiplier = max(1.0, multiplier)
         self.maxAttempts = maxAttempts
+        self.healthyWindowSeconds = max(0, healthyWindowSeconds)
     }
 
     public func delay(forAttempt attempt: Int) -> TimeInterval {
@@ -383,6 +383,7 @@ public final class SSEStreamClient: Sendable {
     private let transport: any SSETransport
     private let reconnectPolicy: SSEReconnectPolicy
     private let sleep: @Sendable (TimeInterval) async throws -> Void
+    private let now: @Sendable () -> TimeInterval
 
     public init(
         transport: any SSETransport = URLSessionSSETransport(),
@@ -390,11 +391,13 @@ public final class SSEStreamClient: Sendable {
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             guard seconds > 0 else { return }
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        }
+        },
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.transport = transport
         self.reconnectPolicy = reconnectPolicy
         self.sleep = sleep
+        self.now = now
     }
 
     /// Streams events from `makeRequest`, automatically attaching `Last-Event-ID` on reconnect
@@ -411,6 +414,8 @@ public final class SSEStreamClient: Sendable {
                 var attempt = 0
 
                 while !Task.isCancelled {
+                    var openedAt: TimeInterval?
+                    var receivedValidEvent = false
                     do {
                         var request = try makeRequest(lastEventId)
                         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -419,13 +424,17 @@ public final class SSEStreamClient: Sendable {
                         }
 
                         let byteStream = try await transport.openStream(for: request)
-                        attempt = 0
+                        openedAt = now()
                         var parser = SSEParser(lastEventId: lastEventId)
 
                         for try await chunk in byteStream {
                             if Task.isCancelled { break }
                             let events = parser.feed(chunk)
                             lastEventId = parser.lastEventId
+                            if !events.isEmpty {
+                                receivedValidEvent = true
+                                attempt = 0
+                            }
                             for event in events {
                                 if yieldEvent(event, to: continuation) {
                                     // Server signaled resync_required; end this stream so the caller
@@ -436,17 +445,19 @@ public final class SSEStreamClient: Sendable {
                             }
                         }
 
-                        for event in parser.finish() {
-                            if yieldEvent(event, to: continuation) {
-                                continuation.finish()
-                                return
-                            }
-                        }
+                        _ = parser.finish()
                         lastEventId = parser.lastEventId
 
                         if !reconnectOnEOF || Task.isCancelled {
                             continuation.finish()
                             return
+                        }
+
+                        if receivedValidEvent
+                            || (reconnectPolicy.healthyWindowSeconds > 0
+                                && openedAt.map({ now() - $0 >= reconnectPolicy.healthyWindowSeconds }) == true)
+                        {
+                            attempt = 0
                         }
 
                         attempt += 1
@@ -472,6 +483,12 @@ public final class SSEStreamClient: Sendable {
                         if !reconnectOnEOF {
                             continuation.finish(throwing: error)
                             return
+                        }
+                        if receivedValidEvent
+                            || (reconnectPolicy.healthyWindowSeconds > 0
+                                && openedAt.map({ now() - $0 >= reconnectPolicy.healthyWindowSeconds }) == true)
+                        {
+                            attempt = 0
                         }
                         attempt += 1
                         if let maxAttempts = reconnectPolicy.maxAttempts, attempt > maxAttempts {

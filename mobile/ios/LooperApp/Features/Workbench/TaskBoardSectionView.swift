@@ -160,8 +160,21 @@ struct TaskBoardSectionView: View {
                         if item.diffChangedFiles > 0 {
                             compactBadge(
                                 icon: "doc.badge.plus",
-                                text: store.tx("\(item.diffChangedFiles) 文件", "\(item.diffChangedFiles) files"),
+                                text: store.tx("\(item.diffChangedFiles) 变更文件", "\(item.diffChangedFiles) changed"),
                                 tint: LooperTheme.info
+                            )
+                        }
+                        if item.openCommentFiles > 0 {
+                            compactBadge(
+                                icon: "text.bubble.fill",
+                                text: store.tx("\(item.openCommentFiles) 批注文件", "\(item.openCommentFiles) commented"),
+                                tint: LooperTheme.warning
+                            )
+                        } else if item.openCommentCount > 0 {
+                            compactBadge(
+                                icon: "text.bubble.fill",
+                                text: store.tx("\(item.openCommentCount) 批注", "\(item.openCommentCount) comments"),
+                                tint: LooperTheme.warning
                             )
                         }
                         Spacer(minLength: 0)
@@ -200,7 +213,7 @@ struct TaskBoardSectionView: View {
                     .tint(LooperTheme.info)
                 Text(
                     workers.count == 1
-                        ? primary.label
+                        ? primary.displayName
                         : store.tx("\(workers.count) 个 Worker 运行中", "\(workers.count) workers active")
                 )
                 .font(.caption.weight(.medium))
@@ -269,6 +282,7 @@ struct TaskBoardSectionView: View {
         submittingKeyByItemId[item.id] = nil
         switch result {
         case .success:
+            inlineFeedbackByItemId.removeValue(forKey: item.id)
             LooperHaptics.success()
         case .failure(let error):
             LooperHaptics.error()

@@ -189,4 +189,162 @@ struct SSEStreamClientTests {
         }
         #expect(transport.openCount == 1)
     }
+
+    @Test("Short-lived empty EOF streams escalate backoff and honor maxAttempts without resetting attempt count")
+    func shortLivedEOFStreamsEscalateBackoffAndHonorMaxAttempts() async throws {
+        let transport = MockSSETransport(scriptedStreams: [
+            [],
+            [],
+            [],
+            [],
+        ])
+
+        final class SleepRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var recorded: [TimeInterval] = []
+            func append(_ seconds: TimeInterval) {
+                lock.withLock { recorded.append(seconds) }
+            }
+            var values: [TimeInterval] {
+                lock.withLock { recorded }
+            }
+        }
+        let recorder = SleepRecorder()
+        let client = SSEStreamClient(
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(
+                initialDelaySeconds: 0.5,
+                maxDelaySeconds: 10.0,
+                multiplier: 2.0,
+                maxAttempts: 2,
+                healthyWindowSeconds: 30.0
+            ),
+            sleep: { delay in recorder.append(delay) },
+            now: { 100.0 }
+        )
+
+        var outputs: [SSEStreamOutput] = []
+        let stream = client.stream(initialLastEventId: "epoch1:1", reconnectOnEOF: true) { _ in
+            URLRequest(url: URL(string: "https://looper.example.com/api/mobile/events")!)
+        }
+
+        for try await output in stream {
+            outputs.append(output)
+        }
+
+        // Initial open + 2 retries = 3 opens total, then stops because attempt 3 > maxAttempts (2).
+        #expect(transport.requests.count == 3)
+        #expect(recorder.values == [0.5, 1.0])
+        #expect(outputs == [
+            .reconnecting(attempt: 1, delaySeconds: 0.5, lastEventId: "epoch1:1"),
+            .reconnecting(attempt: 2, delaySeconds: 1.0, lastEventId: "epoch1:1"),
+        ])
+    }
+
+    @Test("Backoff attempt counter resets after surviving past healthyWindowSeconds even on comment-only streams")
+    func healthyWindowResetsBackoffCounter() async throws {
+        let transport = MockSSETransport(scriptedStreams: [
+            [Data(": keepalive\n".utf8)],
+            [Data(": keepalive\n".utf8)],
+            [Data("event: resync_required\ndata: {\"reason\":\"done\"}\n\n".utf8)],
+        ])
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var tick: TimeInterval = 0
+            func next() -> TimeInterval {
+                lock.withLock {
+                    tick += 20.0
+                    return tick
+                }
+            }
+        }
+        let clock = ClockBox()
+
+        let client = SSEStreamClient(
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(
+                initialDelaySeconds: 0.5,
+                maxDelaySeconds: 8.0,
+                multiplier: 2.0,
+                maxAttempts: 1,
+                healthyWindowSeconds: 15.0
+            ),
+            sleep: { _ in },
+            now: { clock.next() }
+        )
+
+        var reconnectAttempts: [Int] = []
+        let stream = client.stream(initialLastEventId: "epoch1:1", reconnectOnEOF: true) { _ in
+            URLRequest(url: URL(string: "https://looper.example.com/api/mobile/events")!)
+        }
+
+        for try await output in stream {
+            if case .reconnecting(let attempt, _, _) = output {
+                reconnectAttempts.append(attempt)
+            }
+        }
+
+        // Each connection lasted 20s >= 15s healthy window, so attempt reset to 0 before each reconnect.
+        #expect(reconnectAttempts == [1, 1])
+    }
+
+    @Test("Incomplete EOF frames never dispatch or commit partial Last-Event-ID cursors")
+    func incompleteEOFFramesDoNotCommitEventId() async throws {
+        // 1. Truncated in the middle of the id: line
+        do {
+            var parser = SSEParser(lastEventId: "e:1")
+            #expect(parser.feed("id: e:2").isEmpty)
+            #expect(parser.finish().isEmpty)
+            #expect(parser.lastEventId == "e:1")
+        }
+
+        // 2. Truncated in the middle of JSON data payload
+        do {
+            var parser = SSEParser(lastEventId: "e:1")
+            #expect(parser.feed("id: e:2\nevent: task.changed\ndata: {\"partial").isEmpty)
+            #expect(parser.finish().isEmpty)
+            #expect(parser.lastEventId == "e:1")
+        }
+
+        // 3. Complete data line but missing terminating blank line before EOF
+        do {
+            var parser = SSEParser(lastEventId: "e:1")
+            #expect(parser.feed("id: e:2\nevent: task.changed\ndata: {\"ok\":true}\n").isEmpty)
+            #expect(parser.finish().isEmpty)
+            #expect(parser.lastEventId == "e:1")
+        }
+
+        // 4. Blank-line frame with id: only and no data: lines does not commit lastEventId
+        do {
+            var parser = SSEParser(lastEventId: "e:1")
+            #expect(parser.feed("id: e:2\n\n").isEmpty)
+            #expect(parser.lastEventId == "e:1")
+        }
+
+        // 5. End-to-end reconnect preserves the last committed ID across a truncated EOF
+        let transport = MockSSETransport(scriptedStreams: [
+            [
+                Data("id: e:2\nevent: task.changed\ndata: {\"ok\":true}\n\n".utf8),
+                Data("id: e:3\nevent: task.changed\ndata: {\"truncated".utf8),
+            ],
+            [
+                Data("event: resync_required\ndata: {\"reason\":\"done\"}\n\n".utf8),
+            ],
+        ])
+        let client = SSEStreamClient(
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelaySeconds: 0.1, maxDelaySeconds: 1.0, multiplier: 2.0, maxAttempts: 2),
+            sleep: { _ in }
+        )
+
+        let stream = client.stream(initialLastEventId: "e:1", reconnectOnEOF: true) { _ in
+            URLRequest(url: URL(string: "https://looper.example.com/api/mobile/events")!)
+        }
+        for try await _ in stream {}
+
+        #expect(transport.requests.count == 2)
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Last-Event-ID") == "e:1")
+        #expect(transport.requests[1].value(forHTTPHeaderField: "Last-Event-ID") == "e:2")
+    }
 }
