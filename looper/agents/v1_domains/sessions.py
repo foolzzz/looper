@@ -477,6 +477,7 @@ async def _dispatch_root_session_message(
     delivery: str | None = None,
     message_id: str | None = None,
     language: str = "zh",
+    route_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deliver a user message to a Bot Session's root coordinator, handling legacy task handoff."""
     bot_id = str(session_row["bot_id"])
@@ -542,6 +543,7 @@ async def _dispatch_root_session_message(
         message_id=message_id or f"sess-{uuid.uuid4().hex[:16]}",
         language=language,
         **({"delivery": delivery} if delivery is not None else {}),
+        **({"route_context": route_context} if route_context is not None else {}),
     )
     return {
         "correlation_id": str(res["correlation_id"]),

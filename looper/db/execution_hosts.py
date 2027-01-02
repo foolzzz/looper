@@ -12,12 +12,13 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Iterable
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import system_settings as db_system_settings
-from .connection import get_pool
+from .connection import _connection, get_pool
 
 REMOTE_EXECUTION_ENABLED_KEY = "remote_execution.enabled"
 DEFAULT_REMOTE_EXECUTION_ENABLED = False
@@ -334,11 +335,298 @@ async def delete_host(host_id_or_name: str, *, pool=None) -> bool:
         raise ValueError(
             f"cannot delete execution host {host['name']!r}: {active} active unreaped instance(s) remain"
         )
+    active_runs = await list_active_host_runs(host["host_id"], pool=pool)
+    if active_runs:
+        raise ValueError(
+            f"cannot delete execution host {host['name']!r}: {len(active_runs)} active run slot(s) remain"
+        )
     tag = await pool.execute(
         "DELETE FROM execution_hosts WHERE host_id = $1",
         host["host_id"],
     )
+    if tag == "DELETE 1":
+        await pool.execute(
+            "DELETE FROM system_settings WHERE key = $1",
+            _active_runs_setting_key(host["host_id"]),
+        )
     return tag == "DELETE 1"
+
+
+# --- Atomic Execution Host Concurrency Slots ---
+
+_ACTIVE_RUNS_KEY_PREFIX = "execution_host.active_runs."
+
+
+def _active_runs_setting_key(host_id: str) -> str:
+    return f"{_ACTIVE_RUNS_KEY_PREFIX}{host_id}"
+
+
+def _parse_active_runs_map(raw: str | None, *, now: datetime) -> dict[str, str]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    live: dict[str, str] = {}
+    for run_id, exp_raw in parsed.items():
+        rid = str(run_id or "").strip()
+        if not rid or not isinstance(exp_raw, str):
+            continue
+        try:
+            exp_dt = datetime.fromisoformat(exp_raw)
+        except ValueError:
+            continue
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if exp_dt > now:
+            live[rid] = exp_dt.astimezone(timezone.utc).isoformat()
+    return live
+
+
+async def _count_extra_leased_runs(
+    conn,
+    host_id: str,
+    *,
+    known_run_ids: set[str],
+    now: datetime,
+) -> int:
+    rows = await conn.fetch(
+        """
+        SELECT l.instance_id, l.owner_run_id
+        FROM workspace_env_instance_leases l
+        JOIN workspace_env_instances i ON i.instance_id = l.instance_id
+        WHERE l.host_id = $1
+          AND i.state <> 'destroyed'
+          AND (l.lease_expires_at IS NULL OR l.lease_expires_at > $2)
+        """,
+        host_id,
+        now,
+    )
+    extra = 0
+    for row in rows:
+        owner_rid = str(row["owner_run_id"] or "").strip()
+        if owner_rid and owner_rid in known_run_ids:
+            continue
+        extra += 1
+    return extra
+
+
+async def _write_active_runs_map(conn, host_id: str, active_map: Mapping[str, str]) -> None:
+    key = _active_runs_setting_key(host_id)
+    if not active_map:
+        await conn.execute("DELETE FROM system_settings WHERE key = $1", key)
+        return
+    await conn.execute(
+        """
+        INSERT INTO system_settings (key, value, updated_at)
+        VALUES ($1, $2, now())
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+        """,
+        key,
+        json.dumps(dict(active_map), ensure_ascii=False, sort_keys=True),
+    )
+
+
+async def acquire_host_run_slot(
+    host_id: str,
+    run_id: str,
+    *,
+    ttl_seconds: int = DEFAULT_INSTANCE_LEASE_TTL_SECONDS,
+    pool=None,
+) -> dict[str, Any]:
+    """Atomically claim one run slot on ``execution_hosts.host_id`` respecting ``max_concurrent_runs``.
+
+    Locks the ``execution_hosts`` row ``FOR UPDATE`` inside a transaction so concurrent
+    callers contending for the last slot are serialized and at most one succeeds.
+    Re-acquiring with the same ``run_id`` renews the existing slot idempotently.
+    """
+    clean_host = str(host_id or "").strip()
+    clean_run = str(run_id or "").strip()
+    if not clean_host:
+        raise ValueError("host_id must be non-empty")
+    if not clean_run:
+        raise ValueError("run_id must be non-empty")
+    ttl = max(30, min(86400, int(ttl_seconds)))
+    now = datetime.now(timezone.utc)
+    expires_iso = (now + timedelta(seconds=ttl)).isoformat()
+    pool = pool or get_pool()
+
+    async with _connection(pool) as conn:
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            host_row = await conn.fetchrow(
+                """
+                SELECT host_id, name, max_concurrent_runs, enabled
+                FROM execution_hosts
+                WHERE host_id = $1
+                FOR UPDATE
+                """,
+                clean_host,
+            )
+            if host_row is None:
+                raise LookupError(f"execution host not found: {clean_host!r}")
+            host_name = str(host_row["name"])
+            if not bool(host_row["enabled"]):
+                raise ValueError(f"execution host {host_name!r} is disabled")
+            limit = int(host_row["max_concurrent_runs"] or DEFAULT_MAX_CONCURRENT_RUNS)
+
+            raw = await conn.fetchval(
+                "SELECT value FROM system_settings WHERE key = $1",
+                _active_runs_setting_key(clean_host),
+            )
+            active_map = _parse_active_runs_map(raw, now=now)
+            extra_leases = await _count_extra_leased_runs(
+                conn, clean_host, known_run_ids=set(active_map.keys()), now=now
+            )
+            total_active = len(active_map) + extra_leases
+
+            if clean_run in active_map:
+                active_map[clean_run] = expires_iso
+                await _write_active_runs_map(conn, clean_host, active_map)
+                return {
+                    "admitted": True,
+                    "reused": True,
+                    "host_id": clean_host,
+                    "host_name": host_name,
+                    "run_id": clean_run,
+                    "active_runs": total_active,
+                    "max_concurrent_runs": limit,
+                    "expires_at": expires_iso,
+                }
+
+            if total_active >= limit:
+                # Persist any pruned expired entries before rejecting.
+                await _write_active_runs_map(conn, clean_host, active_map)
+                return {
+                    "admitted": False,
+                    "reused": False,
+                    "host_id": clean_host,
+                    "host_name": host_name,
+                    "run_id": clean_run,
+                    "active_runs": total_active,
+                    "max_concurrent_runs": limit,
+                    "expires_at": None,
+                }
+
+            active_map[clean_run] = expires_iso
+            await _write_active_runs_map(conn, clean_host, active_map)
+            return {
+                "admitted": True,
+                "reused": False,
+                "host_id": clean_host,
+                "host_name": host_name,
+                "run_id": clean_run,
+                "active_runs": total_active + 1,
+                "max_concurrent_runs": limit,
+                "expires_at": expires_iso,
+            }
+
+
+async def release_host_run_slot(
+    host_id: str,
+    run_id: str,
+    *,
+    pool=None,
+) -> bool:
+    """Release a previously acquired execution run slot on ``host_id``."""
+    clean_host = str(host_id or "").strip()
+    clean_run = str(run_id or "").strip()
+    if not clean_host or not clean_run:
+        return False
+    now = datetime.now(timezone.utc)
+    pool = pool or get_pool()
+    async with _connection(pool) as conn:
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            await conn.fetchrow(
+                "SELECT host_id FROM execution_hosts WHERE host_id = $1 FOR UPDATE",
+                clean_host,
+            )
+            raw = await conn.fetchval(
+                "SELECT value FROM system_settings WHERE key = $1",
+                _active_runs_setting_key(clean_host),
+            )
+            active_map = _parse_active_runs_map(raw, now=now)
+            removed = active_map.pop(clean_run, None) is not None
+            await _write_active_runs_map(conn, clean_host, active_map)
+            return removed
+
+
+async def list_active_host_runs(host_id: str, *, pool=None) -> list[dict[str, Any]]:
+    """Return currently unexpired run slots held on ``host_id``."""
+    clean_host = str(host_id or "").strip()
+    if not clean_host:
+        return []
+    now = datetime.now(timezone.utc)
+    pool = pool or get_pool()
+    raw = await pool.fetchval(
+        "SELECT value FROM system_settings WHERE key = $1",
+        _active_runs_setting_key(clean_host),
+    )
+    active_map = _parse_active_runs_map(raw, now=now)
+    return [
+        {"host_id": clean_host, "run_id": rid, "expires_at": exp}
+        for rid, exp in sorted(active_map.items())
+    ]
+
+
+async def reconcile_host_run_slots(
+    host_id: str | None = None,
+    *,
+    active_run_ids: Iterable[str] | None = None,
+    pool=None,
+) -> dict[str, int]:
+    """Prune expired or non-live run slots across one or all execution hosts."""
+    now = datetime.now(timezone.utc)
+    keep_set = {str(rid).strip() for rid in active_run_ids if str(rid).strip()} if active_run_ids is not None else None
+    pool = pool or get_pool()
+
+    if host_id is not None:
+        host_ids = [str(host_id).strip()]
+    else:
+        rows = await pool.fetch("SELECT host_id FROM execution_hosts ORDER BY host_id ASC")
+        host_ids = [str(r["host_id"]) for r in rows]
+
+    pruned_total = 0
+    active_total = 0
+    for hid in host_ids:
+        if not hid:
+            continue
+        async with _connection(pool) as conn:
+            own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
+            async with conn.transaction() if own else nullcontext():
+                host_row = await conn.fetchrow(
+                    "SELECT host_id FROM execution_hosts WHERE host_id = $1 FOR UPDATE",
+                    hid,
+                )
+                if host_row is None:
+                    continue
+                raw = await conn.fetchval(
+                    "SELECT value FROM system_settings WHERE key = $1",
+                    _active_runs_setting_key(hid),
+                )
+                if not raw:
+                    continue
+                try:
+                    raw_parsed = json.loads(raw)
+                    before_count = len(raw_parsed) if isinstance(raw_parsed, Mapping) else 0
+                except (TypeError, ValueError):
+                    before_count = 0
+                live_map = _parse_active_runs_map(raw, now=now)
+                if keep_set is not None:
+                    live_map = {rid: exp for rid, exp in live_map.items() if rid in keep_set}
+                pruned_total += max(0, before_count - len(live_map))
+                active_total += len(live_map)
+                await _write_active_runs_map(conn, hid, live_map)
+
+    return {
+        "hosts_checked": len(host_ids),
+        "pruned": pruned_total,
+        "active": active_total,
+    }
 
 
 # --- Instance Leases ---

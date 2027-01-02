@@ -1137,9 +1137,14 @@ async def resolve_task_execution_target(
     project_default_host_id: str | None = None,
     require_enabled: bool = True,
     require_broker: bool = True,
+    admit_run_id: str | None = None,
+    slot_ttl_seconds: int | None = None,
     pool: Any = None,
 ):
-    """Resolve the execution host for a task via ``--on <host>`` / task / project / local priority."""
+    """Resolve the execution host for a task via ``--on <host>`` / task / project / local priority.
+
+    When ``admit_run_id`` is provided, atomically enforces the host's ``max_concurrent_runs`` limit.
+    """
     from . import remote_exec
 
     task_host = str(task.get("execution_host") or task.get("execution_host_id") or "").strip() or None
@@ -1154,14 +1159,25 @@ async def resolve_task_execution_target(
             task_host = (
                 str(raw_config.get("execution_host") or raw_config.get("execution_host_id") or "").strip() or None
             )
-    return await remote_exec.resolve_execution_host(
-        on_host=on_host,
-        task_host_id=task_host,
-        project_default_host_id=project_default_host_id,
-        require_enabled=require_enabled,
-        require_broker=require_broker,
-        pool=pool,
-    )
+    kwargs: dict[str, Any] = {
+        "on_host": on_host,
+        "task_host_id": task_host,
+        "project_default_host_id": project_default_host_id,
+        "require_enabled": require_enabled,
+        "require_broker": require_broker,
+        "admit_run_id": admit_run_id,
+        "pool": pool,
+    }
+    if slot_ttl_seconds is not None:
+        kwargs["slot_ttl_seconds"] = slot_ttl_seconds
+    return await remote_exec.resolve_execution_host(**kwargs)
+
+
+async def release_task_execution_slot(host_id: str | None, run_id: str, *, pool: Any = None) -> bool:
+    """Release an execution host run slot claimed during task dispatch."""
+    from . import remote_exec
+
+    return await remote_exec.release_execution_slot(host_id, run_id, pool=pool)
 
 
 @git_safe.attributed

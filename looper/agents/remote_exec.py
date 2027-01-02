@@ -16,11 +16,12 @@ channel on top of Track B's Host Credential Broker:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 import shlex
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -78,6 +79,41 @@ class RemoteHostNotFoundError(LookupError):
         self.code = "execution_host_not_found"
 
 
+class RemoteHostCapacityError(RemoteExecutionError):
+    """Raised when an execution host has reached its ``max_concurrent_runs`` limit."""
+
+    def __init__(
+        self,
+        host_name: str,
+        *,
+        host_id: str,
+        active_runs: int,
+        max_concurrent_runs: int,
+    ) -> None:
+        super().__init__(
+            f"execution host {host_name!r} is at capacity "
+            f"({active_runs}/{max_concurrent_runs} concurrent runs active)",
+            code="host_capacity_exceeded",
+        )
+        self.host_name = host_name
+        self.host_id = host_id
+        self.active_runs = active_runs
+        self.max_concurrent_runs = max_concurrent_runs
+
+
+@dataclass(frozen=True)
+class HostRunSlot:
+    """An acquired concurrency slot on a registered execution host."""
+
+    host_id: str
+    host_name: str
+    run_id: str
+    active_runs: int
+    max_concurrent_runs: int
+    reused: bool = False
+    expires_at: str | None = None
+
+
 @dataclass(frozen=True)
 class ResolvedExecutionTarget:
     """Resolved execution target after applying priority and security gates."""
@@ -106,6 +142,68 @@ def local_execution_target(*, source: str = "default_local") -> ResolvedExecutio
     )
 
 
+async def acquire_execution_slot(
+    target: ResolvedExecutionTarget,
+    run_id: str,
+    *,
+    ttl_seconds: int = db_execution_hosts.DEFAULT_INSTANCE_LEASE_TTL_SECONDS,
+    pool=None,
+) -> HostRunSlot | None:
+    """Atomically claim a concurrency slot on ``target`` enforcing ``max_concurrent_runs``.
+
+    Returns ``None`` for the unregistered default ``local`` target (which has no host row).
+    Raises ``RemoteHostCapacityError`` when all slots on the host are currently occupied.
+    """
+    if not target.host_id:
+        return None
+    res = await db_execution_hosts.acquire_host_run_slot(
+        target.host_id,
+        run_id,
+        ttl_seconds=ttl_seconds,
+        pool=pool,
+    )
+    if not res["admitted"]:
+        raise RemoteHostCapacityError(
+            str(res["host_name"]),
+            host_id=str(res["host_id"]),
+            active_runs=int(res["active_runs"]),
+            max_concurrent_runs=int(res["max_concurrent_runs"]),
+        )
+    return HostRunSlot(
+        host_id=str(res["host_id"]),
+        host_name=str(res["host_name"]),
+        run_id=str(res["run_id"]),
+        active_runs=int(res["active_runs"]),
+        max_concurrent_runs=int(res["max_concurrent_runs"]),
+        reused=bool(res.get("reused")),
+        expires_at=res.get("expires_at"),
+    )
+
+
+async def release_execution_slot(host_id: str | None, run_id: str, *, pool=None) -> bool:
+    """Release a previously claimed execution host concurrency slot."""
+    if not host_id:
+        return False
+    return await db_execution_hosts.release_host_run_slot(host_id, run_id, pool=pool)
+
+
+@asynccontextmanager
+async def execution_host_slot(
+    target: ResolvedExecutionTarget,
+    run_id: str,
+    *,
+    ttl_seconds: int = db_execution_hosts.DEFAULT_INSTANCE_LEASE_TTL_SECONDS,
+    pool=None,
+) -> AsyncIterator[HostRunSlot | None]:
+    """Acquire an execution host concurrency slot on enter and release it reliably on exit."""
+    slot = await acquire_execution_slot(target, run_id, ttl_seconds=ttl_seconds, pool=pool)
+    try:
+        yield slot
+    finally:
+        if slot is not None:
+            await release_execution_slot(slot.host_id, slot.run_id, pool=pool)
+
+
 async def resolve_execution_host(
     *,
     on_host: str | None = None,
@@ -113,6 +211,8 @@ async def resolve_execution_host(
     project_default_host_id: str | None = None,
     require_enabled: bool = True,
     require_broker: bool = True,
+    admit_run_id: str | None = None,
+    slot_ttl_seconds: int = db_execution_hosts.DEFAULT_INSTANCE_LEASE_TTL_SECONDS,
     pool=None,
 ) -> ResolvedExecutionTarget:
     """Resolve the effective execution target with deterministic priority and Fail-Closed gates.
@@ -150,7 +250,7 @@ async def resolve_execution_host(
 
     host_kind = str(host["host_kind"])
     if host_kind == "local":
-        return ResolvedExecutionTarget(
+        target = ResolvedExecutionTarget(
             name=host["name"],
             host_kind="local",
             host_id=host["host_id"],
@@ -160,6 +260,11 @@ async def resolve_execution_host(
             is_remote=False,
             resolution_source=source,
         )
+        if admit_run_id:
+            await acquire_execution_slot(
+                target, admit_run_id, ttl_seconds=slot_ttl_seconds, pool=pool
+            )
+        return target
 
     # Non-local target: enforce default-off remote_execution flag & Track B Credential Broker gate.
     if require_enabled:
@@ -181,7 +286,7 @@ async def resolve_execution_host(
     if host.get("remote_workdir"):
         env_provider.validate_remote_workdir(str(host["remote_workdir"]))
 
-    return ResolvedExecutionTarget(
+    target = ResolvedExecutionTarget(
         name=host["name"],
         host_kind=host_kind,
         host_id=host["host_id"],
@@ -194,6 +299,11 @@ async def resolve_execution_host(
         is_remote=True,
         resolution_source=source,
     )
+    if admit_run_id:
+        await acquire_execution_slot(
+            target, admit_run_id, ttl_seconds=slot_ttl_seconds, pool=pool
+        )
+    return target
 
 
 def parse_loopback_port(loopback_url: str) -> int:

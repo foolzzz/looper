@@ -48,7 +48,7 @@ from .remote_access import RemoteAccessController
 from . import config_revision, http_mcp
 from .broadcast import Broadcaster
 from .chat_targets import ChatTargetError, resolve_chat_target
-from .message import AgentAddress
+from .message import AgentAddress, MessageEnvelope, MessageType
 from .channels.web import WebChannelAdapter
 from .channels.chat_routing import log_refusal
 from .channels.registry import ChannelRegistry
@@ -3622,7 +3622,7 @@ class AgentHTTPServer:
         self, *, text: str, target: AgentAddress, session_id: str | None, message_id: str | None,
         language: str = "zh", goal_id: Any = None, attachments: Any = None,
         new_session_profile_id: str | None = None, client: Mapping[str, str] | None = None,
-        delivery: str | None = None,
+        delivery: str | None = None, route_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send ``text`` to ``target``: the one way a chat message goes in, for the dashboard and for an API client
         (``client``: its ``id`` and ``name``). Stores it as the Planner's supplement and as the thread's user message
@@ -3642,6 +3642,45 @@ class AgentHTTPServer:
                     )
                 except Exception:
                     logger.debug("failed to persist user chat message", exc_info=True)
+
+            if (
+                route_context
+                and getattr(self._web_adapter, "_bus", None) is not None
+                and hasattr(self._web_adapter, "begin_reply")
+                and hasattr(self._web_adapter, "_address")
+            ):
+                correlation_id = await self._web_adapter.begin_reply(
+                    session_id, message_id, persist=not ephemeral,
+                )
+                meta: dict[str, Any] = {
+                    "origin_channel_id": getattr(self._web_adapter, "channel_id", "channel-web"),
+                }
+                for key in ("route_event_id", "hop_depth", "visited_sessions", "target_session_key", "session_route"):
+                    if key in route_context and route_context[key] is not None:
+                        meta[key] = route_context[key]
+                envelope = MessageEnvelope.create(
+                    source=self._web_adapter._address,
+                    target=target,
+                    message_type=MessageType.USER_MESSAGE,
+                    payload={
+                        "text": text,
+                        "language": language,
+                        "attachments": attachments or [],
+                        "channel_context": {
+                            "session_id": session_id,
+                            "goal_id": goal_id,
+                            "client_message_id": message_id,
+                            **({"client": {"id": client["id"], "name": client["name"]}} if client is not None else {}),
+                        },
+                        **({"supplement_id": supplement_id} if supplement_id is not None else {}),
+                        **({"delivery": delivery} if delivery is not None else {}),
+                        **({"new_session_profile_id": new_session_profile_id} if new_session_profile_id else {}),
+                    },
+                    correlation_id=correlation_id,
+                    metadata=meta,
+                )
+                await self._web_adapter._bus.publish(envelope)
+                return {"correlation_id": correlation_id}
 
             return await self._web_adapter.handle_user_message(
                 text=text,

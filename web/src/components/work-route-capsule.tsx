@@ -16,6 +16,7 @@ import { fetchManagerRoster, type ManagerRosterItem } from "@/components/work-ag
 import { listBotSessions, type BotSessionItem } from "@/lib/api-sessions";
 import {
   confirmRouteProposal,
+  findSessionRouteEventById,
   recallSessionEvent,
   rerouteSessionEvent,
   routeTargetHref,
@@ -46,6 +47,9 @@ function ReroutePopover({
   eventId,
   initialBotId,
   mode,
+  externalSubmitting = false,
+  onSubmittingChange,
+  sourceBotId,
   onCompleted,
   onClose,
 }: {
@@ -53,6 +57,9 @@ function ReroutePopover({
   eventId: string;
   initialBotId?: string;
   mode: "reroute" | "confirm";
+  externalSubmitting?: boolean;
+  onSubmittingChange?: (busy: boolean) => void;
+  sourceBotId?: string;
   onCompleted: (next: {
     eventId: string;
     toBotId: string;
@@ -134,17 +141,22 @@ function ReroutePopover({
     };
   }, [selectedBot]);
 
+  const effectiveSubmitting = submitting || externalSubmitting;
+
   const handleSubmit = async () => {
-    if (!selectedBot || submitting) return;
+    if (!selectedBot || effectiveSubmitting) return;
     setSubmitting(true);
+    onSubmittingChange?.(true);
     setError(null);
     try {
       const botName = roster.find((b) => b.id === selectedBot)?.name || selectedBot;
       if (mode === "confirm") {
+        const targetKey = selectedSessionKey || "new";
         const res = await confirmRouteProposal({
           event_id: eventId,
           to_bot_id: selectedBot,
-          target_session_key: selectedSessionKey || "new",
+          target_session_key: targetKey,
+          idempotency_key: `confirm:${eventId}:${selectedBot}:${targetKey}`,
         });
         onCompleted({
           eventId: res.event.id,
@@ -174,9 +186,32 @@ function ReroutePopover({
       }
       onClose();
     } catch (err) {
+      if (mode === "confirm") {
+        try {
+          const settled = await findSessionRouteEventById(eventId, { bot_id: sourceBotId });
+          if (settled && (settled.state === "routed" || settled.state === "rerouted")) {
+            const settledBotName =
+              roster.find((b) => b.id === settled.to_bot_id)?.name || settled.to_bot_id;
+            onCompleted({
+              eventId: settled.id,
+              toBotId: settled.to_bot_id,
+              toBotName: settledBotName,
+              targetSessionKey: settled.target_session_key,
+              chatSessionId: null,
+              legacyTaskId: null,
+              state: settled.state,
+            });
+            onClose();
+            return;
+          }
+        } catch {
+          // Fall through to showing the original error when reconciliation fails.
+        }
+      }
       setError(errorText(err));
     } finally {
       setSubmitting(false);
+      onSubmittingChange?.(false);
     }
   };
 
@@ -300,20 +335,20 @@ function ReroutePopover({
       )}
 
       <div className="flex flex-wrap items-center justify-end gap-1.5">
-        <button type="button" onClick={onClose} disabled={submitting} className={ACTION_BTN}>
+        <button type="button" onClick={onClose} disabled={effectiveSubmitting} className={ACTION_BTN}>
           {tx("取消", "Cancel")}
         </button>
         <button
           type="button"
           data-route-reroute-confirm=""
-          disabled={submitting || !selectedBot}
+          disabled={effectiveSubmitting || !selectedBot}
           onClick={() => void handleSubmit()}
           className={cn(
             "inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50 pointer-coarse:min-h-11 pointer-coarse:px-3",
             FOCUS,
           )}
         >
-          {submitting && <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />}
+          {effectiveSubmitting && <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />}
           <span>{mode === "confirm" ? tx("确认派发", "Confirm Dispatch") : tx("确认改派", "Confirm Reroute")}</span>
         </button>
       </div>
@@ -526,13 +561,16 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
     legacyTaskId: string | null;
   } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [popoverBusy, setPopoverBusy] = useState(false);
   const [lastCandidate, setLastCandidate] = useState<RouteCandidate | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const anyBusy = busyKey !== null || popoverBusy;
 
   useEffect(() => {
     setConfirmed(null);
     setBusyKey(null);
+    setPopoverBusy(false);
     setLastCandidate(null);
     setPickerOpen(false);
     setError(null);
@@ -565,8 +603,9 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
   }
 
   const handleConfirmCandidate = async (cand: RouteCandidate) => {
-    const key = `${cand.to_bot_id}:${cand.target_session_key || "new"}`;
-    if (busyKey) return;
+    const targetKey = cand.target_session_key || "new";
+    const key = `${cand.to_bot_id}:${targetKey}`;
+    if (anyBusy) return;
     setBusyKey(key);
     setLastCandidate(cand);
     setError(null);
@@ -574,7 +613,8 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
       const res = await confirmRouteProposal({
         event_id: block.event_id,
         to_bot_id: cand.to_bot_id,
-        target_session_key: cand.target_session_key || "new",
+        target_session_key: targetKey,
+        idempotency_key: `confirm:${block.event_id}:${cand.to_bot_id}:${targetKey}`,
       });
       setConfirmed({
         eventId: res.event.id,
@@ -585,6 +625,24 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
         legacyTaskId: res.target_session.legacy_task_id,
       });
     } catch (err) {
+      try {
+        const settled = await findSessionRouteEventById(block.event_id, { bot_id: block.from_bot_id });
+        if (settled && (settled.state === "routed" || settled.state === "rerouted")) {
+          const matchedCand = block.candidates.find((c) => c.to_bot_id === settled.to_bot_id);
+          setConfirmed({
+            eventId: settled.id,
+            toBotId: settled.to_bot_id,
+            toBotName: matchedCand?.to_bot_name || settled.to_bot_id,
+            targetSessionKey: settled.target_session_key,
+            chatSessionId: null,
+            legacyTaskId: null,
+          });
+          setError(null);
+          return;
+        }
+      } catch {
+        // Fall through to showing the original error when reconciliation fails.
+      }
       setError(errorText(err));
     } finally {
       setBusyKey(null);
@@ -634,6 +692,7 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
             data-route-proposal-other={block.event_id}
             aria-expanded={pickerOpen}
             aria-controls={popoverId}
+            disabled={anyBusy}
             onClick={() => setPickerOpen((v) => !v)}
             className={ACTION_BTN}
           >
@@ -666,7 +725,7 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
                   key={`${key}-${idx}`}
                   type="button"
                   data-route-proposal-pill={cand.to_bot_id}
-                  disabled={busyKey !== null}
+                  disabled={anyBusy}
                   onClick={() => void handleConfirmCandidate(cand)}
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50 pointer-coarse:min-h-11 pointer-coarse:px-3.5",
@@ -725,6 +784,9 @@ function RouteProposalCard({ block }: { block: ParsedRouteProposalBlock }) {
           eventId={block.event_id}
           initialBotId={block.to_bot_id || block.candidates[0]?.to_bot_id}
           mode="confirm"
+          externalSubmitting={busyKey !== null}
+          onSubmittingChange={setPopoverBusy}
+          sourceBotId={block.from_bot_id}
           onClose={() => setPickerOpen(false)}
           onCompleted={(next) => {
             setConfirmed({

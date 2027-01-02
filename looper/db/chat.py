@@ -23,6 +23,20 @@ async def last_user_message_at(chat_session: str) -> datetime | None:
         chat_session)
 
 
+async def _lock_session_write_order(conn: Any, session_id: str) -> None:
+    """Acquire a per-session transaction-scoped advisory lock before allocating ``chat_messages.id``.
+
+    Serializing inserts per session ensures BIGSERIAL id order matches commit visibility order,
+    preventing incremental ``after`` cursor reads from skipping a lower-id row committed late.
+    """
+    if not isinstance(conn, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):
+        return
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('chat_messages_order'), hashtext($1))",
+        session_id,
+    )
+
+
 async def _insert_message(
     db: asyncpg.Pool | asyncpg.Connection,
     *,
@@ -93,24 +107,19 @@ async def save_message(
     """
     pool = pool or get_pool()
     provenance = (manager_session, sender_kind, sender_name)
-    if task_run is not None:
-        from ..agents.channels.outbound import authorize_send
+    async with _connection(pool) as conn:
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            if task_run is not None:
+                from ..agents.channels.outbound import authorize_send
 
-        async with _connection(pool) as conn:
-            own = not conn.is_in_transaction()
-            async with conn.transaction() if own else nullcontext():
                 await authorize_send(owner=task_run, conn=conn)
-                await _insert_message(
-                    conn, session_id=session_id, message_id=message_id, role=role, content=content,
-                    channel=channel, delivery_failure=delivery_failure, delivery_error=delivery_error,
-                    provenance=provenance, entry_kind=entry_kind,
-                )
-        return
-    await _insert_message(
-        pool, session_id=session_id, message_id=message_id, role=role, content=content,
-        channel=channel, delivery_failure=delivery_failure, delivery_error=delivery_error,
-        provenance=provenance, entry_kind=entry_kind,
-    )
+            await _lock_session_write_order(conn, session_id)
+            await _insert_message(
+                conn, session_id=session_id, message_id=message_id, role=role, content=content,
+                channel=channel, delivery_failure=delivery_failure, delivery_error=delivery_error,
+                provenance=provenance, entry_kind=entry_kind,
+            )
 
 
 async def save_channel_message(
@@ -427,19 +436,23 @@ class UnknownCursor(LookupError):
 async def messages_page(session_id: str, *, after: str | None = None, limit: int = 100,
                         pool: asyncpg.Pool | asyncpg.Connection | None = None) -> tuple[list[dict[str, Any]], bool]:
     """Up to ``limit`` (1–200, the caller clamps) messages of the session after message ``after`` (from the
-    start without it), in storage order: ``message_id``, ``role``, ``content``, ``created_at``; and whether more
-    follow. An ``after`` that is not one of the session's messages raises ``UnknownCursor``."""
+    start without it), in commit-ordered storage order: ``message_id``, ``role``, ``content``, ``created_at``;
+    and whether more follow. An ``after`` that is not one of the session's messages raises ``UnknownCursor``."""
     assert 1 <= limit <= 200, limit
     pool = pool or get_pool()
-    after_id = 0
-    if after is not None:
-        after_id = await pool.fetchval(
-            "SELECT id FROM chat_messages WHERE session_id = $1 AND message_id = $2", session_id, after)
-        if after_id is None:
-            raise UnknownCursor(after)
-    rows = await pool.fetch(
-        "SELECT message_id, role, content, created_at FROM chat_messages WHERE session_id = $1 AND id > $2 "
-        "ORDER BY id LIMIT $3", session_id, after_id, limit + 1)
+    async with _connection(pool) as conn:
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
+        tx = conn.transaction(isolation="repeatable_read", readonly=True) if own else nullcontext()
+        async with tx:
+            after_id = 0
+            if after is not None:
+                after_id = await conn.fetchval(
+                    "SELECT id FROM chat_messages WHERE session_id = $1 AND message_id = $2", session_id, after)
+                if after_id is None:
+                    raise UnknownCursor(after)
+            rows = await conn.fetch(
+                "SELECT message_id, role, content, created_at FROM chat_messages WHERE session_id = $1 AND id > $2 "
+                "ORDER BY id LIMIT $3", session_id, after_id, limit + 1)
     return [dict(r) for r in rows[:limit]], len(rows) > limit
 
 
@@ -502,8 +515,9 @@ async def copy_session_messages(
         return 0
     prefix = uuid.uuid4().hex[:8]
     async with _connection(pool) as conn:
-        own = not conn.is_in_transaction()
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
+            await _lock_session_write_order(conn, target_session_id)
             for idx, row in enumerate(rows):
                 copied_msg_id = f"fork-{prefix}-{idx}"
                 await conn.execute(
@@ -542,8 +556,9 @@ async def insert_imported_messages(
     prefix = uuid.uuid4().hex[:8]
     now = datetime.now(timezone.utc)
     async with _connection(pool) as conn:
-        own = not conn.is_in_transaction()
+        own = hasattr(conn, "is_in_transaction") and not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
+            await _lock_session_write_order(conn, target_session_id)
             for idx, msg in enumerate(trimmed):
                 role = msg.get("role")
                 if role not in ("user", "assistant"):

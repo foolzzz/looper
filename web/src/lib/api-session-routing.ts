@@ -202,6 +202,8 @@ export async function confirmRouteProposal(params: {
   event_id: string;
   to_bot_id?: string;
   target_session_key?: string;
+  candidate_index?: number;
+  idempotency_key?: string;
   project_id?: string | null;
 }): Promise<ConfirmProposalResult> {
   const res = await callV1<ConfirmProposalResult>("/api/v1/session_routing/confirm_proposal", params);
@@ -209,6 +211,24 @@ export async function confirmRouteProposal(params: {
     throw new Error("session_routing.confirm_proposal returned an unexpected response");
   }
   return res;
+}
+
+/** Look up a single routing event by id (used to reconcile settled state after lost responses or conflicts). */
+export async function findSessionRouteEventById(
+  eventId: string,
+  options: { bot_id?: string; session_key?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<SessionRouteEvent | null> {
+  const res = await listSessionRouteEvents(
+    {
+      ...(options.bot_id ? { bot_id: options.bot_id } : {}),
+      ...(options.session_key ? { session_key: options.session_key } : {}),
+      limit: options.limit ?? 50,
+    },
+    signal,
+  );
+  if (res.unsupported) return null;
+  return res.events.find((ev) => ev.id === eventId) ?? null;
 }
 
 /** Build a canonical Work hash URL for a routed Bot Session using `botSessionHref` / `workManagerSub`. */
