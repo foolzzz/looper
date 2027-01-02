@@ -594,6 +594,7 @@ def test_v1_domain_operations_mobile_auth_and_end_to_end_dispatch(
             op_by_id["smart_routing.update"],
             {
                 "enabled": True,
+                "rollout_percent": 100,
                 "fast_profile_id": PROFILE_FAST,
                 "standard_profile_id": PROFILE_STANDARD,
                 "deep_profile_id": PROFILE_DEEP,

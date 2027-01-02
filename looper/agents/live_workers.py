@@ -595,8 +595,14 @@ def _split_worker_prompt_sections(content: str) -> list[dict[str, str]]:
             next_key, next_label = current_key, current_label
             if "role charter" in heading:
                 next_key, next_label = "base_persona", "Base Persona & Role Charter"
-            elif "owned paths" in heading or "knowledge" in heading or "vault" in heading or "workspace" in heading:
-                next_key, next_label = "workspace_context", "Workspace & Owned Paths"
+            elif "owned paths" in heading:
+                next_key, next_label = "owned_paths", "Owned Paths"
+            elif "knowledge" in heading:
+                next_key, next_label = "project_knowledge", "Project Knowledge"
+            elif "vault" in heading:
+                next_key, next_label = "vault_context", "Vault Context"
+            elif "workspace" in heading:
+                next_key, next_label = "workspace_context", "Workspace Context"
             elif "memory" in heading or "lesson" in heading:
                 next_key, next_label = "bot_memory", "Bot Memory & Lessons"
             elif "protocol" in heading or "direct workbench" in heading or "collaboration" in heading:
@@ -3252,6 +3258,7 @@ class LiveWorkerPool:
                 mcp_token=mcp_token,
                 routing_text=charter[:1000] or None,
                 routing_is_readonly=True,
+                allow_smart_routing=bool(existing.get("allow_smart_routing", False)) if existing else False,
             )
         )
         registered = False
@@ -4926,31 +4933,43 @@ class LiveWorkerPool:
                                 llmrec_control.bind(llmrec_route.id, llm_record_id)
                                 bound_llmrec = True
 
+                    _snap_rt: str | None = None
+                    _snap_model: str | None = None
+                    _snap_sp_mode: Any = None
+                    _snap_transport: str | None = getattr(handle.session, "transport_kind", None)
+                    _snap_d_mode = "unknown"
+                    _snap_sys_text: str | None = None
                     if record_prompt_snapshot:
                         try:
                             from . import session_prompts as _session_prompts
 
                             _prompt_path = handle.session_spec.prompt_file if handle.session_spec is not None else None
-                            _sys_text = (
+                            _snap_sys_text = (
                                 await asyncio.to_thread(_read_prompt_file_bounded, _prompt_path)
                                 if _prompt_path is not None
                                 else None
                             )
-                            _rt = (
+                            _snap_rt = (
                                 launch.runtime.type
                                 if launch is not None
                                 else str(record_meta.get("runtime_type") or "") or None
                             )
-                            _model = (
+                            _snap_model = (
                                 getattr(launch, "model", None)
                                 if launch is not None
                                 else record_meta.get("model")
                             )
-                            _sp_mode = getattr(launch, "system_prompt_mode", None) if launch is not None else None
-                            _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
-                                _rt,
-                                system_prompt_mode=_sp_mode,
-                                native_system_prompt_sent=getattr(handle.session, "_native_system_prompt_sent", None),
+                            _snap_sp_mode = getattr(launch, "system_prompt_mode", None) if launch is not None else None
+                            _pre_native = getattr(
+                                handle.session,
+                                "native_system_prompt_sent",
+                                getattr(handle.session, "_native_system_prompt_sent", None),
+                            )
+                            _snap_d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                                _snap_rt,
+                                system_prompt_mode=_snap_sp_mode,
+                                transport=_snap_transport,
+                                native_system_prompt_sent=_pre_native,
                             )
                             await _session_prompts.record_session_prompt_snapshot(
                                 session_key=f"worker:{handle.dispatch_id}",
@@ -4958,11 +4977,11 @@ class LiveWorkerPool:
                                 task_id=handle.task_id,
                                 bot_id=handle.role_key,
                                 agent_id=f"live-worker-{handle.seat_key}",
-                                runtime_type=_rt,
-                                model=str(_model) if _model else None,
-                                delivery_mode=_d_mode,
-                                system_prompt=_sys_text,
-                                system_prompt_sections=_split_worker_prompt_sections(_sys_text) if _sys_text else None,
+                                runtime_type=_snap_rt,
+                                model=str(_snap_model) if _snap_model else None,
+                                delivery_mode=_snap_d_mode,
+                                system_prompt=_snap_sys_text,
+                                system_prompt_sections=_split_worker_prompt_sections(_snap_sys_text) if _snap_sys_text else None,
                                 first_user_prompt=attempt_prompt if handle.turn_seq == 1 else None,
                             )
                         except Exception:
@@ -5013,6 +5032,42 @@ class LiveWorkerPool:
                             error=str(exc),
                         )
 
+                    if record_prompt_snapshot and _snap_d_mode == "unknown":
+                        try:
+                            from . import session_prompts as _session_prompts
+
+                            _post_native = getattr(attempt_result, "native_system_prompt_sent", None)
+                            if _post_native is None:
+                                _post_native = getattr(
+                                    handle.session,
+                                    "native_system_prompt_sent",
+                                    getattr(handle.session, "_native_system_prompt_sent", None),
+                                )
+                            if _post_native is not None:
+                                _post_d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                                    _snap_rt,
+                                    system_prompt_mode=_snap_sp_mode,
+                                    transport=_snap_transport,
+                                    native_system_prompt_sent=_post_native,
+                                )
+                                if _post_d_mode != "unknown":
+                                    _post_model = attempt_result.model or _snap_model
+                                    await _session_prompts.record_session_prompt_snapshot(
+                                        session_key=f"worker:{handle.dispatch_id}",
+                                        session_kind="worker",
+                                        task_id=handle.task_id,
+                                        bot_id=handle.role_key,
+                                        agent_id=f"live-worker-{handle.seat_key}",
+                                        runtime_type=_snap_rt,
+                                        model=str(_post_model) if _post_model else None,
+                                        delivery_mode=_post_d_mode,
+                                        system_prompt=_snap_sys_text,
+                                        system_prompt_sections=_split_worker_prompt_sections(_snap_sys_text) if _snap_sys_text else None,
+                                        first_user_prompt=None,
+                                    )
+                        except Exception:
+                            logger.debug("could not backfill session prompt delivery mode for live worker %s", handle.dispatch_id, exc_info=True)
+
                     if llm_record_id is not None:
                         _flush_pending_deltas_to_trace()
                         if not saw_result_event:
@@ -5043,6 +5098,12 @@ class LiveWorkerPool:
                         int(attempt_result.cache_read_tokens or attempt_result.cached_input_tokens or 0),
                     )
                     cache_create_delta = max(0, int(attempt_result.cache_creation_tokens or 0))
+                    cache_create_1h_raw = getattr(attempt_result, "cache_creation_1h_tokens", None)
+                    cache_create_1h_delta = (
+                        max(0, int(cache_create_1h_raw))
+                        if isinstance(cache_create_1h_raw, int) and not isinstance(cache_create_1h_raw, bool)
+                        else None
+                    )
                     total_in_delta = max(0, int(attempt_result.total_input_tokens or 0))
                     raw_in_delta = (
                         max(0, int(attempt_result.input_tokens))
@@ -5070,6 +5131,7 @@ class LiveWorkerPool:
                             output_tokens=out_tok_delta,
                             cache_read_tokens=cache_read_delta,
                             cache_creation_tokens=cache_create_delta,
+                            cache_creation_1h_tokens=cache_create_1h_delta,
                         )
                         if usage_reported
                         else _RunUsage()
@@ -5283,6 +5345,7 @@ class LiveWorkerPool:
                             },
                         )
                     fresh_spec = replace(handle.session_spec, resume_session_id=None)
+                    prev_profile_id = getattr(getattr(handle.launch_settings, "profile", None), "id", None)
                     existing_for_catchup = await db_live_workers.get_dispatch(handle.dispatch_id) or {"id": handle.dispatch_id}
                     why_reason = (
                         f"provider session {lost_sid} exceeded context window"
@@ -5301,6 +5364,16 @@ class LiveWorkerPool:
                     handle.session_spec = fresh_spec
                     handle.launch_settings = getattr(rebuilt_session, "_looper_launch_settings", None)
                     handle.launch = getattr(rebuilt_session, "_looper_launch", None)
+                    new_profile_id = getattr(getattr(handle.launch_settings, "profile", None), "id", None)
+                    if prev_profile_id != new_profile_id:
+                        logger.info(
+                            "live worker %s (%s): rebuild profile changed %r -> %r (allow_smart_routing=%s)",
+                            handle.dispatch_id,
+                            handle.seat_key,
+                            prev_profile_id,
+                            new_profile_id,
+                            fresh_spec.allow_smart_routing,
+                        )
                     retry_prompt = f"{bundle.prompt}\n\n{current_prompt}" if bundle is not None else current_prompt
                     result, attempt2_record_id, retry_telemetry, retry_budget_blocked = await _execute_attempt(
                         retry_prompt,
@@ -7930,6 +8003,7 @@ class LiveWorkerPool:
                         memory_version_used=memory_version_used,
                         knowledge=proj_knowledge,
                         routing_text=str(prompt_text or "").strip()[:1000] or None,
+                        allow_smart_routing=bool(spec_resolved.get("allow_smart_routing", False)),
                     )
                 )
                 registered = False
@@ -8740,6 +8814,7 @@ class LiveWorkerPool:
                     mcp_token=None,
                     knowledge=proj_knowledge,
                     routing_text=str(row.get("spec") or "").strip()[:1000] or None,
+                    allow_smart_routing=bool(row.get("allow_smart_routing", False)),
                 )
             )
             registered = False

@@ -419,6 +419,7 @@ async def evaluate_and_trip(
         queried = await db_circuit.query_window_signals(
             project_id,
             fast_profile_id=fast_profile_id,
+            use_id=use_id,
             window_days=policy.window_days,
             pool=pool,
         )

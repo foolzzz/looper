@@ -439,6 +439,7 @@ class ComplexityDecision:
     tier: TierName
     score: int
     reasons: tuple[str, ...]
+    has_stack_trace_signal: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -536,7 +537,8 @@ def classify_turn_complexity(
     cleaned = strip_injected_routing_context(text)
     deep_reasons: list[str] = []
 
-    if has_stack_trace or _has_stack_trace_text(cleaned):
+    stack_trace_signal = bool(has_stack_trace or _has_stack_trace_text(cleaned))
+    if stack_trace_signal:
         deep_reasons.append("stack_trace_or_crash_signal")
     if prior_failures >= 1:
         deep_reasons.append(f"prior_failures:{prior_failures}")
@@ -549,7 +551,12 @@ def classify_turn_complexity(
 
     if deep_reasons:
         score = min(100, 70 + 10 * (len(deep_reasons) - 1))
-        return ComplexityDecision(tier=RoutingTier.DEEP.value, score=score, reasons=tuple(deep_reasons))
+        return ComplexityDecision(
+            tier=RoutingTier.DEEP.value,
+            score=score,
+            reasons=tuple(deep_reasons),
+            has_stack_trace_signal=stack_trace_signal,
+        )
 
     fast_reasons: list[str] = []
     if len(cleaned) <= FAST_MAX_CHARS and file_count <= 1:

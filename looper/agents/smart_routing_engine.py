@@ -60,6 +60,7 @@ class RoutingOutcome:
     circuit_state: str
     decision: smart_routing.ComplexityDecision
     fallback_event: dict[str, Any] | None = None
+    candidate_profile_id: str | None = None
 
     @property
     def switches_profile(self) -> bool:
@@ -167,6 +168,7 @@ def evaluate_routing_sync(
         or (phase is not None and phase in config.phase_policy.lock_deep_phases)
         or ctx.prior_failures >= 1
         or ctx.has_stack_trace
+        or decision.has_stack_trace_signal
     )
     if is_locked_deep:
         target = effective_deep if effective_deep is not None else ctx.fallback_profile_id
@@ -344,6 +346,7 @@ async def resolve_smart_route(
             effective_rollout_percent=outcome.effective_rollout_percent,
             circuit_state=outcome.circuit_state,
             decision=outcome.decision,
+            candidate_profile_id=outcome.profile_id,
         )
 
     target_profile = _parse_profile(target_row)
@@ -358,6 +361,7 @@ async def resolve_smart_route(
             effective_rollout_percent=outcome.effective_rollout_percent,
             circuit_state=outcome.circuit_state,
             decision=outcome.decision,
+            candidate_profile_id=outcome.profile_id,
         )
 
     use_entry = next((u for u in REGISTRY if u.id == ctx.use_id), None)
@@ -375,6 +379,7 @@ async def resolve_smart_route(
                 effective_rollout_percent=outcome.effective_rollout_percent,
                 circuit_state=outcome.circuit_state,
                 decision=outcome.decision,
+                candidate_profile_id=outcome.profile_id,
             )
 
     source_profile = baseline_profile
@@ -404,6 +409,7 @@ async def resolve_smart_route(
                     circuit_state=outcome.circuit_state,
                     decision=outcome.decision,
                     fallback_event=refused_event,
+                    candidate_profile_id=outcome.profile_id,
                 )
         fb_event = fallback_policy.event(
             ctx.use_id,

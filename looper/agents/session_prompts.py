@@ -52,23 +52,40 @@ def resolve_prompt_delivery_mode(
         mode = "native_system_prompt"
     elif rt in ("claude-code", "claude", "grok", "omp", "pi"):
         if tr == "acp" and rt == "grok":
-            mode = "native_system_prompt" if native_system_prompt_sent else "first_user_prompt_prepend"
+            if native_system_prompt_sent is True:
+                mode = "native_system_prompt"
+            elif native_system_prompt_sent is False:
+                mode = "first_user_prompt_prepend"
+            else:
+                mode = "unknown"
         else:
             mode = "native_system_prompt" if is_replace else "append_system_prompt"
     elif rt in ("codex", "ttadk-codex"):
         mode = "native_system_prompt" if is_replace else "developer_instructions"
     elif rt in ("dsh", "ttadk-dsh", "coco"):
         if tr == "acp":
-            mode = "native_system_prompt" if native_system_prompt_sent else "first_user_prompt_prepend"
+            if native_system_prompt_sent is True:
+                mode = "native_system_prompt"
+            elif native_system_prompt_sent is False:
+                mode = "first_user_prompt_prepend"
+            else:
+                mode = "unknown"
         else:
             mode = "acp_patch_or_rules_file"
     elif rt in ("dsh-acp", "grok-acp"):
-        mode = "native_system_prompt" if native_system_prompt_sent else "first_user_prompt_prepend"
+        if native_system_prompt_sent is True:
+            mode = "native_system_prompt"
+        elif native_system_prompt_sent is False:
+            mode = "first_user_prompt_prepend"
+        else:
+            mode = "unknown"
     elif rt in ("agy", "antigravity"):
         if native_system_prompt_sent is True:
             mode = "native_system_prompt"
-        else:
+        elif native_system_prompt_sent is False:
             mode = "first_user_prompt_prepend"
+        else:
+            mode = "unknown"
     elif rt in ("cursor-agent", "ttadk-cursor-agent", "cursor"):
         mode = "acp_patch_or_rules_file"
     else:
@@ -186,17 +203,32 @@ def _build_diff(
                 lineterm="",
             )
         )
-    from_map = {str(s.get("key") or ""): s for s in from_sections}
-    to_map = {str(s.get("key") or ""): s for s in to_sections}
-    ordered_keys: list[str] = []
-    for s in [*from_sections, *to_sections]:
-        k = str(s.get("key") or "")
-        if k and k not in ordered_keys:
-            ordered_keys.append(k)
+    def _index_sections(
+        sections: Sequence[Mapping[str, Any]],
+    ) -> list[tuple[tuple[str, int], Mapping[str, Any]]]:
+        seen: dict[str, int] = {}
+        indexed: list[tuple[tuple[str, int], Mapping[str, Any]]] = []
+        for s in sections:
+            k = str(s.get("key") or "")
+            if not k:
+                continue
+            occ = seen.get(k, 0)
+            seen[k] = occ + 1
+            indexed.append(((k, occ), s))
+        return indexed
+
+    from_indexed = _index_sections(from_sections)
+    to_indexed = _index_sections(to_sections)
+    from_map = dict(from_indexed)
+    to_map = dict(to_indexed)
+    ordered_slots: list[tuple[str, int]] = []
+    for slot, _ in [*from_indexed, *to_indexed]:
+        if slot not in ordered_slots:
+            ordered_slots.append(slot)
     section_changes: list[dict[str, Any]] = []
-    for k in ordered_keys:
-        a = from_map.get(k)
-        b = to_map.get(k)
+    for k, occ in ordered_slots:
+        a = from_map.get((k, occ))
+        b = to_map.get((k, occ))
         a_chars = int((a or {}).get("char_count") or 0)
         b_chars = int((b or {}).get("char_count") or 0)
         a_hash = (a or {}).get("blob_hash")
@@ -627,9 +659,17 @@ async def inspect_session_prompt(
     d_mode = str(target_snapshot.get("delivery_mode") or "unknown")
     d_note = DELIVERY_MODE_NOTES.get(d_mode, DELIVERY_MODE_NOTES["unknown"])
 
+    snap_kind = str(target_snapshot.get("session_kind") or "")
+    snap_key = str(target_snapshot.get("session_key") or "")
+    llmrec_agent_id = target_snapshot.get("agent_id") or target_snapshot.get("bot_id")
+    if snap_kind == "worker" and snap_key.startswith("worker:"):
+        dispatch_id = snap_key.removeprefix("worker:").strip()
+        if dispatch_id:
+            llmrec_agent_id = f"live-{dispatch_id}"
+
     llmrec_info = await db_session_prompts.llmrec_summary(
         task_id=target_snapshot.get("task_id") or task_id,
-        agent_id=target_snapshot.get("agent_id") or target_snapshot.get("bot_id"),
+        agent_id=llmrec_agent_id,
         pool=pool,
     )
 

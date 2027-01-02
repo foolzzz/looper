@@ -207,6 +207,7 @@ class LiveTurnResult:
     cached_input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    cache_creation_1h_tokens: int | None = None
     total_input_tokens: int = 0
     cost_usd: float | None = None
     usage_reported: bool = False
@@ -217,6 +218,7 @@ class LiveTurnResult:
     interrupted: bool = False
     error: str | None = None
     session_lost: bool = False
+    native_system_prompt_sent: bool | None = None
     files_modified: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -284,6 +286,7 @@ def _new_usage_acc() -> dict[str, Any]:
         "output_tokens": 0,
         "cached_input_tokens": 0,
         "cache_creation_tokens": 0,
+        "cache_creation_1h_tokens": None,
         "total_input_tokens": 0,
         "cost_usd": None,
         "usage_reported": False,
@@ -374,6 +377,13 @@ def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
         "cacheWriteInputTokens",
         "cachedWriteTokens",
     )
+    split = usage.get("cache_creation")
+    if isinstance(split, Mapping):
+        one_hour_opt = _opt_int(split, "ephemeral_1h_input_tokens")
+        if one_hour_opt is None:
+            one_hour_opt = 0
+    else:
+        one_hour_opt = _opt_int(usage, "cache_creation_1h_tokens", "ephemeral_1h_input_tokens")
     if (
         cached_opt is None
         and raw_in_opt is None
@@ -391,6 +401,7 @@ def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
     out["output_tokens"] = max(0, raw_out)
     out["cached_input_tokens"] = max(0, cached)
     out["cache_creation_tokens"] = max(0, cache_create)
+    out["cache_creation_1h_tokens"] = one_hour_opt
     out["total_input_tokens"] = max(0, total)
     out["usage_reported"] = True
     return out
@@ -401,6 +412,10 @@ def _merge_usage(acc: dict[str, Any], metrics: Mapping[str, Any]) -> None:
         acc["usage_reported"] = True
         acc["cached_input_tokens"] = max(acc["cached_input_tokens"], int(metrics["cached_input_tokens"]))
         acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], int(metrics["cache_creation_tokens"]))
+        one_hour = metrics.get("cache_creation_1h_tokens")
+        if one_hour is not None:
+            prev_1h = acc.get("cache_creation_1h_tokens")
+            acc["cache_creation_1h_tokens"] = int(one_hour) if prev_1h is None else max(int(prev_1h), int(one_hour))
         acc["total_input_tokens"] = max(acc["total_input_tokens"], int(metrics["total_input_tokens"]))
         acc["input_tokens"] = max(acc["input_tokens"], int(metrics["input_tokens"]))
         acc["output_tokens"] = max(acc["output_tokens"], int(metrics["output_tokens"]))
@@ -425,6 +440,7 @@ def _merge_turn_usage_obj(acc: dict[str, Any], turn_usage: Any) -> None:
     cc_raw = getattr(turn_usage, "cache_creation_input_tokens", None)
     if cc_raw is None:
         cc_raw = getattr(turn_usage, "cache_creation_tokens", None)
+    one_hour_raw = getattr(turn_usage, "cache_creation_1h_tokens", None)
     if any(v is not None for v in (cached_raw, in_raw, out_raw, cc_raw)):
         cached = int(cached_raw or 0)
         in_tok = int(in_raw or 0)
@@ -433,6 +449,9 @@ def _merge_turn_usage_obj(acc: dict[str, Any], turn_usage: Any) -> None:
         acc["usage_reported"] = True
         acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
         acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
+        if isinstance(one_hour_raw, int) and not isinstance(one_hour_raw, bool) and one_hour_raw >= 0:
+            prev_1h = acc.get("cache_creation_1h_tokens")
+            acc["cache_creation_1h_tokens"] = one_hour_raw if prev_1h is None else max(int(prev_1h), one_hour_raw)
         acc["input_tokens"] = max(acc["input_tokens"], in_tok)
         acc["output_tokens"] = max(acc["output_tokens"], out_tok)
         acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
@@ -557,6 +576,7 @@ class ClaudeLiveSession:
             cached_input_tokens=acc["cached_input_tokens"],
             cache_read_tokens=acc["cached_input_tokens"],
             cache_creation_tokens=acc["cache_creation_tokens"],
+            cache_creation_1h_tokens=acc["cache_creation_1h_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
             usage_reported=acc["usage_reported"],
@@ -661,6 +681,7 @@ class CodexLiveSession:
                                 output_tokens=metrics["output_tokens"],
                                 cache_read_tokens=metrics["cached_input_tokens"],
                                 cache_creation_tokens=metrics["cache_creation_tokens"],
+                                cache_creation_1h_tokens=metrics["cache_creation_1h_tokens"],
                             )
                     else:
                         cum = codex_total_usage(event["usage"])
@@ -705,6 +726,8 @@ class CodexLiveSession:
             acc["output_tokens"] = out_tok
             acc["cached_input_tokens"] = cached
             acc["cache_creation_tokens"] = cc_tok
+            if final_usage.cache_creation_1h_tokens is not None:
+                acc["cache_creation_1h_tokens"] = max(0, int(final_usage.cache_creation_1h_tokens))
             acc["total_input_tokens"] = in_tok + cached + cc_tok
             acc["usage_reported"] = True
         wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
@@ -717,6 +740,7 @@ class CodexLiveSession:
             cached_input_tokens=acc["cached_input_tokens"],
             cache_read_tokens=acc["cached_input_tokens"],
             cache_creation_tokens=acc["cache_creation_tokens"],
+            cache_creation_1h_tokens=acc["cache_creation_1h_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
             usage_reported=acc["usage_reported"],
@@ -746,6 +770,7 @@ class AcpLiveSession:
     """Live session over ``AcpResidentSession`` (``agy``, ``dsh``, and other ACP v1 runtimes)."""
 
     transport_mode = "duplex_chat"
+    transport_kind = "acp"
 
     def __init__(
         self,
@@ -789,6 +814,13 @@ class AcpLiveSession:
     def can_steer(self) -> bool:
         acp = self._acp
         return bool(acp is not None and acp.can_steer)
+
+    @property
+    def native_system_prompt_sent(self) -> bool | None:
+        acp = self._acp
+        if acp is None:
+            return None
+        return acp.native_system_prompt_sent
 
     async def start(self) -> None:
         if self._resident.started:
@@ -885,6 +917,7 @@ class AcpLiveSession:
             cached_input_tokens=acc["cached_input_tokens"],
             cache_read_tokens=acc["cached_input_tokens"],
             cache_creation_tokens=acc["cache_creation_tokens"],
+            cache_creation_1h_tokens=acc["cache_creation_1h_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
             usage_reported=acc["usage_reported"],
@@ -895,6 +928,7 @@ class AcpLiveSession:
             interrupted=turn.stopped is not None,
             error=err_msg,
             session_lost=session_lost,
+            native_system_prompt_sent=self.native_system_prompt_sent,
         )
 
     async def steer(self, text: str) -> DeliveryResult:
@@ -1026,6 +1060,7 @@ class ResidentFallbackLiveSession:
             cached_input_tokens=acc["cached_input_tokens"],
             cache_read_tokens=acc["cached_input_tokens"],
             cache_creation_tokens=acc["cache_creation_tokens"],
+            cache_creation_1h_tokens=acc["cache_creation_1h_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
             usage_reported=acc["usage_reported"],
