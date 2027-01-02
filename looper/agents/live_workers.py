@@ -2240,12 +2240,16 @@ class LiveWorkerPool:
     def _is_task_ended(self, task_id: str | None, *, run_no: int | None = None) -> bool:
         if not task_id:
             return False
-        if (task_id, None) in self._ended_tasks:
+        ended = getattr(self, "_ended_tasks", None)
+        if not ended:
+            return False
+        if (task_id, None) in ended:
             return True
-        eff_run_no = int(run_no) if run_no is not None else self._task_run_nos.get(task_id)
+        run_nos = getattr(self, "_task_run_nos", None) or {}
+        eff_run_no = int(run_no) if run_no is not None else run_nos.get(task_id)
         if eff_run_no is not None:
-            return (task_id, eff_run_no) in self._ended_tasks
-        return any(tid == task_id for tid, _ in self._ended_tasks)
+            return (task_id, eff_run_no) in ended
+        return any(tid == task_id for tid, _ in ended)
 
     @staticmethod
     def _configured_model_for_record(handle: _LiveHandle, record_meta: Mapping[str, Any]) -> str | None:
@@ -4247,14 +4251,17 @@ class LiveWorkerPool:
         async with handle.lock:
             if self._handles.get(handle.dispatch_id) is handle and handle.generation == expected_gen:
                 self._handles.pop(handle.dispatch_id, None)
-                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
-                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                by_seat = getattr(self, "_by_seat", None)
+                if by_seat is not None and handle.task_id is not None and by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
+                    by_seat.pop((handle.task_id, handle.seat_key), None)
                 handle.state = "failed"
                 handle.idle_expires_at = None
-                self._archived_events[handle.dispatch_id] = handle.events
-                self._archived_events.move_to_end(handle.dispatch_id)
-                while len(self._archived_events) > 64:
-                    self._archived_events.popitem(last=False)
+                archived = getattr(self, "_archived_events", None)
+                if archived is not None:
+                    archived[handle.dispatch_id] = handle.events
+                    archived.move_to_end(handle.dispatch_id)
+                    while len(archived) > 64:
+                        archived.popitem(last=False)
                 sinks_to_fail = self._collect_handle_sinks(handle, clear=True)
                 evicted = True
         if not evicted:
@@ -4301,8 +4308,9 @@ class LiveWorkerPool:
                 and handle.state == "working"
             ):
                 self._handles.pop(handle.dispatch_id, None)
-                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
-                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                by_seat = getattr(self, "_by_seat", None)
+                if by_seat is not None and handle.task_id is not None and by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
+                    by_seat.pop((handle.task_id, handle.seat_key), None)
                 handle.state = "failed"
                 handle.idle_expires_at = None
                 sinks_to_fail = self._collect_handle_sinks(handle, clear=True)
@@ -4325,9 +4333,10 @@ class LiveWorkerPool:
                 llmrec_control.end_route(llmrec_route.id)
             with contextlib.suppress(Exception):
                 await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
-        if self._room_ops is not None:
+        room_ops = getattr(self, "_room_ops", None)
+        if room_ops is not None:
             with contextlib.suppress(Exception):
-                self._room_ops.revoke_run(handle.run_id)
+                room_ops.revoke_run(handle.run_id)
 
     async def _run_turn_loop_body(
         self,
@@ -5431,7 +5440,11 @@ class LiveWorkerPool:
                     "last_outcome": result.outcome,
                     "last_summary": summary,
                     "files_modified": files,
-                    "lease_owner": self._instance_id,
+                    **(
+                        {"lease_owner": self._instance_id}
+                        if getattr(self, "_instance_id", None) is not None
+                        else {}
+                    ),
                 }
 
                 if handle.pending_prompts and (budget_blocked or self._is_task_ended(handle.task_id, run_no=handle.task_run_no)):
