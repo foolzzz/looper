@@ -20,11 +20,11 @@ from looper.agents.ops.service import OpsScope, Turn
 from looper.agents.v1_domains import session_routing_ops
 from looper.db import bot_sessions as db_bot_sessions
 from looper.db import chat as db_chat
-from looper.db import connection as db_connection
 from looper.db import credential_broker as db_broker
 from looper.db import execution_hosts as db_execution_hosts
 from looper.db import managers as db_managers
 from looper.db import session_routing_events as db_session_routing
+from tests.db_support import run_db
 
 
 def _op(path: str) -> api_v1.Operation:
@@ -606,159 +606,139 @@ def _pg_url() -> str | None:
 
 
 @pytest.mark.skipif(_pg_url() is None, reason="LOOPER_TEST_DATABASE_URL not set")
-def test_pg_execution_host_concurrency_admission_serializes_last_slot() -> None:
-    url = _pg_url()
-    assert url is not None
+def test_pg_execution_host_concurrency_admission_serializes_last_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check(pool: asyncpg.Pool) -> None:
+        await db_execution_hosts.set_remote_execution_enabled(True, pool=pool)
+        await db_broker.update_config(enabled=True, pool=pool)
 
-    async def _run() -> None:
-        pool = await asyncpg.create_pool(url, min_size=2, max_size=6)
-        try:
-            async with pool.acquire() as conn:
-                await db_connection.ensure_schema(conn)
-            await db_execution_hosts.set_remote_execution_enabled(True, pool=pool)
-            await db_broker.update_config(enabled=True, pool=pool)
+        host = await db_execution_hosts.upsert_host(
+            name="devbox-cap-test",
+            host_kind="ssh_devbox",
+            ssh_host="dev@devbox.example.com",
+            remote_workdir="~/repo",
+            max_concurrent_runs=1,
+            enabled=True,
+            pool=pool,
+        )
+        hid = host["host_id"]
 
-            host = await db_execution_hosts.upsert_host(
-                name="devbox-cap-test",
-                host_kind="ssh_devbox",
-                ssh_host="dev@devbox.example.com",
-                remote_workdir="~/repo",
-                max_concurrent_runs=1,
-                enabled=True,
-                pool=pool,
-            )
-            hid = host["host_id"]
+        # Two concurrent callers contending for the single slot: strictly one succeeds, one raises capacity error.
+        async def _attempt(run_id: str) -> str:
+            try:
+                await task_workspaces.resolve_task_execution_target(
+                    {"id": f"task-{run_id}", "execution_host_id": hid},
+                    admit_run_id=run_id,
+                    pool=pool,
+                )
+                return f"admitted:{run_id}"
+            except remote_exec.RemoteHostCapacityError as exc:
+                assert exc.code == "host_capacity_exceeded"
+                assert exc.max_concurrent_runs == 1
+                return f"rejected:{run_id}"
 
-            # Two concurrent callers contending for the single slot: strictly one succeeds, one raises capacity error.
-            async def _attempt(run_id: str) -> str:
-                try:
-                    await task_workspaces.resolve_task_execution_target(
-                        {"id": f"task-{run_id}", "execution_host_id": hid},
-                        admit_run_id=run_id,
-                        pool=pool,
-                    )
-                    return f"admitted:{run_id}"
-                except remote_exec.RemoteHostCapacityError as exc:
-                    assert exc.code == "host_capacity_exceeded"
-                    assert exc.max_concurrent_runs == 1
-                    return f"rejected:{run_id}"
+        outcomes = await asyncio.gather(_attempt("run-1"), _attempt("run-2"))
+        admitted = [o for o in outcomes if o.startswith("admitted:")]
+        rejected = [o for o in outcomes if o.startswith("rejected:")]
+        assert len(admitted) == 1
+        assert len(rejected) == 1
 
-            outcomes = await asyncio.gather(_attempt("run-1"), _attempt("run-2"))
-            admitted = [o for o in outcomes if o.startswith("admitted:")]
-            rejected = [o for o in outcomes if o.startswith("rejected:")]
-            assert len(admitted) == 1
-            assert len(rejected) == 1
+        winner_run = admitted[0].split(":", 1)[1]
+        loser_run = rejected[0].split(":", 1)[1]
 
-            winner_run = admitted[0].split(":", 1)[1]
-            loser_run = rejected[0].split(":", 1)[1]
+        # Idempotent re-acquire by the same run_id succeeds without consuming a second slot.
+        target = await task_workspaces.resolve_task_execution_target(
+            {"id": f"task-{winner_run}", "execution_host_id": hid},
+            admit_run_id=winner_run,
+            pool=pool,
+        )
+        assert target.host_id == hid
 
-            # Idempotent re-acquire by the same run_id succeeds without consuming a second slot.
-            target = await task_workspaces.resolve_task_execution_target(
-                {"id": f"task-{winner_run}", "execution_host_id": hid},
-                admit_run_id=winner_run,
-                pool=pool,
-            )
-            assert target.host_id == hid
+        # Releasing the winner's slot lets the loser acquire immediately.
+        assert await task_workspaces.release_task_execution_slot(hid, winner_run, pool=pool) is True
+        target2 = await task_workspaces.resolve_task_execution_target(
+            {"id": f"task-{loser_run}", "execution_host_id": hid},
+            admit_run_id=loser_run,
+            pool=pool,
+        )
+        assert target2.host_id == hid
 
-            # Releasing the winner's slot lets the loser acquire immediately.
-            assert await task_workspaces.release_task_execution_slot(hid, winner_run, pool=pool) is True
-            target2 = await task_workspaces.resolve_task_execution_target(
-                {"id": f"task-{loser_run}", "execution_host_id": hid},
-                admit_run_id=loser_run,
-                pool=pool,
-            )
-            assert target2.host_id == hid
+        # Reconciling with an empty active_run_ids set prunes stale slots cleanly.
+        summary = await db_execution_hosts.reconcile_host_run_slots(
+            host_id=hid,
+            active_run_ids=[],
+            pool=pool,
+        )
+        assert summary["pruned"] >= 1
+        assert await db_execution_hosts.list_active_host_runs(hid, pool=pool) == []
+        assert await db_execution_hosts.delete_host(hid, pool=pool) is True
 
-            # Reconciling with an empty active_run_ids set prunes stale slots cleanly.
-            summary = await db_execution_hosts.reconcile_host_run_slots(
-                host_id=hid,
-                active_run_ids=[],
-                pool=pool,
-            )
-            assert summary["pruned"] >= 1
-            assert await db_execution_hosts.list_active_host_runs(hid, pool=pool) == []
-            assert await db_execution_hosts.delete_host(hid, pool=pool) is True
-        finally:
-            await db_execution_hosts.set_remote_execution_enabled(False, pool=pool)
-            await db_broker.update_config(enabled=False, pool=pool)
-            await pool.close()
-
-    asyncio.run(_run())
+    run_db(check, monkeypatch)
 
 
 @pytest.mark.skipif(_pg_url() is None, reason="LOOPER_TEST_DATABASE_URL not set")
-def test_pg_chat_messages_incremental_cursor_never_skips_concurrent_late_commit() -> None:
-    url = _pg_url()
-    assert url is not None
+def test_pg_chat_messages_incremental_cursor_never_skips_concurrent_late_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def check(pool: asyncpg.Pool) -> None:
+        session_id = "cursor-order-test-session"
 
-    async def _run() -> None:
-        pool = await asyncpg.create_pool(url, min_size=3, max_size=6)
-        try:
-            async with pool.acquire() as conn:
-                await db_connection.ensure_schema(conn)
-            session_id = "cursor-order-test-session"
+        # Seed an initial message so incremental polling starts from a known cursor.
+        await db_chat.save_message(
+            session_id=session_id,
+            message_id="m-0",
+            role="user",
+            content="seed",
+            pool=pool,
+        )
 
-            # Seed an initial message so incremental polling starts from a known cursor.
+        tx_a_inserted = asyncio.Event()
+        release_tx_a = asyncio.Event()
+
+        async def _tx_a() -> None:
+            async with pool.acquire() as conn, conn.transaction():
+                await db_chat.save_message(
+                    session_id=session_id,
+                    message_id="m-a",
+                    role="user",
+                    content="from tx A",
+                    pool=conn,
+                )
+                tx_a_inserted.set()
+                await release_tx_a.wait()
+
+        async def _tx_b() -> None:
+            await tx_a_inserted.wait()
             await db_chat.save_message(
                 session_id=session_id,
-                message_id="m-0",
-                role="user",
-                content="seed",
+                message_id="m-b",
+                role="assistant",
+                content="from tx B",
                 pool=pool,
             )
 
-            tx_a_inserted = asyncio.Event()
-            release_tx_a = asyncio.Event()
+        task_a = asyncio.create_task(_tx_a())
+        task_b = asyncio.create_task(_tx_b())
+        await tx_a_inserted.wait()
+        await asyncio.sleep(0.05)
 
-            async def _tx_a() -> None:
-                async with pool.acquire() as conn, conn.transaction():
-                    await db_chat.save_message(
-                        session_id=session_id,
-                        message_id="m-a",
-                        role="user",
-                        content="from tx A",
-                        pool=conn,
-                    )
-                    tx_a_inserted.set()
-                    await release_tx_a.wait()
+        # While tx A holds the per-session advisory lock, tx B cannot commit ahead of A.
+        page1, _ = await db_chat.messages_page(session_id, after="m-0", limit=10, pool=pool)
+        assert [m["message_id"] for m in page1] == []
 
-            async def _tx_b() -> None:
-                await tx_a_inserted.wait()
-                await db_chat.save_message(
-                    session_id=session_id,
-                    message_id="m-b",
-                    role="assistant",
-                    content="from tx B",
-                    pool=pool,
-                )
+        release_tx_a.set()
+        await asyncio.gather(task_a, task_b)
 
-            task_a = asyncio.create_task(_tx_a())
-            task_b = asyncio.create_task(_tx_b())
-            await tx_a_inserted.wait()
-            await asyncio.sleep(0.05)
+        # Incremental polling from m-0 sees BOTH m-a and m-b in strict commit order.
+        seen: list[str] = []
+        cursor = "m-0"
+        for _ in range(4):
+            page, has_more = await db_chat.messages_page(session_id, after=cursor, limit=1, pool=pool)
+            if not page:
+                break
+            seen.extend(m["message_id"] for m in page)
+            cursor = page[-1]["message_id"]
+            if not has_more:
+                break
+        assert seen == ["m-a", "m-b"]
 
-            # While tx A holds the per-session advisory lock, tx B cannot commit ahead of A.
-            page1, _ = await db_chat.messages_page(session_id, after="m-0", limit=10, pool=pool)
-            assert [m["message_id"] for m in page1] == []
-
-            release_tx_a.set()
-            await asyncio.gather(task_a, task_b)
-
-            # Incremental polling from m-0 sees BOTH m-a and m-b in strict commit order.
-            seen: list[str] = []
-            cursor = "m-0"
-            for _ in range(4):
-                page, has_more = await db_chat.messages_page(session_id, after=cursor, limit=1, pool=pool)
-                if not page:
-                    break
-                seen.extend(m["message_id"] for m in page)
-                cursor = page[-1]["message_id"]
-                if not has_more:
-                    break
-            assert seen == ["m-a", "m-b"]
-        finally:
-            await db_execution_hosts.set_remote_execution_enabled(False, pool=pool)
-            await db_broker.update_config(enabled=False, pool=pool)
-            await pool.close()
-
-    asyncio.run(_run())
+    run_db(check, monkeypatch)
