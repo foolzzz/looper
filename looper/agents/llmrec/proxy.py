@@ -41,10 +41,16 @@ PING_INTERVAL_S = 15
 ROUTES_CACHE_MAX = 1024
 # After grace, stop waiting for a peer that no longer reads. Same bound as HTTP shutdown.
 PROXY_SHUTDOWN_CLEANUP_SECONDS = 1.0
+DEFAULT_READ_IDLE_S = 600.0
+DEFAULT_WRITE_IDLE_S = 60.0
 MAX_REQUEST_BODY_BYTES = 256 * MIB
 HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
        'transfer-encoding', 'upgrade'}
 _BROKER_LEASE_PREFIX_RE = re.compile(r'^/r/cbl_[0-9a-f]{12}(?=/|$)')
+
+
+class _ClientWriteTimeout(TimeoutError):
+    """Raised when a downstream client stops draining within ``write_idle_s``."""
 
 
 def _upstream_proxy(route, url):
@@ -257,12 +263,24 @@ class _PromptHistory:
 
 
 class Proxy:
-    def __init__(self, runtime_root, *, sink, port=0, instance=None, connect_s=10, read_idle_s=None):
+    def __init__(
+        self,
+        runtime_root,
+        *,
+        sink,
+        port=0,
+        instance=None,
+        connect_s=10,
+        read_idle_s=None,
+        write_idle_s=DEFAULT_WRITE_IDLE_S,
+    ):
         self.root = Path(runtime_root)
         self.sink = sink
         self.port = port
         self.instance = instance or secrets.token_urlsafe(16)
-        self.connect_s, self.read_idle_s = connect_s, read_idle_s
+        self.connect_s = connect_s
+        self.read_idle_s = read_idle_s
+        self.write_idle_s = DEFAULT_WRITE_IDLE_S if write_idle_s is None else write_idle_s
         self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0, skipped=0)
         self._gap_reasons = Counter()
         self._prefix_history = _PrefixHistory()
@@ -353,13 +371,23 @@ class Proxy:
             self._routes.pop(id, None)
             return None
 
+    async def _drain_client(self, writer):
+        if self.write_idle_s is None:
+            await writer.drain()
+            return
+        try:
+            async with asyncio.timeout(self.write_idle_s):
+                await writer.drain()
+        except TimeoutError as exc:
+            raise _ClientWriteTimeout("downstream client write timed out") from exc
+
     async def _json(self, connection, writer, status, body):
         data = json.dumps(body).encode()
         writer.write(connection.send(h11.Response(status_code=status, headers=[
             (b'content-type', b'application/json'), (b'content-length', str(len(data)).encode())])))
         writer.write(connection.send(h11.Data(data=data)))
         writer.write(connection.send(h11.EndOfMessage()))
-        await writer.drain()
+        await self._drain_client(writer)
 
     async def _handle(self, reader, writer):
         task = asyncio.current_task()
@@ -395,7 +423,7 @@ class Proxy:
                 elif isinstance(event, h11.EndOfMessage):
                     current_stamped, stamped = stamped, None
                     buffered = await self._request(connection, reader, writer, request, bytes(body), current_stamped)
-                    if connection.our_state is h11.DONE and connection.their_state is h11.DONE:
+                    if connection.our_state is h11.DONE and connection.their_state is h11.DONE and not writer.is_closing():
                         connection.start_next_cycle()
                         if buffered:
                             connection.receive_data(buffered)
@@ -403,6 +431,9 @@ class Proxy:
                         return
                 elif isinstance(event, h11.ConnectionClosed) or event is h11.PAUSED:
                     return
+        except _ClientWriteTimeout:
+            if writer.transport is not None:
+                writer.transport.abort()
         except (ConnectionError, h11.ProtocolError, asyncio.IncompleteReadError):
             pass
         except asyncio.CancelledError:
@@ -516,19 +547,24 @@ class Proxy:
                 response_buffer = _ResponseBuffer(response.headers.get('content-encoding'))
                 writer.write(connection.send(h11.Response(status_code=response.status_code, headers=headers)))
                 response_sent = True
-                await writer.drain()
+                await self._drain_client(writer)
                 async for chunk in response.aiter_raw():
                     if values.get('ttfb_ms') is None:
                         values['ttfb_ms'] = round((time.monotonic() - started) * 1000)
                     writer.write(connection.send(h11.Data(data=chunk)))
-                    await writer.drain()
+                    await self._drain_client(writer)
                     response_bytes += len(chunk)
                     response_buffer.append(chunk)
                 writer.write(connection.send(h11.EndOfMessage()))
-                await writer.drain()
+                await self._drain_client(writer)
             except asyncio.CancelledError:
                 values['outcome'] = 'client_closed'
                 raise
+            except _ClientWriteTimeout:
+                values['outcome'] = 'client_closed'
+                values['error'] = 'ClientWriteTimeout'
+                if writer.transport is not None:
+                    writer.transport.abort()
             except (httpx.HTTPError, OSError) as error:
                 # Broken client writes are distinct from upstream transport failures.
                 values['outcome'] = 'client_closed' if isinstance(error, (BrokenPipeError, ConnectionResetError)) else 'upstream_error'
@@ -601,7 +637,7 @@ class Proxy:
             if request.method == b'HEAD' and path == '/api/hello':
                 writer.write(connection.send(h11.Response(status_code=200, headers=[(b'content-length', b'0')])))
                 writer.write(connection.send(h11.EndOfMessage()))
-                await writer.drain()
+                await self._drain_client(writer)
                 return b''
             if not self._gateway_key.check(request.headers):
                 self._auth_failures += 1
@@ -620,7 +656,7 @@ class Proxy:
             if request.method == b'GET' and path == '/api/hello':
                 writer.write(connection.send(h11.Response(status_code=200, headers=[(b'content-length', b'0')])))
                 writer.write(connection.send(h11.EndOfMessage()))
-                await writer.drain()
+                await self._drain_client(writer)
                 return b''
             if request.method != b'POST' or path != '/v1/messages':
                 raise Rejection(404, 'not_found_error', 'endpoint is not supported through the Looper gateway')
@@ -689,7 +725,7 @@ class Proxy:
             last_sent = time.monotonic()
             if values.get('ttfb_ms') is None:
                 values['ttfb_ms'] = round((time.monotonic() - started) * 1000)
-            await writer.drain()
+            await self._drain_client(writer)
 
         async def send_response(status, headers, data):
             nonlocal response_sent
@@ -702,7 +738,7 @@ class Proxy:
             if request.method != b'HEAD':
                 await send_bytes(data)
             writer.write(connection.send(h11.EndOfMessage()))
-            await writer.drain()
+            await self._drain_client(writer)
 
         def count_error(error_type):
             stats['errors_by_type'][error_type] += 1
@@ -835,7 +871,7 @@ class Proxy:
                         count_error(translator.error_type)
                         stats['tool_args_invalid'] += int(translator.tool_args_invalid)
                     writer.write(connection.send(h11.EndOfMessage()))
-                    await writer.drain()
+                    await self._drain_client(writer)
                 else:
                     data = json.loads(await response.aread())
                     if isinstance(data, dict):
@@ -847,30 +883,44 @@ class Proxy:
                     await send_response(200, {'content-type': 'application/json'},
                                         json.dumps(result, ensure_ascii=False).encode())
             except Rejection as error:
-                if response_sent and translator is not None:
-                    stats['stream_errors'] += 1
-                    count_error(error.error_type)
-                    await events(translator.fail(error.error_type, error.message))
-                    writer.write(connection.send(h11.EndOfMessage()))
-                    await writer.drain()
-                else:
-                    await reject(error)
+                try:
+                    if response_sent and translator is not None:
+                        stats['stream_errors'] += 1
+                        count_error(error.error_type)
+                        await events(translator.fail(error.error_type, error.message))
+                        writer.write(connection.send(h11.EndOfMessage()))
+                        await self._drain_client(writer)
+                    else:
+                        await reject(error)
+                except _ClientWriteTimeout:
+                    values.update(outcome='client_closed', error='ClientWriteTimeout')
+                    if writer.transport is not None:
+                        writer.transport.abort()
             except asyncio.CancelledError:
                 values['outcome'] = 'client_closed'
                 raise
+            except _ClientWriteTimeout:
+                values.update(outcome='client_closed', error='ClientWriteTimeout')
+                if writer.transport is not None:
+                    writer.transport.abort()
             except (BrokenPipeError, ConnectionResetError) as error:
                 values.update(outcome='client_closed', error=type(error).__name__)
                 writer.transport.abort()
             except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError):
                 values.update(outcome='upstream_error', error='Gateway upstream exchange failed')
-                if response_sent and translator is not None:
-                    stats['stream_errors'] += 1
-                    count_error('api_error')
-                    await events(translator.fail('api_error', 'upstream stream interrupted'))
-                    writer.write(connection.send(h11.EndOfMessage()))
-                    await writer.drain()
-                elif not response_sent:
-                    await reject(Rejection(502, 'api_error', 'gateway could not reach upstream'))
+                try:
+                    if response_sent and translator is not None:
+                        stats['stream_errors'] += 1
+                        count_error('api_error')
+                        await events(translator.fail('api_error', 'upstream stream interrupted'))
+                        writer.write(connection.send(h11.EndOfMessage()))
+                        await self._drain_client(writer)
+                    elif not response_sent:
+                        await reject(Rejection(502, 'api_error', 'gateway could not reach upstream'))
+                except _ClientWriteTimeout:
+                    values.update(outcome='client_closed', error='ClientWriteTimeout')
+                    if writer.transport is not None:
+                        writer.transport.abort()
             finally:
                 if translator is not None:
                     translation.update(upstream_usage=translator.usage, finish_reason=translator.finish_reason)

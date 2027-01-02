@@ -872,6 +872,7 @@ class AcpResidentSession:
         self._requests = 0
         self._prompt_ids: deque[int] = deque()
         self._prompt_id: int | None = None
+        self._uncertain_steer_ids: set[int] = set()
         self._turn_cancel: TurnCancel | None = None
         self._done: asyncio.Future[StopMethod] | None = None
         self._interrupting: asyncio.Task[None] | None = None
@@ -1267,14 +1268,30 @@ class AcpResidentSession:
             if not future.done():
                 future.set_exception(error)
 
-    async def _send(self, message: dict[str, Any]) -> None:
+    async def _send(
+        self,
+        message: dict[str, Any],
+        *,
+        state: list[str] | None = None,
+        before_write: Callable[[], bool] | None = None,
+    ) -> bool:
+        if state is not None:
+            state[0] = "waiting_lock"
         async with self._write_lock:
             process = self._process
             if process is None or process.stdin is None or process.returncode is not None:
                 raise ConnectionError(f"the {self.runtime_label} ACP process is not running")
+            if before_write is not None and not before_write():
+                return False
+            payload = json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n"
             try:
-                process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n")
+                if state is not None:
+                    state[0] = "written"
+                process.stdin.write(payload)
                 await process.stdin.drain()
+                if state is not None:
+                    state[0] = "flushed"
+                return True
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 raise ConnectionError(f"the {self.runtime_label} ACP process closed its input") from exc
 
@@ -1283,10 +1300,16 @@ class AcpResidentSession:
         number = self._requests
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[number] = future
+        send_state = ["waiting_lock"]
         try:
-            await self._send({"id": number, "method": method, "params": params})
             async with asyncio.timeout(timeout):
+                await self._send({"id": number, "method": method, "params": params}, state=send_state)
                 response = await future
+        except TimeoutError:
+            self._pending.pop(number, None)
+            if send_state[0] != "flushed":
+                await self._end_process()
+            raise
         finally:
             self._pending.pop(number, None)
         if "error" in response:
@@ -1487,7 +1510,14 @@ class AcpResidentSession:
                     blank_warm_key = self._warm_process_key(spec)
                     init_handle = await pool.adopt_initialized(blank_warm_key)
                     if init_handle is not None:
-                        await self._adopt_initialized_handle(init_handle)
+                        try:
+                            await self._adopt_initialized_handle(init_handle)
+                        except BaseException:
+                            if self._process is not init_handle.process:
+                                from .warm_pool import _terminate_handle
+
+                                await _terminate_handle(init_handle)
+                            raise
                         already_initialized = True
                         reused_or_warm = True
                         if self._turn_cancel is not None and self._turn_cancel.requested:
@@ -2005,8 +2035,14 @@ class AcpResidentSession:
                                     self._prompt_ids.popleft()
                                 else:
                                     self._prompt_ids.remove(ident)
+                            if isinstance(ident, int):
+                                self._uncertain_steer_ids.discard(ident)
                             self._prompt_id = self._prompt_ids[0] if self._prompt_ids else None
                             if self._prompt_ids and not cancel.requested:
+                                if all(pid in self._uncertain_steer_ids for pid in self._prompt_ids):
+                                    response = message
+                                    await self._drain_uncertain_steers(session)
+                                    break
                                 if "error" in message:
                                     # Surface JSON-RPC error from an overlapping prompt rather than swallowing it.
                                     response = message
@@ -2224,15 +2260,17 @@ class AcpResidentSession:
         finally:
             self._prompt_ids.clear()
             self._prompt_id = None
+            self._uncertain_steer_ids.clear()
 
     async def steer(self, text: str) -> DeliveryResult:
         """Send an overlapping ``session/prompt`` mid-turn without cancelling when ``prompt_steers`` is enabled."""
         if self._turn_cancel is not None and self._turn_cancel.requested:
             return DeliveryResult.REJECTED
+        session = self._session
         if not (
             self.can_steer
             and self._active
-            and self._session is not None
+            and session is not None
             and self._prompt_ids
             and self._process is not None
             and self._process.returncode is None
@@ -2240,24 +2278,84 @@ class AcpResidentSession:
             return DeliveryResult.REJECTED
         self._requests += 1
         steer_id = self._requests
-        self._prompt_ids.append(steer_id)
+        send_state = ["waiting_lock"]
+        registered = False
+
+        def _register_if_still_active() -> bool:
+            nonlocal registered
+            if self._turn_cancel is not None and self._turn_cancel.requested:
+                return False
+            if not (
+                self.can_steer
+                and self._active
+                and self._session == session
+                and self._prompt_ids
+            ):
+                return False
+            self._prompt_ids.append(steer_id)
+            registered = True
+            return True
+
         try:
-            await self._send(
+            sent = await self._send(
                 {
                     "id": steer_id,
                     "method": "session/prompt",
                     "params": {
-                        "sessionId": self._session,
+                        "sessionId": session,
                         "prompt": [{"type": "text", "text": text}],
                     },
-                }
+                },
+                state=send_state,
+                before_write=_register_if_still_active,
             )
-            return DeliveryResult.ACCEPTED
+            return DeliveryResult.ACCEPTED if sent else DeliveryResult.REJECTED
         except ConnectionError:
-            with contextlib.suppress(ValueError):
-                self._prompt_ids.remove(steer_id)
-            self._prompt_id = self._prompt_ids[0] if self._prompt_ids else None
+            if registered:
+                with contextlib.suppress(ValueError):
+                    self._prompt_ids.remove(steer_id)
+                self._prompt_id = self._prompt_ids[0] if self._prompt_ids else None
             return DeliveryResult.REJECTED
+        except asyncio.CancelledError:
+            if send_state[0] == "waiting_lock":
+                if registered:
+                    with contextlib.suppress(ValueError):
+                        self._prompt_ids.remove(steer_id)
+                    self._prompt_id = self._prompt_ids[0] if self._prompt_ids else None
+            elif send_state[0] == "written" and registered:
+                self._uncertain_steer_ids.add(steer_id)
+            raise
+
+    async def _drain_uncertain_steers(self, session: str) -> None:
+        remaining = set(self._prompt_ids)
+        if not remaining:
+            self._uncertain_steer_ids.clear()
+            return
+        drained = False
+        try:
+            async with asyncio.timeout(CANCEL_GRACE_SEC):
+                with contextlib.suppress(ConnectionError):
+                    await self._send({"method": "session/cancel", "params": {"sessionId": session}})
+                while remaining and (message := await self._inbox.get()) is not None:
+                    if message is _USER_STOP:
+                        continue
+                    ident = message.get("id")
+                    if message.get("method") is None and ident in remaining:
+                        remaining.discard(ident)
+                drained = not remaining
+        except TimeoutError:
+            logger.warning(
+                "%s: %s did not drain cancelled steer prompt(s) in %ss; resetting process",
+                self._label,
+                self.runtime_label,
+                CANCEL_GRACE_SEC,
+            )
+        finally:
+            self._prompt_ids.clear()
+            self._prompt_id = None
+            self._uncertain_steer_ids.clear()
+        if not drained:
+            await self._end_process()
 
     async def interrupt(self) -> StopMethod | None:
         from . import StopMethod

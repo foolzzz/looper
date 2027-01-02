@@ -1482,13 +1482,23 @@ class CodexAppServerSession:
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            had_active_turn = self._turn_id is not None
             self._turn_id = None
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(ConnectionResetError("Codex app-server closed its output"))
             self._pending.clear()
-            if self._turn_queue is not None:
-                self._turn_queue.put_nowait(None)
+            queue = self._turn_queue
+            if queue is not None:
+                if had_active_turn:
+                    queue.put_nowait({
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": True,
+                        "result": "",
+                        "errors": ["Codex app-server exited unexpectedly"],
+                    })
+                queue.put_nowait(None)
 
     async def run_turn(self, prompt: str) -> AsyncIterator[dict[str, Any]]:
         """Run one turn on the persistent ``threadId`` and keep the process alive afterward."""
@@ -1550,8 +1560,19 @@ class CodexAppServerSession:
                 server.bind_turn(thread_id, turn_id)
             else:
                 self._turn_id = turn_id
+            saw_result = False
             while (event := await queue.get()) is not None:
+                if event.get("type") == "result":
+                    saw_result = True
                 yield event
+            if not saw_result:
+                yield {
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "",
+                    "errors": ["Codex app-server exited before turn/completed"],
+                }
         finally:
             if slot is not None and server is not None:
                 if slot.last_usage:

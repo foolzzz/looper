@@ -167,7 +167,11 @@ class ProxyControl:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json(path, self._owner)
 
-    async def close(self, *, handover=False, grace_s=5) -> None:
+    # Exceeds the proxy's graceful drain + sink flush + watchdog budget (43s)
+    # so normal replacements do not SIGKILL in-flight capture flushes.
+    DEFAULT_STOP_GRACE_S = 45.0
+
+    async def close(self, *, handover=False, grace_s=DEFAULT_STOP_GRACE_S) -> None:
         """Stop owned proxies, or explicitly leave their endpoint for a planned upgrade."""
         async with self._start_lock:
             if self._closed:
@@ -309,7 +313,7 @@ class ProxyControl:
         return bool(current and all(current[key] == state[key] for key in ("instance", "pid", "start_time"))
                     and await self._running(state))
 
-    async def _stop(self, state, *, grace_s=35, preserve_state=False) -> None:
+    async def _stop(self, state, *, grace_s=DEFAULT_STOP_GRACE_S, preserve_state=False) -> None:
         running = await self._running(state)
         if running and not await self._owns_process(state):
             return
