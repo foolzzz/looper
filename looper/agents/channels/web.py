@@ -11,7 +11,7 @@ import asyncio
 import logging
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator, AsyncIterator
 
@@ -120,6 +120,7 @@ class WebChannelAdapter(ChannelAdapter):
         self._sse_queues: OrderedDict[str, asyncio.Queue[dict[str, Any]]] = OrderedDict()
         # Number of live iter_sse_events consumers per correlation id; active streams are never evicted.
         self._active_sse_consumers: dict[str, int] = {}
+        self._sse_close_callbacks: dict[str, list[Callable[[], None]]] = {}
         # The chat of each message still waiting for its answer, by correlation id: (chat session, message id). The
         # answer is saved to that chat whether or not a page still reads the message's stream (``deliver``).
         self._awaiting: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -375,6 +376,26 @@ class WebChannelAdapter(ChannelAdapter):
             "active_sse_streams": len(self._sse_queues),
         }
 
+    def has_sse_stream(self, correlation_id: str) -> bool:
+        """Whether ``correlation_id`` still has a live SSE queue."""
+        return correlation_id in self._sse_queues
+
+    def on_sse_stream_closed(self, correlation_id: str, callback: Callable[[], None]) -> None:
+        """Invoke ``callback`` once ``correlation_id``'s SSE queue is removed (or immediately if already gone)."""
+        if correlation_id not in self._sse_queues:
+            callback()
+            return
+        self._sse_close_callbacks.setdefault(correlation_id, []).append(callback)
+
+    def _remove_sse_queue(self, correlation_id: str) -> None:
+        self._sse_queues.pop(correlation_id, None)
+        callbacks = self._sse_close_callbacks.pop(correlation_id, ())
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.warning("web: SSE stream close callback failed for %s", correlation_id, exc_info=True)
+
     def _evict_idle_sse_queues(self, *, keep: str) -> None:
         """Evict oldest unattached SSE queues when past ``AWAITING_MAX``; never evict a connected consumer."""
         for cid in list(self._sse_queues):
@@ -382,7 +403,7 @@ class WebChannelAdapter(ChannelAdapter):
                 break
             if cid == keep or self._active_sse_consumers.get(cid, 0) > 0:
                 continue
-            self._sse_queues.pop(cid, None)
+            self._remove_sse_queue(cid)
         if len(self._sse_queues) > AWAITING_MAX:
             logger.warning(
                 "web: %d SSE queues active (limit %d); preserving connected streams",
@@ -500,12 +521,12 @@ class WebChannelAdapter(ChannelAdapter):
                 self._active_sse_consumers.pop(correlation_id, None)
             if remaining_consumers <= 0 and self._sse_queues.get(correlation_id) is sse_q:
                 self._cancel_delta(correlation_id)
-                self._sse_queues.pop(correlation_id, None)
+                self._remove_sse_queue(correlation_id)
 
     def close_sse_stream(self, correlation_id: str) -> None:
         if self._active_sse_consumers.get(correlation_id, 0) <= 0:
             self._cancel_delta(correlation_id)
-            self._sse_queues.pop(correlation_id, None)
+            self._remove_sse_queue(correlation_id)
 
     # --- Outbound: Bus → SSE ---
 
