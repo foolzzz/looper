@@ -598,7 +598,7 @@ async def build_task_board(
         # 4. Active live workers
         worker_rows = await db_live_workers.list_dispatches(
             states=_ACTIVE_WORKER_STATES,
-            pool=pool,
+            pool=conn,
         )
         live_pool = _live_worker_pool(server)
         workers_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -864,7 +864,7 @@ async def build_task_workspace(
             wrows = await db_live_workers.list_dispatches(
                 task_id=tid,
                 states=_ACTIVE_WORKER_STATES,
-                pool=pool,
+                pool=conn,
             )
             for wr in wrows:
                 wdict = dict(wr)

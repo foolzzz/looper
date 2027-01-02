@@ -190,7 +190,7 @@ async def emit_work_item_sse(
         logger.warning("work_items: failed to publish SSE event for %s", item.get("item_id"), exc_info=True)
 
 
-async def wake_work_item_owner(
+async def wake_work_item_owner_detailed(
     item: Mapping[str, Any],
     *,
     reason: str,
@@ -198,11 +198,18 @@ async def wake_work_item_owner(
     live_workers: Any = None,
     bus: Any = None,
     pool=None,
-) -> bool:
-    """Wake the Live Worker or Manager session bound to ``item``."""
-    dispatch_id = item.get("worker_dispatch_id")
-    session_key = item.get("session_key")
+) -> tuple[bool, str]:
+    """Wake the Live Worker or Manager session bound to ``item``.
+
+    Returns ``(ok, outcome)`` where ``outcome`` is one of ``"live_worker"``,
+    ``"manager_session"``, ``"unbound"``, or ``"failed"``.
+    """
+    dispatch_id = str(item.get("worker_dispatch_id") or "").strip() or None
+    session_key = str(item.get("session_key") or "").strip() or None
     manager_id = str(item.get("manager_id") or "manager")
+
+    if not dispatch_id and not session_key:
+        return False, "unbound"
 
     if answers is not None:
         summary_lines = [f"[WorkItem Answered] {item['title']}"]
@@ -236,7 +243,7 @@ async def wake_work_item_owner(
                 kind="instruct",
                 delivery="steer",
             )
-            return True
+            return True, "live_worker"
         except Exception:
             logger.info(
                 "work_items: live worker %s unavailable for wakeup; falling back to manager session",
@@ -246,7 +253,7 @@ async def wake_work_item_owner(
 
     if session_key and bus is not None and hasattr(bus, "publish"):
         try:
-            clean_session_key = str(session_key).strip()
+            clean_session_key = session_key
             is_operator_thread = clean_session_key.startswith("op-")
             payload: dict[str, Any] = {
                 "kind": "work_item_wakeup",
@@ -281,7 +288,7 @@ async def wake_work_item_owner(
                 },
             )
             await bus.publish(envelope)
-            return True
+            return True, "manager_session"
         except Exception:
             logger.warning(
                 "work_items: failed to wake manager session %s for %s",
@@ -289,7 +296,29 @@ async def wake_work_item_owner(
                 item["item_id"],
                 exc_info=True,
             )
-    return False
+            return False, "failed"
+    return False, "failed"
+
+
+async def wake_work_item_owner(
+    item: Mapping[str, Any],
+    *,
+    reason: str,
+    answers: Sequence[Mapping[str, Any]] | None = None,
+    live_workers: Any = None,
+    bus: Any = None,
+    pool=None,
+) -> bool:
+    """Wake the Live Worker or Manager session bound to ``item``."""
+    ok, _ = await wake_work_item_owner_detailed(
+        item,
+        reason=reason,
+        answers=answers,
+        live_workers=live_workers,
+        bus=bus,
+        pool=pool,
+    )
+    return ok
 
 
 async def create_work_item(
@@ -494,16 +523,20 @@ async def set_work_item_status(
             pool=pool,
         )
 
+    effective_expected_version = expected_version if expected_version is not None else int(current["version"])
+
     item, event = await db_work_items.set_status(
         item_id,
         status,
-        expected_version=expected_version,
+        expected_version=effective_expected_version,
         asks=norm_asks,
         wake_source_kind=resolved_wake_kind,
         wake_source_id=resolved_wake_id,
         wake_at=resolved_wake_at,
         wake_reason=wake_reason,
         note=note,
+        reopen=reopen,
+        allowed_transitions=ALLOWED_TRANSITIONS,
         actor_kind=actor_kind,
         actor_id=actor_id,
         via=via,
@@ -544,11 +577,64 @@ async def answer_work_item(
             current_status=current["status"],
         )
     norm_answers = validator.validate_needs_you_answers(current.get("asks") or [], answers)
+    effective_expected_version = expected_version if expected_version is not None else int(current["version"])
+
+    gate_sync_result: dict[str, Any] = {}
+
+    def _validate_locked_answers(locked_asks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        try:
+            return validator.validate_needs_you_answers(locked_asks, answers)
+        except validator.NeedsYouValidationError as exc:
+            raise db_work_items.WorkItemConflict(
+                f"work item asks changed before answer could be applied: {exc}",
+                reason="asks_changed",
+                current_asks=locked_asks,
+            ) from None
+
+    async def _sync_user_gate_in_tx(
+        conn: Any,
+        locked_item: dict[str, Any],
+        resolved_answers: list[dict[str, Any]],
+    ) -> None:
+        if locked_item.get("source_kind") != "user_gate" or not locked_item.get("source_ref"):
+            return
+        step_id = str(locked_item["source_ref"]).strip()
+        if not step_id:
+            return
+        from ..db import user_gates as db_user_gates
+
+        reply_text = _format_gate_reply_text(resolved_answers)
+        outcome = await db_user_gates.add_user_message_by_step_id_in_conn(
+            conn,
+            step_id,
+            {"text": reply_text, "kind": "message", "via": via, "from_operator": True},
+        )
+        status_code = outcome["status"]
+        if status_code == "not_found":
+            raise db_work_items.WorkItemConflict(
+                f"linked user gate {step_id!r} not found",
+                reason="source_gate_not_found",
+                current_version=int(locked_item["version"]),
+                current_status=str(locked_item["status"]),
+                current_asks=list(locked_item.get("asks") or []),
+            )
+        if status_code in ("closed", "task_completed"):
+            gate_state = str(outcome.get("gate_state") or "closed")
+            raise db_work_items.WorkItemConflict(
+                f"linked user gate {step_id!r} is {gate_state} and cannot accept answers",
+                reason="source_gate_closed",
+                current_version=int(locked_item["version"]),
+                current_status=str(locked_item["status"]),
+                current_asks=list(locked_item.get("asks") or []),
+            )
+        gate_sync_result.update(outcome)
 
     item, event = await db_work_items.answer_item(
         item_id,
         norm_answers,
-        expected_version=expected_version,
+        expected_version=effective_expected_version,
+        validate_answers=_validate_locked_answers,
+        on_locked_conn=_sync_user_gate_in_tx,
         next_status=next_status,
         actor_kind=actor_kind,
         actor_id=actor_id,
@@ -556,8 +642,8 @@ async def answer_work_item(
         pool=pool,
     )
 
-    if item.get("source_kind") == "user_gate" and item.get("source_ref"):
-        await _forward_answer_to_user_gate(item, norm_answers, via=via, bus=bus, pool=pool)
+    if gate_sync_result.get("status") == "added":
+        await _notify_user_gate_after_commit(gate_sync_result, bus=bus)
     if next_status in db_work_items.TERMINAL_STATUSES:
         await _sync_terminal_to_source(item, resolution="answered", pool=pool)
 
@@ -774,55 +860,85 @@ async def upsert_from_ledger(
     )
 
 
-async def _forward_answer_to_user_gate(
-    item: Mapping[str, Any],
-    answers: Sequence[Mapping[str, Any]],
+async def reconcile_closed_user_gate_work_items(
     *,
-    via: str,
-    bus: Any = None,
+    broadcaster: Any = None,
+    limit: int = 100,
     pool=None,
-) -> None:
-    """Reverse bridge: forward WorkItem answers to the linked UserGate."""
-    step_id = str(item.get("source_ref") or "").strip()
-    if not step_id:
-        return
-    try:
-        from ..db import user_gates as db_user_gates
-        from . import gate_service
-
-        db = pool or db_work_items.get_pool()
-        row = await db.fetchrow(
-            "SELECT g.task_id, s.step_key FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id WHERE g.step_id = $1",
-            step_id,
-        )
-        if row is None:
-            return
-        parts = []
-        for ans in answers:
-            sel = ", ".join(ans.get("selected") or [])
-            ft = str(ans.get("free_text") or "").strip()
-            parts.append(" / ".join(p for p in (sel, ft) if p))
-        reply_text = "; ".join(p for p in parts if p) or "Answered via Work Item"
-        if bus is not None:
-            await gate_service.post_message(
-                str(row["task_id"]),
-                str(row["step_key"]),
-                {"text": reply_text},
-                has_planner=True,
-                bus=bus,
-                source=AgentAddress(agent_type="system", agent_id="work_items", channel="system"),
-                via=via,
-                from_operator=True,
+) -> list[dict[str, Any]]:
+    """Close any active user_gate Work Items whose underlying UserGate is already closed."""
+    stale = await db_work_items.list_active_items_with_closed_user_gates(limit=limit, pool=pool)
+    synced: list[dict[str, Any]] = []
+    for row in stale:
+        try:
+            updated = await sync_user_gate_closed(
+                str(row["step_id"]),
+                gate_state=str(row["gate_state"]),
+                broadcaster=broadcaster,
+                pool=pool,
             )
-        else:
-            await db_user_gates.add_user_message(
-                str(row["task_id"]),
-                str(row["step_key"]),
-                {"text": reply_text, "kind": "message", "via": via, "from_operator": True},
-                pool=db,
+            if updated is not None:
+                synced.append(updated)
+        except Exception:
+            logger.warning(
+                "work_items: failed to reconcile closed user_gate %s",
+                row.get("step_id"),
+                exc_info=True,
+            )
+    return synced
+
+
+def _format_gate_reply_text(answers: Sequence[Mapping[str, Any]]) -> str:
+    parts = []
+    for ans in answers:
+        sel = ", ".join(ans.get("selected") or [])
+        ft = str(ans.get("free_text") or "").strip()
+        parts.append(" / ".join(p for p in (sel, ft) if p))
+    return "; ".join(p for p in parts if p) or "Answered via Work Item"
+
+
+async def _notify_user_gate_after_commit(
+    gate_sync_result: Mapping[str, Any],
+    *,
+    bus: Any = None,
+) -> None:
+    """Best-effort post-commit notification to wake the task Planner and dismiss mobile push."""
+    from .message import planner_address
+
+    task_id = str(gate_sync_result.get("task_id") or "")
+    step_key = str(gate_sync_result.get("step_key") or "")
+    gate = gate_sync_result.get("gate") or {}
+    if bus is not None and hasattr(bus, "publish") and task_id and step_key:
+        try:
+            await bus.publish(
+                MessageEnvelope.create(
+                    source=AgentAddress(agent_type="system", agent_id="work_items", channel="system"),
+                    target=planner_address(task_id),
+                    message_type=MessageType.GATE_MESSAGE,
+                    payload={"task_id": task_id, "gate": step_key},
+                )
+            )
+        except Exception:
+            logger.warning(
+                "work_items: gate reply persisted for %s/%s but planner notification failed",
+                task_id,
+                step_key,
+                exc_info=True,
+            )
+    try:
+        from . import mobile_push
+
+        dismiss_id = str(gate.get("gate_id") or gate.get("step_id") or "")
+        if dismiss_id and task_id and step_key:
+            mobile_push.schedule_dismiss(
+                dismiss_id,
+                event_kind="gate_opened",
+                collapse_id=mobile_push.collapse_id_for_event(
+                    "gate_opened", dismiss_id, task_id=task_id, step_key=step_key
+                ),
             )
     except Exception:
-        logger.warning("work_items: failed to forward answer to user_gate %s", step_id, exc_info=True)
+        logger.debug("work_items: failed to schedule gate push dismiss", exc_info=True)
 
 
 async def _sync_terminal_to_source(

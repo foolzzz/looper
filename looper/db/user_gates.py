@@ -24,7 +24,7 @@ from typing import Any
 import asyncpg
 
 from .connection import get_pool
-from .tasks import ACTIVE_STATUSES, STATUS_GROUPS, TaskGroup
+from .tasks import ACTIVE_STATUSES, STATUS_GROUPS, TaskGroup, task_group
 
 WAITING = ("open", "discussing")
 CLOSED = ("passed", "cancelled", "skipped")
@@ -189,6 +189,16 @@ async def write(conn: asyncpg.Connection, task_id: str, gates: Sequence[Mapping[
     for gate in gates:
         if gate["state"] in CLOSED:
             await _keep_late(conn, task_id, gate["step_id"])
+            from . import work_items as db_work_items
+
+            target_status = "done" if gate["state"] == "passed" else "cancelled"
+            await db_work_items.sync_source_closed_in_conn(
+                conn,
+                source_kind="user_gate",
+                source_ref=gate["step_id"],
+                target_status=target_status,
+                note=f"user_gate closed with state={gate['state']}",
+            )
 
 
 def late_text(label: str, message: Mapping[str, Any]) -> str:
@@ -268,6 +278,51 @@ async def gate_state(step_id: str, *, pool: asyncpg.Pool | None = None) -> str |
     return await pool.fetchval("SELECT state FROM task_user_gates WHERE step_id = $1", step_id)
 
 
+async def is_waiting_for_planner(
+    step_id: str,
+    *,
+    after_message_id: int | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Whether the gate has an undelivered user message waiting for the Planner.
+
+    When ``after_message_id`` is provided, only checks for undelivered user replies
+    created after that message ID (e.g. a reply arriving after a reminder was queued).
+    """
+    pool = pool or get_pool()
+    if after_message_id is not None:
+        val = await pool.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM task_user_gates g
+                JOIN task_user_gate_messages m ON m.step_id = g.step_id
+                WHERE g.step_id = $1
+                  AND m.role = 'user'
+                  AND m.id > $2
+                  AND m.id > GREATEST(g.delivered_through, g.failed_through)
+            )
+            """,
+            step_id,
+            int(after_message_id),
+        )
+    else:
+        val = await pool.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM task_user_gates g
+                JOIN task_user_gate_messages m ON m.step_id = g.step_id
+                WHERE g.step_id = $1
+                  AND m.role = 'user'
+                  AND m.id > GREATEST(g.delivered_through, g.failed_through)
+            )
+            """,
+            step_id,
+        )
+    return bool(val)
+
+
 async def pending(task_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> list[dict[str, Any]]:
     """The user's messages in the task's waiting gates that no turn of the Planner has had, oldest first."""
     pool = pool or get_pool()
@@ -293,6 +348,65 @@ async def thread(step_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None
     pool = pool or get_pool()
     rows = await pool.fetch("SELECT * FROM task_user_gate_messages WHERE step_id = $1 ORDER BY id", step_id)
     return [dict(row) for row in rows]
+
+
+async def add_user_message_by_step_id_in_conn(
+    conn: asyncpg.Connection,
+    step_id: str,
+    message: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Lock the gate by ``step_id`` inside an existing transaction and append a user reply if still waiting.
+
+    Returns a dict with ``status`` in ``{"added", "not_found", "task_completed", "closed"}``.
+    """
+    row = await conn.fetchrow(
+        """
+        SELECT g.step_id, g.task_id, g.state, s.step_key, t.status AS task_status
+        FROM task_user_gates g
+        JOIN task_steps s ON s.id = g.step_id
+        JOIN tasks t ON t.id = g.task_id
+        WHERE g.step_id = $1
+        FOR UPDATE OF g
+        """,
+        step_id,
+    )
+    if row is None:
+        return {"status": "not_found"}
+    task_id = str(row["task_id"])
+    step_key = str(row["step_key"])
+    cur_state = str(row["state"])
+    if task_group(row.get("task_status")) is TaskGroup.COMPLETED:
+        return {
+            "status": "task_completed",
+            "task_id": task_id,
+            "step_key": step_key,
+            "gate_state": cur_state,
+        }
+    if cur_state not in WAITING:
+        return {
+            "status": "closed",
+            "task_id": task_id,
+            "step_key": step_key,
+            "gate_state": cur_state,
+        }
+    await conn.execute(
+        "UPDATE task_user_gates SET state = CASE WHEN state = 'open' THEN 'discussing' ELSE state END, "
+        "first_reply_at = COALESCE(first_reply_at, now()), updated_at = now() "
+        "WHERE step_id = $1",
+        step_id,
+    )
+    added = await conn.fetchrow(
+        _ADD_MESSAGE,
+        *_message_args(task_id, {**message, "step_id": step_id, "role": "user"}),
+    )
+    gate = await get(task_id, step_key, pool=conn)
+    return {
+        "status": "added",
+        "task_id": task_id,
+        "step_key": step_key,
+        "gate": gate,
+        "message": dict(added),
+    }
 
 
 async def add_user_message(
@@ -368,14 +482,66 @@ async def last_user_message_at(step_id: str, *, pool: asyncpg.Pool | None = None
         "SELECT max(created_at) FROM task_user_gate_messages WHERE step_id = $1 AND role = 'user'", step_id)
 
 
-async def record_reminder(step_id: str, task_id: str, text: str, *, pool: asyncpg.Pool | None = None) -> None:
-    """Note a reminder of the gate on ``step_id``: a message of code's in its discussion, and its count."""
+async def record_reminder(
+    step_id: str,
+    task_id: str,
+    text: str,
+    *,
+    expected_reminders: int | None = None,
+    pool: asyncpg.Pool | None = None,
+) -> bool:
+    """Atomically verify reminder eligibility under row lock, then note the reminder and bump its count.
+
+    Returns ``True`` when the reminder was recorded, or ``False`` when the gate closed, a user reply
+    arrived, the reminder count changed, or the backoff interval is no longer due.
+    """
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute(_ADD_MESSAGE.replace("RETURNING *", ""), *_message_args(
-            task_id, {"step_id": step_id, "role": "looper", "kind": "reminder", "text": text}))
-        await conn.execute("UPDATE task_user_gates SET reminders = reminders + 1, last_reminded_at = now(), "
-                           "updated_at = now() WHERE step_id = $1", step_id)
+        eligible = await conn.fetchrow(
+            """
+            SELECT g.step_id, g.reminders
+            FROM task_user_gates g
+            JOIN tasks t ON t.id = g.task_id
+            LEFT JOIN projects p ON p.id = t.project_id
+            WHERE g.step_id = $1
+              AND g.task_id = $2
+              AND g.state = ANY($3::text[])
+              AND t.status = ANY($4::text[])
+              AND t.completed_at IS NULL
+              AND COALESCE(p.gate_reminder_hours, 24) > 0
+              AND g.reminders < $5
+              AND ($6::int IS NULL OR g.reminders = $6::int)
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_user_gate_messages m
+                  WHERE m.step_id = g.step_id
+                    AND m.role = 'user'
+                    AND m.id > GREATEST(g.delivered_through, g.failed_through)
+              )
+              AND g.opened_at + make_interval(
+                      hours => COALESCE(p.gate_reminder_hours, 24)
+                      * CASE g.reminders WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE 4 END
+                  ) <= now()
+            FOR UPDATE OF g
+            """,
+            step_id,
+            task_id,
+            list(WAITING),
+            list(ACTIVE_STATUSES),
+            MAX_REMINDERS,
+            expected_reminders,
+        )
+        if eligible is None:
+            return False
+        await conn.execute(
+            _ADD_MESSAGE.replace("RETURNING *", ""),
+            *_message_args(task_id, {"step_id": step_id, "role": "looper", "kind": "reminder", "text": text}),
+        )
+        await conn.execute(
+            "UPDATE task_user_gates SET reminders = reminders + 1, last_reminded_at = now(), "
+            "updated_at = now() WHERE step_id = $1",
+            step_id,
+        )
+        return True
 
 
 async def record_failure(

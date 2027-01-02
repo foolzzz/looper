@@ -70,40 +70,115 @@ class WorkItemWakeSweeper:
         force: bool = False,
         pool=None,
     ) -> list[dict[str, Any]]:
-        """Run one bounded sweep pass. Returns the list of woken Work Items."""
+        """Run one bounded sweep pass. Returns the list of wake-settled Work Items."""
         if not force and not await work_items_service.enabled(pool=pool):
             return []
 
-        woken = await db_work_items.claim_due_waiting_items(
+        newly_claimed = await db_work_items.claim_due_waiting_items(
             limit=self._batch_limit,
             now=now,
             pool=pool,
         )
-        for item in woken:
+        newly_ids = {str(item["item_id"]) for item in newly_claimed}
+        pending_retries = await db_work_items.list_pending_wake_deliveries(
+            limit=self._batch_limit,
+            now=now,
+            exclude_item_ids=list(newly_ids),
+            pool=pool,
+        )
+        candidates = [*newly_claimed, *pending_retries]
+
+        settled: list[dict[str, Any]] = []
+        delivered_count = 0
+        unbound_count = 0
+        failed_count = 0
+
+        for item in candidates:
+            item_id = str(item["item_id"])
+            if item_id in newly_ids:
+                try:
+                    await work_items_service.emit_work_item_sse(self._broadcaster, item, pool=pool)
+                except Exception:
+                    logger.warning(
+                        "work_items_sweeper: SSE publish failed for %s",
+                        item_id,
+                        exc_info=True,
+                    )
             try:
-                await work_items_service.emit_work_item_sse(self._broadcaster, item, pool=pool)
-            except Exception:
-                logger.warning(
-                    "work_items_sweeper: SSE publish failed for %s",
-                    item.get("item_id"),
-                    exc_info=True,
-                )
-            try:
-                await work_items_service.wake_work_item_owner(
+                ok, wake_outcome = await work_items_service.wake_work_item_owner_detailed(
                     item,
                     reason=item.get("wake_reason") or "waiting_wake_due",
                     live_workers=self._live_workers,
                     bus=self._bus,
+                    pool=pool,
                 )
-            except Exception:
+            except Exception as exc:
+                ok = False
+                wake_outcome = "failed"
                 logger.warning(
                     "work_items_sweeper: owner wakeup failed for %s",
-                    item.get("item_id"),
+                    item_id,
                     exc_info=True,
                 )
-        if woken:
-            logger.info("work_items_sweeper: woke %d waiting work item(s)", len(woken))
-        return woken
+                try:
+                    await db_work_items.record_wake_delivery_failure(
+                        item_id,
+                        error=str(exc),
+                        pool=pool,
+                    )
+                except Exception:
+                    logger.debug("work_items_sweeper: failed to record wake failure for %s", item_id, exc_info=True)
+                failed_count += 1
+                continue
+
+            if ok:
+                acked = await db_work_items.acknowledge_wake_delivery(
+                    item_id,
+                    fired_at=now,
+                    delivery_status=wake_outcome,
+                    pool=pool,
+                )
+                settled.append(acked or item)
+                delivered_count += 1
+            elif wake_outcome == "unbound":
+                acked = await db_work_items.acknowledge_wake_delivery(
+                    item_id,
+                    fired_at=now,
+                    delivery_status="unbound",
+                    pool=pool,
+                )
+                settled.append(acked or item)
+                unbound_count += 1
+            else:
+                failed_count += 1
+                try:
+                    await db_work_items.record_wake_delivery_failure(
+                        item_id,
+                        error="owner_wakeup_unavailable",
+                        pool=pool,
+                    )
+                except Exception:
+                    logger.debug("work_items_sweeper: failed to record wake failure for %s", item_id, exc_info=True)
+
+        try:
+            await work_items_service.reconcile_closed_user_gate_work_items(
+                broadcaster=self._broadcaster,
+                pool=pool,
+            )
+        except Exception:
+            logger.debug("work_items_sweeper: user_gate close reconciliation failed", exc_info=True)
+
+        if candidates:
+            logger.info(
+                "work_items_sweeper: processed=%d newly_claimed=%d retried=%d delivered=%d unbound=%d failed=%d",
+                len(candidates),
+                len(newly_claimed),
+                len(pending_retries),
+                delivered_count,
+                unbound_count,
+                failed_count,
+            )
+        return settled
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
