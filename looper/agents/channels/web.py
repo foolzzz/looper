@@ -823,12 +823,10 @@ class WebChannelAdapter(ChannelAdapter):
                 self._remove_sse_queue(correlation_id)
 
     def close_sse_stream(self, correlation_id: str, *, force: bool = False) -> None:
-        if self._active_sse_consumers.get(correlation_id, 0) > 0:
-            return
-        stream = self._reply_streams.get(correlation_id)
-        if not force and stream is not None and not stream.terminal:
+        if not force and self._active_sse_consumers.get(correlation_id, 0) > 0:
             return
         self._cancel_delta(correlation_id)
+        self._reply_streams.pop(correlation_id, None)
         self._remove_sse_queue(correlation_id)
 
     # --- Outbound: Bus → SSE ---

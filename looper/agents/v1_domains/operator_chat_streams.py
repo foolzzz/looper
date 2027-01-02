@@ -847,5 +847,5 @@ async def stream(server, operation, arguments, principal, headers, writer):
         if source is not events:
             await source.aclose()
         await events.aclose()
-        if correlation_id is not None and (saw_terminal or not producer_owned or not disconnected):
+        if correlation_id is not None and not producer_owned:
             adapter.close_sse_stream(correlation_id)
