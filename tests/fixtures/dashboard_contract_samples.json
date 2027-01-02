@@ -1,0 +1,550 @@
+{
+  "task_board": {
+    "server_time": "2027-01-01T12:00:00+00:00",
+    "columns": {
+      "planned": 1,
+      "in_progress": 0,
+      "needs_you": 2,
+      "waiting": 0,
+      "done": 1
+    },
+    "items": [
+      {
+        "card_id": "task:task-needs-wi",
+        "task_id": "task-needs-wi",
+        "work_item_id": "wi-needs-1",
+        "title": "Approve staging rollout",
+        "summary": "Linked to task-needs-wi",
+        "board_column": "needs_you",
+        "task_status": "running",
+        "work_item_status": "needs_you",
+        "priority": "high",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": {
+          "pr_number": 2726,
+          "number": 2726,
+          "url": "https://github.com/example/repo/pull/2726",
+          "ci_status": "passing",
+          "ci_state": "passing",
+          "title": null,
+          "label": "PR #2726"
+        },
+        "diff_changed_files": 4,
+        "diff_commented_files": 1,
+        "open_comment_count": 2,
+        "needs_you": {
+          "item_id": "wi-needs-1",
+          "step_id": null,
+          "source": "work_item",
+          "version": 2,
+          "title": "Approve staging rollout",
+          "question": "Proceed with staging deploy?",
+          "prompt": "Proceed with staging deploy?",
+          "ask_id": "ask-rollout",
+          "asks": [
+            {
+              "id": "ask-rollout",
+              "options": [
+                {
+                  "key": "yes",
+                  "label": "Approve"
+                },
+                {
+                  "key": "no",
+                  "label": "Hold"
+                }
+              ],
+              "question": "Proceed with staging deploy?",
+              "recommended_index": 0
+            }
+          ],
+          "options": [
+            {
+              "key": "yes",
+              "label": "Approve",
+              "description": null,
+              "recommended": true
+            },
+            {
+              "key": "no",
+              "label": "Hold",
+              "description": null,
+              "recommended": false
+            }
+          ],
+          "recommended_index": 0,
+          "recommended_key": "yes",
+          "multi_select": false,
+          "allow_free_text": true,
+          "since": "2027-01-01T12:00:00+00:00"
+        },
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "task:task-needs-gate",
+        "task_id": "task-needs-gate",
+        "work_item_id": null,
+        "title": "Confirm production cutover",
+        "summary": "",
+        "board_column": "needs_you",
+        "task_status": "waiting_user",
+        "work_item_status": null,
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": {
+          "item_id": null,
+          "step_id": "gate-step-1",
+          "source": "user_gate",
+          "version": null,
+          "title": "Approve production cutover tradeoff",
+          "question": "Approve production cutover tradeoff",
+          "prompt": "Approve production cutover tradeoff",
+          "ask_id": null,
+          "asks": [],
+          "options": [],
+          "recommended_index": null,
+          "recommended_key": null,
+          "multi_select": false,
+          "allow_free_text": false,
+          "since": "2027-01-01T12:00:00+00:00"
+        },
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "work_item:wi-standalone-1",
+        "task_id": null,
+        "work_item_id": "wi-standalone-1",
+        "title": "Plan Q2 roadmap",
+        "summary": "Standalone backlog item without task",
+        "board_column": "planned",
+        "task_status": null,
+        "work_item_status": "planned",
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": null,
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "task:task-done-1",
+        "task_id": "task-done-1",
+        "work_item_id": null,
+        "title": "Completed migration task",
+        "summary": "",
+        "board_column": "done",
+        "task_status": "completed",
+        "work_item_status": null,
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": null,
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      }
+    ]
+  },
+  "task_board_without_top_level_options": {
+    "server_time": "2027-01-01T12:00:00+00:00",
+    "columns": {
+      "planned": 1,
+      "in_progress": 0,
+      "needs_you": 2,
+      "waiting": 0,
+      "done": 1
+    },
+    "items": [
+      {
+        "card_id": "task:task-needs-wi",
+        "task_id": "task-needs-wi",
+        "work_item_id": "wi-needs-1",
+        "title": "Approve staging rollout",
+        "summary": "Linked to task-needs-wi",
+        "board_column": "needs_you",
+        "task_status": "running",
+        "work_item_status": "needs_you",
+        "priority": "high",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": {
+          "pr_number": 2726,
+          "number": 2726,
+          "url": "https://github.com/example/repo/pull/2726",
+          "ci_status": "passing",
+          "ci_state": "passing",
+          "title": null,
+          "label": "PR #2726"
+        },
+        "diff_changed_files": 4,
+        "diff_commented_files": 1,
+        "open_comment_count": 2,
+        "needs_you": {
+          "item_id": "wi-needs-1",
+          "step_id": null,
+          "source": "work_item",
+          "version": 2,
+          "title": "Approve staging rollout",
+          "question": "Proceed with staging deploy?",
+          "prompt": "Proceed with staging deploy?",
+          "ask_id": "ask-rollout",
+          "asks": [
+            {
+              "id": "ask-rollout",
+              "options": [
+                {
+                  "key": "yes",
+                  "label": "Approve"
+                },
+                {
+                  "key": "no",
+                  "label": "Hold"
+                }
+              ],
+              "question": "Proceed with staging deploy?",
+              "recommended_index": 0
+            }
+          ],
+          "recommended_index": 0,
+          "recommended_key": "yes",
+          "multi_select": false,
+          "allow_free_text": true,
+          "since": "2027-01-01T12:00:00+00:00"
+        },
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "task:task-needs-gate",
+        "task_id": "task-needs-gate",
+        "work_item_id": null,
+        "title": "Confirm production cutover",
+        "summary": "",
+        "board_column": "needs_you",
+        "task_status": "waiting_user",
+        "work_item_status": null,
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": {
+          "item_id": null,
+          "step_id": "gate-step-1",
+          "source": "user_gate",
+          "version": null,
+          "title": "Approve production cutover tradeoff",
+          "question": "Approve production cutover tradeoff",
+          "prompt": "Approve production cutover tradeoff",
+          "ask_id": null,
+          "asks": [],
+          "recommended_index": null,
+          "recommended_key": null,
+          "multi_select": false,
+          "allow_free_text": false,
+          "since": "2027-01-01T12:00:00+00:00"
+        },
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "work_item:wi-standalone-1",
+        "task_id": null,
+        "work_item_id": "wi-standalone-1",
+        "title": "Plan Q2 roadmap",
+        "summary": "Standalone backlog item without task",
+        "board_column": "planned",
+        "task_status": null,
+        "work_item_status": "planned",
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": null,
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      },
+      {
+        "card_id": "task:task-done-1",
+        "task_id": "task-done-1",
+        "work_item_id": null,
+        "title": "Completed migration task",
+        "summary": "",
+        "board_column": "done",
+        "task_status": "completed",
+        "work_item_status": null,
+        "priority": "normal",
+        "project_id": "proj-contract",
+        "project_tag": "Core",
+        "bot_id": "manager",
+        "bot_tag": "Manager",
+        "active_workers": [],
+        "active_worker_count": 0,
+        "pr_status": null,
+        "diff_changed_files": null,
+        "diff_commented_files": 0,
+        "open_comment_count": 0,
+        "needs_you": null,
+        "elapsed_seconds": 120,
+        "cost_usd": 0.0,
+        "updated_at": "2027-01-01T12:00:00+00:00"
+      }
+    ]
+  },
+  "task_workspace_remote_host": {
+    "server_time": "2027-01-01T12:00:00+00:00",
+    "task_id": "task-needs-wi",
+    "work_item_id": "wi-needs-1",
+    "title": "Approve staging rollout",
+    "summary": "Linked to task-needs-wi",
+    "board_column": "needs_you",
+    "task_status": "running",
+    "work_item_status": "needs_you",
+    "priority": "high",
+    "project_id": "proj-contract",
+    "project_tag": "Core",
+    "bot_id": "manager",
+    "bot_tag": "Manager",
+    "branch": "codex/dashboard-contract",
+    "worktree_key": "wt-contract-1",
+    "work_dir": "/workspace/core",
+    "execution_host": {
+      "host_id": "host-devbox-01",
+      "name": "devbox-prod",
+      "host_kind": "ssh_devbox",
+      "ssh_host": "devbox.example.com",
+      "remote_workdir": "/workspace/core",
+      "enabled": true,
+      "last_doctor_status": "pass"
+    },
+    "pr_status": {
+      "pr_number": 2726,
+      "number": 2726,
+      "url": "https://github.com/example/repo/pull/2726",
+      "ci_status": "passing",
+      "ci_state": "passing",
+      "title": null,
+      "label": "PR #2726"
+    },
+    "diff_changed_files": 4,
+    "diff_commented_files": 1,
+    "open_comment_count": 2,
+    "elapsed_seconds": 120,
+    "cost_usd": 0.0,
+    "needs_you": {
+      "item_id": "wi-needs-1",
+      "step_id": null,
+      "source": "work_item",
+      "version": 2,
+      "title": "Approve staging rollout",
+      "question": "Proceed with staging deploy?",
+      "prompt": "Proceed with staging deploy?",
+      "ask_id": "ask-rollout",
+      "asks": [
+        {
+          "id": "ask-rollout",
+          "options": [
+            {
+              "key": "yes",
+              "label": "Approve"
+            },
+            {
+              "key": "no",
+              "label": "Hold"
+            }
+          ],
+          "question": "Proceed with staging deploy?",
+          "recommended_index": 0
+        }
+      ],
+      "options": [
+        {
+          "key": "yes",
+          "label": "Approve",
+          "description": null,
+          "recommended": true
+        },
+        {
+          "key": "no",
+          "label": "Hold",
+          "description": null,
+          "recommended": false
+        }
+      ],
+      "recommended_index": 0,
+      "recommended_key": "yes",
+      "multi_select": false,
+      "allow_free_text": true,
+      "since": "2027-01-01T12:00:00+00:00"
+    },
+    "work_item": {
+      "item_id": "wi-needs-1",
+      "title": "Approve staging rollout",
+      "summary": "Linked to task-needs-wi",
+      "status": "needs_you",
+      "priority": "high",
+      "asks": [
+        {
+          "id": "ask-rollout",
+          "options": [
+            {
+              "key": "yes",
+              "label": "Approve"
+            },
+            {
+              "key": "no",
+              "label": "Hold"
+            }
+          ],
+          "question": "Proceed with staging deploy?",
+          "recommended_index": 0
+        }
+      ],
+      "answers": [],
+      "updated_at": "2027-01-01T12:00:00+00:00"
+    },
+    "active_workers": []
+  },
+  "task_workspace_user_gate": {
+    "server_time": "2027-01-01T12:00:00+00:00",
+    "task_id": "task-needs-gate",
+    "work_item_id": null,
+    "title": "Confirm production cutover",
+    "summary": "",
+    "board_column": "needs_you",
+    "task_status": "waiting_user",
+    "work_item_status": null,
+    "priority": "normal",
+    "project_id": "proj-contract",
+    "project_tag": "Core",
+    "bot_id": "manager",
+    "bot_tag": "Manager",
+    "branch": null,
+    "worktree_key": "wt-contract-gate",
+    "work_dir": "/workspace/core",
+    "execution_host": null,
+    "pr_status": null,
+    "diff_changed_files": null,
+    "diff_commented_files": 0,
+    "open_comment_count": 0,
+    "elapsed_seconds": 120,
+    "cost_usd": 0.0,
+    "needs_you": {
+      "item_id": null,
+      "step_id": "gate-step-1",
+      "source": "user_gate",
+      "version": null,
+      "title": "Approve production cutover tradeoff",
+      "question": "Approve production cutover tradeoff",
+      "prompt": "Approve production cutover tradeoff",
+      "ask_id": null,
+      "asks": [],
+      "options": [],
+      "recommended_index": null,
+      "recommended_key": null,
+      "multi_select": false,
+      "allow_free_text": false,
+      "since": "2027-01-01T12:00:00+00:00"
+    },
+    "work_item": null,
+    "active_workers": []
+  },
+  "task_workspace_user_gate_without_top_level_options": {
+    "server_time": "2027-01-01T12:00:00+00:00",
+    "task_id": "task-needs-gate",
+    "work_item_id": null,
+    "title": "Confirm production cutover",
+    "summary": "",
+    "board_column": "needs_you",
+    "task_status": "waiting_user",
+    "work_item_status": null,
+    "priority": "normal",
+    "project_id": "proj-contract",
+    "project_tag": "Core",
+    "bot_id": "manager",
+    "bot_tag": "Manager",
+    "branch": null,
+    "worktree_key": "wt-contract-gate",
+    "work_dir": "/workspace/core",
+    "execution_host": null,
+    "pr_status": null,
+    "diff_changed_files": null,
+    "diff_commented_files": 0,
+    "open_comment_count": 0,
+    "elapsed_seconds": 120,
+    "cost_usd": 0.0,
+    "needs_you": {
+      "item_id": null,
+      "step_id": "gate-step-1",
+      "source": "user_gate",
+      "version": null,
+      "title": "Approve production cutover tradeoff",
+      "question": "Approve production cutover tradeoff",
+      "prompt": "Approve production cutover tradeoff",
+      "ask_id": null,
+      "asks": [],
+      "recommended_index": null,
+      "recommended_key": null,
+      "multi_select": false,
+      "allow_free_text": false,
+      "since": "2027-01-01T12:00:00+00:00"
+    },
+    "work_item": null,
+    "active_workers": []
+  }
+}

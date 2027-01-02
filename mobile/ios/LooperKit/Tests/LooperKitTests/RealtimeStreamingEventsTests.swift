@@ -584,4 +584,131 @@ struct RealtimeStreamingEventsTests {
         )
         #expect(store.taskBoardSupported == true)
     }
+
+    @MainActor
+    @Test("SSEStreamClient parses raw /api/mobile/events outer activity envelopes across connect, disconnect replay, and resync_required")
+    func sseStreamClientConnectDisconnectReplayActivityEnvelopesIntoStore() async throws {
+        let connection1Wire = """
+        id: ep9:2
+        event: activity
+        data: {"task_id":"t-e2e","type":"live_worker.delta","dispatch_id":"d-e2e","seat_key":"ios@w1","kind":"thinking","text":"Inspecting wire format","meta":{},"ts":"2027-01-01T10:00:00Z"}
+
+        id: ep9:3
+        event: activity
+        data: {"task_id":"t-e2e","type":"live_worker.delta","dispatch_id":"d-e2e","seat_key":"ios@w1","kind":"assistant","text":"Ready to patch","meta":{},"ts":"2027-01-01T10:00:01Z"}
+
+
+        """
+
+        let connection2ReplayWire = """
+        id: ep9:4
+        event: activity
+        data: {"task_id":"t-e2e","type":"live_worker.state","dispatch_id":"d-e2e","seat_key":"ios@w1","state":"idle","review_enabled":true,"review_verdict":"approved","ts":"2027-01-01T10:00:02Z"}
+
+        id: ep9:5
+        event: activity
+        data: {"task_id":"t-e2e","type":"room.message","message_id":501,"sender":"ios@w1","kind":"status","body":"Replay delivered","ts":"2027-01-01T10:00:03Z"}
+
+        id: ep9:6
+        event: activity
+        data: {"task_id":"t-e2e","type":"task.changed"}
+
+
+        """
+
+        let connection3ResyncWire = """
+        event: resync_required
+        data: {"reason":"stale_or_restarted","current_id":"ep10:1"}
+
+
+        """
+
+        let transport = MockSSETransport(scriptedStreams: [
+            [Data(connection1Wire.utf8)],
+            [Data(connection2ReplayWire.utf8)],
+            [Data(connection3ResyncWire.utf8)],
+        ])
+        let sseClient = SSEStreamClient(
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelaySeconds: 0.01, maxDelaySeconds: 0.02, multiplier: 1.0, maxAttempts: 3),
+            sleep: { _ in }
+        )
+
+        let (profile, tokenStore) = try makeProfileAndStore()
+        let profileStore = InMemoryServerProfileStore(profiles: [profile], activeId: profile.id)
+        let stub = StubLooperClient(
+            deviceId: profile.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "2.20.1", eventSeq: "ep9:1")
+        )
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            activityDebounceNanoseconds: 5_000_000,
+            clientFactory: { _, _ in stub }
+        )
+        store.cacheLiveWorkersResponse(
+            LiveWorkersListResponse(
+                taskId: "t-e2e",
+                reviewEnabled: false,
+                workers: [
+                    LiveWorkerSummary(dispatchId: "d-e2e", taskId: "t-e2e", seatKey: "ios@w1", state: "working"),
+                ]
+            )
+        )
+        let baselineBootstrap = stub.bootstrapCallCount
+
+        var sawResyncReason: String?
+        let stream = sseClient.stream(initialLastEventId: "ep9:1", reconnectOnEOF: true) { lastEventId in
+            var req = URLRequest(url: URL(string: "https://looper.example.com/api/mobile/events")!)
+            if let lastEventId {
+                req.setValue(lastEventId, forHTTPHeaderField: "Last-Event-ID")
+            }
+            return req
+        }
+
+        for try await output in stream {
+            switch output {
+            case .event(let frame):
+                #expect(frame.event == "activity")
+                store.handleRealtimeServerEvent(frame)
+                if frame.id == "ep9:5" {
+                    // Zero spurious bootstrap refetches for live_worker.* and room.message frames
+                    #expect(stub.bootstrapCallCount == baselineBootstrap)
+                }
+            case .resyncRequired(let reason):
+                sawResyncReason = reason
+                break
+            case .reconnecting:
+                continue
+            }
+            if sawResyncReason != nil {
+                break
+            }
+        }
+
+        // Verify exact Last-Event-ID progression across initial connect + two reconnects
+        #expect(transport.requests.count == 3)
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Last-Event-ID") == "ep9:1")
+        #expect(transport.requests[1].value(forHTTPHeaderField: "Last-Event-ID") == "ep9:3")
+        #expect(transport.requests[2].value(forHTTPHeaderField: "Last-Event-ID") == "ep9:6")
+        #expect(sawResyncReason == "stale_or_restarted")
+
+        // Verify in-place state updates from outer `event: activity` envelopes
+        #expect(store.liveWorkerBuffers["d-e2e"]?.thinkingText == "Inspecting wire format")
+        #expect(store.liveWorkerBuffers["d-e2e"]?.assistantText == "Ready to patch")
+        #expect(store.liveWorkersByTaskId["t-e2e"]?.workers.first?.state == "idle")
+        #expect(store.liveWorkersByTaskId["t-e2e"]?.workers.first?.reviewVerdict == "approved")
+        #expect(store.liveRoomMessagesByTaskId["t-e2e"]?.count == 1)
+        #expect(store.liveRoomMessagesByTaskId["t-e2e"]?.first?.body == "Replay delivered")
+        #expect(store.taskChangedRevision == 1)
+
+        // task.changed triggers exactly one debounced bootstrap refresh
+        for _ in 0 ..< 100 {
+            if stub.bootstrapCallCount >= baselineBootstrap + 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(stub.bootstrapCallCount == baselineBootstrap + 1)
+    }
 }

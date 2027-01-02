@@ -511,4 +511,108 @@ struct LiveWorkersAndReviewTests {
             }
         }
     }
+
+    // MARK: - 5. End-to-End Steer Request Construction via LooperStore -> LooperAPIClient
+
+    @Test("LooperStore.sendMidTurnSteer constructs valid /api/v1/live_workers/send wire payloads through LooperAPIClient")
+    @MainActor
+    func storeSendMidTurnSteerBuildsValidWirePayloadViaAPIClient() async throws {
+        let validServerKinds: Set<String> = ["instruct", "status", "question", "review", "note"]
+        let validServerDeliveries: Set<String> = ["steer", "queue"]
+        let allowedKeys: Set<String> = ["task_id", "to", "body", "kind", "delivery", "interrupt"]
+
+        let (profile, tokenStore) = try makeProfileAndStore(scope: .full)
+        let mock = MockURLSession(handlers: [
+            { request in
+                #expect(request.httpMethod == "POST")
+                #expect(request.url?.path == "/api/v1/live_workers/send")
+                let rawBody = try #require(request.httpBody)
+                let body = try #require(try JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
+                #expect(Set(body.keys).isSubset(of: allowedKeys))
+                let kind = try #require(body["kind"] as? String)
+                let delivery = try #require(body["delivery"] as? String)
+                #expect(validServerKinds.contains(kind))
+                #expect(kind == LiveWorkerMessageKind.instruct.rawValue)
+                #expect(validServerDeliveries.contains(delivery))
+                #expect(delivery == "steer")
+                #expect(body["interrupt"] as? Bool == false)
+                #expect(body["task_id"] as? String == "task-42")
+                #expect(body["to"] as? String == "disp-w1")
+                #expect(body["body"] as? String == "Add edge-case test")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"""
+                    {
+                      "status": "ok",
+                      "result": {
+                        "task_id": "task-42",
+                        "to": "disp-w1",
+                        "matched_dispatches": ["disp-w1"],
+                        "delivery_mode": "steered",
+                        "interrupt_status": "steered",
+                        "message_id": 301
+                      }
+                    }
+                    """#
+                )
+            },
+            { request in
+                #expect(request.httpMethod == "POST")
+                #expect(request.url?.path == "/api/v1/live_workers/send")
+                let rawBody = try #require(request.httpBody)
+                let body = try #require(try JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
+                #expect(Set(body.keys).isSubset(of: allowedKeys))
+                #expect(body["kind"] as? String == LiveWorkerMessageKind.instruct.rawValue)
+                #expect(body["delivery"] as? String == "queue")
+                #expect(body["interrupt"] as? Bool == false)
+                #expect(body["to"] as? String == "disp-w1")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"""
+                    {
+                      "status": "ok",
+                      "result": {
+                        "task_id": "task-42",
+                        "to": "disp-w1",
+                        "matched_dispatches": ["disp-w1"],
+                        "delivery_mode": "queued_after_turn",
+                        "fallback_reason": "worker_idle",
+                        "interrupt_status": "queued",
+                        "message_id": 302
+                      }
+                    }
+                    """#
+                )
+            },
+        ])
+
+        let profileStore = InMemoryServerProfileStore(profiles: [profile], activeId: profile.id)
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            clientFactory: { p, ts in
+                LooperAPIClient(profile: p, tokenStore: ts, session: mock)
+            }
+        )
+
+        let steered = try await store.sendMidTurnSteer(
+            taskId: "task-42",
+            dispatchId: "disp-w1",
+            message: "Add edge-case test",
+            deliveryMode: .steer
+        )
+        #expect(steered.deliveryMode == .steer)
+        #expect(steered.dispatchId == "disp-w1")
+        #expect(steered.messageId == 301)
+
+        let queued = try await store.sendMidTurnSteer(
+            taskId: "task-42",
+            dispatchId: "disp-w1",
+            message: "Follow up after current turn",
+            deliveryMode: .queued
+        )
+        #expect(queued.deliveryMode == .queued)
+        #expect(queued.fallbackReason == "worker_idle")
+        #expect(queued.messageId == 302)
+    }
 }

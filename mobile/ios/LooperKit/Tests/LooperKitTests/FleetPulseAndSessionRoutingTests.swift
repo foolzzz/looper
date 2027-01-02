@@ -562,38 +562,52 @@ struct FleetPulseAndSessionRoutingTests {
         let pulseCallsAfterInitial = stub.fleetPulseCallCount
         #expect(pulseCallsAfterInitial == 1)
 
-        // 1. live_worker.delta patches currentActivity & kind in place with ZERO HTTP calls.
-        store.handleRealtimeServerEvent(
-            SSEEvent(
-                id: "ep1:10",
-                event: "live_worker.delta",
-                data: #"{"type":"live_worker.delta","task_id":"t-10","dispatch_id":"d-10","seat_key":"ios@w1","kind":"tool_start","text":"xcodebuild","meta":{"tool_use_id":"tu-1","name":"Bash","label":"Running xcodebuild"},"ts":"2026-12-22T09:15:05Z"}"#
-            )
+        // 1. live_worker.delta wrapped in outer /api/mobile/events `event: activity` patches in place with ZERO HTTP calls.
+        var parser = SSEParser()
+        let deltaFrames = parser.feed(
+            """
+            id: ep1:10
+            event: activity
+            data: {"task_id":"t-10","type":"live_worker.delta","dispatch_id":"d-10","seat_key":"ios@w1","kind":"tool_start","text":"xcodebuild","meta":{"tool_use_id":"tu-1","name":"Bash","label":"Running xcodebuild"},"ts":"2026-12-22T09:15:05Z"}
+
+
+            """
         )
+        #expect(deltaFrames.count == 1)
+        #expect(deltaFrames[0].event == "activity")
+        store.handleRealtimeServerEvent(deltaFrames[0])
         #expect(stub.fleetPulseCallCount == pulseCallsAfterInitial)
         #expect(store.fleetPulse?.activeWorkers.first?.currentActivity == "Running xcodebuild")
         #expect(store.fleetPulse?.activeWorkers.first?.currentActivityKind == "tool")
 
-        // 2. live_worker.state patches state to idle in place with ZERO HTTP calls.
-        store.handleRealtimeServerEvent(
-            SSEEvent(
-                id: "ep1:11",
-                event: "live_worker.state",
-                data: #"{"type":"live_worker.state","task_id":"t-10","dispatch_id":"d-10","seat_key":"ios@w1","state":"idle","ts":"2026-12-22T09:15:10Z"}"#
-            )
+        // 2. live_worker.state wrapped in outer `event: activity` patches state to idle in place with ZERO HTTP calls.
+        let stateFrames = parser.feed(
+            """
+            id: ep1:11
+            event: activity
+            data: {"task_id":"t-10","type":"live_worker.state","dispatch_id":"d-10","seat_key":"ios@w1","state":"idle","ts":"2026-12-22T09:15:10Z"}
+
+
+            """
         )
+        #expect(stateFrames.count == 1)
+        store.handleRealtimeServerEvent(stateFrames[0])
         #expect(stub.fleetPulseCallCount == pulseCallsAfterInitial)
         #expect(store.fleetPulse?.activeWorkers.first?.state == "idle")
         #expect(store.fleetPulse?.activeWorkers.first?.currentActivity == nil)
 
-        // 3. session.changed triggers one debounced Fleet Pulse refresh.
-        store.handleRealtimeServerEvent(
-            SSEEvent(
-                id: "ep1:12",
-                event: "session.changed",
-                data: #"{"type":"session.changed","bot_id":"ios-lead","session_key":"workspace:web:ws-1"}"#
-            )
+        // 3. session.changed wrapped in outer `event: activity` triggers one debounced Fleet Pulse refresh.
+        let sessionFrames = parser.feed(
+            """
+            id: ep1:12
+            event: activity
+            data: {"task_id":"*","type":"session.changed","bot_id":"ios-lead","session_key":"workspace:web:ws-1"}
+
+
+            """
         )
+        #expect(sessionFrames.count == 1)
+        store.handleRealtimeServerEvent(sessionFrames[0])
         for _ in 0 ..< 100 {
             if stub.fleetPulseCallCount > pulseCallsAfterInitial {
                 break
