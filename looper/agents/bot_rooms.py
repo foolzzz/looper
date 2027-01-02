@@ -15,6 +15,7 @@ Implements Track B of Looper v2.19.0:
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ MAX_MAX_AUTO_ROUNDS = 20
 MAX_ROOM_NAME_CHARS = 120
 MAX_ROOM_TOPIC_CHARS = 1000
 OUTBOX_MAX_ATTEMPTS = 5
+OUTBOX_CLAIM_LEASE_SECONDS = 30.0
+OUTBOX_RECONCILE_MAX_BATCHES = 50
 
 VALID_ROOM_STATUSES: frozenset[str] = frozenset({"active", "archived"})
 VALID_MEMBER_ROLES: frozenset[str] = frozenset({"coordinator", "member", "observer"})
@@ -206,26 +209,53 @@ class RoomWakePlan:
     auto_round_limit_hit: bool
 
 
-def _member_alias_map(members: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Map lowercased ``bot_id``, ``name``, compact name, and aliases -> canonical ``bot_id``."""
+def _member_alias_map(members: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], set[str]]:
+    """Map lowercased ``bot_id``, ``name``, compact name, and aliases -> canonical ``bot_id``.
+
+    Returns ``(unique_lookup, ambiguous_keys)`` so colliding aliases across distinct members
+    are never silently reassigned.
+    """
     lookup: dict[str, str] = {}
+    ambiguous: set[str] = set()
+
+    def _register(key: str, bot_id: str, *, primary: bool = False) -> None:
+        if not key:
+            return
+        if primary:
+            lookup[key] = bot_id
+            ambiguous.discard(key)
+            return
+        if key in ambiguous:
+            return
+        existing = lookup.get(key)
+        if existing is None:
+            lookup[key] = bot_id
+        elif existing != bot_id:
+            lookup.pop(key, None)
+            ambiguous.add(key)
+
+    # Register exact bot_ids first as unambiguous primary identifiers.
+    for member in members:
+        bot_id = str(member.get("bot_id") or "").strip()
+        if bot_id:
+            _register(bot_id.lower(), bot_id, primary=True)
+
     for member in members:
         bot_id = str(member.get("bot_id") or "").strip()
         if not bot_id:
             continue
-        lookup[bot_id.lower()] = bot_id
         name = str(member.get("name") or "").strip()
         if name:
-            lookup.setdefault(name.lower(), bot_id)
+            _register(name.lower(), bot_id)
             compact = "".join(name.lower().split())
-            if compact:
-                lookup.setdefault(compact, bot_id)
+            if compact and compact != name.lower():
+                _register(compact, bot_id)
         aliases = member.get("_aliases") or member.get("aliases") or member.get("routing_aliases") or ()
         for alias in aliases:
             clean = str(alias).strip().lower()
             if clean:
-                lookup.setdefault(clean, bot_id)
-    return lookup
+                _register(clean, bot_id)
+    return lookup, ambiguous
 
 
 def _is_member_wakeable(member: Mapping[str, Any], *, archived_bot_ids: frozenset[str]) -> bool:
@@ -272,16 +302,27 @@ def compute_room_wake_plan(
         )
 
     member_by_id = {str(m["bot_id"]): m for m in members if m.get("bot_id")}
-    alias_map = _member_alias_map(members)
+    alias_map, ambiguous_aliases = _member_alias_map(members)
 
-    raw_tokens = guards.extract_mentions(body)
+    raw_tokens = guards.extract_mentions(
+        body,
+        known_aliases=(*alias_map.keys(), *ambiguous_aliases),
+    )
     mentions: list[str] = []
     seen_mentions: set[str] = set()
+    unresolved_mentions: list[str] = []
     for token in raw_tokens:
-        resolved = alias_map.get(token.lower())
-        if resolved and resolved not in seen_mentions:
-            seen_mentions.add(resolved)
-            mentions.append(resolved)
+        key = token.lower()
+        if key in ambiguous_aliases:
+            unresolved_mentions.append(token)
+            continue
+        resolved = alias_map.get(key)
+        if resolved:
+            if resolved not in seen_mentions:
+                seen_mentions.add(resolved)
+                mentions.append(resolved)
+        else:
+            unresolved_mentions.append(token)
 
     # Anti-echo guard: pure polite ack/sign-off from a bot NEVER wakes anyone even with @mentions.
     if sender_kind == "bot" and guards.is_polite_ack_echo(body):
@@ -301,6 +342,17 @@ def compute_room_wake_plan(
         next_rounds_on_wake = 0
         if mentions:
             candidates = list(mentions)
+        elif unresolved_mentions:
+            # Explicit @mention did not resolve unambiguously; never silently reroute to coordinator.
+            return RoomWakePlan(
+                mentions=[],
+                woken_bots=[],
+                suppressed_bots=[],
+                wake_suppressed_reason=WAKE_SUPPRESSED_NO_MENTION,
+                next_auto_round_count=0,
+                convergence_nudge=False,
+                auto_round_limit_hit=False,
+            )
         else:
             # Operator message with no @mention wakes at most 1 active non-muted coordinator.
             coordinator_id = next(
@@ -473,9 +525,18 @@ def _format_room_wake_prompt(item: Mapping[str, Any], *, convergence_nudge: bool
 class BotRoomWakeDispatcher:
     """Dispatches durable ``bot_group_room_wake_outbox`` rows to recipient Bots via ``MessageBus``."""
 
-    def __init__(self, bus: Any = None, *, max_attempts: int = OUTBOX_MAX_ATTEMPTS) -> None:
+    def __init__(
+        self,
+        bus: Any = None,
+        *,
+        max_attempts: int = OUTBOX_MAX_ATTEMPTS,
+        lease_seconds: float = OUTBOX_CLAIM_LEASE_SECONDS,
+        retry_backoff_seconds: float = 0.0,
+    ) -> None:
         self._bus = bus
         self._max_attempts = max(1, int(max_attempts))
+        self._lease_seconds = max(1.0, float(lease_seconds))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
 
     async def dispatch_pending(
         self,
@@ -487,9 +548,10 @@ class BotRoomWakeDispatcher:
         active_bus = bus if bus is not None else self._bus
         if active_bus is None:
             return {"dispatched": 0, "failed": 0, "dead_letter": 0}
-        pending = await db_bot_rooms.list_pending_outbox(
+        pending = await db_bot_rooms.claim_pending_outbox(
             max_attempts=self._max_attempts,
             limit=limit,
+            lease_seconds=self._lease_seconds,
             pool=pool,
         )
         dispatched = 0
@@ -497,6 +559,7 @@ class BotRoomWakeDispatcher:
         dead_letter = 0
         for item in pending:
             outbox_id = int(item["outbox_id"])
+            claim_token = item.get("claim_token")
             auto_rounds = int(item.get("auto_round_count") or 0)
             max_rounds = int(item.get("max_auto_rounds") or DEFAULT_MAX_AUTO_ROUNDS)
             convergence_nudge = (
@@ -511,36 +574,42 @@ class BotRoomWakeDispatcher:
                     channel="web",
                 )
             )
-            envelope = MessageEnvelope.create(
-                source=source,
-                target=manager_address(str(item["target_bot_id"])),
-                message_type=MessageType.USER_MESSAGE,
-                payload={"text": _format_room_wake_prompt(item, convergence_nudge=convergence_nudge)},
-                correlation_id=f"botroom-{item['message_id']}-{item['target_bot_id']}",
-                metadata={
-                    "bot_room_wake": {
-                        "room_id": item["room_id"],
-                        "message_id": item["message_id"],
-                        "sender_kind": item["sender_kind"],
-                        "sender_id": item["sender_id"],
-                        "work_item_id": item.get("work_item_id"),
-                        "round_no": int(item.get("round_no") or 1),
-                        "auto_round_count": auto_rounds,
-                        "convergence_nudge": convergence_nudge,
-                        "target_host_id": item.get("target_host_id"),
-                    }
-                },
+            stable_delivery_id = f"botroom-wake-{item['message_id']}-{item['target_bot_id']}"
+            envelope = dataclasses.replace(
+                MessageEnvelope.create(
+                    source=source,
+                    target=manager_address(str(item["target_bot_id"])),
+                    message_type=MessageType.USER_MESSAGE,
+                    payload={"text": _format_room_wake_prompt(item, convergence_nudge=convergence_nudge)},
+                    correlation_id=f"botroom-{item['message_id']}-{item['target_bot_id']}",
+                    metadata={
+                        "bot_room_wake": {
+                            "room_id": item["room_id"],
+                            "message_id": item["message_id"],
+                            "delivery_id": stable_delivery_id,
+                            "sender_kind": item["sender_kind"],
+                            "sender_id": item["sender_id"],
+                            "work_item_id": item.get("work_item_id"),
+                            "round_no": int(item.get("round_no") or 1),
+                            "auto_round_count": auto_rounds,
+                            "convergence_nudge": convergence_nudge,
+                            "target_host_id": item.get("target_host_id"),
+                        }
+                    },
+                ),
+                message_id=stable_delivery_id,
             )
             try:
                 await active_bus.publish(envelope)
-                await db_bot_rooms.mark_outbox_dispatched(outbox_id, pool=pool)
-                dispatched += 1
             except Exception as exc:
                 failed += 1
+                backoff = self._retry_backoff_seconds * (2 ** min(4, int(item.get("attempts") or 0)))
                 new_status = await db_bot_rooms.record_outbox_failure(
                     outbox_id,
                     str(exc),
                     max_attempts=self._max_attempts,
+                    claim_token=claim_token,
+                    backoff_seconds=backoff,
                     pool=pool,
                 )
                 if new_status == "dead_letter":
@@ -561,15 +630,50 @@ class BotRoomWakeDispatcher:
                         item["target_bot_id"],
                         exc,
                     )
+                continue
+
+            try:
+                acked = await db_bot_rooms.mark_outbox_dispatched(
+                    outbox_id,
+                    claim_token=claim_token,
+                    pool=pool,
+                )
+                if acked:
+                    dispatched += 1
+            except Exception as exc:
+                # Publish succeeded; do NOT overwrite with a failure record.
+                logger.warning(
+                    "bot_room_outbox_ack_unknown outbox_id=%s room_id=%s message_id=%s target_bot=%s error=%s",
+                    outbox_id,
+                    item["room_id"],
+                    item["message_id"],
+                    item["target_bot_id"],
+                    exc,
+                )
         return {"dispatched": dispatched, "failed": failed, "dead_letter": dead_letter}
 
 
-async def reconcile_pending_wakes(*, bus: Any, pool: Any = None) -> dict[str, int]:
-    """Startup hook: replay any pending durable group room outbox rows after a hot restart."""
+async def reconcile_pending_wakes(
+    *,
+    bus: Any,
+    pool: Any = None,
+    batch_limit: int = 100,
+    max_batches: int = OUTBOX_RECONCILE_MAX_BATCHES,
+    retry_backoff_seconds: float = 0.0,
+) -> dict[str, int]:
+    """Startup and periodic hook: drain due pending durable group room outbox rows in bounded batches."""
     if not await enabled(pool=pool):
         return {"dispatched": 0, "failed": 0, "dead_letter": 0}
-    dispatcher = BotRoomWakeDispatcher(bus=bus)
-    return await dispatcher.dispatch_pending(pool=pool)
+    dispatcher = BotRoomWakeDispatcher(bus=bus, retry_backoff_seconds=retry_backoff_seconds)
+    totals = {"dispatched": 0, "failed": 0, "dead_letter": 0}
+    for _ in range(max(1, int(max_batches))):
+        batch = await dispatcher.dispatch_pending(pool=pool, limit=batch_limit)
+        totals["dispatched"] += batch["dispatched"]
+        totals["failed"] += batch["failed"]
+        totals["dead_letter"] += batch["dead_letter"]
+        if batch["dispatched"] + batch["failed"] < batch_limit:
+            break
+    return totals
 
 
 async def create_room(
@@ -761,95 +865,60 @@ async def post_message(
             details={"reason": "room_post_rate_limited", "retry_after_seconds": retry_after},
         )
 
+    archived_ids = frozenset(await list_archived_manager_ids(pool=pool))
+
+    def _plan_in_tx(locked_room: dict[str, Any], members: list[dict[str, Any]]) -> dict[str, Any]:
+        plan = compute_room_wake_plan(
+            body=clean_body,
+            sender_kind=clean_sender_kind,
+            sender_id=clean_sender_id,
+            members=members,
+            max_wakes_per_message=int(locked_room["max_wakes_per_message"]),
+            auto_round_count=int(locked_room["auto_round_count"]),
+            max_auto_rounds=int(locked_room["max_auto_rounds"]),
+            archived_bot_ids=archived_ids,
+        )
+        system_body: str | None = None
+        if plan.auto_round_limit_hit:
+            system_body = (
+                f"[Auto-Round Limit Reached] Room {locked_room['name']} ({room_id}) reached "
+                f"max_auto_rounds={locked_room['max_auto_rounds']}. Automatic bot wakeups are paused "
+                f"until an operator posts to reset the counter."
+            )
+        round_no = max(1, plan.next_auto_round_count if clean_sender_kind == "bot" else 1)
+        return {
+            "mentions": plan.mentions,
+            "woken_bots": plan.woken_bots,
+            "suppressed_bots": plan.suppressed_bots,
+            "wake_suppressed_reason": plan.wake_suppressed_reason,
+            "round_no": round_no,
+            "new_auto_round_count": plan.next_auto_round_count,
+            "system_convergence_body": system_body,
+        }
+
     try:
-        bundle = await db_bot_rooms.get_room(
-            room_id,
-            include_members=True,
-            include_messages=False,
-            include_member_internals=True,
+        updated_room, message, _outbox_rows, system_msg, deduplicated = await db_bot_rooms.append_message_with_wakes(
+            room_id=room_id,
+            sender_kind=clean_sender_kind,
+            sender_id=clean_sender_id,
+            body=clean_body,
+            reply_to_message_id=clean_reply_to,
+            idempotency_key=clean_idem,
+            plan_fn=_plan_in_tx,
             pool=pool,
         )
     except db_bot_rooms.BotRoomNotFound as exc:
         raise PublicOpError(ErrorCode.NOT_FOUND, str(exc), details={"reason": exc.reason}) from None
-
-    room = bundle["room"]
-    members = bundle["members"]
-
-    if room["status"] == "archived":
-        raise PublicOpError(
-            ErrorCode.CONFLICT,
-            f"bot group room {room_id!r} is archived",
-            details={"reason": "room_archived"},
-        )
-
-    if clean_reply_to is not None:
-        parent = await db_bot_rooms.get_message(clean_reply_to, pool=pool)
-        if parent is None or parent["room_id"] != room_id:
-            raise PublicOpError(
-                ErrorCode.NOT_FOUND,
-                f"reply_to_message_id {clean_reply_to!r} not found in room {room_id!r}",
-                details={"reason": "message_not_found"},
-            )
-
-    if clean_sender_kind == "bot":
-        sender_member = next((m for m in members if m["bot_id"] == clean_sender_id), None)
-        if sender_member is None:
-            raise PublicOpError(
-                ErrorCode.FORBIDDEN,
-                f"bot {clean_sender_id!r} is not a member of room {room_id!r}",
-                details={"reason": "not_room_member"},
-            )
-        if sender_member["role"] == "observer":
-            raise PublicOpError(
-                ErrorCode.FORBIDDEN,
-                f"observer bot {clean_sender_id!r} cannot post to room {room_id!r}",
-                details={"reason": "observer_cannot_post"},
-            )
-
-    archived_ids = frozenset(await list_archived_manager_ids(pool=pool))
-    plan = compute_room_wake_plan(
-        body=clean_body,
-        sender_kind=clean_sender_kind,
-        sender_id=clean_sender_id,
-        members=members,
-        max_wakes_per_message=int(room["max_wakes_per_message"]),
-        auto_round_count=int(room["auto_round_count"]),
-        max_auto_rounds=int(room["max_auto_rounds"]),
-        archived_bot_ids=archived_ids,
-    )
-
-    system_body: str | None = None
-    if plan.auto_round_limit_hit:
-        system_body = (
-            f"[Auto-Round Limit Reached] Room {room['name']} ({room_id}) reached "
-            f"max_auto_rounds={room['max_auto_rounds']}. Automatic bot wakeups are paused "
-            f"until an operator posts to reset the counter."
-        )
-
-    round_no = max(1, plan.next_auto_round_count if clean_sender_kind == "bot" else 1)
-    updated_room, message, _outbox_rows, system_msg, deduplicated = await db_bot_rooms.append_message_with_wakes(
-        room_id=room_id,
-        sender_kind=clean_sender_kind,
-        sender_id=clean_sender_id,
-        body=clean_body,
-        mentions=plan.mentions,
-        woken_bots=plan.woken_bots,
-        suppressed_bots=plan.suppressed_bots,
-        wake_suppressed_reason=plan.wake_suppressed_reason,
-        reply_to_message_id=clean_reply_to,
-        idempotency_key=clean_idem,
-        round_no=round_no,
-        new_auto_round_count=plan.next_auto_round_count,
-        target_host_id=room.get("target_host_id"),
-        system_convergence_body=system_body,
-        pool=pool,
-    )
+    except db_bot_rooms.BotRoomConflict as exc:
+        raise PublicOpError(ErrorCode.CONFLICT, str(exc), details={"reason": exc.reason}) from None
+    except db_bot_rooms.BotRoomForbidden as exc:
+        raise PublicOpError(ErrorCode.FORBIDDEN, str(exc), details={"reason": exc.reason}) from None
 
     if not deduplicated:
         emit_bot_room_sse(broadcaster, room=updated_room, message=message)
         if system_msg is not None:
             emit_bot_room_sse(broadcaster, room=updated_room, message=system_msg)
-        if plan.woken_bots and bus is not None:
+        if message["woken_bots"] and bus is not None:
             await BotRoomWakeDispatcher(bus=bus).dispatch_pending(pool=pool)
 
     return {

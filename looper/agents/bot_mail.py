@@ -12,6 +12,7 @@ Implements Track A of Looper v2.19.0:
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -37,6 +38,8 @@ DEFAULT_MAX_HOPS = guards.DEFAULT_MAX_HOPS
 DIRECTORY_ENTRY_MAX_CHARS = 200
 DIRECTORY_SECTION_MAX_CHARS = 2_000
 OUTBOX_MAX_ATTEMPTS = 5
+OUTBOX_CLAIM_LEASE_SECONDS = 30.0
+OUTBOX_RECONCILE_MAX_BATCHES = 50
 
 _MAIL_RATE_LIMITER = guards.BotCollabRateLimiter(max_per_window=30, window_seconds=60.0)
 
@@ -290,9 +293,18 @@ def _format_wake_prompt(item: Mapping[str, Any]) -> str:
 class BotMailWakeDispatcher:
     """Dispatches durable ``bot_mail_wake_outbox`` rows to recipient Bots via ``MessageBus``."""
 
-    def __init__(self, bus: Any = None, *, max_attempts: int = OUTBOX_MAX_ATTEMPTS) -> None:
+    def __init__(
+        self,
+        bus: Any = None,
+        *,
+        max_attempts: int = OUTBOX_MAX_ATTEMPTS,
+        lease_seconds: float = OUTBOX_CLAIM_LEASE_SECONDS,
+        retry_backoff_seconds: float = 0.0,
+    ) -> None:
         self._bus = bus
         self._max_attempts = max(1, int(max_attempts))
+        self._lease_seconds = max(1.0, float(lease_seconds))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
 
     async def dispatch_pending(
         self,
@@ -304,9 +316,10 @@ class BotMailWakeDispatcher:
         active_bus = bus if bus is not None else self._bus
         if active_bus is None:
             return {"dispatched": 0, "failed": 0, "dead_letter": 0}
-        pending = await db_bot_mail.list_pending_outbox(
+        pending = await db_bot_mail.claim_pending_outbox(
             max_attempts=self._max_attempts,
             limit=limit,
+            lease_seconds=self._lease_seconds,
             pool=pool,
         )
         dispatched = 0
@@ -314,34 +327,41 @@ class BotMailWakeDispatcher:
         dead_letter = 0
         for item in pending:
             outbox_id = int(item["outbox_id"])
-            envelope = MessageEnvelope.create(
-                source=manager_address(str(item["from_bot_id"])),
-                target=manager_address(str(item["target_bot_id"])),
-                message_type=MessageType.USER_MESSAGE,
-                payload={"text": _format_wake_prompt(item)},
-                correlation_id=f"botmail-{item['message_id']}",
-                metadata={
-                    "bot_mail_wake": {
-                        "thread_id": item["thread_id"],
-                        "message_id": item["message_id"],
-                        "kind": item["message_kind"],
-                        "from_bot_id": item["from_bot_id"],
-                        "work_item_id": item.get("work_item_id"),
-                        "hop_no": int(item.get("hop_no") or 1),
-                        "target_host_id": item.get("target_host_id"),
-                    }
-                },
+            claim_token = item.get("claim_token")
+            stable_delivery_id = f"botmail-wake-{item['message_id']}"
+            envelope = dataclasses.replace(
+                MessageEnvelope.create(
+                    source=manager_address(str(item["from_bot_id"])),
+                    target=manager_address(str(item["target_bot_id"])),
+                    message_type=MessageType.USER_MESSAGE,
+                    payload={"text": _format_wake_prompt(item)},
+                    correlation_id=f"botmail-{item['message_id']}",
+                    metadata={
+                        "bot_mail_wake": {
+                            "thread_id": item["thread_id"],
+                            "message_id": item["message_id"],
+                            "delivery_id": stable_delivery_id,
+                            "kind": item["message_kind"],
+                            "from_bot_id": item["from_bot_id"],
+                            "work_item_id": item.get("work_item_id"),
+                            "hop_no": int(item.get("hop_no") or 1),
+                            "target_host_id": item.get("target_host_id"),
+                        }
+                    },
+                ),
+                message_id=stable_delivery_id,
             )
             try:
                 await active_bus.publish(envelope)
-                await db_bot_mail.mark_outbox_dispatched(outbox_id, pool=pool)
-                dispatched += 1
             except Exception as exc:
                 failed += 1
+                backoff = self._retry_backoff_seconds * (2 ** min(4, int(item.get("attempts") or 0)))
                 new_status = await db_bot_mail.record_outbox_failure(
                     outbox_id,
                     str(exc),
                     max_attempts=self._max_attempts,
+                    claim_token=claim_token,
+                    backoff_seconds=backoff,
                     pool=pool,
                 )
                 if new_status == "dead_letter":
@@ -362,15 +382,50 @@ class BotMailWakeDispatcher:
                         item["target_bot_id"],
                         exc,
                     )
+                continue
+
+            try:
+                acked = await db_bot_mail.mark_outbox_dispatched(
+                    outbox_id,
+                    claim_token=claim_token,
+                    pool=pool,
+                )
+                if acked:
+                    dispatched += 1
+            except Exception as exc:
+                # Publish succeeded; do NOT overwrite with a failure record.
+                logger.warning(
+                    "bot_mail_outbox_ack_unknown outbox_id=%s thread_id=%s message_id=%s target_bot=%s error=%s",
+                    outbox_id,
+                    item["thread_id"],
+                    item["message_id"],
+                    item["target_bot_id"],
+                    exc,
+                )
         return {"dispatched": dispatched, "failed": failed, "dead_letter": dead_letter}
 
 
-async def reconcile_pending_wakes(*, bus: Any, pool: Any = None) -> dict[str, int]:
-    """Startup hook: replay any pending durable outbox rows after a hot restart."""
+async def reconcile_pending_wakes(
+    *,
+    bus: Any,
+    pool: Any = None,
+    batch_limit: int = 100,
+    max_batches: int = OUTBOX_RECONCILE_MAX_BATCHES,
+    retry_backoff_seconds: float = 0.0,
+) -> dict[str, int]:
+    """Startup and periodic hook: drain due pending durable outbox rows in bounded batches."""
     if not await enabled(pool=pool):
         return {"dispatched": 0, "failed": 0, "dead_letter": 0}
-    dispatcher = BotMailWakeDispatcher(bus=bus)
-    return await dispatcher.dispatch_pending(pool=pool)
+    dispatcher = BotMailWakeDispatcher(bus=bus, retry_backoff_seconds=retry_backoff_seconds)
+    totals = {"dispatched": 0, "failed": 0, "dead_letter": 0}
+    for _ in range(max(1, int(max_batches))):
+        batch = await dispatcher.dispatch_pending(pool=pool, limit=batch_limit)
+        totals["dispatched"] += batch["dispatched"]
+        totals["failed"] += batch["failed"]
+        totals["dead_letter"] += batch["dead_letter"]
+        if batch["dispatched"] + batch["failed"] < batch_limit:
+            break
+    return totals
 
 
 async def send_mail(
@@ -581,58 +636,70 @@ async def reply_mail(
     await _resolve_active_bot(src, pool=pool)
     await _resolve_active_bot(to_bot_id, pool=pool)
 
-    # Anti-echo & hop-limit decision tree
-    circuit_break_reason: str | None = None
-    if guards.is_polite_ack_echo(clean_body):
-        wakes_target = False
-        wake_suppressed_reason: str | None = guards.WAKE_SUPPRESSED_POLITE_ACK
-        new_thread_status = thread["status"]
-        hop_no = max(1, int(thread["hop_count"]))
-        increment_hop = False
-    else:
-        hop_decision = guards.evaluate_hop_limit(int(thread["hop_count"]), int(thread["max_hops"]))
+    # Anti-echo & hop-limit decision tree evaluated atomically under the thread row lock.
+    def _decide_reply(locked_thread: dict[str, Any]) -> dict[str, Any]:
+        if guards.is_polite_ack_echo(clean_body):
+            return {
+                "wakes_target": False,
+                "wake_suppressed_reason": guards.WAKE_SUPPRESSED_POLITE_ACK,
+                "new_thread_status": locked_thread["status"],
+                "circuit_break_reason": None,
+                "hop_no": max(1, int(locked_thread["hop_count"])),
+                "increment_hop": False,
+            }
+        hop_decision = guards.evaluate_hop_limit(int(locked_thread["hop_count"]), int(locked_thread["max_hops"]))
         if not hop_decision.allowed:
-            wakes_target = False
-            wake_suppressed_reason = guards.WAKE_SUPPRESSED_HOP_LIMIT
-            new_thread_status = "circuit_broken"
-            circuit_break_reason = guards.WAKE_SUPPRESSED_HOP_LIMIT
-            hop_no = max(1, int(thread["hop_count"]))
-            increment_hop = False
-        else:
-            hop_no = hop_decision.next_hop
-            increment_hop = True
-            if thread["kind"] == "handoff":
-                new_thread_status = "accepted"
-                if guards.has_substantive_question(clean_body):
-                    wakes_target = True
-                    wake_suppressed_reason = None
-                else:
-                    wakes_target = False
-                    wake_suppressed_reason = guards.WAKE_SUPPRESSED_HANDOFF_TERMINAL
+            return {
+                "wakes_target": False,
+                "wake_suppressed_reason": guards.WAKE_SUPPRESSED_HOP_LIMIT,
+                "new_thread_status": "circuit_broken",
+                "circuit_break_reason": guards.WAKE_SUPPRESSED_HOP_LIMIT,
+                "hop_no": max(1, int(locked_thread["hop_count"])),
+                "increment_hop": False,
+            }
+        if locked_thread["kind"] == "handoff":
+            if guards.has_substantive_question(clean_body):
+                wakes = True
+                reason = None
             else:
-                new_thread_status = "answered"
-                wakes_target = True
-                wake_suppressed_reason = None
+                wakes = False
+                reason = guards.WAKE_SUPPRESSED_HANDOFF_TERMINAL
+            return {
+                "wakes_target": wakes,
+                "wake_suppressed_reason": reason,
+                "new_thread_status": "accepted",
+                "circuit_break_reason": None,
+                "hop_no": hop_decision.next_hop,
+                "increment_hop": True,
+            }
+        return {
+            "wakes_target": True,
+            "wake_suppressed_reason": None,
+            "new_thread_status": "answered",
+            "circuit_break_reason": None,
+            "hop_no": hop_decision.next_hop,
+            "increment_hop": True,
+        }
 
-    updated_thread, reply_msg, _outbox, deduplicated = await db_bot_mail.append_reply_message(
-        thread_id=thread["thread_id"],
-        parent_message_id=parent["message_id"],
-        from_bot_id=src,
-        to_bot_id=to_bot_id,
-        body=clean_body,
-        caller_tier=tier.value,
-        hop_no=hop_no,
-        new_thread_status=new_thread_status,
-        circuit_break_reason=circuit_break_reason,
-        target_host_id=thread.get("target_host_id"),
-        idempotency_key=clean_idem,
-        wakes_target=wakes_target,
-        wake_suppressed_reason=wake_suppressed_reason,
-        increment_hop=increment_hop,
-        pool=pool,
-    )
+    try:
+        updated_thread, reply_msg, _outbox, deduplicated = await db_bot_mail.append_reply_message(
+            thread_id=thread["thread_id"],
+            parent_message_id=parent["message_id"],
+            from_bot_id=src,
+            to_bot_id=to_bot_id,
+            body=clean_body,
+            caller_tier=tier.value,
+            target_host_id=thread.get("target_host_id"),
+            idempotency_key=clean_idem,
+            decision_fn=_decide_reply,
+            pool=pool,
+        )
+    except db_bot_mail.BotMailConflict as exc:
+        raise PublicOpError(ErrorCode.CONFLICT, str(exc), details={"reason": exc.reason}) from None
+    except db_bot_mail.BotMailNotFound as exc:
+        raise PublicOpError(ErrorCode.NOT_FOUND, str(exc), details={"reason": exc.reason}) from None
 
-    if not deduplicated and new_thread_status == "circuit_broken" and updated_thread.get("work_item_id"):
+    if not deduplicated and updated_thread["status"] == "circuit_broken" and updated_thread.get("work_item_id"):
         try:
             await db_work_items.add_comment(
                 str(updated_thread["work_item_id"]),

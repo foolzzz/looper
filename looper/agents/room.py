@@ -109,8 +109,9 @@ def extract_mentions(body: str) -> list[str]:
     """Extract deduplicated ``@mention`` tokens from ``body``, ignoring code blocks, inline code, and emails."""
     if not body:
         return []
-    cleaned = _FENCED_CODE.sub(" ", body)
-    cleaned = _INLINE_CODE.sub(" ", cleaned)
+    from .bot_collab_guards import strip_code_segments
+
+    cleaned = strip_code_segments(body)
     found: list[str] = []
     seen: set[str] = set()
     for match in _MENTION_RE.finditer(cleaned):

@@ -9,6 +9,7 @@ deterministic, and free of network or database dependencies.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -18,6 +19,8 @@ from dataclasses import dataclass
 
 from .employee_collab import CallerTier, intersect_employee_capabilities, parse_caller_tier
 from .ops import ErrorCode, PublicOpError
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_HOPS = 3
 MIN_MAX_HOPS = 1
@@ -45,9 +48,20 @@ WAKE_SUPPRESSED_THREAD_CLOSED = "thread_closed"
 WAKE_SUPPRESSED_HANDOFF_TERMINAL = "handoff_terminal"
 
 _FENCED_CODE_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_UNCLOSED_INLINE_FENCE_RE = re.compile(r"(?:```|~~~)[\s\S]*$")
+_FENCE_OPEN_LINE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_EMAIL_PRECEDING_CHAR_RE = re.compile(r"[A-Za-z0-9._+-]")
+_ASCII_TOKEN_CHAR_RE = re.compile(r"[A-Za-z0-9._-]")
+_ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_GENERIC_MENTION_AT_POS_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]{0,79}|[^\s@,，。；：！!？?()（）\[\]{}<>`'\"/\\]{1,80})"
+)
+_MENTION_TRAILING_PUNCT = ".,:;!?)]}，。；：！？）》】"
 _LEADING_MENTIONS_RE = re.compile(r"(?:(?<![A-Za-z0-9._+-])@[A-Za-z0-9][A-Za-z0-9._-]{0,79}[\s,:：，]*)+")
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._+-])@([A-Za-z0-9][A-Za-z0-9._-]{0,79})")
+_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._+-])@([A-Za-z0-9][A-Za-z0-9._-]{0,79}|[^\s@,，。；：！!？?()（）\[\]{}<>`'\"/\\]{1,80})"
+)
 
 # Aligned with room.py PR #2704 closing-ack guard and extended with common short acks
 # ("ok", "got it", "noted", "roger", "copy that", "好的", "明白了", "了解", "知道了", "多谢", "感谢").
@@ -67,10 +81,11 @@ _ACTIONABLE_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Extra tokens that remain after stripping polite-ack phrases and punctuation; if substantial
-# non-ack prose remains (e.g. a real answer to a question), do NOT treat it as a pure ack echo.
+# Extra tokens that remain after stripping polite-ack phrases and punctuation; if ANY
+# non-ack substantive text remains (including short failure/stop directives such as
+# "测试失败", "别合并", or "FAILED"), do NOT treat it as a pure ack echo.
 _PURE_ACK_STRIP_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9._+-])@[A-Za-z0-9][A-Za-z0-9._-]{0,79}|"
+    r"(?:(?<![A-Za-z0-9._+-])@(?:[A-Za-z0-9][A-Za-z0-9._-]{0,79}|[^\s@,，。；：！!？?()（）\[\]{}<>`'\"/\\]{1,80})|"
     r"\bno\s+(?:reply|response|further\s+(?:reply|action|response))\s*(?:needed|required)?\b|"
     r"\b(?:acknowledged|ack|confirmed|aligned|settled|concluded|thread\s+closed|lgtm|thanks|thank\s+you|"
     r"thx|ty|ok|okay|got\s+it|noted|roger|copy\s+that|sounds\s+good|will\s+do|cheers|all\s+good|appreciate\s+it|np|"
@@ -82,12 +97,45 @@ _PURE_ACK_STRIP_RE = re.compile(
 )
 
 
+def strip_code_segments(body: str) -> str:
+    """Remove fenced code blocks (including unclosed fences running to EOF) and inline code."""
+    if not body:
+        return ""
+    kept_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in body.splitlines(keepends=True):
+        if fence_char is not None:
+            close_match = re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", line)
+            if close_match:
+                fence_char = None
+                fence_len = 0
+            kept_lines.append(" ")
+            continue
+        open_match = _FENCE_OPEN_LINE_RE.match(line)
+        if open_match:
+            marker = open_match.group(1)
+            rest = open_match.group(2)
+            # A backtick fence cannot contain backticks in its info string (that is inline code).
+            if not (marker[0] == "`" and "`" in rest):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                kept_lines.append(" ")
+                continue
+        kept_lines.append(line)
+    cleaned = "".join(kept_lines)
+    cleaned = _FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _UNCLOSED_INLINE_FENCE_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    return cleaned
+
+
 def is_polite_ack_echo(body: str) -> bool:
     """Return True when ``body`` is a short pure polite ack/thanks/closing sign-off.
 
     Returns False when ``body`` contains any question mark (``?`` / ``？``), an actionable
-    request, exceeds ``MAX_POLITE_ACK_CHARS``, or carries substantive non-ack content beyond
-    short acknowledgements and optional ``@mentions``.
+    request, exceeds ``MAX_POLITE_ACK_CHARS``, or carries any substantive non-ack text
+    beyond acknowledgements, punctuation, and optional ``@mentions``.
     """
     cleaned = (body or "").strip()
     if not cleaned or len(cleaned) > MAX_POLITE_ACK_CHARS:
@@ -98,10 +146,10 @@ def is_polite_ack_echo(body: str) -> bool:
         return False
     if not _POLITE_ACK_RE.search(cleaned):
         return False
-    # Strip mentions, polite-ack tokens, and punctuation. If meaningful substantive text
-    # remains (e.g., "Thanks! The root cause is in migration 2940..."), it is NOT a pure ack.
+    # Strip mentions, polite-ack tokens, and punctuation. Only treat as pure ack echo
+    # when zero substantive characters remain.
     remainder = _PURE_ACK_STRIP_RE.sub("", cleaned).strip()
-    return len(remainder) <= 6
+    return len(remainder) == 0
 
 
 def has_substantive_question(body: str) -> bool:
@@ -114,20 +162,79 @@ def has_substantive_question(body: str) -> bool:
     return bool(_ACTIONABLE_REQUEST_RE.search(cleaned))
 
 
-def extract_mentions(body: str) -> list[str]:
-    """Extract deduplicated ``@mention`` tokens from ``body``, ignoring code blocks, inline code, and emails."""
+def _alias_boundary_ok(cleaned: str, alias: str, end_pos: int) -> bool:
+    """Check whether ``alias`` matched at ``cleaned[start:end_pos]`` ends on a valid boundary."""
+    if end_pos >= len(cleaned):
+        return True
+    next_ch = cleaned[end_pos]
+    last_ch = alias[-1]
+    if _ASCII_WORD_CHAR_RE.match(last_ch):
+        return _ASCII_TOKEN_CHAR_RE.match(next_ch) is None
+    return True
+
+
+def extract_mentions(body: str, *, known_aliases: Iterable[str] | None = None) -> list[str]:
+    """Extract deduplicated ``@mention`` tokens from ``body``, ignoring code blocks, inline code, and emails.
+
+    When ``known_aliases`` is provided, performs longest case-insensitive boundary-checked
+    matching against known room/bot names and aliases (including CJK and multi-word names)
+    before falling back to generic ``@token`` extraction.
+    """
     if not body:
         return []
-    cleaned = _FENCED_CODE_RE.sub(" ", body)
-    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = strip_code_segments(body)
     found: list[str] = []
     seen: set[str] = set()
-    for match in _MENTION_RE.finditer(cleaned):
-        token = match.group(1).strip().rstrip(".,:;!?)]}")
-        if not token or token in seen:
+
+    sorted_aliases: list[tuple[str, str]] = []
+    if known_aliases is not None:
+        dedup_aliases: dict[str, str] = {}
+        for raw in known_aliases:
+            clean_alias = str(raw or "").strip()
+            if clean_alias:
+                dedup_aliases.setdefault(clean_alias.lower(), clean_alias)
+        sorted_aliases = sorted(dedup_aliases.items(), key=lambda item: len(item[0]), reverse=True)
+
+    lower_cleaned = cleaned.lower()
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        at_pos = cleaned.find("@", idx)
+        if at_pos < 0:
+            break
+        if at_pos > 0 and _EMAIL_PRECEDING_CHAR_RE.match(cleaned[at_pos - 1]):
+            idx = at_pos + 1
             continue
-        seen.add(token)
-        found.append(token)
+        start = at_pos + 1
+        matched_token: str | None = None
+        matched_end = start
+
+        if sorted_aliases:
+            for alias_lower, alias_orig in sorted_aliases:
+                end_pos = start + len(alias_lower)
+                if end_pos <= length and lower_cleaned[start:end_pos] == alias_lower:
+                    if _alias_boundary_ok(cleaned, alias_orig, end_pos):
+                        matched_token = alias_orig
+                        matched_end = end_pos
+                        break
+
+        if matched_token is None:
+            generic = _GENERIC_MENTION_AT_POS_RE.match(cleaned, start)
+            if generic:
+                raw_tok = generic.group(1).strip().rstrip(_MENTION_TRAILING_PUNCT)
+                if raw_tok:
+                    matched_token = raw_tok
+                    matched_end = start + len(raw_tok)
+
+        if matched_token:
+            dedup_key = matched_token.lower()
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                found.append(matched_token)
+            idx = max(matched_end, at_pos + 1)
+        else:
+            idx = at_pos + 1
+
     return found
 
 
@@ -267,7 +374,11 @@ def compute_effective_capabilities(
 
 
 class BotCollabRateLimiter:
-    """In-memory per-bot sliding-window rate limiter shared by Bot Mail and Bot Rooms."""
+    """In-memory per-bot sliding-window rate limiter shared by Bot Mail and Bot Rooms.
+
+    Preserves all active key buckets when at capacity by routing unseen keys through a
+    bounded shared overflow bucket instead of evicting unexpired buckets.
+    """
 
     def __init__(
         self,
@@ -282,6 +393,8 @@ class BotCollabRateLimiter:
         self._max_keys = max(16, int(max_keys))
         self._clock = clock
         self._hits: dict[str, deque[float]] = {}
+        self._overflow: deque[float] = deque()
+        self.overflow_events: int = 0
 
     def check_and_record(self, key: str) -> tuple[bool, int]:
         """Return ``(allowed, retry_after_seconds)``."""
@@ -305,7 +418,22 @@ class BotCollabRateLimiter:
                 for k in stale:
                     self._hits.pop(k, None)
             if len(self._hits) >= self._max_keys:
-                self._hits.pop(next(iter(self._hits)), None)
+                # Never evict active unexpired buckets; apply shared overflow limiting instead.
+                self.overflow_events += 1
+                while self._overflow and self._overflow[0] <= cutoff:
+                    self._overflow.popleft()
+                if len(self._overflow) >= self._max:
+                    retry_after = max(1, math.ceil(self._overflow[0] + self._window - now))
+                    return False, retry_after
+                if self.overflow_events == 1 or self.overflow_events % 100 == 0:
+                    logger.warning(
+                        "bot_collab_rate_limiter_capacity_saturated active_keys=%d max_keys=%d overflow_events=%d",
+                        len(self._hits),
+                        self._max_keys,
+                        self.overflow_events,
+                    )
+                self._overflow.append(now)
+                return True, 0
             bucket = deque()
             self._hits[key] = bucket
 
@@ -314,3 +442,5 @@ class BotCollabRateLimiter:
 
     def reset(self) -> None:
         self._hits.clear()
+        self._overflow.clear()
+        self.overflow_events = 0

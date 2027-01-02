@@ -80,6 +80,46 @@ def _thread_open_concern(group: Sequence[Mapping[str, Any]], answered_ids: set[i
     return None
 
 
+def _thread_resolved_by_peer(group: Sequence[Mapping[str, Any]], answered_ids: set[int]) -> bool:
+    """Return True when a peer thread has no open concern and its latest resolution was by a peer."""
+    if _thread_open_concern(group, answered_ids) is not None:
+        return False
+    resolved_msgs = [m for m in group if m.get("resolved_by") is not None]
+    if not resolved_msgs:
+        return False
+    latest = max(resolved_msgs, key=lambda m: int(m["id"]))
+    return latest.get("resolved_by") == "peer"
+
+
+def _count_thread_circuit_breaks(group: Sequence[Mapping[str, Any]]) -> int:
+    """Count distinct circuit-break episodes per thread using state transitions across authority resets."""
+    ordered = sorted(group, key=lambda m: int(m["id"]))
+    episodes = 0
+    in_break = False
+    for row in ordered:
+        if row.get("sender_kind") in ("planner", "operator"):
+            in_break = False
+            continue
+        is_break_row = (
+            row.get("reason") == "ping_pong_circuit_break"
+            or row.get("delivery_state") == "circuit_broken"
+        )
+        if is_break_row:
+            if not in_break:
+                episodes += 1
+                in_break = True
+    return episodes
+
+
+def _is_internal_room_notice(row: Mapping[str, Any]) -> bool:
+    """Return True for Looper-generated system notices that must not dilute mention delivery denominators."""
+    return (
+        row.get("sender_kind") == "looper"
+        or row.get("kind") == "notice"
+        or row.get("reason") == "ping_pong_circuit_break"
+    )
+
+
 async def _active_wall_clock_ms_by_task(
     conn: asyncpg.Pool | asyncpg.Connection,
     task_ids: list[str],
@@ -202,8 +242,7 @@ def _build_task_card(
     peer_resolved_threads = sum(
         1
         for _, grp in peer_threads
-        if any(m["resolved_by"] == "peer" for m in grp)
-        and _thread_open_concern(grp, answered_ids) is None
+        if _thread_resolved_by_peer(grp, answered_ids)
     )
     peer_resolution_rate = (
         round(peer_resolved_threads / peer_thread_count, 4) if peer_thread_count > 0 else None
@@ -222,15 +261,15 @@ def _build_task_card(
         else 0.0
     )
 
-    # Count circuit breaks per thread without double-counting the triggering message and its system notice.
-    circuit_break_count = 0
-    for _, grp in by_thread.items():
-        notices = sum(1 for r in grp if r["reason"] == "ping_pong_circuit_break")
-        broken = sum(1 for r in grp if r["delivery_state"] == "circuit_broken" and r["reason"] != "ping_pong_circuit_break")
-        circuit_break_count += max(notices, broken)
+    # Count distinct circuit-break transitions per thread (multiple blocked posts in one episode count once).
+    circuit_break_count = sum(_count_thread_circuit_breaks(grp) for _, grp in by_thread.items())
 
     delivered_states = ("steered", "woken", "resumed", "queued", "circuit_broken", "ignored")
-    attempted_mentions = [r for r in room_rows if r["delivery_state"] in delivered_states]
+    attempted_mentions = [
+        r
+        for r in room_rows
+        if r["delivery_state"] in delivered_states and not _is_internal_room_notice(r)
+    ]
     attempted_mention_count = len(attempted_mentions)
     ignored_mention_count = sum(1 for r in attempted_mentions if r["delivery_state"] == "ignored")
     suppressed_mention_count = sum(1 for r in room_rows if r["delivery_state"] == "suppressed")
