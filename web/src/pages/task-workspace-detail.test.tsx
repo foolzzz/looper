@@ -10,7 +10,7 @@ import { fetchTaskWorkspace } from "@/lib/api-dashboard";
 import { fetchTaskConversation, fetchTaskDetail, sendChat } from "@/lib/api";
 import { listLiveWorkers, sendToLiveWorker } from "@/lib/api-live-workers";
 import { callV1, V1Error } from "@/lib/v1";
-import dashboardContractSamples from "../../../tests/fixtures/dashboard_contract_samples.json";
+import dashboardContractSamples from "@/fixtures/dashboard-contract-samples.json";
 
 vi.mock("@/lib/api-dashboard", async (original) => ({
   ...(await original<typeof import("@/lib/api-dashboard")>()),

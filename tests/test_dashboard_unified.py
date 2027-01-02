@@ -10,7 +10,9 @@ import pytest
 from looper.agents.v1_domains import dashboard
 from tests.db_support import DSN, run_db
 
-_CONTRACT_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "dashboard_contract_samples.json"
+_CONTRACT_FIXTURE_PATH = (
+    Path(__file__).resolve().parents[1] / "web" / "src" / "fixtures" / "dashboard-contract-samples.json"
+)
 _FIXED_TS = "2027-01-01T12:00:00+00:00"
 
 

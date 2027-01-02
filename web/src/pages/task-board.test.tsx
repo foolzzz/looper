@@ -8,7 +8,7 @@ import { answerWorkItem } from "@/lib/api-work-items";
 import { resetTaskBoardState, saveTaskBoardState } from "@/lib/task-board-state";
 import { V1Error } from "@/lib/v1";
 import { fetchTasks } from "@/lib/api";
-import dashboardContractSamples from "../../../tests/fixtures/dashboard_contract_samples.json";
+import dashboardContractSamples from "@/fixtures/dashboard-contract-samples.json";
 
 vi.mock("@/lib/api-dashboard", async (original) => ({
   ...(await original<typeof import("@/lib/api-dashboard")>()),

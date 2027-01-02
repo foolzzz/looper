@@ -2902,7 +2902,9 @@ def verify_dashboard_unified_task_work_item_aggregation() -> str:
     # 4. Shared cross-client contract fixture check: ensure the serialized dashboard fixture covers
     #    real server edge shapes (legacy missing top-level options, user_gate with null item_id,
     #    standalone work_item with null task_id, and registered execution_host object).
-    fixture_path = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "dashboard_contract_samples.json"
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / "web" / "src" / "fixtures" / "dashboard-contract-samples.json"
+    )
     assert fixture_path.is_file(), f"missing shared dashboard fixture: {fixture_path}"
     shared = json.loads(fixture_path.read_text(encoding="utf-8"))
     legacy_items = shared["task_board_without_top_level_options"]["items"]
