@@ -264,12 +264,26 @@ async def run(server, operation, arguments, principal, headers):
                 force=bool(arguments.get("force", False)),
                 limit=int(arguments.get("limit", 100)),
             )
+            if not bool(arguments.get("dry_run", False)):
+                await db_execution_hosts.reconcile_host_run_slots(host_id=host_id)
             report.setdefault("candidates", [])
             return report
     except PublicOpError:
         raise
     except remote_exec.RemoteHostNotFoundError as exc:
         raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+    except remote_exec.RemoteHostCapacityError as exc:
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            str(exc),
+            details={
+                "reason": exc.code,
+                "host_id": exc.host_id,
+                "host_name": exc.host_name,
+                "active_runs": exc.active_runs,
+                "max_concurrent_runs": exc.max_concurrent_runs,
+            },
+        ) from None
     except (env_provider.EnvProviderError, remote_exec.RemoteExecutionError, ValueError) as exc:
         raise PublicOpError(ErrorCode.INVALID, str(exc)) from None
 

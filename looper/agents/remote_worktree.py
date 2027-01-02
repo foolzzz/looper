@@ -215,7 +215,12 @@ def _validate_base_ref(base_ref: str | None) -> str | None:
     return cleaned
 
 
-async def resolve_verified_remote_host(host_id: str, *, pool: Any = None) -> remote_exec.ResolvedExecutionTarget:
+async def resolve_verified_remote_host(
+    host_id: str,
+    *,
+    admit_run_id: str | None = None,
+    pool: Any = None,
+) -> remote_exec.ResolvedExecutionTarget:
     """Resolve and verify a remote SSH execution host under all Fail-Closed gates."""
     await require_remote_preview_enabled(pool=pool)
     try:
@@ -223,10 +228,23 @@ async def resolve_verified_remote_host(host_id: str, *, pool: Any = None) -> rem
             on_host=host_id,
             require_enabled=True,
             require_broker=True,
+            admit_run_id=admit_run_id,
             pool=pool,
         )
     except remote_exec.RemoteHostNotFoundError as exc:
         raise PublicOpError(ErrorCode.NOT_FOUND, str(exc), details={"reason": exc.code}) from None
+    except remote_exec.RemoteHostCapacityError as exc:
+        raise PublicOpError(
+            ErrorCode.CONFLICT,
+            str(exc),
+            details={
+                "reason": exc.code,
+                "host_id": exc.host_id,
+                "host_name": exc.host_name,
+                "active_runs": exc.active_runs,
+                "max_concurrent_runs": exc.max_concurrent_runs,
+            },
+        ) from None
     except (remote_exec.RemoteExecutionDisabledError, remote_exec.RemoteBrokerRequiredError) as exc:
         raise PublicOpError(ErrorCode.FORBIDDEN, str(exc), details={"reason": exc.code}) from None
     except remote_exec.RemoteExecutionError as exc:

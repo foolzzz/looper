@@ -15,6 +15,7 @@ All tools are mounted dynamically via ``ManagerOps._with_delegation_tools`` (sta
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -745,8 +746,49 @@ async def _run_route_session(call: Call) -> dict[str, Any]:
     if bus is None:
         raise OpError(ErrorCode.UNAVAILABLE, "message bus is unavailable; cannot dispatch session route right now")
 
+    # Check for an existing direct-route event from the same source message to support safe retries.
+    reusable_event: dict[str, Any] | None = None
+    if turn.message_id:
+        prior = await db_session_routing.find_route_event_by_source_message(
+            source_bot_id=from_bot_id,
+            source_session_key=source_session_key,
+            source_message_id=turn.message_id,
+            to_bot_id=to_bot_id,
+            subject=subject,
+        )
+        if prior is not None and prior.get("state") == "routed":
+            prior_skey = str(prior["target_session_key"])
+            prior_sess = await db_bot_sessions.get_session(bot_id=to_bot_id, session_key=prior_skey)
+            prior_chat_sid = str(prior_sess["chat_session_id"]) if prior_sess else prior_skey
+            prior_legacy_tid = prior_sess.get("legacy_task_id") if prior_sess else None
+            return {
+                "event_id": prior["id"],
+                "status": "routed",
+                "route_kind": str(prior.get("route_kind") or route_kind),
+                "to_bot_id": to_bot_id,
+                "to_bot_name": target_name,
+                "target_session_key": prior_skey,
+                "chat_session_id": prior_chat_sid,
+                "target_mode": str(prior.get("target_mode") or target_mode),
+                "auto_restored": False,
+                "hop_depth": int(prior.get("hop_depth") or next_hop),
+                "visited_sessions": list(prior.get("visited_sessions") or visited),
+                "shown_to_user": "Looper adds the 1-line [ROUTE_CAPSULE] receipt after your reply; do not repeat it.",
+                "legacy_task_id": prior_legacy_tid,
+            }
+        if (
+            prior is not None
+            and prior.get("state") in ("proposed", "needs_you")
+            and prior.get("correlation_id") is None
+            and str(prior.get("target_session_key") or "new") != "new"
+        ):
+            reusable_event = prior
+
     auto_restored = False
-    if requested_skey == "new":
+    effective_requested_skey = (
+        str(reusable_event["target_session_key"]) if reusable_event is not None else requested_skey
+    )
+    if effective_requested_skey == "new":
         target_session = await db_bot_sessions.create_session(
             bot_id=to_bot_id,
             title=subject,
@@ -757,16 +799,16 @@ async def _run_route_session(call: Call) -> dict[str, Any]:
         legacy_task_id = target_session.get("legacy_task_id")
         target_mode = "new_session"
     else:
-        existing = await db_bot_sessions.get_session(bot_id=to_bot_id, session_key=requested_skey)
+        existing = await db_bot_sessions.get_session(bot_id=to_bot_id, session_key=effective_requested_skey)
         if existing is None:
             raise OpError(
                 ErrorCode.NOT_FOUND,
-                f"Bot Session ({to_bot_id!r}, {requested_skey!r}) not found",
+                f"Bot Session ({to_bot_id!r}, {effective_requested_skey!r}) not found",
             )
         if existing.get("lifecycle_state") == "archived":
             restored = await db_bot_sessions.set_lifecycle_state(
                 to_bot_id,
-                requested_skey,
+                effective_requested_skey,
                 state="active",
                 clear_auto_archive=True,
             )
@@ -780,28 +822,54 @@ async def _run_route_session(call: Call) -> dict[str, Any]:
         target_mode = "existing_session"
 
     next_visited = [*visited, f"{to_bot_id}:{resolved_skey}"]
-    event_id = db_session_routing.new_route_event_id()
-    correlation_id = f"route-{event_id}"
-    event = await db_session_routing.create_route_event(
-        event_id=event_id,
-        source_bot_id=from_bot_id,
-        source_session_key=source_session_key,
-        source_message_id=turn.message_id,
-        from_bot_id=from_bot_id,
-        to_bot_id=to_bot_id,
-        target_session_key=resolved_skey,
-        target_mode=target_mode,
-        route_kind=route_kind,
-        confidence=confidence,
-        hop_depth=next_hop,
-        visited_sessions=next_visited,
-        project_id=project_id,
-        subject=subject,
-        brief=brief,
-        handoff_summary=handoff_summary or None,
-        state="routed",
-        correlation_id=correlation_id,
-    )
+    pending_candidate = [
+        {
+            "to_bot_id": to_bot_id,
+            "to_bot_name": target_name,
+            "target_session_key": resolved_skey,
+            "label": f"{target_name} · {resolved_skey}",
+            "confidence": confidence,
+        }
+    ]
+    if reusable_event is not None:
+        event_id = str(reusable_event["id"])
+        correlation_id = f"route-{event_id}"
+        claimed = await db_session_routing.claim_route_event_for_confirm(
+            event_id,
+            to_bot_id=to_bot_id,
+            target_session_key=resolved_skey,
+            target_mode=target_mode,
+            correlation_id=correlation_id,
+            visited_sessions=next_visited,
+        )
+        if claimed is None:
+            raise OpError(ErrorCode.CONFLICT, f"route event {event_id!r} is already being dispatched")
+        event = claimed
+    else:
+        event_id = db_session_routing.new_route_event_id()
+        correlation_id = f"route-{event_id}"
+        # Persist pending dispatch state BEFORE publishing so a crash or bus error never leaves a false 'routed' row.
+        event = await db_session_routing.create_route_event(
+            event_id=event_id,
+            source_bot_id=from_bot_id,
+            source_session_key=source_session_key,
+            source_message_id=turn.message_id,
+            from_bot_id=from_bot_id,
+            to_bot_id=to_bot_id,
+            target_session_key=resolved_skey,
+            target_mode=target_mode,
+            route_kind=route_kind,
+            confidence=confidence,
+            hop_depth=next_hop,
+            visited_sessions=next_visited,
+            project_id=project_id,
+            subject=subject,
+            brief=brief,
+            handoff_summary=handoff_summary or None,
+            candidates=pending_candidate,
+            state="proposed",
+            correlation_id=correlation_id,
+        )
 
     origin_channel_id = (
         (envelope.metadata.get("origin_channel_id") if envelope is not None else None)
@@ -866,7 +934,30 @@ async def _run_route_session(call: Call) -> dict[str, Any]:
         ),
         message_id=correlation_id,
     )
-    await bus.publish(outbound)
+    try:
+        await bus.publish(outbound)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            await db_session_routing.release_route_event_claim(
+                event["id"],
+                correlation_id=correlation_id,
+                state="needs_you",
+                target_session_key=resolved_skey,
+                target_mode="existing_session",
+                handoff_summary=handoff_summary or f"Delivery failed: {exc}",
+            )
+        raise OpError(ErrorCode.UNAVAILABLE, f"failed to publish routed session message: {exc}") from None
+
+    finalized = await db_session_routing.finalize_route_event_delivery(
+        event["id"],
+        correlation_id=correlation_id,
+        to_bot_id=to_bot_id,
+        target_session_key=resolved_skey,
+        target_mode=target_mode,
+        visited_sessions=next_visited,
+    )
+    if finalized is not None:
+        event = finalized
 
     capsule_payload = {
         "event_id": event["id"],

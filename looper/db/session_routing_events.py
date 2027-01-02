@@ -259,6 +259,7 @@ async def mark_route_event_state(
     target_session_key: str | None = None,
     target_mode: str | None = None,
     correlation_id: str | None = None,
+    visited_sessions: Sequence[str] | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any] | None:
     """Transition the state and optional target metadata of an existing ``session_route_events`` row."""
@@ -270,9 +271,9 @@ async def mark_route_event_state(
     sets = ["state = $2", "updated_at = now()"]
     args: list[Any] = [event_id.strip(), state]
 
-    def _add(col: str, val: Any) -> None:
+    def _add(col: str, val: Any, cast: str = "") -> None:
         args.append(val)
-        sets.append(f"{col} = ${len(args)}")
+        sets.append(f"{col} = ${len(args)}{cast}")
 
     if rerouted_to_event_id is not None:
         _add("rerouted_to_event_id", rerouted_to_event_id)
@@ -286,10 +287,199 @@ async def mark_route_event_state(
         _add("target_mode", target_mode)
     if correlation_id is not None:
         _add("correlation_id", correlation_id)
+    if visited_sessions is not None:
+        _add("visited_sessions", json.dumps([str(item) for item in visited_sessions]), "::jsonb")
 
     conn = pool or get_pool()
     rec = await conn.fetchrow(
         f"UPDATE session_route_events SET {', '.join(sets)} WHERE id = $1 RETURNING {_EVENT_COLUMNS}",
+        *args,
+    )
+    return None if rec is None else _serialize_event(rec)
+
+
+async def claim_route_event_for_confirm(
+    event_id: str,
+    *,
+    to_bot_id: str,
+    target_session_key: str,
+    target_mode: str,
+    correlation_id: str,
+    visited_sessions: Sequence[str] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim a pending ``proposed`` or ``needs_you`` route event for delivery.
+
+    Uses ``correlation_id IS NULL`` as the in-flight claim guard so concurrent confirmations
+    on the same event cannot both proceed to create sessions or publish duplicate messages.
+    Returns the claimed row if this caller won, or ``None`` if already claimed or settled.
+    """
+    if target_mode not in VALID_TARGET_MODES:
+        raise ValueError(f"invalid target_mode: {target_mode!r}")
+    corr = correlation_id.strip()
+    if not corr:
+        raise ValueError("correlation_id must be non-empty")
+
+    sets = [
+        "to_bot_id = $2",
+        "target_session_key = $3",
+        "target_mode = $4",
+        "correlation_id = $5",
+        "updated_at = now()",
+    ]
+    args: list[Any] = [
+        event_id.strip(),
+        to_bot_id.strip(),
+        target_session_key.strip(),
+        target_mode,
+        corr,
+    ]
+    if visited_sessions is not None:
+        args.append(json.dumps([str(item) for item in visited_sessions]))
+        sets.append(f"visited_sessions = ${len(args)}::jsonb")
+
+    conn = pool or get_pool()
+    rec = await conn.fetchrow(
+        f"""
+        UPDATE session_route_events
+        SET {', '.join(sets)}
+        WHERE id = $1
+          AND state IN ('proposed', 'needs_you')
+          AND correlation_id IS NULL
+        RETURNING {_EVENT_COLUMNS}
+        """,
+        *args,
+    )
+    return None if rec is None else _serialize_event(rec)
+
+
+async def finalize_route_event_delivery(
+    event_id: str,
+    *,
+    correlation_id: str,
+    to_bot_id: str | None = None,
+    target_session_key: str | None = None,
+    target_mode: str | None = None,
+    visited_sessions: Sequence[str] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Transition a claimed pending route event to ``routed`` after delivery succeeds."""
+    if target_mode is not None and target_mode not in VALID_TARGET_MODES:
+        raise ValueError(f"invalid target_mode: {target_mode!r}")
+    sets = ["state = 'routed'", "updated_at = now()"]
+    args: list[Any] = [event_id.strip(), correlation_id.strip()]
+
+    def _add(col: str, val: Any, cast: str = "") -> None:
+        args.append(val)
+        sets.append(f"{col} = ${len(args)}{cast}")
+
+    if to_bot_id is not None:
+        _add("to_bot_id", to_bot_id.strip())
+    if target_session_key is not None:
+        _add("target_session_key", target_session_key.strip())
+    if target_mode is not None:
+        _add("target_mode", target_mode)
+    if visited_sessions is not None:
+        _add("visited_sessions", json.dumps([str(item) for item in visited_sessions]), "::jsonb")
+
+    conn = pool or get_pool()
+    rec = await conn.fetchrow(
+        f"""
+        UPDATE session_route_events
+        SET {', '.join(sets)}
+        WHERE id = $1
+          AND state IN ('proposed', 'needs_you')
+          AND correlation_id = $2
+        RETURNING {_EVENT_COLUMNS}
+        """,
+        *args,
+    )
+    return None if rec is None else _serialize_event(rec)
+
+
+async def release_route_event_claim(
+    event_id: str,
+    *,
+    correlation_id: str,
+    state: str | None = None,
+    target_session_key: str | None = None,
+    target_mode: str | None = None,
+    handoff_summary: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Release an in-flight claim after delivery fails so a retry can resume safely."""
+    if state is not None and state not in ("proposed", "needs_you"):
+        raise ValueError(f"release state must be 'proposed' or 'needs_you', got {state!r}")
+    if target_mode is not None and target_mode not in VALID_TARGET_MODES:
+        raise ValueError(f"invalid target_mode: {target_mode!r}")
+
+    sets = ["correlation_id = NULL", "updated_at = now()"]
+    args: list[Any] = [event_id.strip(), correlation_id.strip()]
+
+    def _add(col: str, val: Any) -> None:
+        args.append(val)
+        sets.append(f"{col} = ${len(args)}")
+
+    if state is not None:
+        _add("state", state)
+    if target_session_key is not None:
+        _add("target_session_key", target_session_key.strip())
+    if target_mode is not None:
+        _add("target_mode", target_mode)
+    if handoff_summary is not None:
+        _add("handoff_summary", handoff_summary)
+
+    conn = pool or get_pool()
+    rec = await conn.fetchrow(
+        f"""
+        UPDATE session_route_events
+        SET {', '.join(sets)}
+        WHERE id = $1
+          AND state IN ('proposed', 'needs_you')
+          AND correlation_id = $2
+        RETURNING {_EVENT_COLUMNS}
+        """,
+        *args,
+    )
+    return None if rec is None else _serialize_event(rec)
+
+
+async def find_route_event_by_source_message(
+    *,
+    source_bot_id: str,
+    source_session_key: str,
+    source_message_id: str,
+    to_bot_id: str,
+    subject: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Find the most recent route event created for the same source turn message and target bot."""
+    msg_id = (source_message_id or "").strip()
+    if not msg_id:
+        return None
+    conn = pool or get_pool()
+    args: list[Any] = [
+        source_bot_id.strip(),
+        source_session_key.strip(),
+        msg_id,
+        to_bot_id.strip(),
+    ]
+    subject_clause = ""
+    if subject is not None:
+        args.append(subject[:240])
+        subject_clause = f"AND subject = ${len(args)}"
+    rec = await conn.fetchrow(
+        f"""
+        SELECT {_EVENT_COLUMNS}
+        FROM session_route_events
+        WHERE source_bot_id = $1
+          AND source_session_key = $2
+          AND source_message_id = $3
+          AND to_bot_id = $4
+          {subject_clause}
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
         *args,
     )
     return None if rec is None else _serialize_event(rec)
