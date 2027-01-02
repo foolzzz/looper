@@ -272,6 +272,7 @@ async def _deliver_live_worker_chat(
             specialist_id=target_arg.get("specialist_id"),
             project_id=target_arg.get("project_id"),
             delivery=delivery,
+            message_id=msg_id,
             chat_sink=sink,
             before_launch=_persist_user_before_launch,
         )

@@ -14,12 +14,16 @@ import shutil
 import subprocess
 import time
 import uuid
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .drain import DrainState
 
 from ..db import bot_sessions as db_bot_sessions
 from ..db import chat as db_chat
@@ -762,6 +766,19 @@ def _classify_live_auth_failure(error: str | None, summary: str | None = None) -
 
 
 @dataclass
+class _QueuedTurn:
+    prompt: str
+    message_id: str | None = None
+    sinks: list[Any] = field(default_factory=list)
+
+
+def _coerce_queued_turn(item: _QueuedTurn | str) -> _QueuedTurn:
+    if isinstance(item, _QueuedTurn):
+        return item
+    return _QueuedTurn(prompt=str(item))
+
+
+@dataclass
 class _LiveHandle:
     dispatch_id: str
     task_id: str | None
@@ -785,11 +802,16 @@ class _LiveHandle:
     owned_paths: list[str] = field(default_factory=list)
     keep_open: bool = False
     state: str = "starting"
+    generation: int = 0
+    task_run_no: int | None = None
     turn_seq: int = 0
     last_idle_at: float = field(default_factory=time.monotonic)
+    idle_expires_at: datetime | None = None
     events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=EVENT_RING_SIZE))
     event_seq: int = 0
-    pending_prompts: deque[str] = field(default_factory=deque)
+    active_turn: _QueuedTurn | None = None
+    pending_prompts: deque[_QueuedTurn] = field(default_factory=deque)
+    starting_task: asyncio.Task[Any] | None = None
     turn_task: asyncio.Task[None] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chat_sinks: list[Any] = field(default_factory=list)
@@ -1283,16 +1305,25 @@ class LiveWorkerPool:
         self._idle_ttl_override = idle_ttl_seconds
         self._max_idle_override = max_idle_override
         self._memory_distill = memory_distill
+        self._drain: DrainState | None = None
+        self._starting_tokens: set[str] = set()
+        self._starting_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._starting_by_seat: dict[tuple[str, str], str] = {}
+        self._next_handle_gen: int = 0
+        self._instance_id: str = f"pool-{uuid.uuid4().hex[:12]}"
+        self._startup_recovery_attempted: bool = False
+        self._startup_recovery_completed: bool = False
         self._handles: dict[str, _LiveHandle] = {}  # dispatch_id -> handle
-        self._ended_tasks: OrderedDict[str, float] = OrderedDict()  # bounded set of terminal task_ids
+        self._ended_tasks: OrderedDict[tuple[str, int | None], float] = OrderedDict()  # bounded (task_id, run_no) set
+        self._task_run_nos: OrderedDict[str, int] = OrderedDict()  # latest active run_no per task_id
         self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._fenced_dispatches: OrderedDict[str, str] = OrderedDict()  # dispatch_id -> abandon reason (bounded)
         self._fenced_run_ids: set[str] = set()
         self._abandon_tasks: set[asyncio.Task[None]] = set()
         self._by_seat: dict[tuple[str, str], str] = {}  # (task_id, seat_key) -> dispatch_id
-        self._seat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes cold-wake & start per seat
-        self._dispatch_locks: dict[str, asyncio.Lock] = {}  # serializes direct-chat & per-dispatch ops
-        self._direct_chat_locks: dict[tuple[str, str], asyncio.Lock] = {}  # serializes (specialist_id, project_id) creation
+        self._seat_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
+        self._dispatch_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._direct_chat_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
         self._cold_wake_history: dict[tuple[str, str], deque[float]] = {}  # sliding-window cold-wake cap
         self._scheduler: Any = None
         self._coordinator_stopper: Callable[..., Awaitable[bool]] | None = None
@@ -1324,6 +1355,88 @@ class LiveWorkerPool:
     @broadcaster.setter
     def broadcaster(self, value: Broadcaster | None) -> None:
         self._broadcaster = value
+
+    def set_drain_state(self, drain: DrainState | None) -> None:
+        """Attach or clear the process-local ``DrainState`` used during planned restarts."""
+        self._drain = drain
+
+    def _is_draining(self) -> bool:
+        return bool(self._drain is not None and self._drain.draining)
+
+    def _require_not_draining(self, action: str = "dispatch live worker") -> None:
+        if self._is_draining():
+            raise OpError(ErrorCode.UNAVAILABLE, f"server is draining; cannot {action}")
+
+    def _begin_starting_op(self, action: str = "dispatch live worker") -> str:
+        """Synchronously check drain admission and reserve a ``starting`` placeholder before any await."""
+        self._require_not_draining(action)
+        token = uuid.uuid4().hex
+        self._starting_tokens.add(token)
+        return token
+
+    def _end_starting_op(self, token: str) -> None:
+        self._starting_tokens.discard(token)
+
+    def _alloc_handle_generation(self) -> int:
+        self._next_handle_gen += 1
+        return self._next_handle_gen
+
+    def drain_snapshot(self) -> dict[str, Any]:
+        """Report active live workers and in-flight starts to ``DrainState.snapshot()``."""
+        runs: list[dict[str, Any]] = []
+        for h in list(self._handles.values()):
+            is_active = (
+                h.state in ("starting", "working")
+                or bool(h.pending_prompts)
+                or (h.turn_task is not None and not h.turn_task.done())
+            )
+            if is_active:
+                runs.append({
+                    "task_id": h.task_id,
+                    "dispatch_id": h.dispatch_id,
+                    "keepable": False,
+                })
+        return {
+            "runs": runs,
+            "starting": len(self._starting_tokens),
+        }
+
+    @staticmethod
+    def _is_driver_alive(handle: _LiveHandle) -> bool:
+        if handle.state != "working" or handle.fenced:
+            return False
+        if handle.turn_task is not None:
+            return not handle.turn_task.done()
+        return handle.turn_seq == 0
+
+    @staticmethod
+    def _collect_handle_sinks(handle: _LiveHandle, *, clear: bool = True) -> list[Any]:
+        sinks: list[Any] = []
+        if handle.active_turn is not None:
+            sinks.extend(handle.active_turn.sinks)
+            if clear:
+                handle.active_turn.sinks.clear()
+                handle.active_turn = None
+        for queued in list(handle.pending_prompts):
+            turn = _coerce_queued_turn(queued)
+            sinks.extend(turn.sinks)
+            if clear:
+                turn.sinks.clear()
+        if clear:
+            handle.pending_prompts.clear()
+        if handle.chat_sinks:
+            sinks.extend(handle.chat_sinks)
+            if clear:
+                handle.chat_sinks.clear()
+        return sinks
+
+    @staticmethod
+    async def _finalize_sinks(sinks: Sequence[Any], text: str, outcome: str) -> None:
+        for sink in sinks:
+            fn = getattr(sink, "on_final", None)
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    await fn(text, outcome)
 
     @property
     def coordinator_stopper(self) -> Callable[..., Awaitable[bool]] | None:
@@ -1920,6 +2033,17 @@ class LiveWorkerPool:
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         self._review_tasks.clear()
+        current = asyncio.current_task()
+        for t in list(self._starting_tasks.values()):
+            if not t.done() and t is not current:
+                t.cancel()
+        if self._starting_tasks:
+            await asyncio.gather(
+                *(t for t in list(self._starting_tasks.values()) if t is not current),
+                return_exceptions=True,
+            )
+        self._starting_tasks.clear()
+        self._starting_by_seat.clear()
         for dispatch_id in list(self._handles):
             await self._release_handle(dispatch_id, persist=False, reason="server_shutdown")
         for timer in list(self._delta_timers.values()):
@@ -1936,6 +2060,10 @@ class LiveWorkerPool:
             while True:
                 await asyncio.sleep(interval_seconds)
                 ticks += 1
+                try:
+                    await self.reconcile_orphaned_dispatches()
+                except Exception:
+                    logger.warning("live worker orphan reconciliation sweep failed", exc_info=True)
                 try:
                     await self.reap_expired_idle()
                 except Exception:
@@ -1966,12 +2094,18 @@ class LiveWorkerPool:
 
     async def reap_expired_idle(self, *, now: datetime | None = None) -> list[str]:
         """Reap idle handles past TTL. Always preserves worktrees (Decision 2-A)."""
-        expired = await db_live_workers.list_expired_idle(now=now)
+        cutoff = now or datetime.now(timezone.utc)
+        expired = await db_live_workers.list_expired_idle(now=cutoff)
         released: list[str] = []
         for row in expired:
             did = str(row["id"])
-            await self._release_handle(did, persist=True, cleanup_worktree=False)
-            released.append(did)
+            if await self._evict_idle_handle(
+                did,
+                now=cutoff,
+                require_expired=True,
+                reason="idle_ttl_expired",
+            ):
+                released.append(did)
         return released
 
     async def close_direct_chat_dispatch(
@@ -2023,16 +2157,84 @@ class LiveWorkerPool:
         }
 
     async def recover_orphaned_on_startup(self) -> int:
-        return await db_live_workers.recover_orphaned_on_startup()
+        self._startup_recovery_attempted = True
+        count = await db_live_workers.recover_orphaned_on_startup(
+            exclude_lease_owner=self._instance_id,
+        )
+        self._startup_recovery_completed = True
+        return count
 
-    def _mark_task_ended(self, task_id: str) -> None:
-        self._ended_tasks[task_id] = self._clock()
-        self._ended_tasks.move_to_end(task_id)
+    async def reconcile_orphaned_dispatches(self, *, task_id: str | None = None) -> int:
+        """Retry releasing orphaned active rows from prior server instances without touching this instance's dispatches."""
+        if not self._startup_recovery_attempted:
+            return 0
+        if self._startup_recovery_completed and task_id is None:
+            return 0
+        try:
+            count = await db_live_workers.recover_orphaned_on_startup(
+                exclude_lease_owner=self._instance_id,
+                task_id=task_id if self._startup_recovery_completed else None,
+            )
+            if not self._startup_recovery_completed:
+                self._startup_recovery_completed = True
+            return count
+        except Exception:
+            logger.debug("live worker orphan reconciliation retry deferred", exc_info=True)
+            return 0
+
+    def _is_orphan_row(self, row: Mapping[str, Any]) -> bool:
+        """True when a DB row reports an active state from a prior server instance with no local handle."""
+        state = str(row.get("state") or "")
+        if state not in ("starting", "working", "idle", "stopping"):
+            return False
+        did = str(row.get("id") or "")
+        if did in self._handles or did in self._starting_tasks:
+            return False
+        owner = str(row.get("lease_owner") or "").strip()
+        if owner:
+            return owner != self._instance_id
+        return self._startup_recovery_attempted and not self._startup_recovery_completed
+
+    def _record_task_run_no(self, task_id: str, run_no: int | None) -> None:
+        if not task_id or run_no is None:
+            return
+        r = int(run_no)
+        prev = self._task_run_nos.get(task_id)
+        if prev is None or r > prev:
+            self._task_run_nos[task_id] = r
+        self._task_run_nos.move_to_end(task_id)
+        while len(self._task_run_nos) > 512:
+            self._task_run_nos.popitem(last=False)
+
+    def _mark_task_ended(self, task_id: str, *, run_no: int | None = None) -> None:
+        key = (task_id, int(run_no) if run_no is not None else None)
+        self._ended_tasks[key] = self._clock()
+        self._ended_tasks.move_to_end(key)
         while len(self._ended_tasks) > 256:
             self._ended_tasks.popitem(last=False)
 
-    def _is_task_ended(self, task_id: str | None) -> bool:
-        return bool(task_id and task_id in self._ended_tasks)
+    def on_task_started(self, task_id: str, *, run_no: int | None = None) -> None:
+        """Clear stale end markers when ``task_id`` starts or restarts on a new ``run_no``."""
+        if not task_id:
+            return
+        self._ended_tasks.pop((task_id, None), None)
+        if run_no is not None:
+            r = int(run_no)
+            self._record_task_run_no(task_id, r)
+            self._ended_tasks.pop((task_id, r), None)
+        else:
+            for key in [k for k in self._ended_tasks if k[0] == task_id]:
+                self._ended_tasks.pop(key, None)
+
+    def _is_task_ended(self, task_id: str | None, *, run_no: int | None = None) -> bool:
+        if not task_id:
+            return False
+        if (task_id, None) in self._ended_tasks:
+            return True
+        eff_run_no = int(run_no) if run_no is not None else self._task_run_nos.get(task_id)
+        if eff_run_no is not None:
+            return (task_id, eff_run_no) in self._ended_tasks
+        return any(tid == task_id for tid, _ in self._ended_tasks)
 
     @staticmethod
     def _configured_model_for_record(handle: _LiveHandle, record_meta: Mapping[str, Any]) -> str | None:
@@ -2049,24 +2251,56 @@ class LiveWorkerPool:
         spec_model = getattr(handle.session_spec, "model", None) if handle.session_spec is not None else None
         return str(spec_model) if spec_model else None
 
-    async def on_task_ended(self, task_id: str, *, include_keep_open: bool = False) -> None:
-        self._mark_task_ended(task_id)
-        self.cancel_pending_wakes(task_id)
+    async def on_task_ended(
+        self,
+        task_id: str,
+        *,
+        include_keep_open: bool = False,
+        run_no: int | None = None,
+    ) -> None:
+        self._mark_task_ended(task_id, run_no=run_no)
+        active_run_no = self._task_run_nos.get(task_id)
+        is_stale_run = (
+            run_no is not None
+            and active_run_no is not None
+            and int(run_no) < active_run_no
+        )
+        if not is_stale_run:
+            self.cancel_pending_wakes(task_id)
         dispatches = await db_live_workers.list_dispatches(task_id=task_id)
         seen_ids: set[str] = set()
         for row in dispatches:
             did = str(row["id"])
             seen_ids.add(did)
+            handle = self._handles.get(did)
+            if (
+                run_no is not None
+                and handle is not None
+                and handle.task_run_no is not None
+                and handle.task_run_no > int(run_no)
+            ):
+                continue
+            if is_stale_run and handle is None:
+                continue
             if not include_keep_open and row.get("keep_open"):
                 continue
             if row["state"] in ("starting", "working", "idle", "stopping"):
                 await self._release_handle(did, persist=True, cleanup_worktree=True, reason="task_ended")
             elif row.get("worktree_mode") == "worktree":
                 await self._cleanup_dispatch_worktree(row)
-        if include_keep_open:
+        if include_keep_open or run_no is not None:
             for did, handle in list(self._handles.items()):
-                if handle.task_id == task_id and did not in seen_ids:
-                    await self._release_handle(did, persist=False, cleanup_worktree=True, reason="task_ended")
+                if handle.task_id != task_id or did in seen_ids:
+                    continue
+                if (
+                    run_no is not None
+                    and handle.task_run_no is not None
+                    and handle.task_run_no > int(run_no)
+                ):
+                    continue
+                if not include_keep_open and handle.keep_open:
+                    continue
+                await self._release_handle(did, persist=False, cleanup_worktree=True, reason="task_ended")
 
     async def _archive_worktree_diff_before_cleanup(
         self,
@@ -2264,14 +2498,26 @@ class LiveWorkerPool:
                 session_key=spec.task_id or dispatch_id,
                 is_alive=_worker_alive,
             )
-            from .llmrec import control as llmrec_control
+            from .llmrec import LlmrecRoute, control as llmrec_control
+
+            agent_id = f"live-{dispatch_id}"
+            ctrl = getattr(llmrec_control, "_control", None)
+            resident_map = getattr(ctrl, "_resident", None)
+            prev_route = resident_map.get(agent_id) if isinstance(resident_map, Mapping) else None
+            prev_route_id = getattr(prev_route, "id", None) if prev_route is not None else None
 
             launch = await llmrec_control.attach(
                 launch,
-                agent_id=f"live-{dispatch_id}",
+                agent_id=agent_id,
                 task_id=spec.task_id,
                 reuse=True,
                 cwd=spec.work_dir,
+            )
+            llmrec_route = getattr(launch, "llmrec", None)
+            created_llmrec_route_id = (
+                llmrec_route.id
+                if isinstance(llmrec_route, LlmrecRoute) and llmrec_route.id != prev_route_id
+                else None
             )
             try:
                 if spec.task_id is not None:
@@ -2292,18 +2538,51 @@ class LiveWorkerPool:
                     session_dir=session_dir,
                 )
             except BaseException:
-                from .llmrec import LlmrecRoute
-
-                llmrec_route = getattr(launch, "llmrec", None)
-                if isinstance(llmrec_route, LlmrecRoute):
-                    llmrec_control.end_route(llmrec_route.id)
+                if created_llmrec_route_id is not None:
+                    llmrec_control.end_route(created_llmrec_route_id)
                 await credential_broker.release_broker_route(launch, reason="session_start_failed")
                 raise
             setattr(session, "_looper_launch_settings", settings)
             setattr(session, "_looper_launch", launch)
+            setattr(session, "_looper_owned_llmrec_route_id", created_llmrec_route_id)
             return session
         except RuntimeUnsupported as exc:
             raise OpError(ErrorCode.UNAVAILABLE, str(exc)) from None
+
+    async def _cleanup_unregistered_session(
+        self,
+        session: LiveChatSession,
+        *,
+        dispatch_id: str,
+        run_id: str | None = None,
+        reason: str = "session_start_failed",
+    ) -> None:
+        """Clean up a newly built session and any resources it owns when registration does not complete."""
+        with contextlib.suppress(Exception):
+            await session.stop()
+        launch = getattr(session, "_looper_launch", None)
+        if launch is not None:
+            from . import credential_broker
+            from .llmrec import LlmrecRoute, control as llmrec_control
+
+            if hasattr(session, "_looper_owned_llmrec_route_id"):
+                owned_route_id = getattr(session, "_looper_owned_llmrec_route_id", None)
+            else:
+                llmrec_route = getattr(launch, "llmrec", None)
+                owned_route_id = llmrec_route.id if isinstance(llmrec_route, LlmrecRoute) else None
+            if owned_route_id:
+                in_use_elsewhere = any(
+                    isinstance(getattr(h.launch, "llmrec", None), LlmrecRoute)
+                    and getattr(h.launch, "llmrec").id == owned_route_id
+                    for h in self._handles.values()
+                )
+                if not in_use_elsewhere:
+                    llmrec_control.end_route(owned_route_id)
+            with contextlib.suppress(Exception):
+                await credential_broker.release_broker_route(launch, reason=reason)
+        if run_id and self._room_ops is not None and dispatch_id not in self._handles:
+            with contextlib.suppress(Exception):
+                self._room_ops.revoke_run(run_id)
 
     def _write_frozen_prompt(
         self,
@@ -2593,6 +2872,33 @@ class LiveWorkerPool:
     ) -> dict[str, Any]:
         if not workers:
             raise OpError(ErrorCode.INVALID, "workers must contain at least one worker spec")
+        start_token = self._begin_starting_op("start live workers")
+        try:
+            return await self._start_workers_impl(
+                task_id=task_id,
+                manager_id=manager_id,
+                title=title,
+                project=project,
+                work_dir=work_dir,
+                workers=workers,
+                coordinator_session_key=coordinator_session_key,
+                review_enabled=review_enabled,
+            )
+        finally:
+            self._end_starting_op(start_token)
+
+    async def _start_workers_impl(
+        self,
+        *,
+        task_id: str | None = None,
+        manager_id: str = DEFAULT_MANAGER_ID,
+        title: str | None = None,
+        project: str | None = None,
+        work_dir: str | None = None,
+        workers: Sequence[Mapping[str, Any]],
+        coordinator_session_key: str | None = None,
+        review_enabled: bool | None = None,
+    ) -> dict[str, Any]:
         if work_dir is not None and not await asyncio.to_thread(_is_existing_dir, work_dir):
             raise OpError(ErrorCode.INVALID_PATH, f"work_dir does not exist: {work_dir}")
         task = await self._ensure_employee_task(
@@ -2604,6 +2910,9 @@ class LiveWorkerPool:
             coordinator_session_key=coordinator_session_key,
         )
         tid = str(task["id"])
+        raw_run_no = task.get("run_no")
+        if raw_run_no is not None:
+            self.on_task_started(tid, run_no=int(raw_run_no))
         coord_key = str(task.get("coordinator_session_key") or task_key(tid).text)
         task_work_dir = work_dir or str(task.get("work_dir") or self._runtime_root)
         if not await asyncio.to_thread(_is_existing_dir, task_work_dir):
@@ -2930,66 +3239,79 @@ class LiveWorkerPool:
                 routing_is_readonly=True,
             )
         )
-        ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
-        row = await db_live_workers.upsert_dispatch({
-            "id": dispatch_id,
-            "task_id": tid,
-            "manager_id": manager_id,
-            "coordinator_session_key": coordinator_session_key,
-            "seat_key": seat_key,
-            "role_kind": "review",
-            "role_key": "reviewer",
-            "role_charter": charter,
-            "title": "Async Reviewer",
-            "spec": "Standby read-only async shadow reviewer.",
-            "profile_id": existing.get("profile_id") if existing else None,
-            "worktree_mode": "shared",
-            "work_dir": work_dir,
-            "owned_paths": [],
-            "state": "idle",
-            "keep_open": False,
-            "transport_mode": session.transport_mode,
-            "prompt_signature": sig,
-            "provider_session_id": resume_sid,
-            "runtime_type": session.runtime_type,
-            "turn_count": int(existing.get("turn_count") or 0) if existing else 0,
-            "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if existing else 0,
-            "total_input_tokens": int(existing.get("total_input_tokens") or 0) if existing else 0,
-            "last_outcome": existing.get("last_outcome") if existing else None,
-            "last_summary": existing.get("last_summary") if existing else None,
-            "files_modified": [],
-            "review_mode": "async",
-            "review_verdict": "pending",
-            "last_reviewed_sha": existing.get("last_reviewed_sha") if existing else None,
-            "fast_fix_rounds": 0,
-            "idle_expires_at": datetime.now(timezone.utc) + timedelta(seconds=ttl),
-            "ended_at": None,
-        })
-        initial_rev_seq = await self._safe_max_event_seq(dispatch_id)
-        handle = _LiveHandle(
-            dispatch_id=dispatch_id,
-            task_id=tid,
-            manager_id=manager_id,
-            seat_key=seat_key,
-            role_kind="review",
-            role_key="reviewer",
-            session=session,
-            prompt_signature=sig,
-            run_id=run_id,
-            work_dir=work_dir,
-            role_charter=charter,
-            owned_paths=[],
-            keep_open=False,
-            state="idle",
-            last_idle_at=self._clock(),
-            event_seq=initial_rev_seq,
-            persist_event_cb=self._schedule_persist_event,
-            launch_settings=getattr(session, "_looper_launch_settings", None),
-            launch=getattr(session, "_looper_launch", None),
-        )
-        handle.append_event("standby", "Async shadow reviewer ready")
-        self._handles[dispatch_id] = handle
-        self._by_seat[(tid, seat_key)] = dispatch_id
+        registered = False
+        try:
+            ttl = self._idle_ttl_override if self._idle_ttl_override is not None else await default_idle_ttl_seconds()
+            idle_expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+            row = await db_live_workers.upsert_dispatch({
+                "id": dispatch_id,
+                "task_id": tid,
+                "manager_id": manager_id,
+                "coordinator_session_key": coordinator_session_key,
+                "seat_key": seat_key,
+                "role_kind": "review",
+                "role_key": "reviewer",
+                "role_charter": charter,
+                "title": "Async Reviewer",
+                "spec": "Standby read-only async shadow reviewer.",
+                "profile_id": existing.get("profile_id") if existing else None,
+                "worktree_mode": "shared",
+                "work_dir": work_dir,
+                "owned_paths": [],
+                "state": "idle",
+                "keep_open": False,
+                "transport_mode": session.transport_mode,
+                "prompt_signature": sig,
+                "provider_session_id": resume_sid,
+                "runtime_type": session.runtime_type,
+                "turn_count": int(existing.get("turn_count") or 0) if existing else 0,
+                "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if existing else 0,
+                "total_input_tokens": int(existing.get("total_input_tokens") or 0) if existing else 0,
+                "last_outcome": existing.get("last_outcome") if existing else None,
+                "last_summary": existing.get("last_summary") if existing else None,
+                "files_modified": [],
+                "review_mode": "async",
+                "review_verdict": "pending",
+                "last_reviewed_sha": existing.get("last_reviewed_sha") if existing else None,
+                "fast_fix_rounds": 0,
+                "idle_expires_at": idle_expires_at,
+                "ended_at": None,
+                "lease_owner": self._instance_id,
+            })
+            initial_rev_seq = await self._safe_max_event_seq(dispatch_id)
+            task_run_no = int(task["run_no"]) if task.get("run_no") is not None else self._task_run_nos.get(tid)
+            handle = _LiveHandle(
+                dispatch_id=dispatch_id,
+                task_id=tid,
+                manager_id=manager_id,
+                seat_key=seat_key,
+                role_kind="review",
+                role_key="reviewer",
+                session=session,
+                prompt_signature=sig,
+                run_id=run_id,
+                work_dir=work_dir,
+                role_charter=charter,
+                owned_paths=[],
+                keep_open=False,
+                state="idle",
+                generation=self._alloc_handle_generation(),
+                task_run_no=task_run_no,
+                last_idle_at=self._clock(),
+                idle_expires_at=idle_expires_at,
+                event_seq=initial_rev_seq,
+                persist_event_cb=self._schedule_persist_event,
+                launch_settings=getattr(session, "_looper_launch_settings", None),
+                launch=getattr(session, "_looper_launch", None),
+            )
+            handle.append_event("standby", "Async shadow reviewer ready")
+            self._handles[dispatch_id] = handle
+            self._by_seat[(tid, seat_key)] = dispatch_id
+            registered = True
+        except BaseException:
+            if not registered:
+                await self._cleanup_unregistered_session(session, dispatch_id=dispatch_id, run_id=run_id)
+            raise
         self._publish_state(row, reused=bool(resume_sid))
         if trigger_diff_review:
             self._maybe_schedule_async_review_for_task(tid)
@@ -3092,19 +3414,25 @@ class LiveWorkerPool:
         existing: Mapping[str, Any] | None,
         roster_prefix: str = "",
         chat_sink: Any = None,
+        message_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        tid = str(task["id"])
-        seat_key = str(item["seat_key"])
-        async with self._seat_lock(tid, seat_key):
-            return await self._start_or_reuse_seat_locked(
-                task=task,
-                manager_id=manager_id,
-                coordinator_session_key=coordinator_session_key,
-                item=item,
-                existing=existing,
-                roster_prefix=roster_prefix,
-                chat_sink=chat_sink,
-            )
+        start_token = self._begin_starting_op("start live worker seat")
+        try:
+            tid = str(task["id"])
+            seat_key = str(item["seat_key"])
+            async with self._seat_lock(tid, seat_key):
+                return await self._start_or_reuse_seat_locked(
+                    task=task,
+                    manager_id=manager_id,
+                    coordinator_session_key=coordinator_session_key,
+                    item=item,
+                    existing=existing,
+                    roster_prefix=roster_prefix,
+                    chat_sink=chat_sink,
+                    message_id=message_id,
+                )
+        finally:
+            self._end_starting_op(start_token)
 
     async def _start_or_reuse_seat_locked(
         self,
@@ -3116,9 +3444,13 @@ class LiveWorkerPool:
         existing: Mapping[str, Any] | None,
         roster_prefix: str = "",
         chat_sink: Any = None,
+        message_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         tid = str(task["id"])
         seat_key = str(item["seat_key"])
+        task_run_no = int(task["run_no"]) if task.get("run_no") is not None else self._task_run_nos.get(tid)
+        if task.get("run_no") is not None:
+            self._record_task_run_no(tid, int(task["run_no"]))
         fresh_session = bool(item["fresh_session"])
         reuse_existing = bool(item["reuse_existing"]) and not fresh_session
         project_id = str(task.get("project_id") or "") or None
@@ -3228,7 +3560,7 @@ class LiveWorkerPool:
                     handle.pending_receipt_patch.update(ctx_patch)
                 turn_parts = [p for p in (delta_prefix, ctx_update, pb_block, str(item["spec"])) if p]
                 turn_prompt = "\n\n".join(turn_parts)
-                if handle.state == "idle":
+                if handle.state == "idle" and self._handles.get(handle.dispatch_id) is handle:
                     updated = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
                         {
@@ -3238,23 +3570,39 @@ class LiveWorkerPool:
                             "state": "working",
                             "idle_expires_at": None,
                             "keep_open": item["keep_open"],
+                            "lease_owner": self._instance_id,
                         },
                     )
                     handle.role_charter = new_charter
                     handle.owned_paths = new_paths
                     handle.keep_open = bool(item["keep_open"])
-                    handle.state = "working"
-                    self._launch_turn_locked(handle, turn_prompt)
+                    if task_run_no is not None:
+                        handle.task_run_no = task_run_no
+                    turn_item = _QueuedTurn(
+                        prompt=turn_prompt,
+                        message_id=message_id,
+                        sinks=[chat_sink] if chat_sink is not None else [],
+                    )
+                    launched = self._launch_turn_locked(handle, turn_item)
+                    if not launched and chat_sink is not None:
+                        await self._finalize_sinks([chat_sink], "", "released")
                     row_out = updated or dict(existing or {})
-                    self._publish_state(row_out, reused=True)
+                    if launched:
+                        self._publish_state(row_out, reused=True)
                     return row_out, True
-                if handle.state == "working":
+                if self._is_driver_alive(handle):
                     handle.role_charter = new_charter
                     handle.owned_paths = new_paths
                     handle.keep_open = bool(item["keep_open"])
+                    if task_run_no is not None:
+                        handle.task_run_no = task_run_no
+                    steered = False
                     if handle.session.can_steer:
                         res = await handle.session.steer(turn_prompt)
                         if res is DeliveryResult.ACCEPTED:
+                            steered = True
+                            if chat_sink is not None and handle.active_turn is not None:
+                                handle.active_turn.sinks.append(chat_sink)
                             handle.append_event("steer", turn_prompt, {"source": "start_workers_reuse"})
                             self._publish_delta(
                                 task_id=tid,
@@ -3264,10 +3612,14 @@ class LiveWorkerPool:
                                 text=turn_prompt,
                                 meta={"source": "start_workers_reuse"},
                             )
-                        else:
-                            handle.pending_prompts.append(turn_prompt)
-                    else:
-                        handle.pending_prompts.append(turn_prompt)
+                    if not steered:
+                        handle.pending_prompts.append(
+                            _QueuedTurn(
+                                prompt=turn_prompt,
+                                message_id=message_id,
+                                sinks=[chat_sink] if chat_sink is not None else [],
+                            )
+                        )
                     updated = await db_live_workers.update_dispatch(
                         handle.dispatch_id,
                         {
@@ -3275,6 +3627,7 @@ class LiveWorkerPool:
                             "role_charter": new_charter,
                             "owned_paths": new_paths,
                             "keep_open": item["keep_open"],
+                            "lease_owner": self._instance_id,
                         },
                     )
                     row_out = updated or dict(existing or {})
@@ -3375,169 +3728,209 @@ class LiveWorkerPool:
             routing_text=str(item.get("spec") or "").strip()[:1000] or None,
             allow_smart_routing=bool(item.get("allow_smart_routing", False)),
         )
-        session = await self._build_session(session_spec)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._starting_tasks[dispatch_id] = current_task
+            self._starting_by_seat[(tid, seat_key)] = dispatch_id
 
-        row = await db_live_workers.upsert_dispatch({
-            "id": dispatch_id,
-            "task_id": tid,
-            "manager_id": manager_id,
-            "coordinator_session_key": coordinator_session_key,
-            "seat_key": seat_key,
-            "role_kind": item["role_kind"],
-            "role_key": item["role_key"],
-            "role_charter": effective_charter,
-            "title": item["title"],
-            "spec": item["spec"],
-            "profile_id": item["profile_id"],
-            "worktree_mode": item["worktree_mode"],
-            "work_dir": effective_work_dir,
-            "workspace_id": workspace_id,
-            "owned_paths": effective_paths,
-            "state": "working",
-            "keep_open": bool(item["keep_open"]),
-            "transport_mode": session.transport_mode,
-            "prompt_signature": sig,
-            "provider_session_id": resume_session_id or (existing.get("provider_session_id") if (existing and reused) else None),
-            "runtime_type": session.runtime_type,
-            "turn_count": int(existing.get("turn_count") or 0) if (existing and reused) else 0,
-            "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if (existing and reused) else 0,
-            "total_input_tokens": int(existing.get("total_input_tokens") or 0) if (existing and reused) else 0,
-            "last_outcome": existing.get("last_outcome") if (existing and reused) else None,
-            "last_summary": existing.get("last_summary") if (existing and reused) else None,
-            "files_modified": list(existing.get("files_modified") or ()) if (existing and reused) else [],
-            "review_mode": item["review_mode"],
-            "review_verdict": (
-                existing.get("review_verdict")
-                if (existing and reused)
-                else ("pending" if item["role_kind"] == "review" else None)
-            ),
-            "last_reviewed_sha": existing.get("last_reviewed_sha") if (existing and reused) else None,
-            "fast_fix_rounds": int(existing.get("fast_fix_rounds") or 0) if (existing and reused) else 0,
-            "idle_expires_at": None,
-            "ended_at": None,
-            "specialist_id": specialist_id,
-            "project_id": project_id,
-            "chat_session_id": db_chat.worker_chat_thread(dispatch_id),
-            "memory_version_used": memory_version_used,
-            "knowledge_sha256": knowledge_sha256,
-        })
+        new_handle: _LiveHandle | None = None
+        try:
+            session = await self._build_session(session_spec)
+            registered = False
+            try:
+                row = await db_live_workers.upsert_dispatch({
+                    "id": dispatch_id,
+                    "task_id": tid,
+                    "manager_id": manager_id,
+                    "coordinator_session_key": coordinator_session_key,
+                    "seat_key": seat_key,
+                    "role_kind": item["role_kind"],
+                    "role_key": item["role_key"],
+                    "role_charter": effective_charter,
+                    "title": item["title"],
+                    "spec": item["spec"],
+                    "profile_id": item["profile_id"],
+                    "worktree_mode": item["worktree_mode"],
+                    "work_dir": effective_work_dir,
+                    "workspace_id": workspace_id,
+                    "owned_paths": effective_paths,
+                    "state": "starting",
+                    "keep_open": bool(item["keep_open"]),
+                    "transport_mode": session.transport_mode,
+                    "prompt_signature": sig,
+                    "provider_session_id": resume_session_id or (existing.get("provider_session_id") if (existing and reused) else None),
+                    "runtime_type": session.runtime_type,
+                    "turn_count": int(existing.get("turn_count") or 0) if (existing and reused) else 0,
+                    "cached_input_tokens": int(existing.get("cached_input_tokens") or 0) if (existing and reused) else 0,
+                    "total_input_tokens": int(existing.get("total_input_tokens") or 0) if (existing and reused) else 0,
+                    "last_outcome": existing.get("last_outcome") if (existing and reused) else None,
+                    "last_summary": existing.get("last_summary") if (existing and reused) else None,
+                    "files_modified": list(existing.get("files_modified") or ()) if (existing and reused) else [],
+                    "review_mode": item["review_mode"],
+                    "review_verdict": (
+                        existing.get("review_verdict")
+                        if (existing and reused)
+                        else ("pending" if item["role_kind"] == "review" else None)
+                    ),
+                    "last_reviewed_sha": existing.get("last_reviewed_sha") if (existing and reused) else None,
+                    "fast_fix_rounds": int(existing.get("fast_fix_rounds") or 0) if (existing and reused) else 0,
+                    "idle_expires_at": None,
+                    "ended_at": None,
+                    "specialist_id": specialist_id,
+                    "project_id": project_id,
+                    "chat_session_id": db_chat.worker_chat_thread(dispatch_id),
+                    "memory_version_used": memory_version_used,
+                    "knowledge_sha256": knowledge_sha256,
+                    "lease_owner": self._instance_id,
+                })
 
-        initial_event_seq = await self._safe_max_event_seq(dispatch_id)
-        new_handle = _LiveHandle(
-            dispatch_id=dispatch_id,
-            task_id=tid,
-            manager_id=manager_id,
-            seat_key=seat_key,
-            role_kind=str(item["role_kind"]),
-            role_key=str(item["role_key"]),
-            session=session,
-            prompt_signature=sig,
-            run_id=run_id,
-            work_dir=effective_work_dir,
-            dispatch_kind="task",
-            specialist_id=specialist_id,
-            project_id=project_id,
-            chat_session_id=db_chat.worker_chat_thread(dispatch_id),
-            memory_version_used=memory_version_used,
-            knowledge_sha256=knowledge_sha256,
-            base_repo_dir=workspace_id,
-            worktree_mode=str(item["worktree_mode"]),
-            role_charter=effective_charter,
-            owned_paths=list(effective_paths),
-            keep_open=bool(item["keep_open"]),
-            state="working",
-            last_idle_at=self._clock(),
-            event_seq=initial_event_seq,
-            persist_event_cb=self._schedule_persist_event,
-            session_spec=session_spec,
-            launch_settings=getattr(session, "_looper_launch_settings", None),
-            launch=getattr(session, "_looper_launch", None),
-            context_receipts=dict((existing or {}).get("context_receipts") or {}) if reused else {},
-            compaction_gen=int((existing or {}).get("compaction_gen") or 0) if reused else 0,
-        )
-        new_handle.append_event(
-            "resumed" if reused else "started",
-            f"{seat_key} ({session.runtime_type}/{session.transport_mode})",
-            {"reused": reused, "prompt_signature": sig},
-        )
-        if chat_sink is not None:
-            new_handle.chat_sinks.append(chat_sink)
-        self._fenced_dispatches.pop(dispatch_id, None)
-        self._handles[dispatch_id] = new_handle
-        self._by_seat[(tid, seat_key)] = dispatch_id
-        self._publish_state(row, reused=reused)
-        replacement_catchup = ""
-        if (
-            existing is not None
-            and reuse_existing
-            and not reused
-            and int(existing.get("turn_count") or 0) > 0
-        ):
-            from . import session_continuation
+                initial_event_seq = await self._safe_max_event_seq(dispatch_id)
+                new_handle = _LiveHandle(
+                    dispatch_id=dispatch_id,
+                    task_id=tid,
+                    manager_id=manager_id,
+                    seat_key=seat_key,
+                    role_kind=str(item["role_kind"]),
+                    role_key=str(item["role_key"]),
+                    session=session,
+                    prompt_signature=sig,
+                    run_id=run_id,
+                    work_dir=effective_work_dir,
+                    dispatch_kind="task",
+                    specialist_id=specialist_id,
+                    project_id=project_id,
+                    chat_session_id=db_chat.worker_chat_thread(dispatch_id),
+                    memory_version_used=memory_version_used,
+                    knowledge_sha256=knowledge_sha256,
+                    base_repo_dir=workspace_id,
+                    worktree_mode=str(item["worktree_mode"]),
+                    role_charter=effective_charter,
+                    owned_paths=list(effective_paths),
+                    keep_open=bool(item["keep_open"]),
+                    state="starting",
+                    generation=self._alloc_handle_generation(),
+                    task_run_no=task_run_no,
+                    last_idle_at=self._clock(),
+                    event_seq=initial_event_seq,
+                    starting_task=current_task,
+                    persist_event_cb=self._schedule_persist_event,
+                    session_spec=session_spec,
+                    launch_settings=getattr(session, "_looper_launch_settings", None),
+                    launch=getattr(session, "_looper_launch", None),
+                    context_receipts=dict((existing or {}).get("context_receipts") or {}) if reused else {},
+                    compaction_gen=int((existing or {}).get("compaction_gen") or 0) if reused else 0,
+                )
+                new_handle.append_event(
+                    "resumed" if reused else "started",
+                    f"{seat_key} ({session.runtime_type}/{session.transport_mode})",
+                    {"reused": reused, "prompt_signature": sig},
+                )
+                self._fenced_dispatches.pop(dispatch_id, None)
+                self._handles[dispatch_id] = new_handle
+                self._by_seat[(tid, seat_key)] = dispatch_id
+                registered = True
+            except BaseException:
+                if not registered:
+                    await self._cleanup_unregistered_session(session, dispatch_id=dispatch_id, run_id=run_id)
+                raise
 
-            bundle = await session_continuation.build_live_worker_catchup(
-                existing,
-                exclude_latest_prompt=str(item["spec"]),
-                reason="worker prompt or profile changed",
-                runtime_root=self._runtime_root,
-                link_id=f"sig-{uuid.uuid4().hex[:8]}",
+            self._publish_state(row, reused=reused)
+            replacement_catchup = ""
+            if (
+                existing is not None
+                and reuse_existing
+                and not reused
+                and int(existing.get("turn_count") or 0) > 0
+            ):
+                from . import session_continuation
+
+                bundle = await session_continuation.build_live_worker_catchup(
+                    existing,
+                    exclude_latest_prompt=str(item["spec"]),
+                    reason="worker prompt or profile changed",
+                    runtime_root=self._runtime_root,
+                    link_id=f"sig-{uuid.uuid4().hex[:8]}",
+                )
+                if bundle is not None:
+                    replacement_catchup = bundle.prompt
+            from . import bot_memory as _bot_memory
+
+            bot_memory_md, bot_memory_ver = await _bot_memory.render_bot_memory_section(
+                manager_id,
+                project_id=project_id,
+                max_chars=2400,
             )
-            if bundle is not None:
-                replacement_catchup = bundle.prompt
-        from . import bot_memory as _bot_memory
-
-        bot_memory_md, bot_memory_ver = await _bot_memory.render_bot_memory_section(
-            manager_id,
-            project_id=project_id,
-            max_chars=2400,
-        )
-        ctx_update = ""
-        ctx_patch: dict[str, Any] = {}
-        if reused:
-            ctx_update, ctx_patch = self._build_worker_context_update(
-                new_handle.context_receipts,
-                prev_knowledge_sha=knowledge_sha256,
-                latest_knowledge_sha=latest_knowledge_sha,
-                latest_knowledge_section=proj_knowledge.prompt_section,
-                prev_memory_ver=memory_version_used,
-                latest_memory_ver=latest_memory_ver,
-                latest_memory_markdown=latest_memory_md,
-                latest_bot_memory_ver=bot_memory_ver,
-                latest_bot_memory_markdown=bot_memory_md,
-                prev_bot_memory_markdown=new_handle.last_bot_memory_markdown,
-                bot_id=manager_id,
+            ctx_update = ""
+            ctx_patch: dict[str, Any] = {}
+            if reused:
+                ctx_update, ctx_patch = self._build_worker_context_update(
+                    new_handle.context_receipts,
+                    prev_knowledge_sha=knowledge_sha256,
+                    latest_knowledge_sha=latest_knowledge_sha,
+                    latest_knowledge_section=proj_knowledge.prompt_section,
+                    prev_memory_ver=memory_version_used,
+                    latest_memory_ver=latest_memory_ver,
+                    latest_memory_markdown=latest_memory_md,
+                    latest_bot_memory_ver=bot_memory_ver,
+                    latest_bot_memory_markdown=bot_memory_md,
+                    prev_bot_memory_markdown=new_handle.last_bot_memory_markdown,
+                    bot_id=manager_id,
+                )
+                if "bot_memory_ver" in ctx_patch and bot_memory_md:
+                    new_handle.pending_bot_memory_markdown = bot_memory_md
+            elif bot_memory_md:
+                ctx_update = f"<context_update>\n{bot_memory_md}\n</context_update>"
+                if bot_memory_ver > 0:
+                    ctx_patch["bot_memory_ver"] = bot_memory_ver
+                    new_handle.pending_bot_memory_markdown = bot_memory_md
+            pb_block, pb_versions = await self._matched_playbooks_for_worker(
+                manager_id,
+                f"{item['role_key']}\n{effective_charter}\n{item['spec']}",
+                new_handle.context_receipts.get("playbooks"),
             )
-            if "bot_memory_ver" in ctx_patch and bot_memory_md:
-                new_handle.pending_bot_memory_markdown = bot_memory_md
-        elif bot_memory_md:
-            ctx_update = f"<context_update>\n{bot_memory_md}\n</context_update>"
-            if bot_memory_ver > 0:
-                ctx_patch["bot_memory_ver"] = bot_memory_ver
-                new_handle.pending_bot_memory_markdown = bot_memory_md
-        pb_block, pb_versions = await self._matched_playbooks_for_worker(
-            manager_id,
-            f"{item['role_key']}\n{effective_charter}\n{item['spec']}",
-            new_handle.context_receipts.get("playbooks"),
-        )
-        if pb_versions:
-            prior_pb = dict(new_handle.context_receipts.get("playbooks") or {})
-            prior_pb.update(pb_versions)
-            ctx_patch["playbooks"] = prior_pb
-        if ctx_patch:
-            new_handle.pending_receipt_patch.update(ctx_patch)
-        prefixes = [
-            p for p in (
-                replacement_catchup,
-                roster_prefix if not reused else "",
-                delta_prefix,
-                ctx_update,
-                pb_block,
-            ) if p
-        ]
-        turn_prompt = "\n\n".join([*prefixes, str(item["spec"])]) if prefixes else str(item["spec"])
-        async with new_handle.lock:
-            self._launch_turn_locked(new_handle, turn_prompt)
-        return row, reused
+            if pb_versions:
+                prior_pb = dict(new_handle.context_receipts.get("playbooks") or {})
+                prior_pb.update(pb_versions)
+                ctx_patch["playbooks"] = prior_pb
+            if ctx_patch:
+                new_handle.pending_receipt_patch.update(ctx_patch)
+            prefixes = [
+                p for p in (
+                    replacement_catchup,
+                    roster_prefix if not reused else "",
+                    delta_prefix,
+                    ctx_update,
+                    pb_block,
+                ) if p
+            ]
+            turn_prompt = "\n\n".join([*prefixes, str(item["spec"])]) if prefixes else str(item["spec"])
+            first_turn = _QueuedTurn(
+                prompt=turn_prompt,
+                message_id=message_id,
+                sinks=[chat_sink] if chat_sink is not None else [],
+            )
+            async with new_handle.lock:
+                launched = self._launch_turn_locked(new_handle, first_turn)
+            if not launched:
+                if chat_sink is not None:
+                    await self._finalize_sinks([chat_sink], "", "released")
+                return {**row, "state": new_handle.state}, reused
+            with contextlib.suppress(Exception):
+                updated_working = await db_live_workers.update_dispatch(
+                    dispatch_id,
+                    {"state": "working", "lease_owner": self._instance_id},
+                )
+                if updated_working is not None:
+                    row = updated_working
+                    self._publish_state(row, reused=reused)
+            return row, reused
+        finally:
+            if new_handle is not None and new_handle.starting_task is current_task:
+                new_handle.starting_task = None
+            if current_task is not None and self._starting_tasks.get(dispatch_id) is current_task:
+                self._starting_tasks.pop(dispatch_id, None)
+            if self._starting_by_seat.get((tid, seat_key)) == dispatch_id:
+                self._starting_by_seat.pop((tid, seat_key), None)
 
     async def _resolve_worker_vault(self, project_id: str | None, role_kind: str) -> Any:
         if not project_id:
@@ -3641,14 +4034,34 @@ class LiveWorkerPool:
             return "", {}
         return "<context_update>\n" + "\n\n".join(parts)[:4000] + "\n</context_update>", patch
 
-    def _launch_turn_locked(self, handle: _LiveHandle, prompt: str) -> None:
+    def _launch_turn_locked(self, handle: _LiveHandle, turn: _QueuedTurn | str) -> bool:
+        """Start the turn driver for ``handle`` only if it is still the live, active owner of its dispatch."""
+        if (
+            handle.fenced
+            or handle.state in ("stopping", "released", "failed")
+            or self._handles.get(handle.dispatch_id) is not handle
+        ):
+            return False
+        if (
+            handle.dispatch_kind == "task"
+            and handle.task_id is not None
+            and self._by_seat.get((handle.task_id, handle.seat_key)) != handle.dispatch_id
+        ):
+            return False
+        queued = _coerce_queued_turn(turn)
+        if handle.chat_sinks:
+            queued.sinks.extend(handle.chat_sinks)
+            handle.chat_sinks.clear()
         handle.turn_seq += 1
         seq = handle.turn_seq
         handle.state = "working"
+        handle.idle_expires_at = None
+        handle.active_turn = queued
         handle.turn_task = asyncio.create_task(
-            self._run_turn_loop(handle, prompt, seq),
+            self._run_turn_loop(handle, queued, seq),
             name=f"live-worker-turn:{handle.task_id}:{handle.seat_key}:{seq}",
         )
+        return True
 
     async def _try_auth_failover(
         self,
@@ -3781,12 +4194,142 @@ class LiveWorkerPool:
                         logger.warning("live worker %s: failed to rebuild session on fallback profile", handle.dispatch_id, exc_info=True)
         return False
 
-    async def _run_turn_loop(self, handle: _LiveHandle, first_prompt: str, turn_seq: int) -> None:
+    async def _run_turn_loop(self, handle: _LiveHandle, first_turn: _QueuedTurn | str, turn_seq: int) -> None:
+        current_turn = _coerce_queued_turn(first_turn)
+        expected_gen = handle.generation
+        current_task = asyncio.current_task()
+        try:
+            await self._run_turn_loop_body(handle, current_turn, turn_seq, expected_gen)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "live worker %s (%s) turn driver failed unexpectedly during settlement",
+                handle.dispatch_id,
+                handle.seat_key,
+                exc_info=True,
+            )
+            await self._handle_turn_driver_failure(handle, expected_gen=expected_gen, exc=exc)
+        finally:
+            if handle.turn_task is current_task:
+                handle.turn_task = None
+            await self._converge_exited_turn_driver(handle, expected_gen=expected_gen)
+
+    async def _handle_turn_driver_failure(
+        self,
+        handle: _LiveHandle,
+        *,
+        expected_gen: int,
+        exc: Exception,
+    ) -> None:
+        sinks_to_fail: list[Any] = []
+        evicted = False
+        async with handle.lock:
+            if self._handles.get(handle.dispatch_id) is handle and handle.generation == expected_gen:
+                self._handles.pop(handle.dispatch_id, None)
+                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
+                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                handle.state = "failed"
+                handle.idle_expires_at = None
+                self._archived_events[handle.dispatch_id] = handle.events
+                self._archived_events.move_to_end(handle.dispatch_id)
+                while len(self._archived_events) > 64:
+                    self._archived_events.popitem(last=False)
+                sinks_to_fail = self._collect_handle_sinks(handle, clear=True)
+                evicted = True
+        if not evicted:
+            return
+        err_msg = f"Worker turn settlement failed: {type(exc).__name__}: {exc}"
+        await self._finalize_sinks(sinks_to_fail, err_msg, "failed")
+        updated_row: dict[str, Any] | None = None
+        for attempt in range(2):
+            if self._handles.get(handle.dispatch_id) is not None:
+                break
+            try:
+                updated_row = await db_live_workers.update_dispatch(
+                    handle.dispatch_id,
+                    {
+                        "state": "failed",
+                        "last_outcome": "failed",
+                        "last_summary": err_msg[:1000],
+                        "idle_expires_at": None,
+                        "ended_at": datetime.now(timezone.utc),
+                    },
+                )
+                break
+            except Exception:
+                if attempt == 0:
+                    await asyncio.sleep(0)
+                else:
+                    logger.warning(
+                        "live worker %s: failed to persist failure state after turn driver crash",
+                        handle.dispatch_id,
+                        exc_info=True,
+                    )
+        if updated_row is not None:
+            self._publish_state(updated_row)
+        await self._stop_handle_resources(handle)
+
+    async def _converge_exited_turn_driver(self, handle: _LiveHandle, *, expected_gen: int) -> None:
+        """Final safety net ensuring an exited driver never leaves a handle stuck in ``working``."""
+        sinks_to_fail: list[Any] = []
+        evicted = False
+        async with handle.lock:
+            if (
+                self._handles.get(handle.dispatch_id) is handle
+                and handle.generation == expected_gen
+                and handle.state == "working"
+            ):
+                self._handles.pop(handle.dispatch_id, None)
+                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == handle.dispatch_id:
+                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                handle.state = "failed"
+                handle.idle_expires_at = None
+                sinks_to_fail = self._collect_handle_sinks(handle, clear=True)
+                evicted = True
+        if evicted:
+            await self._finalize_sinks(sinks_to_fail, "Worker turn exited unexpectedly", "failed")
+            await self._stop_handle_resources(handle)
+
+    async def _stop_handle_resources(self, handle: _LiveHandle) -> None:
+        try:
+            await handle.session.stop()
+        except Exception:
+            logger.debug("error stopping live worker session %s", handle.dispatch_id, exc_info=True)
+        if handle.launch is not None:
+            from . import credential_broker
+            from .llmrec import LlmrecRoute, control as llmrec_control
+
+            llmrec_route = getattr(handle.launch, "llmrec", None)
+            if isinstance(llmrec_route, LlmrecRoute):
+                llmrec_control.end_route(llmrec_route.id)
+            with contextlib.suppress(Exception):
+                await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
+        if self._room_ops is not None:
+            with contextlib.suppress(Exception):
+                self._room_ops.revoke_run(handle.run_id)
+
+    async def _run_turn_loop_body(
+        self,
+        handle: _LiveHandle,
+        first_turn: _QueuedTurn,
+        turn_seq: int,
+        expected_gen: int,
+    ) -> None:
         del turn_seq
-        current_prompt: str | None = first_prompt
+        current_turn: _QueuedTurn | None = first_turn
         tried_pool_accounts: set[str] = set()
         tried_profiles: set[str] = set()
-        while current_prompt is not None:
+        while current_turn is not None:
+            if (
+                handle.fenced
+                or handle.state in ("stopping", "released", "failed")
+                or self._handles.get(handle.dispatch_id) is not handle
+                or handle.generation != expected_gen
+            ):
+                return
+            current_prompt = current_turn.prompt
+            handle.active_turn = current_turn
             delta_task_id = handle.task_id or f"direct:{handle.dispatch_id}"
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
             turn_started_mono = self._clock()
@@ -3895,7 +4438,10 @@ class LiveWorkerPool:
                 )
 
             async def _sink_notify(method: str, *args: Any, **kwargs: Any) -> None:
-                for sink in list(handle.chat_sinks):
+                active = current_turn
+                if active is None:
+                    return
+                for sink in list(active.sinks):
                     fn = getattr(sink, method, None)
                     if callable(fn):
                         with contextlib.suppress(Exception):
@@ -4408,10 +4954,23 @@ class LiveWorkerPool:
                             "seat_key": handle.seat_key,
                         })
 
-                    if notify_sinks_start:
-                        for sink in list(handle.chat_sinks):
+                    if notify_sinks_start and current_turn is not None:
+                        for sink in list(current_turn.sinks):
                             with contextlib.suppress(Exception):
                                 await sink.on_turn_started(can_stop=True, can_steer=bool(handle.session.can_steer))
+
+                    if (
+                        handle.fenced
+                        or handle.state in ("stopping", "released", "failed")
+                        or self._handles.get(handle.dispatch_id) is not handle
+                        or handle.generation != expected_gen
+                    ):
+                        return (
+                            LiveTurnResult(outcome="failed", summary="worker released before turn started", interrupted=True),
+                            llm_record_id,
+                            _zero_attempt_telemetry(),
+                            False,
+                        )
 
                     try:
                         attempt_result = await handle.session.run_turn(attempt_prompt, _on_event)
@@ -4562,7 +5121,7 @@ class LiveWorkerPool:
                     if llm_record_id is not None and not attempt_settled:
                         _flush_pending_deltas_to_trace()
                         cancel_reason = handle.cancel_reason or (
-                            "task_ended" if self._is_task_ended(handle.task_id) else "cancelled"
+                            "task_ended" if self._is_task_ended(handle.task_id, run_no=handle.task_run_no) else "cancelled"
                         )
                         cancel_error = f"cancelled ({cancel_reason})" if cancel_reason != "cancelled" else "cancelled"
                         if not saw_result_event:
@@ -4795,11 +5354,13 @@ class LiveWorkerPool:
                     continue
 
             sinks_to_finalize: list[Any] = []
+            cancelled_pending_sinks: list[Any] = []
             updated_row: dict[str, Any] | None = None
             async with handle.lock:
                 if (
                     handle.fenced
                     or self._handles.get(handle.dispatch_id) is not handle
+                    or handle.generation != expected_gen
                     or handle.state in ("stopping", "released")
                 ):
                     return
@@ -4850,10 +5411,18 @@ class LiveWorkerPool:
                     "last_outcome": result.outcome,
                     "last_summary": summary,
                     "files_modified": files,
+                    "lease_owner": self._instance_id,
                 }
 
-                if handle.pending_prompts and (budget_blocked or self._is_task_ended(handle.task_id)):
+                if handle.pending_prompts and (budget_blocked or self._is_task_ended(handle.task_id, run_no=handle.task_run_no)):
+                    for dropped in list(handle.pending_prompts):
+                        dropped_turn = _coerce_queued_turn(dropped)
+                        cancelled_pending_sinks.extend(dropped_turn.sinks)
+                        dropped_turn.sinks.clear()
                     handle.pending_prompts.clear()
+
+                sinks_to_finalize = list(current_turn.sinks)
+                current_turn.sinks.clear()
 
                 if handle.pending_prompts:
                     updated_row = await db_live_workers.update_dispatch(
@@ -4863,10 +5432,10 @@ class LiveWorkerPool:
                     self._flush_dispatch_deltas(handle.dispatch_id)
                     if updated_row is not None:
                         self._publish_state(updated_row)
-                    if handle.chat_sinks:
-                        sinks_to_finalize = [handle.chat_sinks.pop(0)]
                     handle.turn_seq += 1
-                    current_prompt = handle.pending_prompts.popleft()
+                    next_turn = _coerce_queued_turn(handle.pending_prompts.popleft())
+                    handle.active_turn = next_turn
+                    current_turn = next_turn
                     for sink in sinks_to_finalize:
                         with contextlib.suppress(Exception):
                             await sink.on_final(summary, "answered" if result.outcome == "succeeded" else "failed")
@@ -4881,6 +5450,7 @@ class LiveWorkerPool:
                     next_state = "failed" if (result.outcome == "failed" and not result.interrupted) else "idle"
                 handle.state = next_state
                 handle.last_idle_at = self._clock()
+                handle.idle_expires_at = idle_expires_at if next_state == "idle" else None
                 handle.append_event(
                     "error" if (next_state == "failed" or auth_offline) else "done",
                     summary[:500],
@@ -4917,10 +5487,11 @@ class LiveWorkerPool:
                 )
                 if updated_row is not None:
                     self._publish_state(updated_row)
+                handle.active_turn = None
                 if handle.chat_sinks:
-                    sinks_to_finalize = list(handle.chat_sinks)
+                    sinks_to_finalize.extend(handle.chat_sinks)
                     handle.chat_sinks.clear()
-                current_prompt = None
+                current_turn = None
 
             for sink in sinks_to_finalize:
                 with contextlib.suppress(Exception):
@@ -4928,6 +5499,9 @@ class LiveWorkerPool:
                         result.summary or "",
                         "answered" if result.outcome == "succeeded" else ("interrupted" if result.interrupted else "failed"),
                     )
+            if cancelled_pending_sinks:
+                drop_reason = "budget limit reached" if budget_blocked else "task ended"
+                await self._finalize_sinks(cancelled_pending_sinks, drop_reason, "failed")
 
             if handle.task_id is not None:
                 if handle.role_kind == "review":
@@ -5108,9 +5682,15 @@ class LiveWorkerPool:
         idle_handles = [h for h in self._handles.values() if h.state == "idle"]
         if len(idle_handles) <= cap:
             return
+        # Snapshot candidate (handle, turn_seq) pairs before awaiting room queries so a woken handle is never evicted.
+        snapshot_candidates = [
+            (h, h.turn_seq)
+            for h in idle_handles
+            if not h.keep_open and h.dispatch_id != exclude_dispatch_id
+        ]
         # Prioritize evicting direct_chat first, then task seats without open room threads, then oldest idle.
         open_thread_seats: set[tuple[str, str]] = set()
-        task_ids = {h.task_id for h in idle_handles if h.task_id and h.dispatch_kind == "task"}
+        task_ids = {h.task_id for h, _ in snapshot_candidates if h.task_id and h.dispatch_kind == "task"}
         for tid in task_ids:
             try:
                 rows = await db_room.messages(tid)
@@ -5124,7 +5704,8 @@ class LiveWorkerPool:
             except Exception:
                 pass
 
-        def _eviction_key(h: _LiveHandle) -> tuple[int, float]:
+        def _eviction_key(pair: tuple[_LiveHandle, int]) -> tuple[int, float]:
+            h, _ = pair
             if h.dispatch_kind == "direct_chat" or h.task_id is None:
                 tier = 0
             elif (h.task_id, h.seat_key) not in open_thread_seats and (h.task_id, h.role_key) not in open_thread_seats:
@@ -5133,14 +5714,88 @@ class LiveWorkerPool:
                 tier = 2
             return (tier, h.last_idle_at)
 
-        candidates = sorted(
-            (h for h in idle_handles if not h.keep_open and h.dispatch_id != exclude_dispatch_id),
-            key=_eviction_key,
-        )
+        candidates = sorted(snapshot_candidates, key=_eviction_key)
         over = len(idle_handles) - cap
-        for victim in candidates[:over]:
+        evicted = 0
+        for victim, victim_seq in candidates:
+            if evicted >= over:
+                break
             logger.info("evicting LRU idle live worker %s (%s)", victim.dispatch_id, victim.seat_key)
-            await self._release_handle(victim.dispatch_id, persist=True, cleanup_worktree=False, reason="slot_evicted")
+            if await self._evict_idle_handle(
+                victim.dispatch_id,
+                expected_handle=victim,
+                expected_turn_seq=victim_seq,
+                require_expired=False,
+                reason="slot_evicted",
+            ):
+                evicted += 1
+
+    async def _evict_idle_handle(
+        self,
+        dispatch_id: str,
+        *,
+        expected_handle: _LiveHandle | None = None,
+        expected_turn_seq: int | None = None,
+        now: datetime | None = None,
+        require_expired: bool = False,
+        reason: str = "idle_reaped",
+    ) -> bool:
+        """Conditionally evict an idle handle only if it is still idle, non-keep-open, and matches snapshot."""
+        cutoff = now or datetime.now(timezone.utc)
+        handle = self._handles.get(dispatch_id)
+        if handle is not None:
+            if expected_handle is not None and handle is not expected_handle:
+                return False
+            sinks_to_finalize: list[Any] = []
+            claimed = False
+            async with handle.lock:
+                if (
+                    self._handles.get(dispatch_id) is handle
+                    and handle.state == "idle"
+                    and not handle.keep_open
+                    and not handle.pending_prompts
+                    and (handle.turn_task is None or handle.turn_task.done())
+                    and (expected_turn_seq is None or handle.turn_seq == expected_turn_seq)
+                    and (
+                        not require_expired
+                        or (handle.idle_expires_at is not None and handle.idle_expires_at <= cutoff)
+                    )
+                ):
+                    self._flush_dispatch_deltas(dispatch_id)
+                    self._handles.pop(dispatch_id, None)
+                    if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == dispatch_id:
+                        self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                    self._archived_events[dispatch_id] = handle.events
+                    self._archived_events.move_to_end(dispatch_id)
+                    while len(self._archived_events) > 64:
+                        self._archived_events.popitem(last=False)
+                    handle.state = "released"
+                    handle.idle_expires_at = None
+                    handle.cancel_reason = reason
+                    sinks_to_finalize = self._collect_handle_sinks(handle, clear=True)
+                    claimed = True
+            if not claimed:
+                return False
+            await self._finalize_sinks(sinks_to_finalize, "", "released")
+            await self._stop_handle_resources(handle)
+            row = await db_live_workers.release_idle_dispatch_if_still_idle(
+                dispatch_id,
+                require_expired_before=cutoff if require_expired else None,
+            )
+            if row is not None:
+                self._publish_state(row)
+            return True
+
+        if expected_handle is not None:
+            return False
+        row = await db_live_workers.release_idle_dispatch_if_still_idle(
+            dispatch_id,
+            require_expired_before=cutoff if require_expired else None,
+        )
+        if row is not None:
+            self._publish_state(row)
+            return True
+        return False
 
     async def _release_handle(
         self,
@@ -5151,38 +5806,36 @@ class LiveWorkerPool:
         reason: str | None = None,
     ) -> dict[str, Any] | None:
         self._flush_dispatch_deltas(dispatch_id)
-        handle = self._handles.pop(dispatch_id, None)
+        current = asyncio.current_task()
+        starting_task = self._starting_tasks.get(dispatch_id)
+        handle = self._handles.get(dispatch_id)
+        sinks_to_finalize: list[Any] = []
         if handle is not None:
-            self._archived_events[dispatch_id] = handle.events
-            self._archived_events.move_to_end(dispatch_id)
-            while len(self._archived_events) > 64:
-                self._archived_events.popitem(last=False)
-            handle.state = "released"
-            handle.pending_prompts.clear()
-            for sink in list(handle.chat_sinks):
-                with contextlib.suppress(Exception):
-                    await sink.on_final("", "released")
-            handle.chat_sinks.clear()
-            if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == dispatch_id:
-                self._by_seat.pop((handle.task_id, handle.seat_key), None)
-            if handle.turn_task is not None and not handle.turn_task.done() and handle.turn_task is not asyncio.current_task():
+            async with handle.lock:
+                if self._handles.get(dispatch_id) is handle:
+                    self._handles.pop(dispatch_id, None)
+                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == dispatch_id:
+                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                self._archived_events[dispatch_id] = handle.events
+                self._archived_events.move_to_end(dispatch_id)
+                while len(self._archived_events) > 64:
+                    self._archived_events.popitem(last=False)
+                handle.state = "released"
+                handle.idle_expires_at = None
+                handle.cancel_reason = reason or "cancelled"
+                sinks_to_finalize = self._collect_handle_sinks(handle, clear=True)
+                if handle.starting_task is not None and starting_task is None:
+                    starting_task = handle.starting_task
+        if starting_task is not None and not starting_task.done() and starting_task is not current:
+            starting_task.cancel()
+            await asyncio.gather(starting_task, return_exceptions=True)
+        if handle is not None:
+            await self._finalize_sinks(sinks_to_finalize, "", "released")
+            if handle.turn_task is not None and not handle.turn_task.done() and handle.turn_task is not current:
                 handle.cancel_reason = reason or "cancelled"
                 handle.turn_task.cancel()
                 await asyncio.gather(handle.turn_task, return_exceptions=True)
-            try:
-                await handle.session.stop()
-            except Exception:
-                logger.debug("error stopping live worker session %s", dispatch_id, exc_info=True)
-            if handle.launch is not None:
-                from . import credential_broker
-                from .llmrec import LlmrecRoute, control as llmrec_control
-
-                llmrec_route = getattr(handle.launch, "llmrec", None)
-                if isinstance(llmrec_route, LlmrecRoute):
-                    llmrec_control.end_route(llmrec_route.id)
-                await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
-            if self._room_ops is not None:
-                self._room_ops.revoke_run(handle.run_id)
+            await self._stop_handle_resources(handle)
             if cleanup_worktree and handle.worktree_mode == "worktree" and handle.base_repo_dir:
                 await self._archive_worktree_diff_before_cleanup(
                     dispatch_id=handle.dispatch_id,
@@ -5210,8 +5863,13 @@ class LiveWorkerPool:
 
     async def consensus_status(self, task_id: str) -> dict[str, Any]:
         """Compute All-Seats Consensus for ``task_id`` across active seats and unresolved room concern threads."""
+        await self.reconcile_orphaned_dispatches(task_id=task_id)
         rows = await db_live_workers.list_dispatches(task_id=task_id)
-        working_seats = [str(r["seat_key"]) for r in rows if r["state"] in ("starting", "working")]
+        working_seats = [
+            str(r["seat_key"])
+            for r in rows
+            if r["state"] in ("starting", "working") and not self._is_orphan_row(r)
+        ]
         agreed_seats: list[str] = []
         for r in rows:
             if r["state"] not in ("idle", "released") or r.get("last_outcome") == "failed":
@@ -5488,7 +6146,33 @@ class LiveWorkerPool:
                 }
         if not targets:
             raise OpError(ErrorCode.NOT_FOUND, f"no live worker matching {to!r} in task {task_id!r}")
+        start_token = self._begin_starting_op("send to live worker")
+        try:
+            return await self._send_to_worker_targets(
+                task_id=task_id,
+                to=to,
+                targets=targets,
+                text=text,
+                kind=kind,
+                delivery=delivery,
+                interrupt=interrupt,
+                keep_open=keep_open,
+            )
+        finally:
+            self._end_starting_op(start_token)
 
+    async def _send_to_worker_targets(
+        self,
+        *,
+        task_id: str,
+        to: str,
+        targets: Sequence[Mapping[str, Any]],
+        text: str,
+        kind: str,
+        delivery: str,
+        interrupt: bool,
+        keep_open: bool | None,
+    ) -> dict[str, Any]:
         formatted = f"[{kind.upper()}] {text}" if kind and kind != "instruct" else text
         matched_ids: list[str] = []
         delivery_modes: list[str] = []
@@ -5507,24 +6191,29 @@ class LiveWorkerPool:
                 async with handle.lock:
                     if keep_open is not None:
                         handle.keep_open = bool(keep_open)
+                        if handle.keep_open:
+                            handle.idle_expires_at = None
 
-                    if handle.state == "idle":
-                        updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
+                    if handle.state == "idle" and self._handles.get(did) is handle:
+                        updated_row = await db_live_workers.update_dispatch(
+                            did,
+                            {"state": "working", "idle_expires_at": None, "lease_owner": self._instance_id},
+                        )
                         ev_kind = "room" if kind == "room" else "turn_start"
                         handle.append_event(ev_kind, formatted[:500], {"kind": kind, "message_id": message_id})
-                        self._launch_turn_locked(handle, formatted)
-                        self.clear_coordinator_retry(task_id)
-                        if updated_row is not None:
-                            self._publish_state(updated_row)
-                        delivery_modes.append("dispatched_idle")
-                        interrupt_statuses.append("dispatched_idle")
-                        fallback_reasons.append("worker_idle" if delivery == "steer" else None)
-                        continue
+                        if self._launch_turn_locked(handle, _QueuedTurn(prompt=formatted, message_id=str(message_id))):
+                            self.clear_coordinator_retry(task_id)
+                            if updated_row is not None:
+                                self._publish_state(updated_row)
+                            delivery_modes.append("dispatched_idle")
+                            interrupt_statuses.append("dispatched_idle")
+                            fallback_reasons.append("worker_idle" if delivery == "steer" else None)
+                            continue
 
-                    if handle.state == "working":
+                    if self._is_driver_alive(handle):
                         if interrupt:
                             expected_seq = handle.turn_seq
-                            handle.pending_prompts.append(formatted)
+                            handle.pending_prompts.append(_QueuedTurn(prompt=formatted, message_id=str(message_id)))
                             interrupted = await handle.session.interrupt() if handle.turn_seq == expected_seq else False
                             handle.append_event("interrupt", formatted[:500], {"interrupted": interrupted, "message_id": message_id})
                             mode = "interrupted" if interrupted else "queued_after_turn"
@@ -5549,7 +6238,7 @@ class LiveWorkerPool:
                                 interrupt_statuses.append("steered")
                                 fallback_reasons.append(None)
                                 continue
-                            handle.pending_prompts.append(formatted)
+                            handle.pending_prompts.append(_QueuedTurn(prompt=formatted, message_id=str(message_id)))
                             handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
                             delivery_modes.append("queued_after_turn")
                             interrupt_statuses.append("queued_after_turn")
@@ -5558,7 +6247,7 @@ class LiveWorkerPool:
 
                         if delivery == "steer" and handle.session.transport_mode == "duplex_chat":
                             expected_seq = handle.turn_seq
-                            handle.pending_prompts.append(formatted)
+                            handle.pending_prompts.append(_QueuedTurn(prompt=formatted, message_id=str(message_id)))
                             interrupted = await handle.session.interrupt() if handle.turn_seq == expected_seq else False
                             handle.append_event("interrupt", formatted[:500], {"stage": "soft_preempt", "interrupted": interrupted, "message_id": message_id})
                             delivery_modes.append("soft_preempted" if interrupted else "queued_after_turn")
@@ -5566,12 +6255,19 @@ class LiveWorkerPool:
                             fallback_reasons.append("runtime_no_mid_turn_input")
                             continue
 
-                        handle.pending_prompts.append(formatted)
+                        handle.pending_prompts.append(_QueuedTurn(prompt=formatted, message_id=str(message_id)))
                         handle.append_event("turn_start", formatted[:500], {"stage": "queued", "kind": kind, "message_id": message_id})
                         delivery_modes.append("queued_after_turn")
                         interrupt_statuses.append("queued_after_turn")
                         fallback_reasons.append("runtime_no_mid_turn_input" if delivery == "steer" else None)
                         continue
+
+                    if handle.state == "working" and self._handles.get(did) is handle:
+                        # Driver already exited; evict dead handle before cold-resuming.
+                        self._handles.pop(did, None)
+                        if self._by_seat.get((task_id, handle.seat_key)) == did:
+                            self._by_seat.pop((task_id, handle.seat_key), None)
+                        handle.state = "failed"
 
             # Released or cold row: resume with stored provider_session_id!
             task = await db_tasks.get_task(task_id)
@@ -5648,12 +6344,18 @@ class LiveWorkerPool:
         if handle is not None:
             handle.fenced = True
             handle.state = "failed"
-            handle.pending_prompts.clear()
+            handle.idle_expires_at = None
+            sinks_to_fail = self._collect_handle_sinks(handle, clear=True)
             handle.append_event("error", clean_reason, {"stage": "abandoned", "fenced": True})
             self._archived_events[did] = deque(handle.events, maxlen=EVENT_RING_SIZE)
             self._archived_events.move_to_end(did)
             while len(self._archived_events) > 256:
                 self._archived_events.popitem(last=False)
+            if sinks_to_fail:
+                await self._finalize_sinks(sinks_to_fail, clean_reason, "failed")
+            st = handle.starting_task or self._starting_tasks.get(did)
+            if st is not None and not st.done() and st is not asyncio.current_task():
+                st.cancel()
 
             async def _best_effort_stop() -> None:
                 try:
@@ -5782,6 +6484,8 @@ class LiveWorkerPool:
         *,
         expected_gen: int | None = None,
     ) -> None:
+        if self._is_draining():
+            return
         if expected_gen is not None and self._review_generation.get(task_id, 0) != expected_gen:
             return
         task = await db_live_workers.get_task_coordinator(task_id)
@@ -6255,11 +6959,17 @@ class LiveWorkerPool:
 
     async def room_members(self, task_id: str) -> list[Member]:
         """Expose live worker seats as ``room.Member`` entries for ``RoomService``."""
+        await self.reconcile_orphaned_dispatches(task_id=task_id)
         rows = await db_live_workers.list_dispatches(task_id=task_id)
         members: list[Member] = []
         for row in rows:
             state = str(row["state"])
-            presence = Presence.ONLINE if state in ("starting", "working", "idle") else Presence.OFFLINE
+            if self._is_orphan_row(row):
+                presence = Presence.OFFLINE
+                step_status = "recovering" if not self._startup_recovery_completed else "released"
+            else:
+                presence = Presence.ONLINE if state in ("starting", "working", "idle") else Presence.OFFLINE
+                step_status = state
             kind = MemberKind.REVIEW if row["role_kind"] == "review" else MemberKind.WORK
             members.append(
                 Member(
@@ -6267,7 +6977,7 @@ class LiveWorkerPool:
                     role=str(row.get("role_key") or "worker"),
                     kind=kind,
                     step_key=str(row["seat_key"]),
-                    step_status=state,
+                    step_status=step_status,
                     presence=presence,
                     run=f"live-{row['id']}" if presence is Presence.ONLINE else None,
                     since=row.get("updated_at"),
@@ -6282,12 +6992,16 @@ class LiveWorkerPool:
         message: Mapping[str, Any],
         *,
         wake_idle: bool = True,
+        run_no: int | None = None,
     ) -> str | None:
         """Deliver a full inline room payload to a Live Worker seat with concurrency safety and cold-wake throttling.
 
         Returns one of ``'steered'``, ``'queued'``, ``'woken'``, ``'resumed'``, ``'suppressed'``, ``'ignored'``,
         or ``None`` if ``(task_id, seat_key)`` is not a live worker dispatch.
         """
+        if self._is_draining():
+            return "ignored"
+
         did = self._by_seat.get((task_id, seat_key))
         row = None
         if did is None:
@@ -6296,21 +7010,36 @@ class LiveWorkerPool:
                 return None
             did = str(row["id"])
 
-        if self._is_task_ended(task_id):
+        pre_handle = self._handles.get(did)
+        eff_run_no = (
+            int(run_no)
+            if run_no is not None
+            else (pre_handle.task_run_no if pre_handle is not None and pre_handle.task_run_no is not None else self._task_run_nos.get(task_id))
+        )
+        if self._is_task_ended(task_id, run_no=eff_run_no):
             return "ignored"
 
         inline_msg = format_room_message_payload(message)
         msg_id = int(message["id"]) if message.get("id") is not None else 0
 
         async with self._seat_lock(task_id, seat_key):
-            if self._is_task_ended(task_id):
+            if self._is_draining():
                 return "ignored"
             # Re-check handle under per-seat lock to prevent double cold-resume races.
             did = self._by_seat.get((task_id, seat_key)) or did
             handle = self._handles.get(did)
+            eff_run_no = (
+                int(run_no)
+                if run_no is not None
+                else (handle.task_run_no if handle is not None and handle.task_run_no is not None else self._task_run_nos.get(task_id))
+            )
+            if self._is_task_ended(task_id, run_no=eff_run_no):
+                return "ignored"
             if handle is not None:
+                if run_no is not None and handle.task_run_no is not None and int(run_no) < handle.task_run_no:
+                    return "ignored"
                 async with handle.lock:
-                    if handle.state == "working":
+                    if self._is_driver_alive(handle):
                         if handle.session.can_steer:
                             res = await handle.session.steer(inline_msg)
                             if res is DeliveryResult.ACCEPTED:
@@ -6330,25 +7059,44 @@ class LiveWorkerPool:
                         if not wake_idle:
                             return "suppressed"
                         # NEVER interrupt an active turn for a room message; queue cleanly after current turn!
-                        handle.pending_prompts.append(inline_msg)
+                        handle.pending_prompts.append(_QueuedTurn(prompt=inline_msg, message_id=str(msg_id) if msg_id else None))
                         handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "queued"})
                         if msg_id:
                             with contextlib.suppress(Exception):
                                 await db_room.mark_read(task_id, seat_key, msg_id)
                         return "queued"
 
-                    if handle.state == "idle":
+                    if handle.state == "idle" and self._handles.get(did) is handle:
                         if not wake_idle:
                             return "suppressed"
-                        updated_row = await db_live_workers.update_dispatch(did, {"state": "working", "idle_expires_at": None})
-                        handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "woken"})
-                        self._launch_turn_locked(handle, inline_msg)
+                        start_token = self._begin_starting_op("wake idle worker for room message")
+                        try:
+                            updated_row = await db_live_workers.update_dispatch(
+                                did,
+                                {"state": "working", "idle_expires_at": None, "lease_owner": self._instance_id},
+                            )
+                            handle.append_event("room", inline_msg[:500], {"message_id": msg_id, "delivery_state": "woken"})
+                            launched = self._launch_turn_locked(
+                                handle,
+                                _QueuedTurn(prompt=inline_msg, message_id=str(msg_id) if msg_id else None),
+                            )
+                        finally:
+                            self._end_starting_op(start_token)
+                        if not launched:
+                            return "ignored"
                         if updated_row is not None:
                             self._publish_state(updated_row)
                         if msg_id:
                             with contextlib.suppress(Exception):
                                 await db_room.mark_read(task_id, seat_key, msg_id)
                         return "woken"
+
+                    if handle.state == "working" and self._handles.get(did) is handle:
+                        # Driver already exited; evict dead handle before considering cold resume.
+                        self._handles.pop(did, None)
+                        if self._by_seat.get((task_id, seat_key)) == did:
+                            self._by_seat.pop((task_id, seat_key), None)
+                        handle.state = "failed"
 
             if not wake_idle:
                 return "suppressed"
@@ -6361,7 +7109,13 @@ class LiveWorkerPool:
             task = await db_tasks.get_task(task_id)
             if task is None or str(task.get("status") or "").lower() in ("completed", "failed", "cancelled", "stopped"):
                 if task is not None:
-                    self._mark_task_ended(task_id)
+                    self._mark_task_ended(
+                        task_id,
+                        run_no=int(task["run_no"]) if task.get("run_no") is not None else eff_run_no,
+                    )
+                return "ignored"
+            task_run_no = int(task["run_no"]) if task.get("run_no") is not None else eff_run_no
+            if self._is_task_ended(task_id, run_no=task_run_no):
                 return "ignored"
 
             now = self._clock()
@@ -6938,6 +7692,7 @@ class LiveWorkerPool:
         prompt_text: str,
         manager_id: str = DEFAULT_MANAGER_ID,
         chat_sink: Any = None,
+        message_id: str | None = None,
         before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, Any], _LiveHandle, str]:
         """Start or reuse a ``direct_chat`` dispatch (``task_id IS NULL``) for a resident specialist.
@@ -6947,6 +7702,31 @@ class LiveWorkerPool:
         or leak duplicate worktrees. Orphan active DB rows (no live in-memory handle) are safely
         reused in place.
         """
+        start_token = self._begin_starting_op("start direct chat live worker")
+        try:
+            return await self._ensure_direct_chat_dispatch_impl(
+                specialist_id,
+                project_id=project_id,
+                prompt_text=prompt_text,
+                manager_id=manager_id,
+                chat_sink=chat_sink,
+                message_id=message_id,
+                before_launch=before_launch,
+            )
+        finally:
+            self._end_starting_op(start_token)
+
+    async def _ensure_direct_chat_dispatch_impl(
+        self,
+        specialist_id: str,
+        *,
+        project_id: str | None = None,
+        prompt_text: str,
+        manager_id: str = DEFAULT_MANAGER_ID,
+        chat_sink: Any = None,
+        message_id: str | None = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> tuple[dict[str, Any], _LiveHandle, str]:
         spec_row = await db_specialists.get_specialist(specialist_id)
         if spec_row is None:
             raise OpError(ErrorCode.NOT_FOUND, f"resident specialist {specialist_id!r} not found")
@@ -7119,88 +7899,102 @@ class LiveWorkerPool:
                         routing_text=str(prompt_text or "").strip()[:1000] or None,
                     )
                 )
-                row = await db_live_workers.upsert_direct_chat_dispatch({
-                    "id": dispatch_id,
-                    "manager_id": manager_id,
-                    "coordinator_session_key": None,
-                    "seat_key": seat_key,
-                    "role_kind": role_kind,
-                    "role_key": role_key,
-                    "role_charter": str(spec_resolved.get("charter") or ""),
-                    "title": str(spec_resolved.get("display_name") or seat_key),
-                    "spec": prompt_text,
-                    "profile_id": spec_resolved.get("profile_id"),
-                    "worktree_mode": worktree_mode,
-                    "work_dir": effective_work_dir,
-                    "workspace_id": workspace_id,
-                    "owned_paths": owned_paths,
-                    "state": "working",
-                    "keep_open": False,
-                    "transport_mode": session.transport_mode,
-                    "prompt_signature": sig,
-                    "provider_session_id": resume_sid,
-                    "runtime_type": session.runtime_type,
-                    "turn_count": int(latest.get("turn_count") or 0) if (reusable and latest) else 0,
-                    "cached_input_tokens": int(latest.get("cached_input_tokens") or 0) if (reusable and latest) else 0,
-                    "total_input_tokens": int(latest.get("total_input_tokens") or 0) if (reusable and latest) else 0,
-                    "last_outcome": latest.get("last_outcome") if (reusable and latest) else None,
-                    "last_summary": latest.get("last_summary") if (reusable and latest) else None,
-                    "files_modified": list(latest.get("files_modified") or ()) if (reusable and latest) else [],
-                    "review_mode": "on_demand",
-                    "idle_expires_at": None,
-                    "ended_at": None,
-                    "specialist_id": specialist_id,
-                    "project_id": eff_project_id,
-                    "chat_session_id": chat_session_id,
-                    "memory_version_used": memory_version_used,
-                    "knowledge_sha256": knowledge_sha256,
-                })
-                initial_seq = await self._safe_max_event_seq(dispatch_id)
-                new_handle = _LiveHandle(
-                    dispatch_id=dispatch_id,
-                    task_id=None,
-                    manager_id=manager_id,
-                    seat_key=seat_key,
-                    role_kind=role_kind,
-                    role_key=role_key,
-                    session=session,
-                    prompt_signature=sig,
-                    run_id=f"live-{dispatch_id}",
-                    work_dir=effective_work_dir,
-                    dispatch_kind="direct_chat",
-                    specialist_id=specialist_id,
-                    project_id=eff_project_id,
-                    chat_session_id=chat_session_id,
-                    memory_version_used=memory_version_used,
-                    knowledge_sha256=knowledge_sha256,
-                    base_repo_dir=workspace_id,
-                    worktree_mode=worktree_mode,
-                    role_charter=str(spec_resolved.get("charter") or ""),
-                    owned_paths=list(owned_paths),
-                    keep_open=False,
-                    state="working",
-                    last_idle_at=self._clock(),
-                    event_seq=initial_seq,
-                    persist_event_cb=self._schedule_persist_event,
-                    launch_settings=getattr(session, "_looper_launch_settings", None),
-                    launch=getattr(session, "_looper_launch", None),
-                )
-                if before_launch is not None:
-                    await before_launch(chat_session_id)
-                if chat_sink is not None:
-                    if hasattr(chat_sink, "set_session_id"):
+                registered = False
+                try:
+                    row = await db_live_workers.upsert_direct_chat_dispatch({
+                        "id": dispatch_id,
+                        "manager_id": manager_id,
+                        "coordinator_session_key": None,
+                        "seat_key": seat_key,
+                        "role_kind": role_kind,
+                        "role_key": role_key,
+                        "role_charter": str(spec_resolved.get("charter") or ""),
+                        "title": str(spec_resolved.get("display_name") or seat_key),
+                        "spec": prompt_text,
+                        "profile_id": spec_resolved.get("profile_id"),
+                        "worktree_mode": worktree_mode,
+                        "work_dir": effective_work_dir,
+                        "workspace_id": workspace_id,
+                        "owned_paths": owned_paths,
+                        "state": "working",
+                        "keep_open": False,
+                        "transport_mode": session.transport_mode,
+                        "prompt_signature": sig,
+                        "provider_session_id": resume_sid,
+                        "runtime_type": session.runtime_type,
+                        "turn_count": int(latest.get("turn_count") or 0) if (reusable and latest) else 0,
+                        "cached_input_tokens": int(latest.get("cached_input_tokens") or 0) if (reusable and latest) else 0,
+                        "total_input_tokens": int(latest.get("total_input_tokens") or 0) if (reusable and latest) else 0,
+                        "last_outcome": latest.get("last_outcome") if (reusable and latest) else None,
+                        "last_summary": latest.get("last_summary") if (reusable and latest) else None,
+                        "files_modified": list(latest.get("files_modified") or ()) if (reusable and latest) else [],
+                        "review_mode": "on_demand",
+                        "idle_expires_at": None,
+                        "ended_at": None,
+                        "specialist_id": specialist_id,
+                        "project_id": eff_project_id,
+                        "chat_session_id": chat_session_id,
+                        "memory_version_used": memory_version_used,
+                        "knowledge_sha256": knowledge_sha256,
+                        "lease_owner": self._instance_id,
+                    })
+                    initial_seq = await self._safe_max_event_seq(dispatch_id)
+                    new_handle = _LiveHandle(
+                        dispatch_id=dispatch_id,
+                        task_id=None,
+                        manager_id=manager_id,
+                        seat_key=seat_key,
+                        role_kind=role_kind,
+                        role_key=role_key,
+                        session=session,
+                        prompt_signature=sig,
+                        run_id=f"live-{dispatch_id}",
+                        work_dir=effective_work_dir,
+                        dispatch_kind="direct_chat",
+                        specialist_id=specialist_id,
+                        project_id=eff_project_id,
+                        chat_session_id=chat_session_id,
+                        memory_version_used=memory_version_used,
+                        knowledge_sha256=knowledge_sha256,
+                        base_repo_dir=workspace_id,
+                        worktree_mode=worktree_mode,
+                        role_charter=str(spec_resolved.get("charter") or ""),
+                        owned_paths=list(owned_paths),
+                        keep_open=False,
+                        state="starting",
+                        generation=self._alloc_handle_generation(),
+                        last_idle_at=self._clock(),
+                        event_seq=initial_seq,
+                        persist_event_cb=self._schedule_persist_event,
+                        launch_settings=getattr(session, "_looper_launch_settings", None),
+                        launch=getattr(session, "_looper_launch", None),
+                    )
+                    if before_launch is not None:
+                        await before_launch(chat_session_id)
+                    if chat_sink is not None and hasattr(chat_sink, "set_session_id"):
                         chat_sink.set_session_id(chat_session_id)
-                    new_handle.chat_sinks.append(chat_sink)
-                new_handle.append_event(
-                    "resumed" if resume_sid else "started",
-                    f"direct chat with {seat_key} ({session.runtime_type}/{session.transport_mode})",
-                    {"specialist_id": specialist_id, "reused": bool(resume_sid)},
-                    actor="operator",
-                )
-                self._handles[dispatch_id] = new_handle
+                    new_handle.append_event(
+                        "resumed" if resume_sid else "started",
+                        f"direct chat with {seat_key} ({session.runtime_type}/{session.transport_mode})",
+                        {"specialist_id": specialist_id, "reused": bool(resume_sid)},
+                        actor="operator",
+                    )
+                    self._handles[dispatch_id] = new_handle
+                    registered = True
+                except BaseException:
+                    if not registered:
+                        await self._cleanup_unregistered_session(session, dispatch_id=dispatch_id)
+                    raise
                 self._publish_state(row, reused=bool(resume_sid))
+                first_turn = _QueuedTurn(
+                    prompt=prompt_text,
+                    message_id=message_id,
+                    sinks=[chat_sink] if chat_sink is not None else [],
+                )
                 async with new_handle.lock:
-                    self._launch_turn_locked(new_handle, prompt_text)
+                    launched = self._launch_turn_locked(new_handle, first_turn)
+                if not launched and chat_sink is not None:
+                    await self._finalize_sinks([chat_sink], "", "released")
                 return row, new_handle, ("resumed" if resume_sid else "started")
 
     async def _deliver_to_live_handle(
@@ -7214,31 +8008,65 @@ class LiveWorkerPool:
         prompt: str,
         eff_delivery: str,
         chat_sink: Any = None,
+        message_id: str | None = None,
         before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any] | None:
         """Deliver an operator workbench prompt to an already-live handle (idle -> wake, working -> steer/queue)."""
         async with handle.lock:
-            if handle.state not in ("idle", "working"):
+            if self._handles.get(did) is not handle or handle.state not in ("idle", "working"):
                 return None
-            if before_launch is not None:
-                await before_launch(thread_id)
-            if chat_sink is not None:
-                if hasattr(chat_sink, "set_session_id"):
-                    chat_sink.set_session_id(thread_id)
-                handle.chat_sinks.append(chat_sink)
             if handle.state == "idle":
-                updated_row = await db_live_workers.update_dispatch(
-                    did, {"state": "working", "idle_expires_at": None, "chat_session_id": thread_id},
-                )
-                handle.append_event("turn_start", prompt[:500], {"source": "operator_chat"}, actor="operator")
-                self._launch_turn_locked(handle, prompt)
+                start_token = self._begin_starting_op("wake live worker for operator chat")
+                try:
+                    if before_launch is not None:
+                        await before_launch(thread_id)
+                    if chat_sink is not None and hasattr(chat_sink, "set_session_id"):
+                        chat_sink.set_session_id(thread_id)
+                    updated_row = await db_live_workers.update_dispatch(
+                        did,
+                        {
+                            "state": "working",
+                            "idle_expires_at": None,
+                            "chat_session_id": thread_id,
+                            "lease_owner": self._instance_id,
+                        },
+                    )
+                    handle.append_event("turn_start", prompt[:500], {"source": "operator_chat"}, actor="operator")
+                    launched = self._launch_turn_locked(
+                        handle,
+                        _QueuedTurn(
+                            prompt=prompt,
+                            message_id=message_id,
+                            sinks=[chat_sink] if chat_sink is not None else [],
+                        ),
+                    )
+                finally:
+                    self._end_starting_op(start_token)
+                if not launched:
+                    return None
                 if updated_row is not None:
                     self._publish_state(updated_row)
                 return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "woken"}
 
+            if not self._is_driver_alive(handle):
+                # Driver already exited; evict stale handle so caller cold-resumes instead of queuing onto a dead task.
+                self._handles.pop(did, None)
+                if handle.task_id is not None and self._by_seat.get((handle.task_id, handle.seat_key)) == did:
+                    self._by_seat.pop((handle.task_id, handle.seat_key), None)
+                handle.state = "failed"
+                return None
+
+            self._require_not_draining("deliver operator chat to live worker")
+            if before_launch is not None:
+                await before_launch(thread_id)
+            if chat_sink is not None and hasattr(chat_sink, "set_session_id"):
+                chat_sink.set_session_id(thread_id)
+
             if eff_delivery == "steer" and handle.session.can_steer:
                 res = await handle.session.steer(prompt)
                 if res is DeliveryResult.ACCEPTED:
+                    if chat_sink is not None and handle.active_turn is not None:
+                        handle.active_turn.sinks.append(chat_sink)
                     handle.append_event("steer", prompt[:500], {"source": "operator_chat"}, actor="operator")
                     self._publish_delta(
                         task_id=task_id or f"direct:{did}",
@@ -7249,7 +8077,13 @@ class LiveWorkerPool:
                         meta={"source": "operator_chat"},
                     )
                     return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "steered"}
-            handle.pending_prompts.append(prompt)
+            handle.pending_prompts.append(
+                _QueuedTurn(
+                    prompt=prompt,
+                    message_id=message_id,
+                    sinks=[chat_sink] if chat_sink is not None else [],
+                )
+            )
             handle.append_event("turn_start", prompt[:500], {"stage": "queued", "source": "operator_chat"}, actor="operator")
             return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "queued"}
 
@@ -7262,6 +8096,7 @@ class LiveWorkerPool:
         specialist_id: str | None = None,
         project_id: str | None = None,
         delivery: str | None = None,
+        message_id: str | None = None,
         chat_sink: Any = None,
         before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
@@ -7277,6 +8112,7 @@ class LiveWorkerPool:
         prompt = text.strip()
         if not prompt:
             raise OpError(ErrorCode.INVALID, "text is required")
+        self._require_not_draining("deliver operator chat to live worker")
         eff_delivery = delivery or "queue"
 
         if target_kind == "specialist":
@@ -7287,6 +8123,7 @@ class LiveWorkerPool:
                 project_id=project_id,
                 prompt_text=prompt,
                 chat_sink=chat_sink,
+                message_id=message_id,
                 before_launch=before_launch,
             )
             did = str(row["id"])
@@ -7346,6 +8183,7 @@ class LiveWorkerPool:
                 prompt=prompt,
                 eff_delivery=eff_delivery,
                 chat_sink=chat_sink,
+                message_id=message_id,
                 before_launch=before_launch,
             )
             if delivered is not None:
@@ -7384,6 +8222,7 @@ class LiveWorkerPool:
                 item=item,
                 existing=row,
                 chat_sink=chat_sink,
+                message_id=message_id,
             )
             return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "resumed"}
 
@@ -7395,6 +8234,7 @@ class LiveWorkerPool:
                 project_id=row.get("project_id"),
                 prompt_text=prompt,
                 chat_sink=chat_sink,
+                message_id=message_id,
                 before_launch=before_launch,
             )
             eff_did = str(dc_row["id"])
@@ -7409,6 +8249,7 @@ class LiveWorkerPool:
                     prompt=prompt,
                     eff_delivery=eff_delivery,
                     chat_sink=chat_sink,
+                    message_id=message_id,
                     before_launch=before_launch,
                 )
                 if delivered is not None:
@@ -7420,6 +8261,7 @@ class LiveWorkerPool:
                 row,
                 prompt_text=prompt,
                 chat_sink=chat_sink,
+                message_id=message_id,
                 before_launch=before_launch,
             )
             return resumed
@@ -7444,6 +8286,29 @@ class LiveWorkerPool:
         """
         if not workers:
             raise OpError(ErrorCode.INVALID, "workers must contain at least one worker spec")
+        start_token = self._begin_starting_op("start session live workers")
+        try:
+            return await self._start_session_workers_impl(
+                manager_id=manager_id,
+                session_key=session_key,
+                workers=workers,
+                work_dir=work_dir,
+                project_id=project_id,
+                parent_dispatch_id=parent_dispatch_id,
+            )
+        finally:
+            self._end_starting_op(start_token)
+
+    async def _start_session_workers_impl(
+        self,
+        *,
+        manager_id: str,
+        session_key: str,
+        workers: Sequence[Mapping[str, Any]],
+        work_dir: str | None = None,
+        project_id: str | None = None,
+        parent_dispatch_id: str | None = None,
+    ) -> dict[str, Any]:
         session_row = await db_bot_sessions.get_session(bot_id=manager_id, session_key=session_key)
         if session_row is None:
             raise OpError(
@@ -7624,82 +8489,91 @@ class LiveWorkerPool:
                     allow_smart_routing=bool(raw.get("allow_smart_routing", False)),
                 )
             )
-            row = await db_live_workers.upsert_session_dispatch({
-                "id": dispatch_id,
-                "task_id": legacy_task_id,
-                "manager_id": manager_id,
-                "coordinator_session_key": session_key,
-                "seat_key": seat_key,
-                "role_kind": role_kind,
-                "role_key": role_key,
-                "role_charter": role_charter,
-                "title": eff_title,
-                "spec": spec_text,
-                "profile_id": eff_profile,
-                "allow_smart_routing": bool(raw.get("allow_smart_routing", False)),
-                "worktree_mode": worktree_mode,
-                "work_dir": effective_work_dir,
-                "workspace_id": workspace_id,
-                "owned_paths": owned_paths,
-                "state": "working",
-                "keep_open": bool(raw.get("keep_open", False)),
-                "transport_mode": session.transport_mode,
-                "prompt_signature": sig,
-                "provider_session_id": None,
-                "runtime_type": session.runtime_type,
-                "review_mode": str(raw.get("review_mode") or "on_demand"),
-                "project_id": eff_project_id,
-                "chat_session_id": chat_session_id,
-                "knowledge_sha256": proj_knowledge.sha256,
-                "parent_dispatch_id": raw_parent,
-                "tree_depth": tree_depth,
-            })
-            initial_seq = await self._safe_max_event_seq(dispatch_id)
-            new_handle = _LiveHandle(
-                dispatch_id=dispatch_id,
-                task_id=legacy_task_id,
-                manager_id=manager_id,
-                seat_key=seat_key,
-                role_kind=role_kind,
-                role_key=role_key,
-                session=session,
-                prompt_signature=sig,
-                run_id=f"live-{dispatch_id}",
-                work_dir=effective_work_dir,
-                dispatch_kind="session",
-                project_id=eff_project_id,
-                chat_session_id=chat_session_id,
-                knowledge_sha256=proj_knowledge.sha256,
-                base_repo_dir=workspace_id,
-                worktree_mode=worktree_mode,
-                role_charter=role_charter,
-                owned_paths=list(owned_paths),
-                keep_open=bool(raw.get("keep_open", False)),
-                state="working",
-                last_idle_at=self._clock(),
-                event_seq=initial_seq,
-                persist_event_cb=self._schedule_persist_event,
-                launch_settings=getattr(session, "_looper_launch_settings", None),
-                launch=getattr(session, "_looper_launch", None),
-            )
-            new_handle.append_event(
-                "turn_start",
-                spec_text[:500],
-                {"session_key": session_key, "tree_depth": tree_depth, "parent_dispatch_id": raw_parent},
-                actor="coordinator",
-            )
-            pb_block, pb_versions = await self._matched_playbooks_for_worker(
-                manager_id,
-                f"{role_key}\n{role_charter}\n{spec_text}",
-                {},
-            )
-            if pb_versions:
-                new_handle.pending_receipt_patch["playbooks"] = dict(pb_versions)
-            initial_prompt = f"{pb_block}\n\n{spec_text}" if pb_block else spec_text
-            self._handles[dispatch_id] = new_handle
+            registered = False
+            try:
+                row = await db_live_workers.upsert_session_dispatch({
+                    "id": dispatch_id,
+                    "task_id": legacy_task_id,
+                    "manager_id": manager_id,
+                    "coordinator_session_key": session_key,
+                    "seat_key": seat_key,
+                    "role_kind": role_kind,
+                    "role_key": role_key,
+                    "role_charter": role_charter,
+                    "title": eff_title,
+                    "spec": spec_text,
+                    "profile_id": eff_profile,
+                    "allow_smart_routing": bool(raw.get("allow_smart_routing", False)),
+                    "worktree_mode": worktree_mode,
+                    "work_dir": effective_work_dir,
+                    "workspace_id": workspace_id,
+                    "owned_paths": owned_paths,
+                    "state": "working",
+                    "keep_open": bool(raw.get("keep_open", False)),
+                    "transport_mode": session.transport_mode,
+                    "prompt_signature": sig,
+                    "provider_session_id": None,
+                    "runtime_type": session.runtime_type,
+                    "review_mode": str(raw.get("review_mode") or "on_demand"),
+                    "project_id": eff_project_id,
+                    "chat_session_id": chat_session_id,
+                    "knowledge_sha256": proj_knowledge.sha256,
+                    "lease_owner": self._instance_id,
+                    "parent_dispatch_id": raw_parent,
+                    "tree_depth": tree_depth,
+                })
+                initial_seq = await self._safe_max_event_seq(dispatch_id)
+                new_handle = _LiveHandle(
+                    dispatch_id=dispatch_id,
+                    task_id=legacy_task_id,
+                    manager_id=manager_id,
+                    seat_key=seat_key,
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    session=session,
+                    prompt_signature=sig,
+                    run_id=f"live-{dispatch_id}",
+                    work_dir=effective_work_dir,
+                    dispatch_kind="session",
+                    project_id=eff_project_id,
+                    chat_session_id=chat_session_id,
+                    knowledge_sha256=proj_knowledge.sha256,
+                    base_repo_dir=workspace_id,
+                    worktree_mode=worktree_mode,
+                    role_charter=role_charter,
+                    owned_paths=list(owned_paths),
+                    keep_open=bool(raw.get("keep_open", False)),
+                    state="starting",
+                    generation=self._alloc_handle_generation(),
+                    last_idle_at=self._clock(),
+                    event_seq=initial_seq,
+                    persist_event_cb=self._schedule_persist_event,
+                    launch_settings=getattr(session, "_looper_launch_settings", None),
+                    launch=getattr(session, "_looper_launch", None),
+                )
+                new_handle.append_event(
+                    "turn_start",
+                    spec_text[:500],
+                    {"session_key": session_key, "tree_depth": tree_depth, "parent_dispatch_id": raw_parent},
+                    actor="coordinator",
+                )
+                pb_block, pb_versions = await self._matched_playbooks_for_worker(
+                    manager_id,
+                    f"{role_key}\n{role_charter}\n{spec_text}",
+                    {},
+                )
+                if pb_versions:
+                    new_handle.pending_receipt_patch["playbooks"] = dict(pb_versions)
+                initial_prompt = f"{pb_block}\n\n{spec_text}" if pb_block else spec_text
+                self._handles[dispatch_id] = new_handle
+                registered = True
+            except BaseException:
+                if not registered:
+                    await self._cleanup_unregistered_session(session, dispatch_id=dispatch_id)
+                raise
             self._publish_state(row, reused=False)
             async with new_handle.lock:
-                self._launch_turn_locked(new_handle, initial_prompt)
+                self._launch_turn_locked(new_handle, _QueuedTurn(prompt=initial_prompt))
             started.append(serialize_worker(row, reused=False, live_handle=new_handle))
 
         return {
@@ -7714,9 +8588,31 @@ class LiveWorkerPool:
         *,
         prompt_text: str,
         chat_sink: Any = None,
+        message_id: str | None = None,
         before_launch: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Cold-resume a released/stopped ``dispatch_kind='session'`` worker dispatch."""
+        start_token = self._begin_starting_op("resume session live worker")
+        try:
+            return await self._resume_session_dispatch_impl(
+                row,
+                prompt_text=prompt_text,
+                chat_sink=chat_sink,
+                message_id=message_id,
+                before_launch=before_launch,
+            )
+        finally:
+            self._end_starting_op(start_token)
+
+    async def _resume_session_dispatch_impl(
+        self,
+        row: Mapping[str, Any],
+        *,
+        prompt_text: str,
+        chat_sink: Any = None,
+        message_id: str | None = None,
+        before_launch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
         dispatch_id = str(row["id"])
         thread_id = db_chat.worker_chat_thread(dispatch_id)
         manager_id = str(row["manager_id"])
@@ -7813,64 +8709,78 @@ class LiveWorkerPool:
                     routing_text=str(row.get("spec") or "").strip()[:1000] or None,
                 )
             )
-            updated = await db_live_workers.upsert_session_dispatch({
-                **dict(row),
-                "work_dir": effective_work_dir,
-                "worktree_mode": worktree_mode,
-                "state": "working",
-                "transport_mode": session.transport_mode,
-                "prompt_signature": sig,
-                "provider_session_id": resume_sid,
-                "runtime_type": session.runtime_type,
-                "idle_expires_at": None,
-                "ended_at": None,
-                "chat_session_id": thread_id,
-                "knowledge_sha256": knowledge_sha256,
-            })
-            initial_seq = await self._safe_max_event_seq(dispatch_id)
-            new_handle = _LiveHandle(
-                dispatch_id=dispatch_id,
-                task_id=legacy_task_id,
-                manager_id=manager_id,
-                seat_key=seat_key,
-                role_kind=role_kind,
-                role_key=role_key,
-                session=session,
-                prompt_signature=sig,
-                run_id=f"live-{dispatch_id}",
-                work_dir=effective_work_dir,
-                dispatch_kind="session",
-                project_id=eff_project_id,
-                chat_session_id=thread_id,
-                knowledge_sha256=knowledge_sha256,
-                base_repo_dir=workspace_id,
-                worktree_mode=worktree_mode,
-                role_charter=role_charter,
-                owned_paths=list(owned_paths),
-                keep_open=bool(row.get("keep_open", False)),
-                state="working",
-                last_idle_at=self._clock(),
-                event_seq=initial_seq,
-                persist_event_cb=self._schedule_persist_event,
-                launch_settings=getattr(session, "_looper_launch_settings", None),
-                launch=getattr(session, "_looper_launch", None),
-            )
-            if before_launch is not None:
-                await before_launch(thread_id)
-            if chat_sink is not None:
-                if hasattr(chat_sink, "set_session_id"):
+            registered = False
+            try:
+                updated = await db_live_workers.upsert_session_dispatch({
+                    **dict(row),
+                    "work_dir": effective_work_dir,
+                    "worktree_mode": worktree_mode,
+                    "state": "working",
+                    "transport_mode": session.transport_mode,
+                    "prompt_signature": sig,
+                    "provider_session_id": resume_sid,
+                    "runtime_type": session.runtime_type,
+                    "idle_expires_at": None,
+                    "ended_at": None,
+                    "chat_session_id": thread_id,
+                    "knowledge_sha256": knowledge_sha256,
+                    "lease_owner": self._instance_id,
+                })
+                initial_seq = await self._safe_max_event_seq(dispatch_id)
+                new_handle = _LiveHandle(
+                    dispatch_id=dispatch_id,
+                    task_id=legacy_task_id,
+                    manager_id=manager_id,
+                    seat_key=seat_key,
+                    role_kind=role_kind,
+                    role_key=role_key,
+                    session=session,
+                    prompt_signature=sig,
+                    run_id=f"live-{dispatch_id}",
+                    work_dir=effective_work_dir,
+                    dispatch_kind="session",
+                    project_id=eff_project_id,
+                    chat_session_id=thread_id,
+                    knowledge_sha256=knowledge_sha256,
+                    base_repo_dir=workspace_id,
+                    worktree_mode=worktree_mode,
+                    role_charter=role_charter,
+                    owned_paths=list(owned_paths),
+                    keep_open=bool(row.get("keep_open", False)),
+                    state="starting",
+                    generation=self._alloc_handle_generation(),
+                    last_idle_at=self._clock(),
+                    event_seq=initial_seq,
+                    persist_event_cb=self._schedule_persist_event,
+                    launch_settings=getattr(session, "_looper_launch_settings", None),
+                    launch=getattr(session, "_looper_launch", None),
+                )
+                if before_launch is not None:
+                    await before_launch(thread_id)
+                if chat_sink is not None and hasattr(chat_sink, "set_session_id"):
                     chat_sink.set_session_id(thread_id)
-                new_handle.chat_sinks.append(chat_sink)
-            new_handle.append_event(
-                "turn_start",
-                prompt_text[:500],
-                {"session_key": session_key, "reused": bool(resume_sid), "source": "operator_chat"},
-                actor="operator",
-            )
-            self._handles[dispatch_id] = new_handle
+                new_handle.append_event(
+                    "turn_start",
+                    prompt_text[:500],
+                    {"session_key": session_key, "reused": bool(resume_sid), "source": "operator_chat"},
+                    actor="operator",
+                )
+                self._handles[dispatch_id] = new_handle
+                registered = True
+            except BaseException:
+                if not registered:
+                    await self._cleanup_unregistered_session(session, dispatch_id=dispatch_id)
+                raise
             self._publish_state(updated, reused=bool(resume_sid))
+            first_turn = _QueuedTurn(
+                prompt=prompt_text,
+                message_id=message_id,
+                sinks=[chat_sink] if chat_sink is not None else [],
+            )
             async with new_handle.lock:
-                self._launch_turn_locked(new_handle, prompt_text)
+                launched = self._launch_turn_locked(new_handle, first_turn)
+            if not launched and chat_sink is not None:
+                await self._finalize_sinks([chat_sink], "", "released")
             return {"dispatch_id": dispatch_id, "session_id": thread_id, "delivery_mode": "resumed"}
 
     async def stop_session_tree(
