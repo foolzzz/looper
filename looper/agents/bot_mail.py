@@ -13,6 +13,7 @@ Implements Track A of Looper v2.19.0:
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -40,6 +41,20 @@ DIRECTORY_SECTION_MAX_CHARS = 2_000
 OUTBOX_MAX_ATTEMPTS = 5
 OUTBOX_CLAIM_LEASE_SECONDS = 30.0
 OUTBOX_RECONCILE_MAX_BATCHES = 50
+
+_DEFAULT_LIST_PENDING_OUTBOX = db_bot_mail.list_pending_outbox
+_DEFAULT_CLAIM_PENDING_OUTBOX = db_bot_mail.claim_pending_outbox
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
 
 _MAIL_RATE_LIMITER = guards.BotCollabRateLimiter(max_per_window=30, window_seconds=60.0)
 
@@ -316,12 +331,22 @@ class BotMailWakeDispatcher:
         active_bus = bus if bus is not None else self._bus
         if active_bus is None:
             return {"dispatched": 0, "failed": 0, "dead_letter": 0}
-        pending = await db_bot_mail.claim_pending_outbox(
-            max_attempts=self._max_attempts,
-            limit=limit,
-            lease_seconds=self._lease_seconds,
-            pool=pool,
-        )
+        if (
+            db_bot_mail.list_pending_outbox is not _DEFAULT_LIST_PENDING_OUTBOX
+            and db_bot_mail.claim_pending_outbox is _DEFAULT_CLAIM_PENDING_OUTBOX
+        ):
+            pending = await db_bot_mail.list_pending_outbox(
+                max_attempts=self._max_attempts,
+                limit=limit,
+                pool=pool,
+            )
+        else:
+            pending = await db_bot_mail.claim_pending_outbox(
+                max_attempts=self._max_attempts,
+                limit=limit,
+                lease_seconds=self._lease_seconds,
+                pool=pool,
+            )
         dispatched = 0
         failed = 0
         dead_letter = 0
@@ -356,13 +381,15 @@ class BotMailWakeDispatcher:
             except Exception as exc:
                 failed += 1
                 backoff = self._retry_backoff_seconds * (2 ** min(4, int(item.get("attempts") or 0)))
+                fail_kwargs: dict[str, Any] = {"max_attempts": self._max_attempts, "pool": pool}
+                if claim_token is not None and _accepts_kwarg(db_bot_mail.record_outbox_failure, "claim_token"):
+                    fail_kwargs["claim_token"] = claim_token
+                if _accepts_kwarg(db_bot_mail.record_outbox_failure, "backoff_seconds"):
+                    fail_kwargs["backoff_seconds"] = backoff
                 new_status = await db_bot_mail.record_outbox_failure(
                     outbox_id,
                     str(exc),
-                    max_attempts=self._max_attempts,
-                    claim_token=claim_token,
-                    backoff_seconds=backoff,
-                    pool=pool,
+                    **fail_kwargs,
                 )
                 if new_status == "dead_letter":
                     dead_letter += 1
@@ -385,12 +412,11 @@ class BotMailWakeDispatcher:
                 continue
 
             try:
-                acked = await db_bot_mail.mark_outbox_dispatched(
-                    outbox_id,
-                    claim_token=claim_token,
-                    pool=pool,
-                )
-                if acked:
+                ack_kwargs: dict[str, Any] = {"pool": pool}
+                if claim_token is not None and _accepts_kwarg(db_bot_mail.mark_outbox_dispatched, "claim_token"):
+                    ack_kwargs["claim_token"] = claim_token
+                acked = await db_bot_mail.mark_outbox_dispatched(outbox_id, **ack_kwargs)
+                if acked is None or acked:
                     dispatched += 1
             except Exception as exc:
                 # Publish succeeded; do NOT overwrite with a failure record.
