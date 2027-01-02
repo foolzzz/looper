@@ -20,8 +20,8 @@ _COMMENT_STATUS = {"type": "string", "enum": ["open", "injected", "resolved", "d
 _UPDATE_STATUS = {"type": ["string", "null"], "enum": ["open", "resolved", "dismissed", None]}
 _FILTER_STATUS = {"type": ["string", "null"], "enum": ["open", "injected", "resolved", "dismissed", None]}
 _DELIVERY = {"type": "string", "enum": ["steer", "queue"]}
-_DELIVERY_CHANNEL = {"type": "string", "enum": ["live_worker", "session_queue", "none"]}
-_DELIVERY_MODE = {"type": "string", "enum": ["steer", "queued"]}
+_DELIVERY_CHANNEL = {"type": "string", "enum": ["live_worker", "session_queue", "session_history", "none"]}
+_DELIVERY_MODE = {"type": "string", "enum": ["steer", "queued", "saved"]}
 _DIFF_MODE = {"type": "string", "enum": ["unified", "split"]}
 _LINE_KIND = {"type": "string", "enum": ["context", "add", "del"]}
 
@@ -452,6 +452,7 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
         return {"comment": comment}
 
     if op_id == "worktree_diff.comments_inject":
+        bus = getattr(server, "_bus", None) or getattr(server, "bus", None)
         result = await worktree_diff_service.inject_comments(
             worktree_key=str(arguments["worktree_key"]),
             comment_ids=arguments.get("comment_ids"),
@@ -460,8 +461,9 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             task_id=arguments.get("task_id"),
             delivery=str(arguments.get("delivery") or "steer"),
             live_workers=live_workers,
+            bus=bus,
         )
-        if int(result.get("injected_count") or 0) > 0:
+        if int(result.get("injected_count") or 0) > 0 and result.get("delivery_channel") not in (None, "", "none"):
             open_count = await db_comments.count_open_comments(str(arguments["worktree_key"]))
             _publish_worktree_diff_updated(
                 server,

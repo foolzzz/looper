@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -22,6 +22,14 @@ VALID_STATUSES: frozenset[str] = frozenset({
     "cancelled",
 })
 TERMINAL_STATUSES: frozenset[str] = frozenset({"done", "cancelled"})
+ALLOWED_TRANSITIONS: Mapping[str, frozenset[str]] = {
+    "planned": frozenset({"in_progress", "waiting", "needs_you", "done", "cancelled"}),
+    "in_progress": frozenset({"waiting", "needs_you", "done", "cancelled", "planned"}),
+    "waiting": frozenset({"in_progress", "needs_you", "done", "cancelled"}),
+    "needs_you": frozenset({"in_progress", "waiting", "done", "cancelled"}),
+    "done": frozenset({"in_progress"}),
+    "cancelled": frozenset({"planned"}),
+}
 VALID_PRIORITIES: frozenset[str] = frozenset({"low", "normal", "high", "urgent"})
 VALID_SOURCE_KINDS: frozenset[str] = frozenset({
     "user_gate",
@@ -68,11 +76,13 @@ class WorkItemConflict(RuntimeError):
         reason: str = "conflict",
         current_version: int | None = None,
         current_status: str | None = None,
+        current_asks: list[dict[str, Any]] | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.current_version = current_version
         self.current_status = current_status
+        self.current_asks = current_asks
 
 
 class WorkItemValidationError(ValueError):
@@ -372,48 +382,50 @@ async def create_item(
 
         item_id = new_item_id()
         try:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO work_items (
-                    item_id, title, summary, status, priority,
-                    manager_id, project_id, session_key, worker_dispatch_id,
-                    source_kind, source_ref,
-                    asks_json, answers_json, needs_you_since,
-                    wake_source_kind, wake_source_id, wake_at, wake_reason,
-                    created_by, closed_at
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO work_items (
+                        item_id, title, summary, status, priority,
+                        manager_id, project_id, session_key, worker_dispatch_id,
+                        source_kind, source_ref,
+                        asks_json, answers_json, needs_you_since,
+                        wake_source_kind, wake_source_id, wake_at, wake_reason,
+                        created_by, closed_at
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6, $7, $8, $9,
+                        $10, $11,
+                        $12::jsonb, '[]'::jsonb, $13,
+                        $14, $15, $16, $17,
+                        $18, $19
+                    )
+                    RETURNING *
+                    """,
+                    item_id,
+                    title,
+                    summary,
+                    status,
+                    priority,
+                    manager_id,
+                    project_id,
+                    session_key,
+                    worker_dispatch_id,
+                    source_kind,
+                    source_ref,
+                    _json_dumps(list(asks)),
+                    needs_you_since,
+                    wake_source_kind,
+                    wake_source_id,
+                    wake_at,
+                    wake_reason,
+                    created_by,
+                    closed_at,
                 )
-                VALUES (
-                    $1, $2, $3, $4, $5,
-                    $6, $7, $8, $9,
-                    $10, $11,
-                    $12::jsonb, '[]'::jsonb, $13,
-                    $14, $15, $16, $17,
-                    $18, $19
-                )
-                RETURNING *
-                """,
-                item_id,
-                title,
-                summary,
-                status,
-                priority,
-                manager_id,
-                project_id,
-                session_key,
-                worker_dispatch_id,
-                source_kind,
-                source_ref,
-                _json_dumps(list(asks)),
-                needs_you_since,
-                wake_source_kind,
-                wake_source_id,
-                wake_at,
-                wake_reason,
-                created_by,
-                closed_at,
-            )
         except asyncpg.UniqueViolationError:
-            if idempotent_source and source_kind and source_ref:
+            existing = None
+            if source_kind and source_ref:
                 existing = await conn.fetchrow(
                     """
                     SELECT * FROM work_items
@@ -424,11 +436,13 @@ async def create_item(
                     source_kind,
                     source_ref,
                 )
-                if existing is not None:
-                    return _item_row(existing), False
+            if idempotent_source and existing is not None:
+                return _item_row(existing), False
             raise WorkItemConflict(
                 f"active work item conflict for {source_kind}:{source_ref}",
                 reason="duplicate_active_source",
+                current_version=int(existing["version"]) if existing is not None else None,
+                current_status=str(existing["status"]) if existing is not None else None,
             ) from None
 
         await _insert_event(
@@ -658,6 +672,8 @@ async def set_status(
     wake_at: datetime | None = None,
     wake_reason: str | None = None,
     note: str = "",
+    reopen: bool = False,
+    allowed_transitions: Mapping[str, frozenset[str]] | None = None,
     mark_wake_fired: bool = False,
     actor_kind: str = "system",
     actor_id: str = "",
@@ -666,6 +682,7 @@ async def set_status(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     db = pool or get_pool()
     now = datetime.now(timezone.utc)
+    transitions = ALLOWED_TRANSITIONS if allowed_transitions is None else allowed_transitions
     async with db.acquire() as conn, conn.transaction():
         current = await conn.fetchrow("SELECT * FROM work_items WHERE item_id = $1 FOR UPDATE", item_id)
         if current is None:
@@ -679,6 +696,22 @@ async def set_status(
                 current_version=cur_version,
                 current_status=cur_status,
             )
+        if cur_status != status:
+            allowed = transitions.get(cur_status, frozenset())
+            if status not in allowed:
+                raise WorkItemConflict(
+                    f"transition from {cur_status!r} to {status!r} is not allowed",
+                    reason="invalid_transition",
+                    current_version=cur_version,
+                    current_status=cur_status,
+                )
+            if cur_status in TERMINAL_STATUSES and not reopen:
+                raise WorkItemConflict(
+                    f"work item in terminal status {cur_status!r} requires explicit reopen=true to transition to {status!r}",
+                    reason="terminal_requires_reopen",
+                    current_version=cur_version,
+                    current_status=cur_status,
+                )
 
         sets = ["status = $2", "version = version + 1", "updated_at = now()"]
         args: list[Any] = [item_id, status]
@@ -699,6 +732,9 @@ async def set_status(
         elif cur_status == "waiting" and mark_wake_fired:
             args.append(now)
             sets.append(f"wake_fired_at = ${len(args)}")
+        elif cur_status == "waiting":
+            sets.append("wake_at = NULL")
+            sets.append("wake_fired_at = NULL")
 
         if status in TERMINAL_STATUSES:
             args.append(now)
@@ -750,6 +786,8 @@ async def answer_item(
     answers: Sequence[Mapping[str, Any]],
     *,
     expected_version: int | None = None,
+    validate_answers: Callable[[list[dict[str, Any]]], Sequence[Mapping[str, Any]]] | None = None,
+    on_locked_conn: Callable[[asyncpg.Connection, dict[str, Any], list[dict[str, Any]]], Awaitable[None]] | None = None,
     next_status: str = "in_progress",
     actor_kind: str = "user",
     actor_id: str = "operator",
@@ -764,12 +802,14 @@ async def answer_item(
             raise WorkItemNotFound(f"work item not found: {item_id}")
         cur_version = int(current["version"])
         cur_status = str(current["status"])
+        cur_asks = list(_json_loads(current["asks_json"], []))
         if expected_version is not None and cur_version != expected_version:
             raise WorkItemConflict(
                 f"version mismatch: expected {expected_version}, current {cur_version}",
                 reason="version_mismatch",
                 current_version=cur_version,
                 current_status=cur_status,
+                current_asks=cur_asks,
             )
         if cur_status != "needs_you":
             raise WorkItemConflict(
@@ -777,7 +817,12 @@ async def answer_item(
                 reason="not_needs_you",
                 current_version=cur_version,
                 current_status=cur_status,
+                current_asks=cur_asks,
             )
+
+        resolved_answers = list(validate_answers(cur_asks)) if validate_answers is not None else list(answers)
+        if on_locked_conn is not None:
+            await on_locked_conn(conn, _item_row(current), [dict(a) for a in resolved_answers])
 
         closed_at = now if next_status in TERMINAL_STATUSES else None
         row = await conn.fetchrow(
@@ -793,7 +838,7 @@ async def answer_item(
             """,
             item_id,
             next_status,
-            _json_dumps(list(answers)),
+            _json_dumps(resolved_answers),
             closed_at,
         )
         event = await _insert_event(
@@ -805,7 +850,7 @@ async def answer_item(
             via=via,
             from_status="needs_you",
             to_status=next_status,
-            payload={"answers": list(answers)},
+            payload={"answers": resolved_answers},
         )
         return _item_row(row), event
 
@@ -962,7 +1007,8 @@ async def claim_due_waiting_items(
 
     Transitions each due item to ``in_progress`` (or ``needs_you`` if ``wake_reason``
     explicitly requests human confirmation and valid ``asks_json`` is already present),
-    stamps ``wake_fired_at``, increments ``version``, and appends a ``wake_fired`` event.
+    increments ``version``, and appends a ``wake_fired`` event marked ``pending_delivery``
+    while keeping ``wake_fired_at`` NULL until wake delivery is acknowledged.
     """
     db = pool or get_pool()
     ts = now or datetime.now(timezone.utc)
@@ -995,7 +1041,7 @@ async def claim_due_waiting_items(
                 """
                 UPDATE work_items
                 SET status = $2,
-                    wake_fired_at = $3,
+                    wake_fired_at = NULL,
                     needs_you_since = CASE WHEN $2 = 'needs_you' THEN COALESCE(needs_you_since, $3) ELSE needs_you_since END,
                     version = version + 1,
                     updated_at = now()
@@ -1016,6 +1062,9 @@ async def claim_due_waiting_items(
                 from_status="waiting",
                 to_status=next_status,
                 payload={
+                    "wake_state": "pending_delivery",
+                    "wake_version": int(updated["version"]),
+                    "wake_claimed_at": _iso(ts),
                     "wake_source_kind": row["wake_source_kind"],
                     "wake_source_id": row["wake_source_id"],
                     "wake_at": _iso(row["wake_at"]),
@@ -1024,3 +1073,218 @@ async def claim_due_waiting_items(
             )
             woken.append(_item_row(updated))
     return woken
+
+
+async def list_pending_wake_deliveries(
+    *,
+    limit: int = 50,
+    now: datetime | None = None,
+    exclude_item_ids: Sequence[str] = (),
+    pool: asyncpg.Pool | None = None,
+) -> list[dict[str, Any]]:
+    """Return claimed wake Work Items whose owner delivery has not been acknowledged yet."""
+    db = pool or get_pool()
+    ts = now or datetime.now(timezone.utc)
+    clamped = max(1, min(int(limit), 200))
+    excluded = [str(item_id) for item_id in exclude_item_ids if item_id]
+    async with db.acquire() as conn, conn.transaction():
+        if excluded:
+            rows = await conn.fetch(
+                """
+                SELECT w.* FROM work_items w
+                WHERE w.status IN ('in_progress', 'needs_you')
+                  AND w.wake_at IS NOT NULL
+                  AND w.wake_at <= $1
+                  AND w.wake_fired_at IS NULL
+                  AND NOT (w.item_id = ANY($3::text[]))
+                  AND EXISTS (
+                      SELECT 1 FROM work_item_events e
+                      WHERE e.item_id = w.item_id
+                        AND e.event_type = 'wake_fired'
+                  )
+                ORDER BY w.wake_at ASC
+                LIMIT $2
+                FOR UPDATE OF w SKIP LOCKED
+                """,
+                ts,
+                clamped,
+                excluded,
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT w.* FROM work_items w
+                WHERE w.status IN ('in_progress', 'needs_you')
+                  AND w.wake_at IS NOT NULL
+                  AND w.wake_at <= $1
+                  AND w.wake_fired_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM work_item_events e
+                      WHERE e.item_id = w.item_id
+                        AND e.event_type = 'wake_fired'
+                  )
+                ORDER BY w.wake_at ASC
+                LIMIT $2
+                FOR UPDATE OF w SKIP LOCKED
+                """,
+                ts,
+                clamped,
+            )
+        return [_item_row(row) for row in rows]
+
+
+async def acknowledge_wake_delivery(
+    item_id: str,
+    *,
+    fired_at: datetime | None = None,
+    delivery_status: str = "delivered",
+    detail: str = "",
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
+    """Stamp ``wake_fired_at`` once a claimed wake has been delivered or confirmed unbound."""
+    db = pool or get_pool()
+    ts = fired_at or datetime.now(timezone.utc)
+    async with db.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """
+            UPDATE work_items
+            SET wake_fired_at = COALESCE(wake_fired_at, $2),
+                updated_at = now()
+            WHERE item_id = $1
+              AND wake_fired_at IS NULL
+            RETURNING *
+            """,
+            item_id,
+            ts,
+        )
+        if row is None:
+            return None
+        payload: dict[str, Any] = {
+            "wake_delivery_status": delivery_status,
+            "wake_acknowledged_at": _iso(ts),
+        }
+        if detail:
+            payload["detail"] = detail
+        await _insert_event(
+            conn,
+            item_id=item_id,
+            event_type="updated",
+            actor_kind="system",
+            actor_id="work_items_sweeper",
+            via="system",
+            from_status=str(row["status"]),
+            to_status=str(row["status"]),
+            payload=payload,
+        )
+        return _item_row(row)
+
+
+async def record_wake_delivery_failure(
+    item_id: str,
+    *,
+    error: str = "",
+    pool: asyncpg.Pool | None = None,
+) -> None:
+    """Record a wake delivery failure while leaving ``wake_fired_at`` NULL for retry."""
+    db = pool or get_pool()
+    async with db.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT status FROM work_items WHERE item_id = $1", item_id)
+        if row is None:
+            return
+        await _insert_event(
+            conn,
+            item_id=item_id,
+            event_type="updated",
+            actor_kind="system",
+            actor_id="work_items_sweeper",
+            via="system",
+            from_status=str(row["status"]),
+            to_status=str(row["status"]),
+            payload={
+                "wake_delivery_status": "failed",
+                "error": error[:500] if error else "delivery_failed",
+            },
+        )
+
+
+async def sync_source_closed_in_conn(
+    conn: asyncpg.Connection,
+    *,
+    source_kind: str,
+    source_ref: str,
+    target_status: str,
+    note: str = "",
+    actor_id: str = "user_gate_bridge",
+) -> dict[str, Any] | None:
+    """Advance an active mirrored Work Item to a terminal status within an existing transaction."""
+    if target_status not in TERMINAL_STATUSES:
+        raise ValueError(f"target_status must be terminal, got {target_status!r}")
+    table_exists = await conn.fetchval("SELECT to_regclass('work_items') IS NOT NULL")
+    if not table_exists:
+        return None
+    existing = await conn.fetchrow(
+        """
+        SELECT * FROM work_items
+        WHERE source_kind = $1 AND source_ref = $2
+          AND status NOT IN ('done', 'cancelled')
+        FOR UPDATE
+        """,
+        source_kind,
+        source_ref,
+    )
+    if existing is None:
+        return None
+    now = datetime.now(timezone.utc)
+    updated = await conn.fetchrow(
+        """
+        UPDATE work_items
+        SET status = $2,
+            closed_at = COALESCE(closed_at, $3),
+            version = version + 1,
+            updated_at = now()
+        WHERE item_id = $1
+        RETURNING *
+        """,
+        existing["item_id"],
+        target_status,
+        now,
+    )
+    payload: dict[str, Any] = {"source_kind": source_kind, "source_ref": source_ref}
+    if note:
+        payload["note"] = note
+    await _insert_event(
+        conn,
+        item_id=str(existing["item_id"]),
+        event_type="synced_from_source",
+        actor_kind="system",
+        actor_id=actor_id,
+        via="system",
+        from_status=str(existing["status"]),
+        to_status=target_status,
+        payload=payload,
+    )
+    return _item_row(updated)
+
+
+async def list_active_items_with_closed_user_gates(
+    *,
+    limit: int = 100,
+    pool: asyncpg.Pool | None = None,
+) -> list[dict[str, Any]]:
+    """Find active user_gate Work Items whose underlying UserGate is already closed."""
+    db = pool or get_pool()
+    clamped = max(1, min(int(limit), 500))
+    rows = await db.fetch(
+        """
+        SELECT w.item_id, w.source_ref AS step_id, g.state AS gate_state
+        FROM work_items w
+        JOIN task_user_gates g ON g.step_id = w.source_ref
+        WHERE w.source_kind = 'user_gate'
+          AND w.status NOT IN ('done', 'cancelled')
+          AND g.state IN ('passed', 'cancelled', 'skipped')
+        ORDER BY w.updated_at ASC
+        LIMIT $1
+        """,
+        clamped,
+    )
+    return [dict(r) for r in rows]
