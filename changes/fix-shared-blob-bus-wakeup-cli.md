@@ -1,7 +1,0 @@
-### Fixed
-
-- **Shared prompt blob retention during request purge**: preserve all `llmrec_blobs` rows still referenced by `session_prompt_snapshots` (system prompt, first user prompt, and prompt sections) when purging all recorded `llm_requests`, serialize against concurrent snapshot writes, and guard blob GC against deleting snapshot-referenced blobs.
-- **HTTP Bot Mail, Bot Rooms, and Work Items bus wiring**: pass the running `MessageBus` into `AgentHTTPServer` on both normal startup and degraded recovery, with fallback resolution via the web adapter, so HTTP sends, replies, posts, and work-item answers dispatch wakeups immediately.
-- **Operator Bot Room wake envelope serialization**: construct a typed `AgentAddress` for non-bot senders in `BotRoomWakeDispatcher` so operator-triggered room wakeups serialize cleanly through `MessageJournal` and deliver on the first attempt.
-- **Work Item wakeup delivery**: resolve `task_id` from the live worker dispatch record and invoke `LiveWorkerPool.send_to_worker` with its real keyword signature, and publish `USER_MESSAGE` envelopes bound to the target session key when falling back to a Manager session.
-- **CLI host targeting, generated `--body` handling, and `worktree-diff` auth**: reject unconfirmed non-local `--on` targets instead of fabricating `execution_host` in CLI output, store generated `--body` JSON paths under a separate argparse destination so business `body` fields are preserved, and wire operator connection flags and initialization for all four `worktree-diff` subcommands.

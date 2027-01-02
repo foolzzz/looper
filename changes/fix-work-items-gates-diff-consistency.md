@@ -1,6 +1,0 @@
-### Fixed
-
-- **Work Items idempotency, wake delivery, and version guards**: protect concurrent idempotent Work Item creation with a PostgreSQL savepoint before reading back the winning row, persist pending wake delivery state until owner wakeup succeeds so crashes or transient failures can be reclaimed, and enforce optimistic version, transition, and locked-ask validation even when `expected_version` is omitted.
-- **User Gate and Work Item bidirectional sync and reminder locking**: forward mirrored Work Item answers to linked User Gates inside the same database transaction with explicit conflict rollback when a gate is closed or missing, synchronize mirrored Work Items when a User Gate closes directly, and re-verify gate reminder eligibility and waiting party under row lock before recording or sending reminders.
-- **Dashboard connection pool reuse**: pass the acquired connection instead of the pool into live worker dispatch queries in task board and workspace views to avoid nested pool borrowing deadlocks.
-- **Worktree Diff comment injection delivery receipts**: roll back claimed comments when no worker or session target is available or when cancelled before delivery starts, suppress false `comments_injected` events, and distinguish history-only persistence (`session_history`/`saved`) from real bus-enqueued session delivery (`session_queue`/`queued`).

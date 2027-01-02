@@ -1,6 +1,0 @@
-### Fixed
-
-- **Codex dedicated app-server premature EOF handling**: Require an explicit `turn/completed` terminal result event on dedicated `codex app-server` turns so unexpected EOF returns a failed turn result while preserving any partial assistant output.
-- **ACP mid-turn steer cancellation and setup request timeouts**: Distinguish lock-wait, written, and flushed states in `AcpResidentSession` so cancelling a steer while waiting for the write lock never leaves an orphaned prompt ID, uncertain post-write cancellations are drained via `session/cancel`, and `_request` enforces a single deadline across lock acquisition, `stdin.drain()`, and response arrival.
-- **Warm ACP pool adoption cancellation safety**: Decouple stale-entry teardown from `WarmAcpPool.adopt_initialized` delivery using pool-tracked cleanup tasks joined during shutdown, eliminating the cancellation window that could orphan an adopted healthy process.
-- **Recording proxy idle-read, write-back, and shutdown watchdog bounds**: Enforce configurable upstream idle-read and downstream write-drain deadlines in `llmrec` passthrough and translated paths, and align graceful drain, database flush, controller stop grace, and exit watchdog budgets so in-flight captures flush cleanly without premature forced exit.

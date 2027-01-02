@@ -1,7 +1,0 @@
-### Fixed
-
-- **Task Manager drain admission and concurrent steer reservation**: wired `TaskManagerPool` into the `DrainState` contract (`set_drain_state` / `drain_snapshot`) with synchronous starting-slot accounting, and reserved mid-turn steer capacity atomically under the pool lock while waiting for in-flight steer receipts before settling a turn so accepted steers are never re-queued.
-- **Background turn timeout cleanup**: guaranteed bounded late-turn cancellation and `_late_turns` tracking inside `finally` when the timeout fallback write fails or is cancelled, while preserving the original fallback exception.
-- **Manager routing settlement resilience and coalesced batch durability**: switched coalesced user message settlement to single-write `settle_handled_many` with durable consumed markers on primary reply publish, and isolated settlement write failures with bounded retries so session workers stay alive to process queued messages without re-running already-handled turns.
-- **Task message deduplication claim lifecycle**: released in-flight task message claims by object identity once their SSE stream closes (or on failure) instead of retaining them indefinitely, so late retries fall back to persisted duplicate readback on a fresh readable stream.
-- **Manager session switch state preservation**: persisted candidate session switch state before mutating `session_id` so failed or cancelled writes preserve `side_run_notes`, `sticky_pool_account_id`, `background_generation`, and do not prematurely fire session-replacement listeners.
