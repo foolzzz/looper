@@ -97,6 +97,7 @@ def test_cmd_serve_refuses_to_unlink_live_or_locked_socket() -> None:
         root.rmdir()
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native Swift helper test")
 def test_native_swift_daemon_instance_lock_pending_lease_and_renew_feedback() -> None:
     from looper.agents.browser.desktop.macos_driver import compile_macos_helper
