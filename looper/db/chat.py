@@ -79,6 +79,50 @@ async def _insert_message(
     )
 
 
+async def has_message(
+    session_id: str,
+    message_id: str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Return True if ``(session_id, message_id)`` already exists in ``chat_messages``."""
+    db = pool or get_pool()
+    row = await db.fetchval(
+        "SELECT 1 FROM chat_messages WHERE session_id = $1 AND message_id = $2 LIMIT 1",
+        session_id,
+        message_id,
+    )
+    return row is not None
+
+
+async def claim_user_message_once(
+    *,
+    session_id: str,
+    message_id: str,
+    content: str,
+    channel: str = "web",
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Atomically insert a user message if absent; returns True when newly claimed, False on duplicate."""
+    async with _connection(pool) as (conn, _):
+        async with conn.transaction():
+            await _lock_session_write_order(conn, session_id)
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at)
+                VALUES ($1, $2, 'user', $3, $4, $5)
+                ON CONFLICT (session_id, message_id) DO NOTHING
+                RETURNING id
+                """,
+                session_id,
+                message_id,
+                content,
+                channel,
+                datetime.now(timezone.utc),
+            )
+            return inserted is not None
+
+
 async def save_message(
     *,
     session_id: str,

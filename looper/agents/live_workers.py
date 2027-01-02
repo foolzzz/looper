@@ -1339,6 +1339,8 @@ class LiveWorkerPool:
         self._ended_tasks: OrderedDict[tuple[str, int | None], float] = OrderedDict()  # bounded (task_id, run_no) set
         self._task_run_nos: OrderedDict[str, int] = OrderedDict()  # latest active run_no per task_id
         self._archived_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        # Bounded idempotency receipt cache for operator direct-chat sends keyed by (dispatch_id, message_id).
+        self._operator_message_receipts: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._fenced_dispatches: OrderedDict[str, str] = OrderedDict()  # dispatch_id -> abandon reason (bounded)
         self._fenced_run_ids: set[str] = set()
         self._abandon_tasks: set[asyncio.Task[None]] = set()
@@ -8254,7 +8256,12 @@ class LiveWorkerPool:
                 )
             )
             handle.append_event("turn_start", prompt[:500], {"stage": "queued", "source": "operator_chat"}, actor="operator")
-            return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "queued"}
+            return {
+                "dispatch_id": did,
+                "session_id": thread_id,
+                "delivery_mode": "queued",
+                **({"fallback_reason": "runtime_no_mid_turn_input"} if eff_delivery == "steer" else {}),
+            }
 
     async def operator_send(
         self,
@@ -8318,6 +8325,22 @@ class LiveWorkerPool:
         task_id = str(row["task_id"]) if row.get("task_id") is not None else None
         seat_key = str(row["seat_key"])
 
+        receipt_key = (did, str(message_id)) if message_id else None
+        receipts = getattr(self, "_operator_message_receipts", None)
+        if receipt_key is not None and receipts is not None and receipt_key in receipts:
+            receipts.move_to_end(receipt_key)
+            existing_receipt = dict(receipts[receipt_key])
+            existing_receipt["duplicate"] = True
+            return existing_receipt
+
+        def _record_operator_receipt(result: dict[str, Any]) -> dict[str, Any]:
+            if receipt_key is not None and receipts is not None:
+                receipts[receipt_key] = dict(result)
+                receipts.move_to_end(receipt_key)
+                while len(receipts) > 2048:
+                    receipts.popitem(last=False)
+            return result
+
         # Audit mirror + human_interventions increment when operator directly intervenes on a task worker.
         if task_id is not None and row.get("dispatch_kind", "task") == "task":
             with contextlib.suppress(Exception):
@@ -8356,7 +8379,7 @@ class LiveWorkerPool:
                 before_launch=before_launch,
             )
             if delivered is not None:
-                return delivered
+                return _record_operator_receipt(delivered)
 
         # Cold / released dispatch: resume task seat or direct_chat specialist.
         if task_id is not None:
@@ -8393,7 +8416,7 @@ class LiveWorkerPool:
                 chat_sink=chat_sink,
                 message_id=message_id,
             )
-            return {"dispatch_id": did, "session_id": thread_id, "delivery_mode": "resumed"}
+            return _record_operator_receipt({"dispatch_id": did, "session_id": thread_id, "delivery_mode": "resumed"})
 
         # Cold direct_chat dispatch backed by a specialist: always propagate resolved dispatch_id & thread_id
         # and deliver the prompt if an active live handle was reused.

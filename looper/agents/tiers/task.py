@@ -1167,6 +1167,8 @@ class TaskRouter:
             )
             await self._clear_network_pause(task_id)
             if persisted:
+                if self._broadcaster:
+                    self._broadcaster.close_task(task_id)
                 await self._task_ended(task_id, "stopped")
                 _reply_stop({
                     "task_id": task_id,

@@ -180,12 +180,39 @@ async def conversation_window(
     task_id: str,
     *,
     before: int | None = None,
+    after: int | None = None,
     limit: int = WINDOW_LIMIT,
     pool: asyncpg.Pool | None = None,
 ) -> dict[str, Any]:
-    """``activity_window`` of the conversation rows (text, phase, error, user message)."""
+    """``activity_window`` of the conversation rows (text, phase, error, user message).
+
+    When ``after`` is given, reads forward strictly after ``after`` in ascending ``seq`` order;
+    otherwise reads the latest ``limit`` rows (or those strictly before ``before``), oldest first.
+    """
     pool = pool or get_pool()
     limit = _window_limit(limit)
+    latest = await pool.fetchval(
+        "SELECT max(seq) FROM activity WHERE task_id = $1 AND kind = ANY($2::text[])",
+        task_id, list(CONVERSATION_KINDS))
+    if after is not None:
+        rows = await pool.fetch(
+            """
+            SELECT seq, worker, kind, summary, created_at
+            FROM activity
+            WHERE task_id = $1 AND kind = ANY($4::text[]) AND seq > $2
+            ORDER BY seq ASC
+            LIMIT $3
+            """,
+            task_id, after, limit + 1, list(CONVERSATION_KINDS),
+        )
+        has_more = len(rows) > limit
+        items = [dict(r) for r in rows[:limit]]
+        return {
+            "rows": items,
+            "has_more": has_more,
+            "oldest_seq": items[0]["seq"] if items else None,
+            "latest_seq": latest,
+        }
     rows = await pool.fetch(
         """
         SELECT seq, worker, kind, summary, created_at
@@ -196,7 +223,4 @@ async def conversation_window(
         """,
         task_id, before, limit + 1, list(CONVERSATION_KINDS),
     )
-    latest = await pool.fetchval(
-        "SELECT max(seq) FROM activity WHERE task_id = $1 AND kind = ANY($2::text[])",
-        task_id, list(CONVERSATION_KINDS))
     return _window(rows, limit, latest)

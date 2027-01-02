@@ -39,10 +39,11 @@ OPERATIONS = (
         "before (default limit 100, min(requested, 500)). Otherwise read a backward window, oldest first, "
         "with limit clamped to 1..1000 (default 1000). Database failures return unavailable."),
     _op("activity_detail", {"seq": _SEQ}, _EVENT, "Read one activity event belonging to this task, including detail."),
-    _op("conversation", {"before": _SEQ, "limit": _INT},
+    _op("conversation", {"after": _CURSOR, "since": _CURSOR, "before": _SEQ, "limit": _INT},
         _object({"rows": _array({"$ref": "#/components/schemas/ConversationEvent"}), **_WINDOW}),
         "Read a conversation window, oldest first. Only text, phase, error and user_message kinds; "
-        "limit clamps to 1..1000 (default 1000). Database failures return unavailable."),
+        "after/since select forward reads strictly after the cursor, otherwise read backward before ``before`` "
+        "with limit clamped to 1..1000 (default 1000). Database failures return unavailable."),
     _op("activity_stream", {"since": _CURSOR}, _EVENT,
         "Follow task activity after since (default 0), replay then live, until done or disconnected.", stream=True,
         stream_description="activity carries ActivityEvent with SSE id equal to seq; done carries {}; "
@@ -78,8 +79,11 @@ async def run(server, operation, arguments, principal, headers):
             raise OpError(ErrorCode.NOT_FOUND, "activity not found")
         return _event(row)
     if name == "tasks.conversation":
-        return _plain(await activity.conversation_window(
-            task_id, before=arguments.get("before"), limit=arguments.get("limit", activity.WINDOW_LIMIT)))
+        conv_after = arguments.get("after", arguments.get("since"))
+        kwargs = {"before": arguments.get("before"), "limit": arguments.get("limit", activity.WINDOW_LIMIT)}
+        if conv_after is not None:
+            kwargs["after"] = conv_after
+        return _plain(await activity.conversation_window(task_id, **kwargs))
     forward = arguments.get("after", arguments.get("since"))
     if forward is not None:
         return {"activity": [_event(row) for row in await activity.list_activity(

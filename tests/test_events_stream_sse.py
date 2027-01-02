@@ -134,8 +134,8 @@ def test_events_stream_sse_auth_topics_replay_resync_heartbeat_and_cleanup() -> 
 
             connected = await _read_sse_frame(r1)
             assert connected["event"] == "connected"
-            assert connected["id"] == "srv42:2"
-            assert connected["data"] == {"server_epoch": "srv42", "seq": 2, "event_id": "srv42:2"}
+            assert connected["id"] is None
+            assert connected["data"] == {"server_epoch": "srv42", "seq": 2, "current_event_id": "srv42:2"}
 
             replayed = await _read_sse_frame(r1)
             assert replayed["event"] == "room.message"

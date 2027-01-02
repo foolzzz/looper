@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncGenerator, AsyncIterator
 
 from ..broadcast import Broadcaster
@@ -42,6 +43,10 @@ AWAITING_MAX = 1000
 # Coalesce high-frequency answer.delta / answer.thinking tokens before redacting and enqueuing.
 DELTA_COALESCE_SECONDS = 0.030
 DELTA_COALESCE_MAX_CHARS = 256
+# Bounded producer-owned reply replay ring defaults.
+REPLY_STREAM_RING_SIZE = 200
+REPLY_STREAM_TTL_SECONDS = 180.0
+REPLY_STREAM_MAX_CORRELATIONS = 512
 
 
 @dataclass
@@ -54,6 +59,97 @@ class _DeltaBuffer:
     timer: asyncio.TimerHandle | None = None
 
 
+@dataclass
+class _ReplyStream:
+    """Producer-owned reply event log with independent per-subscriber fan-out queues."""
+
+    correlation_id: str
+    ring_size: int = REPLY_STREAM_RING_SIZE
+    seq: int = 0
+    evicted_seq: int = 0
+    terminal: bool = False
+    updated_at: float = field(default_factory=time.monotonic)
+    events: deque[tuple[str, int, float, dict[str, Any]]] = field(default_factory=deque)
+    subscribers: set[asyncio.Queue[tuple[str, int, dict[str, Any]]]] = field(default_factory=set)
+
+    def record(self, event: dict[str, Any], *, now: float) -> tuple[str, int]:
+        self.seq += 1
+        seq = self.seq
+        event_id = f"{self.correlation_id}:{seq}"
+        self.updated_at = now
+        if len(self.events) >= self.ring_size:
+            oldest = self.events.popleft()
+            self.evicted_seq = max(self.evicted_seq, oldest[1])
+        snapshot = dict(event)
+        self.events.append((event_id, seq, now, snapshot))
+        if snapshot.get("kind") in _TERMINAL_SSE_KINDS:
+            self.terminal = True
+        for sub_q in list(self.subscribers):
+            _enqueue_subscriber_tuple(sub_q, (event_id, seq, snapshot))
+        return event_id, seq
+
+
+def _enqueue_subscriber_tuple(
+    sub_q: asyncio.Queue[tuple[str, int, dict[str, Any]]],
+    item: tuple[str, int, dict[str, Any]],
+) -> bool:
+    """Enqueue ``(event_id, seq, event)`` into one subscriber's queue; preserve terminal events if full."""
+    try:
+        sub_q.put_nowait(item)
+        return True
+    except asyncio.QueueFull:
+        if item[2].get("kind") not in _TERMINAL_SSE_KINDS:
+            return False
+
+    kept_front: list[tuple[str, int, dict[str, Any]]] = []
+    evicted = False
+    while True:
+        try:
+            existing = sub_q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        if existing[2].get("kind") not in _TERMINAL_SSE_KINDS:
+            evicted = True
+            break
+        kept_front.append(existing)
+
+    if kept_front:
+        rest: list[tuple[str, int, dict[str, Any]]] = []
+        while True:
+            try:
+                rest.append(sub_q.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        for old in kept_front:
+            sub_q.put_nowait(old)
+        for old in rest:
+            sub_q.put_nowait(old)
+
+    if not evicted:
+        return False
+
+    try:
+        sub_q.put_nowait(item)
+        return True
+    except asyncio.QueueFull:
+        return False
+
+
+class _ReplyBridgeQueue(asyncio.Queue[dict[str, Any]]):
+    """Per-correlation queue that mirrors enqueued events into its producer-owned ``_ReplyStream``."""
+
+    def __init__(self, *, maxsize: int, on_publish: Callable[[dict[str, Any]], None]) -> None:
+        super().__init__(maxsize=maxsize)
+        self._on_publish = on_publish
+
+    def put_nowait_raw(self, item: dict[str, Any]) -> None:
+        super().put_nowait(item)
+
+    def put_nowait(self, item: dict[str, Any]) -> None:
+        super().put_nowait(item)
+        self._on_publish(item)
+
+
 def _enqueue_sse_event(sse_q: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> bool:
     """Enqueue an SSE event; if full and ``event`` is terminal, evict the oldest non-terminal event."""
     try:
@@ -63,6 +159,7 @@ def _enqueue_sse_event(sse_q: asyncio.Queue[dict[str, Any]], event: dict[str, An
         if event.get("kind") not in _TERMINAL_SSE_KINDS:
             return False
 
+    put_raw = getattr(sse_q, "put_nowait_raw", sse_q.put_nowait)
     kept_front: list[dict[str, Any]] = []
     evicted = False
     while True:
@@ -83,9 +180,9 @@ def _enqueue_sse_event(sse_q: asyncio.Queue[dict[str, Any]], event: dict[str, An
             except asyncio.QueueEmpty:
                 break
         for item in kept_front:
-            sse_q.put_nowait(item)
+            put_raw(item)
         for item in rest:
-            sse_q.put_nowait(item)
+            put_raw(item)
 
     if not evicted:
         return False
@@ -118,6 +215,15 @@ class WebChannelAdapter(ChannelAdapter):
         self._bus: MessageBus | None = None
         self._address = channel_address("web", "channel-web")
         self._sse_queues: OrderedDict[str, asyncio.Queue[dict[str, Any]]] = OrderedDict()
+        # Producer-owned reply streams (survive client disconnect until terminal + TTL or eviction).
+        self._reply_streams: OrderedDict[str, _ReplyStream] = OrderedDict()
+        self._reply_stream_ttl: float = REPLY_STREAM_TTL_SECONDS
+        self._reply_stream_ring_size: int = REPLY_STREAM_RING_SIZE
+        self._reply_stream_max: int = REPLY_STREAM_MAX_CORRELATIONS
+        self._reply_clock: Callable[[], float] = time.monotonic
+        # Monotonic sequence & eviction watermarks retained across ring evictions.
+        self._reply_seqs: OrderedDict[str, int] = OrderedDict()
+        self._reply_evicted: OrderedDict[str, int] = OrderedDict()
         # Number of live iter_sse_events consumers per correlation id; active streams are never evicted.
         self._active_sse_consumers: dict[str, int] = {}
         self._sse_close_callbacks: dict[str, list[Callable[[], None]]] = {}
@@ -163,13 +269,12 @@ class WebChannelAdapter(ChannelAdapter):
         if buf.timer is not None:
             buf.timer.cancel()
             buf.timer = None
-        sse_q = self._sse_queues.get(corr_id)
-        if sse_q is None:
+        if corr_id not in self._sse_queues and corr_id not in self._reply_streams:
             return
         joined = "".join(buf.chunks)
         if self._bus is not None:
             joined = chat_attachments.redact(joined, self._bus.runtime_root, paths=buf.paths)
-        _enqueue_sse_event(sse_q, {"kind": buf.kind, "payload": {buf.field: joined}})
+        self.publish_sse_event(corr_id, {"kind": buf.kind, "payload": {buf.field: joined}})
 
     def _cancel_delta(self, corr_id: str) -> None:
         buf = self._delta_buffers.pop(corr_id, None)
@@ -214,13 +319,14 @@ class WebChannelAdapter(ChannelAdapter):
         delta_info = self._coalescible_delta(envelope)
         if delta_info is not None:
             sse_q = self._sse_queues.get(corr_id)
-            if sse_q is None:
+            stream = self._reply_streams.get(corr_id)
+            if sse_q is None and stream is None:
                 return DeliveryReceipt(
                     channel="web",
                     success=False,
                     error=f"no active SSE stream for correlation {corr_id}",
                 )
-            if sse_q.full():
+            if sse_q is not None and sse_q.full():
                 return DeliveryReceipt(channel="web", success=False, error="SSE queue full")
             kind, field_name, chunk = delta_info
             buf = self._delta_buffers.get(corr_id)
@@ -267,9 +373,7 @@ class WebChannelAdapter(ChannelAdapter):
                     session_id, message_id = route.get("session_id"), route.get("message_id")
                     if isinstance(session_id, str) and session_id and isinstance(message_id, str) and message_id:
                         saved = await self._add_to_chat(session_id, envelope, message_id=message_id)
-        sse_q = self._sse_queues.get(corr_id)
-
-        if sse_q is None:
+        if corr_id not in self._sse_queues and corr_id not in self._reply_streams:
             return saved or DeliveryReceipt(
                 channel="web",
                 success=False,
@@ -282,7 +386,7 @@ class WebChannelAdapter(ChannelAdapter):
             route = route if isinstance(route, dict) else {}
             await store_envelope_body("web", envelope, str(envelope.payload.get("text") or ""),
                                       chat=str(route.get("session_id") or corr_id))
-        if _enqueue_sse_event(sse_q, event):
+        if self.publish_sse_event(corr_id, event):
             receipt = DeliveryReceipt(channel="web", success=True)
             if saved is None:
                 route = envelope.metadata.get("reply_route")
@@ -377,8 +481,103 @@ class WebChannelAdapter(ChannelAdapter):
         }
 
     def has_sse_stream(self, correlation_id: str) -> bool:
-        """Whether ``correlation_id`` still has a live SSE queue."""
-        return correlation_id in self._sse_queues
+        """Whether ``correlation_id`` still has a live SSE queue or active producer stream."""
+        if correlation_id in self._sse_queues:
+            return True
+        stream = self._reply_streams.get(correlation_id)
+        return stream is not None and not stream.terminal
+
+    def has_reply_stream(self, correlation_id: str) -> bool:
+        """Whether ``correlation_id`` has a producer-owned reply stream (active or within replay TTL)."""
+        self._prune_expired_reply_streams()
+        return correlation_id in self._reply_streams
+
+    def _prune_expired_reply_streams(self) -> None:
+        now = self._reply_clock()
+        ttl = self._reply_stream_ttl
+        if ttl > 0:
+            for cid in list(self._reply_streams):
+                st = self._reply_streams[cid]
+                if st.subscribers or self._active_sse_consumers.get(cid, 0) > 0:
+                    continue
+                if (now - st.updated_at) > ttl:
+                    self._reply_streams.pop(cid, None)
+                    self._reply_evicted[cid] = max(self._reply_evicted.get(cid, 0), st.seq)
+                    self._reply_seqs[cid] = max(self._reply_seqs.get(cid, 0), st.seq)
+                    self._cap_reply_watermarks()
+
+    def _cap_reply_watermarks(self) -> None:
+        cap = max(self._reply_stream_max * 16, 4096)
+        while len(self._reply_seqs) > cap:
+            self._reply_seqs.popitem(last=False)
+        while len(self._reply_evicted) > cap:
+            self._reply_evicted.popitem(last=False)
+
+    def _record_stream_event(self, correlation_id: str, event: dict[str, Any]) -> None:
+        stream = self._reply_streams.get(correlation_id)
+        if stream is None:
+            return
+        now = self._reply_clock()
+        stream.record(event, now=now)
+        self._reply_streams.move_to_end(correlation_id)
+        self._reply_seqs[correlation_id] = stream.seq
+        self._reply_seqs.move_to_end(correlation_id)
+        if stream.evicted_seq > 0:
+            self._reply_evicted[correlation_id] = max(self._reply_evicted.get(correlation_id, 0), stream.evicted_seq)
+            self._reply_evicted.move_to_end(correlation_id)
+        self._cap_reply_watermarks()
+
+    def publish_sse_event(self, correlation_id: str, event: dict[str, Any]) -> bool:
+        """Publish an event to ``correlation_id``'s producer-owned reply stream and legacy queue."""
+        sse_q = self._sse_queues.get(correlation_id)
+        if sse_q is not None:
+            ok = _enqueue_sse_event(sse_q, event)
+            if ok and not isinstance(sse_q, _ReplyBridgeQueue):
+                self._record_stream_event(correlation_id, event)
+            return ok
+        stream = self._reply_streams.get(correlation_id)
+        if stream is not None:
+            self._record_stream_event(correlation_id, event)
+            return True
+        return False
+
+    def replay_reply_stream(
+        self,
+        correlation_id: str,
+        last_event_id: str,
+    ) -> tuple[list[tuple[str, int, dict[str, Any]]], bool, str | None]:
+        """Replay events strictly after ``last_event_id`` from ``correlation_id``'s producer stream."""
+        self._prune_expired_reply_streams()
+        raw = last_event_id.strip() if isinstance(last_event_id, str) else ""
+        prefix = f"{correlation_id}:"
+        if not raw.startswith(prefix) or not raw[len(prefix):].isdigit():
+            return [], True, "stale_cursor"
+        last_seq = int(raw[len(prefix):])
+        stream = self._reply_streams.get(correlation_id)
+        if stream is None:
+            return [], True, "stream_unavailable"
+        if last_seq > stream.seq:
+            return [], True, "stale_cursor"
+        evicted = max(stream.evicted_seq, self._reply_evicted.get(correlation_id, 0))
+        if last_seq < evicted:
+            return [], True, "stale_cursor"
+        now = self._reply_clock()
+        ttl = self._reply_stream_ttl
+        if ttl > 0:
+            for _, s, ts, _ in stream.events:
+                if s == last_seq and (now - ts) > ttl:
+                    return [], True, "ttl_expired"
+        missed = [(eid, s, ts, ev) for (eid, s, ts, ev) in stream.events if s > last_seq]
+        if ttl > 0 and missed and (now - missed[0][2]) > ttl:
+            return [], True, "ttl_expired"
+        return [(eid, s, dict(ev)) for (eid, s, _, ev) in missed], False, None
+
+    def current_reply_event_id(self, correlation_id: str) -> str | None:
+        stream = self._reply_streams.get(correlation_id)
+        if stream is not None and stream.seq > 0:
+            return f"{correlation_id}:{stream.seq}"
+        seq = self._reply_seqs.get(correlation_id)
+        return f"{correlation_id}:{seq}" if seq else None
 
     def on_sse_stream_closed(self, correlation_id: str, callback: Callable[[], None]) -> None:
         """Invoke ``callback`` once ``correlation_id``'s SSE queue is removed (or immediately if already gone)."""
@@ -413,8 +612,36 @@ class WebChannelAdapter(ChannelAdapter):
 
     async def begin_reply(self, session_id: str | None, message_id: str | None, *, persist: bool = True) -> str:
         """Open one reply's SSE queue and, when it is stored, the awaiting entry. Publishes nothing."""
+        self._prune_expired_reply_streams()
         correlation_id = str(uuid.uuid4())
-        self._sse_queues[correlation_id] = asyncio.Queue(maxsize=1000)
+        start_seq = self._reply_seqs.get(correlation_id, 0)
+        stream = _ReplyStream(
+            correlation_id=correlation_id,
+            ring_size=self._reply_stream_ring_size,
+            seq=start_seq,
+            evicted_seq=self._reply_evicted.get(correlation_id, 0),
+            updated_at=self._reply_clock(),
+        )
+        while len(self._reply_streams) >= self._reply_stream_max:
+            evicted_cid = next(
+                (
+                    cid
+                    for cid, st in self._reply_streams.items()
+                    if not st.subscribers and self._active_sse_consumers.get(cid, 0) <= 0
+                ),
+                None,
+            )
+            if evicted_cid is None:
+                break
+            old_st = self._reply_streams.pop(evicted_cid)
+            self._reply_evicted[evicted_cid] = max(self._reply_evicted.get(evicted_cid, 0), old_st.seq)
+            self._reply_seqs[evicted_cid] = max(self._reply_seqs.get(evicted_cid, 0), old_st.seq)
+            self._cap_reply_watermarks()
+        self._reply_streams[correlation_id] = stream
+        self._sse_queues[correlation_id] = _ReplyBridgeQueue(
+            maxsize=1000,
+            on_publish=lambda ev, cid=correlation_id: self._record_stream_event(cid, ev),
+        )
         if len(self._sse_queues) > AWAITING_MAX:  # prefer evicting streams that never connected
             self._evict_idle_sse_queues(keep=correlation_id)
         if session_id and message_id and persist:
@@ -486,47 +713,120 @@ class WebChannelAdapter(ChannelAdapter):
         timeout: float = 300.0,
         *,
         heartbeat: float = 15.0,
+        after_seq: int = 0,
+        preserve_on_disconnect: bool = False,
+        include_event_id: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
+        self._prune_expired_reply_streams()
         sse_q = self._sse_queues.get(correlation_id)
-        if sse_q is None:
+        stream = self._reply_streams.get(correlation_id)
+        use_producer_stream = stream is not None and (sse_q is None or isinstance(sse_q, _ReplyBridgeQueue))
+
+        if not use_producer_stream:
+            if sse_q is None:
+                return
+            self._active_sse_consumers[correlation_id] = self._active_sse_consumers.get(correlation_id, 0) + 1
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            heartbeat_interval = heartbeat
+            last_heartbeat = loop.time()
+            try:
+                while loop.time() < deadline:
+                    remaining = deadline - loop.time()
+                    try:
+                        event = await asyncio.wait_for(
+                            sse_q.get(), timeout=min(1.0, heartbeat_interval, remaining)
+                        )
+                        deadline = loop.time() + timeout
+                        yield event
+                        if event.get("kind") in _TERMINAL_SSE_KINDS:
+                            break
+                    except asyncio.TimeoutError:
+                        now = loop.time()
+                        if now < deadline and now - last_heartbeat >= heartbeat_interval:
+                            yield {"kind": "heartbeat", "payload": {}}
+                            last_heartbeat = now
+            finally:
+                remaining_consumers = self._active_sse_consumers.get(correlation_id, 0) - 1
+                if remaining_consumers > 0:
+                    self._active_sse_consumers[correlation_id] = remaining_consumers
+                else:
+                    self._active_sse_consumers.pop(correlation_id, None)
+                if remaining_consumers <= 0 and self._sse_queues.get(correlation_id) is sse_q:
+                    self._cancel_delta(correlation_id)
+                    self._remove_sse_queue(correlation_id)
             return
 
+        assert stream is not None
+        sub_q: asyncio.Queue[tuple[str, int, dict[str, Any]]] = asyncio.Queue(maxsize=1000)
+        stream.subscribers.add(sub_q)
         self._active_sse_consumers[correlation_id] = self._active_sse_consumers.get(correlation_id, 0) + 1
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         heartbeat_interval = heartbeat
         last_heartbeat = loop.time()
+        saw_terminal = False
+        timed_out = False
+        last_yielded_seq = max(0, int(after_seq))
+
+        def _format_ev(eid: str, ev: dict[str, Any]) -> dict[str, Any]:
+            if include_event_id:
+                return {**ev, "_event_id": eid}
+            return ev
 
         try:
+            # Snapshot buffered events already produced before attaching this subscriber.
+            initial_snapshot = [
+                (eid, s, dict(ev)) for (eid, s, _, ev) in stream.events if s > last_yielded_seq
+            ]
+            for eid, s, ev in initial_snapshot:
+                last_yielded_seq = max(last_yielded_seq, s)
+                yield _format_ev(eid, ev)
+                if ev.get("kind") in _TERMINAL_SSE_KINDS:
+                    saw_terminal = True
+                    return
+            if stream.terminal:
+                saw_terminal = True
+                return
+
             while loop.time() < deadline:
                 remaining = deadline - loop.time()
                 try:
-                    event = await asyncio.wait_for(
-                        sse_q.get(), timeout=min(1.0, heartbeat_interval, remaining)
-                    )
+                    async with asyncio.timeout(min(1.0, heartbeat_interval, remaining)):
+                        eid, s, event = await sub_q.get()
+                    if s <= last_yielded_seq:
+                        continue
+                    last_yielded_seq = s
                     deadline = loop.time() + timeout
-                    yield event
+                    yield _format_ev(eid, event)
                     if event.get("kind") in _TERMINAL_SSE_KINDS:
+                        saw_terminal = True
                         break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     now = loop.time()
                     if now < deadline and now - last_heartbeat >= heartbeat_interval:
                         yield {"kind": "heartbeat", "payload": {}}
                         last_heartbeat = now
+            else:
+                timed_out = not saw_terminal
         finally:
+            stream.subscribers.discard(sub_q)
             remaining_consumers = self._active_sse_consumers.get(correlation_id, 0) - 1
             if remaining_consumers > 0:
                 self._active_sse_consumers[correlation_id] = remaining_consumers
             else:
                 self._active_sse_consumers.pop(correlation_id, None)
-            if remaining_consumers <= 0 and self._sse_queues.get(correlation_id) is sse_q:
+            should_cleanup_queue = saw_terminal or timed_out or not preserve_on_disconnect
+            if should_cleanup_queue and remaining_consumers <= 0 and sse_q is not None and self._sse_queues.get(correlation_id) is sse_q:
                 self._cancel_delta(correlation_id)
                 self._remove_sse_queue(correlation_id)
 
-    def close_sse_stream(self, correlation_id: str) -> None:
-        if self._active_sse_consumers.get(correlation_id, 0) <= 0:
-            self._cancel_delta(correlation_id)
-            self._remove_sse_queue(correlation_id)
+    def close_sse_stream(self, correlation_id: str, *, force: bool = False) -> None:
+        if not force and self._active_sse_consumers.get(correlation_id, 0) > 0:
+            return
+        self._cancel_delta(correlation_id)
+        self._reply_streams.pop(correlation_id, None)
+        self._remove_sse_queue(correlation_id)
 
     # --- Outbound: Bus → SSE ---
 

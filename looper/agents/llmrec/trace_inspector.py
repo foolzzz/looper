@@ -739,9 +739,24 @@ async def get_request_detail(
 ) -> dict[str, Any]:
     """Return structured, secret-redacted per-turn inspection payload for one LLM request."""
     pool = pool or get_pool()
-    row = await db_llm_requests.get_request(int(request_id), pool=pool)
+    try:
+        row = await db_llm_requests.get_request(int(request_id), pool=pool)
+    except db_llm_requests.MissingRequestPart as exc:
+        raise PublicOpError(
+            ErrorCode.UNAVAILABLE,
+            f"missing_request_part: model request {exc.request_id} body is incomplete (referenced parts are missing or evicted)",
+            details={
+                "reason": "missing_request_part",
+                "request_id": exc.request_id,
+                "missing_parts": list(exc.missing_parts),
+            },
+        ) from None
     if row is None:
-        raise PublicOpError(ErrorCode.NOT_FOUND, f"model request {request_id} not found")
+        raise PublicOpError(
+            ErrorCode.NOT_FOUND,
+            f"model request {request_id} not found",
+            details={"reason": "record_not_found", "request_id": int(request_id)},
+        )
 
     sanitized_req_body, _ = sanitize_payload(row.get("request_body"))
     sanitized_resp_body, _ = sanitize_payload(row.get("response_body"))
@@ -976,10 +991,40 @@ async def diff_turns(
 ) -> dict[str, Any]:
     """Load two recorded requests and compute their adjacent-turn Prompt Diff."""
     pool = pool or get_pool()
-    base_row = await db_llm_requests.get_request(int(base_request_id), pool=pool)
+    try:
+        base_row = await db_llm_requests.get_request(int(base_request_id), pool=pool)
+    except db_llm_requests.MissingRequestPart as exc:
+        raise PublicOpError(
+            ErrorCode.UNAVAILABLE,
+            f"missing_request_part: base model request {exc.request_id} body is incomplete (referenced parts are missing or evicted)",
+            details={
+                "reason": "missing_request_part",
+                "request_id": exc.request_id,
+                "missing_parts": list(exc.missing_parts),
+            },
+        ) from None
     if base_row is None:
-        raise PublicOpError(ErrorCode.NOT_FOUND, f"base model request {base_request_id} not found")
-    target_row = await db_llm_requests.get_request(int(target_request_id), pool=pool)
+        raise PublicOpError(
+            ErrorCode.NOT_FOUND,
+            f"base model request {base_request_id} not found",
+            details={"reason": "record_not_found", "request_id": int(base_request_id)},
+        )
+    try:
+        target_row = await db_llm_requests.get_request(int(target_request_id), pool=pool)
+    except db_llm_requests.MissingRequestPart as exc:
+        raise PublicOpError(
+            ErrorCode.UNAVAILABLE,
+            f"missing_request_part: target model request {exc.request_id} body is incomplete (referenced parts are missing or evicted)",
+            details={
+                "reason": "missing_request_part",
+                "request_id": exc.request_id,
+                "missing_parts": list(exc.missing_parts),
+            },
+        ) from None
     if target_row is None:
-        raise PublicOpError(ErrorCode.NOT_FOUND, f"target model request {target_request_id} not found")
+        raise PublicOpError(
+            ErrorCode.NOT_FOUND,
+            f"target model request {target_request_id} not found",
+            details={"reason": "record_not_found", "request_id": int(target_request_id)},
+        )
     return diff_turns_payload(base_row, target_row)
