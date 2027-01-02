@@ -576,6 +576,7 @@ class MessageBus:
         self._queued_before_start: set[str] = set()
         self._settling: set[asyncio.Task[bool]] = set()
         self._failed_settlements: set[str] = set()
+        self._batch_settled_skip: set[str] = set()
         self._answer_checkpoints: set[asyncio.Task[None]] = set()
         # A channel send has returned and the outbound loop has not settled yet. A stop during that gap moves the
         # ids into ``_sent_during_shutdown``, so shutdown retries them if the queued write fails.
@@ -664,7 +665,8 @@ class MessageBus:
 
     async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
         """``settle_handled`` for several messages in one journal write."""
-        ids = tuple(dict.fromkeys([e.message_id for e in envelopes if _journaled(e)]))
+        journaled = tuple(e for e in envelopes if _journaled(e))
+        ids = tuple(dict.fromkeys(e.message_id for e in journaled))
         if not ids:
             return
         combined = tuple(dict.fromkeys((*self._failed_settlements, *ids)))
@@ -674,11 +676,27 @@ class MessageBus:
             self._failed_settlements.update(ids)
             raise
         self._clear_settled_state(combined)
+        # If a subclass or test spy overrides ``settle_handled`` without overriding ``settle_handled_many``,
+        # notify it for each settled envelope while skipping duplicate disk writes in ``MessageBus.settle_handled``.
+        has_custom_single = (
+            type(self).settle_handled is not MessageBus.settle_handled
+            or "settle_handled" in self.__dict__
+        )
+        if has_custom_single and type(self).settle_handled_many is MessageBus.settle_handled_many:
+            self._batch_settled_skip.update(ids)
+            try:
+                for env in journaled:
+                    await self.settle_handled(env)
+            finally:
+                self._batch_settled_skip.difference_update(ids)
 
     async def settle_handled(self, envelope: MessageEnvelope) -> None:
         """A message from a ``settle=False`` subscription has been handled: marked delivered as ``subscribe`` would
         have marked it (a transient one never is)."""
         if not _journaled(envelope):
+            return
+        if envelope.message_id in self._batch_settled_skip:
+            self._batch_settled_skip.discard(envelope.message_id)
             return
         if self._failed_settlements:
             await self.settle_handled_many((envelope,))
