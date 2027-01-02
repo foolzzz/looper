@@ -901,6 +901,17 @@ class AcpResidentSession:
         return self._session
 
     @property
+    def native_system_prompt_sent(self) -> bool | None:
+        """Whether the active ACP session delivered the system prompt natively, or None if not yet known."""
+        if not self._active:
+            return None
+        if self._native_system_prompt_sent:
+            return True
+        if self._new_session:
+            return False
+        return None
+
+    @property
     def shares_bridge(self) -> bool:
         return True
 

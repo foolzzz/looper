@@ -95,6 +95,102 @@ from .worker_confinement import Host as WorkerConfinementHost
 
 logger = logging.getLogger(__name__)
 
+BOT_COLLAB_OUTBOX_INTERVAL_SECONDS = 15.0
+BOT_COLLAB_OUTBOX_PASS_TIMEOUT_SECONDS = 25.0
+BOT_COLLAB_OUTBOX_RETRY_BACKOFF_SECONDS = 5.0
+
+
+class _BotCollabOutboxReconciler:
+    """Startup replay and bounded periodic reconciler for Bot Mail and Bot Rooms wake outboxes."""
+
+    def __init__(
+        self,
+        *,
+        bus: Any,
+        interval_seconds: float = BOT_COLLAB_OUTBOX_INTERVAL_SECONDS,
+        retry_backoff_seconds: float = BOT_COLLAB_OUTBOX_RETRY_BACKOFF_SECONDS,
+    ) -> None:
+        self._bus = bus
+        self._interval = max(1.0, float(interval_seconds))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._run_loop(), name="bot-collab-outbox-reconciler")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def reconcile_once(self, *, pool: Any = None) -> dict[str, dict[str, int]]:
+        from . import bot_mail as bot_mail_service
+        from . import bot_rooms as bot_rooms_service
+
+        empty = {"dispatched": 0, "failed": 0, "dead_letter": 0}
+        mail_stats = dict(empty)
+        room_stats = dict(empty)
+        try:
+            mail_stats = await bot_mail_service.reconcile_pending_wakes(
+                bus=self._bus,
+                pool=pool,
+                retry_backoff_seconds=self._retry_backoff_seconds,
+            )
+        except Exception:
+            logger.warning("bot_collab_outbox_reconciler: bot mail replay failed", exc_info=True)
+        try:
+            room_stats = await bot_rooms_service.reconcile_pending_wakes(
+                bus=self._bus,
+                pool=pool,
+                retry_backoff_seconds=self._retry_backoff_seconds,
+            )
+        except Exception:
+            logger.warning("bot_collab_outbox_reconciler: bot rooms replay failed", exc_info=True)
+        if any(mail_stats.values()) or any(room_stats.values()):
+            logger.info(
+                "bot_collab_outbox_reconciler: mail=%s rooms=%s",
+                mail_stats,
+                room_stats,
+            )
+        return {"mail": mail_stats, "rooms": room_stats}
+
+    async def _run_loop(self) -> None:
+        # Drain any pending outbox rows left from before startup immediately, without waiting for new traffic.
+        first_pass = True
+        while not self._stop_event.is_set():
+            if not first_pass:
+                try:
+                    async with asyncio.timeout(self._interval):
+                        await self._stop_event.wait()
+                except TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    raise
+                if self._stop_event.is_set():
+                    break
+            first_pass = False
+            try:
+                async with asyncio.timeout(BOT_COLLAB_OUTBOX_PASS_TIMEOUT_SECONDS):
+                    await self.reconcile_once()
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                logger.warning(
+                    "bot_collab_outbox_reconciler: pass timed out after %.1fs",
+                    BOT_COLLAB_OUTBOX_PASS_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.exception("bot_collab_outbox_reconciler: unexpected pass error")
+
 
 async def _prepare_idle_checks(bus: MessageBus, fleet: ManagerFleet, drain: DrainState, *, post: PostFn) -> IdleCheckService:
     """Recover before bus replay; callbacks also follow a settings-driven Manager replacement."""
@@ -1503,6 +1599,7 @@ async def _run_agent_system_watched(
     idle_check_service = morning_brief_service = metrics_alert_service = ledger_reconciler = None
     entity_watch_poller: EntityWatchPoller | None = None
     work_items_sweeper: WorkItemWakeSweeper | None = None
+    bot_collab_outbox_reconciler: _BotCollabOutboxReconciler | None = None
     automation_engine: AutomationEngine | None = None
     lazy_starters: list[asyncio.Task[Any]] = []
     explorers = consults = end_explorers = proxy_checks = channel_checks = None
@@ -1585,6 +1682,7 @@ async def _run_agent_system_watched(
         await stop_component(ledger_reconciler)
         await stop_component(entity_watch_poller)
         await stop_component(work_items_sweeper)
+        await stop_component(bot_collab_outbox_reconciler)
         await stop_component(automation_engine)
         await stop_component(gate_courier)
         try:
@@ -1664,6 +1762,8 @@ async def _run_agent_system_watched(
                 await entity_watch_poller.stop()
             if work_items_sweeper is not None:
                 await work_items_sweeper.stop()
+            if bot_collab_outbox_reconciler is not None:
+                await bot_collab_outbox_reconciler.stop()
             if automation_engine is not None:
                 await automation_engine.stop()
             if http_server is not None:
@@ -2321,6 +2421,8 @@ async def _run_agent_system_watched(
                 bus=bus,
             )
             http_server._work_items_sweeper = work_items_sweeper
+            bot_collab_outbox_reconciler = _BotCollabOutboxReconciler(bus=bus)
+            http_server._bot_collab_outbox_reconciler = bot_collab_outbox_reconciler
             http_server._automation_engine = automation_engine
         fence.http_server = http_server
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
@@ -2517,6 +2619,8 @@ async def _run_agent_system_watched(
         automation_engine.start()
         check_starting()
         work_items_sweeper.start()
+        check_starting()
+        bot_collab_outbox_reconciler.start()
         check_starting()
         try:
             from . import credential_broker as _credential_broker

@@ -214,18 +214,19 @@ async def unpriced_run_rows(
     return result
 
 
-async def total_ended_llm_runs(
+async def ended_llm_run_counts(
     since: datetime,
     until: datetime,
     *,
     project_id: str | None = None,
     pool: Database | None = None,
-) -> int:
-    """Count all ended ``llm_records`` rows in ``[since, until)``."""
+) -> tuple[int, int]:
+    """Count all ended and unpriced ``llm_records`` rows in ``[since, until)`` in one query."""
     db = pool or get_pool()
-    val = await db.fetchval(
+    row = await db.fetchrow(
         """
-        SELECT count(*)
+        SELECT count(*)::bigint AS total_ended,
+               count(*) FILTER (WHERE r.cost_usd IS NULL)::bigint AS total_unpriced
         FROM llm_records r
         LEFT JOIN tasks t ON t.id = r.task_id
         WHERE r.created_at >= $1 AND r.created_at < $2
@@ -236,7 +237,21 @@ async def total_ended_llm_runs(
         until,
         project_id,
     )
-    return int(val or 0)
+    if row is None:
+        return 0, 0
+    return int(row["total_ended"] or 0), int(row["total_unpriced"] or 0)
+
+
+async def total_ended_llm_runs(
+    since: datetime,
+    until: datetime,
+    *,
+    project_id: str | None = None,
+    pool: Database | None = None,
+) -> int:
+    """Count all ended ``llm_records`` rows in ``[since, until)``."""
+    total_ended, _ = await ended_llm_run_counts(since, until, project_id=project_id, pool=pool)
+    return total_ended
 
 
 async def pricing_catalog_snapshot(*, pool: Database | None = None) -> dict[str, Any]:

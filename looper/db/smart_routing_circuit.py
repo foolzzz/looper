@@ -335,10 +335,16 @@ async def query_window_signals(
     project_id: str | None,
     *,
     fast_profile_id: str,
+    use_id: str | None = None,
     window_days: int = 14,
     pool: Database | None = None,
 ) -> dict[str, Any]:
     """Aggregate routed-fast vs baseline retry/first-pass/cost signals from ``step_attempts`` and ``task_outcomes``.
+
+    Isolates samples by ``use_id`` when provided, separates routed-fast from pinned-fast runs
+    when routing provenance is present, and assigns each ``(task_id, task_run_no)`` to a single
+    mutually exclusive cost cohort (``routed``, ``baseline``, or ``mixed``) so one task's cost
+    never appears in both comparison cohorts.
 
     Never treats ``unpriced_runs > 0`` as ``$0``: whenever any task in a cohort has
     ``unpriced_runs > 0``, that cohort reports ``cost_status = 'unknown'`` and
@@ -347,19 +353,35 @@ async def query_window_signals(
     conn = pool or get_pool()
     since = datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))
     proj_filter = None if (not project_id or project_id == GLOBAL_PROJECT_ID) else project_id
+    use_filter = (use_id or "").strip() or None
 
     rows = await conn.fetch(
         """
         WITH scoped_attempts AS (
             SELECT a.task_id, a.task_run_no, a.step_key,
                    COUNT(*) AS attempts,
-                   BOOL_OR(a.profile_id = $2) AS used_fast,
+                   BOOL_OR(
+                       CASE
+                           WHEN lr.metadata ? 'smart_routing' THEN
+                               COALESCE((lr.metadata->'smart_routing'->>'profile_switched')::boolean, false)
+                               AND a.profile_id = $2
+                           WHEN lr.metadata->'model_choice' ? 'chosen_by' THEN
+                               (lr.metadata->'model_choice'->>'chosen_by' LIKE 'smart_routing:%')
+                               AND a.profile_id = $2
+                           ELSE a.profile_id = $2
+                       END
+                   ) AS used_fast,
                    BOOL_AND(a.trigger = 'first' AND a.decision = 'accept') AS first_pass,
                    BOOL_OR(a.attempt > 1) AS had_retry
             FROM step_attempts a
             JOIN tasks t ON t.id = a.task_id
+            LEFT JOIN llm_records lr ON lr.id = a.worker_record_id
             WHERE a.decided_at >= $1
               AND ($3::text IS NULL OR t.project_id = $3)
+              AND (
+                  $4::text IS NULL
+                  OR COALESCE(lr.metadata->'model_choice'->>'use_id', lr.run_kind, 'worker') = $4
+              )
             GROUP BY a.task_id, a.task_run_no, a.step_key
         ),
         cohort_steps AS (
@@ -370,28 +392,41 @@ async def query_window_signals(
             FROM scoped_attempts
             GROUP BY 1
         ),
-        cohort_tasks AS (
-            SELECT DISTINCT CASE WHEN used_fast THEN 'routed' ELSE 'baseline' END AS cohort,
-                   task_id, task_run_no
+        task_cohorts AS (
+            SELECT task_id, task_run_no,
+                   CASE
+                       WHEN BOOL_AND(used_fast) THEN 'routed'
+                       WHEN NOT BOOL_OR(used_fast) THEN 'baseline'
+                       ELSE 'mixed'
+                   END AS cohort
             FROM scoped_attempts
+            GROUP BY task_id, task_run_no
+        ),
+        mixed_summary AS (
+            SELECT COUNT(*) FILTER (WHERE cohort = 'mixed')::integer AS mixed_task_runs
+            FROM task_cohorts
         ),
         cohort_costs AS (
-            SELECT ct.cohort,
+            SELECT tc.cohort,
                    COUNT(o.id)::integer AS outcome_count,
                    COALESCE(SUM(o.unpriced_runs), 0)::integer AS unpriced_runs,
                    AVG(o.provider_priced_usd + o.equivalent_usd) AS mean_cost_usd
-            FROM cohort_tasks ct
-            JOIN task_outcomes o ON o.task_id = ct.task_id AND o.run_no = ct.task_run_no
+            FROM task_cohorts tc
+            JOIN task_outcomes o ON o.task_id = tc.task_id AND o.run_no = tc.task_run_no
+            WHERE tc.cohort IN ('routed', 'baseline')
             GROUP BY 1
         )
         SELECT s.cohort, s.sample_size, s.retry_rate, s.first_pass_rate,
-               c.outcome_count, c.unpriced_runs, c.mean_cost_usd
+               c.outcome_count, c.unpriced_runs, c.mean_cost_usd,
+               ms.mixed_task_runs
         FROM cohort_steps s
         LEFT JOIN cohort_costs c USING (cohort)
+        CROSS JOIN mixed_summary ms
         """,
         since,
         fast_profile_id,
         proj_filter,
+        use_filter,
     )
 
     top_rework_rows = await conn.fetch(
@@ -399,9 +434,18 @@ async def query_window_signals(
         SELECT a.task_id, COUNT(*) AS attempts
         FROM step_attempts a
         JOIN tasks t ON t.id = a.task_id
+        LEFT JOIN llm_records lr ON lr.id = a.worker_record_id
         WHERE a.decided_at >= $1
           AND a.profile_id = $2
           AND ($3::text IS NULL OR t.project_id = $3)
+          AND (
+              $4::text IS NULL
+              OR COALESCE(lr.metadata->'model_choice'->>'use_id', lr.run_kind, 'worker') = $4
+          )
+          AND (
+              NOT (lr.metadata ? 'smart_routing')
+              OR COALESCE((lr.metadata->'smart_routing'->>'profile_switched')::boolean, false)
+          )
           AND (a.attempt > 1 OR a.decision = 'fail')
         GROUP BY a.task_id
         ORDER BY attempts DESC, a.task_id ASC
@@ -410,6 +454,7 @@ async def query_window_signals(
         since,
         fast_profile_id,
         proj_filter,
+        use_filter,
     )
     top_rework = [str(r["task_id"]) for r in top_rework_rows]
 
@@ -423,10 +468,12 @@ async def query_window_signals(
             "top_rework_task_ids": [],
         }
 
-    result = {"routed": _empty(), "baseline": _empty()}
+    result: dict[str, Any] = {"routed": _empty(), "baseline": _empty(), "mixed_task_runs": 0}
     for row in rows:
+        if row.get("mixed_task_runs") is not None:
+            result["mixed_task_runs"] = int(row["mixed_task_runs"] or 0)
         cohort = str(row["cohort"])
-        if cohort not in result:
+        if cohort not in ("routed", "baseline"):
             continue
         outcome_count = int(row["outcome_count"] or 0)
         unpriced = int(row["unpriced_runs"] or 0)

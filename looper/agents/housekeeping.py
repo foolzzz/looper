@@ -190,16 +190,25 @@ def _prune_run_directories(commands: CommandRuns, runs: list[dict[str, Any]], no
 
 def prune_route_files(directory: Path, now: datetime) -> int:
     deleted = 0
+    unreadable = 0
+    active = 0
     for path in directory.glob("*.json"):
         try:
             stat = path.stat()
-            route = RouteFile.read(path)
+            try:
+                route = RouteFile.read(path, allow_legacy=True)
+            except TypeError:
+                route = RouteFile.read(path)
             if route is None:
+                unreadable += 1
                 if stat.st_mtime < (now - timedelta(days=7)).timestamp():
                     logger.warning("housekeeping skipped unreadable llmrec route file %s", path.name)
                 continue
             ended = datetime.fromisoformat(route.ended_at) if route.ended_at else None
-            if ended is not None and (ended < now - timedelta(days=1)
+            if ended is None:
+                active += 1
+                continue
+            if (ended < now - timedelta(days=1)
                     or stat.st_mtime < (now - timedelta(days=7)).timestamp()):
                 # RouteFile.write atomically replaces the file. Recheck its identity so a fresh
                 # bind/release that happened during the read is kept for the next pass.
@@ -210,6 +219,13 @@ def prune_route_files(directory: Path, now: datetime) -> int:
                 deleted += 1
         except FileNotFoundError:
             pass
+    if unreadable or deleted:
+        logger.debug(
+            "housekeeping llmrec route files deleted=%d active=%d unreadable=%d",
+            deleted,
+            active,
+            unreadable,
+        )
     return deleted
 
 
@@ -262,6 +278,11 @@ async def _prune_llm_requests(report: Report, now: datetime) -> None:
         async with db_connection.transaction() as conn:
             measured = await llm_requests.fill_missing_stored_bytes(conn)
         if measured == 0:
+            break
+    for _ in range(10):
+        async with db_connection.transaction() as conn:
+            backfilled = await llm_requests.backfill_index_fields(conn, batch=200)
+        if backfilled == 0:
             break
     for prune, counter in ((lambda conn: llm_requests.prune_older(conn, before), "llm_requests"),
                            (llm_requests.prune_empty_routes, "llm_routes")):

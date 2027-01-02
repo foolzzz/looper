@@ -511,6 +511,8 @@ async def run(server, operation, arguments, principal, headers):
             details["current_version"] = exc.current_version
         if exc.current_status is not None:
             details["state"] = exc.current_status
+        if exc.current_asks is not None:
+            details["asks"] = exc.current_asks
         raise PublicOpError(ErrorCode.CONFLICT, str(exc), details=details) from None
     except validator.NeedsYouValidationError as exc:
         raise PublicOpError(

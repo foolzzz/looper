@@ -231,6 +231,25 @@ public final class LooperStore {
     public var taskTraceSummaryByTaskId: [String: OptionalCapabilityResult<LLMTraceSummarySnapshot>] = [:]
     public private(set) var sseResyncRevision: Int = 0
     public private(set) var taskChangedRevision: Int = 0
+    public private(set) var connectionGeneration: UInt64 = 0
+
+    private enum CoalescedRefreshTopic: Hashable {
+        case activity
+        case fleetPulse
+        case workItems
+        case automations
+        case contractGates
+        case botMail
+        case botRooms
+        case taskBoard
+    }
+
+    private struct CoalescedRefreshState {
+        var task: Task<Void, Never>?
+        var windowStartUptimeNs: UInt64?
+        var isRunning: Bool = false
+        var needsTrailingRefresh: Bool = false
+    }
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
@@ -239,23 +258,18 @@ public final class LooperStore {
     private let connectionManager: ConnectionManager
     private let clientFactory: ClientFactory
     private let activityDebounceNanoseconds: UInt64
+    private let activityDebounceMaxWaitNanoseconds: UInt64
     private let directPromotionProbeIntervalNanoseconds: UInt64
     private var eventStreamGeneration: UInt64 = 0
     private var eventStreamTask: Task<Void, Never>?
     private var networkMonitorTask: Task<Void, Never>?
     private var directPromotionTask: Task<Void, Never>?
-    private var activityRefreshTask: Task<Void, Never>?
-    private var fleetPulseRefreshTask: Task<Void, Never>?
-    private var workItemsRefreshTask: Task<Void, Never>?
-    private var automationsRefreshTask: Task<Void, Never>?
-    private var contractGatesRefreshTask: Task<Void, Never>?
-    private var botMailRefreshTask: Task<Void, Never>?
-    private var botRoomsRefreshTask: Task<Void, Never>?
-    private var taskBoardRefreshTask: Task<Void, Never>?
+    private var coalescedRefreshStates: [CoalescedRefreshTopic: CoalescedRefreshState] = [:]
+    private var inFlightNeedsYouOptimisticByItemId: [String: TaskBoardItem] = [:]
     private var liveWorkersRefreshTasks: [String: Task<Void, Never>] = [:]
     private var sendMessageTask: Task<Void, Never>?
     private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
-    private var inflightBootstrap: (token: UUID, serverId: UUID, task: Task<Void, Never>)?
+    private var inflightBootstrap: (token: UUID, serverId: UUID, generation: UInt64, task: Task<Void, Never>)?
     private var loadedHistorySessionKey: String?
     private var cachedTasksPageTasks: [TaskSummary] = []
     private var preferTasksPageStatusInMerge: Bool = false
@@ -565,6 +579,7 @@ public final class LooperStore {
         networkMonitor: (any NetworkPathMonitoring)? = nil,
         connectionManager: ConnectionManager = ConnectionManager(),
         activityDebounceNanoseconds: UInt64 = 450_000_000,
+        activityDebounceMaxWaitNanoseconds: UInt64? = nil,
         directPromotionProbeIntervalNanoseconds: UInt64 = 20_000_000_000,
         userDefaults: UserDefaults = .standard,
         clientFactory: ClientFactory? = nil
@@ -587,6 +602,12 @@ public final class LooperStore {
         self.connectionManager = connectionManager
         self.currentNetworkInterface = resolvedMonitor.currentInterface
         self.activityDebounceNanoseconds = activityDebounceNanoseconds
+        let defaultMaxWait = activityDebounceNanoseconds == 0
+            ? 0
+            : activityDebounceNanoseconds.multipliedReportingOverflow(by: 4).overflow
+                ? UInt64.max
+                : activityDebounceNanoseconds * 4
+        self.activityDebounceMaxWaitNanoseconds = max(activityDebounceNanoseconds, activityDebounceMaxWaitNanoseconds ?? defaultMaxWait)
         self.directPromotionProbeIntervalNanoseconds = max(1_000_000, directPromotionProbeIntervalNanoseconds)
         let sharedConnectionManager = connectionManager
         self.clientFactory = clientFactory ?? { profile, store in
@@ -921,13 +942,15 @@ public final class LooperStore {
             activeServerId = serverId
             persistProfiles()
         }
+        let targetGeneration = connectionGeneration
         if refresh {
             await refreshBootstrap()
+            guard connectionGeneration == targetGeneration && activeServerId == serverId else { return }
             await flushPendingPushTokenIfNeeded()
-            if activeServerId == serverId && connectionState == .connected && !isEventStreamActive {
+            if connectionGeneration == targetGeneration && activeServerId == serverId && connectionState == .connected && !isEventStreamActive {
                 startEventStream()
             }
-        } else if didChange && activeServerId == serverId {
+        } else if didChange && connectionGeneration == targetGeneration && activeServerId == serverId {
             startEventStream()
         }
     }
@@ -935,18 +958,33 @@ public final class LooperStore {
     public func disconnectActiveServer() async {
         guard let server = activeServer else { return }
         resetActiveSessionState()
+        let disconnectGeneration = connectionGeneration
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         try? await client.disconnect()
         try? tokenStore.delete(forKey: server.tokenKey)
 
         servers.removeAll { $0.id == server.id }
         resolvedEndpointByServerId.removeValue(forKey: server.id)
+
+        // Only advance activeServerId if the user has not already switched to another server
+        // while the disconnect RPC was in flight.
+        guard connectionGeneration == disconnectGeneration,
+              activeServerId == server.id || activeServerId == nil else {
+            persistProfiles()
+            return
+        }
+
         activeServerId = servers.first?.id
         persistProfiles()
 
         if let nextServerId = activeServerId {
+            let nextGeneration = connectionGeneration
             await refreshBootstrap()
-            if activeServerId == nextServerId && connectionState == .connected && !isEventStreamActive {
+            if connectionGeneration == nextGeneration
+                && activeServerId == nextServerId
+                && connectionState == .connected
+                && !isEventStreamActive
+            {
                 startEventStream()
             }
         } else {
@@ -961,7 +999,11 @@ public final class LooperStore {
             connectionState = .disconnected
             return
         }
-        if !force, let inflight = inflightBootstrap, inflight.serverId == server.id {
+        let expectedGeneration = connectionGeneration
+        if !force,
+           let inflight = inflightBootstrap,
+           inflight.serverId == server.id,
+           inflight.generation == expectedGeneration {
             await inflight.task.value
             return
         }
@@ -970,23 +1012,23 @@ public final class LooperStore {
         let runToken = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.performRefreshBootstrap(for: server)
+            await self.performRefreshBootstrap(for: server, expectedGeneration: expectedGeneration)
         }
-        inflightBootstrap = (token: runToken, serverId: server.id, task: task)
+        inflightBootstrap = (token: runToken, serverId: server.id, generation: expectedGeneration, task: task)
         await task.value
         if inflightBootstrap?.token == runToken {
             inflightBootstrap = nil
         }
     }
 
-    private func performRefreshBootstrap(for server: ServerProfile) async {
-        guard activeServerId == server.id else { return }
+    private func performRefreshBootstrap(for server: ServerProfile, expectedGeneration: UInt64) async {
+        guard connectionGeneration == expectedGeneration && activeServerId == server.id else { return }
         isRefreshing = true
         if connectionState == .disconnected {
             connectionState = .connecting
         }
         defer {
-            if activeServerId == server.id {
+            if connectionGeneration == expectedGeneration && activeServerId == server.id {
                 isRefreshing = false
             }
         }
@@ -1007,7 +1049,7 @@ public final class LooperStore {
                 latest = resolved.snapshot
                 resolvedURL = resolved.endpoint.url
             }
-            guard activeServerId == server.id else { return }
+            guard connectionGeneration == expectedGeneration && activeServerId == server.id else { return }
             resolvedEndpointByServerId[server.id] = resolvedURL
             if let resolvedEp = server.endpoint(for: resolvedURL) {
                 connectionManager.hysteresisTracker.recordActiveEndpoint(resolvedEp)
@@ -1040,10 +1082,10 @@ public final class LooperStore {
                 startEventStream()
             }
         } catch let error as LooperAPIError {
-            guard activeServerId == server.id else { return }
+            guard connectionGeneration == expectedGeneration && activeServerId == server.id else { return }
             handleAPIError(error)
         } catch {
-            guard activeServerId == server.id else { return }
+            guard connectionGeneration == expectedGeneration && activeServerId == server.id else { return }
             let message = error.localizedDescription
             connectionState = .error(message)
             lastErrorMessage = message
@@ -1231,6 +1273,7 @@ public final class LooperStore {
         stopEventStream()
         guard let initialServer = activeServer else { return }
         let serverId = initialServer.id
+        let connGen = connectionGeneration
         eventStreamGeneration &+= 1
         let gen = eventStreamGeneration
         isEventStreamActive = true
@@ -1245,7 +1288,7 @@ public final class LooperStore {
             }
             var consecutiveStaleResyncs = 0
 
-            while !Task.isCancelled && self.activeServerId == serverId {
+            while !Task.isCancelled && self.connectionGeneration == connGen && self.activeServerId == serverId {
                 guard let currentServer = self.servers.first(where: { $0.id == serverId }) else {
                     break
                 }
@@ -1256,33 +1299,25 @@ public final class LooperStore {
 
                 do {
                     for try await output in client.streamServerEvents(lastEventId: cursorBeforeStream) {
-                        if Task.isCancelled || self.activeServerId != serverId { break }
+                        if Task.isCancelled || self.connectionGeneration != connGen || self.activeServerId != serverId { break }
                         switch output {
                         case .resyncRequired:
                             didReceiveResync = true
                             self.sseResyncRevision &+= 1
-                            self.activityRefreshTask?.cancel()
-                            self.activityRefreshTask = nil
-                            self.fleetPulseRefreshTask?.cancel()
-                            self.fleetPulseRefreshTask = nil
-                            self.workItemsRefreshTask?.cancel()
-                            self.workItemsRefreshTask = nil
-                            self.automationsRefreshTask?.cancel()
-                            self.automationsRefreshTask = nil
-                            self.contractGatesRefreshTask?.cancel()
-                            self.contractGatesRefreshTask = nil
-                            self.botMailRefreshTask?.cancel()
-                            self.botMailRefreshTask = nil
-                            self.botRoomsRefreshTask?.cancel()
-                            self.botRoomsRefreshTask = nil
-                            self.taskBoardRefreshTask?.cancel()
-                            self.taskBoardRefreshTask = nil
+                            self.cancelCoalescedRefreshTimers()
                             await self.refreshBootstrap()
+                            guard self.connectionGeneration == connGen && self.activeServerId == serverId else { break }
                             if self.fleetPulseSupported {
                                 await self.refreshFleetPulse()
                             }
                             if self.workItemsSupported {
                                 await self.refreshWorkItems()
+                            }
+                            if self.automationsSupported {
+                                await self.refreshAutomations()
+                            }
+                            if self.contractGatesSupported {
+                                await self.refreshContractGateDecisions()
                             }
                             if self.botMailSupported {
                                 await self.refreshBotMailThreads()
@@ -1308,10 +1343,11 @@ public final class LooperStore {
                         }
                     }
                 } catch let error as LooperAPIError where error.isTunnelOffline {
-                    if self.activeServerId == serverId {
+                    if self.connectionGeneration == connGen && self.activeServerId == serverId {
                         if currentServer.endpoints.count > 1 {
                             await self.refreshBootstrap()
                             if !Task.isCancelled,
+                               self.connectionGeneration == connGen,
                                self.activeServerId == serverId,
                                self.connectionState == .connected {
                                 continue
@@ -1322,7 +1358,7 @@ public final class LooperStore {
                     }
                     break
                 } catch let error as LooperAPIError {
-                    if self.activeServerId == serverId {
+                    if self.connectionGeneration == connGen && self.activeServerId == serverId {
                         self.handleAPIError(error)
                     }
                     break
@@ -1333,6 +1369,7 @@ public final class LooperStore {
 
                 guard didReceiveResync,
                       !Task.isCancelled,
+                      self.connectionGeneration == connGen,
                       self.activeServerId == serverId,
                       self.connectionState == .connected else {
                     break
@@ -1360,155 +1397,130 @@ public final class LooperStore {
         isEventStreamActive = false
         eventStreamTask?.cancel()
         eventStreamTask = nil
-        activityRefreshTask?.cancel()
-        activityRefreshTask = nil
-        fleetPulseRefreshTask?.cancel()
-        fleetPulseRefreshTask = nil
-        workItemsRefreshTask?.cancel()
-        workItemsRefreshTask = nil
-        automationsRefreshTask?.cancel()
-        automationsRefreshTask = nil
-        contractGatesRefreshTask?.cancel()
-        contractGatesRefreshTask = nil
-        botMailRefreshTask?.cancel()
-        botMailRefreshTask = nil
-        botRoomsRefreshTask?.cancel()
-        botRoomsRefreshTask = nil
-        taskBoardRefreshTask?.cancel()
-        taskBoardRefreshTask = nil
+        cancelCoalescedRefreshTimers()
     }
 
-    private func scheduleTaskBoardRefresh(for serverId: UUID) {
-        taskBoardRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        taskBoardRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
+    private func cancelCoalescedRefreshTimers() {
+        for state in coalescedRefreshStates.values {
+            state.task?.cancel()
+        }
+        coalescedRefreshStates.removeAll()
+    }
+
+    private func scheduleCoalescedRefresh(
+        topic: CoalescedRefreshTopic,
+        for serverId: UUID,
+        action: @escaping @MainActor () async -> Void
+    ) {
+        let connGen = connectionGeneration
+        var state = coalescedRefreshStates[topic] ?? CoalescedRefreshState()
+        if state.isRunning {
+            state.needsTrailingRefresh = true
+            coalescedRefreshStates[topic] = state
+            return
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let windowStart = state.windowStartUptimeNs ?? nowNs
+        state.windowStartUptimeNs = windowStart
+        let elapsed = nowNs >= windowStart ? (nowNs - windowStart) : 0
+        let remainingMaxWait = activityDebounceMaxWaitNanoseconds > elapsed
+            ? (activityDebounceMaxWaitNanoseconds - elapsed)
+            : 0
+        let effectiveDelay = min(activityDebounceNanoseconds, remainingMaxWait)
+
+        state.task?.cancel()
+        state.task = Task { [weak self] in
+            if effectiveDelay > 0 {
                 do {
-                    try await Task.sleep(nanoseconds: debounceNs)
+                    try await Task.sleep(nanoseconds: effectiveDelay)
                 } catch {
                     return
                 }
             }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshTaskBoard()
+            guard let self,
+                  !Task.isCancelled,
+                  self.connectionGeneration == connGen,
+                  self.activeServerId == serverId else {
+                return
+            }
+
+            var runningState = self.coalescedRefreshStates[topic] ?? CoalescedRefreshState()
+            runningState.task = nil
+            runningState.windowStartUptimeNs = nil
+            runningState.isRunning = true
+            runningState.needsTrailingRefresh = false
+            self.coalescedRefreshStates[topic] = runningState
+
+            await action()
+
+            guard var finishedState = self.coalescedRefreshStates[topic] else { return }
+            finishedState.isRunning = false
+            let shouldRunTrailing = finishedState.needsTrailingRefresh
+                && !Task.isCancelled
+                && self.connectionGeneration == connGen
+                && self.activeServerId == serverId
+            finishedState.needsTrailingRefresh = false
+            self.coalescedRefreshStates[topic] = finishedState
+
+            if shouldRunTrailing {
+                self.scheduleCoalescedRefresh(topic: topic, for: serverId, action: action)
+            }
+        }
+        coalescedRefreshStates[topic] = state
+    }
+
+    private func scheduleTaskBoardRefresh(for serverId: UUID) {
+        scheduleCoalescedRefresh(topic: .taskBoard, for: serverId) { [weak self] in
+            await self?.refreshTaskBoard()
         }
     }
 
     private func scheduleWorkItemsRefresh(for serverId: UUID) {
         guard workItemsSupported else { return }
-        workItemsRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        workItemsRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshWorkItems()
+        scheduleCoalescedRefresh(topic: .workItems, for: serverId) { [weak self] in
+            await self?.refreshWorkItems()
         }
     }
 
     private func scheduleAutomationsRefresh(for serverId: UUID) {
         guard automationsSupported else { return }
-        automationsRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        automationsRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshAutomations()
+        scheduleCoalescedRefresh(topic: .automations, for: serverId) { [weak self] in
+            await self?.refreshAutomations()
         }
     }
 
     private func scheduleBotMailRefresh(for serverId: UUID) {
         guard botMailSupported else { return }
-        botMailRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        botMailRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshBotMailThreads()
+        scheduleCoalescedRefresh(topic: .botMail, for: serverId) { [weak self] in
+            await self?.refreshBotMailThreads()
         }
     }
 
     private func scheduleBotRoomsRefresh(for serverId: UUID) {
         guard botRoomsSupported else { return }
-        botRoomsRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        botRoomsRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshBotGroupRooms()
+        scheduleCoalescedRefresh(topic: .botRooms, for: serverId) { [weak self] in
+            await self?.refreshBotGroupRooms()
         }
     }
 
     private func scheduleContractGatesRefresh(for serverId: UUID) {
         guard contractGatesSupported else { return }
-        contractGatesRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        contractGatesRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshContractGateDecisions()
+        scheduleCoalescedRefresh(topic: .contractGates, for: serverId) { [weak self] in
+            await self?.refreshContractGateDecisions()
         }
     }
 
     private func scheduleFleetPulseRefresh(for serverId: UUID) {
         guard fleetPulseSupported else { return }
-        fleetPulseRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        fleetPulseRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshFleetPulse()
+        scheduleCoalescedRefresh(topic: .fleetPulse, for: serverId) { [weak self] in
+            await self?.refreshFleetPulse()
         }
     }
 
     private func scheduleActivityRefresh(for serverId: UUID) {
-        activityRefreshTask?.cancel()
-        let debounceNs = activityDebounceNanoseconds
-        activityRefreshTask = Task { [weak self] in
-            if debounceNs > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: debounceNs)
-                } catch {
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, self.activeServerId == serverId else { return }
-            await self.refreshBootstrap()
+        scheduleCoalescedRefresh(topic: .activity, for: serverId) { [weak self] in
+            await self?.refreshBootstrap()
         }
     }
 
@@ -2193,6 +2205,15 @@ public final class LooperStore {
                     for toolIdx in messages[idx].toolActivities.indices where messages[idx].toolActivities[toolIdx].isRunning {
                         messages[idx].toolActivities[toolIdx].isRunning = false
                     }
+                case .incompleteStream:
+                    messages[idx].isStreaming = false
+                    messages[idx].phaseLabel = tx("连接中断，回复未确认完成", "Stream interrupted before completion")
+                    messages[idx].activeTool = nil
+                    messages[idx].canStop = false
+                    lastErrorMessage = tx(
+                        "回复流在完成前意外中断，请刷新历史或重试。",
+                        "Reply stream ended unexpectedly before completion. Refresh history or retry."
+                    )
                 case .resyncRequired:
                     await refreshBootstrap()
                 case .heartbeat:
@@ -3198,11 +3219,12 @@ public final class LooperStore {
     ) async {
         guard let server = activeServer else { return }
         let serverId = server.id
+        let connGen = connectionGeneration
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
 
         isLoadingTaskBoard = true
         defer {
-            if activeServerId == serverId {
+            if connectionGeneration == connGen && activeServerId == serverId {
                 isLoadingTaskBoard = false
             }
         }
@@ -3216,24 +3238,32 @@ public final class LooperStore {
                 search: search,
                 limit: limit
             )
-            guard activeServerId == serverId else { return }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return }
             if response.supported {
                 taskBoardSupported = true
                 taskBoardUsingFallback = false
-                taskBoardItems = response.items
-                taskBoardColumnCounts = response.columns
+                if inFlightNeedsYouOptimisticByItemId.isEmpty {
+                    taskBoardItems = response.items
+                    taskBoardColumnCounts = response.columns
+                } else {
+                    let mergedItems = response.items.map { item in
+                        inFlightNeedsYouOptimisticByItemId[item.id] ?? item
+                    }
+                    taskBoardItems = mergedItems
+                    taskBoardColumnCounts = TaskBoardColumnCounts.from(items: mergedItems)
+                }
             } else {
                 taskBoardSupported = false
                 taskBoardUsingFallback = true
                 rebuildFallbackTaskBoard()
             }
         } catch let apiError as LooperAPIError where Self.isUnsupportedEndpointError(apiError) {
-            guard activeServerId == serverId else { return }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return }
             taskBoardSupported = false
             taskBoardUsingFallback = true
             rebuildFallbackTaskBoard()
         } catch {
-            guard activeServerId == serverId else { return }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return }
             if taskBoardItems.isEmpty {
                 taskBoardUsingFallback = true
                 rebuildFallbackTaskBoard()
@@ -3386,12 +3416,15 @@ public final class LooperStore {
         }
 
         let serverId = server.id
-        let previousItems = taskBoardItems
-        let previousCounts = taskBoardColumnCounts
+        let connGen = connectionGeneration
+        let targetCardId = item.id
+        let originalItem = item
+        let optimisticItem = item.resolvingNeedsYou(nextColumn: .inProgress)
 
-        // Optimistic update: move item from Needs You -> In Progress.
-        if let idx = taskBoardItems.firstIndex(where: { $0.id == item.id }) {
-            taskBoardItems[idx] = item.resolvingNeedsYou(nextColumn: .inProgress)
+        // Optimistic update scoped strictly to the target card.
+        inFlightNeedsYouOptimisticByItemId[targetCardId] = optimisticItem
+        if let idx = taskBoardItems.firstIndex(where: { $0.id == targetCardId }) {
+            taskBoardItems[idx] = optimisticItem
             taskBoardColumnCounts = TaskBoardColumnCounts.from(items: taskBoardItems)
         }
 
@@ -3404,28 +3437,54 @@ public final class LooperStore {
                 note: note,
                 expectedVersion: action.expectedVersion
             )
-            guard activeServerId == serverId else { return .success(result) }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return .success(result) }
+            inFlightNeedsYouOptimisticByItemId.removeValue(forKey: targetCardId)
             upsertLocalWorkItem(result.item)
             lastErrorMessage = nil
             await refreshTaskBoard()
             return .success(result)
         } catch let error as LooperAPIError {
-            guard activeServerId == serverId else { return .failure(error) }
-            taskBoardItems = previousItems
-            taskBoardColumnCounts = previousCounts
+            guard connectionGeneration == connGen && activeServerId == serverId else { return .failure(error) }
+            inFlightNeedsYouOptimisticByItemId.removeValue(forKey: targetCardId)
+            rollbackOptimisticNeedsYouCard(
+                itemId: targetCardId,
+                expectedOptimistic: optimisticItem,
+                original: originalItem
+            )
             if case .workItemConflict = error {
+                await refreshTaskBoard()
                 return .failure(error)
             }
             handleAPIError(error)
             return .failure(error)
         } catch {
             let wrapped = LooperAPIError.networkError(error.localizedDescription)
-            if activeServerId == serverId {
-                taskBoardItems = previousItems
-                taskBoardColumnCounts = previousCounts
+            if connectionGeneration == connGen && activeServerId == serverId {
+                inFlightNeedsYouOptimisticByItemId.removeValue(forKey: targetCardId)
+                rollbackOptimisticNeedsYouCard(
+                    itemId: targetCardId,
+                    expectedOptimistic: optimisticItem,
+                    original: originalItem
+                )
                 lastErrorMessage = wrapped.localizedDescription
             }
             return .failure(wrapped)
+        }
+    }
+
+    private func rollbackOptimisticNeedsYouCard(
+        itemId: String,
+        expectedOptimistic: TaskBoardItem,
+        original: TaskBoardItem
+    ) {
+        if let idx = taskBoardItems.firstIndex(where: { $0.id == itemId }) {
+            if taskBoardItems[idx] == expectedOptimistic {
+                taskBoardItems[idx] = original
+                taskBoardColumnCounts = TaskBoardColumnCounts.from(items: taskBoardItems)
+            }
+        } else {
+            taskBoardItems.insert(original, at: 0)
+            taskBoardColumnCounts = TaskBoardColumnCounts.from(items: taskBoardItems)
         }
     }
 
@@ -3943,6 +4002,7 @@ public final class LooperStore {
     public func refreshAutomations(limit: Int = 50) async {
         guard let server = activeServer else { return }
         let serverId = server.id
+        let connGen = connectionGeneration
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             let result = try await client.listAutomations(
@@ -3952,20 +4012,20 @@ public final class LooperStore {
                 projectId: nil,
                 limit: limit
             )
-            guard activeServerId == serverId else { return }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return }
             automationsSupported = result.supported
             automations = result.supported ? result.automations : []
         } catch let error as LooperAPIError where error.isFatalAuthError {
             if case .forbidden = error {
-                if activeServerId == serverId {
+                if connectionGeneration == connGen && activeServerId == serverId {
                     automationsSupported = false
                     automations = []
                 }
-            } else if activeServerId == serverId {
+            } else if connectionGeneration == connGen && activeServerId == serverId {
                 handleAPIError(error)
             }
         } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
-            if activeServerId == serverId {
+            if connectionGeneration == connGen && activeServerId == serverId {
                 automationsSupported = false
                 automations = []
             }
@@ -3977,6 +4037,7 @@ public final class LooperStore {
     public func refreshContractGateDecisions(limit: Int = 50) async {
         guard let server = activeServer else { return }
         let serverId = server.id
+        let connGen = connectionGeneration
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             let result = try await client.listContractGateDecisions(
@@ -3986,20 +4047,20 @@ public final class LooperStore {
                 demotedOnly: nil,
                 limit: limit
             )
-            guard activeServerId == serverId else { return }
+            guard connectionGeneration == connGen && activeServerId == serverId else { return }
             contractGatesSupported = result.supported
             contractGateDecisions = result.supported ? result.decisions : []
         } catch let error as LooperAPIError where error.isFatalAuthError {
             if case .forbidden = error {
-                if activeServerId == serverId {
+                if connectionGeneration == connGen && activeServerId == serverId {
                     contractGatesSupported = false
                     contractGateDecisions = []
                 }
-            } else if activeServerId == serverId {
+            } else if connectionGeneration == connGen && activeServerId == serverId {
                 handleAPIError(error)
             }
         } catch let error as LooperAPIError where Self.isUnsupportedEndpointError(error) {
-            if activeServerId == serverId {
+            if connectionGeneration == connGen && activeServerId == serverId {
                 contractGatesSupported = false
                 contractGateDecisions = []
             }
@@ -4496,8 +4557,10 @@ public final class LooperStore {
     // MARK: - Private Helpers
 
     private func resetActiveSessionState() {
+        connectionGeneration &+= 1
         stopEventStream()
         stopDirectPromotionTimer()
+        inFlightNeedsYouOptimisticByItemId.removeAll()
         inflightBootstrap?.task.cancel()
         inflightBootstrap = nil
         sendMessageTask?.cancel()

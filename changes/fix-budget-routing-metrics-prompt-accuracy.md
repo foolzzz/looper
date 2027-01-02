@@ -1,0 +1,6 @@
+### Fixed
+
+- **Cost guard reservation cancellation and live cache-write pricing**: release unbound memory reservations and finalize persisted records when run startup is cancelled during bind, transfer ownership cleanly on rebuild, and preserve explicit 5-minute vs 1-hour cache-creation token splits across live sessions.
+- **Smart routing deep-tier lock, worker rebuild, circuit cohorts, and preview**: preserve `allow_smart_routing` across worker rebuild/resume, trigger Stage-2 deep-tier locking on text-detected stack traces, isolate circuit-breaker window queries by `use_id` with mutually exclusive task cost cohorts, and run `smart_routing.preview` through the unified 6-stage resolver including 0% rollout and availability checks.
+- **Unpriced runs diagnosis totals**: compute `unpriced_total` and `unpriced_rate` from full untruncated window counts rather than the sampled detail limit, while reporting `sampled_unpriced_count`, `sample_truncated`, and `sample_coverage_rate`.
+- **Live worker prompt snapshot accuracy**: record a new snapshot revision when the runtime or model changes under an unchanged prompt, scope worker recording summaries to the dispatch's recording agent ID, surface ACP native system-prompt delivery status accurately after session initialization, and compare duplicate prompt section keys without shadowing earlier occurrences.

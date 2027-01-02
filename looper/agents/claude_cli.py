@@ -2276,19 +2276,28 @@ class ClaudeRunRecorder:
 
             if self._launch is not None and isinstance(self._launch.llmrec, LlmrecRoute):
                 bind(self._launch.llmrec.id, self._record_id)
-        except Exception:
+            if reservation is not None:
+                await cost_guard.bind(reservation, self._record_id)
+        except Exception as exc:
             logger.warning("could not open llm record for %s", self._agent_id, exc_info=True)
+            if self._record_id is not None:
+                await self.end_left_open(exc)
             if reservation is not None:
                 await cost_guard.abandon(reservation)
                 if kind == "outbound_check":
                     raise RuntimeError("the review reservation could not be recorded") from None
-        except BaseException:
+        except BaseException as exc:
+            if self._record_id is not None:
+                try:
+                    await asyncio.shield(self.end_left_open(exc))
+                except BaseException:
+                    pass
             if reservation is not None:
-                await cost_guard.abandon(reservation)
+                try:
+                    await asyncio.shield(cost_guard.abandon(reservation))
+                except BaseException:
+                    pass
             raise
-        else:
-            if reservation is not None:
-                await cost_guard.bind(reservation, self._record_id)
 
     async def __aenter__(self) -> ClaudeRunRecorder:
         if not self._resumed:

@@ -1126,12 +1126,14 @@ async def inject_comments(
     task_id: str | None = None,
     delivery: str = "steer",
     live_workers: Any = None,
+    bus: Any = None,
     pool: Any = None,
 ) -> dict[str, Any]:
     """Atomically claim ``open`` inline comments and inject them into the active Worktree Worker.
 
     Uses ``SELECT ... FOR UPDATE SKIP LOCKED`` inside a single DB transaction so concurrent
-    clicks never double-inject the same comments. Compensates back to ``open`` if delivery fails.
+    clicks never double-inject the same comments. Compensates back to ``open`` if delivery fails,
+    has no target, or is cancelled before delivery starts.
     """
     if delivery not in ("steer", "queue"):
         raise OpError(ErrorCode.INVALID, "delivery must be 'steer' or 'queue'")
@@ -1158,23 +1160,27 @@ async def inject_comments(
         }
 
     claimed_ids = [row["comment_id"] for row in claimed]
-    message = build_injection_message(claimed)
-    preview = message[:MAX_INJECTION_PREVIEW_CHARS]
-
-    effective_session = (session_key or "").strip() or None
-    if effective_session is None:
-        for row in claimed:
-            if row.get("session_key"):
-                effective_session = str(row["session_key"]).strip() or None
-                if effective_session:
-                    break
-
+    delivery_started = False
+    delivery_confirmed = False
     delivery_channel = "none"
     delivery_mode = "queued"
     target_dispatch_id: str | None = None
-    target_session_key: str | None = effective_session
+    target_session_key: str | None = None
+    preview = ""
 
     try:
+        message = build_injection_message(claimed)
+        preview = message[:MAX_INJECTION_PREVIEW_CHARS]
+
+        effective_session = (session_key or "").strip() or None
+        if effective_session is None:
+            for row in claimed:
+                if row.get("session_key"):
+                    effective_session = str(row["session_key"]).strip() or None
+                    if effective_session:
+                        break
+        target_session_key = effective_session
+
         target_worker = await _find_target_worker(
             worktree_key=worktree_key,
             session_key=effective_session,
@@ -1190,6 +1196,7 @@ async def inject_comments(
                     target_worker.get("coordinator_session_key")
                     or target_worker.get("chat_session_id")
                 )
+            delivery_started = True
             send_res = await live_workers.send_to_worker(
                 task_id=target_task_id,
                 to=target_dispatch_id,
@@ -1197,22 +1204,89 @@ async def inject_comments(
                 kind="review",
                 delivery=delivery,
             )
+            if isinstance(send_res, Mapping) and send_res.get("delivered") is False:
+                raise OpError(
+                    ErrorCode.UNAVAILABLE,
+                    "live worker did not accept comment injection",
+                    details={"reason": "worker_delivery_rejected"},
+                )
+            delivery_confirmed = True
             delivery_channel = "live_worker"
-            raw_mode = str(send_res.get("delivery_mode") or "")
+            raw_mode = str(send_res.get("delivery_mode") or "") if isinstance(send_res, Mapping) else ""
             delivery_mode = "steer" if raw_mode in ("steer", "steered") else "queued"
         elif effective_session:
+            message_id = f"wdc_{run_id}"
             await db_chat.save_message(
                 session_id=effective_session,
-                message_id=f"wdc_{uuid4().hex[:12]}",
+                message_id=message_id,
                 role="user",
                 content=message,
                 pool=pool,
             )
-            delivery_channel = "session_queue"
-            delivery_mode = "queued"
-    except Exception:
-        with contextlib.suppress(Exception):
-            await db_comments.reopen_comments(claimed_ids, injected_run_id=run_id, pool=pool)
+            if bus is not None and hasattr(bus, "publish"):
+                from .message import AgentAddress, MessageEnvelope, MessageType, manager_address
+
+                delivery_started = True
+                is_operator_thread = effective_session.startswith("op-")
+                envelope = MessageEnvelope.create(
+                    correlation_id=run_id,
+                    source=AgentAddress(
+                        agent_type="channel" if is_operator_thread else "system",
+                        agent_id="worktree_diff",
+                        channel="web" if is_operator_thread else "system",
+                    ),
+                    target=manager_address("manager"),
+                    message_type=MessageType.USER_MESSAGE,
+                    payload={
+                        "text": message,
+                        "kind": "worktree_diff_comments",
+                        "worktree_key": worktree_key,
+                        "injected_run_id": run_id,
+                        "comment_ids": claimed_ids,
+                        "channel_context": {
+                            "session_id": effective_session,
+                            "chat_id": effective_session,
+                            "client_message_id": message_id,
+                        },
+                    },
+                    metadata={
+                        "target_session_key": effective_session,
+                        "worktree_diff_run_id": run_id,
+                    },
+                )
+                await bus.publish(envelope)
+                delivery_confirmed = True
+                delivery_channel = "session_queue"
+                delivery_mode = "queued"
+            else:
+                delivery_confirmed = True
+                delivery_channel = "session_history"
+                delivery_mode = "saved"
+        else:
+            raise OpError(
+                ErrorCode.CONFLICT,
+                "no active worker or session target available to receive comments",
+                details={"reason": "no_delivery_target"},
+            )
+    except BaseException as exc:
+        if not delivery_confirmed:
+            if isinstance(exc, asyncio.CancelledError) and delivery_started:
+                logger.warning(
+                    "worktree_diff.comments_inject cancelled after delivery started; run_id=%s comment_ids=%s",
+                    run_id,
+                    claimed_ids,
+                )
+            else:
+                try:
+                    async with asyncio.timeout(5.0):
+                        await db_comments.reopen_comments(claimed_ids, injected_run_id=run_id, pool=pool)
+                except BaseException:
+                    logger.warning(
+                        "worktree_diff.comments_inject compensation failed; run_id=%s comment_ids=%s",
+                        run_id,
+                        claimed_ids,
+                        exc_info=True,
+                    )
         raise
 
     logger.info(

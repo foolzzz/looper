@@ -268,7 +268,14 @@ class GateCourier:
         if current is not None:
             row = {**row, "state": current}
         text = message_text(row, chat, dashboard_url=self._dashboard_url) if chat is not None else None
-        stale = text is not None and MessageKind(row["kind"]) in WHILE_WAITING and not GateState(row["state"]).waiting
+        msg_kind = MessageKind(row["kind"])
+        stale = text is not None and msg_kind in WHILE_WAITING and not GateState(row["state"]).waiting
+        if not stale and text is not None and msg_kind is MessageKind.REMINDER:
+            if await db_user_gates.is_waiting_for_planner(
+                row["step_id"],
+                after_message_id=int(row["id"]) if row.get("id") is not None else None,
+            ):
+                stale = True
         if chat is None or text is None or stale:
             await db_user_gates.record_post(row["id"], row["task_id"], "none")
             return True

@@ -530,13 +530,22 @@ class GateReminders:
             await asyncio.sleep(self._interval)
 
     async def run_once(self) -> int:
-        """Note every reminder due now; how many."""
+        """Note every reminder due now; how many were actually recorded."""
         due = await db_user_gates.due_reminders()
+        recorded_count = 0
         for gate in due:
             waited = _hours(gate.get("opened_at"))
             text = f"Still waiting for you ({waited} h): {gate['topic']}"
-            await db_user_gates.record_reminder(gate["step_id"], gate["task_id"], text)
+            recorded = await db_user_gates.record_reminder(
+                gate["step_id"],
+                gate["task_id"],
+                text,
+                expected_reminders=int(gate.get("reminders") or 0),
+            )
+            if not recorded:
+                continue
+            recorded_count += 1
             await db_activity.insert_activity(task_id=gate["task_id"], worker="planner", kind="phase", category=db_activity.ActivityCategory.PROGRESS,
                                               summary=f"Gate {gate['step_key']} still waits for the user "
                                                       f"(waited {waited} h); reminder noted"[:500])
-        return len(due)
+        return recorded_count
