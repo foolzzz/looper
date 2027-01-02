@@ -153,7 +153,7 @@ jobs:
             echo "::error::cannot read scripts/release/check_installed_tests.py from the workflow revision $WORKFLOW_SHA; refusing to fall back to the tag checkout"
             exit 1
           fi
-          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" --expected-tree "$(git rev-parse 'HEAD^{tree}')"
 
       - name: Check the release body
         run: |
@@ -348,7 +348,7 @@ jobs:
             echo "::error::cannot read scripts/release/check_installed_tests.py from the workflow revision $WORKFLOW_SHA; refusing to fall back to the tag checkout"
             exit 1
           fi
-          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+          python "$script" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" --expected-tree "$(git rev-parse 'HEAD^{tree}')"
 
       - name: Check the release body
         run: |

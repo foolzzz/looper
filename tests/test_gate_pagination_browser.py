@@ -1,4 +1,5 @@
 """Exercise the built dashboard with synthetic v1 data only; no Looper service or database."""
+import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +10,21 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.installed
+
+REQUIRED_BROWSER_TESTS = (
+    "test_closed_loaded_window_retains_unread_gates_and_later_draft",
+    "test_badge_and_initial_page_read_only_the_requested_window",
+    "test_empty_more_preserves_boundary_and_draft_then_refresh_restores_more",
+    "test_cross_page_refresh_keeps_surviving_loaded_draft",
+    "test_inconsistent_snapshot_keeps_rows_and_draft_until_retry",
+    "test_failed_retry_retains_saved_pagination_boundary",
+    "test_failed_retry_keeps_loaded_pages_then_success_replaces_boundary",
+    "test_retry_replaces_expired_boundary_and_ignores_older_refresh",
+)
+
+
+def _require_browser_tests() -> bool:
+    return os.environ.get("LOOPER_REQUIRE_BROWSER_TESTS", "").strip().lower() in {"1", "true", "yes"}
 
 
 def gate_row(n):
@@ -42,9 +58,16 @@ def static_dashboard(staged_dashboard_dir):
 
 @pytest.fixture
 def dashboard(static_dashboard):
-    pw = pytest.importorskip("playwright.sync_api", reason="UNTESTED: Playwright missing")
+    try:
+        import playwright.sync_api as pw
+    except ImportError:
+        if _require_browser_tests():
+            pytest.fail("REQUIRED: Playwright missing while LOOPER_REQUIRE_BROWSER_TESTS is enabled")
+        pytest.skip("UNTESTED: Playwright missing")
     with pw.sync_playwright() as driver:
         if not Path(driver.chromium.executable_path).is_file():
+            if _require_browser_tests():
+                pytest.fail("REQUIRED: Chromium missing while LOOPER_REQUIRE_BROWSER_TESTS is enabled")
             pytest.skip("UNTESTED: Chromium missing")
         browser = driver.chromium.launch(headless=True, timeout=15000)
         context = browser.new_context(viewport={"width": 1440, "height": 900})

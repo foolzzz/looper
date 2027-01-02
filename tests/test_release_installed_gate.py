@@ -1,6 +1,8 @@
+import io
 import json
 import re
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,26 @@ ROOT = Path(__file__).resolve().parents[1]
 HEAD = "a" * 40
 MERGE = "b" * 40
 OLD = "c" * 40
+TREE = "d" * 40
 RUN_URL = "https://github.com/owner/repo/actions/runs/42"
+
+
+def _valid_installed_artifact_zip(head_sha: str = HEAD, tree_sha: str = TREE) -> bytes:
+    cases = "".join(
+        f'<testcase classname="tests.test_gate_pagination_browser" name="{name}" time="0.1"/>'
+        for name in gate.REQUIRED_BROWSER_TESTS
+    )
+    junit = f'<?xml version="1.0" encoding="utf-8"?><testsuite tests="{len(gate.REQUIRED_BROWSER_TESTS)}">{cases}</testsuite>'
+    manifest = json.dumps({
+        "head_sha": head_sha,
+        "tree_sha": tree_sha,
+        "browser_tests_verified": True,
+    })
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(gate.JUNIT_FILENAME, junit)
+        zf.writestr(gate.MANIFEST_FILENAME, manifest)
+    return buf.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -76,7 +97,15 @@ def test_release_requires_success_at_pr_head(
                 "conclusion": "success" if job_state in ("unrelated", "in_progress") else job_state,
             }]}
         ],
+        "repos/owner/repo/actions/runs/42/artifacts": [
+            {"artifacts": [{"id": 99, "name": gate.ARTIFACT_NAME, "expired": False, "updated_at": "2026-01-01T00:05:00Z"}]}
+        ],
     }
+    json_responses = {
+        f"repos/owner/repo/commits/{HEAD}": {"sha": HEAD, "commit": {"tree": {"sha": TREE}}},
+        f"repos/owner/repo/commits/{MERGE}": {"sha": MERGE, "commit": {"tree": {"sha": TREE}}},
+    }
+    artifact_zip = _valid_installed_artifact_zip(head_sha=HEAD, tree_sha=TREE)
 
     def api_pages(endpoint):
         if job_state == "unavailable" and endpoint.endswith("/jobs"):
@@ -84,6 +113,8 @@ def test_release_requires_success_at_pr_head(
         return responses[endpoint]
 
     monkeypatch.setattr(gate, "api_pages", api_pages)
+    monkeypatch.setattr(gate, "api_json", json_responses.__getitem__)
+    monkeypatch.setattr(gate, "api_bytes", lambda endpoint: artifact_zip)
 
     assert gate.main(["owner/repo", tag_commit]) == expected
     out = capsys.readouterr()
