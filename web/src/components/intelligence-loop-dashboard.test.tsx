@@ -212,4 +212,98 @@ describe("IntelligenceLoopDashboard", () => {
     act(() => root.unmount());
     container.remove();
   });
+
+  it("ignores stale metrics responses when switching time windows rapidly", async () => {
+    let callIdx = 0;
+    let resolveSlow30: ((res: Response) => void) | undefined;
+    let resolveFast14: ((res: Response) => void) | undefined;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        if (String(input).endsWith("/api/v1/metrics/intelligence_loop")) {
+          callIdx += 1;
+          if (callIdx === 1) {
+            return Promise.resolve(
+              Response.json({
+                status: "ok",
+                result: { ...SAMPLE_METRICS, days: 7 },
+              }),
+            );
+          }
+          if (callIdx === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveSlow30 = resolve;
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveFast14 = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ status: "ok", result: {} }));
+      }),
+    );
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => root.render(<IntelligenceLoopDashboard />));
+
+    const toggleBtn = container.querySelector("button[aria-expanded='false']") as HTMLButtonElement;
+    await act(async () => {
+      toggleBtn.click();
+    });
+    expect(container.textContent).toContain("84%");
+
+    // Click 30d (slow), then immediately click 14d (faster)
+    const btn30 = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "30d")!;
+    const btn14 = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === "14d")!;
+
+    await act(async () => {
+      btn30.click();
+    });
+    await act(async () => {
+      btn14.click();
+    });
+
+    // Resolve 14d first with 91%, then stale 30d with 12%
+    await act(async () => {
+      resolveFast14?.(
+        Response.json({
+          status: "ok",
+          result: {
+            ...SAMPLE_METRICS,
+            days: 14,
+            task_quality: {
+              ...SAMPLE_METRICS.task_quality,
+              first_pass_rate: { ...SAMPLE_METRICS.task_quality.first_pass_rate, value: 0.91 },
+            },
+          },
+        }),
+      );
+    });
+    expect(container.textContent).toContain("91%");
+
+    await act(async () => {
+      resolveSlow30?.(
+        Response.json({
+          status: "ok",
+          result: {
+            ...SAMPLE_METRICS,
+            days: 30,
+            task_quality: {
+              ...SAMPLE_METRICS.task_quality,
+              first_pass_rate: { ...SAMPLE_METRICS.task_quality.first_pass_rate, value: 0.12 },
+            },
+          },
+        }),
+      );
+    });
+    // Must stay on 91% and NOT revert to stale 30d's 12%
+    expect(container.textContent).toContain("91%");
+    expect(container.textContent).not.toContain("12%");
+
+    act(() => root.unmount());
+    container.remove();
+  });
 });

@@ -115,6 +115,8 @@ export function BotGroupRoomPanel({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(initialRoomId);
+  const selectedRoomIdRef = useRef<string | null>(selectedRoomId);
+  selectedRoomIdRef.current = selectedRoomId;
   const [roomDetail, setRoomDetail] = useState<{
     room: BotGroupRoom;
     members: BotGroupRoomMember[];
@@ -122,11 +124,22 @@ export function BotGroupRoomPanel({
   } | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  const [draft, setDraft] = useState("");
+  const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
+  const [sendingByRoom, setSendingByRoom] = useState<Record<string, boolean>>({});
+  const draftVersionsRef = useRef<Record<string, number>>({});
   const [caret, setCaret] = useState(0);
   const [activeMentionIdx, setActiveMentionIdx] = useState(0);
-  const [sending, setSending] = useState(false);
   const [archiving, setArchiving] = useState(false);
+
+  const activeRoomId = roomDetail?.room.room_id ?? selectedRoomId ?? "";
+  const draft = activeRoomId ? (draftsByRoom[activeRoomId] ?? "") : "";
+  const sending = activeRoomId ? Boolean(sendingByRoom[activeRoomId]) : false;
+
+  const setActiveDraft = useCallback((roomId: string, value: string) => {
+    if (!roomId) return;
+    draftVersionsRef.current[roomId] = (draftVersionsRef.current[roomId] ?? 0) + 1;
+    setDraftsByRoom((prev) => ({ ...prev, [roomId]: value }));
+  }, []);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -276,13 +289,13 @@ export function BotGroupRoomPanel({
 
   const applyMentionSuggestion = useCallback(
     (item: ComposerSuggestion) => {
-      if (!autocomplete) return;
+      if (!autocomplete || !activeRoomId) return;
       const before = draft.slice(0, autocomplete.triggerStart);
       const after = draft.slice(autocomplete.triggerEnd);
       const inserted = `${item.insertText} `;
       const nextDraft = `${before}${inserted}${after}`;
       const nextCaret = before.length + inserted.length;
-      setDraft(nextDraft);
+      setActiveDraft(activeRoomId, nextDraft);
       setCaret(nextCaret);
       requestAnimationFrame(() => {
         const el = textareaRef.current;
@@ -292,14 +305,15 @@ export function BotGroupRoomPanel({
         }
       });
     },
-    [autocomplete, draft],
+    [autocomplete, activeRoomId, draft, setActiveDraft],
   );
 
   const insertMemberMention = useCallback(
     (botId: string) => {
+      if (!activeRoomId) return;
       const prefix = draft && !/\s$/.test(draft) ? `${draft} ` : draft;
       const next = `${prefix}@${botId} `;
-      setDraft(next);
+      setActiveDraft(activeRoomId, next);
       setCaret(next.length);
       requestAnimationFrame(() => {
         const el = textareaRef.current;
@@ -309,7 +323,7 @@ export function BotGroupRoomPanel({
         }
       });
     },
-    [draft],
+    [activeRoomId, draft, setActiveDraft],
   );
 
   useEffect(() => {
@@ -333,27 +347,34 @@ export function BotGroupRoomPanel({
 
   const handleSendMessage = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    if (!roomDetail || sending) return;
-    const body = draft.trim();
+    if (!roomDetail) return;
+    const targetRoomId = roomDetail.room.room_id;
+    if (sendingByRoom[targetRoomId]) return;
+    const body = (draftsByRoom[targetRoomId] ?? "").trim();
     if (!body) return;
-    setSending(true);
+    const submittedVersion = draftVersionsRef.current[targetRoomId] ?? 0;
+    setSendingByRoom((prev) => ({ ...prev, [targetRoomId]: true }));
     setError(null);
     setNotice(null);
     try {
-      const res = await postBotRoomMessage({ room_id: roomDetail.room.room_id, body });
-      setDraft("");
-      setCaret(0);
+      const res = await postBotRoomMessage({ room_id: targetRoomId, body });
+      if ((draftVersionsRef.current[targetRoomId] ?? 0) === submittedVersion) {
+        setDraftsByRoom((prev) => ({ ...prev, [targetRoomId]: "" }));
+        if (selectedRoomIdRef.current === targetRoomId) {
+          setCaret(0);
+        }
+      }
       setRoomDetail((prev) =>
-        prev
+        prev && prev.room.room_id === targetRoomId
           ? {
               ...prev,
               messages: prev.messages.some((m) => m.message_id === res.message.message_id)
                 ? prev.messages
                 : [...prev.messages, res.message],
             }
-          : null,
+          : prev,
       );
-      if (res.suppressed_bots.length > 0) {
+      if (selectedRoomIdRef.current === targetRoomId && res.suppressed_bots.length > 0) {
         setNotice(
           tx(
             `已发送；受扇出上限限制，以下 Bot 未唤醒：${res.suppressed_bots.join(", ")}`,
@@ -362,9 +383,11 @@ export function BotGroupRoomPanel({
         );
       }
     } catch (err) {
-      setError(errorText(err));
+      if (selectedRoomIdRef.current === targetRoomId) {
+        setError(errorText(err));
+      }
     } finally {
-      setSending(false);
+      setSendingByRoom((prev) => ({ ...prev, [targetRoomId]: false }));
     }
   };
 
@@ -874,7 +897,7 @@ export function BotGroupRoomPanel({
                         rows={2}
                         value={draft}
                         onChange={(e) => {
-                          setDraft(e.target.value);
+                          setActiveDraft(activeRoomId, e.target.value);
                           setCaret(e.target.selectionStart ?? e.target.value.length);
                         }}
                         onSelect={(e) => {

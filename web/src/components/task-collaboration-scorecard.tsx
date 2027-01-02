@@ -11,10 +11,19 @@ import { cn } from "@/lib/utils";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
-function fmtPct(v: number | null | undefined): string {
+function fmtRatioPct(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return "–";
-  const pct = v <= 1 ? v * 100 : v;
+  const pct = v * 100;
   return `${Math.max(0, Math.min(100, Math.round(pct)))}%`;
+}
+
+function fmtPctPoints(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return "–";
+  const clamped = Math.max(0, Math.min(100, v));
+  if (clamped > 0 && clamped < 1) {
+    return `${Number(clamped.toFixed(1))}%`;
+  }
+  return `${Math.round(clamped)}%`;
 }
 
 function fmtRatio(v: number | null | undefined): string {
@@ -109,7 +118,7 @@ export function TaskCollaborationScorecard({
           <Activity className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
           <span>{tx("协作体检", "Collaboration")}</span>
           <span className="hidden font-mono text-[11px] text-muted-foreground sm:inline tabular-nums">
-            ECR {fmtRatio(metrics.effective_concurrency_ratio)} · {tx("税", "Tax")} {fmtPct(metrics.coordination_tax_pct)} · PRR {fmtPct(metrics.peer_resolution_rate)}
+            ECR {fmtRatio(metrics.effective_concurrency_ratio)} · {tx("税", "Tax")} {fmtPctPoints(metrics.coordination_tax_pct)} · PRR {fmtRatioPct(metrics.peer_resolution_rate)}
           </span>
         </button>
 
@@ -132,7 +141,7 @@ export function TaskCollaborationScorecard({
               className="gap-1 text-[10px] tabular-nums"
             >
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>{tx(`忽略 @提及 ${fmtPct(ignoredMentionRate)}`, `${fmtPct(ignoredMentionRate)} ignored @mentions`)}</span>
+              <span>{tx(`忽略 @提及 ${fmtRatioPct(ignoredMentionRate)}`, `${fmtRatioPct(ignoredMentionRate)} ignored @mentions`)}</span>
             </Badge>
           )}
           {reviewRejections > 0 && (
@@ -175,7 +184,7 @@ export function TaskCollaborationScorecard({
               {tx("自治与沟通", "Autonomy & Room")}
             </div>
             <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-              PRR {fmtPct(metrics.peer_resolution_rate)}
+              PRR {fmtRatioPct(metrics.peer_resolution_rate)}
             </div>
             <div className="mt-0.5 text-[10px] text-muted-foreground tabular-nums">
               {tx(
@@ -191,7 +200,7 @@ export function TaskCollaborationScorecard({
               {tx("质量与介入", "Quality & Human")}
             </div>
             <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-              {fmtPct(metrics.first_pass_rate)}
+              {fmtRatioPct(metrics.first_pass_rate)}
             </div>
             <div className="mt-0.5 text-[10px] text-muted-foreground tabular-nums">
               {tx(
@@ -207,12 +216,12 @@ export function TaskCollaborationScorecard({
               {tx("协调税与缓存", "Tax & Cache")}
             </div>
             <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">
-              {fmtPct(metrics.coordination_tax_pct)}
+              {fmtPctPoints(metrics.coordination_tax_pct)}
             </div>
             <div className="mt-0.5 text-[10px] text-muted-foreground tabular-nums">
               {tx(
-                `缓存 ${fmtPct(metrics.cache_hit_ratio)} · 浪费 ${fmtPct(metrics.wasted_work_pct)} · ${metrics.total_cost_usd != null ? formatUsd(metrics.total_cost_usd) : "–"}`,
-                `Cache ${fmtPct(metrics.cache_hit_ratio)} · Waste ${fmtPct(metrics.wasted_work_pct)} · ${metrics.total_cost_usd != null ? formatUsd(metrics.total_cost_usd) : "–"}`,
+                `缓存 ${fmtRatioPct(metrics.cache_hit_ratio)} · 浪费 ${fmtPctPoints(metrics.wasted_work_pct)} · ${metrics.total_cost_usd != null ? formatUsd(metrics.total_cost_usd) : "–"}`,
+                `Cache ${fmtRatioPct(metrics.cache_hit_ratio)} · Waste ${fmtPctPoints(metrics.wasted_work_pct)} · ${metrics.total_cost_usd != null ? formatUsd(metrics.total_cost_usd) : "–"}`,
               )}
             </div>
           </div>

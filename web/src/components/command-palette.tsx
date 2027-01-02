@@ -826,7 +826,10 @@ export function CommandPalette({
         icon: Activity,
         run: () => {
           if (targetTaskId) {
-            window.location.hash = `tasks/${encodeURIComponent(targetTaskId)}?inspector=trace&request=${encodeURIComponent(String(trace.id))}`;
+            const rawId = typeof trace.id === "number" ? trace.id : Number(String(trace.id).trim());
+            const reqParam =
+              Number.isSafeInteger(rawId) && rawId > 0 ? `&request=${encodeURIComponent(String(rawId))}` : "";
+            window.location.hash = `tasks/${encodeURIComponent(targetTaskId)}?inspector=trace${reqParam}`;
           }
         },
       });

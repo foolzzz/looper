@@ -23,6 +23,7 @@ export interface TaskBoardActiveWorker {
 export interface TaskBoardPrStatus {
   number?: number | null;
   pr_number?: number | null;
+  title?: string | null;
   label: string;
   ci_state?: "success" | "pending" | "failure" | "unknown" | string;
   ci_status?: string | null;
@@ -85,6 +86,7 @@ export interface TaskBoardItem {
   active_worker_count: number;
   pr_status?: TaskBoardPrStatus | null;
   diff_changed_files: number;
+  open_comment_count?: number;
   needs_you?: TaskBoardNeedsYouPayload | null;
   elapsed_seconds: number | null;
   cost_usd: number | null;
@@ -142,6 +144,7 @@ export interface TaskWorkspaceResponse {
   execution_host_kind?: string | null;
   pr_status?: TaskBoardPrStatus | null;
   diff_changed_files: number;
+  open_comment_count?: number;
   elapsed_seconds: number | null;
   cost_usd: number | null;
   work_item_id?: string | null;
@@ -296,21 +299,53 @@ export function normalizeNeedsYouPayload(raw: unknown): TaskBoardNeedsYouPayload
 function normalizePrStatus(raw: unknown): TaskBoardPrStatus | null {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
-  const num = typeof rec.number === "number" ? rec.number : typeof rec.pr_number === "number" ? rec.pr_number : null;
-  const rawCi = typeof rec.ci_state === "string" ? rec.ci_state : typeof rec.ci_status === "string" ? rec.ci_status : undefined;
-  const ciState =
-    rawCi === "passing" ? "success" : rawCi === "failing" ? "failure" : rawCi;
+  const rawNum = rec.number ?? rec.pr_number;
+  const num = typeof rawNum === "number" && Number.isFinite(rawNum) ? rawNum : null;
+  const rawCiSource =
+    typeof rec.ci_state === "string" && rec.ci_state.trim()
+      ? rec.ci_state.trim().toLowerCase()
+      : typeof rec.ci_status === "string" && rec.ci_status.trim()
+        ? rec.ci_status.trim().toLowerCase()
+        : undefined;
+  let ciState: string | undefined = rawCiSource;
+  if (rawCiSource === "passing" || rawCiSource === "passed" || rawCiSource === "green" || rawCiSource === "success") {
+    ciState = "success";
+  } else if (rawCiSource === "failing" || rawCiSource === "failed" || rawCiSource === "red" || rawCiSource === "error" || rawCiSource === "failure") {
+    ciState = "failure";
+  } else if (rawCiSource === "pending" || rawCiSource === "running" || rawCiSource === "queued" || rawCiSource === "in_progress") {
+    ciState = "pending";
+  }
+  const title = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : null;
+  const explicitLabel = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : null;
   const label =
-    (typeof rec.label === "string" && rec.label.trim())
-    || (num !== null ? `PR #${num}` : (typeof rec.title === "string" && rec.title.trim()) || "PR");
+    explicitLabel
+    || (num !== null && title ? `PR #${num} · ${title}` : num !== null ? `PR #${num}` : title || "PR");
   return {
     number: num,
     pr_number: num,
+    title,
     label,
     ci_state: ciState,
     ci_status: typeof rec.ci_status === "string" ? rec.ci_status : null,
     url: typeof rec.url === "string" ? rec.url : null,
   };
+}
+
+const ACTIVE_TASK_STATUSES = new Set([
+  "running",
+  "executing",
+  "assigned",
+  "pending",
+  "planning",
+  "verifying",
+  "stopping",
+  "init",
+  "in_progress",
+]);
+
+/** Returns true when a task status represents an active / in-flight lifecycle state. */
+export function isTaskActiveStatus(status: string): boolean {
+  return ACTIVE_TASK_STATUSES.has((status || "").trim().toLowerCase());
 }
 
 /**
@@ -322,19 +357,30 @@ export function mapTaskStatusToBoardColumn(
   hasNeedsYou = false,
   activeWorkerCount = 0,
 ): TaskBoardColumnId {
-  if (hasNeedsYou || status === "waiting_user" || status === "awaiting_budget") {
+  const normalized = (status || "").trim().toLowerCase();
+  if (hasNeedsYou || normalized === "waiting_user" || normalized === "awaiting_budget") {
     return "needs_you";
   }
-  if (status === "running" || status === "executing" || status === "assigned" || activeWorkerCount > 0) {
+  if (
+    normalized === "running"
+    || normalized === "executing"
+    || normalized === "assigned"
+    || normalized === "planning"
+    || normalized === "verifying"
+    || normalized === "stopping"
+    || normalized === "in_progress"
+    || normalized === "init"
+    || activeWorkerCount > 0
+  ) {
     return "in_progress";
   }
-  if (status === "waiting" || status === "handing_back") {
+  if (normalized === "waiting" || normalized === "handing_back") {
     return "waiting";
   }
-  if (status === "draft" || status === "pending" || status === "ready" || status === "init") {
+  if (normalized === "draft" || normalized === "pending" || normalized === "ready") {
     return "planned";
   }
-  if (status === "completed" || status === "failed" || status === "cancelled" || status === "stopped") {
+  if (normalized === "completed" || normalized === "failed" || normalized === "cancelled" || normalized === "stopped") {
     return "done";
   }
   return "planned";
@@ -373,6 +419,7 @@ export async function fetchTaskBoard(
       active_workers: activeWorkers,
       active_worker_count: activeWorkerCount,
       diff_changed_files: Number(raw.diff_changed_files) || 0,
+      open_comment_count: Number(raw.open_comment_count) || 0,
       pr_status: normalizePrStatus(raw.pr_status),
       needs_you: needsYou,
     };
@@ -416,6 +463,7 @@ export async function fetchTaskWorkspace(
     bot_name: res.bot_name ?? res.bot_tag ?? null,
     active_workers: activeWorkers,
     diff_changed_files: Number(res.diff_changed_files) || 0,
+    open_comment_count: Number(res.open_comment_count) || 0,
     execution_host: normalizeExecutionHost(res.execution_host),
     pr_status: normalizePrStatus(res.pr_status),
     needs_you: needsYou,

@@ -96,7 +96,8 @@ describe("RealtimeHub", () => {
 
     es.emitEvent("connected", { server_epoch: "ep1", seq: 10, event_id: "ep1:10" });
     expect(hub.getState()).toBe("open");
-    expect(hub.getLastEventId()).toBe("ep1:10");
+    // Connected handshake must not advance cursor before actual events are received.
+    expect(hub.getLastEventId()).toBeNull();
     expect(states).toEqual(["connecting", "open"]);
 
     es.emitEvent("task.changed", { type: "task.changed", task_id: "t1" }, "ep1:11");
@@ -266,5 +267,39 @@ describe("RealtimeHub", () => {
     hub2.destroy();
     hub1.destroy();
     expect(window.sessionStorage.getItem("looper.sse.lastEventId.v1")).toBeNull();
+  });
+
+  it("preserves prior cursor if disconnected after connected handshake before replay arrives", async () => {
+    const hub = createRealtimeHub({
+      backoffMs: [500],
+      eventSourceFactory: (url, init) => new FakeEventSource(url, init) as unknown as EventSource,
+    });
+    const unsub = hub.subscribe(["task.changed"], () => {});
+
+    const es0 = FakeEventSource.instances[0];
+    es0.emitEvent("task.changed", { type: "task.changed" }, "ep1:10");
+    expect(hub.getLastEventId()).toBe("ep1:10");
+
+    // Disconnect and reconnect
+    es0.emitError();
+    await vi.advanceTimersByTimeAsync(500);
+    const es1 = FakeEventSource.instances[1];
+    expect(es1.url).toBe(`${REALTIME_STREAM_URL}?last_event_id=ep1%3A10`);
+
+    // Server sends connected with high-water mark ep1:15, then drops before sending 11..15
+    es1.emitEvent("connected", { server_epoch: "ep1", seq: 15, event_id: "ep1:15" }, "ep1:15");
+    expect(hub.getLastEventId()).toBe("ep1:10");
+    es1.emitError();
+
+    await vi.advanceTimersByTimeAsync(500);
+    const es2 = FakeEventSource.instances[2];
+    expect(es2.url).toBe(`${REALTIME_STREAM_URL}?last_event_id=ep1%3A10`);
+
+    // Only once an actual replayed event arrives does the cursor advance
+    es2.emitEvent("task.changed", { type: "task.changed" }, "ep1:11");
+    expect(hub.getLastEventId()).toBe("ep1:11");
+
+    unsub();
+    hub.destroy();
   });
 });

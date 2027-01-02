@@ -151,13 +151,21 @@ export function BotMailDrawer({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId);
+  const selectedThreadIdRef = useRef<string | null>(selectedThreadId);
+  selectedThreadIdRef.current = selectedThreadId;
   const [threadDetail, setThreadDetail] = useState<{ thread: BotMailThread; messages: BotMailMessage[] } | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  const [replyFromBot, setReplyFromBot] = useState("");
-  const [replyBody, setReplyBody] = useState("");
-  const [replyBusy, setReplyBusy] = useState(false);
+  const [replyFromBots, setReplyFromBots] = useState<Record<string, string>>({});
+  const [replyBodies, setReplyBodies] = useState<Record<string, string>>({});
+  const [replyBusyByThread, setReplyBusyByThread] = useState<Record<string, boolean>>({});
+  const replyDraftVersionsRef = useRef<Record<string, number>>({});
   const [closeBusy, setCloseBusy] = useState(false);
+
+  const activeThreadId = threadDetail?.thread.thread_id ?? selectedThreadId ?? "";
+  const replyFromBot = activeThreadId ? (replyFromBots[activeThreadId] ?? "") : "";
+  const replyBody = activeThreadId ? (replyBodies[activeThreadId] ?? "") : "";
+  const replyBusy = activeThreadId ? Boolean(replyBusyByThread[activeThreadId]) : false;
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeFrom, setComposeFrom] = useState("");
@@ -240,7 +248,9 @@ export function BotMailDrawer({
         setThreadDetail(res);
         const lastMsg = res.messages.at(-1);
         const defaultSender = lastMsg?.to_bot_id || res.thread.current_owner_bot_id || res.thread.initiator_bot_id;
-        setReplyFromBot((prev) => prev || defaultSender);
+        setReplyFromBots((prev) =>
+          prev[threadId] ? prev : { ...prev, [threadId]: defaultSender },
+        );
       } catch (err) {
         if (signal?.aborted) return;
         if (isBotCollabUnavailableError(err)) {
@@ -286,7 +296,6 @@ export function BotMailDrawer({
       return;
     }
     const ctrl = new AbortController();
-    setReplyFromBot("");
     void loadThreadDetail(selectedThreadId, ctrl.signal);
     return () => ctrl.abort();
   }, [open, selectedThreadId, unavailable, loadThreadDetail]);
@@ -342,13 +351,19 @@ export function BotMailDrawer({
 
   const handleReplySubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!threadDetail || replyBusy) return;
-    const body = replyBody.trim();
+    if (!threadDetail) return;
+    const targetThreadId = threadDetail.thread.thread_id;
+    if (replyBusyByThread[targetThreadId]) return;
+    const body = (replyBodies[targetThreadId] ?? "").trim();
     const lastMessage = threadDetail.messages.at(-1);
-    const sender = replyFromBot.trim() || lastMessage?.to_bot_id || threadDetail.thread.current_owner_bot_id;
+    const sender =
+      (replyFromBots[targetThreadId] ?? "").trim()
+      || lastMessage?.to_bot_id
+      || threadDetail.thread.current_owner_bot_id;
     if (!body || !lastMessage || !sender) return;
 
-    setReplyBusy(true);
+    const submittedVersion = replyDraftVersionsRef.current[targetThreadId] ?? 0;
+    setReplyBusyByThread((prev) => ({ ...prev, [targetThreadId]: true }));
     setError(null);
     setNotice(null);
     try {
@@ -357,30 +372,36 @@ export function BotMailDrawer({
         from_bot_id: sender,
         body,
       });
-      setReplyBody("");
+      if ((replyDraftVersionsRef.current[targetThreadId] ?? 0) === submittedVersion) {
+        setReplyBodies((prev) => ({ ...prev, [targetThreadId]: "" }));
+      }
       setThreadDetail((prev) =>
-        prev
+        prev && prev.thread.thread_id === targetThreadId
           ? {
               thread: res.thread,
               messages: prev.messages.some((m) => m.message_id === res.message.message_id)
                 ? prev.messages
                 : [...prev.messages, res.message],
             }
-          : null,
+          : prev,
       );
       setThreads((prev) => prev.map((t) => (t.thread_id === res.thread.thread_id ? res.thread : t)));
-      if (res.message.wake_suppressed_reason) {
-        const reasonText = wakeSuppressedLabel(res.message.wake_suppressed_reason, tx);
-        setNotice(tx(`回复已发送（未唤醒对方：${reasonText}）。`, `Reply sent (wake suppressed: ${reasonText}).`));
-      } else if (res.deduplicated) {
-        setNotice(tx("命中幂等去重，已返回原有回复。", "Deduplicated: returned existing reply."));
-      } else {
-        setNotice(tx("回复已发送。", "Reply sent."));
+      if (selectedThreadIdRef.current === targetThreadId) {
+        if (res.message.wake_suppressed_reason) {
+          const reasonText = wakeSuppressedLabel(res.message.wake_suppressed_reason, tx);
+          setNotice(tx(`回复已发送（未唤醒对方：${reasonText}）。`, `Reply sent (wake suppressed: ${reasonText}).`));
+        } else if (res.deduplicated) {
+          setNotice(tx("命中幂等去重，已返回原有回复。", "Deduplicated: returned existing reply."));
+        } else {
+          setNotice(tx("回复已发送。", "Reply sent."));
+        }
       }
     } catch (err) {
-      setError(errorText(err));
+      if (selectedThreadIdRef.current === targetThreadId) {
+        setError(errorText(err));
+      }
     } finally {
-      setReplyBusy(false);
+      setReplyBusyByThread((prev) => ({ ...prev, [targetThreadId]: false }));
     }
   };
 
@@ -862,7 +883,12 @@ export function BotMailDrawer({
                       <input
                         type="text"
                         value={replyFromBot}
-                        onChange={(e) => setReplyFromBot(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (activeThreadId) {
+                            setReplyFromBots((prev) => ({ ...prev, [activeThreadId]: val }));
+                          }
+                        }}
                         aria-label={tx("回复身份（Bot）", "Reply as Bot")}
                         className="w-44 rounded border border-border bg-background px-2 py-1 font-mono text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                       />
@@ -870,7 +896,14 @@ export function BotMailDrawer({
                     <textarea
                       rows={3}
                       value={replyBody}
-                      onChange={(e) => setReplyBody(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (activeThreadId) {
+                          replyDraftVersionsRef.current[activeThreadId] =
+                            (replyDraftVersionsRef.current[activeThreadId] ?? 0) + 1;
+                          setReplyBodies((prev) => ({ ...prev, [activeThreadId]: val }));
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                           e.preventDefault();

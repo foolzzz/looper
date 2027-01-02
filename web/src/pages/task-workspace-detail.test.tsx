@@ -69,11 +69,17 @@ describe("parseTaskWorkspaceRoute", () => {
       initialInspector: "collab",
       initialRequestId: null,
     });
+    expect(parseTaskWorkspaceRoute("task-123", "pane=diff&inspector=trace&request=99")).toEqual({
+      taskId: "task-123",
+      initialPane: "diff",
+      initialInspector: "trace",
+      initialRequestId: 99,
+    });
     expect(parseTaskWorkspaceRoute("task-123", "pane=diff&inspector=trace&request=req-99")).toEqual({
       taskId: "task-123",
       initialPane: "diff",
       initialInspector: "trace",
-      initialRequestId: "req-99",
+      initialRequestId: null,
     });
   });
 });
@@ -272,5 +278,93 @@ describe("TaskWorkspaceDetailPage", () => {
     expect(calledPaths).toEqual(["/api/v1/tasks/archive"]);
     expect(calledPaths).not.toContain("/api/v1/tasks/done");
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("archive");
+  });
+
+  it("loads conversation events past seq 40 without passing before=40 and maps kind/worker/summary", async () => {
+    vi.mocked(fetchTaskConversation).mockResolvedValueOnce({
+      events: [
+        { seq: 41, worker: "user", kind: "user_message", summary: "Message forty-one", created_at: "2027-01-01T00:01:00Z" },
+        { seq: 42, worker: "planner", kind: "assistant_reply", summary: "Reply forty-two", created_at: "2027-01-01T00:02:00Z" },
+      ],
+      hasMore: false,
+    });
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-99" onBack={vi.fn()} />);
+    });
+
+    expect(fetchTaskConversation).toHaveBeenCalledWith("task-99", undefined, expect.any(AbortSignal));
+    expect(container.textContent).toContain("Message forty-one");
+    expect(container.textContent).toContain("Reply forty-two");
+  });
+
+  it("isolates per-worker steer drafts and recognizes steered delivery_mode", async () => {
+    vi.mocked(listLiveWorkers).mockResolvedValue({
+      task_id: "task-99",
+      coordinator_mode: "employee",
+      coordinator_session_key: null,
+      workers: [
+        { dispatch_id: "w-1", task_id: "task-99", seat_key: "alpha", state: "working" } as never,
+        { dispatch_id: "w-2", task_id: "task-99", seat_key: "beta", state: "working" } as never,
+      ],
+    });
+    vi.mocked(sendToLiveWorker).mockResolvedValueOnce({
+      task_id: "task-99",
+      to: "w-1",
+      matched_dispatches: ["w-1"],
+      delivery_mode: "steered",
+      interrupt_status: "steered",
+      message_id: 1,
+    });
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-99" onBack={vi.fn()} />);
+    });
+
+    // Open steer form for w-1 and type a draft
+    const btn1 = container.querySelector<HTMLButtonElement>('[data-select-steer-worker="w-1"]')!;
+    await act(async () => {
+      btn1.click();
+    });
+    const input1 = container.querySelector<HTMLInputElement>('[data-inspector-worker="w-1"] input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(input1, "Focus on auth");
+      input1.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Switch to w-2 -> draft must NOT leak from w-1
+    const btn2 = container.querySelector<HTMLButtonElement>('[data-select-steer-worker="w-2"]')!;
+    await act(async () => {
+      btn2.click();
+    });
+    const input2 = container.querySelector<HTMLInputElement>('[data-inspector-worker="w-2"] input')!;
+    expect(input2.value).toBe("");
+
+    // Switch back to w-1 -> original draft is preserved and submitting shows steered feedback
+    await act(async () => {
+      btn1.click();
+    });
+    const form1 = container.querySelector<HTMLFormElement>('[data-inspector-worker="w-1"] form')!;
+    await act(async () => {
+      form1.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const w1Card = container.querySelector('[data-inspector-worker="w-1"]')!;
+    expect(w1Card.textContent).toMatch(/实时纠偏|mid-turn steer/i);
+  });
+
+  it("opens requested initialPane on first mount and resets stale workspace when taskId changes", async () => {
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-99" initialPane="diff" onBack={vi.fn()} />);
+    });
+    expect(container.querySelector('[data-mock-diff=""]')).not.toBeNull();
+
+    // Switch taskId while next fetch is pending -> old title must not remain interactive
+    vi.mocked(fetchTaskWorkspace).mockImplementationOnce(() => new Promise(() => {}));
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-100" onBack={vi.fn()} />);
+    });
+    expect(container.textContent).not.toContain("Unified Detail Verification");
   });
 });

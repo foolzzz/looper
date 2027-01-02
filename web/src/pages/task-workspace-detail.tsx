@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -58,6 +58,7 @@ import {
 import {
   fetchTaskWorkspace,
   isDashboardApiUnavailableError,
+  isTaskActiveStatus,
   normalizeExecutionHost,
   normalizeNeedsYouPayload,
   type TaskWorkspaceResponse,
@@ -83,7 +84,18 @@ export interface ParsedTaskWorkspaceRoute {
   taskId: string;
   initialPane: WorkbenchPaneId;
   initialInspector: TaskInspectorTabId;
-  initialRequestId: string | null;
+  initialRequestId: number | null;
+}
+
+export function parsePositiveRequestId(raw: string | number | null | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 /**
@@ -107,7 +119,7 @@ export function parseTaskWorkspaceRoute(sub: string, query = ""): ParsedTaskWork
   const paneParam = (merged.get("pane") ?? "").toLowerCase();
   const inspectorParam = (merged.get("inspector") ?? "").toLowerCase();
   const legacyTab = (merged.get("tab") ?? legacySubTab).toLowerCase();
-  const requestId = merged.get("request")?.trim() || null;
+  const requestId = parsePositiveRequestId(merged.get("request"));
 
   let initialPane: WorkbenchPaneId = "chat";
   if (paneParam === "diff" || paneParam === "terminal" || paneParam === "browser" || paneParam === "chat") {
@@ -117,9 +129,9 @@ export function parseTaskWorkspaceRoute(sub: string, query = ""): ParsedTaskWork
   }
 
   let initialInspector: TaskInspectorTabId = "workers";
-  if (inspectorParam === "trace" || inspectorParam === "collab" || inspectorParam === "workers") {
+  if (inspectorParam === "trace" || inspectorParam === "collab" || inspectorParam === "workers" || inspectorParam === "prompt") {
     initialInspector = inspectorParam;
-  } else if (requestId || legacyTab === "sessions" || legacyTab === "trace") {
+  } else if (requestId !== null || legacyTab === "sessions" || legacyTab === "trace") {
     initialInspector = "trace";
   } else if (legacyTab === "room" || legacyTab === "collab" || legacyTab === "activity") {
     initialInspector = "collab";
@@ -146,13 +158,17 @@ function formatElapsed(seconds: number | null | undefined, tx: (zh: string, en: 
 }
 
 function isStatusRunning(status: string): boolean {
-  return status === "running" || status === "executing" || status === "assigned" || status === "pending";
+  return isTaskActiveStatus(status);
 }
 
 function statusBadgeVariant(status: string): "default" | "success" | "warning" | "destructive" | "outline" {
   switch (status) {
     case "running":
     case "executing":
+    case "planning":
+    case "verifying":
+    case "in_progress":
+    case "init":
       return "default";
     case "completed":
       return "success";
@@ -161,6 +177,7 @@ function statusBadgeVariant(status: string): "default" | "success" | "warning" |
     case "waiting_user":
     case "awaiting_budget":
     case "pending":
+    case "stopping":
     case "stopped":
       return "warning";
     default:
@@ -172,7 +189,7 @@ export interface TaskWorkspaceDetailPageProps {
   taskId: string;
   initialPane?: WorkbenchPaneId;
   initialInspector?: TaskInspectorTabId;
-  initialRequestId?: string | null;
+  initialRequestId?: number | string | null;
   onBack: () => void;
 }
 
@@ -201,19 +218,26 @@ export function TaskWorkspaceDetailPage({
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
+  const parsedInitialRequestId = useMemo(
+    () => parsePositiveRequestId(initialRequestId),
+    [initialRequestId],
+  );
+
   // Collapsible right inspector state
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<TaskInspectorTabId>(initialInspector);
+  const [activeTraceRequestId, setActiveTraceRequestId] = useState<number | null>(parsedInitialRequestId);
   const [promptWorkerId, setPromptWorkerId] = useState<string>("");
 
-  // Chat composer & Mid-Turn Steer state
+  // Chat composer & per-worker Mid-Turn Steer state
   const [chatDraft, setChatDraft] = useState("");
   const [sendingChat, setSendingChat] = useState(false);
   const [steerTargetId, setSteerTargetId] = useState<string>("");
-  const [steerDraft, setSteerDraft] = useState("");
-  const [steerMode, setSteerMode] = useState<"steer" | "queue">("steer");
-  const [steerSending, setSteerSending] = useState(false);
-  const [steerFeedback, setSteerFeedback] = useState("");
+  const [steerDrafts, setSteerDrafts] = useState<Record<string, string>>({});
+  const [steerModes, setSteerModes] = useState<Record<string, "steer" | "queue">>({});
+  const [steerSendingMap, setSteerSendingMap] = useState<Record<string, boolean>>({});
+  const [steerFeedbackMap, setSteerFeedbackMap] = useState<Record<string, string>>({});
+  const steerDraftVersionsRef = useRef<Record<string, number>>({});
 
   // Needs You card state
   const [decisionBusy, setDecisionBusy] = useState(false);
@@ -223,43 +247,69 @@ export function TaskWorkspaceDetailPage({
   // Remote port-forward URL opened in Embedded Browser
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [diffChangedCount, setDiffChangedCount] = useState<number | null>(null);
-  const [diffOpenComments, setDiffOpenComments] = useState(0);
+  const [diffOpenComments, setDiffOpenComments] = useState<number | null>(null);
+
+  const loadSeqRef = useRef(0);
+  const activeTaskIdRef = useRef(taskId);
+  activeTaskIdRef.current = taskId;
+
+  // Reset per-task projection when taskId changes (defense-in-depth alongside key={taskId})
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setWorkspace(null);
+    setTaskDetail(null);
+    setLiveWorkers([]);
+    setCoordinatorMode(null);
+    setConversation([]);
+    setLoading(true);
+    setError("");
+    setActionError("");
+    setDecisionBusy(false);
+    setDecisionResolved(null);
+    setDecisionError(null);
+    setPreviewUrl(null);
+    setDiffChangedCount(null);
+    setDiffOpenComments(null);
+    setSteerTargetId("");
+    setSteerDrafts({});
+    setSteerModes({});
+    setSteerSendingMap({});
+    setSteerFeedbackMap({});
+    steerDraftVersionsRef.current = {};
+    setPromptWorkerId("");
+    setActiveTraceRequestId(parsedInitialRequestId);
+  }, [taskId, parsedInitialRequestId]);
 
   useEffect(() => {
     setInspectorTab(initialInspector);
-    if (initialRequestId) {
+    if (parsedInitialRequestId !== null) {
+      setActiveTraceRequestId(parsedInitialRequestId);
       setInspectorOpen(true);
       setInspectorTab("trace");
     }
-  }, [initialInspector, initialRequestId]);
-
-  useEffect(() => {
-    if (initialPane && initialPane !== "chat") {
-      window.dispatchEvent(
-        new CustomEvent(WORKBENCH_FOCUS_PANE_EVENT, { detail: { pane: initialPane } }),
-      );
-    }
-  }, [initialPane, taskId]);
+  }, [initialInspector, parsedInitialRequestId]);
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++loadSeqRef.current;
+    const requestedTaskId = taskId;
     setError("");
     try {
       let ws: TaskWorkspaceResponse | null = null;
       try {
-        ws = await fetchTaskWorkspace({ task_id: taskId }, signal);
+        ws = await fetchTaskWorkspace({ task_id: requestedTaskId }, signal);
       } catch (err) {
         if (!isDashboardApiUnavailableError(err)) {
           // Non-404 error: still attempt fallback to fetchTaskDetail.
         }
       }
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== loadSeqRef.current || activeTaskIdRef.current !== requestedTaskId) return;
 
       const [detailRes, workersListRes, convRes] = await Promise.all([
-        fetchTaskDetail(taskId).catch(() => null),
-        listLiveWorkers(taskId, signal).catch(() => null),
-        fetchTaskConversation(taskId, 40).catch(() => null),
+        fetchTaskDetail(requestedTaskId, signal).catch(() => null),
+        listLiveWorkers(requestedTaskId, signal).catch(() => null),
+        fetchTaskConversation(requestedTaskId, undefined, signal).catch(() => null),
       ]);
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== loadSeqRef.current || activeTaskIdRef.current !== requestedTaskId) return;
 
       if (!ws && !detailRes) {
         setError(tx("未找到该任务或服务暂不可用。", "Task not found or service unavailable."));
@@ -288,6 +338,7 @@ export function TaskWorkspaceDetailPage({
           worktree_key: detailRes.work_dir || detailRes.task_id,
           execution_host: null,
           diff_changed_files: 0,
+          open_comment_count: 0,
           elapsed_seconds: elapsed,
           cost_usd: detailRes.cost?.cost_usd ?? null,
           active_workers: workers.map((w) => ({
@@ -305,21 +356,37 @@ export function TaskWorkspaceDetailPage({
         setConversation(
           convRes.events.slice(-30).map((entry, idx) => {
             const rec = entry as unknown as Record<string, unknown>;
+            const seqVal = typeof entry.seq === "number" ? entry.seq : rec.id;
+            const kind = typeof entry.kind === "string" ? entry.kind : "";
+            const worker = typeof entry.worker === "string" ? entry.worker : "";
+            const explicitRole = typeof rec.role === "string" ? rec.role : typeof rec.sender === "string" ? rec.sender : typeof rec.source === "string" ? rec.source : "";
+            const role =
+              kind === "user_message" || worker === "user" || explicitRole === "user"
+                ? "user"
+                : worker || explicitRole || kind || "system";
+            const text =
+              (typeof entry.summary === "string" && entry.summary)
+              || (typeof rec.content === "string" && rec.content)
+              || (typeof rec.text === "string" && rec.text)
+              || (typeof rec.body === "string" && rec.body)
+              || "";
             return {
-              id: String(rec.id ?? idx),
-              role: String(rec.role ?? rec.sender ?? rec.source ?? "system"),
-              text: String(rec.content ?? rec.text ?? rec.body ?? rec.summary ?? ""),
-              ts: typeof rec.created_at === "string" ? rec.created_at : typeof rec.timestamp === "string" ? rec.timestamp : undefined,
+              id: String(seqVal ?? idx),
+              role,
+              text,
+              ts: typeof entry.created_at === "string" ? entry.created_at : typeof rec.timestamp === "string" ? rec.timestamp : undefined,
             };
           }),
         );
       }
     } catch (err) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === loadSeqRef.current && activeTaskIdRef.current === requestedTaskId) {
         setError(errorText(err));
       }
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && seq === loadSeqRef.current && activeTaskIdRef.current === requestedTaskId) {
+        setLoading(false);
+      }
     }
   }, [taskId, tx]);
 
@@ -330,7 +397,7 @@ export function TaskWorkspaceDetailPage({
     const stop = startRealtimeTopic(
       ["task.changed", "live_worker.state", "work_item.updated", "work_item.needs_you", "dashboard.task_board.updated"],
       (sig) => loadAll(sig),
-      { fallbackPollMs: 20_000 },
+      { fallbackPollMs: 20_000, immediate: false },
     );
     return () => {
       ctrl.abort();
@@ -393,82 +460,123 @@ export function TaskWorkspaceDetailPage({
 
   const handleLifecycleAction = async (kind: "start" | "stop" | "restart" | "archive") => {
     if (actionBusy) return;
+    const targetTaskId = taskId;
+    const snapshotOwner = workspace?.task_id ?? taskDetail?.task_id ?? null;
+    if (snapshotOwner !== targetTaskId) return;
     setActionBusy(true);
     setActionError("");
     try {
       if (kind === "start") {
-        if (effectiveStatus === READY_STATUS) await startReadyTask(taskId);
-        else await startTask(taskId);
+        if (effectiveStatus === READY_STATUS) await startReadyTask(targetTaskId);
+        else await startTask(targetTaskId);
       } else if (kind === "stop") {
-        await stopTask(taskId);
+        await stopTask(targetTaskId);
       } else if (kind === "restart") {
-        await stopTask(taskId).catch(() => {});
-        await startTask(taskId);
+        await stopTask(targetTaskId).catch(() => {});
+        await startTask(targetTaskId);
       } else if (kind === "archive") {
-        await callV1("/api/v1/tasks/archive", { task_id: taskId });
+        await callV1("/api/v1/tasks/archive", { task_id: targetTaskId });
       }
-      await loadAll();
+      if (activeTaskIdRef.current === targetTaskId) {
+        await loadAll();
+      }
     } catch (err) {
-      setActionError(errorText(err));
+      if (activeTaskIdRef.current === targetTaskId) {
+        setActionError(errorText(err));
+      }
     } finally {
-      setActionBusy(false);
+      if (activeTaskIdRef.current === targetTaskId) {
+        setActionBusy(false);
+      }
     }
   };
 
   const handleSendChat = async () => {
     const text = chatDraft.trim();
     if (!text || sendingChat) return;
+    const targetTaskId = taskId;
     setSendingChat(true);
     setActionError("");
     try {
       const useTaskTarget =
         !taskDetail?.planner_id && Boolean(coordinatorMode) && coordinatorMode !== "planner";
       const target: ChatTarget = useTaskTarget
-        ? { kind: "task", task_id: taskId }
-        : { kind: "planner", task_id: taskId };
-      const sessionId = useTaskTarget ? `task-chat:${taskId}` : undefined;
+        ? { kind: "task", task_id: targetTaskId }
+        : { kind: "planner", task_id: targetTaskId };
+      const sessionId = useTaskTarget ? `task-chat:${targetTaskId}` : undefined;
       const messageId = createClientMessageId();
       const res = await sendChat(text, sessionId, messageId, target);
+      if (activeTaskIdRef.current !== targetTaskId) return;
       setChatDraft("");
       setConversation((prev) => [
         ...prev,
         { id: res?.correlation_id || messageId, role: "user", text, ts: new Date().toISOString() },
       ]);
     } catch (err) {
-      setActionError(errorText(err));
+      if (activeTaskIdRef.current === targetTaskId) {
+        setActionError(errorText(err));
+      }
     } finally {
-      setSendingChat(false);
+      if (activeTaskIdRef.current === targetTaskId) {
+        setSendingChat(false);
+      }
     }
   };
 
   const handleSendSteer = async (dispatchId: string) => {
-    const msg = steerDraft.trim();
-    if (!msg || steerSending) return;
-    setSteerSending(true);
-    setSteerFeedback("");
+    const currentDraft = steerDrafts[dispatchId] ?? "";
+    const msg = currentDraft.trim();
+    if (!msg || steerSendingMap[dispatchId]) return;
+    const targetTaskId = taskId;
+    const mode = steerModes[dispatchId] ?? "steer";
+    const submittedVersion = steerDraftVersionsRef.current[dispatchId] ?? 0;
+    setSteerSendingMap((prev) => ({ ...prev, [dispatchId]: true }));
+    setSteerFeedbackMap((prev) => ({ ...prev, [dispatchId]: "" }));
     try {
       const res = await sendToLiveWorker({
-        task_id: taskId,
+        task_id: targetTaskId,
         to: dispatchId,
         body: msg,
-        delivery: steerMode,
+        delivery: mode,
       });
-      setSteerDraft("");
-      setSteerFeedback(
-        res.delivery_mode === "steer"
-          ? tx("已实时纠偏发送至 Worker。", "Delivered live mid-turn steer to worker.")
-          : tx("已加入 Worker 排队队列。", "Queued message for worker."),
-      );
+      if (activeTaskIdRef.current !== targetTaskId) return;
+      if ((steerDraftVersionsRef.current[dispatchId] ?? 0) === submittedVersion) {
+        setSteerDrafts((prev) => ({ ...prev, [dispatchId]: "" }));
+      }
+      const dm = (res.delivery_mode || "").toLowerCase();
+      const reasonSuffix = res.fallback_reason ? ` (${res.fallback_reason})` : "";
+      let feedback: string;
+      if (dm === "steer" || dm === "steered") {
+        feedback = tx("已实时纠偏发送至 Worker。", "Delivered live mid-turn steer to worker.");
+      } else if (dm === "woken") {
+        feedback = tx("已唤醒空闲 Worker 并送达指令。", "Woke idle worker and delivered instruction.");
+      } else if (dm === "interrupted") {
+        feedback = tx("已中断当前回合並送达新指令。".replace("並", "并"), "Interrupted current turn and delivered instruction.");
+      } else if (dm === "mixed") {
+        feedback = tx("已按各 Worker 状态分别投递。", "Delivered with mixed modes across matched workers.");
+      } else {
+        feedback = tx(
+          `已加入 Worker 下轮排队队列${reasonSuffix}。`,
+          `Queued message for worker's next turn${reasonSuffix}.`,
+        );
+      }
+      setSteerFeedbackMap((prev) => ({ ...prev, [dispatchId]: feedback }));
     } catch (err) {
-      setSteerFeedback(errorText(err));
+      if (activeTaskIdRef.current === targetTaskId) {
+        setSteerFeedbackMap((prev) => ({ ...prev, [dispatchId]: errorText(err) }));
+      }
     } finally {
-      setSteerSending(false);
+      if (activeTaskIdRef.current === targetTaskId) {
+        setSteerSendingMap((prev) => ({ ...prev, [dispatchId]: false }));
+      }
     }
   };
 
   const handleNeedsYouSubmit = async (selection: { selectedKeys: string[]; note?: string }) => {
     const ny = normalizedNeedsYou;
-    if (!ny || !ny.item_id || ny.source === "user_gate" || decisionBusy) return;
+    const targetTaskId = taskId;
+    const snapshotOwner = workspace?.task_id ?? taskDetail?.task_id ?? null;
+    if (!ny || !ny.item_id || ny.source === "user_gate" || decisionBusy || snapshotOwner !== targetTaskId) return;
     setDecisionBusy(true);
     setDecisionError(null);
     try {
@@ -486,12 +594,17 @@ export function TaskWorkspaceDetailPage({
           via: "dashboard",
         },
       );
+      if (activeTaskIdRef.current !== targetTaskId) return;
       setDecisionResolved(tx("已提交决策", "Submitted"));
       await loadAll();
     } catch (err) {
-      setDecisionError(errorText(err));
+      if (activeTaskIdRef.current === targetTaskId) {
+        setDecisionError(errorText(err));
+      }
     } finally {
-      setDecisionBusy(false);
+      if (activeTaskIdRef.current === targetTaskId) {
+        setDecisionBusy(false);
+      }
     }
   };
 
@@ -899,9 +1012,10 @@ export function TaskWorkspaceDetailPage({
         <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
           <WorkbenchFourPaneShell
             worktreeKey={effectiveWorktreeKey}
+            initialPane={initialPane}
             branch={effectiveBranch}
             changedFileCount={diffChangedCount ?? workspace?.diff_changed_files ?? null}
-            openCommentCount={diffOpenComments}
+            openCommentCount={diffOpenComments ?? workspace?.open_comment_count ?? 0}
             activeWorkerCount={activeWorkerCount}
             prCiStatus={prCiStatus}
             onOpenCommandPalette={() => window.dispatchEvent(new CustomEvent(OPEN_COMMAND_PALETTE_EVENT))}
@@ -1026,57 +1140,72 @@ export function TaskWorkspaceDetailPage({
                               </Button>
                             </div>
 
-                            {selected && (
-                              <form
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  void handleSendSteer(worker.dispatch_id);
-                                }}
-                                className="mt-2 space-y-1.5 border-t border-border/70 pt-2"
-                              >
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => setSteerMode("steer")}
-                                    className={cn(
-                                      "rounded px-1.5 py-0.5 text-[10px]",
-                                      steerMode === "steer" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground",
-                                    )}
-                                  >
-                                    {tx("实时纠偏 (Steer)", "Mid-Turn Steer")}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setSteerMode("queue")}
-                                    className={cn(
-                                      "rounded px-1.5 py-0.5 text-[10px]",
-                                      steerMode === "queue" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground",
-                                    )}
-                                  >
-                                    {tx("排队 (Queue)", "Queue")}
-                                  </button>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <Input
-                                    value={steerDraft}
-                                    onChange={(e) => setSteerDraft(e.target.value)}
-                                    placeholder={tx("输入纠偏指令…", "Enter steer instruction…")}
-                                    className="h-7 text-xs"
-                                  />
-                                  <Button
-                                    type="submit"
-                                    size="sm"
-                                    disabled={steerSending || !steerDraft.trim()}
-                                    className="h-7 px-2 text-[11px]"
-                                  >
-                                    {steerSending ? <Loader2 className="h-3 w-3 animate-spin" /> : tx("发送", "Send")}
-                                  </Button>
-                                </div>
-                                {steerFeedback && (
-                                  <p className="text-[10px] text-muted-foreground">{steerFeedback}</p>
-                                )}
-                              </form>
-                            )}
+                            {selected && (() => {
+                              const workerDraft = steerDrafts[worker.dispatch_id] ?? "";
+                              const workerMode = steerModes[worker.dispatch_id] ?? "steer";
+                              const workerSending = Boolean(steerSendingMap[worker.dispatch_id]);
+                              const workerFeedback = steerFeedbackMap[worker.dispatch_id] ?? "";
+                              return (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void handleSendSteer(worker.dispatch_id);
+                                  }}
+                                  className="mt-2 space-y-1.5 border-t border-border/70 pt-2"
+                                >
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSteerModes((prev) => ({ ...prev, [worker.dispatch_id]: "steer" }))
+                                      }
+                                      className={cn(
+                                        "rounded px-1.5 py-0.5 text-[10px]",
+                                        workerMode === "steer" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground",
+                                      )}
+                                    >
+                                      {tx("实时纠偏 (Steer)", "Mid-Turn Steer")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSteerModes((prev) => ({ ...prev, [worker.dispatch_id]: "queue" }))
+                                      }
+                                      className={cn(
+                                        "rounded px-1.5 py-0.5 text-[10px]",
+                                        workerMode === "queue" ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground",
+                                      )}
+                                    >
+                                      {tx("排队 (Queue)", "Queue")}
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <Input
+                                      value={workerDraft}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        steerDraftVersionsRef.current[worker.dispatch_id] =
+                                          (steerDraftVersionsRef.current[worker.dispatch_id] ?? 0) + 1;
+                                        setSteerDrafts((prev) => ({ ...prev, [worker.dispatch_id]: val }));
+                                      }}
+                                      placeholder={tx("输入纠偏指令…", "Enter steer instruction…")}
+                                      className="h-7 text-xs"
+                                    />
+                                    <Button
+                                      type="submit"
+                                      size="sm"
+                                      disabled={workerSending || !workerDraft.trim()}
+                                      className="h-7 px-2 text-[11px]"
+                                    >
+                                      {workerSending ? <Loader2 className="h-3 w-3 animate-spin" /> : tx("发送", "Send")}
+                                    </Button>
+                                  </div>
+                                  {workerFeedback && (
+                                    <p className="text-[10px] text-muted-foreground">{workerFeedback}</p>
+                                  )}
+                                </form>
+                              );
+                            })()}
                           </div>
                         );
                       })}
@@ -1090,14 +1219,18 @@ export function TaskWorkspaceDetailPage({
                   <SessionPromptInspector
                     taskId={taskId}
                     workerId={promptWorkerId || undefined}
-                    onOpenTrace={() => setInspectorTab("trace")}
+                    onOpenTrace={(reqId) => {
+                      const validId = parsePositiveRequestId(reqId);
+                      if (validId !== null) setActiveTraceRequestId(validId);
+                      setInspectorTab("trace");
+                    }}
                   />
                 </div>
               )}
 
               {inspectorTab === "trace" && (
                 <div data-inspector-panel="trace" className="h-full">
-                  <LlmTraceInspector taskId={taskId} initialRequestId={initialRequestId} expandable />
+                  <LlmTraceInspector taskId={taskId} initialRequestId={activeTraceRequestId} expandable />
                 </div>
               )}
 

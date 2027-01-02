@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Download, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -37,17 +37,41 @@ export function IntelligenceLoopDashboard() {
   const [exportingId, setExportingId] = useState<string | null>(null);
   const [exportedByTask, setExportedByTask] = useState<Record<string, ExportTaskCaseResult>>({});
   const [exportError, setExportError] = useState("");
+  const metricsSeqRef = useRef(0);
+  const diagSeqRef = useRef(0);
 
   async function load(nextDays = days) {
+    const seq = ++metricsSeqRef.current;
     setLoading(true);
     setError("");
     try {
       const res = await fetchIntelligenceLoopMetrics({ days: nextDays });
+      if (seq !== metricsSeqRef.current) return;
       setData(res);
     } catch (err) {
+      if (seq !== metricsSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (seq === metricsSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }
+
+  async function loadDiagnosis(targetDays: number) {
+    const seq = ++diagSeqRef.current;
+    setDiagLoading(true);
+    try {
+      const res = await diagnoseUnpricedRuns({ days: targetDays });
+      if (seq !== diagSeqRef.current) return;
+      setDiagnosis(res);
+    } catch (err) {
+      if (seq !== diagSeqRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === diagSeqRef.current) {
+        setDiagLoading(false);
+      }
     }
   }
 
@@ -61,23 +85,22 @@ export function IntelligenceLoopDashboard() {
 
   async function handleDaysChange(nextDays: number) {
     setDays(nextDays);
+    // Invalidate any in-flight diagnosis for the previous window.
+    diagSeqRef.current += 1;
     setDiagnosis(null);
-    await load(nextDays);
+    setDiagLoading(false);
+    const metricsPromise = load(nextDays);
+    if (diagOpen) {
+      void loadDiagnosis(nextDays);
+    }
+    await metricsPromise;
   }
 
   async function handleToggleDiagnosis() {
     const next = !diagOpen;
     setDiagOpen(next);
     if (next && !diagnosis && !diagLoading) {
-      setDiagLoading(true);
-      try {
-        const res = await diagnoseUnpricedRuns({ days });
-        setDiagnosis(res);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setDiagLoading(false);
-      }
+      await loadDiagnosis(days);
     }
   }
 

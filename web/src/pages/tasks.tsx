@@ -526,12 +526,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [taskPath, taskQuery = ""] = (sub || "").split("?");
   const selectedTaskId = taskPath ? decodeURIComponent(taskPath) : null;
   const chatAvailability = useTaskChatTargets(!selectedTaskId);
-  const taskParams = new URLSearchParams(taskQuery);
+  const taskParams = new URLSearchParams(taskQuery || query || "");
+  if (taskQuery && query) {
+    const extra = new URLSearchParams(query);
+    extra.forEach((v, k) => {
+      if (!taskParams.has(k)) taskParams.set(k, v);
+    });
+  }
   const gateStep = taskParams.get("gate");
   const tabParam = taskParams.get("tab");
   const focusStep = taskParams.get("step");
-  const roomFilter = new URLSearchParams(taskQuery).get("filter");
-  const roomRole = new URLSearchParams(taskQuery).get("role");
+  const roomFilter = taskParams.get("filter");
+  const roomRole = taskParams.get("role");
   // The list's filter, so leaving a task's detail returns to the list it was opened from.
   const listQuery = useRef("");
   useEffect(() => {

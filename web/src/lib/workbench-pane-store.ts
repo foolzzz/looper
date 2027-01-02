@@ -205,12 +205,16 @@ export function setWorkbenchLayout(
   });
 }
 
-export function useWorkbenchPaneStore(worktreeKey: string) {
-  const [state, setState] = useState<WorkbenchPaneState>(() => loadWorkbenchPaneState(worktreeKey));
+export function useWorkbenchPaneStore(worktreeKey: string, initialPane?: WorkbenchPaneId) {
+  const [state, setState] = useState<WorkbenchPaneState>(() => {
+    const loaded = loadWorkbenchPaneState(worktreeKey);
+    return initialPane && initialPane !== "chat" ? focusWorkbenchPane(loaded, initialPane) : loaded;
+  });
 
   useEffect(() => {
-    setState(loadWorkbenchPaneState(worktreeKey));
-  }, [worktreeKey]);
+    const loaded = loadWorkbenchPaneState(worktreeKey);
+    setState(initialPane && initialPane !== "chat" ? focusWorkbenchPane(loaded, initialPane) : loaded);
+  }, [worktreeKey, initialPane]);
 
   useEffect(() => {
     saveWorkbenchPaneState(worktreeKey, state);

@@ -219,4 +219,34 @@ describe("4-Dimension Collaboration Metrics & Task Scorecard", () => {
     expect(grid?.textContent).toContain("缓存 84%");
     expect(grid?.textContent).toContain("$0.92");
   });
+
+  it("formats percentage-point coordination tax without multiplying values <= 1 by 100", async () => {
+    await act(async () => {
+      root.render(
+        <TaskCollaborationScorecard
+          taskId="task-tax-1"
+          initialMetrics={{
+            task_id: "task-tax-1",
+            effective_concurrency_ratio: 1.5,
+            coordination_tax_pct: 1.0,
+            wasted_work_pct: 0.5,
+            peer_resolution_rate: 0.75,
+            first_pass_rate: 0.9,
+            cache_hit_ratio: 0.5,
+          }}
+        />,
+      );
+    });
+
+    // 1.0 percentage points must render as 1% (never 100%), while ratio 0.75 renders as 75%
+    expect(host.textContent).toContain("1%");
+    expect(host.textContent).not.toContain("100%");
+    expect(host.textContent).toContain("75%");
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-scorecard-toggle]")!.click();
+    });
+    expect(host.textContent).toContain("0.5%");
+    expect(host.textContent).toContain("50%");
+  });
 });

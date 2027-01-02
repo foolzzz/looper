@@ -48,7 +48,7 @@ describe("LlmTraceInspector", () => {
           parent_agent_id: null,
           spans: [
             {
-              request_id: "req-1",
+              request_id: 101,
               turn_index: 1,
               started_at: "2027-01-01T00:00:00Z",
               offset_ms: 0,
@@ -65,7 +65,7 @@ describe("LlmTraceInspector", () => {
               cache_miss: false,
             },
             {
-              request_id: "req-2",
+              request_id: 102,
               turn_index: 2,
               started_at: "2027-01-01T00:00:02Z",
               offset_ms: 2000,
@@ -88,7 +88,7 @@ describe("LlmTraceInspector", () => {
 
     vi.mocked(fetchLlmTraceRequestDetail).mockResolvedValue({
       metadata: {
-        id: "req-2",
+        id: 102,
         task_id: "task-1",
         agent_id: "planner-task-1",
         route_id: "r1",
@@ -114,15 +114,15 @@ describe("LlmTraceInspector", () => {
       },
       context_window: { used_tokens: 16000, max_tokens: 200000, occupancy_ratio: 0.08 },
       cache: { read_tokens: 0, write_tokens: 8000, hit_ratio: 0, status: "miss" },
-      prev_request_id: "req-1",
+      prev_request_id: 101,
       next_request_id: null,
       raw_response_json: { ok: true },
       body_sanitized: true,
     });
 
     vi.mocked(diffLlmTraceTurns).mockResolvedValue({
-      base_request_id: "req-1",
-      target_request_id: "req-2",
+      base_request_id: 101,
+      target_request_id: 102,
       prefix_broken: true,
       first_diverged_section: "system",
       first_diverged_index: 0,
@@ -145,7 +145,7 @@ describe("LlmTraceInspector", () => {
     vi.mocked(searchLlmTraces).mockResolvedValue({
       items: [
         {
-          id: "req-2",
+          id: 102,
           task_id: "task-1",
           agent_id: "planner-task-1",
           route_id: "r1",
@@ -186,13 +186,13 @@ describe("LlmTraceInspector", () => {
     expect(container.querySelector('[data-trace-waterfall=""]')).not.toBeNull();
     expect(container.querySelector('[data-trace-dedup-stats=""]')?.textContent).toContain("88%");
 
-    // Click span req-2 to open per-turn structured viewer
-    const spanBtn = container.querySelector<HTMLButtonElement>('[data-trace-span="req-2"]')!;
+    // Click span 102 to open per-turn structured viewer
+    const spanBtn = container.querySelector<HTMLButtonElement>('[data-trace-span="102"]')!;
     await act(async () => {
       spanBtn.click();
     });
 
-    expect(container.querySelector('[data-trace-turn-detail="req-2"]')).not.toBeNull();
+    expect(container.querySelector('[data-trace-turn-detail="102"]')).not.toBeNull();
     expect(container.querySelector('[data-trace-context-bar=""]')?.textContent).toContain("8%");
     expect(container.querySelector('[data-trace-cache-bar=""]')?.textContent).toContain("MISS");
 
@@ -203,8 +203,8 @@ describe("LlmTraceInspector", () => {
     });
 
     expect(diffLlmTraceTurns).toHaveBeenCalledWith({
-      base_request_id: "req-1",
-      target_request_id: "req-2",
+      base_request_id: 101,
+      target_request_id: 102,
     });
     expect(container.querySelector('[data-prefix-broken="true"]')).not.toBeNull();
     expect(container.textContent).toContain("Dynamic timestamp injected in system prompt");
@@ -230,5 +230,33 @@ describe("LlmTraceInspector", () => {
       root.render(<LlmTraceInspector taskId="task-missing" />);
     });
     expect(container.querySelector('[data-trace-unavailable=""]')).not.toBeNull();
+  });
+
+  it("keeps inspector enabled and shows local error when a single request record is missing or missing body parts", async () => {
+    vi.mocked(fetchLlmTraceRequestDetail).mockRejectedValueOnce(
+      new V1Error(404, "not_found", "request 102 not found"),
+    );
+    await act(async () => {
+      root.render(<LlmTraceInspector taskId="task-1" initialRequestId="102" />);
+    });
+
+    // Must normalize string "102" to numeric 102
+    expect(fetchLlmTraceRequestDetail).toHaveBeenCalledWith(
+      { request_id: 102, include_raw_json: true },
+      expect.any(AbortSignal),
+    );
+    // Whole inspector must NOT be locked out as feature-disabled
+    expect(container.querySelector('[data-trace-unavailable=""]')).toBeNull();
+    expect(container.querySelector('[data-trace-detail-error=""]')).not.toBeNull();
+
+    // Missing body part error also stays local with recovery button
+    vi.mocked(fetchLlmTraceRequestDetail).mockRejectedValueOnce(
+      new V1Error(503, "unavailable", "MissingRequestPart: chunk 2 missing"),
+    );
+    await act(async () => {
+      root.render(<LlmTraceInspector taskId="task-1" initialRequestId={101} />);
+    });
+    expect(container.querySelector('[data-trace-unavailable=""]')).toBeNull();
+    expect(container.querySelector('[data-trace-detail-error=""]')).not.toBeNull();
   });
 });

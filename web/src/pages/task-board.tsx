@@ -136,6 +136,9 @@ export function TaskBoardPage({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const restoredScrollRef = useRef(false);
+  const userScrolledRef = useRef(false);
 
   const effectiveProjectId = propProjectId ?? initialState.projectId;
 
@@ -151,14 +154,20 @@ export function TaskBoardPage({
     });
   }, [viewMode, search, needsYouOnly, doneExpanded, focusedTaskId, effectiveProjectId]);
 
-  // Restore scroll position on mount
+  // Restore saved scroll position once initial board items have loaded and rendered
   useEffect(() => {
-    if (scrollRef.current && initialState.scrollTop > 0) {
-      scrollRef.current.scrollTop = initialState.scrollTop;
+    if (restoredScrollRef.current || userScrolledRef.current) return;
+    if (loading || items.length === 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    restoredScrollRef.current = true;
+    if (initialState.scrollTop > 0) {
+      el.scrollTop = initialState.scrollTop;
     }
-  }, [initialState.scrollTop]);
+  }, [loading, items.length, initialState.scrollTop]);
 
   const loadBoard = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++loadSeqRef.current;
     setError("");
     try {
       const res = await fetchTaskBoard(
@@ -171,10 +180,10 @@ export function TaskBoardPage({
         },
         signal,
       );
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== loadSeqRef.current) return;
       setItems(res.items);
     } catch (err) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || seq !== loadSeqRef.current) return;
       if (isDashboardApiUnavailableError(err)) {
         // Seamless fallback for v2.20.0 backends without /api/v1/dashboard/task_board
         try {
@@ -183,7 +192,7 @@ export function TaskBoardPage({
             query: search.trim() || undefined,
             limit: 100,
           });
-          if (signal?.aborted) return;
+          if (signal?.aborted || seq !== loadSeqRef.current) return;
           const mapped: TaskBoardItem[] = (legacy.tasks ?? []).map((t) => {
             const createdMs = Date.parse(t.created_at ?? "");
             const elapsed = Number.isFinite(createdMs) ? Math.max(0, Math.round((Date.now() - createdMs) / 1000)) : null;
@@ -200,6 +209,7 @@ export function TaskBoardPage({
               active_workers: [],
               active_worker_count: 0,
               diff_changed_files: 0,
+              open_comment_count: 0,
               elapsed_seconds: elapsed,
               cost_usd: t.cost?.cost_usd ?? null,
               created_at: t.created_at,
@@ -207,13 +217,13 @@ export function TaskBoardPage({
           });
           setItems(needsYouOnly ? mapped.filter((m) => m.board_column === "needs_you") : mapped);
         } catch (fallbackErr) {
-          if (!signal?.aborted) setError(errorText(fallbackErr));
+          if (!signal?.aborted && seq === loadSeqRef.current) setError(errorText(fallbackErr));
         }
       } else {
         setError(errorText(err));
       }
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (!signal?.aborted && seq === loadSeqRef.current) setLoading(false);
     }
   }, [effectiveProjectId, needsYouOnly, search]);
 
@@ -224,7 +234,7 @@ export function TaskBoardPage({
     const stop = startRealtimeTopic(
       ["dashboard.task_board.updated", "task.changed", "work_item.updated", "work_item.needs_you", "live_worker.state"],
       (sig) => loadBoard(sig),
-      { fallbackPollMs: 25_000 },
+      { fallbackPollMs: 25_000, immediate: false },
     );
     return () => {
       ctrl.abort();
@@ -489,10 +499,18 @@ export function TaskBoardPage({
               )
             )}
 
-            {item.diff_changed_files > 0 && (
+            {(item.diff_changed_files > 0 || (item.open_comment_count ?? 0) > 0) && (
               <button
                 type="button"
                 data-card-diff-badge={cardDomId}
+                title={
+                  (item.open_comment_count ?? 0) > 0
+                    ? tx(
+                        `变更文件 ${item.diff_changed_files} · 开放批注 ${item.open_comment_count}`,
+                        `${item.diff_changed_files} changed files · ${item.open_comment_count} open comments`,
+                      )
+                    : tx(`变更文件 ${item.diff_changed_files}`, `${item.diff_changed_files} changed files`)
+                }
                 onClick={(e) => {
                   e.stopPropagation();
                   openCard(item, { pane: "diff" });
@@ -500,7 +518,12 @@ export function TaskBoardPage({
                 className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-primary/50 hover:text-foreground"
               >
                 <FileCode2 className="h-2.5 w-2.5 text-warning" aria-hidden="true" />
-                <span className="tabular-nums">{item.diff_changed_files}</span>
+                {item.diff_changed_files > 0 && <span className="tabular-nums">{item.diff_changed_files}</span>}
+                {(item.open_comment_count ?? 0) > 0 && (
+                  <span data-card-open-comments={cardDomId} className="tabular-nums text-warning">
+                    {tx(`${item.open_comment_count} 批注`, `${item.open_comment_count} comments`)}
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -713,7 +736,11 @@ export function TaskBoardPage({
       <div
         ref={scrollRef}
         onScroll={(e) => {
-          saveTaskBoardState({ scrollTop: (e.currentTarget as HTMLDivElement).scrollTop });
+          const top = (e.currentTarget as HTMLDivElement).scrollTop;
+          if (restoredScrollRef.current || top > 0) {
+            userScrolledRef.current = true;
+          }
+          saveTaskBoardState({ scrollTop: top });
         }}
         className="min-h-0 flex-1 overflow-auto p-4"
       >
