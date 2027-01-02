@@ -30,7 +30,7 @@ BOT_MAIL_CONTRACT = """\
 
 
 def _rethrow_op_error(exc: PublicOpError) -> None:
-    raise OpError(exc.code, exc.message, details=exc.details) from None
+    raise OpError(exc.code, str(exc), details=exc.details, field=exc.field) from None
 
 
 async def _run_bot_list(call: Call) -> dict[str, Any]:

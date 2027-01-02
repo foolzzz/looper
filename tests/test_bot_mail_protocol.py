@@ -11,7 +11,7 @@ import pytest
 from looper.agents import bot_collab_guards as guards
 from looper.agents import bot_mail as bot_mail_service
 from looper.agents import mobile_auth
-from looper.agents.ops import ErrorCode, PublicOpError
+from looper.agents.ops import ErrorCode, OpError, PublicOpError
 from looper.agents.ops import bot_mail as ops_bot_mail
 from looper.agents.tiers.manager import ManagerAgent
 from looper.agents.v1_domains import bot_mail as v1_bot_mail
@@ -219,3 +219,81 @@ def test_bot_mail_tools_export_expected_names() -> None:
         "looper_bot_mail_reply",
         "looper_bot_work_item_read",
     })
+
+
+def test_rethrow_op_error_preserves_code_message_details_and_field() -> None:
+    err = PublicOpError(
+        ErrorCode.CONFLICT,
+        "bot mail thread is closed",
+        details={"thread_id": "bmt_000000000001"},
+        field="message_id",
+    )
+    with pytest.raises(OpError) as exc_info:
+        ops_bot_mail._rethrow_op_error(err)
+    raised = exc_info.value
+    assert type(raised) is OpError
+    assert raised.code is ErrorCode.CONFLICT
+    assert str(raised) == "bot mail thread is closed"
+    assert raised.details == {"thread_id": "bmt_000000000001"}
+    assert raised.field == "message_id"
+    assert raised.__cause__ is None
+
+
+def test_bot_mail_ops_convert_public_op_error_without_attribute_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _make_call(arguments: dict[str, Any]) -> Any:
+        return SimpleNamespace(
+            arguments=arguments,
+            scope=SimpleNamespace(manager_id="bot-a"),
+            platform=SimpleNamespace(bus=None, broadcaster=None),
+        )
+
+    async def _fail_list(*args: Any, **kwargs: Any) -> Any:
+        raise PublicOpError(ErrorCode.FORBIDDEN, "bot mail is disabled", details={"reason": "feature_disabled"})
+
+    async def _fail_send(*args: Any, **kwargs: Any) -> Any:
+        raise PublicOpError(ErrorCode.INVALID, "cannot mail self", details={"reason": "self_mail_forbidden"})
+
+    async def _fail_reply(*args: Any, **kwargs: Any) -> Any:
+        raise PublicOpError(ErrorCode.CONFLICT, "bot mail thread is closed", details={"thread_id": "bmt_closed"})
+
+    async def _fail_work_item(*args: Any, **kwargs: Any) -> Any:
+        raise PublicOpError(ErrorCode.NOT_FOUND, "work item not found")
+
+    monkeypatch.setattr(bot_mail_service, "require_enabled", _fail_list)
+    monkeypatch.setattr(bot_mail_service, "send_mail", _fail_send)
+    monkeypatch.setattr(bot_mail_service, "reply_mail", _fail_reply)
+    monkeypatch.setattr(bot_mail_service, "read_work_item_for_bot", _fail_work_item)
+
+    async def _run() -> None:
+        with pytest.raises(OpError) as list_exc:
+            await ops_bot_mail._run_bot_list(_make_call({}))
+        assert type(list_exc.value) is OpError
+        assert list_exc.value.code is ErrorCode.FORBIDDEN
+        assert str(list_exc.value) == "bot mail is disabled"
+        assert list_exc.value.details == {"reason": "feature_disabled"}
+
+        with pytest.raises(OpError) as send_exc:
+            await ops_bot_mail._run_bot_mail_send(
+                _make_call({"to_bot": "bot-a", "type": "question", "subject": "hi", "body": "hello"})
+            )
+        assert type(send_exc.value) is OpError
+        assert send_exc.value.code is ErrorCode.INVALID
+        assert str(send_exc.value) == "cannot mail self"
+        assert send_exc.value.details == {"reason": "self_mail_forbidden"}
+
+        with pytest.raises(OpError) as reply_exc:
+            await ops_bot_mail._run_bot_mail_reply(
+                _make_call({"message_id": "bmm_000000000001", "body": "answer"})
+            )
+        assert type(reply_exc.value) is OpError
+        assert reply_exc.value.code is ErrorCode.CONFLICT
+        assert str(reply_exc.value) == "bot mail thread is closed"
+        assert reply_exc.value.details == {"thread_id": "bmt_closed"}
+
+        with pytest.raises(OpError) as wi_exc:
+            await ops_bot_mail._run_bot_work_item_read(_make_call({"work_item_id": "wi_000000000001"}))
+        assert type(wi_exc.value) is OpError
+        assert wi_exc.value.code is ErrorCode.NOT_FOUND
+        assert str(wi_exc.value) == "work item not found"
+
+    asyncio.run(_run())
