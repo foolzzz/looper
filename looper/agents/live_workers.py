@@ -4495,9 +4495,7 @@ class LiveWorkerPool:
                         priced_cost = runtime_cost
                     elif usage_reported and price_fn is not None and actual_model:
                         priced_cost = price_fn(actual_model, turn_usage)
-                        if priced_cost is None and runtime_cost is not None:
-                            priced_cost = runtime_cost
-                    elif runtime_cost is not None:
+                    elif runtime_cost is not None and runtime_cost > 0:
                         priced_cost = runtime_cost
                     else:
                         priced_cost = None

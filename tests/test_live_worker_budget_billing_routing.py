@@ -450,6 +450,27 @@ def test_live_worker_preserves_runtime_bill_and_unknown_usage_semantics(
         pool._handles["lw-bill-3"] = h_zero
         await pool._run_turn_loop(h_zero, "p3", 1)
 
+        # Case D: Unpriced catalog model with tokens and 0.0 runtime placeholder stays None (unpriced).
+        unpriced_pricer = _CompletePricer(ModelPrice())
+        h_unpriced = _make_handle(
+            dispatch_id="lw-bill-4",
+            seat_key="s4",
+            role_kind="work",
+            session=_StaticSession(
+                LiveTurnResult(
+                    outcome="succeeded",
+                    summary="unpriced",
+                    input_tokens=500,
+                    output_tokens=100,
+                    cost_usd=0.0,
+                )
+            ),
+            launch=_make_launch(model="custom-unpriced", price_fn=unpriced_pricer, cost_source=CostSource.PROVIDER_PRICE),
+            tmp_path=tmp_path,
+        )
+        pool._handles["lw-bill-4"] = h_unpriced
+        await pool._run_turn_loop(h_unpriced, "p4", 1)
+
         recs = list(records.values())
         assert recs[0]["cost_usd"] == pytest.approx(0.25)
         assert recs[0]["input_tokens"] is None
@@ -464,6 +485,10 @@ def test_live_worker_preserves_runtime_bill_and_unknown_usage_semantics(
         assert recs[2]["cost_usd"] == 0.0
         assert recs[2]["input_tokens"] == 0
         assert recs[2]["output_tokens"] == 0
+
+        assert recs[3]["cost_usd"] is None
+        assert recs[3]["input_tokens"] == 500
+        assert recs[3]["output_tokens"] == 100
 
     asyncio.run(scenario())
 
