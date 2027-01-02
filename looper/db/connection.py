@@ -9,8 +9,9 @@ import math
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import asyncpg
@@ -515,6 +516,184 @@ def _failure_typing_ddl() -> tuple[str, ...]:
 _INDEX_PROBE = "looper_index_probe"
 
 
+@dataclass(frozen=True)
+class IndexSpec:
+    """Expected catalog shape of an index verified during migration admission and repair."""
+
+    name: str
+    table: str
+    columns: str
+    unique: bool = False
+    access_method: str = "btree"
+    predicate: str | None = None
+
+
+def _normalize_sql_fragment(text: str, *, strip_outer_parens: bool = False) -> str:
+    collapsed = " ".join((text or "").lower().split()).replace("::text", "")
+    collapsed = re.sub(r"\(\s+", "(", collapsed)
+    collapsed = re.sub(r"\s+\)", ")", collapsed)
+    collapsed = re.sub(r"\s+,", ",", collapsed)
+    if strip_outer_parens:
+        while collapsed.startswith("(") and collapsed.endswith(")"):
+            depth = 0
+            balanced = True
+            for idx, ch in enumerate(collapsed):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx != len(collapsed) - 1:
+                        balanced = False
+                        break
+            if not balanced or depth != 0:
+                break
+            collapsed = collapsed[1:-1].strip()
+    return collapsed
+
+
+def _extract_index_columns(index_def: str) -> str:
+    if " USING " not in index_def:
+        return ""
+    after_using = index_def.split(" USING ", 1)[1].strip()
+    # Strip access method name (e.g., "btree ", "gin ")
+    parts = after_using.split(None, 1)
+    if len(parts) < 2:
+        return ""
+    rest = parts[1].strip()
+    if " WHERE " in rest:
+        rest = rest.split(" WHERE ", 1)[0].strip()
+    return rest
+
+
+async def index_ready(conn: asyncpg.Connection, spec: IndexSpec) -> bool:
+    """Pure read-only check that an index exists, is valid/ready, and matches table, uniqueness, method, columns, and predicate."""
+    row = await conn.fetchrow(
+        """
+        SELECT
+            i.indisvalid,
+            i.indisready,
+            i.indisunique,
+            tbl.relname AS table_name,
+            am.amname AS access_method,
+            pg_get_indexdef(i.indexrelid) AS index_def,
+            pg_get_expr(i.indpred, i.indrelid) AS predicate
+        FROM pg_index i
+        JOIN pg_class idx ON idx.oid = i.indexrelid
+        JOIN pg_class tbl ON tbl.oid = i.indrelid
+        JOIN pg_am am ON am.oid = idx.relam
+        WHERE i.indexrelid = to_regclass($1)
+        """,
+        spec.name,
+    )
+    if row is None:
+        return False
+    if not row["indisvalid"] or not row["indisready"]:
+        return False
+    if str(row["table_name"]) != spec.table:
+        return False
+    if bool(row["indisunique"]) != bool(spec.unique):
+        return False
+    if str(row["access_method"]).lower() != spec.access_method.lower():
+        return False
+    actual_cols = _normalize_sql_fragment(_extract_index_columns(str(row["index_def"] or "")))
+    expected_cols = _normalize_sql_fragment(spec.columns)
+    if actual_cols != expected_cols:
+        return False
+    actual_pred = row["predicate"]
+    if spec.predicate is None:
+        return actual_pred is None
+    if actual_pred is None:
+        return False
+    return _normalize_sql_fragment(str(actual_pred), strip_outer_parens=True) == _normalize_sql_fragment(
+        spec.predicate, strip_outer_parens=True
+    )
+
+
+async def missing_or_invalid_indexes(
+    conn: asyncpg.Connection,
+    specs: Sequence[IndexSpec],
+) -> list[IndexSpec]:
+    """Return every index spec that is absent, invalid, or mismatched in the current schema."""
+    missing: list[IndexSpec] = []
+    for spec in specs:
+        if not await index_ready(conn, spec):
+            missing.append(spec)
+    return missing
+
+
+async def drop_mismatched_indexes(
+    conn: asyncpg.Connection,
+    specs: Sequence[IndexSpec],
+) -> list[str]:
+    """Drop existing invalid or mismatched indexes so subsequent ``CREATE INDEX IF NOT EXISTS`` rebuilds them."""
+    dropped: list[str] = []
+    for spec in await missing_or_invalid_indexes(conn, specs):
+        exists = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", spec.name)
+        if exists:
+            await conn.execute(f"DROP INDEX IF EXISTS {spec.name}")
+            dropped.append(spec.name)
+    return dropped
+
+
+async def assert_no_unique_duplicates(
+    conn: asyncpg.Connection,
+    *,
+    table: str,
+    index_name: str,
+    columns: Sequence[str],
+    where: str | None = None,
+) -> None:
+    """Detect duplicate rows before building a unique index and raise an actionable error."""
+    if not await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", table):
+        return
+    cols_sql = ", ".join(columns)
+    where_clause = f"WHERE {where}" if where else ""
+    rows = await conn.fetch(
+        f"""
+        SELECT {cols_sql}, COUNT(*) AS dup_count
+        FROM {table}
+        {where_clause}
+        GROUP BY {cols_sql}
+        HAVING COUNT(*) > 1
+        ORDER BY dup_count DESC
+        LIMIT 5
+        """
+    )
+    if rows:
+        samples = [
+            {col: row[col] for col in columns} | {"count": int(row["dup_count"])}
+            for row in rows
+        ]
+        raise RuntimeError(
+            f"cannot create unique index {index_name} on {table}({cols_sql}): "
+            f"found duplicate rows (sample={samples}); deduplicate conflicting rows before retrying migration"
+        )
+
+
+async def constraint_ready(
+    conn: asyncpg.Connection,
+    *,
+    table: str,
+    name: str,
+    expected_substrings: Sequence[str] = (),
+) -> bool:
+    """Pure read-only check that a table constraint exists, is validated, and contains expected predicates."""
+    row = await conn.fetchrow(
+        """
+        SELECT convalidated, pg_get_constraintdef(oid) AS definition
+        FROM pg_constraint
+        WHERE conrelid = to_regclass($1)
+          AND conname = $2
+        """,
+        table,
+        name,
+    )
+    if row is None or not row["convalidated"]:
+        return False
+    norm_def = _normalize_sql_fragment(str(row["definition"] or ""))
+    return all(_normalize_sql_fragment(sub) in norm_def for sub in expected_substrings)
+
+
 async def _index_kept(conn: asyncpg.Connection, name: str, definition: str, *, unique: bool = False) -> bool:
     """Whether the index ``name`` is there, valid and the same as ``definition`` (``ON <table> ...``) would build.
     The comparison is PostgreSQL's own text of each (``pg_get_indexdef`` from ``USING`` on, uniqueness too): the
@@ -554,6 +733,7 @@ async def _finish_online(conn: asyncpg.Connection) -> None:
         logger.warning("deferring online schema steps until a start outside a transaction")
         return
     loop = asyncio.get_running_loop()
+    lock_wait_started = time.monotonic()
     deadline = loop.time() + _ONLINE_LOCK_WAIT_SECONDS
     while not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _ONLINE_LOCK):
         remaining = deadline - loop.time()
@@ -564,6 +744,7 @@ async def _finish_online(conn: asyncpg.Connection) -> None:
         # A blocking advisory-lock SELECT would leave an active transaction
         # whose snapshot a concurrent index build could itself be waiting for.
         await asyncio.sleep(min(0.1, remaining))
+    lock_wait_s = time.monotonic() - lock_wait_started
     try:
         # The previous owner may have finished while we waited.
         done = {row["name"] for row in await conn.fetch("SELECT name FROM schema_migrations")}
@@ -580,11 +761,14 @@ async def _finish_online(conn: asyncpg.Connection) -> None:
                 # or an older definition under the same name, is dropped and built again.
                 if await _index_kept(conn, name, definition, unique=unique):
                     continue
+                idx_started = time.monotonic()
                 await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
                 await conn.execute(f"CREATE {'UNIQUE ' if unique else ''}INDEX CONCURRENTLY IF NOT EXISTS {name} {definition}")
+                logger.info("online schema index built: %s step=%s in %.3fs",
+                            name, step.marker, time.monotonic() - idx_started)
             await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING", step.marker)
-            logger.info("online schema step applied: %s order=%d in %.3fs",
-                        step.marker, _ONLINE_ORDERS[step.migration], time.monotonic() - started)
+            logger.info("online schema step applied: %s order=%d in %.3fs (lock_wait=%.3fs)",
+                        step.marker, _ONLINE_ORDERS[step.migration], time.monotonic() - started, lock_wait_s)
     finally:
         await conn.execute("SELECT pg_advisory_unlock($1)", _ONLINE_LOCK)
 

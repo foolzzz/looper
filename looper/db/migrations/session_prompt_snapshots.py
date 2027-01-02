@@ -50,21 +50,58 @@ DROP TABLE IF EXISTS session_prompt_snapshots;
 """
 
 
-async def pending(conn: asyncpg.Connection) -> bool:
-    recorded = await conn.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)",
-        name,
+async def _required_indexes():
+    from ..connection import IndexSpec
+
+    return (
+        IndexSpec(
+            name="idx_session_prompt_snapshots_key_rev",
+            table="session_prompt_snapshots",
+            columns="(session_key, revision)",
+            unique=True,
+        ),
+        IndexSpec(
+            name="idx_session_prompt_snapshots_task_created",
+            table="session_prompt_snapshots",
+            columns="(task_id, created_at desc)",
+            predicate="task_id is not null",
+        ),
+        IndexSpec(
+            name="idx_session_prompt_snapshots_bot_created",
+            table="session_prompt_snapshots",
+            columns="(bot_id, created_at desc)",
+            predicate="bot_id is not null",
+        ),
     )
-    if recorded:
-        return False
+
+
+async def pending(conn: asyncpg.Connection) -> bool:
+    from .. import connection as db_conn
+
     exists = await conn.fetchval("SELECT to_regclass('session_prompt_snapshots') IS NOT NULL")
-    return not bool(exists)
+    if not exists:
+        return True
+    if await db_conn.missing_or_invalid_indexes(conn, await _required_indexes()):
+        return True
+    return False
 
 
 async def apply(conn: asyncpg.Connection, *, sql: str, state: str) -> bool:
+    from .. import connection as db_conn
+
     del sql, state
     if not await pending(conn):
         return False
+    indexes = await _required_indexes()
+    key_rev_spec = next(spec for spec in indexes if spec.name == "idx_session_prompt_snapshots_key_rev")
+    if not await db_conn.index_ready(conn, key_rev_spec):
+        await db_conn.assert_no_unique_duplicates(
+            conn,
+            table="session_prompt_snapshots",
+            index_name="idx_session_prompt_snapshots_key_rev",
+            columns=("session_key", "revision"),
+        )
+    await db_conn.drop_mismatched_indexes(conn, indexes)
     await conn.execute(fresh_ddl)
     await conn.execute(
         "INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING",

@@ -5,13 +5,29 @@ from __future__ import annotations
 import base64
 import json
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
 import asyncpg
 
 from .connection import get_pool
+
+
+@asynccontextmanager
+async def _tx_conn(
+    *,
+    conn: asyncpg.Connection | None = None,
+    pool: asyncpg.Pool | None = None,
+) -> AsyncIterator[asyncpg.Connection]:
+    """Reuse a caller-managed transaction connection, or acquire a connection and transaction."""
+    if conn is not None:
+        yield conn
+        return
+    db = pool or get_pool()
+    async with db.acquire() as acquired, acquired.transaction():
+        yield acquired
 
 
 class BotMailNotFound(LookupError):
@@ -175,93 +191,92 @@ async def create_thread_with_message(
     idempotency_key: str | None = None,
     wakes_target: bool = True,
     wake_suppressed_reason: str | None = None,
+    conn: asyncpg.Connection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, bool]:
     """Create a thread, its opening message, and (when ``wakes_target``) a durable outbox row in one transaction.
 
     Returns ``(thread, message, outbox_row_or_none, deduplicated)``.
     """
-    db = pool or get_pool()
-    async with db.acquire() as conn:
-        async with conn.transaction():
-            if idempotency_key:
-                existing = await find_by_idempotency_key(from_bot_id, idempotency_key, conn=conn)
-                if existing is not None:
-                    return existing[0], existing[1], None, True
+    async with _tx_conn(conn=conn, pool=pool) as active_conn:
+        if idempotency_key:
+            existing = await find_by_idempotency_key(from_bot_id, idempotency_key, conn=active_conn)
+            if existing is not None:
+                return existing[0], existing[1], None, True
 
-            thread_id = new_thread_id()
-            message_id = new_message_id()
-            try:
-                async with conn.transaction():
-                    thread_row = await conn.fetchrow(
-                        """
-                        INSERT INTO bot_mail_threads (
-                            thread_id, subject, kind, status,
-                            initiator_bot_id, current_owner_bot_id,
-                            work_item_id, target_host_id,
-                            hop_count, max_hops, effective_capabilities_json
-                        )
-                        VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, 1, $8, $9::jsonb)
-                        RETURNING *
-                        """,
-                        thread_id,
-                        subject,
-                        kind,
-                        from_bot_id,
-                        current_owner_bot_id,
-                        work_item_id,
-                        target_host_id,
-                        int(max_hops),
-                        _json_dumps(list(effective_capabilities)),
-                    )
-                    msg_row = await conn.fetchrow(
-                        """
-                        INSERT INTO bot_mail_messages (
-                            message_id, thread_id, parent_message_id,
-                            from_bot_id, to_bot_id, message_kind, caller_tier,
-                            body, hop_no, target_host_id, idempotency_key,
-                            wakes_target, wake_suppressed_reason
-                        )
-                        VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
-                        RETURNING *
-                        """,
-                        message_id,
-                        thread_id,
-                        from_bot_id,
-                        to_bot_id,
-                        kind,
-                        caller_tier,
-                        body,
-                        target_host_id,
-                        idempotency_key,
-                        bool(wakes_target),
-                        wake_suppressed_reason,
-                    )
-            except asyncpg.UniqueViolationError:
-                if idempotency_key:
-                    existing = await find_by_idempotency_key(from_bot_id, idempotency_key, conn=conn)
-                    if existing is not None:
-                        return existing[0], existing[1], None, True
-                raise
-
-            outbox: dict[str, Any] | None = None
-            if wakes_target:
-                outbox_row = await conn.fetchrow(
+        thread_id = new_thread_id()
+        message_id = new_message_id()
+        try:
+            async with active_conn.transaction():
+                thread_row = await active_conn.fetchrow(
                     """
-                    INSERT INTO bot_mail_wake_outbox (
-                        message_id, thread_id, target_bot_id, target_host_id, status
+                    INSERT INTO bot_mail_threads (
+                        thread_id, subject, kind, status,
+                        initiator_bot_id, current_owner_bot_id,
+                        work_item_id, target_host_id,
+                        hop_count, max_hops, effective_capabilities_json
                     )
-                    VALUES ($1, $2, $3, $4, 'pending')
+                    VALUES ($1, $2, $3, 'open', $4, $5, $6, $7, 1, $8, $9::jsonb)
+                    RETURNING *
+                    """,
+                    thread_id,
+                    subject,
+                    kind,
+                    from_bot_id,
+                    current_owner_bot_id,
+                    work_item_id,
+                    target_host_id,
+                    int(max_hops),
+                    _json_dumps(list(effective_capabilities)),
+                )
+                msg_row = await active_conn.fetchrow(
+                    """
+                    INSERT INTO bot_mail_messages (
+                        message_id, thread_id, parent_message_id,
+                        from_bot_id, to_bot_id, message_kind, caller_tier,
+                        body, hop_no, target_host_id, idempotency_key,
+                        wakes_target, wake_suppressed_reason
+                    )
+                    VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, 1, $8, $9, $10, $11)
                     RETURNING *
                     """,
                     message_id,
                     thread_id,
+                    from_bot_id,
                     to_bot_id,
+                    kind,
+                    caller_tier,
+                    body,
                     target_host_id,
+                    idempotency_key,
+                    bool(wakes_target),
+                    wake_suppressed_reason,
                 )
-                outbox = _outbox_row(outbox_row)
+        except asyncpg.UniqueViolationError:
+            if idempotency_key:
+                existing = await find_by_idempotency_key(from_bot_id, idempotency_key, conn=active_conn)
+                if existing is not None:
+                    return existing[0], existing[1], None, True
+            raise
 
-            return _thread_row(thread_row), _message_row(msg_row), outbox, False
+        outbox: dict[str, Any] | None = None
+        if wakes_target:
+            outbox_row = await active_conn.fetchrow(
+                """
+                INSERT INTO bot_mail_wake_outbox (
+                    message_id, thread_id, target_bot_id, target_host_id, status
+                )
+                VALUES ($1, $2, $3, $4, 'pending')
+                RETURNING *
+                """,
+                message_id,
+                thread_id,
+                to_bot_id,
+                target_host_id,
+            )
+            outbox = _outbox_row(outbox_row)
+
+        return _thread_row(thread_row), _message_row(msg_row), outbox, False
 
 
 async def append_reply_message(
