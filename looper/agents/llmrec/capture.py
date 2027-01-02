@@ -363,7 +363,18 @@ def decode(data, encoding, *, max_bytes: int | None = None):
                         decoded.extend(chunk)
                 finally:
                     reader.close()
-                return bytes(decoded)
+                if len(decoded) >= limit:
+                    return bytes(decoded)
+                # Total output is strictly under the cap; verify exact frame EOF and no trailing garbage.
+                verified = bytearray()
+                remaining_data = data
+                while remaining_data:
+                    decoder = _zstandard.ZstdDecompressor().decompressobj()
+                    verified.extend(decoder.decompress(remaining_data))
+                    if not decoder.eof:
+                        return None
+                    remaining_data = decoder.unused_data
+                return bytes(verified)
             except Exception:
                 return None
         except Exception:
