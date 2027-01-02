@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -497,17 +498,59 @@ async def names_and_projects_of(
                                           requirement=row["requirement"], task_id=row["id"])} for row in rows}
 
 
-# Called with a task's id when it leaves the active statuses or is reset for a restart (the server registers the
-# explorer cascade here); a failing listener never blocks the status change.
-task_ended_listeners: list[Callable[[str], Awaitable[None]]] = []
+# Called with a task's id (and optional ``run_no`` when the listener accepts it) when it leaves the active statuses
+# or is reset for a restart (the server registers the explorer cascade and live-worker cleanup here); a failing
+# listener never blocks the status change.
+task_ended_listeners: list[Callable[..., Awaitable[None]]] = []
 
 
-async def _task_ended(task_id: str) -> None:
+def _listener_accepts_run_no(listener: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(listener).parameters
+    except (TypeError, ValueError):
+        return False
+    return "run_no" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _task_ended(task_id: str, *, run_no: int | None = None) -> None:
     for listener in list(task_ended_listeners):
         try:
-            await listener(task_id)
+            if run_no is not None and _listener_accepts_run_no(listener):
+                await listener(task_id, run_no=run_no)
+            else:
+                await listener(task_id)
         except Exception:
             logger.warning("task %s: a task-end listener failed", task_id, exc_info=True)
+
+
+async def claim_task_stop(
+    task_id: str,
+    *,
+    expected_run_no: int | None = None,
+    allowed_statuses: Sequence[str] = ACTIVE_STATUSES,
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim a running task for stopping on ``expected_run_no`` by moving it to ``stopping``.
+
+    Returns the claimed row, or ``None`` when the task is missing, not in ``allowed_statuses``, already
+    ``stopping``, or its ``run_no`` no longer matches ``expected_run_no``.
+    """
+    pool = pool or get_pool()
+    row = await pool.fetchrow(
+        """
+        UPDATE tasks
+        SET status = 'stopping', updated_at = now()
+        WHERE id = $1
+          AND status = ANY($2::text[])
+          AND status <> 'stopping'
+          AND ($3::integer IS NULL OR run_no = $3)
+        RETURNING *
+        """,
+        task_id,
+        list(allowed_statuses),
+        expected_run_no,
+    )
+    return _task(row) if row is not None else None
 
 
 async def update_task_status(
@@ -577,7 +620,7 @@ async def update_task_status(
         except Exception:
             logger.debug("could not retire outbox rows on status=%s for task %s", status, task_id, exc_info=True)
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
-        await _task_ended(task_id)
+        await _task_ended(task_id, run_no=expected_run_no)
     return True
 
 
@@ -857,6 +900,8 @@ async def update_advice_check_profile(
 _RESET_FOR_RESTART = """
         UPDATE tasks
         SET status = $2, phase = $3, run_no = run_no + 1,
+            coordinator_mode = COALESCE($4, coordinator_mode),
+            coordinator_session_key = COALESCE($5, coordinator_session_key),
             error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
             result_summary = NULL, process_record = NULL, delivery = NULL, updated_at = now()
         WHERE id = $1
@@ -870,6 +915,8 @@ async def reset_task_for_restart(
     expected_status: str | None = None,
     status: str = "pending",
     phase: str = "pending",
+    coordinator_mode: str | None = None,
+    coordinator_session_key: str | None = None,
     notify: bool = True,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> bool:
@@ -880,9 +927,12 @@ async def reset_task_for_restart(
     plan (``keep_steps``), they stay. ``expected_status`` claims the row only while
     it still has that status, in the caller's transaction when one is already open.
     ``status`` and ``phase`` default to ``"pending"`` for Planner restarts; employee
-    restarts pass ``status="executing", phase="pending"``.
-    ``notify`` runs the task-end listeners; a caller that still holds the row passes
-    False and runs them after committing.
+    restarts pass ``status="executing", phase="pending"``. When ``coordinator_mode``
+    (and optionally ``coordinator_session_key``) is supplied, the coordinator
+    migration is applied atomically inside the same transaction as the restart
+    claim, and any live legacy plan row is retired so it serves as handoff context
+    only. ``notify`` runs the task-end listeners; a caller that still holds the
+    row passes False and runs them after committing.
     """
     pool = pool or get_pool()
     old_run_no: int | None = None
@@ -896,12 +946,20 @@ async def reset_task_for_restart(
                 old_run_no = row.get("run_no")
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
+                elif coordinator_mode == "employee":
+                    await conn.execute(
+                        "UPDATE task_plans SET status = 'stopping', updated_at = now() "
+                        "WHERE task_id = $1 AND status IN ('planning', 'executing', 'verifying')",
+                        task_id,
+                    )
                 if expected_status is None:
-                    result = await conn.execute(_RESET_FOR_RESTART, task_id, status, phase)
+                    result = await conn.execute(
+                        _RESET_FOR_RESTART, task_id, status, phase, coordinator_mode, coordinator_session_key,
+                    )
                 else:
                     result = await conn.execute(
-                        _RESET_FOR_RESTART + " AND status = $4",
-                        task_id, status, phase, expected_status,
+                        _RESET_FOR_RESTART + " AND status = $6",
+                        task_id, status, phase, coordinator_mode, coordinator_session_key, expected_status,
                     )
                 updated = result == "UPDATE 1"
                 if updated and old_run_no is not None:
@@ -913,8 +971,66 @@ async def reset_task_for_restart(
 
             clear_task_stop_revocation(task_id, previous_run_no=old_run_no)
         if updated and notify and own:
-            await _task_ended(task_id)
+            await _task_ended(task_id, run_no=old_run_no)
         return updated
+
+
+async def claim_employee_task_start(
+    task_id: str,
+    *,
+    coordinator_session_key: str,
+    pool: asyncpg.Pool | None = None,
+) -> dict[str, Any] | None:
+    """Atomically claim a ``ready`` or ``draft`` task for ``employee`` mode execution.
+
+    Returns the updated task row for the single winning caller, or ``None`` if the task was missing,
+    already claimed by a concurrent start, or revoked by an intent rule.
+    """
+    pool = pool or get_pool()
+    async with _connection(pool) as conn, conn.transaction():
+        current = await conn.fetchrow("SELECT id, status, config FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+        if current is None or current["status"] not in (READY, DRAFT):
+            return None
+        raw_cfg = current["config"]
+        config = json.loads(raw_cfg) if isinstance(raw_cfg, str) else (raw_cfg or {})
+        execution_id = None
+        if config.get("intent_rule_bound"):
+            execution = await conn.fetchrow(
+                "SELECT id, revoke_state FROM intent_rule_executions WHERE task_id = $1 FOR UPDATE", task_id,
+            )
+            if execution is None or execution["revoke_state"] != "none":
+                return None
+            start = await conn.fetchrow(
+                "SELECT state FROM intent_rule_task_starts WHERE task_id = $1 FOR UPDATE", task_id,
+            )
+            if start is not None and start["state"] == "cancelled":
+                return None
+            execution_id = execution["id"]
+        row = await conn.fetchrow(
+            """
+            UPDATE tasks
+            SET status = 'executing',
+                coordinator_mode = 'employee',
+                coordinator_session_key = $2,
+                updated_at = now()
+            WHERE id = $1 AND status = ANY($3::text[])
+            RETURNING *
+            """,
+            task_id,
+            coordinator_session_key,
+            [READY, DRAFT],
+        )
+        if row is not None and execution_id is not None:
+            await conn.execute(
+                "UPDATE intent_rule_executions SET start_state = 'started', updated_at = now() WHERE id = $1",
+                execution_id,
+            )
+            await conn.execute(
+                "UPDATE intent_rule_task_starts SET state = 'acknowledged', lease_token = NULL, "
+                "lease_until = NULL, updated_at = now() WHERE task_id = $1",
+                task_id,
+            )
+        return _task(row) if row is not None else None
 
 
 async def start_ready_task(task_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:

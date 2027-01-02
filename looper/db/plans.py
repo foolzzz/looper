@@ -192,12 +192,15 @@ async def load(task_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, A
 async def resumable_task_ids(
     active_statuses: Sequence[str], *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> list[str]:
-    """The tasks still marked as running (``active_statuses``) whose plan is live, oldest first."""
+    """The Planner-coordinated tasks still marked as running (``active_statuses``) whose plan for the current run
+    is live, oldest first. Excludes ``employee``-mode tasks so they are recovered exclusively by the employee path."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         """
         SELECT t.id FROM tasks t JOIN task_plans p ON p.task_id = t.id
         WHERE t.status = ANY($1::text[]) AND t.completed_at IS NULL
+          AND COALESCE(t.coordinator_mode, 'planner') != 'employee'
+          AND (p.run_no IS NULL OR p.run_no = t.run_no)
           AND (
             p.status = ANY($2::text[])
             OR (

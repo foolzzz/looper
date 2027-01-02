@@ -35,6 +35,26 @@ class RequirementChanged(Exception):
         self.current_version = current_version
 
 
+class TaskNotEditable(Exception):
+    """The task reached a non-editable status before the edit lock was acquired."""
+
+    def __init__(self, status: str) -> None:
+        super().__init__(f"the task is {status}: only a task that has not ended can change")
+        self.status = status
+
+
+@dataclass(frozen=True)
+class RequirementEditOutcome:
+    """Authoritative result of ``edit_requirement`` computed under the task row lock."""
+
+    version: int
+    delivered: bool
+    status: str | None = None
+    coordinator_mode: str | None = None
+    coordinator_session_key: str | None = None
+    run_no: int | None = None
+
+
 @dataclass(frozen=True)
 class Supplement:
     id: int
@@ -83,16 +103,29 @@ async def add_supplement(
 
 async def edit_requirement(
     task_id: str, text: str, *, via: str, delivered: bool, expected_version: int | None = None,
+    editable_statuses: tuple[str, ...] | frozenset[str] | None = None,
+    unstarted_statuses: tuple[str, ...] | frozenset[str] = ("init", "draft"),
+    return_outcome: bool = False,
     pool: asyncpg.Pool | None = None,
-) -> int | None:
-    """Make ``text`` the task's requirement and keep the old one; the new version's number, or None when there is
-    no such task. The first edit also writes version 1, the text the task had. ``delivered``: the task has no
-    Planner yet, so nothing has to give it the edit."""
+) -> int | RequirementEditOutcome | None:
+    """Make ``text`` the task's requirement and keep the old one; the new version's number (or a
+    ``RequirementEditOutcome`` when ``return_outcome=True``), or None when there is no such task.
+    The first edit also writes version 1, the text the task had. ``delivered`` is honored only when
+    the task is still in ``unstarted_statuses`` under the row lock; once started, the edit stays
+    undelivered until the active coordinator consumes it."""
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        current = await conn.fetchrow("SELECT requirement, created_at FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+        current = await conn.fetchrow(
+            "SELECT requirement, created_at, status, coordinator_mode, coordinator_session_key, run_no "
+            "FROM tasks WHERE id = $1 FOR UPDATE",
+            task_id,
+        )
         if current is None:
             return None
+        current_status = current["status"] if "status" in current else None
+        if editable_statuses is not None and current_status is not None and current_status not in editable_statuses:
+            raise TaskNotEditable(str(current_status))
+        effective_delivered = bool(delivered) if (current_status is None or current_status in unstarted_statuses) else False
         latest = await conn.fetchval(
             "SELECT max(version) FROM task_requirement_versions WHERE task_id = $1", task_id)
         # The task lock serializes the check with every requirement write, including the first edit.
@@ -109,8 +142,17 @@ async def edit_requirement(
         version = latest + 1
         await conn.execute(
             "INSERT INTO task_requirement_versions (task_id, version, text, via, delivered_at) "
-            "VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END)", task_id, version, text, via, delivered)
+            "VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN now() END)", task_id, version, text, via, effective_delivered)
         await conn.execute("UPDATE tasks SET requirement = $2, updated_at = now() WHERE id = $1", task_id, text)
+    if return_outcome:
+        return RequirementEditOutcome(
+            version=version,
+            delivered=effective_delivered,
+            status=str(current_status) if current_status is not None else None,
+            coordinator_mode=(str(current["coordinator_mode"]) if "coordinator_mode" in current and current["coordinator_mode"] is not None else None),
+            coordinator_session_key=(str(current["coordinator_session_key"]) if "coordinator_session_key" in current and current["coordinator_session_key"] is not None else None),
+            run_no=(int(current["run_no"]) if "run_no" in current and current["run_no"] is not None else None),
+        )
     return version
 
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -62,6 +63,44 @@ logger = logging.getLogger(__name__)
 HTTP_400 = "400 Bad Request"
 HTTP_404 = "404 Not Found"
 HTTP_409 = "409 Conflict"
+HTTP_503 = "503 Service Unavailable"
+
+# Per-task barrier for in-flight employee stop/cancel operations so restarts wait for them to settle.
+_employee_stop_inflight: dict[str, asyncio.Event] = {}
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _notify_live_workers_task_started(live_workers: Any, task_id: str, *, run_no: int | None = None) -> None:
+    if live_workers is None:
+        return
+    on_started = getattr(live_workers, "on_task_started", None)
+    if not callable(on_started):
+        return
+    if run_no is not None and _accepts_kwarg(on_started, "run_no"):
+        res = on_started(task_id, run_no=run_no)
+    else:
+        res = on_started(task_id)
+    if inspect.isawaitable(res):
+        await res
+
+
+async def _stop_live_workers_for_run(
+    live_workers: Any, task_id: str, *, action: str, run_no: int | None = None,
+) -> None:
+    stop_fn = getattr(live_workers, "stop_workers", None)
+    if not callable(stop_fn):
+        return
+    if run_no is not None and _accepts_kwarg(stop_fn, "run_no"):
+        await stop_fn(task_id=task_id, action=action, run_no=run_no)
+    else:
+        await stop_fn(task_id=task_id, action=action)
 
 NAME_MAX_CHARS = 80
 BACKGROUND_MAX_CHARS = 10000
@@ -1837,34 +1876,34 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
         use_employee = await live_workers_mod.default_coordinator_mode(pool=pool) == "employee"
 
     if use_employee:
-        from ..db import live_workers as db_live_workers
         from .session_routing import task_key
 
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
-        if task.get("coordinator_mode") != "employee" or task.get("coordinator_session_key") != coord_key:
-            await db_live_workers.set_task_coordinator(
-                task_id,
-                coordinator_mode="employee",
-                coordinator_session_key=coord_key,
-                pool=pool,
+        claimed = await db_tasks.claim_employee_task_start(
+            task_id,
+            coordinator_session_key=coord_key,
+            pool=pool,
+        )
+        if claimed is None:
+            current = await db_tasks.get_task(task_id, **({"pool": pool} if pool is not None else {}))
+            if current is None:
+                raise RequestError(HTTP_404, "task not found")
+            if (current.get("config") or {}).get("intent_rule_bound") and current["status"] in (db_tasks.READY, db_tasks.DRAFT):
+                raise RequestError(HTTP_409, "the rule task has been revoked")
+            raise RequestError(
+                HTTP_409,
+                f"the task is {current['status']}, not ready: only a task that was created and "
+                "never started can be started",
             )
-        if (task.get("config") or {}).get("intent_rule_bound"):
-            from ..db import intent_rule_execution
-            from ..db.connection import _connection
-            async with _connection(pool or db_connection.get_pool()) as conn, conn.transaction():
-                await conn.fetchrow("SELECT id FROM tasks WHERE id=$1 FOR UPDATE", task_id)
-                execution = await intent_rule_execution.get_execution(conn, task_id=task_id, lock=True)
-                if execution is None or execution["revoke_state"] != "none":
-                    raise RequestError(HTTP_409, "the rule task has been revoked")
         if lw is not None:
             if hasattr(lw, "cancel_pending_wakes"):
                 lw.cancel_pending_wakes(task_id)
             if hasattr(lw, "stop_coordinator"):
-                await lw.stop_coordinator(str(task.get("manager_id") or "manager"), coord_key, via="task_start")
-            await lw.stop_workers(task_id=task_id, action="release")
-        await db_tasks.update_task_status(task_id, "executing", notify=False)
+                await lw.stop_coordinator(str(claimed.get("manager_id") or "manager"), coord_key, via="task_start")
+            await _stop_live_workers_for_run(lw, task_id, action="release", run_no=claimed.get("run_no"))
+            await _notify_live_workers_task_started(lw, task_id, run_no=claimed.get("run_no"))
         await _record_employee_task_activity(task_id, "Task started (employee mode)", live_workers=lw)
-        await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="task_start")
+        await _wake_employee_coordinator(bus, claimed, coord_key=coord_key, reason="task_start")
     elif (task.get("config") or {}).get("intent_rule_bound"):
         from ..db import intent_rule_execution
         from ..db.connection import _connection
@@ -1904,6 +1943,8 @@ async def check_task_control(task_id: str, action: str, *, pool: Any = None,
     elif action == "cancel":
         if db_tasks.task_group(status) not in (db_tasks.TaskGroup.IN_PROGRESS, db_tasks.TaskGroup.NEEDS_YOU):
             raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be cancelled")
+        if expected_run_no is not None and task.get("run_no") != expected_run_no:
+            raise TaskRunChanged(task_id, expected_run_no, task.get("run_no"))
     elif action in ("restart", "start_over"):
         if status not in db_tasks.RESTARTABLE_STATUSES:
             raise RequestError(HTTP_409, f"task {task_id} is {status}: restart and start_over run a stopped, "
@@ -1951,56 +1992,111 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
 
         sched = scheduler if scheduler is not None else (getattr(lw, "scheduler", None) if lw is not None else None)
         if action in ("stop", "cancel"):
-            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
-            manager_id = str(task.get("manager_id") or "manager")
-            if lw is not None:
-                if hasattr(lw, "cancel_pending_wakes"):
-                    lw.cancel_pending_wakes(task_id)
-                if hasattr(lw, "stop_coordinator"):
-                    await lw.stop_coordinator(manager_id, coord_key, via=f"task_{action}")
-                await lw.stop_workers(task_id=task_id, action="release")
-            else:
-                active = await db_live_workers.list_dispatches(
-                    task_id=task_id,
-                    states=("starting", "working", "idle", "stopping"),
-                )
-                for row in active:
-                    await db_live_workers.update_dispatch(
-                        str(row["id"]),
-                        {"state": "released", "idle_expires_at": None, "ended_at": datetime.now(timezone.utc)},
-                    )
-            new_status = "stopped" if action == "stop" else "cancelled"
-            stop_cause = (
-                "user_stop"
+            target_run_no = expected_run_no if expected_run_no is not None else task.get("run_no")
+            allowed_statuses = (
+                db_tasks.ACTIVE_STATUSES
                 if action == "stop"
-                else ("manager_cancel" if by is CancelBy.MANAGER else "user_cancel")
+                else tuple(
+                    s for s in db_tasks.STATUS_GROUPS
+                    if db_tasks.task_group(s) in (db_tasks.TaskGroup.IN_PROGRESS, db_tasks.TaskGroup.NEEDS_YOU)
+                )
             )
-            await db_tasks.update_task_status(task_id, new_status, notify=False)
-            await _record_employee_task_activity(
+            claimed_stop = await db_tasks.claim_task_stop(
                 task_id,
-                f"Task {new_status} by operator",
-                live_workers=lw,
+                expected_run_no=target_run_no,
+                allowed_statuses=allowed_statuses,
             )
-            try:
-                await db_task_outcomes.record_outcomes([task_id], new_status, stop_cause)
-            except Exception:
-                logger.debug("could not record task_outcomes for employee %s on %s", action, task_id, exc_info=True)
-            await db_tasks._task_ended(task_id)
-            if sched is not None and hasattr(sched, "task_ended"):
-                try:
-                    await sched.task_ended(task_id, new_status)
-                except Exception:
-                    logger.warning("task %s: scheduler.task_ended failed on %s", task_id, action, exc_info=True)
-            return
+            if claimed_stop is None:
+                current = await db_tasks.get_task(task_id)
+                if (
+                    current is not None
+                    and current["status"] in db_tasks.ACTIVE_STATUSES
+                    and target_run_no is not None
+                    and current.get("run_no") != target_run_no
+                ):
+                    raise TaskRunChanged(task_id, target_run_no, current.get("run_no"))
+                cur_status = current["status"] if current is not None else "missing"
+                verb = "stopped" if action == "stop" else "cancelled"
+                raise RequestError(HTTP_409, f"task {task_id} is {cur_status}: only a running task can be {verb}")
 
-        # restart / start_over in employee mode: atomically claim & clear terminal fields before releasing
-        # old handles and waking the Digital Employee so restarted tasks stay visible across server restarts.
+            stop_event = asyncio.Event()
+            _employee_stop_inflight[task_id] = stop_event
+            try:
+                coord_key = str(claimed_stop.get("coordinator_session_key") or task_key(task_id).text)
+                manager_id = str(claimed_stop.get("manager_id") or "manager")
+                if lw is not None:
+                    if hasattr(lw, "cancel_pending_wakes"):
+                        lw.cancel_pending_wakes(task_id)
+                    if hasattr(lw, "stop_coordinator"):
+                        await lw.stop_coordinator(manager_id, coord_key, via=f"task_{action}")
+                    await _stop_live_workers_for_run(lw, task_id, action="release", run_no=target_run_no)
+                else:
+                    active = await db_live_workers.list_dispatches(
+                        task_id=task_id,
+                        states=("starting", "working", "idle", "stopping"),
+                    )
+                    for row in active:
+                        await db_live_workers.update_dispatch(
+                            str(row["id"]),
+                            {"state": "released", "idle_expires_at": None, "ended_at": datetime.now(timezone.utc)},
+                        )
+                new_status = "stopped" if action == "stop" else "cancelled"
+                stop_cause = (
+                    "user_stop"
+                    if action == "stop"
+                    else ("manager_cancel" if by is CancelBy.MANAGER else "user_cancel")
+                )
+                updated = await db_tasks.update_task_status(
+                    task_id, new_status, notify=False, expected_run_no=target_run_no,
+                )
+                if not updated:
+                    current = await db_tasks.get_task(task_id)
+                    if (
+                        current is not None
+                        and target_run_no is not None
+                        and current.get("run_no") != target_run_no
+                    ):
+                        raise TaskRunChanged(task_id, target_run_no, current.get("run_no"))
+                    cur_status = current["status"] if current is not None else "missing"
+                    verb = "stopped" if action == "stop" else "cancelled"
+                    raise RequestError(HTTP_409, f"task {task_id} is {cur_status}: only a running task can be {verb}")
+                await _record_employee_task_activity(
+                    task_id,
+                    f"Task {new_status} by operator",
+                    live_workers=lw,
+                )
+                try:
+                    await db_task_outcomes.record_outcomes([task_id], new_status, stop_cause)
+                except Exception:
+                    logger.debug("could not record task_outcomes for employee %s on %s", action, task_id, exc_info=True)
+                await db_tasks._task_ended(task_id, run_no=target_run_no)
+                if sched is not None and hasattr(sched, "task_ended"):
+                    try:
+                        await sched.task_ended(task_id, new_status)
+                    except Exception:
+                        logger.warning("task %s: scheduler.task_ended failed on %s", task_id, action, exc_info=True)
+                return
+            finally:
+                if _employee_stop_inflight.get(task_id) is stop_event:
+                    _employee_stop_inflight.pop(task_id, None)
+                stop_event.set()
+
+        # Wait for any in-flight employee stop/cancel on this task to settle before claiming a restart.
+        inflight = _employee_stop_inflight.get(task_id)
+        if inflight is not None:
+            await inflight.wait()
+            task = await check_task_control(task_id, action, expected_run_no=expected_run_no)
+
+        # restart / start_over in employee mode: atomically claim, clear terminal fields, and migrate
+        # coordinator_mode in one transaction so a crash cannot leave a dual-coordinator recovery state.
         claimed = await db_tasks.reset_task_for_restart(
             task_id,
             keep_steps=(action != "start_over"),
             expected_status=str(task["status"]),
             status="executing",
             phase="pending",
+            coordinator_mode="employee" if pending_employee_coord_key is not None else None,
+            coordinator_session_key=pending_employee_coord_key,
             notify=False,
         )
         if not claimed:
@@ -2012,11 +2108,6 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 "failed or cancelled task again (a ready one starts with action start)",
             )
         if pending_employee_coord_key is not None:
-            await db_live_workers.set_task_coordinator(
-                task_id,
-                coordinator_mode="employee",
-                coordinator_session_key=pending_employee_coord_key,
-            )
             task = {
                 **task,
                 "coordinator_mode": "employee",
@@ -2033,15 +2124,22 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 await service.operator_reset(task_id, operator=True, actor=operator_actor)
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
         manager_id = str(task.get("manager_id") or "manager")
+        new_run_no = int(task.get("run_no") or 1) + 1
         if lw is not None:
             if hasattr(lw, "cancel_pending_wakes"):
                 lw.cancel_pending_wakes(task_id)
             if hasattr(lw, "stop_coordinator"):
                 await lw.stop_coordinator(manager_id, coord_key, via=f"task_{action}")
             try:
-                await lw.stop_workers(task_id=task_id, action="kill" if action == "start_over" else "release")
+                await _stop_live_workers_for_run(
+                    lw,
+                    task_id,
+                    action="kill" if action == "start_over" else "release",
+                    run_no=int(task.get("run_no") or 1),
+                )
             except Exception:
                 logger.warning("task %s: stop_workers failed during %s; proceeding with coordinator wake", task_id, action, exc_info=True)
+            await _notify_live_workers_task_started(lw, task_id, run_no=new_run_no)
         await _record_employee_task_activity(
             task_id,
             "Task started over (employee mode)" if action == "start_over" else "Task restarted (employee mode)",
@@ -2056,7 +2154,7 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
             **task,
             "status": "executing",
             "phase": "pending",
-            "run_no": int(task.get("run_no") or 1) + 1,
+            "run_no": new_run_no,
         }
         await _wake_employee_coordinator(bus, restarted_task, coord_key=coord_key, reason=action, note=note)
         return
@@ -2079,6 +2177,12 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
             if reply.payload.get("stopped") is not True:
                 if reply.payload.get("reason") == "run_changed":
                     raise TaskRunChanged(task_id, target_run_no, reply.payload.get("current_run_no"))
+                if reply.payload.get("reason") == "persist_failed":
+                    detail = reply.payload.get("error") or "database update failed"
+                    raise RequestError(
+                        HTTP_503,
+                        f"task {task_id} was stopped in memory but failed to persist stopped status: {detail}",
+                    )
                 status = reply.payload.get("status") or "not active"
                 raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
             return
@@ -2174,25 +2278,55 @@ async def edit_requirement(
         raise RequestError(HTTP_400, "the requirement is unchanged")
     not_started = task["status"] in (db_tasks.READY, db_tasks.DRAFT)
     try:
-        version = await task_changes.edit_requirement(task_id, requirement, via=via, delivered=not_started,
-                                                      expected_version=expected_version)
+        outcome = await task_changes.edit_requirement(
+            task_id,
+            requirement,
+            via=via,
+            delivered=not_started,
+            expected_version=expected_version,
+            editable_statuses=EDITABLE_STATUSES,
+            unstarted_statuses=(db_tasks.READY, db_tasks.DRAFT),
+            return_outcome=True,
+        )
+    except task_changes.TaskNotEditable as exc:
+        raise RequestError(
+            HTTP_409,
+            f"the task is {exc.status}: only a task that has not ended can change; "
+            "start it again to run the requirement it has",
+        ) from None
     except ValueError as exc:
         raise RequestError(HTTP_400, str(exc)) from None
-    if version is None:
+    if outcome is None:
         raise RequestError(HTTP_404, "task not found")
-    if task_router.has_planner(task_id):
-        await bus.publish(MessageEnvelope.create(
-            source=source, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
-            payload={"task_id": task_id}))
-    elif task.get("coordinator_mode") == "employee" and task["status"] in db_tasks.ACTIVE_STATUSES:
-        lw = current_live_workers()
-        note = f"Task requirement updated (v{version}): {requirement.strip()[:400]}"
-        if lw is not None and hasattr(lw, "wake_coordinator"):
-            await lw.wake_coordinator(task_id, reason="requirement_edited", summary=note)
-        else:
-            from .session_routing import task_key
-            coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
-            await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="requirement_edited", note=note)
+    version = outcome.version if isinstance(outcome, task_changes.RequirementEditOutcome) else int(outcome)
+    delivered = outcome.delivered if isinstance(outcome, task_changes.RequirementEditOutcome) else not_started
+    effective_status = (
+        outcome.status if isinstance(outcome, task_changes.RequirementEditOutcome) and outcome.status is not None
+        else task["status"]
+    )
+    effective_mode = (
+        outcome.coordinator_mode
+        if isinstance(outcome, task_changes.RequirementEditOutcome) and outcome.coordinator_mode is not None
+        else task.get("coordinator_mode")
+    )
+    if not delivered:
+        if task_router.has_planner(task_id):
+            await bus.publish(MessageEnvelope.create(
+                source=source, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
+                payload={"task_id": task_id}))
+        elif effective_mode == "employee" and effective_status in db_tasks.ACTIVE_STATUSES:
+            lw = current_live_workers()
+            note = f"Task requirement updated (v{version}): {requirement.strip()[:400]}"
+            if lw is not None and hasattr(lw, "wake_coordinator"):
+                await lw.wake_coordinator(task_id, reason="requirement_edited", summary=note)
+            else:
+                from .session_routing import task_key
+                coord_key = str(
+                    (outcome.coordinator_session_key if isinstance(outcome, task_changes.RequirementEditOutcome) else None)
+                    or task.get("coordinator_session_key")
+                    or task_key(task_id).text
+                )
+                await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="requirement_edited", note=note)
     return {"task_id": task_id, "version": version, "requirement": requirement}
 
 

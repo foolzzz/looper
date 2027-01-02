@@ -2088,9 +2088,13 @@ def _drain_blockers(status: dict, *, include_keepable: bool = False) -> dict:
         except (KeyError, TypeError, ValueError):
             run["age_seconds"] = None
         runs.append(run)
+    known_keys = {"runs", "manager_turns", "planner_turns", "gates", "waits", "consults", "starting"}
     blockers = {"non_keepable_runs": runs,
                 **{key: waiting.get(key, []) for key in ("manager_turns", "planner_turns")},
                 **{key: waiting.get(key, 0) for key in ("gates", "waits", "consults", "starting")}}
+    for key, value in waiting.items():
+        if key not in known_keys and value:
+            blockers[key] = value
     if include_keepable:
         blockers["keepable_runs"] = [row for row in waiting.get("runs", []) if row.get("keepable") is True]
     return blockers
@@ -2368,7 +2372,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                         raise ServiceError("drain deadline passed; --no-force cancelled deployment; "
                                            + _drain_summary(report["blockers"]))
                     report["interrupted"] = [
-                        {"worker_id": row["worker_id"], "role": row["role"],
+                        {"worker_id": row.get("worker_id", ""), "role": row.get("role", ""),
                          "reason": "not_keepable" if turns_drain else "deadline"}
                         for row in runs if not turns_drain or row.get("keepable") is False]
                     if control_plane:
