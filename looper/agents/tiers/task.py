@@ -446,7 +446,7 @@ class TaskRouter:
                 break
             await self._run_serialized(lambda tid=task_id: self._resume_task(tid))
 
-    async def _resume_task(self, task_id: str) -> None:
+    async def _resume_task(self, task_id: str, *, expected_run_no: int | None = None) -> None:
         if task_id in self._planners:
             logger.info("task %s already has a Planner; skipping resume", task_id)
             return
@@ -456,6 +456,13 @@ class TaskRouter:
             logger.exception("cannot read task %s to resume it", task_id)
             return
         if row is None:
+            return
+        if row.get("coordinator_mode") == "employee":
+            logger.info("task %s is in employee coordinator mode; skipping Planner resume", task_id)
+            return
+        if expected_run_no is not None and row.get("run_no") != expected_run_no:
+            logger.info("task %s run_no changed (%s != %s); skipping resume",
+                        task_id, row.get("run_no"), expected_run_no)
             return
         if row["status"] not in db_tasks.ACTIVE_STATUSES or row.get("completed_at") is not None:
             logger.info("task %s status is %s; skipping resume", task_id, row["status"])
@@ -481,13 +488,20 @@ class TaskRouter:
                 break
             await self._run_serialized(lambda tid=task_id: self._start_task(tid))
 
-    async def _start_task(self, task_id: str) -> None:
+    async def _start_task(self, task_id: str, *, expected_run_no: int | None = None) -> None:
         if task_id in self._planners:
             logger.info("task %s already has a Planner; skipping startup start", task_id)
             return
         try:
             row = await db_tasks.get_task(task_id)
             if row is None:
+                return
+            if row.get("coordinator_mode") == "employee":
+                logger.info("task %s is in employee coordinator mode; skipping Planner startup start", task_id)
+                return
+            if expected_run_no is not None and row.get("run_no") != expected_run_no:
+                logger.info("task %s run_no changed (%s != %s); skipping startup start",
+                            task_id, row.get("run_no"), expected_run_no)
                 return
             if row["status"] != "pending" or row.get("completed_at") is not None:
                 logger.info("task %s status is %s; skipping startup start", task_id, row["status"])
@@ -575,9 +589,13 @@ class TaskRouter:
                 logger.warning("task %s is not ready (unknown or started already); not starting it", task_id)
                 return
             from ..ops import optional_capabilities
+            from .. import projects as _projects
 
             await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
             task = Task.from_row(task_id, row)
+            await _projects._notify_live_workers_task_started(
+                _projects.current_live_workers(), task_id, run_no=task.run_no,
+            )
             self._tasks[task_id] = task
             await self._start(task, MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
@@ -1141,14 +1159,33 @@ class TaskRouter:
         await attempts.record_outcome(task_id, attempts.TaskOutcome.STOPPED, attempts.StopCause.PLANNER_END
                                       if at_request_cap else attempts.StopCause.USER_STOP)
         if not task:
-            try:
-                await db_tasks.update_task_status(task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")))
-            except Exception:
-                logger.exception("failed to mark orphan task %s stopped", task_id)
-            await self._task_ended(task_id, "stopped")
+            stop_note = await self._stop_note(task_id, envelope.payload.get("stop_note"))
+            persisted, fail_reason, fail_error, current_run_no = await self._persist_stop_status(
+                task_id,
+                stop_note=stop_note,
+                expected_run_no=stop_run_no,
+            )
             await self._clear_network_pause(task_id)
-            _reply_stop({"task_id": task_id, "stopped": True,
-                         "run_no": row.get("run_no") if row is not None else run_no})
+            if persisted:
+                await self._task_ended(task_id, "stopped")
+                _reply_stop({
+                    "task_id": task_id,
+                    "stopped": True,
+                    "persisted": True,
+                    "cleaned_up": True,
+                    "run_no": stop_run_no,
+                })
+            else:
+                _reply_stop({
+                    "task_id": task_id,
+                    "stopped": False,
+                    "persisted": False,
+                    "cleaned_up": True,
+                    "reason": fail_reason or "persist_failed",
+                    "error": fail_error,
+                    "current_run_no": current_run_no,
+                    "run_no": stop_run_no,
+                })
             return
 
         task.status = "stopped"
@@ -1162,12 +1199,13 @@ class TaskRouter:
                 correlation_id=task.correlation_id,
             )))
 
-        try:
-            await db_tasks.update_task_status(
-                task_id, "stopped", result_summary=await self._stop_note(task_id, envelope.payload.get("stop_note")),
-                fail_kind=db_tasks.FailKind.PLANNER_REQUEST_CAP if at_request_cap else None)
-        except Exception:
-            logger.exception("failed to persist stop for task %s", task_id)
+        stop_note = await self._stop_note(task_id, envelope.payload.get("stop_note"))
+        persisted, fail_reason, fail_error, current_run_no = await self._persist_stop_status(
+            task_id,
+            stop_note=stop_note,
+            fail_kind=db_tasks.FailKind.PLANNER_REQUEST_CAP if at_request_cap else None,
+            expected_run_no=stop_run_no,
+        )
 
         if planner:
             await planner.stop()
@@ -1176,10 +1214,79 @@ class TaskRouter:
         if self._broadcaster:
             self._broadcaster.close_task(task_id)
 
-        logger.info("task %s stopped", task_id)
-        await self._task_ended(task_id, "stopped")
-        _reply_stop({"task_id": task_id, "stopped": True,
-                     "run_no": row.get("run_no") if row is not None else run_no})
+        if persisted:
+            logger.info("task %s stopped", task_id)
+            await self._task_ended(task_id, "stopped")
+            _reply_stop({
+                "task_id": task_id,
+                "stopped": True,
+                "persisted": True,
+                "cleaned_up": True,
+                "run_no": stop_run_no,
+            })
+        else:
+            logger.error("task %s cleaned up in memory but stop persistence failed (%s: %s)",
+                         task_id, fail_reason, fail_error)
+            if not reply_requested:
+                await self._task_ended(task_id, "stopped")
+            _reply_stop({
+                "task_id": task_id,
+                "stopped": False,
+                "persisted": False,
+                "cleaned_up": True,
+                "reason": fail_reason or "persist_failed",
+                "error": fail_error,
+                "current_run_no": current_run_no,
+                "run_no": stop_run_no,
+            })
+
+    async def _persist_stop_status(
+        self,
+        task_id: str,
+        *,
+        stop_note: str,
+        fail_kind: db_tasks.FailKind | None = None,
+        expected_run_no: int | None = None,
+        max_attempts: int = 3,
+        retry_delays: tuple[float, ...] = (0.05, 0.15),
+    ) -> tuple[bool, str | None, str | None, int | None]:
+        """Persist ``stopped`` for ``expected_run_no`` with bounded retries.
+
+        Returns ``(persisted, reason, error_detail, current_run_no)``.
+        """
+        last_exc: Exception | None = None
+        attempts = max(1, int(max_attempts))
+        for attempt in range(1, attempts + 1):
+            try:
+                kwargs: dict[str, Any] = {"result_summary": stop_note}
+                if fail_kind is not None:
+                    kwargs["fail_kind"] = fail_kind
+                if expected_run_no is not None:
+                    kwargs["expected_run_no"] = expected_run_no
+                updated = await db_tasks.update_task_status(task_id, "stopped", **kwargs)
+                if updated:
+                    return True, None, None, expected_run_no
+                current = await db_tasks.get_task(task_id)
+                cur_run = current.get("run_no") if current is not None else None
+                reason = (
+                    "run_changed"
+                    if current is not None and current.get("status") in db_tasks.ACTIVE_STATUSES
+                    and expected_run_no is not None and cur_run != expected_run_no
+                    else "not_active"
+                )
+                return False, reason, None, cur_run
+            except Exception as exc:
+                last_exc = exc
+                logger.exception(
+                    "failed to persist stop for task %s (attempt %d/%d)",
+                    task_id, attempt, attempts,
+                )
+                if attempt < attempts and retry_delays:
+                    delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+        detail = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "database update failed"
+        return False, "persist_failed", detail, None
 
     def forget_task(self, task_id: str) -> None:
         """Drop an already stopped task after its database row has been deleted."""
@@ -1273,9 +1380,13 @@ class TaskRouter:
             if isinstance(claimed, RestartRefusal):
                 return claimed
             from ..ops import optional_capabilities
+            from .. import projects as _projects
 
             await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
             task, ended, fail_kind = claimed
+            await _projects._notify_live_workers_task_started(
+                _projects.current_live_workers(), task_id, run_no=task.run_no,
+            )
             self._tasks[task_id] = task
             task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
 

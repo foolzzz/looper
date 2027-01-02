@@ -719,7 +719,7 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
         return {"task_id": task_id, "started": True}
     try:
         trusted_reset = call.confirmation.get("failure_reset_operator") is True
-        expected_run_no = call.arguments.get("expected_run_no") if action == "stop" else None
+        expected_run_no = call.arguments.get("expected_run_no") if action in ("stop", "cancel") else None
         await control_task(
             task_id, action, call.platform.bus, call.manager_address, by=by,
             expected_run_no=expected_run_no,

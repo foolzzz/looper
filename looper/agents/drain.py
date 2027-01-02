@@ -111,12 +111,14 @@ class DrainState:
                                    "gates": 0, "waits": 0, "consults": 0, "starting": 0}
         for source in self._sources:
             for key, value in source().items():
-                if isinstance(waiting[key], list):
+                if key not in waiting:
+                    waiting[key] = list(value) if isinstance(value, list) else value
+                elif isinstance(waiting[key], list):
                     waiting[key].extend(value)
                 else:
                     waiting[key] += value
         if self.draining:
-            blocking_runs = any(self._status.scope == DrainScope.RUNS or not run["keepable"]
+            blocking_runs = any(self._status.scope == DrainScope.RUNS or not run.get("keepable")
                                 for run in waiting["runs"])
             blocked = blocking_runs or any(value for key, value in waiting.items() if key != "runs")
             phase = DrainPhase.DRAINING if blocked else DrainPhase.DRAINED

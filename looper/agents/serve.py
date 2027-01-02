@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import inspect
 import json
 import logging
 import os
@@ -638,6 +639,122 @@ async def _back_up_before_schema_change(pool: Any, ops: OpsConfig, runtime_root:
                 path, path.stat().st_size, checked, path)
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params
+
+
+def _live_workers_drain_snapshot(live_workers: Any) -> Mapping[str, Any]:
+    snap_fn = getattr(live_workers, "drain_snapshot", None)
+    if callable(snap_fn):
+        return snap_fn()
+    handles = getattr(live_workers, "_handles", None)
+    if not isinstance(handles, Mapping):
+        return {}
+    runs: list[dict[str, Any]] = []
+    for handle in list(handles.values()):
+        state = getattr(handle, "state", "")
+        turn_task = getattr(handle, "turn_task", None)
+        pending = getattr(handle, "pending_prompts", None)
+        active_turn = turn_task is not None and not turn_task.done()
+        if state in ("starting", "working", "stopping") or active_turn or bool(pending):
+            runs.append({
+                "worker_id": str(getattr(handle, "dispatch_id", "")),
+                "task_id": str(getattr(handle, "task_id", "") or ""),
+                "step": str(getattr(handle, "seat_key", "") or ""),
+                "role": str(getattr(handle, "role_key", "") or getattr(handle, "role_kind", "") or "live_worker"),
+                "keepable": False,
+            })
+    return {"runs": runs} if runs else {}
+
+
+def _task_managers_drain_snapshot(task_managers: Any) -> Mapping[str, Any]:
+    snap_fn = getattr(task_managers, "drain_snapshot", None)
+    if callable(snap_fn):
+        return snap_fn()
+    turns: list[str] = []
+    seen: set[str] = set()
+    active = getattr(task_managers, "_active", None)
+    if isinstance(active, Mapping):
+        for tid in list(active.keys()):
+            key = f"task-manager-{tid}"
+            if key not in seen:
+                seen.add(key)
+                turns.append(key)
+    pending = getattr(task_managers, "_pending", None)
+    if isinstance(pending, (list, tuple)):
+        for req in list(pending):
+            tid = getattr(req, "task_id", None)
+            if tid:
+                key = f"task-manager-{tid}"
+                if key not in seen:
+                    seen.add(key)
+                    turns.append(key)
+    agents = getattr(task_managers, "agents", None)
+    if isinstance(agents, Mapping):
+        for tid, agent in list(agents.items()):
+            if getattr(agent, "busy", False):
+                key = f"task-manager-{tid}"
+                if key not in seen:
+                    seen.add(key)
+                    turns.append(key)
+    return {"manager_turns": turns} if turns else {}
+
+
+def _wire_pool_drain(drain: DrainState, pool: Any, fallback_snapshot: Callable[[Any], Mapping[str, Any]]) -> None:
+    set_drain = getattr(pool, "set_drain_state", None)
+    if callable(set_drain):
+        set_drain(drain)
+    drain.add_source(lambda p=pool: fallback_snapshot(p))
+
+
+async def _recover_orphaned_live_workers_on_startup(
+    live_workers: Any,
+    *,
+    max_attempts: int = 3,
+    retry_delays: tuple[float, ...] = (0.5, 1.5),
+) -> dict[str, Any]:
+    last_exc: Exception | None = None
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            orphaned = int(await live_workers.recover_orphaned_on_startup() or 0)
+            if orphaned:
+                logger.info("released %d orphaned live worker dispatch(es) from previous server", orphaned)
+            status: dict[str, Any] = {"ok": True, "released": orphaned, "attempts": attempt, "error": None}
+            set_status = getattr(live_workers, "set_orphan_recovery_status", None)
+            if callable(set_status):
+                set_status(status)
+            setattr(live_workers, "orphan_recovery_status", status)
+            return status
+        except Exception as exc:
+            last_exc = exc
+            if attempt < attempts:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+                logger.warning(
+                    "could not recover orphaned live worker dispatches (attempt %d/%d); retrying in %.2fs",
+                    attempt, attempts, delay, exc_info=True,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            else:
+                logger.error(
+                    "failed to recover orphaned live worker dispatches after %d attempt(s); "
+                    "continuing with degraded orphan recovery state",
+                    attempts, exc_info=True,
+                )
+    err_detail = f"{type(last_exc).__name__}: {last_exc}" if last_exc is not None else "unknown error"
+    status = {"ok": False, "released": 0, "attempts": attempts, "error": err_detail}
+    set_status = getattr(live_workers, "set_orphan_recovery_status", None)
+    if callable(set_status):
+        set_status(status)
+    setattr(live_workers, "orphan_recovery_status", status)
+    return status
+
+
 @dataclass(frozen=True)
 class LeftRunning:
     """The tasks a previous server was running that carry on: from their live plan (``resumable``), from the start
@@ -659,9 +776,13 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     repaired = await repair_restarted_active_tasks(pool=pool)
     if repaired:
         logger.warning("repaired %d active task(s) with stale terminal fields", repaired)
-    resumable = await resumable_task_ids(ACTIVE_STATUSES, pool=pool)
-    starting = await started_task_ids(besides=resumable, pool=pool)
-    employee = await active_employee_task_ids(ACTIVE_STATUSES, pool=pool)
+    resumable_raw = list(await resumable_task_ids(ACTIVE_STATUSES, pool=pool))
+    starting_raw = list(await started_task_ids(besides=resumable_raw, pool=pool))
+    employee = list(await active_employee_task_ids(ACTIVE_STATUSES, pool=pool))
+    employee_set = set(employee)
+    resumable = [tid for tid in resumable_raw if tid not in employee_set]
+    resumable_set = set(resumable)
+    starting = [tid for tid in starting_raw if tid not in employee_set and tid not in resumable_set]
     orphan_count = await mark_orphaned_tasks_stopped(keep=[*resumable, *starting, *employee], pool=pool)
     if orphan_count:
         logger.info("marked %d orphaned task(s) as stopped", orphan_count)
@@ -733,14 +854,18 @@ async def carry_on_tasks(task_router: TaskRouter, left: LeftRunning, *,
 
 
 async def resume_left_running(task_router: TaskRouter, left: LeftRunning, *, live_workers: Any = None) -> None:
-    if left.resumable:
-        logger.info("resuming %d task(s) from their saved plans", len(left.resumable))
-        await task_router.resume_tasks(left.resumable)
-    if left.starting:
-        logger.info("starting %d task(s) the previous server had not given a Planner yet", len(left.starting))
-        await task_router.start_tasks(left.starting)
-    employee_left = getattr(left, "employee", ())
-    if isinstance(employee_left, (list, tuple)) and employee_left:
+    employee_left = list(getattr(left, "employee", ()) or ())
+    employee_set = set(employee_left)
+    resumable = [tid for tid in left.resumable if tid not in employee_set]
+    resumable_set = set(resumable)
+    starting = [tid for tid in left.starting if tid not in employee_set and tid not in resumable_set]
+    if resumable:
+        logger.info("resuming %d task(s) from their saved plans", len(resumable))
+        await task_router.resume_tasks(resumable)
+    if starting:
+        logger.info("starting %d task(s) the previous server had not given a Planner yet", len(starting))
+        await task_router.start_tasks(starting)
+    if employee_left:
         await wake_left_running_employee_tasks(live_workers, employee_left)
 
 
@@ -1721,6 +1846,7 @@ async def _run_agent_system_watched(
         task_managers = TaskManagerPool(runtime_root, claude_bin,
                                         max_resident=task_conversations_settings.max_resident,
                                         config_file=ops.path)
+        _wire_pool_drain(drain, task_managers, _task_managers_drain_snapshot)
         if ownership is not None:
             ownership.push_async_callback(task_managers.shutdown)
 
@@ -1967,6 +2093,7 @@ async def _run_agent_system_watched(
             live_workers = LiveWorkerPool(
                 runtime_root=runtime_root, bus=bus, broadcaster=broadcaster, memory_distill=specialist_distill,
             )
+            _wire_pool_drain(drain, live_workers, _live_workers_drain_snapshot)
             live_workers.scheduler = scheduler
             scheduler._live_workers = live_workers
             projects.set_live_workers(live_workers)
@@ -2055,11 +2182,17 @@ async def _run_agent_system_watched(
             live_workers.room_ops = room_ops
             setattr(room, "live_workers_provider", live_workers.room_members)
             setattr(room, "live_worker_pool", live_workers)
-            try:
-                if orphaned := await live_workers.recover_orphaned_on_startup():
-                    logger.info("released %d orphaned live worker dispatch(es) from previous server", orphaned)
-            except Exception:
-                logger.warning("could not recover orphaned live worker dispatches", exc_info=True)
+            orphan_recovery = await _recover_orphaned_live_workers_on_startup(live_workers)
+            if not orphan_recovery["ok"]:
+                checks.append({
+                    "name": "live_worker_orphan_recovery",
+                    "ok": False,
+                    "status": "degraded",
+                    "detail": (
+                        f"Failed to recover orphaned live worker dispatches after "
+                        f"{orphan_recovery['attempts']} attempt(s): {orphan_recovery['error']}"
+                    ),
+                })
             from ..db import bot_sessions as db_bot_sessions
 
             async def _backfill_sessions_on_startup() -> None:
@@ -2093,8 +2226,17 @@ async def _run_agent_system_watched(
                 # A stopped, cancelled, finished, failed or restarted task ends all its explorers at once.
                 await explorers.service.cascade(task_id=task_id, reason=CancelReason.TASK_ENDED)
 
+            async def _notify_live_workers_task_ended(task_id: str, *, run_no: int | None = None) -> None:
+                on_ended = getattr(live_workers, "on_task_ended", None)
+                if on_ended is None:
+                    return
+                if run_no is not None and _accepts_kwarg(on_ended, "run_no"):
+                    await on_ended(task_id, run_no=run_no)
+                else:
+                    await on_ended(task_id)
+
             task_rows.task_ended_listeners.append(end_explorers)
-            task_rows.task_ended_listeners.append(live_workers.on_task_ended)
+            task_rows.task_ended_listeners.append(_notify_live_workers_task_ended)
             worker_pool.room_ops = room_ops
             for candidate in scan.candidates:
                 if candidate.grant:
