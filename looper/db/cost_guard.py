@@ -12,7 +12,10 @@ _METADATA_PROJECTION = """(
     || CASE WHEN r.metadata ? 'session_profile' THEN jsonb_build_object('session_profile', true) ELSE '{}'::jsonb END
     || CASE WHEN r.metadata ? 'cost_guard' THEN jsonb_build_object('cost_guard', r.metadata->'cost_guard') ELSE '{}'::jsonb END
     || CASE WHEN r.status = 'running' AND r.metadata ? 'reservation'
-            THEN jsonb_build_object('reservation', r.metadata->'reservation') ELSE '{}'::jsonb END
+            THEN jsonb_build_object('reservation', r.metadata->'reservation')
+            WHEN r.status <> 'running' AND r.metadata ? 'reservation'
+            THEN jsonb_build_object('reservation_token', r.metadata->'reservation'->>'token')
+            ELSE '{}'::jsonb END
     || CASE WHEN r.status <> 'running' AND r.cost_usd IS NULL THEN (
             CASE WHEN r.metadata ? 'model_reported' THEN jsonb_build_object('model_reported', r.metadata->'model_reported') ELSE '{}'::jsonb END
             || CASE WHEN r.metadata ? 'unknown_price_models' THEN jsonb_build_object('unknown_price_models', r.metadata->'unknown_price_models') ELSE '{}'::jsonb END

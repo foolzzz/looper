@@ -258,45 +258,76 @@ async def record_snapshot(
             latest_sys_hash = latest["system_prompt_blob_hash"]
             latest_fup_hash = latest["first_user_prompt_blob_hash"]
             latest_delivery = str(latest["delivery_mode"] or "unknown")
-            sys_unchanged = (
+            latest_runtime = latest["runtime_type"]
+            latest_model = latest["model"]
+            runtime_changed = runtime_type is not None and runtime_type != latest_runtime
+            model_changed = model is not None and model != latest_model
+            delivery_upgraded = latest_delivery == "unknown" and mode != "unknown"
+            sys_content_same = (
                 sys_hash is None
                 or (
                     sys_hash == latest_sys_hash
-                    and (mode == "unknown" or mode == latest_delivery)
+                    and (mode == "unknown" or mode == latest_delivery or delivery_upgraded)
                 )
             )
+            sys_unchanged = sys_content_same and not runtime_changed and not model_changed
 
-            # Case 1: system prompt unchanged and first_user_prompt already recorded (or none provided) -> no-op
-            if sys_unchanged and (latest_fup_hash is not None or fup_hash is None):
+            # Case 1: system prompt, runtime, model, and delivery unchanged and first_user_prompt already recorded
+            if sys_unchanged and not delivery_upgraded and (latest_fup_hash is not None or fup_hash is None):
                 return _row_to_dict(latest)
 
-            # Case 2: system prompt unchanged and first_user_prompt arrived for Turn 1 -> atomic in-place fill
-            if sys_unchanged and latest_fup_hash is None and fup_hash is not None:
-                await _upsert_blobs(conn, fup_blobs)
-                updated = await conn.fetchrow(
-                    """
-                    UPDATE session_prompt_snapshots
-                    SET first_user_prompt_blob_hash = $2,
-                        first_user_prompt_char_count = $3,
-                        first_user_prompt_est_tokens = $4,
-                        runtime_type = COALESCE($5, runtime_type),
-                        model = COALESCE($6, model),
-                        delivery_mode = CASE WHEN $7 <> 'unknown' THEN $7 ELSE delivery_mode END
-                    WHERE snapshot_id = $1
-                    RETURNING *
-                    """,
-                    latest["snapshot_id"],
-                    fup_hash,
-                    fup_chars,
-                    fup_tokens,
-                    runtime_type,
-                    model,
-                    mode,
-                )
+            # Case 2: system prompt/runtime/model unchanged and either first_user_prompt arrived or delivery_mode
+            # resolved from unknown -> atomic in-place fill
+            if sys_unchanged and (delivery_upgraded or (latest_fup_hash is None and fup_hash is not None)):
+                if latest_fup_hash is None and fup_hash is not None:
+                    await _upsert_blobs(conn, fup_blobs)
+                    updated = await conn.fetchrow(
+                        """
+                        UPDATE session_prompt_snapshots
+                        SET first_user_prompt_blob_hash = $2,
+                            first_user_prompt_char_count = $3,
+                            first_user_prompt_est_tokens = $4,
+                            runtime_type = COALESCE($5, runtime_type),
+                            model = COALESCE($6, model),
+                            delivery_mode = CASE WHEN $7 <> 'unknown' THEN $7 ELSE delivery_mode END
+                        WHERE snapshot_id = $1
+                        RETURNING *
+                        """,
+                        latest["snapshot_id"],
+                        fup_hash,
+                        fup_chars,
+                        fup_tokens,
+                        runtime_type,
+                        model,
+                        mode,
+                    )
+                else:
+                    updated = await conn.fetchrow(
+                        """
+                        UPDATE session_prompt_snapshots
+                        SET delivery_mode = $2,
+                            runtime_type = COALESCE($3, runtime_type),
+                            model = COALESCE($4, model)
+                        WHERE snapshot_id = $1
+                        RETURNING *
+                        """,
+                        latest["snapshot_id"],
+                        mode,
+                        runtime_type,
+                        model,
+                    )
                 return _row_to_dict(updated)
 
-            # Case 3: new system prompt revision -> carry forward existing first_user_prompt if already recorded
+            # Case 3: new system prompt, model, or runtime revision -> carry forward existing first_user_prompt
             next_revision = int(latest["revision"]) + 1
+            if sys_hash is None:
+                sys_hash = latest_sys_hash
+                sys_chars = int(latest["system_prompt_char_count"] or 0)
+                sys_tokens = int(latest["system_prompt_est_tokens"] or 0)
+                if not section_entries:
+                    section_entries = _parse_sections(latest.get("system_prompt_sections_json"))
+            if mode == "unknown" and latest_delivery != "unknown":
+                mode = latest_delivery
             if latest_fup_hash is not None:
                 eff_fup_hash = latest_fup_hash
                 eff_fup_chars = int(latest["first_user_prompt_char_count"] or 0)
@@ -499,14 +530,15 @@ async def llmrec_summary(
     pool = pool or get_pool()
     try:
         async with pool.acquire() as conn:
-            if task_id is not None:
+            if task_id is not None and agent_id is not None:
                 row = await conn.fetchrow(
                     """
                     SELECT COUNT(*)::int AS cnt, MAX(id)::bigint AS latest_id
                     FROM llm_requests
-                    WHERE task_id = $1
+                    WHERE task_id = $1 AND agent_id = $2
                     """,
                     task_id,
+                    agent_id,
                 )
             elif agent_id is not None:
                 row = await conn.fetchrow(
@@ -516,6 +548,15 @@ async def llmrec_summary(
                     WHERE agent_id = $1
                     """,
                     agent_id,
+                )
+            elif task_id is not None:
+                row = await conn.fetchrow(
+                    """
+                    SELECT COUNT(*)::int AS cnt, MAX(id)::bigint AS latest_id
+                    FROM llm_requests
+                    WHERE task_id = $1
+                    """,
+                    task_id,
                 )
             else:
                 return {"request_count": 0, "task_id": None, "latest_request_id": None}

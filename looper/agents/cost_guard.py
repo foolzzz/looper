@@ -365,6 +365,12 @@ class Guard:
             if observation := metadata.get('cost_guard'):
                 recent.append(observation)
             raw = metadata.get('reservation') if row['status'] == 'running' else None
+            if row['status'] != 'running':
+                persisted_token = metadata.get('reservation_token')
+                if not persisted_token and isinstance(metadata.get('reservation'), dict):
+                    persisted_token = metadata['reservation'].get('token')
+                if persisted_token:
+                    persisted_tokens.add(persisted_token)
             reservation = None
             if raw:
                 schedule_scope = next((s for s in chain if s.scope is BudgetScope.SCHEDULE_DAY), None)
@@ -380,7 +386,8 @@ class Guard:
                                           metadata.get('cost_guard', {}), row['created_at'], record_id=row['id'],
                                           schedule_id=row.get('schedule_id'))
                 records[row['id']] = reservation
-                persisted_tokens.add(raw.get('token'))
+                if raw.get('token'):
+                    persisted_tokens.add(raw.get('token'))
             for scope in chain:
                 key = (*scope.key, currency)
                 scopes[key] = scope
@@ -397,10 +404,11 @@ class Guard:
                             spent[key] += record_coverage.estimated_usd
                     else:
                         spent[key] += cost
+        # Admissions whose record already persisted transfer ownership to the database row.
+        for token in persisted_tokens:
+            self._pending.pop(token, None)
         # Admissions that have not finished opening their record are absent from the snapshot query.
         for reservation in self._pending.values():
-            if reservation.token in persisted_tokens:
-                continue
             for scope in reservation.scopes:
                 key = (*scope.key, reservation.currency)
                 scopes[key] = scope

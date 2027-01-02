@@ -138,10 +138,13 @@ ROUTING_RESOLUTION_VIEW = _object(
         "routed": _BOOL,
         "tier": _TIER,
         "profile_id": _NULL_STR,
+        "candidate_profile_id": _NULL_STR,
         "reason": _STR,
         "bucket": _NULL_INT,
         "effective_rollout_percent": _INT,
         "circuit_state": _CIRCUIT_STATE,
+        "availability_checked": _BOOL,
+        "availability_note": _NULL_STR,
     },
     ["routed", "tier", "profile_id", "reason"],
     closed=True,
@@ -609,56 +612,37 @@ async def run(server, operation, arguments, principal, headers):
 
         if op_id == "smart_routing.preview":
             config = await smart_routing.get_config()
-            use_canary_preview = (
-                any(key in arguments for key in ("project_id", "task_id", "use_id", "phase"))
-                or config.rollout_percent > 0
-                or bool(config.project_opt_in)
-            )
-            if use_canary_preview:
-                ctx = smart_routing_engine.RoutingContext(
-                    use_id=arguments.get("use_id", "worker"),
-                    text=arguments["text"],
-                    project_id=arguments.get("project_id"),
-                    task_id=arguments.get("task_id"),
-                    phase=arguments.get("phase"),
-                    has_stack_trace=arguments.get("has_stack_trace", False),
-                    file_count=arguments.get("file_count", 0),
-                    prior_failures=arguments.get("prior_failures", 0),
-                    is_readonly_query=arguments.get("is_readonly_query", False),
-                    fallback_profile_id=arguments.get("fallback_profile_id"),
-                )
-                active_circuit = None
-                try:
-                    active_circuit = await db_circuit.get_active_circuit(ctx.project_id, ctx.use_id)
-                except Exception:
-                    active_circuit = None
-                outcome = smart_routing_engine.evaluate_routing_sync(
-                    config, ctx, active_circuit=active_circuit
-                )
-                res_dict = outcome.to_resolution_dict()
-                res_dict.pop("fallback_event", None)
-                return {
-                    "config": config.to_dict(),
-                    "decision": outcome.decision.to_dict(),
-                    "resolution": res_dict,
-                }
-
-            decision = smart_routing.classify_turn_complexity(
-                arguments["text"],
+            ctx = smart_routing_engine.RoutingContext(
+                use_id=arguments.get("use_id", "worker"),
+                text=arguments["text"],
+                project_id=arguments.get("project_id"),
+                task_id=arguments.get("task_id"),
+                phase=arguments.get("phase"),
                 has_stack_trace=arguments.get("has_stack_trace", False),
                 file_count=arguments.get("file_count", 0),
                 prior_failures=arguments.get("prior_failures", 0),
                 is_readonly_query=arguments.get("is_readonly_query", False),
-            )
-            resolution = smart_routing.resolve_routed_profile(
-                config,
-                decision,
                 fallback_profile_id=arguments.get("fallback_profile_id"),
             )
+            availability_checked = True
+            availability_note: str | None = None
+            try:
+                outcome = await smart_routing_engine.resolve_smart_route(ctx, config=config)
+            except Exception:
+                availability_checked = False
+                availability_note = "availability_check_unavailable"
+                outcome = smart_routing_engine.evaluate_routing_sync(
+                    config, ctx, active_circuit=None
+                )
+            res_dict = outcome.to_resolution_dict()
+            res_dict.pop("fallback_event", None)
+            res_dict["candidate_profile_id"] = outcome.candidate_profile_id or outcome.profile_id
+            res_dict["availability_checked"] = availability_checked
+            res_dict["availability_note"] = availability_note
             return {
                 "config": config.to_dict(),
-                "decision": decision.to_dict(),
-                "resolution": resolution,
+                "decision": outcome.decision.to_dict(),
+                "resolution": res_dict,
             }
 
         if op_id == "smart_routing.circuits_list":

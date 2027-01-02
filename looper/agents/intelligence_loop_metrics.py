@@ -331,6 +331,7 @@ def build_unpriced_diagnosis(
     days: int,
     start: datetime,
     end: datetime,
+    total_unpriced_runs: int | None = None,
 ) -> dict[str, Any]:
     """Pure builder for ``POST /api/v1/metrics/unpriced_runs_diagnose``."""
     idx = _index_catalog(catalog)
@@ -391,14 +392,26 @@ def build_unpriced_diagnosis(
         for okey, count in offender_counter.most_common(8)
     ]
 
-    unpriced_total = len(classified)
+    sampled_unpriced_count = len(classified)
+    unpriced_total = (
+        max(sampled_unpriced_count, int(total_unpriced_runs))
+        if total_unpriced_runs is not None
+        else sampled_unpriced_count
+    )
     rate = round(unpriced_total / total_ended_runs, 4) if total_ended_runs > 0 else 0.0
+    sample_truncated = sampled_unpriced_count < unpriced_total
+    sample_coverage_rate = (
+        round(sampled_unpriced_count / unpriced_total, 4) if unpriced_total > 0 else 1.0
+    )
     return {
         "days": days,
         "window": {"start": start.isoformat(), "end": end.isoformat()},
         "total_ended_runs": total_ended_runs,
         "unpriced_total": unpriced_total,
         "unpriced_rate": rate,
+        "sampled_unpriced_count": sampled_unpriced_count,
+        "sample_truncated": sample_truncated,
+        "sample_coverage_rate": sample_coverage_rate,
         "by_cause": {cause: len(by_cause_items[cause]) for cause in UNPRICED_CAUSES},
         "top_offenders": top_offenders,
         "causes": causes_detail,
@@ -554,15 +567,16 @@ async def diagnose_unpriced_runs(
     clean_days = max(1, min(int(days), 90))
     end = now or datetime.now(timezone.utc)
     start = end - timedelta(days=clean_days)
-    rows, total_ended, catalog = await asyncio.gather(
+    rows, (total_ended, total_unpriced), catalog = await asyncio.gather(
         db_il.unpriced_run_rows(start, end, project_id=project_id, limit=limit, pool=pool),
-        db_il.total_ended_llm_runs(start, end, project_id=project_id, pool=pool),
+        db_il.ended_llm_run_counts(start, end, project_id=project_id, pool=pool),
         db_il.pricing_catalog_snapshot(pool=pool),
     )
     return build_unpriced_diagnosis(
         rows,
         catalog,
         total_ended_runs=total_ended,
+        total_unpriced_runs=total_unpriced,
         days=clean_days,
         start=start,
         end=end,
@@ -635,6 +649,9 @@ async def compute_intelligence_loop(
             "unpriced_runs": {
                 "total": unpriced_diag["unpriced_total"],
                 "rate": unpriced_diag["unpriced_rate"],
+                "sampled_count": unpriced_diag["sampled_unpriced_count"],
+                "sample_truncated": unpriced_diag["sample_truncated"],
+                "sample_coverage_rate": unpriced_diag["sample_coverage_rate"],
                 "by_cause": unpriced_diag["by_cause"],
                 "top_offenders": unpriced_diag["top_offenders"],
             },
