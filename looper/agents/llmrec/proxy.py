@@ -273,6 +273,7 @@ class Proxy:
         connect_s=10,
         read_idle_s=None,
         write_idle_s=DEFAULT_WRITE_IDLE_S,
+        use_blobs: bool = True,
     ):
         self.root = Path(runtime_root)
         self.sink = sink
@@ -281,6 +282,8 @@ class Proxy:
         self.connect_s = connect_s
         self.read_idle_s = read_idle_s
         self.write_idle_s = DEFAULT_WRITE_IDLE_S if write_idle_s is None else write_idle_s
+        self.use_blobs = bool(use_blobs)
+        self._capture_sem = asyncio.Semaphore(8)
         self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0, skipped=0)
         self._gap_reasons = Counter()
         self._prefix_history = _PrefixHistory()
@@ -305,10 +308,17 @@ class Proxy:
     @property
     def stats(self):
         return {**self._stats, 'translate': self._translate_stats,
-                'auth_failures': self._auth_failures, 'alias_usage': self._alias_usage, 'recorded': getattr(self.sink, 'recorded', self._stats['recorded']),
+                'auth_failures': self._auth_failures, 'alias_usage': self._alias_usage,
+                'recorded': getattr(self.sink, 'recorded', self._stats['recorded']),
                 'gaps': getattr(self.sink, 'gaps', self._stats['gaps']),
+                'dropped': self._stats['dropped'] + getattr(self.sink, 'dropped', 0),
                 'gap_reasons': dict(getattr(self.sink, 'gap_reasons', self._gap_reasons)),
                 'write_errors': getattr(self.sink, 'write_errors', 0),
+                'permanent_write_errors': getattr(self.sink, 'permanent_write_errors', 0),
+                'consecutive_write_failures': getattr(self.sink, 'consecutive_failures', 0),
+                'failing_for_s': getattr(self.sink, 'failing_for_s', 0.0),
+                'oldest_pending_age_s': getattr(self.sink, 'oldest_pending_age_s', 0.0),
+                'writer_degraded': bool(getattr(self.sink, 'degraded', False)),
                 'pending': getattr(self.sink, 'pending', 0)}
 
     async def start(self):
@@ -454,7 +464,7 @@ class Proxy:
         target = request.target.decode('ascii', errors='surrogateescape')
         path = urlsplit(target)
         if request.method == b'GET' and path.path == '/llmrec/health':
-            healthy = getattr(self.sink, 'healthy', True)
+            healthy = bool(getattr(self.sink, 'writer_healthy', getattr(self.sink, 'healthy', True)))
             await self._json(connection, writer, 200 if healthy else 503,
                 dict(instance=self.instance, pid=os.getpid(), port=self.port, writer_healthy=healthy,
                 code_sha256=self._code_sha256, route_format=ROUTE_FORMAT, features={'translate': 1}, **self.stats))
@@ -605,9 +615,10 @@ class Proxy:
             if response_buffer.too_large:
                 values['record_gap'] = 'response_too_large'
             try:
-                capture = await asyncio.to_thread(build_capture, request_body=body,
-                    response_data=bytes(response_buffer.raw), decoded_response=bytes(response_buffer.decoded),
-                    encoding_gap=response_buffer.failed, **values)
+                async with self._capture_sem:
+                    capture = await asyncio.to_thread(build_capture, request_body=body,
+                        response_data=bytes(response_buffer.raw), decoded_response=bytes(response_buffer.decoded),
+                        encoding_gap=response_buffer.failed, use_blobs=self.use_blobs, **values)
                 if capture is not None:
                     if self.sink.offer(capture):
                         if capture.record_gap:
@@ -934,6 +945,11 @@ class Proxy:
                         self._run_cache_usage.popitem(last=False)
                 if response is not None and 200 <= response.status_code < 300:
                     translation['usage_missing'] = not isinstance(raw_usage, dict) or not raw_usage
+                    translation['usage_source'] = (
+                        'estimated'
+                        if (translation['usage_missing'] and translation.get('start_usage_estimated'))
+                        else ('missing' if translation['usage_missing'] else 'upstream')
+                    )
                     stats['usage_missing'] += int(translation['usage_missing'])
                     if isinstance(raw_usage, dict) and 'prompt_tokens' in raw_usage and not cache_reported:
                         stats['cache_fields_missing'] += 1
@@ -965,8 +981,10 @@ class Proxy:
                 values['record_gap'] = 'response_too_large'
             if route.record and capture_request:
                 try:
-                    capture = await asyncio.to_thread(build_capture, request_body=body,
-                        response_data=bytes(buffer.raw), decoded_response=bytes(buffer.decoded), **values)
+                    async with self._capture_sem:
+                        capture = await asyncio.to_thread(build_capture, request_body=body,
+                            response_data=bytes(buffer.raw), decoded_response=bytes(buffer.decoded),
+                            use_blobs=self.use_blobs, **values)
                     if capture is not None:
                         if not self.sink.offer(capture):
                             self._stats['dropped'] += 1

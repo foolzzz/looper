@@ -1183,6 +1183,12 @@ class TaskManagerAgent:
                                 system_prompt_mode=getattr(launch, "system_prompt_mode", None),
                                 native_system_prompt_sent=getattr(self.resident, "_native_system_prompt_sent", None),
                             )
+                            _is_turn_1 = (
+                                not resuming
+                                and self.session_id is None
+                                and not getattr(self, "_prompt_turn1_dispatched", False)
+                                and not request.cancel.requested
+                            )
                             await _session_prompts.record_session_prompt_snapshot(
                                 session_key=f"task-manager-{self.task_id}",
                                 session_kind="coordinator",
@@ -1194,10 +1200,13 @@ class TaskManagerAgent:
                                 delivery_mode=_d_mode,
                                 system_prompt=getattr(prompt, "text", None),
                                 system_prompt_sections=getattr(prompt, "sections", None),
-                                first_user_prompt=message,
+                                first_user_prompt=message if _is_turn_1 else None,
+                                turn_index=1 if _is_turn_1 else 2,
                             )
                         except Exception:
                             logger.debug("could not record session prompt snapshot for task-manager %s", self.task_id, exc_info=True)
+                        if not request.cancel.requested:
+                            self._prompt_turn1_dispatched = True
                         result = await self.resident.run_turn(message, on_event, tag=request,
                                                               stop=recorder.cap_stop, cancel=request.cancel)
                         if self.hosted and self.resident.turn_mismatch is not None:

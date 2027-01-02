@@ -146,6 +146,7 @@ OPERATIONS = (
                 "until": _NULL_STR,
                 "cursor_id": {"type": ["integer", "null"], "minimum": 1},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "include_total": {"type": ["boolean", "null"]},
             },
             [],
             closed=True,
@@ -257,6 +258,7 @@ async def run(
                 until=arguments.get("until"),
                 cursor_id=arguments.get("cursor_id"),
                 limit=int(arguments.get("limit") or 30),
+                include_total=arguments.get("include_total"),
             )
             return _plain(res)
         if op_id == "llm_traces.waterfall":
