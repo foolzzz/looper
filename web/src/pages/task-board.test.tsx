@@ -8,6 +8,7 @@ import { answerWorkItem } from "@/lib/api-work-items";
 import { resetTaskBoardState, saveTaskBoardState } from "@/lib/task-board-state";
 import { V1Error } from "@/lib/v1";
 import { fetchTasks } from "@/lib/api";
+import dashboardContractSamples from "@/fixtures/dashboard-contract-samples.json";
 
 vi.mock("@/lib/api-dashboard", async (original) => ({
   ...(await original<typeof import("@/lib/api-dashboard")>()),
@@ -309,5 +310,49 @@ describe("TaskBoardPage", () => {
     expect(openCommentBadge?.textContent).toMatch(/3/);
     const scrollContainer = container.querySelector<HTMLDivElement>(".overflow-auto");
     expect(scrollContainer?.scrollTop).toBe(240);
+  });
+
+  it("renders shared server-serialized task_board fixture with user_gate, standalone work_item, and missing top-level options", async () => {
+    const onOpenTask = vi.fn();
+    const onOpenWorkItem = vi.fn();
+    vi.mocked(fetchTaskBoard).mockResolvedValue(
+      dashboardContractSamples.task_board_without_top_level_options as never,
+    );
+
+    await act(async () => {
+      root.render(<TaskBoardPage onOpenTask={onOpenTask} onOpenWorkItem={onOpenWorkItem} />);
+    });
+
+    // Both needs_you cards (work_item without top-level options + user_gate with item_id: null) render cleanly.
+    expect(container.textContent).toContain("Approve staging rollout");
+    expect(container.textContent).toContain("Approve production cutover tradeoff");
+    expect(container.textContent).toContain("Plan Q2 roadmap");
+
+    // Quick decision works even when top-level options is absent and options live under needs_you.asks[0].
+    const approveBtn = container.querySelector<HTMLButtonElement>('[data-quick-decision="task-needs-wi:yes"]');
+    expect(approveBtn).not.toBeNull();
+    await act(async () => {
+      approveBtn!.click();
+    });
+    expect(answerWorkItem).toHaveBeenCalledWith(
+      "wi-needs-1",
+      [{ ask_id: "ask-rollout", selected: ["yes"] }],
+      { expected_version: 2, via: "dashboard" },
+    );
+
+    // Search filters against standalone work_item with task_id: null without throwing, and click routes to onOpenWorkItem.
+    const searchInput = container.querySelector<HTMLInputElement>('[data-board-search=""]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "roadmap");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const standaloneCard = container.querySelector<HTMLElement>('[data-task-board-card="wi-standalone-1"]')!;
+    expect(standaloneCard).not.toBeNull();
+    await act(async () => {
+      standaloneCard.click();
+    });
+    expect(onOpenTask).not.toHaveBeenCalled();
+    expect(onOpenWorkItem).toHaveBeenCalledWith("wi-standalone-1");
   });
 });

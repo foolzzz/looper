@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents.llmrec import capture, trace_inspector
-from looper.db import llm_requests
+from looper.db import llm_requests, session_prompts
 from looper.db.migrations import llmrec_blobs_and_fts
 from tests.db_support import DSN, run_db
 
@@ -223,5 +223,82 @@ def test_migration_2970_idempotent_and_rollback():
             assert await llmrec_blobs_and_fts.pending(conn) is True
             assert await llmrec_blobs_and_fts.apply(conn, sql="", state="") is True
             assert await llmrec_blobs_and_fts.pending(conn) is False
+
+    run_db(body, timeout=15)
+
+
+def test_shared_blob_gc_protects_session_prompt_snapshot_owner():
+    async def body(pool):
+        shared_prompt = "Shared multi-owner prompt body for FTS and snapshot retention. " * 35
+        expected_text, shared_hash, _ = session_prompts.sanitize_and_hash_text(shared_prompt)
+
+        snap = await session_prompts.record_snapshot(
+            session_key="sess-fts-owner-1",
+            session_kind="bot",
+            bot_id="manager",
+            system_prompt=shared_prompt,
+            pool=pool,
+        )
+        assert snap is not None and snap["system_prompt_blob_hash"] == shared_hash
+
+        now = datetime.now(timezone.utc)
+        req_body = {
+            "model": "test-model-a",
+            "system": shared_prompt,
+            "tools": [{"name": "rg_search", "description": "search", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "verify shared blob owner"}],
+            "stream": False,
+        }
+        resp_body = {"id": "msg_shared", "type": "message", "content": [{"type": "text", "text": "ok"}]}
+        route = SimpleNamespace(
+            id="route-shared-owner-1",
+            upstream="https://api.example.invalid/v1/messages",
+            protocol="anthropic-messages",
+            runtime_type="claude_code",
+            provider_id="test-prov",
+            model="test-model-a",
+            agent_id="worker-shared",
+            task_id="task-shared-owner",
+            step_id=None,
+            role="worker",
+            created_at=now,
+        )
+        cap = capture.build_capture(
+            route=route,
+            instance="inst-shared",
+            seq=1,
+            started_at=now,
+            path="/v1/messages",
+            status=200,
+            outcome="completed",
+            error=None,
+            duration_ms=100,
+            ttfb_ms=20,
+            request_body=capture.canonical(req_body),
+            response_data=capture.canonical(resp_body),
+            request_headers={"content-type": "application/json"},
+            response_headers={"content-type": "application/json"},
+            response_bytes=len(capture.canonical(resp_body)),
+            use_blobs=True,
+        )
+        await llm_requests.write_batch([cap], pool=pool)
+
+        async with pool.acquire() as conn, conn.transaction():
+            ref_before = await conn.fetchval(
+                "SELECT ref_count FROM llmrec_blobs WHERE content_hash = $1",
+                shared_hash,
+            )
+            assert ref_before == 2
+            await llm_requests.purge(conn, task_id="task-shared-owner")
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+            ref_after = await conn.fetchval(
+                "SELECT ref_count FROM llmrec_blobs WHERE content_hash = $1",
+                shared_hash,
+            )
+            assert ref_after == 1
+
+        texts, missing = await session_prompts.fetch_blob_texts_with_missing([shared_hash], pool=pool)
+        assert missing == []
+        assert texts[shared_hash] == expected_text
 
     run_db(body, timeout=15)

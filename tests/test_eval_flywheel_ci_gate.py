@@ -255,3 +255,22 @@ def test_build_task_excerpt_deep_sanitizes_attempt_fields() -> None:
     )
     assert not eval_flywheel.scan_privacy_violations(title)
     assert not eval_flywheel.scan_privacy_violations(excerpt)
+
+
+def test_sse_and_bot_collab_contract_verifiers_exercise_real_assembly() -> None:
+    """Verify SSE and Bot Collaboration verifiers run end-to-end stream/bus assembly without errors."""
+    sse_summary = flywheel_contract_runner.run_contract_verifier("sse_last_event_id_replay_and_resync")
+    assert "Last-Event-ID" in sse_summary
+    assert "resync_required" in sse_summary
+
+    mail_summary = flywheel_contract_runner.run_contract_verifier("bot_mail_question_async_wake_reply")
+    assert "Bot Mail" in mail_summary
+
+    room_summary = flywheel_contract_runner.run_contract_verifier("bot_room_bounded_fanout_anti_echo")
+    assert "Bot Group Room" in room_summary
+
+    diff_summary = flywheel_contract_runner.run_contract_verifier("worktree_diff_atomic_batch_inject")
+    assert "Worktree diff" in diff_summary
+
+    dash_summary = flywheel_contract_runner.run_contract_verifier("dashboard_unified_task_work_item_aggregation")
+    assert "Unified Linear Dashboard" in dash_summary

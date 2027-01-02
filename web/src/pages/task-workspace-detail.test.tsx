@@ -10,6 +10,7 @@ import { fetchTaskWorkspace } from "@/lib/api-dashboard";
 import { fetchTaskConversation, fetchTaskDetail, sendChat } from "@/lib/api";
 import { listLiveWorkers, sendToLiveWorker } from "@/lib/api-live-workers";
 import { callV1, V1Error } from "@/lib/v1";
+import dashboardContractSamples from "@/fixtures/dashboard-contract-samples.json";
 
 vi.mock("@/lib/api-dashboard", async (original) => ({
   ...(await original<typeof import("@/lib/api-dashboard")>()),
@@ -366,5 +367,29 @@ describe("TaskWorkspaceDetailPage", () => {
       root.render(<TaskWorkspaceDetailPage taskId="task-100" onBack={vi.fn()} />);
     });
     expect(container.textContent).not.toContain("Unified Detail Verification");
+  });
+
+  it("renders shared server-serialized task_workspace fixtures with execution_host object and user_gate without top-level options", async () => {
+    vi.mocked(fetchTaskWorkspace).mockResolvedValueOnce(
+      dashboardContractSamples.task_workspace_remote_host as never,
+    );
+
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-needs-wi" initialPane="diff" onBack={vi.fn()} />);
+    });
+
+    const hostBadge = container.querySelector('[data-execution-host-badge=""]');
+    expect(hostBadge?.textContent).toContain("devbox-prod");
+    expect(hostBadge?.textContent).not.toContain("[object Object]");
+    const diffPane = container.querySelector('[data-mock-diff=""]');
+    expect(diffPane?.getAttribute("data-remote-host-id")).toBe("host-devbox-01");
+
+    vi.mocked(fetchTaskWorkspace).mockResolvedValueOnce(
+      dashboardContractSamples.task_workspace_user_gate_without_top_level_options as never,
+    );
+    await act(async () => {
+      root.render(<TaskWorkspaceDetailPage taskId="task-needs-gate" onBack={vi.fn()} />);
+    });
+    expect(container.textContent).toContain("Approve production cutover tradeoff");
   });
 });

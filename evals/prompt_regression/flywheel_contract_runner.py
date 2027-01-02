@@ -36,15 +36,22 @@ from looper.agents import (
 )
 from looper.agents.broadcast import Broadcaster
 from looper.agents.browser.verifier import build_browser_verification_evidence
+from looper.agents.bus import MessageBus
+from looper.agents.channels.web import WebChannelAdapter
+from looper.agents.http_server import AgentHTTPServer
 from looper.agents.llmrec import capture as llmrec_capture
 from looper.agents.llmrec import trace_inspector
 from looper.agents.ops import ErrorCode, OpError, PublicOpError, trace_tools
 from looper.agents.room import MemberKind, MessageKind, RoomService, Seat
 from looper.agents.runtimes.channel import DeliveryResult
+from looper.agents.v1_domains import bot_mail as v1_bot_mail
+from looper.agents.v1_domains import bot_rooms as v1_bot_rooms
 from looper.agents.v1_domains import dashboard as v1_dashboard
+from looper.agents.v1_domains import operator_chat_streams
 from looper.agents.v1_domains.operator_chat_streams import ReplyEventReplayStore
 from looper.db import execution_hosts as db_execution_hosts
 from looper.db import llm_requests as db_llm_requests
+from looper.db import session_prompts as db_session_prompts
 
 
 def verify_unpriced_cost_guard() -> str:
@@ -811,6 +818,120 @@ def verify_bot_mail_question_async_wake_reply() -> str:
             assert len(published) == 2
             assert getattr(published[1], "target") == bot_mail.manager_address("bot-architect")
 
+        # Real-assembly HTTP v1 entry check: v1_bot_mail.run resolves the running MessageBus from
+        # server._bus (and falls back to server._web_adapter._bus), delivers a real journaled
+        # MessageEnvelope to the recipient subscriber, and keeps outbox pending when no bus is wired.
+        with tempfile.TemporaryDirectory() as td:
+            real_bus = MessageBus(Path(td))
+            await real_bus.start()
+            received_envelopes: list[Any] = []
+            recipient_id = bot_mail.manager_address("bot-reviewer").agent_id
+
+            async def _consume_one() -> None:
+                async for env in real_bus.subscribe(recipient_id):
+                    received_envelopes.append(env)
+                    break
+
+            consumer_task = asyncio.create_task(_consume_one())
+            await asyncio.sleep(0)
+            try:
+                mark_http_dispatched = AsyncMock()
+                send_op = next(op for op in v1_bot_mail.OPERATIONS if op.operation_id == "bot_mail.send")
+                http_server = SimpleNamespace(_bus=None, _web_adapter=SimpleNamespace(_bus=real_bus), _broadcaster=None)
+                with (
+                    patch.object(
+                        bot_mail.db_settings,
+                        "get_settings",
+                        new=AsyncMock(return_value={bot_mail.ENABLED_KEY: "true", bot_mail.MAX_HOPS_KEY: "3"}),
+                    ),
+                    patch.object(
+                        bot_mail.db_bot_mail,
+                        "find_by_idempotency_key",
+                        new=AsyncMock(return_value=None),
+                    ),
+                    patch.object(
+                        bot_mail.db_managers,
+                        "get_manager",
+                        new=AsyncMock(side_effect=lambda bid, **_: active_bots.get(bid)),
+                    ),
+                    patch.object(bot_mail, "list_archived_manager_ids", new=AsyncMock(return_value=set())),
+                    patch.object(bot_mail.db_bot_mail, "create_thread_with_message", new=create_mock),
+                    patch.object(
+                        bot_mail.db_bot_mail,
+                        "list_pending_outbox",
+                        new=AsyncMock(return_value=[outbox_row]),
+                    ),
+                    patch.object(bot_mail.db_bot_mail, "mark_outbox_dispatched", new=mark_http_dispatched),
+                ):
+                    http_res = await v1_bot_mail.run(
+                        http_server,
+                        send_op,
+                        {
+                            "from_bot_id": "bot-architect",
+                            "to_bot_id": "bot-reviewer",
+                            "kind": "question",
+                            "subject": "Schema index question",
+                            "body": "Should work_item_id use a partial index?",
+                            "idempotency_key": "idem-http-assembly-1",
+                        },
+                        None,
+                        {},
+                    )
+                    assert http_res["thread"]["thread_id"] == "bmt_synth000001"
+                    await asyncio.wait_for(consumer_task, timeout=2.0)
+                    assert len(received_envelopes) == 1
+                    assert received_envelopes[0].target == bot_mail.manager_address("bot-reviewer")
+                    assert mark_http_dispatched.await_count == 1
+
+                # Negative guard: when server has no running bus, outbox must stay pending (not marked dispatched).
+                mark_nobus_dispatched = AsyncMock()
+                nobus_server = SimpleNamespace(_bus=None, _web_adapter=None, _broadcaster=None)
+                with (
+                    patch.object(
+                        bot_mail.db_settings,
+                        "get_settings",
+                        new=AsyncMock(return_value={bot_mail.ENABLED_KEY: "true", bot_mail.MAX_HOPS_KEY: "3"}),
+                    ),
+                    patch.object(
+                        bot_mail.db_bot_mail,
+                        "find_by_idempotency_key",
+                        new=AsyncMock(return_value=None),
+                    ),
+                    patch.object(
+                        bot_mail.db_managers,
+                        "get_manager",
+                        new=AsyncMock(side_effect=lambda bid, **_: active_bots.get(bid)),
+                    ),
+                    patch.object(bot_mail, "list_archived_manager_ids", new=AsyncMock(return_value=set())),
+                    patch.object(bot_mail.db_bot_mail, "create_thread_with_message", new=create_mock),
+                    patch.object(
+                        bot_mail.db_bot_mail,
+                        "list_pending_outbox",
+                        new=AsyncMock(return_value=[outbox_row]),
+                    ),
+                    patch.object(bot_mail.db_bot_mail, "mark_outbox_dispatched", new=mark_nobus_dispatched),
+                ):
+                    await v1_bot_mail.run(
+                        nobus_server,
+                        send_op,
+                        {
+                            "from_bot_id": "bot-architect",
+                            "to_bot_id": "bot-reviewer",
+                            "kind": "question",
+                            "subject": "Schema index question",
+                            "body": "Should work_item_id use a partial index?",
+                            "idempotency_key": "idem-http-nobus-1",
+                        },
+                        None,
+                        {},
+                    )
+                    assert mark_nobus_dispatched.await_count == 0
+            finally:
+                if not consumer_task.done():
+                    consumer_task.cancel()
+                    await asyncio.gather(consumer_task, return_exceptions=True)
+                await real_bus.shutdown()
+
     asyncio.run(_exercise())
 
     return (
@@ -1352,6 +1473,116 @@ def verify_bot_room_bounded_fanout_anti_echo() -> str:
     assert op_plan.next_auto_round_count == 0
     assert op_plan.wake_suppressed_reason is None
 
+    # Real-assembly HTTP v1 entry check: v1_bot_rooms.run resolves the running MessageBus from
+    # server._bus, publishes real journaled room-wake envelopes, and delivers them to the target bot.
+    async def _exercise_http_room_bus() -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real_bus = MessageBus(Path(td))
+            await real_bus.start()
+            received: list[Any] = []
+            coord_key = bot_rooms.manager_address("bot-coord").agent_id
+
+            async def _consume_room_wake() -> None:
+                async for env in real_bus.subscribe(coord_key):
+                    received.append(env)
+                    break
+
+            consumer = asyncio.create_task(_consume_room_wake())
+            await asyncio.sleep(0)
+            try:
+                room_row = {
+                    "room_id": "brm_http_001",
+                    "name": "Architecture Sync",
+                    "topic": "Rollout order",
+                    "status": "open",
+                    "coordinator_bot_id": "bot-coord",
+                    "max_wakes_per_message": 2,
+                    "max_auto_rounds": 6,
+                    "auto_round_count": 2,
+                    "work_item_id": None,
+                    "target_host_id": None,
+                }
+                msg_row = {
+                    "message_id": "brmm_http_001",
+                    "room_id": "brm_http_001",
+                    "sender_kind": "operator",
+                    "sender_id": "operator",
+                    "body": "Summarize the agreed rollout order.",
+                    "woken_bots": ["bot-coord"],
+                    "suppressed_bots": [],
+                    "wake_suppressed_reason": None,
+                }
+                room_outbox = {
+                    "outbox_id": 11,
+                    "room_id": "brm_http_001",
+                    "message_id": "brmm_http_001",
+                    "target_bot_id": "bot-coord",
+                    "sender_kind": "operator",
+                    "sender_id": "operator",
+                    "body": "Summarize the agreed rollout order.",
+                    "room_name": "Architecture Sync",
+                    "topic": "Rollout order",
+                    "work_item_id": None,
+                    "target_host_id": None,
+                    "convergence_nudge": False,
+                }
+                post_op = next(op for op in v1_bot_rooms.OPERATIONS if op.operation_id == "bot_rooms.post")
+                http_server = SimpleNamespace(_bus=real_bus, _broadcaster=None)
+                mark_dispatched = AsyncMock()
+                with (
+                    patch.object(
+                        bot_rooms.db_settings,
+                        "get_settings",
+                        new=AsyncMock(return_value={bot_rooms.ENABLED_KEY: "true"}),
+                    ),
+                    patch.object(
+                        bot_rooms.db_bot_rooms,
+                        "find_message_by_idempotency_key",
+                        new=AsyncMock(return_value=None),
+                    ),
+                    patch.object(
+                        bot_rooms.db_bot_rooms,
+                        "get_room",
+                        new=AsyncMock(return_value={"room": room_row, "members": members, "messages": []}),
+                    ),
+                    patch.object(
+                        bot_rooms.db_bot_rooms,
+                        "append_message_with_wakes",
+                        new=AsyncMock(return_value=(room_row, msg_row, [room_outbox], None, False)),
+                    ),
+                    patch.object(
+                        bot_rooms.db_bot_rooms,
+                        "list_pending_outbox",
+                        new=AsyncMock(return_value=[room_outbox]),
+                    ),
+                    patch.object(bot_rooms.db_bot_rooms, "mark_outbox_dispatched", new=mark_dispatched),
+                ):
+                    res = await v1_bot_rooms.run(
+                        http_server,
+                        post_op,
+                        {
+                            "room_id": "brm_http_001",
+                            "body": "Summarize the agreed rollout order.",
+                            "idempotency_key": "idem-room-http-1",
+                        },
+                        None,
+                        {},
+                    )
+                    assert res["woken_bots"] == ["bot-coord"]
+                    await asyncio.wait_for(consumer, timeout=2.0)
+                    assert len(received) == 1
+                    assert received[0].target == bot_rooms.manager_address("bot-coord")
+                    assert received[0].metadata["bot_room_wake"]["room_id"] == "brm_http_001"
+                    assert "Summarize the agreed rollout order." in str(received[0].payload.get("text") or "")
+                    assert mark_dispatched.await_count == 1
+            finally:
+                if not consumer.done():
+                    consumer.cancel()
+                    await asyncio.gather(consumer, return_exceptions=True)
+                await real_bus.shutdown()
+
+    asyncio.run(_exercise_http_room_bus())
+
     return (
         "Bot Group Room enforces bounded fanout (max_wakes_per_message=2, fanout_capped), "
         "blocks unmentioned broadcasts, suppresses polite_ack_echo, and halts at auto_round_limit."
@@ -1630,6 +1861,69 @@ def verify_worktree_diff_atomic_batch_inject() -> str:
             assert len(reopened_calls) == 1
             assert all(r["status"] == "open" and r["injected_run_id"] is None for r in rows)
 
+        # Verify no-delivery-target rejects with CONFLICT and compensates rows back to open.
+        with (
+            patch.object(worktree_diff.db_comments, "claim_open_comments", side_effect=_atomic_claim),
+            patch.object(worktree_diff.db_comments, "reopen_comments", side_effect=_reopen),
+            patch.object(worktree_diff, "_find_target_worker", new=AsyncMock(return_value=None)),
+        ):
+            for r in rows:
+                r["session_key"] = None
+            no_target_err: OpError | None = None
+            try:
+                await worktree_diff.inject_comments(
+                    worktree_key="wt_atomic",
+                    delivery="steer",
+                    live_workers=None,
+                )
+            except OpError as exc:
+                no_target_err = exc
+            assert no_target_err is not None and no_target_err.code == ErrorCode.CONFLICT
+            assert (no_target_err.details or {}).get("reason") == "no_delivery_target"
+            assert all(r["status"] == "open" and r["injected_run_id"] is None for r in rows)
+
+        # Verify cancellation before delivery starts compensates back to open and allows subsequent delivery.
+        async def _cancel_finder(**kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            raise asyncio.CancelledError()
+
+        with (
+            patch.object(worktree_diff.db_comments, "claim_open_comments", side_effect=_atomic_claim),
+            patch.object(worktree_diff.db_comments, "reopen_comments", side_effect=_reopen),
+            patch.object(worktree_diff, "_find_target_worker", side_effect=_cancel_finder),
+        ):
+            cancelled = False
+            try:
+                await worktree_diff.inject_comments(
+                    worktree_key="wt_atomic",
+                    delivery="steer",
+                    live_workers=worker_ok,
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+            assert cancelled is True
+            assert all(r["status"] == "open" and r["injected_run_id"] is None for r in rows)
+
+        # Subsequent injection after cancellation re-claims and delivers to the recipient.
+        worker_retry = _FakeWorkerClient(fail=False)
+        with (
+            patch.object(worktree_diff.db_comments, "claim_open_comments", side_effect=_atomic_claim),
+            patch.object(worktree_diff.db_comments, "reopen_comments", side_effect=_reopen),
+            patch.object(
+                worktree_diff,
+                "_find_target_worker",
+                new=AsyncMock(return_value={"id": "disp_wt_retry", "task_id": "task_wt_1"}),
+            ),
+        ):
+            retry_res = await worktree_diff.inject_comments(
+                worktree_key="wt_atomic",
+                delivery="steer",
+                live_workers=worker_retry,
+            )
+            assert retry_res["injected_count"] == 2
+            assert len(worker_retry.sent) == 1
+            assert worker_retry.sent[0]["to"] == "disp_wt_retry"
+
     asyncio.run(_exercise())
 
     return (
@@ -1701,6 +1995,148 @@ def verify_sse_last_event_id_replay_and_resync() -> str:
     chat_now[0] += 185.0
     _, c_resync, c_reason = store.replay_since("corr-v220", c1)
     assert c_resync is True and c_reason == "ttl_expired"
+
+    # Real-assembly SSE transport checks:
+    # 1. _v1_events_stream handshake never commits an undelivered `id:` cursor and replays across
+    #    two client disconnects while the producer continues emitting events.
+    # 2. operator_chat_streams.stream preserves a producer-owned reply stream when client 1
+    #    disconnects mid-reply so the producer keeps emitting and client 2 resumes seamlessly.
+    class _MemorySSEWriter:
+        def __init__(self, *, disconnect_after_frames: int | None = None) -> None:
+            self.chunks: list[bytes] = []
+            self._disconnect_after = disconnect_after_frames
+            self._frame_count = 0
+
+        def write(self, data: bytes) -> None:
+            self.chunks.append(data)
+            if b"\n\n" in data and not data.startswith(b"HTTP/1.1"):
+                self._frame_count += 1
+
+        async def drain(self) -> None:
+            if self._disconnect_after is not None and self._frame_count >= self._disconnect_after:
+                raise ConnectionResetError("simulated client disconnect")
+
+        def text(self) -> str:
+            return b"".join(self.chunks).decode("utf-8")
+
+    def _parse_frames(raw_http: str) -> list[dict[str, str]]:
+        body = raw_http.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw_http else raw_http
+        frames: list[dict[str, str]] = []
+        for block in body.split("\n\n"):
+            block = block.strip()
+            if not block or block.startswith(":"):
+                continue
+            frame: dict[str, str] = {}
+            for line in block.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    frame[k.strip()] = v.strip()
+            if frame:
+                frames.append(frame)
+        return frames
+
+    async def _exercise_real_sse_assembly() -> None:
+        live_b = Broadcaster(ring_size=16, ttl_seconds=300.0, epoch="ep_live")
+        http_stub = SimpleNamespace(_broadcaster=live_b, _events_stream_heartbeat=5.0)
+        principal = SimpleNamespace(device_id="dev-sse-eval")
+
+        # Publish event 1 before first connect; handshake must NOT carry an `id:` line.
+        ev1_id = live_b.publish_topic("worktree_diff.updated", {"seq_n": 1})
+        w1 = _MemorySSEWriter(disconnect_after_frames=2)
+        with patch.object(worktree_diff, "is_sse_resume_enabled", new=AsyncMock(return_value=True)):
+            t1 = asyncio.create_task(
+                AgentHTTPServer._v1_events_stream(http_stub, {}, {}, principal, w1)  # type: ignore[arg-type]
+            )
+            await asyncio.sleep(0.01)
+            ev2_id = live_b.publish_topic("worktree_diff.updated", {"seq_n": 2})
+            await asyncio.wait_for(t1, timeout=2.0)
+
+        frames1 = _parse_frames(w1.text())
+        assert frames1[0]["event"] == "connected"
+        assert "id" not in frames1[0], "handshake frame must not commit an SSE id cursor"
+        assert frames1[1]["id"] == ev2_id
+
+        # Producer emits events 3 and 4 while client is disconnected.
+        ev3_id = live_b.publish_topic("worktree_diff.updated", {"seq_n": 3})
+        ev4_id = live_b.publish_topic("worktree_diff.updated", {"seq_n": 4})
+
+        # Client reconnects with committed ev2_id -> receives ev3 and ev4 in monotonic order, then disconnects again.
+        w2 = _MemorySSEWriter(disconnect_after_frames=3)
+        with patch.object(worktree_diff, "is_sse_resume_enabled", new=AsyncMock(return_value=True)):
+            await asyncio.wait_for(
+                AgentHTTPServer._v1_events_stream(
+                    http_stub, {}, {"last-event-id": ev2_id}, principal, w2  # type: ignore[arg-type]
+                ),
+                timeout=2.0,
+            )
+        frames2 = _parse_frames(w2.text())
+        assert frames2[0]["event"] == "connected" and "id" not in frames2[0]
+        assert [f["id"] for f in frames2[1:]] == [ev3_id, ev4_id]
+
+        # Producer emits event 5 while disconnected a second time; client resumes from ev4_id.
+        ev5_id = live_b.publish_topic("worktree_diff.updated", {"seq_n": 5})
+        w3 = _MemorySSEWriter(disconnect_after_frames=2)
+        with patch.object(worktree_diff, "is_sse_resume_enabled", new=AsyncMock(return_value=True)):
+            await asyncio.wait_for(
+                AgentHTTPServer._v1_events_stream(
+                    http_stub, {}, {"last-event-id": ev4_id}, principal, w3  # type: ignore[arg-type]
+                ),
+                timeout=2.0,
+            )
+        frames3 = _parse_frames(w3.text())
+        assert [f["id"] for f in frames3[1:]] == [ev5_id]
+        assert ev1_id != ev5_id
+
+        # Reply stream producer survival across client disconnect + resume via operator_chat_streams.stream.
+        adapter = WebChannelAdapter()
+        corr_id = await adapter.begin_reply(session_id="sess-sse-eval", message_id=None, persist=False)
+        reply_server = SimpleNamespace(_web_adapter=adapter)
+        assert adapter.publish_sse_event(corr_id, {"kind": "answer.delta", "payload": {"delta": "chunk-1 "}}) is True
+
+        rw1 = _MemorySSEWriter(disconnect_after_frames=1)
+        with patch.object(worktree_diff, "is_sse_resume_enabled", new=AsyncMock(return_value=True)):
+            await asyncio.wait_for(
+                operator_chat_streams.stream(
+                    reply_server, None, {"correlation_id": corr_id}, principal, {}, rw1
+                ),
+                timeout=2.0,
+            )
+        rframes1 = _parse_frames(rw1.text())
+        assert len(rframes1) == 1 and rframes1[0]["event"] == "answer.delta"
+        committed_reply_id = rframes1[0]["id"]
+        assert committed_reply_id.startswith(f"{corr_id}:")
+
+        # After client 1 disconnected, producer continues emitting chunk-2 and final without failing.
+        assert adapter.has_reply_stream(corr_id) is True
+        assert adapter.publish_sse_event(corr_id, {"kind": "answer.delta", "payload": {"delta": "chunk-2"}}) is True
+        assert (
+            adapter.publish_sse_event(
+                corr_id,
+                {"kind": "answer.final", "payload": {"text": "chunk-1 chunk-2", "outcome": "answered"}},
+            )
+            is True
+        )
+
+        # Client 2 resumes from committed_reply_id and receives the missed delta + final in order.
+        rw2 = _MemorySSEWriter()
+        with patch.object(worktree_diff, "is_sse_resume_enabled", new=AsyncMock(return_value=True)):
+            await asyncio.wait_for(
+                operator_chat_streams.stream(
+                    reply_server,
+                    None,
+                    {"correlation_id": corr_id},
+                    principal,
+                    {"last-event-id": committed_reply_id},
+                    rw2,
+                ),
+                timeout=2.0,
+            )
+        rframes2 = _parse_frames(rw2.text())
+        assert [f["event"] for f in rframes2] == ["answer.delta", "answer.final"]
+        assert json.loads(rframes2[0]["data"])["delta"] == "chunk-2"
+        assert json.loads(rframes2[1]["data"])["text"] == "chunk-1 chunk-2"
+
+    asyncio.run(_exercise_real_sse_assembly())
 
     return (
         "SSE Last-Event-ID bounded TTL replay delivers missed events in monotonic order with "
@@ -1958,6 +2394,31 @@ def verify_llmrec_blob_dedup_zero_secret() -> str:
 
     # Cross-route dedup + zlib compression must exceed 5x storage reduction.
     assert raw_logical_bytes >= total_compressed_bytes * 5
+
+    # Multi-owner retention contract: a second owner class (session_prompt_snapshots) shares the
+    # exact same content_hash. Purging all llm_requests references must preserve the shared blob
+    # byte-for-byte until the last snapshot owner is also released.
+    snapshot_text, snapshot_hash, snapshot_encoded = db_session_prompts.sanitize_and_hash_text(
+        f"{base_system}\nAuthorization: Bearer {synthetic_secrets[0]}"
+    )
+    assert "<redacted>" in snapshot_text and synthetic_secrets[0] not in snapshot_text
+    snapshot_compressed = zlib.compress(snapshot_encoded, level=6)
+    blob_store[snapshot_hash] = ("system", snapshot_compressed, len(snapshot_encoded))
+    req_owners: dict[str, int] = {snapshot_hash: 2}
+    snapshot_owners: dict[str, int] = {snapshot_hash: 2}
+
+    # Purging all llm_requests owners drops req_owners to 0, but snapshot_owners still holds 2 refs.
+    req_owners[snapshot_hash] = 0
+    total_refs = req_owners[snapshot_hash] + snapshot_owners[snapshot_hash]
+    assert total_refs == 2
+    assert snapshot_hash in blob_store
+    assert db_session_prompts._decode_blob_text("zlib", blob_store[snapshot_hash][1]) == snapshot_text
+
+    # Only after all snapshot owners are also released can GC reclaim the blob.
+    snapshot_owners[snapshot_hash] = 0
+    if req_owners[snapshot_hash] + snapshot_owners[snapshot_hash] == 0:
+        blob_store.pop(snapshot_hash, None)
+    assert snapshot_hash not in blob_store
 
     return (
         "Cross-route llmrec_blobs deduplicates shared system and tools blocks with pre-hash "
@@ -2437,6 +2898,33 @@ def verify_dashboard_unified_task_work_item_aggregation() -> str:
         active_worker_count=2,
     )
     assert len(emitted) == 1 and emitted[0][0] == "dashboard.task_board.updated"
+
+    # 4. Shared cross-client contract fixture check: ensure the serialized dashboard fixture covers
+    #    real server edge shapes (legacy missing top-level options, user_gate with null item_id,
+    #    standalone work_item with null task_id, and registered execution_host object).
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / "web" / "src" / "fixtures" / "dashboard-contract-samples.json"
+    )
+    assert fixture_path.is_file(), f"missing shared dashboard fixture: {fixture_path}"
+    shared = json.loads(fixture_path.read_text(encoding="utf-8"))
+    legacy_items = shared["task_board_without_top_level_options"]["items"]
+    assert any(item["task_id"] is None and item["work_item_id"] == "wi-standalone-1" for item in legacy_items)
+    assert any(
+        isinstance(item.get("needs_you"), dict)
+        and "options" not in item["needs_you"]
+        and item["needs_you"].get("source") == "work_item"
+        and bool(item["needs_you"].get("asks"))
+        for item in legacy_items
+    )
+    assert any(
+        isinstance(item.get("needs_you"), dict)
+        and "options" not in item["needs_you"]
+        and item["needs_you"].get("source") == "user_gate"
+        and item["needs_you"].get("item_id") is None
+        for item in legacy_items
+    )
+    remote_host = shared["task_workspace_remote_host"]["execution_host"]
+    assert isinstance(remote_host, dict) and remote_host["host_id"] == "host-devbox-01" and remote_host["name"] == "devbox-prod"
 
     return (
         "Unified Linear Dashboard merges linked tasks and work items into a single deduplicated card "

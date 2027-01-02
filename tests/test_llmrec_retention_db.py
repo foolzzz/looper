@@ -12,7 +12,7 @@ import pytest
 from looper.agents import housekeeping
 from looper.agents.llmrec import ROUTES_DIR, RouteFile
 from looper.agents.llmrec.capture import build_capture, canonical
-from looper.db import llm_requests, system_settings
+from looper.db import llm_requests, session_prompts, system_settings
 from tests.db_support import run_db
 
 
@@ -409,4 +409,110 @@ def test_manager_cleanup_counts_and_removes_owned_routes_and_parts():
         assert await pool.fetchval("SELECT count(*) FROM llm_request_parts") == len(neighbor.parts)
         identifier = await pool.fetchval("SELECT id FROM llm_requests")
         assert (await llm_requests.get_request(identifier, pool=pool))["request_body"] == expected
+    run_db(check, timeout=15)
+
+
+def test_shared_blob_preserved_across_all_purges_and_prunes_while_prompt_snapshot_exists():
+    """Shared llmrec_blobs rows held by session_prompt_snapshots must survive all llm_requests purges/prunes."""
+    shared_prompt = "Shared system prompt across recordings and snapshots. " * 40
+    expected_text, shared_hash, _ = session_prompts.sanitize_and_hash_text(shared_prompt)
+
+    def _blob_capture(seq: int, *, age: int = 0, route: str, agent: str, task: str):
+        now = datetime.now(timezone.utc)
+        owner = RouteFile(
+            id=route,
+            upstream="https://model.invalid",
+            agent_id=agent,
+            task_id=task,
+            created_at=now.isoformat(),
+        )
+        body = {
+            "system": shared_prompt,
+            "tools": [{"name": "read"}],
+            "messages": [{"role": "user", "content": f"turn {seq}"}],
+        }
+        return build_capture(
+            route=owner,
+            instance="retention-shared",
+            seq=seq,
+            path="/v1/messages",
+            started_at=now - timedelta(days=age),
+            request_body=canonical(body),
+            response_headers={"content-type": "application/json"},
+            response_data=b'{"content":[]}',
+            use_blobs=True,
+        )
+
+    async def check(pool):
+        snap_a = await session_prompts.record_snapshot(
+            session_key="sess-shared-a",
+            session_kind="bot",
+            bot_id="manager",
+            system_prompt=shared_prompt,
+            pool=pool,
+        )
+        snap_b = await session_prompts.record_snapshot(
+            session_key="sess-shared-b",
+            session_kind="bot",
+            bot_id="manager",
+            system_prompt=shared_prompt,
+            pool=pool,
+        )
+        assert snap_a is not None and snap_a["system_prompt_blob_hash"] == shared_hash
+        assert snap_b is not None and snap_b["system_prompt_blob_hash"] == shared_hash
+
+        req_task = _blob_capture(1, route="r" * 21 + "1", agent="agent-a", task="task-a")
+        req_agent = _blob_capture(2, route="r" * 21 + "2", agent="agent-b", task="task-b")
+        req_old = _blob_capture(3, age=15, route="r" * 21 + "3", agent="agent-c", task="task-c")
+        req_keep = _blob_capture(4, route="r" * 21 + "4", agent="agent-d", task="task-d")
+        await llm_requests.write_batch([req_task, req_agent, req_old, req_keep], pool=pool)
+
+        initial_ref = await pool.fetchval(
+            "SELECT ref_count FROM llmrec_blobs WHERE content_hash = $1",
+            shared_hash,
+        )
+        assert initial_ref == 6
+
+        async def _assert_snapshots_intact() -> None:
+            texts, missing = await session_prompts.fetch_blob_texts_with_missing([shared_hash], pool=pool)
+            assert missing == []
+            assert texts[shared_hash] == expected_text
+
+        # 1. Purge by task_id + GC
+        async with pool.acquire() as conn, conn.transaction():
+            assert (await llm_requests.purge(conn, task_id="task-a"))["requests"] == 1
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+        await _assert_snapshots_intact()
+
+        # 2. Purge by agent_id + GC
+        async with pool.acquire() as conn, conn.transaction():
+            assert (await llm_requests.purge(conn, agent_id="agent-b"))["requests"] == 1
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+        await _assert_snapshots_intact()
+
+        # 3. Age-based prune_older + GC
+        async with pool.acquire() as conn, conn.transaction():
+            cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+            assert await llm_requests.prune_older(conn, cutoff) == 1
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+        await _assert_snapshots_intact()
+
+        # 4. Full purge(everything=True) + GC must still preserve snapshot-owned blob byte-for-byte
+        async with pool.acquire() as conn, conn.transaction():
+            assert (await llm_requests.purge(conn, everything=True))["requests"] == 1
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+        assert await pool.fetchval("SELECT count(*) FROM llm_requests") == 0
+        assert await pool.fetchval(
+            "SELECT ref_count FROM llmrec_blobs WHERE content_hash = $1",
+            shared_hash,
+        ) == 2
+        await _assert_snapshots_intact()
+
+        # 5. Once both snapshot owners are removed, reconciling and GC reclaims the unreferenced blob
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("DELETE FROM session_prompt_snapshots WHERE session_key IN ('sess-shared-a', 'sess-shared-b')")
+            await llm_requests.purge(conn, everything=True)
+            await llm_requests.gc_unreferenced_blobs(conn, grace_minutes=0)
+        assert await pool.fetchval("SELECT count(*) FROM llmrec_blobs WHERE content_hash = $1", shared_hash) == 0
+
     run_db(check, timeout=15)
