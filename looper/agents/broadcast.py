@@ -60,6 +60,8 @@ class Broadcaster:
         self._evicted_seq = 0
         self._task_rings: OrderedDict[str, deque[tuple[str, int, float, dict[str, Any]]]] = OrderedDict()
         self._task_evicted_seq: dict[str, int] = {}
+        self._task_ring_origin_seq: dict[str, int] = {}
+        self._lru_evicted_watermark = 0
         # Queues that dropped at least one event due to backpressure, so consumers know to catch up from DB.
         self._overflowed: set[asyncio.Queue[Any]] = set()
 
@@ -153,6 +155,7 @@ class Broadcaster:
             subs.discard(q)
             if not subs:
                 del self._id_subs[task_id]
+        self._overflowed.discard(q)
         self._unregister_device_queue(device_id, q)
 
     def subscribe_activity(self, task_id: str, *, device_id: str | None = None) -> asyncio.Queue[dict[str, Any] | None]:
@@ -187,10 +190,14 @@ class Broadcaster:
             task_ring = self._task_rings.get(task_id)
             if task_ring is None:
                 while len(self._task_rings) >= self._max_task_rings:
-                    evicted_tid, _ = self._task_rings.popitem(last=False)
+                    evicted_tid, evicted_ring = self._task_rings.popitem(last=False)
                     self._task_evicted_seq.pop(evicted_tid, None)
+                    self._task_ring_origin_seq.pop(evicted_tid, None)
+                    if evicted_ring:
+                        self._lru_evicted_watermark = max(self._lru_evicted_watermark, evicted_ring[-1][1])
                 task_ring = deque(maxlen=self._ring_size)
                 self._task_rings[task_id] = task_ring
+                self._task_ring_origin_seq[task_id] = seq - 1
             else:
                 self._task_rings.move_to_end(task_id)
             if len(task_ring) == self._ring_size:
@@ -276,8 +283,31 @@ class Broadcaster:
             if last_seq < evicted:
                 return [], True, "stale_cursor"
             ring = self._task_rings.get(task_id)
-            if not ring:
-                return [], False, None
+            ring_origin = self._task_ring_origin_seq.get(task_id, 0)
+            # When the per-task ring is absent (never seen or LRU-evicted) or was recreated after
+            # an LRU eviction that could have dropped events after ``last_seq``, fall back to the
+            # global ring to prove completeness or signal ``resync_required``.
+            task_ring_incomplete = (
+                ring is None
+                or (self._lru_evicted_watermark > 0 and last_seq < ring_origin and last_seq < self._lru_evicted_watermark)
+            )
+            if task_ring_incomplete:
+                if last_seq < self._evicted_seq:
+                    return [], True, "stale_cursor"
+                if ttl > 0 and self._ring:
+                    for _, s, ts, _, _ in self._ring:
+                        if s == last_seq and (now - ts) > ttl:
+                            return [], True, "ttl_expired"
+                if last_seq == self._seq:
+                    return [], False, None
+                missed_global = [
+                    (eid, s, ts, ev)
+                    for (eid, s, ts, tid, ev) in self._ring
+                    if tid == task_id and s > last_seq
+                ]
+                if ttl > 0 and missed_global and (now - missed_global[0][2]) > ttl:
+                    return [], True, "ttl_expired"
+                return [(eid, task_id, dict(ev)) for (eid, _, _, ev) in missed_global], False, None
             if ttl > 0:
                 for _, s, ts, _ in ring:
                     if s == last_seq and (now - ts) > ttl:
@@ -316,6 +346,22 @@ class Broadcaster:
         events, needs_resync, _ = self.replay_since_with_reason(last_event_id, task_id=task_id)
         return events, needs_resync
 
+    def _enqueue_close_sentinel(self, q: asyncio.Queue[Any]) -> None:
+        """Reliably deliver the ``None`` close sentinel, making room if ``q`` is full and marking overflow."""
+        try:
+            q.put_nowait(None)
+            return
+        except asyncio.QueueFull:
+            self._overflowed.add(q)
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            q.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+
     def close_task(self, task_id: str) -> None:
         """Signal all subscribers for a task that the stream is done."""
         try:
@@ -327,17 +373,11 @@ class Broadcaster:
         if subs:
             for q in subs:
                 self._structured_subs.discard(q)
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+                self._enqueue_close_sentinel(q)
         id_subs = self._id_subs.pop(task_id, None)
         if id_subs:
             for q in id_subs:
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+                self._enqueue_close_sentinel(q)
 
     def close_device(self, device_id: str) -> int:
         """Signal all SSE queues registered to ``device_id`` to terminate immediately."""
@@ -347,15 +387,5 @@ class Broadcaster:
         closed = 0
         for q in list(queues):
             closed += 1
-            try:
-                q.put_nowait(None)
-            except asyncio.QueueFull:
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    q.put_nowait(None)
-                except asyncio.QueueFull:
-                    pass
+            self._enqueue_close_sentinel(q)
         return closed

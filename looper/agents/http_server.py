@@ -2769,53 +2769,60 @@ class AgentHTTPServer:
         from ..db import user_gates as db_user_gates
         from . import client_requests as client_request_views
 
+        # Capture the event stream cursor BEFORE reading any snapshot tables so
+        # concurrent mutations during bootstrap are never skipped on SSE resume.
+        snapshot_event_seq = self._broadcaster.current_event_id
+
+        active_statuses = tuple(dict.fromkeys((*db_tasks.ACTIVE_STATUSES, "awaiting_budget", "waiting_user")))
         active_tasks: list[dict[str, Any]] = []
+        active_tasks_truncated = False
         try:
-            rows = await db_tasks.list_tasks(limit=50)
-            for row in rows:
+            rows = await db_tasks.list_tasks(statuses=active_statuses, limit=51)
+            filtered_rows = [row for row in rows if (row.get("status") or "") in active_statuses]
+            active_tasks_truncated = len(filtered_rows) > 50
+            for row in filtered_rows[:50]:
                 status_val = row.get("status") or ""
-                if status_val in db_tasks.ACTIVE_STATUSES or status_val in ("awaiting_budget", "waiting_user"):
-                    proc_rec = row.get("process_record")
-                    proc_map = proc_rec if isinstance(proc_rec, Mapping) else {}
-                    has_pr = bool(
-                        row.get("has_pr")
-                        or row.get("pr_url")
-                        or row.get("pr_number")
-                        or proc_map.get("has_pr")
-                        or proc_map.get("pr_url")
-                        or proc_map.get("pr_number")
-                    )
-                    raw_changed = row.get("changed_files_count")
-                    if isinstance(raw_changed, int) and not isinstance(raw_changed, bool):
-                        changed_files_count: int | None = raw_changed
-                    elif isinstance(row.get("changed_files"), (list, tuple)):
-                        changed_files_count = len(row["changed_files"])
-                    elif isinstance(proc_map.get("changed_files_count"), int) and not isinstance(
-                        proc_map.get("changed_files_count"), bool
-                    ):
-                        changed_files_count = proc_map["changed_files_count"]
-                    elif isinstance(proc_map.get("changed_files"), (list, tuple)):
-                        changed_files_count = len(proc_map["changed_files"])
-                    else:
-                        changed_files_count = None
-                    active_tasks.append({
-                        "task_id": row["id"],
-                        "name": db_tasks.task_name(
-                            title=row.get("title"),
-                            goal_id=row.get("goal_id"),
-                            requirement=row.get("requirement"),
-                            task_id=row["id"],
-                        ),
-                        "status": status_val,
-                        "group": db_tasks.task_group(status_val).value,
-                        "phase": row.get("phase"),
-                        "project_id": row.get("project_id"),
-                        "project_name": row.get("project_name"),
-                        "has_cost_hold": status_val == "awaiting_budget",
-                        "has_pr": has_pr,
-                        "changed_files_count": changed_files_count,
-                        "created_at": row.get("created_at"),
-                    })
+                proc_rec = row.get("process_record")
+                proc_map = proc_rec if isinstance(proc_rec, Mapping) else {}
+                has_pr = bool(
+                    row.get("has_pr")
+                    or row.get("pr_url")
+                    or row.get("pr_number")
+                    or proc_map.get("has_pr")
+                    or proc_map.get("pr_url")
+                    or proc_map.get("pr_number")
+                )
+                raw_changed = row.get("changed_files_count")
+                if isinstance(raw_changed, int) and not isinstance(raw_changed, bool):
+                    changed_files_count: int | None = raw_changed
+                elif isinstance(row.get("changed_files"), (list, tuple)):
+                    changed_files_count = len(row["changed_files"])
+                elif isinstance(proc_map.get("changed_files_count"), int) and not isinstance(
+                    proc_map.get("changed_files_count"), bool
+                ):
+                    changed_files_count = proc_map["changed_files_count"]
+                elif isinstance(proc_map.get("changed_files"), (list, tuple)):
+                    changed_files_count = len(proc_map["changed_files"])
+                else:
+                    changed_files_count = None
+                active_tasks.append({
+                    "task_id": row["id"],
+                    "name": db_tasks.task_name(
+                        title=row.get("title"),
+                        goal_id=row.get("goal_id"),
+                        requirement=row.get("requirement"),
+                        task_id=row["id"],
+                    ),
+                    "status": status_val,
+                    "group": db_tasks.task_group(status_val).value,
+                    "phase": row.get("phase"),
+                    "project_id": row.get("project_id"),
+                    "project_name": row.get("project_name"),
+                    "has_cost_hold": status_val == "awaiting_budget",
+                    "has_pr": has_pr,
+                    "changed_files_count": changed_files_count,
+                    "created_at": row.get("created_at"),
+                })
         except Exception:
             logger.debug("mobile bootstrap active_tasks unavailable", exc_info=True)
 
@@ -2937,8 +2944,9 @@ class AgentHTTPServer:
             "server_name": self._mobile_server_name(),
             "device_id": device["device_id"] if device is not None else None,
             "device_scope": device.get("scope") if device is not None else None,
-            "event_seq": self._broadcaster.current_event_id,
+            "event_seq": snapshot_event_seq,
             "active_tasks": active_tasks,
+            "active_tasks_truncated": active_tasks_truncated,
             "pending_gates": pending_gates,
             "pending_client_requests": pending_client_requests,
             "pending_desktop_approvals_count": pending_desktop_approvals_count,
@@ -2989,9 +2997,25 @@ class AgentHTTPServer:
                     async with asyncio.timeout(20.0):
                         item = await sub.get()
                 except TimeoutError:
+                    if self._broadcaster.consume_overflow(sub):
+                        payload = json.dumps(
+                            {"reason": "slow_consumer_overflow", "current_id": self._broadcaster.current_event_id},
+                            ensure_ascii=False,
+                        )
+                        writer.write(f"event: resync_required\ndata: {payload}\n\n".encode("utf-8"))
+                        await writer.drain()
+                        return
                     writer.write(b": ping\n\n")
                     await writer.drain()
                     continue
+                if self._broadcaster.consume_overflow(sub):
+                    payload = json.dumps(
+                        {"reason": "slow_consumer_overflow", "current_id": self._broadcaster.current_event_id},
+                        ensure_ascii=False,
+                    )
+                    writer.write(f"event: resync_required\ndata: {payload}\n\n".encode("utf-8"))
+                    await writer.drain()
+                    return
                 if item is None:
                     return
                 eid, tid, ev = item
@@ -3031,13 +3055,18 @@ class AgentHTTPServer:
                 {
                     "server_epoch": self._broadcaster.server_epoch,
                     "seq": self._broadcaster.seq,
-                    "event_id": current_id,
+                    "current_event_id": current_id,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            writer.write(f"retry: 2000\nid: {current_id}\nevent: connected\ndata: {connected_data}\n\n".encode("utf-8"))
+            # Do not attach an SSE ``id:`` line to the handshake frame so clients never
+            # advance their resume cursor past undelivered replay frames.
+            writer.write(f"retry: 2000\nevent: connected\ndata: {connected_data}\n\n".encode("utf-8"))
             await writer.drain()
+
+            loop = asyncio.get_running_loop()
+            last_write = loop.time()
 
             replayed_ids: set[str] = set()
             if last_event_id:
@@ -3062,8 +3091,9 @@ class AgentHTTPServer:
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
-                    writer.write(f"id: {resync_id}\nevent: resync_required\ndata: {resync_data}\n\n".encode("utf-8"))
+                    writer.write(f"event: resync_required\ndata: {resync_data}\n\n".encode("utf-8"))
                     await writer.drain()
+                    last_write = loop.time()
                 else:
                     logger.info("sse.replay.hit replayed=%d last_event_id=%s", len(missed), last_event_id)
                     for eid, tid, ev in missed:
@@ -3075,16 +3105,41 @@ class AgentHTTPServer:
                         frame_data = json.dumps(_serialize(payload), ensure_ascii=False, separators=(",", ":"))
                         writer.write(f"id: {eid}\nevent: {topic}\ndata: {frame_data}\n\n".encode("utf-8"))
                         await writer.drain()
+                        last_write = loop.time()
 
             heartbeat = self._events_stream_heartbeat
+
+            async def _emit_overflow_resync() -> None:
+                resync_id = self._broadcaster.current_event_id
+                resync_data = json.dumps(
+                    {
+                        "reason": "slow_consumer_overflow",
+                        "server_epoch": self._broadcaster.server_epoch,
+                        "seq": self._broadcaster.seq,
+                        "current_event_id": resync_id,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                writer.write(f"event: resync_required\ndata: {resync_data}\n\n".encode("utf-8"))
+                await writer.drain()
+
             while True:
+                remaining = max(0.0, heartbeat - (loop.time() - last_write))
                 try:
-                    async with asyncio.timeout(heartbeat):
+                    async with asyncio.timeout(remaining):
                         item = await sub.get()
                 except TimeoutError:
+                    if self._broadcaster.consume_overflow(sub):
+                        await _emit_overflow_resync()
+                        return
                     writer.write(b": ping\n\n")
                     await writer.drain()
+                    last_write = loop.time()
                     continue
+                if self._broadcaster.consume_overflow(sub):
+                    await _emit_overflow_resync()
+                    return
                 if item is None:
                     return
                 eid, tid, ev = item
@@ -3093,11 +3148,16 @@ class AgentHTTPServer:
                     continue
                 topic = str(ev.get("type") or "task.activity")
                 if topic_filter is not None and topic not in topic_filter:
+                    if (loop.time() - last_write) >= heartbeat:
+                        writer.write(b": ping\n\n")
+                        await writer.drain()
+                        last_write = loop.time()
                     continue
                 payload = {**({"task_id": tid} if tid and tid != "*" and "task_id" not in ev else {}), **ev}
                 frame_data = json.dumps(_serialize(payload), ensure_ascii=False, separators=(",", ":"))
                 writer.write(f"id: {eid}\nevent: {topic}\ndata: {frame_data}\n\n".encode("utf-8"))
                 await writer.drain()
+                last_write = loop.time()
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:

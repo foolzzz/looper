@@ -317,9 +317,14 @@ def _build_task_card(
     first_pass_rate = round(first_pass_seats / len(work_dispatches), 4) if work_dispatches else None
     has_alerts = bool(circuit_break_count > 0 or ignored_mention_rate > 0 or review_rejections > 0)
 
-    # 4. Cost Efficiency (strictly bounded coordination_tax_pct in [0.0, 100.0])
+    # 4. Cost Efficiency (strictly bounded coordination_tax_pct in [0.0, 100.0], ratio in [0.0, 1.0])
     tax_num = coordinator_active_ms + cold_start_ms
     tax_den = coordinator_active_ms + worker_active_ms + cold_start_ms
+    coordination_tax_ratio = (
+        round(_clamp(tax_num / max(1, tax_den), 0.0, 1.0), 4)
+        if tax_den > 0
+        else 0.0
+    )
     coordination_tax_pct = (
         round(_clamp(100.0 * tax_num / max(1, tax_den), 0.0, 100.0), 2)
         if tax_den > 0
@@ -405,6 +410,7 @@ def _build_task_card(
         },
         "cost_efficiency": {
             "coordination_tax_pct": coordination_tax_pct,
+            "coordination_tax_ratio": coordination_tax_ratio,
             "total_cost_usd": total_cost_usd,
             "wasted_cost_usd": wasted_cost_usd,
             "wasted_active_ms": wasted_active_ms,
@@ -536,6 +542,11 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
     active_wall_ms = sum(c["delivery_speed"]["active_wall_clock_ms"] for c in cards)
 
     tax_den = coord_ms + worker_ms + cold_ms
+    coordination_tax_ratio = (
+        round(_clamp((coord_ms + cold_ms) / max(1, tax_den), 0.0, 1.0), 4)
+        if tax_den > 0
+        else 0.0
+    )
     coordination_tax_pct = (
         round(_clamp(100.0 * (coord_ms + cold_ms) / max(1, tax_den), 0.0, 100.0), 2)
         if tax_den > 0
@@ -569,6 +580,7 @@ def _aggregate_cards(cards: list[dict[str, Any]]) -> dict[str, Any]:
         "peer_broadcast_count": peer_broadcasts,
         "peer_resolution_rate": peer_resolution_rate,
         "coordination_tax_pct": coordination_tax_pct,
+        "coordination_tax_ratio": coordination_tax_ratio,
         "effective_concurrency_ratio": ecr,
         "prompt_cache_hit_rate": prompt_cache_hit_rate,
         "first_pass_rate": first_pass_rate,

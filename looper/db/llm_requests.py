@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from copy import copy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -1013,8 +1014,10 @@ async def list_requests(*, record_id: int | None = None, agent_id: str | None = 
 class MissingRequestPart(Exception):
     """A captured request cannot be reconstructed; never serve a partial body."""
 
-    def __init__(self, request_id: int):
-        super().__init__(f"model request {request_id} has a missing body part")
+    def __init__(self, request_id: int, *, missing_parts: Sequence[str] = ()):
+        self.request_id = int(request_id)
+        self.missing_parts: tuple[str, ...] = tuple(str(p) for p in missing_parts if p)
+        super().__init__(f"model request {self.request_id} has a missing body part")
 
 
 # The predecessor is independent of the export filter and its id cursor: insert order can differ from capture time.
@@ -1107,8 +1110,9 @@ async def _restore(rows, conn) -> list[dict[str, Any]]:
             item["request_body"] = join_request(
                 skeleton, by_route.get(item["route_id"], {}), item["path"], blobs=blobs_map
             )
-        except KeyError:
-            raise MissingRequestPart(item["id"]) from None
+        except KeyError as exc:
+            missing = (str(exc.args[0]),) if exc.args else ()
+            raise MissingRequestPart(item["id"], missing_parts=missing) from None
         result.append(item)
     return result
 

@@ -46,7 +46,9 @@ SCHEMAS = {
     "OperatorChatAnswerDelta": _object({"text": _STR}, closed=True),
     "OperatorChatAnswerThinking": _object({"delta": _STR}, closed=True),
     "OperatorChatAnswerFinal": _object({"text": _STR,
-        "response": _object({"message": _STR}, closed=True), "outcome": _STR}, closed=True),
+        "response": _object({"message": _STR}, closed=True), "outcome": _STR,
+        "persisted": {"type": "boolean"}, "save_failed": {"type": "boolean"},
+        "persistence_error": _NULL_STR}, ["text", "response", "outcome"], closed=True),
     "OperatorChatTurnStarted": _object({"can_stop": {"type": "boolean"}, "can_steer": {"type": "boolean"}}, closed=True),
     "OperatorChatAgentPhase": _object({"label": _STR, "activity": _STR, "tool": _STR,
         "steer": {"enum": ["merged", "queued"]}}, ["label"], closed=True),
@@ -92,6 +94,10 @@ SCHEMAS = {
     "OperatorChatMessage": _object({"message_id": _STR, "role": {"const": "assistant"},
         "content": _STR, "created_at": _STR}, closed=True),
     "OperatorChatHeartbeat": _object({}, closed=True),
+    "OperatorChatError": _object({"code": _STR, "message": _STR, "reply_id": _STR, "persisted": {"type": "boolean"}},
+        ["message"], closed=True),
+    "OperatorChatResyncRequired": _object({"reason": _STR, "correlation_id": _STR, "current_event_id": _NULL_STR},
+        ["reason", "correlation_id"], closed=True),
     # The adapter forwards other bus messages with their original payload fields.
     "OperatorChatSystemEvent": _object({"type": _STR}),
 }
@@ -99,7 +105,8 @@ _EVENTS = {kind: {"data": {"$ref": "#/components/schemas/OperatorChat" + name}} 
     ("answer.delta", "AnswerDelta"), ("answer.thinking", "AnswerThinking"), ("answer.final", "AnswerFinal"),
     ("turn.started", "TurnStarted"), ("agent.phase", "AgentPhase"),
     ("agent.tool.start", "AgentToolStart"), ("agent.tool", "AgentTool"), ("task.event", "TaskEvent"),
-    ("chat.message", "Message"), ("heartbeat", "Heartbeat"), ("system.event", "SystemEvent"))}
+    ("chat.message", "Message"), ("heartbeat", "Heartbeat"), ("error", "Error"),
+    ("resync_required", "ResyncRequired"), ("system.event", "SystemEvent"))}
 RESULTS = {}
 
 
@@ -128,10 +135,10 @@ OPERATIONS = (
                     ["filename", "content_base64"], closed=True)), "maxItems": PER_MESSAGE_MAX}},
             ["text"], closed=True), _object({"correlation_id": _STR}, closed=True),
         risk="write", operator_only=True),
-    _stream("reply_events", {"correlation_id": _ID}, ["correlation_id"],
+    _stream("reply_events", {"correlation_id": _ID, "last_event_id": _NULL_STR}, ["correlation_id"],
         "Follow one dashboard reply until its final answer or timeout; unknown correlations end immediately.",
         ("answer.delta", "answer.thinking", "answer.final", "turn.started", "agent.phase", "heartbeat",
-         "system.event", "agent.tool.start", "agent.tool", "task.event")),
+         "error", "resync_required", "system.event", "agent.tool.start", "agent.tool", "task.event")),
     _stream("thread_events", {"session_id": _ID, "manager": _STR}, ["session_id"],
         "Follow saved answers and autonomous messages in an open dashboard thread, checking its Manager owner.",
         ("chat.message", "task.event", "heartbeat")),
@@ -146,13 +153,19 @@ class _LiveWorkerChatSink:
         self._correlation_id = correlation_id
         self._session_id = session_id
         self._message_id = message_id
-        self._finalized = False
+        self._persisted = False
+        self._notified_chat = False
+        self._notified_final = False
 
     def set_session_id(self, session_id: str) -> None:
         self._session_id = session_id
 
     def _push(self, kind: str, payload: dict) -> None:
         if self._adapter is None:
+            return
+        publish_fn = getattr(self._adapter, "publish_sse_event", None)
+        if callable(publish_fn):
+            publish_fn(self._correlation_id, {"kind": kind, "payload": payload})
             return
         sse_q = getattr(self._adapter, "_sse_queues", {}).get(self._correlation_id)
         if sse_q is not None:
@@ -182,20 +195,37 @@ class _LiveWorkerChatSink:
         })
 
     async def on_final(self, text: str, outcome: str = "answered") -> None:
-        if self._finalized:
+        if self._persisted and self._notified_final:
             return
-        self._finalized = True
         reply_id = reply_message_id(self._message_id)
-        try:
-            await db_chat.save_message(
-                session_id=self._session_id,
-                message_id=reply_id,
-                role="assistant",
-                content=text,
-            )
-        except Exception:
-            logger.debug("failed to persist live worker assistant reply", exc_info=True)
-        if self._adapter is not None:
+        if not self._persisted:
+            try:
+                await db_chat.save_message(
+                    session_id=self._session_id,
+                    message_id=reply_id,
+                    role="assistant",
+                    content=text,
+                )
+                self._persisted = True
+            except Exception as exc:
+                logger.warning("failed to persist live worker assistant reply %s", reply_id, exc_info=True)
+                err_text = str(exc) or type(exc).__name__
+                self._push("error", {
+                    "code": "persistence_failed",
+                    "message": f"failed to persist assistant reply: {err_text}",
+                    "reply_id": reply_id,
+                    "persisted": False,
+                })
+                self._push("answer.final", {
+                    "text": text,
+                    "response": {"message": text},
+                    "outcome": "persistence_failed",
+                    "persisted": False,
+                    "save_failed": True,
+                    "persistence_error": err_text,
+                })
+                return
+        if self._adapter is not None and not self._notified_chat:
             chats = getattr(self._adapter, "_chats", None)
             if chats is not None:
                 chats.publish(self._session_id, {
@@ -207,11 +237,32 @@ class _LiveWorkerChatSink:
                         "created_at": datetime.now(timezone.utc).isoformat(),
                     },
                 })
-        self._push("answer.final", {
-            "text": text,
-            "response": {"message": text},
-            "outcome": outcome,
-        })
+            self._notified_chat = True
+        if not self._notified_final:
+            self._notified_final = True
+            self._push("answer.final", {
+                "text": text,
+                "response": {"message": text},
+                "outcome": outcome,
+                "persisted": True,
+            })
+
+
+_LIVE_CHAT_IDEMPOTENCY_MAX = 2048
+_LIVE_CHAT_IDEMPOTENCY: OrderedDict[tuple[str, ...], dict[str, str]] = OrderedDict()
+_LIVE_CHAT_IDEMPOTENCY_LOCKS: dict[tuple[str, ...], asyncio.Lock] = {}
+
+
+def _live_chat_idempotency_key(target_arg: dict, message_id: str) -> tuple[str, ...]:
+    kind = str(target_arg.get("kind") or "")
+    if kind == "live_worker":
+        return ("live_worker", str(target_arg.get("dispatch_id") or ""), message_id)
+    return (
+        "specialist",
+        str(target_arg.get("specialist_id") or ""),
+        str(target_arg.get("project_id") or ""),
+        message_id,
+    )
 
 
 async def _deliver_live_worker_chat(
@@ -233,57 +284,122 @@ async def _deliver_live_worker_chat(
     if pool is None:
         raise OpError(ErrorCode.UNAVAILABLE, "live worker pool is not running")
     adapter = getattr(server, "_web_adapter", None)
-    msg_id = message_id or uuid4().hex
-    correlation_id = (
-        await adapter.begin_reply(None, msg_id, persist=False)
-        if adapter is not None
-        else str(uuid4())
-    )
-    # Create sink with a placeholder thread until operator_send resolves the exact dispatch_id.
-    initial_thread = (
-        db_chat.worker_chat_thread(str(target_arg["dispatch_id"]))
-        if target_arg.get("kind") == "live_worker" and target_arg.get("dispatch_id")
-        else (session_id or f"{db_chat.WORKER_CHAT_PREFIX}pending")
-    )
-    sink = _LiveWorkerChatSink(adapter, correlation_id, initial_thread, msg_id)
-    user_saved = False
+    explicit_msg_id = message_id.strip() if isinstance(message_id, str) and message_id.strip() else None
+    msg_id = explicit_msg_id or uuid4().hex
 
-    async def _persist_user_before_launch(resolved_thread: str) -> None:
-        nonlocal user_saved
-        if user_saved:
-            return
-        sink.set_session_id(resolved_thread)
-        user_saved = True
+    idem_key = _live_chat_idempotency_key(target_arg, explicit_msg_id) if explicit_msg_id is not None else None
+    lock = _LIVE_CHAT_IDEMPOTENCY_LOCKS.setdefault(idem_key, asyncio.Lock()) if idem_key is not None else None
+
+    async def _execute() -> dict[str, str]:
+        if idem_key is not None and idem_key in _LIVE_CHAT_IDEMPOTENCY:
+            _LIVE_CHAT_IDEMPOTENCY.move_to_end(idem_key)
+            return {"correlation_id": _LIVE_CHAT_IDEMPOTENCY[idem_key]["correlation_id"]}
+
+        # Durable duplicate guard for known live_worker threads (e.g. after server restart).
+        if (
+            explicit_msg_id is not None
+            and target_arg.get("kind") == "live_worker"
+            and target_arg.get("dispatch_id")
+            and hasattr(db_chat, "has_message")
+        ):
+            known_thread = db_chat.worker_chat_thread(str(target_arg["dispatch_id"]))
+            try:
+                already_saved = await db_chat.has_message(known_thread, explicit_msg_id)
+            except Exception:
+                already_saved = False
+            if already_saved:
+                correlation_id = (
+                    await adapter.begin_reply(None, msg_id, persist=False)
+                    if adapter is not None
+                    else str(uuid4())
+                )
+                if adapter is not None and hasattr(adapter, "publish_sse_event"):
+                    adapter.publish_sse_event(
+                        correlation_id,
+                        {"kind": "task.event", "payload": {"kind": "accepted", "reason": "duplicate"}},
+                    )
+                    adapter.publish_sse_event(
+                        correlation_id,
+                        {"kind": "answer.final", "payload": {"text": "", "response": {"message": ""}, "outcome": "duplicate"}},
+                    )
+                if idem_key is not None:
+                    _LIVE_CHAT_IDEMPOTENCY[idem_key] = {"correlation_id": correlation_id}
+                    _LIVE_CHAT_IDEMPOTENCY.move_to_end(idem_key)
+                    while len(_LIVE_CHAT_IDEMPOTENCY) > _LIVE_CHAT_IDEMPOTENCY_MAX:
+                        _LIVE_CHAT_IDEMPOTENCY.popitem(last=False)
+                return {"correlation_id": correlation_id}
+
+        correlation_id = (
+            await adapter.begin_reply(None, msg_id, persist=False)
+            if adapter is not None
+            else str(uuid4())
+        )
+        # Create sink with a placeholder thread until operator_send resolves the exact dispatch_id.
+        initial_thread = (
+            db_chat.worker_chat_thread(str(target_arg["dispatch_id"]))
+            if target_arg.get("kind") == "live_worker" and target_arg.get("dispatch_id")
+            else (session_id or f"{db_chat.WORKER_CHAT_PREFIX}pending")
+        )
+        sink = _LiveWorkerChatSink(adapter, correlation_id, initial_thread, msg_id)
+        user_saved = False
+
+        async def _persist_user_before_launch(resolved_thread: str) -> None:
+            nonlocal user_saved
+            if user_saved:
+                return
+            sink.set_session_id(resolved_thread)
+            user_saved = True
+            try:
+                await db_chat.save_message(
+                    session_id=resolved_thread,
+                    message_id=msg_id,
+                    role="user",
+                    content=text,
+                )
+            except Exception:
+                logger.debug("failed to persist live worker user chat message", exc_info=True)
+
         try:
-            await db_chat.save_message(
-                session_id=resolved_thread,
+            res = await pool.operator_send(
+                target_kind=str(target_arg["kind"]),
+                text=text,
+                dispatch_id=target_arg.get("dispatch_id"),
+                specialist_id=target_arg.get("specialist_id"),
+                project_id=target_arg.get("project_id"),
+                delivery=delivery,
                 message_id=msg_id,
-                role="user",
-                content=text,
+                chat_sink=sink,
+                before_launch=_persist_user_before_launch,
             )
         except Exception:
-            logger.debug("failed to persist live worker user chat message", exc_info=True)
+            if adapter is not None and hasattr(adapter, "close_sse_stream"):
+                try:
+                    adapter.close_sse_stream(correlation_id, force=True)
+                except TypeError:
+                    adapter.close_sse_stream(correlation_id)
+            raise
 
-    try:
-        res = await pool.operator_send(
-            target_kind=str(target_arg["kind"]),
-            text=text,
-            dispatch_id=target_arg.get("dispatch_id"),
-            specialist_id=target_arg.get("specialist_id"),
-            project_id=target_arg.get("project_id"),
-            delivery=delivery,
-            message_id=msg_id,
-            chat_sink=sink,
-            before_launch=_persist_user_before_launch,
-        )
-    except Exception:
-        if adapter is not None and hasattr(adapter, "close_sse_stream"):
-            adapter.close_sse_stream(correlation_id)
-        raise
+        resolved_thread = str(res["session_id"])
+        await _persist_user_before_launch(resolved_thread)
+        if idem_key is not None:
+            _LIVE_CHAT_IDEMPOTENCY[idem_key] = {
+                "correlation_id": correlation_id,
+                "dispatch_id": str(res.get("dispatch_id") or ""),
+                "session_id": resolved_thread,
+            }
+            _LIVE_CHAT_IDEMPOTENCY.move_to_end(idem_key)
+            while len(_LIVE_CHAT_IDEMPOTENCY) > _LIVE_CHAT_IDEMPOTENCY_MAX:
+                _LIVE_CHAT_IDEMPOTENCY.popitem(last=False)
+        return {"correlation_id": correlation_id}
 
-    resolved_thread = str(res["session_id"])
-    await _persist_user_before_launch(resolved_thread)
-    return {"correlation_id": correlation_id}
+    if lock is not None:
+        async with lock:
+            try:
+                return await _execute()
+            finally:
+                if not lock.locked() and len(_LIVE_CHAT_IDEMPOTENCY_LOCKS) > _LIVE_CHAT_IDEMPOTENCY_MAX:
+                    _LIVE_CHAT_IDEMPOTENCY_LOCKS.pop(idem_key, None)
+    return await _execute()
 
 
 async def run(server, operation, arguments, principal, headers):
@@ -405,18 +521,22 @@ async def _coalesce_reply_events(
     pending_field: str | None = None
     pending_chunks: list[str] = []
     pending_len = 0
+    pending_event_id: str | None = None
     flush_deadline = 0.0
     next_task: asyncio.Task | None = None
 
     def take_pending() -> dict | None:
-        nonlocal pending_kind, pending_field, pending_chunks, pending_len
+        nonlocal pending_kind, pending_field, pending_chunks, pending_len, pending_event_id
         if pending_kind is None or pending_field is None:
             return None
-        ev = {"kind": pending_kind, "payload": {pending_field: "".join(pending_chunks)}}
+        ev: dict = {"kind": pending_kind, "payload": {pending_field: "".join(pending_chunks)}}
+        if pending_event_id is not None:
+            ev["_event_id"] = pending_event_id
         pending_kind = None
         pending_field = None
         pending_chunks = []
         pending_len = 0
+        pending_event_id = None
         return ev
 
     try:
@@ -462,10 +582,13 @@ async def _coalesce_reply_events(
                     pending_field = field
                     pending_chunks = [chunk]
                     pending_len = len(chunk)
+                    pending_event_id = event.get("_event_id") if isinstance(event.get("_event_id"), str) else None
                     flush_deadline = loop.time() + window
                 else:
                     pending_chunks.append(chunk)
                     pending_len += len(chunk)
+                    if isinstance(event.get("_event_id"), str):
+                        pending_event_id = event["_event_id"]
                 if window <= 0 or pending_len >= max_chars:
                     flushed = take_pending()
                     if flushed is not None:
@@ -503,8 +626,17 @@ class ReplyEventReplayStore:
         self._max_correlations = max(1, int(max_correlations))
         self._clock = clock
         self._rings: OrderedDict[str, deque[tuple[str, int, float, str, dict]]] = OrderedDict()
-        self._seqs: dict[str, int] = {}
-        self._evicted: dict[str, int] = {}
+        # Monotonic per-correlation sequence and eviction watermarks retained across ring evictions
+        # so re-created rings never reuse an earlier sequence number under the same correlation_id.
+        self._seqs: OrderedDict[str, int] = OrderedDict()
+        self._evicted: OrderedDict[str, int] = OrderedDict()
+
+    def _cap_watermarks(self) -> None:
+        cap = max(self._max_correlations * 16, 4096)
+        while len(self._seqs) > cap:
+            self._seqs.popitem(last=False)
+        while len(self._evicted) > cap:
+            self._evicted.popitem(last=False)
 
     @staticmethod
     def parse_cursor(correlation_id: str, last_event_id: str | None) -> int | None:
@@ -524,8 +656,11 @@ class ReplyEventReplayStore:
             ring = self._rings[cid]
             if ring and (now - ring[-1][2]) > self._ttl_seconds:
                 self._rings.pop(cid, None)
-                self._seqs.pop(cid, None)
-                self._evicted.pop(cid, None)
+                last_seq = self._seqs.get(cid, 0)
+                if last_seq > 0:
+                    self._evicted[cid] = max(self._evicted.get(cid, 0), last_seq)
+                    self._evicted.move_to_end(cid)
+                self._cap_watermarks()
 
     def record(self, correlation_id: str, kind: str, payload: dict) -> str:
         now = self._clock()
@@ -534,8 +669,10 @@ class ReplyEventReplayStore:
         if ring is None:
             while len(self._rings) >= self._max_correlations:
                 old_cid, _ = self._rings.popitem(last=False)
-                self._seqs.pop(old_cid, None)
-                self._evicted.pop(old_cid, None)
+                old_seq = self._seqs.get(old_cid, 0)
+                if old_seq > 0:
+                    self._evicted[old_cid] = max(self._evicted.get(old_cid, 0), old_seq)
+                    self._evicted.move_to_end(old_cid)
             ring = deque(maxlen=self._ring_size)
             self._rings[correlation_id] = ring
         else:
@@ -543,10 +680,13 @@ class ReplyEventReplayStore:
 
         seq = self._seqs.get(correlation_id, 0) + 1
         self._seqs[correlation_id] = seq
+        self._seqs.move_to_end(correlation_id)
         event_id = f"{correlation_id}:{seq}"
         if len(ring) == self._ring_size:
             self._evicted[correlation_id] = max(self._evicted.get(correlation_id, 0), ring[0][1])
+            self._evicted.move_to_end(correlation_id)
         ring.append((event_id, seq, now, kind, dict(payload)))
+        self._cap_watermarks()
         return event_id
 
     def replay_since(
@@ -592,6 +732,13 @@ async def stream(server, operation, arguments, principal, headers, writer):
                 raise await server._foreign_thread_error(owner)
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                  b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
+    adapter = server._web_adapter
+    producer_owned = bool(
+        correlation_id is not None
+        and hasattr(adapter, "has_reply_stream")
+        and adapter.has_reply_stream(correlation_id)
+    )
+    resume_after_seq = 0
     if correlation_id is not None:
         raw_last_id = (
             (headers.get("last-event-id") if headers else None)
@@ -603,29 +750,61 @@ async def stream(server, operation, arguments, principal, headers, writer):
 
             resume_on = await _worktree_diff.is_sse_resume_enabled()
             if not resume_on:
-                missed, needs_resync, reason = [], True, "resume_disabled"
+                missed_frames: list[tuple[str, str, dict]] = []
+                needs_resync, reason = True, "resume_disabled"
+            elif producer_owned:
+                missed_raw, needs_resync, reason = adapter.replay_reply_stream(correlation_id, raw_last_id)
+                missed_frames = [(eid, str(ev.get("kind", "message")), ev.get("payload", {})) for eid, _, ev in missed_raw]
+                if missed_raw:
+                    resume_after_seq = missed_raw[-1][1]
+                elif not needs_resync:
+                    parsed_seq = ReplyEventReplayStore.parse_cursor(correlation_id, raw_last_id)
+                    resume_after_seq = parsed_seq or 0
             else:
-                missed, needs_resync, reason = _REPLY_REPLAY_STORE.replay_since(correlation_id, raw_last_id)
+                missed_frames, needs_resync, reason = _REPLY_REPLAY_STORE.replay_since(correlation_id, raw_last_id)
             if needs_resync:
+                current_id = (
+                    adapter.current_reply_event_id(correlation_id)
+                    if producer_owned and hasattr(adapter, "current_reply_event_id")
+                    else _REPLY_REPLAY_STORE.current_event_id(correlation_id)
+                )
                 resync_payload = json.dumps(
                     {
                         "reason": reason or "stale_cursor",
                         "correlation_id": correlation_id,
-                        "current_event_id": _REPLY_REPLAY_STORE.current_event_id(correlation_id),
+                        "current_event_id": current_id,
                     },
                     ensure_ascii=False,
                 )
                 writer.write(f"event: resync_required\ndata: {resync_payload}\n\n".encode("utf-8"))
                 await writer.drain()
+                if not producer_owned and not adapter.has_sse_stream(correlation_id):
+                    return
             else:
-                for eid, kind, ev_payload in missed:
+                saw_replayed_terminal = False
+                for eid, kind, ev_payload in missed_frames:
                     payload = json.dumps(ev_payload, ensure_ascii=False)
                     writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
                     await writer.drain()
+                    if kind in ("answer.final", "turn.completed", "turn.failed"):
+                        saw_replayed_terminal = True
+                if saw_replayed_terminal:
+                    return
 
-    events = (server._web_adapter.iter_chat_events(session_id) if correlation_id is None
-              else server._web_adapter.iter_sse_events(correlation_id))
+    if correlation_id is None:
+        events = adapter.iter_chat_events(session_id)
+    elif producer_owned:
+        events = adapter.iter_sse_events(
+            correlation_id,
+            after_seq=resume_after_seq,
+            preserve_on_disconnect=True,
+            include_event_id=True,
+        )
+    else:
+        events = adapter.iter_sse_events(correlation_id)
     source = events if correlation_id is None else _coalesce_reply_events(events)
+    saw_terminal = False
+    disconnected = False
     try:
         # Enter the generator before the first await so cancellation always runs its unsubscribe finally.
         async for event in source:
@@ -633,17 +812,40 @@ async def stream(server, operation, arguments, principal, headers, writer):
             raw_payload = event.get("payload", {})
             payload = json.dumps(raw_payload, ensure_ascii=False)
             if correlation_id is not None:
-                eid = _REPLY_REPLAY_STORE.record(correlation_id, kind, raw_payload if isinstance(raw_payload, dict) else {})
+                if kind in ("answer.final", "turn.completed", "turn.failed"):
+                    saw_terminal = True
+                eid = event.get("_event_id") if isinstance(event, dict) else None
+                if not isinstance(eid, str) or not eid:
+                    eid = _REPLY_REPLAY_STORE.record(
+                        correlation_id, kind, raw_payload if isinstance(raw_payload, dict) else {}
+                    )
                 writer.write(f"event: {kind}\ndata: {payload}\nid: {eid}\n\n".encode("utf-8"))
             else:
                 writer.write(f"event: {kind}\ndata: {payload}\n\n".encode("utf-8"))
             await writer.drain()
+        if correlation_id is not None and producer_owned and not saw_terminal:
+            current_id = (
+                adapter.current_reply_event_id(correlation_id)
+                if hasattr(adapter, "current_reply_event_id")
+                else _REPLY_REPLAY_STORE.current_event_id(correlation_id)
+            )
+            resync_payload = json.dumps(
+                {
+                    "reason": "stream_ended_without_terminal",
+                    "correlation_id": correlation_id,
+                    "current_event_id": current_id,
+                },
+                ensure_ascii=False,
+            )
+            writer.write(f"event: resync_required\ndata: {resync_payload}\n\n".encode("utf-8"))
         await writer.drain()
-    except ConnectionError:
-        pass
+    except (ConnectionError, asyncio.CancelledError):
+        disconnected = True
+        if isinstance(asyncio.current_task(), asyncio.Task) and asyncio.current_task().cancelling():
+            raise
     finally:
         if source is not events:
             await source.aclose()
         await events.aclose()
-        if correlation_id is not None:
-            server._web_adapter.close_sse_stream(correlation_id)
+        if correlation_id is not None and (saw_terminal or not producer_owned or not disconnected):
+            adapter.close_sse_stream(correlation_id)

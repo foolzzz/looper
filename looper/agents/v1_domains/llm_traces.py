@@ -201,7 +201,12 @@ OPERATIONS = (
         "Inspect one recorded LLM request in structured, secret-redacted sections. Returns system blocks, tools schema, messages, thinking, response, cache hit/miss and context occupancy.",
         _object(
             {
-                "request_id": {"type": "integer", "minimum": 1},
+                "request_id": {
+                    "oneOf": [
+                        {"type": "integer", "minimum": 1},
+                        {"type": "string", "pattern": "^[1-9][0-9]*$"},
+                    ]
+                },
                 "include_raw_json": _BOOL,
             },
             ["request_id"],
@@ -220,8 +225,18 @@ OPERATIONS = (
         "Compute an adjacent-turn Prompt Diff to locate KV-cache prefix breaks and token bloat. Compares two recorded LLM requests in system -> tools -> messages prefix order.",
         _object(
             {
-                "base_request_id": {"type": "integer", "minimum": 1},
-                "target_request_id": {"type": "integer", "minimum": 1},
+                "base_request_id": {
+                    "oneOf": [
+                        {"type": "integer", "minimum": 1},
+                        {"type": "string", "pattern": "^[1-9][0-9]*$"},
+                    ]
+                },
+                "target_request_id": {
+                    "oneOf": [
+                        {"type": "integer", "minimum": 1},
+                        {"type": "string", "pattern": "^[1-9][0-9]*$"},
+                    ]
+                },
             },
             ["base_request_id", "target_request_id"],
             closed=True,
@@ -232,6 +247,16 @@ OPERATIONS = (
         level=ActionLevel.INSIDE,
     ),
 )
+
+
+def _parse_positive_request_id(value: Any, field: str) -> int:
+    if type(value) is int and value >= 1:
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.isdigit() and not raw.startswith("0"):
+            return int(raw)
+    raise OpError(ErrorCode.INVALID, f"{field} must be a positive integer", field=field)
 
 
 async def run(
@@ -270,14 +295,14 @@ async def run(
             return _plain(res)
         if op_id == "llm_traces.request_detail":
             res = await trace_inspector.get_request_detail(
-                request_id=int(arguments["request_id"]),
+                request_id=_parse_positive_request_id(arguments["request_id"], "request_id"),
                 include_raw_json=bool(arguments.get("include_raw_json", False)),
             )
             return _plain(res)
         if op_id == "llm_traces.diff_turns":
             res = await trace_inspector.diff_turns(
-                base_request_id=int(arguments["base_request_id"]),
-                target_request_id=int(arguments["target_request_id"]),
+                base_request_id=_parse_positive_request_id(arguments["base_request_id"], "base_request_id"),
+                target_request_id=_parse_positive_request_id(arguments["target_request_id"], "target_request_id"),
             )
             return _plain(res)
     except PublicOpError:
