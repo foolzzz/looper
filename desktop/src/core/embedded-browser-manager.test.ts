@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   EmbeddedBrowserManager,
   type EmbeddedBrowserBounds,
@@ -456,5 +456,57 @@ describe("EmbeddedBrowserManager", () => {
       { forwardId: "fwd-1", tabId: t1.tab!.tabId },
       { forwardId: "fwd-2", tabId: t2.tab!.tabId },
     ]);
+  });
+
+  it("rolls back tab registration and closes view when initial loadURL fails", async () => {
+    const closedViews: number[] = [];
+    const teardownSpy = vi.fn();
+    let seq = 0;
+    const manager = new EmbeddedBrowserManager({
+      getHostWindow: () => null,
+      getSessionForPartition: () => ({
+        setPermissionRequestHandler: vi.fn(),
+        setPermissionCheckHandler: vi.fn(),
+        webRequest: { onBeforeRequest: vi.fn() },
+      }),
+      createView: () => {
+        const id = ++seq;
+        let destroyed = false;
+        return {
+          setBounds: vi.fn(),
+          webContents: {
+            loadURL: vi.fn(async () => {
+              throw new Error("ERR_CONNECTION_REFUSED");
+            }),
+            reload: vi.fn(),
+            getURL: () => "",
+            getTitle: () => "",
+            executeJavaScript: vi.fn(async () => null),
+            capturePage: vi.fn(async () => ({ toPNG: () => Buffer.alloc(0) })),
+            setWindowOpenHandler: vi.fn(),
+            on: vi.fn(),
+            isDestroyed: () => destroyed,
+            close: vi.fn(() => {
+              destroyed = true;
+              closedViews.push(id);
+            }),
+          },
+        };
+      },
+      onRemotePreviewTeardown: teardownSpy,
+    });
+
+    const res = await manager.openTab({
+      worktreeKey: "wt-fail",
+      url: "http://127.0.0.1:41999",
+      remotePreview: { forwardId: "fwd-fail", hostId: "devbox-1", remotePort: 5173 },
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("ERR_CONNECTION_REFUSED");
+    expect(manager.listTabs()).toHaveLength(0);
+    expect(manager.findTabByForwardId("fwd-fail")).toBeNull();
+    expect(closedViews).toEqual([1]);
+    expect(teardownSpy).not.toHaveBeenCalled();
   });
 });

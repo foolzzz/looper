@@ -76,31 +76,93 @@ export function isLoginRedirectUrl(navUrl: string, targetUrl: string): boolean {
   }
 }
 
+const SAFE_STORAGE_ENC_PREFIX = "v1:enc:";
+const SAFE_STORAGE_PLAIN_PREFIX = "v1:plain:";
+
+export type SecretDecodeStatus = "ok" | "unavailable" | "corrupt" | "empty";
+
+export interface SecretDecodeResult {
+  status: SecretDecodeStatus;
+  value: string | null;
+}
+
+function isLikelyPlaintextToken(buf: Buffer): boolean {
+  if (buf.length === 0) return false;
+  const text = buf.toString("utf8");
+  if (text.includes("\uFFFD")) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return Buffer.from(text, "utf8").equals(buf);
+}
+
 export function encryptSecretSafe(plaintext: string, storage: SafeStorageLike): string {
   try {
     if (storage.isEncryptionAvailable()) {
-      return storage.encryptString(plaintext).toString("base64");
+      return `${SAFE_STORAGE_ENC_PREFIX}${storage.encryptString(plaintext).toString("base64")}`;
     }
   } catch {
-    // Fall back to base64 if OS keychain access fails (e.g. after ad-hoc rebuild cdhash change).
+    // Fall back to explicit plain-base64 envelope if OS keychain access fails.
   }
-  return Buffer.from(plaintext, "utf8").toString("base64");
+  return `${SAFE_STORAGE_PLAIN_PREFIX}${Buffer.from(plaintext, "utf8").toString("base64")}`;
+}
+
+export function decryptSecretSafeDetailed(
+  encoded: string | null | undefined,
+  storage: SafeStorageLike,
+): SecretDecodeResult {
+  if (!encoded) {
+    return { status: "empty", value: null };
+  }
+  if (encoded.startsWith(SAFE_STORAGE_ENC_PREFIX)) {
+    if (!storage.isEncryptionAvailable()) {
+      return { status: "unavailable", value: null };
+    }
+    try {
+      const buf = Buffer.from(encoded.slice(SAFE_STORAGE_ENC_PREFIX.length), "base64");
+      return { status: "ok", value: storage.decryptString(buf) };
+    } catch {
+      return { status: "corrupt", value: null };
+    }
+  }
+  if (encoded.startsWith(SAFE_STORAGE_PLAIN_PREFIX)) {
+    try {
+      const buf = Buffer.from(encoded.slice(SAFE_STORAGE_PLAIN_PREFIX.length), "base64");
+      return { status: "ok", value: buf.toString("utf8") };
+    } catch {
+      return { status: "corrupt", value: null };
+    }
+  }
+  // Legacy unprefixed payload: handle gracefully without misinterpreting ciphertext as UTF-8.
+  try {
+    const buf = Buffer.from(encoded, "base64");
+    if (storage.isEncryptionAvailable()) {
+      try {
+        return { status: "ok", value: storage.decryptString(buf) };
+      } catch {
+        if (isLikelyPlaintextToken(buf)) {
+          return { status: "ok", value: buf.toString("utf8") };
+        }
+        return { status: "corrupt", value: null };
+      }
+    }
+    if (isLikelyPlaintextToken(buf)) {
+      return { status: "ok", value: buf.toString("utf8") };
+    }
+    return { status: "unavailable", value: null };
+  } catch {
+    return { status: "corrupt", value: null };
+  }
 }
 
 export function decryptSecretSafe(
   encoded: string | null | undefined,
   storage: SafeStorageLike,
 ): string | null {
-  if (!encoded) return null;
-  try {
-    const buf = Buffer.from(encoded, "base64");
-    if (storage.isEncryptionAvailable()) {
-      return storage.decryptString(buf);
-    }
-    return buf.toString("utf8");
-  } catch {
-    return null;
-  }
+  return decryptSecretSafeDetailed(encoded, storage).value;
 }
 
 export function parseSetCookieHeader(
@@ -176,6 +238,7 @@ export class LocalAutoAuthGuard {
   private attemptTimestamps: number[] = [];
   private lastAttemptAt = 0;
   private inFlight = false;
+  private inFlightPromise: Promise<boolean> | null = null;
 
   constructor(options?: {
     maxAttempts?: number;
@@ -211,12 +274,35 @@ export class LocalAutoAuthGuard {
     this.attemptTimestamps.push(now);
     this.lastAttemptAt = now;
     this.inFlight = true;
-    try {
-      const ok = await action();
-      return { ok };
-    } finally {
-      this.inFlight = false;
+    const promise = (async () => {
+      try {
+        return await action();
+      } finally {
+        this.inFlight = false;
+        this.inFlightPromise = null;
+      }
+    })();
+    this.inFlightPromise = promise;
+    const ok = await promise;
+    return { ok };
+  }
+
+  /**
+   * Coalesces concurrent recovery callers onto the same in-flight auth exchange
+   * so multiple windows losing their session simultaneously all receive the outcome.
+   */
+  async runCoalesced(
+    action: () => Promise<boolean>,
+  ): Promise<{ ok: boolean; shared?: boolean; skipped?: "rate_limited" }> {
+    if (this.inFlightPromise) {
+      const ok = await this.inFlightPromise;
+      return { ok, shared: true };
     }
+    const res = await this.run(action);
+    if (res.skipped === "rate_limited") {
+      return { ok: false, skipped: "rate_limited" };
+    }
+    return { ok: res.ok };
   }
 }
 

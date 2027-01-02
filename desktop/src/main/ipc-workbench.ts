@@ -806,8 +806,11 @@ export async function startRemotePortForward(
   }
 }
 
+const inFlightRemoteForwardStops = new Map<string, Promise<RemotePortForwardStopResult>>();
+
 /**
  * Stops an active SSH port forward via `POST /api/v1/remote_worktree/port_forward_stop`.
+ * Concurrent stop requests for the same origin and forwardId share one in-flight request.
  */
 export async function stopRemotePortForward(
   auth: ServerAuthParams,
@@ -826,40 +829,9 @@ export async function stopRemotePortForward(
     };
   }
 
+  let origin: string;
   try {
-    const origin = new URL(auth.baseUrl).origin;
-    const res = await directHttpRequest({
-      url: `${origin}/api/v1/remote_worktree/port_forward_stop`,
-      method: "POST",
-      headers: buildHeaders(auth),
-      body: JSON.stringify({ forward_id: forwardId }),
-      timeoutMs: auth.timeoutMs ?? 8_000,
-      pinnedSha256: auth.pinnedSha256,
-    });
-
-    const envelope = parseEnvelope(res.body);
-    if (res.statusCode >= 200 && res.statusCode < 300 && envelope?.status === "ok") {
-      const result = asRecord(envelope.result);
-      return {
-        ok: true,
-        supported: true,
-        enabled: true,
-        forwardId: asString(result.forward_id) || forwardId,
-        stopped: result.stopped !== false,
-      };
-    }
-
-    const info = extractErrorInfo(res.statusCode, envelope, res.body);
-    return {
-      ok: false,
-      supported: !info.isUnsupported,
-      enabled: !info.isDisabled && !info.isUnsupported,
-      forwardId,
-      stopped: false,
-      error: info.message,
-      ...(info.code ? { errorCode: info.code } : {}),
-      ...(info.reason ? { reason: info.reason } : {}),
-    };
+    origin = new URL(auth.baseUrl).origin;
   } catch (err) {
     return {
       ok: false,
@@ -869,6 +841,67 @@ export async function stopRemotePortForward(
       stopped: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+
+  const dedupeKey = `${origin}::${forwardId}`;
+  const existing = inFlightRemoteForwardStops.get(dedupeKey);
+  if (existing) {
+    return existing;
+  }
+
+  const stopPromise = (async (): Promise<RemotePortForwardStopResult> => {
+    try {
+      const res = await directHttpRequest({
+        url: `${origin}/api/v1/remote_worktree/port_forward_stop`,
+        method: "POST",
+        headers: buildHeaders(auth),
+        body: JSON.stringify({ forward_id: forwardId }),
+        timeoutMs: auth.timeoutMs ?? 8_000,
+        pinnedSha256: auth.pinnedSha256,
+      });
+
+      const envelope = parseEnvelope(res.body);
+      if (res.statusCode >= 200 && res.statusCode < 300 && envelope?.status === "ok") {
+        const result = asRecord(envelope.result);
+        return {
+          ok: true,
+          supported: true,
+          enabled: true,
+          forwardId: asString(result.forward_id) || forwardId,
+          stopped: result.stopped !== false,
+        };
+      }
+
+      const info = extractErrorInfo(res.statusCode, envelope, res.body);
+      return {
+        ok: false,
+        supported: !info.isUnsupported,
+        enabled: !info.isDisabled && !info.isUnsupported,
+        forwardId,
+        stopped: false,
+        error: info.message,
+        ...(info.code ? { errorCode: info.code } : {}),
+        ...(info.reason ? { reason: info.reason } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        supported: false,
+        enabled: false,
+        forwardId,
+        stopped: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  })();
+
+  inFlightRemoteForwardStops.set(dedupeKey, stopPromise);
+  try {
+    return await stopPromise;
+  } finally {
+    if (inFlightRemoteForwardStops.get(dedupeKey) === stopPromise) {
+      inFlightRemoteForwardStops.delete(dedupeKey);
+    }
   }
 }
 

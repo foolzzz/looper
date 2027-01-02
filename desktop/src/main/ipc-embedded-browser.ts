@@ -278,18 +278,26 @@ export function registerEmbeddedBrowserIpc(deps: RegisterEmbeddedBrowserIpcDeps)
       }
 
       const forward = started.forward;
-      const opened = await ensureManager().openTab({
-        worktreeKey,
-        sessionKey: req.sessionKey,
-        profileId: req.profileId,
-        url: forward.localUrl,
-        remotePreview: {
-          forwardId: forward.forwardId,
-          hostId: forward.hostId,
-          remotePort: forward.remotePort,
-          ...(req.remoteHostLabel ? { remoteHostLabel: req.remoteHostLabel } : {}),
-        },
-      });
+      let opened: { ok: boolean; tab?: EmbeddedBrowserTabSummary; error?: string };
+      try {
+        opened = await ensureManager().openTab({
+          worktreeKey,
+          sessionKey: req.sessionKey,
+          profileId: req.profileId,
+          url: forward.localUrl,
+          remotePreview: {
+            forwardId: forward.forwardId,
+            hostId: forward.hostId,
+            remotePort: forward.remotePort,
+            ...(req.remoteHostLabel ? { remoteHostLabel: req.remoteHostLabel } : {}),
+          },
+        });
+      } catch (err) {
+        opened = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
       if (!opened.ok || !opened.tab) {
         // Fail closed: tear down the newly started SSH forward so no orphaned tunnel leaks.
         await stopRemotePortForward(auth, { forwardId: forward.forwardId }).catch(() => {});
@@ -329,7 +337,10 @@ export function registerEmbeddedBrowserIpc(deps: RegisterEmbeddedBrowserIpcDeps)
       const existingTab = manager?.findTabByForwardId(cleanId) ?? null;
       let tabClosed = false;
       if (existingTab && manager) {
-        tabClosed = manager.closeTab(existingTab.tabId).ok;
+        // Explicit stop owns remote forward termination so closeTab does not fire a duplicate stop RPC.
+        tabClosed = manager.closeTab(existingTab.tabId, {
+          skipRemotePreviewTeardown: Boolean(getActiveServerAuthParams),
+        }).ok;
       }
       if (!getActiveServerAuthParams) {
         return { ok: tabClosed, stopped: tabClosed, tabClosed };
@@ -338,7 +349,7 @@ export function registerEmbeddedBrowserIpc(deps: RegisterEmbeddedBrowserIpcDeps)
         const auth = await getActiveServerAuthParams();
         const stopped = await stopRemotePortForward(auth, { forwardId: cleanId });
         return {
-          ok: stopped.ok || tabClosed,
+          ok: stopped.ok,
           stopped: stopped.stopped,
           tabClosed,
           ...(stopped.error && !stopped.ok ? { error: stopped.error } : {}),

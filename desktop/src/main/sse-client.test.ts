@@ -1,6 +1,7 @@
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  CoalescedRefreshScheduler,
   type DesktopRealtimeEvent,
   MainSseClient,
   SSE_BACKOFF_SCHEDULE_MS,
@@ -666,7 +667,7 @@ describe("streamOperatorReplyEvents", () => {
     });
   });
 
-  it("forwards Last-Event-ID header and last_event_id payload when resuming reply_events", async () => {
+  it("forwards Last-Event-ID header without unsupported last_event_id body key when resuming reply_events", async () => {
     let receivedBody = "";
     let receivedLastEventId: string | undefined;
 
@@ -697,9 +698,136 @@ describe("streamOperatorReplyEvents", () => {
     expect(receivedLastEventId).toBe("corr-xyz:3");
     expect(JSON.parse(receivedBody)).toEqual({
       correlation_id: "corr-xyz",
-      last_event_id: "corr-xyz:3",
     });
     expect(events).toHaveLength(1);
     expect(events[0].id).toBe("corr-xyz:4");
+  });
+});
+
+describe("SSE cursor, truncation, idle timeout, and coalesced refresh resilience", () => {
+  async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) {
+        throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
+  it("discards truncated EOF frames at id, data, or missing blank line without advancing lastEventId", () => {
+    const parser1 = new SseFrameParser("ep1:1");
+    expect(parser1.feed("id: ep1:2\n")).toEqual([]);
+    expect(parser1.finish()).toEqual([]);
+    expect(parser1.lastEventId).toBe("ep1:1");
+
+    const parser2 = new SseFrameParser("ep1:1");
+    expect(parser2.feed("id: ep1:2\nevent: task.changed\ndata: {\"partial\":")).toEqual([]);
+    expect(parser2.finish()).toEqual([]);
+    expect(parser2.lastEventId).toBe("ep1:1");
+
+    const parser3 = new SseFrameParser("ep1:1");
+    expect(parser3.feed("id: ep1:2\nevent: task.changed\ndata: {\"ok\":true}\n")).toEqual([]);
+    expect(parser3.finish()).toEqual([]);
+    expect(parser3.lastEventId).toBe("ep1:1");
+  });
+
+  it("does not advance Last-Event-ID on connected handshake before business frames arrive", async () => {
+    const seenLastIds: Array<string | undefined> = [];
+    let attempt = 0;
+
+    const { url } = await startTestServer((req, res) => {
+      attempt += 1;
+      seenLastIds.push(req.headers["last-event-id"] as string | undefined);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (attempt === 1) {
+        res.write(`id: ep1:10\nevent: task.changed\ndata: {"task_id":"t1"}\n\n`);
+        res.end();
+      } else if (attempt === 2) {
+        res.write(`id: ep1:15\nevent: connected\ndata: {"event_id":"ep1:15"}\n\n`);
+        res.end();
+      } else {
+        res.write(`id: ep1:11\nevent: task.changed\ndata: {"task_id":"t2"}\n\n`);
+      }
+    });
+
+    const events: DesktopRealtimeEvent[] = [];
+    const client = new MainSseClient({
+      getTarget: async () => ({ baseUrl: url }),
+      onEvent: (ev) => events.push(ev),
+      backoffScheduleMs: [20, 20],
+    });
+    client.start();
+
+    await waitFor(() => events.some((e) => e.id === "ep1:11"));
+    client.stop();
+
+    expect(seenLastIds[0]).toBeUndefined();
+    expect(seenLastIds[1]).toBe("ep1:10");
+    expect(seenLastIds[2]).toBe("ep1:10");
+    expect(client.getLastEventId()).toBe("ep1:11");
+  });
+
+  it("rejects non-SSE content-type and triggers idle timeout reconnect when heartbeats stop", async () => {
+    const connectionStates: boolean[] = [];
+    let attempt = 0;
+
+    const { url } = await startTestServer((_req, res) => {
+      attempt += 1;
+      if (attempt === 1) {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html>login</html>");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (attempt === 2) {
+        res.flushHeaders();
+        return;
+      }
+      res.write(`: ping\n\n`);
+      res.write(`id: ep2:1\nevent: task.changed\ndata: {"ok":true}\n\n`);
+    });
+
+    const events: DesktopRealtimeEvent[] = [];
+    const client = new MainSseClient({
+      getTarget: async () => ({ baseUrl: url }),
+      onEvent: (ev) => events.push(ev),
+      onConnectionChange: (c) => connectionStates.push(c),
+      backoffScheduleMs: [20, 20],
+      idleTimeoutMs: 60,
+    });
+    client.start();
+
+    await waitFor(() => events.some((e) => e.id === "ep2:1"), 2000);
+    client.stop();
+
+    expect(attempt).toBeGreaterThanOrEqual(3);
+    expect(connectionStates).toContain(true);
+    expect(connectionStates).toContain(false);
+  });
+
+  it("flushes CoalescedRefreshScheduler within maxWaitMs under continuous triggers plus trailing sync", async () => {
+    let runCount = 0;
+    const scheduler = new CoalescedRefreshScheduler({
+      debounceMs: 40,
+      maxWaitMs: 90,
+      task: async () => {
+        runCount += 1;
+        await new Promise((r) => setTimeout(r, 20));
+      },
+    });
+
+    const interval = setInterval(() => {
+      scheduler.trigger();
+    }, 15);
+
+    await new Promise((r) => setTimeout(r, 140));
+    clearInterval(interval);
+    const countDuringBurst = runCount;
+    expect(countDuringBurst).toBeGreaterThanOrEqual(1);
+
+    await new Promise((r) => setTimeout(r, 100));
+    scheduler.cancel();
+    expect(runCount).toBeGreaterThanOrEqual(countDuringBurst + 1);
   });
 });

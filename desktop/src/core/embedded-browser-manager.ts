@@ -892,7 +892,23 @@ export class EmbeddedBrowserManager {
       this.emit({ type: "crashed", tabId, reason });
     });
 
-    await view.webContents.loadURL(resolvedUrl);
+    try {
+      await view.webContents.loadURL(resolvedUrl);
+    } catch (err) {
+      this.tabs.delete(tabId);
+      const hostWindow = this.deps.getHostWindow();
+      if (hostWindow && !hostWindow.isDestroyed()) {
+        this.detachView(entry, hostWindow);
+      }
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close();
+      }
+      entry.summary.state = "closed";
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     const emittedSummary: EmbeddedBrowserTabSummary = {
       ...entry.summary,
       ...(entry.summary.remotePreview
@@ -1081,7 +1097,10 @@ export class EmbeddedBrowserManager {
     return { ok: true };
   }
 
-  closeTab(tabId: string): { ok: boolean; error?: string } {
+  closeTab(
+    tabId: string,
+    options?: { skipRemotePreviewTeardown?: boolean },
+  ): { ok: boolean; error?: string } {
     const entry = this.tabs.get(tabId);
     if (!entry) {
       return { ok: false, error: `Unknown tab: ${tabId}` };
@@ -1098,7 +1117,11 @@ export class EmbeddedBrowserManager {
     const closedRemotePreview = entry.summary.remotePreview
       ? { ...entry.summary.remotePreview }
       : undefined;
-    if (closedRemotePreview && this.deps.onRemotePreviewTeardown) {
+    if (
+      closedRemotePreview &&
+      this.deps.onRemotePreviewTeardown &&
+      !options?.skipRemotePreviewTeardown
+    ) {
       try {
         const res = this.deps.onRemotePreviewTeardown(closedRemotePreview, tabId);
         if (res && typeof (res as Promise<void>).catch === "function") {
