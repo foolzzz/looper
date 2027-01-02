@@ -644,7 +644,7 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return name in params
 
 
 def _live_workers_drain_snapshot(live_workers: Any) -> Mapping[str, Any]:
@@ -776,14 +776,13 @@ async def tasks_left_running(pool: Any) -> LeftRunning:
     repaired = await repair_restarted_active_tasks(pool=pool)
     if repaired:
         logger.warning("repaired %d active task(s) with stale terminal fields", repaired)
+    resumable_raw = list(await resumable_task_ids(ACTIVE_STATUSES, pool=pool))
+    starting_raw = list(await started_task_ids(besides=resumable_raw, pool=pool))
     employee = list(await active_employee_task_ids(ACTIVE_STATUSES, pool=pool))
     employee_set = set(employee)
-    resumable = [tid for tid in await resumable_task_ids(ACTIVE_STATUSES, pool=pool) if tid not in employee_set]
+    resumable = [tid for tid in resumable_raw if tid not in employee_set]
     resumable_set = set(resumable)
-    starting = [
-        tid for tid in await started_task_ids(besides=[*resumable, *employee], pool=pool)
-        if tid not in employee_set and tid not in resumable_set
-    ]
+    starting = [tid for tid in starting_raw if tid not in employee_set and tid not in resumable_set]
     orphan_count = await mark_orphaned_tasks_stopped(keep=[*resumable, *starting, *employee], pool=pool)
     if orphan_count:
         logger.info("marked %d orphaned task(s) as stopped", orphan_count)

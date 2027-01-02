@@ -104,15 +104,15 @@ async def add_supplement(
 async def edit_requirement(
     task_id: str, text: str, *, via: str, delivered: bool, expected_version: int | None = None,
     editable_statuses: tuple[str, ...] | frozenset[str] | None = None,
-    unstarted_statuses: tuple[str, ...] | frozenset[str] = ("init", "draft"),
+    unstarted_statuses: tuple[str, ...] | frozenset[str] | None = None,
     return_outcome: bool = False,
     pool: asyncpg.Pool | None = None,
 ) -> int | RequirementEditOutcome | None:
     """Make ``text`` the task's requirement and keep the old one; the new version's number (or a
     ``RequirementEditOutcome`` when ``return_outcome=True``), or None when there is no such task.
-    The first edit also writes version 1, the text the task had. ``delivered`` is honored only when
-    the task is still in ``unstarted_statuses`` under the row lock; once started, the edit stays
-    undelivered until the active coordinator consumes it."""
+    The first edit also writes version 1, the text the task had. When ``unstarted_statuses`` is
+    provided, ``delivered`` is honored only while the task is still in ``unstarted_statuses``
+    under the row lock; once started, the edit stays undelivered until consumed."""
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         current = await conn.fetchrow(
@@ -125,7 +125,10 @@ async def edit_requirement(
         current_status = current["status"] if "status" in current else None
         if editable_statuses is not None and current_status is not None and current_status not in editable_statuses:
             raise TaskNotEditable(str(current_status))
-        effective_delivered = bool(delivered) if (current_status is None or current_status in unstarted_statuses) else False
+        if unstarted_statuses is None or current_status is None:
+            effective_delivered = bool(delivered)
+        else:
+            effective_delivered = bool(delivered) if current_status in unstarted_statuses else False
         latest = await conn.fetchval(
             "SELECT max(version) FROM task_requirement_versions WHERE task_id = $1", task_id)
         # The task lock serializes the check with every requirement write, including the first edit.

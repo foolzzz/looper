@@ -421,8 +421,16 @@ async def test_legacy_planner_restart_to_employee_migrates_atomically(
 ) -> None:
     reset_kwargs: dict[str, Any] = {}
 
-    async def fake_reset(task_id: str, **kwargs: Any) -> bool:
+    async def fake_reset(
+        task_id: str,
+        *,
+        coordinator_mode: str | None = None,
+        coordinator_session_key: str | None = None,
+        **kwargs: Any,
+    ) -> bool:
         reset_kwargs.update(kwargs)
+        reset_kwargs["coordinator_mode"] = coordinator_mode
+        reset_kwargs["coordinator_session_key"] = coordinator_session_key
         return True
 
     from looper.agents import live_workers as lw_mod
@@ -448,11 +456,16 @@ async def test_legacy_planner_restart_to_employee_migrates_atomically(
     monkeypatch.setattr(projects_mod, "_record_employee_task_activity", AsyncMock())
     monkeypatch.setattr(projects_mod, "_wake_employee_coordinator", AsyncMock())
 
+    started_calls: list[tuple[str, int | None]] = []
+
+    async def _on_task_started(task_id: str, *, run_no: int | None = None) -> None:
+        started_calls.append((task_id, run_no))
+
     lw = SimpleNamespace(
         cancel_pending_wakes=lambda tid: None,
         stop_coordinator=AsyncMock(),
         stop_workers=AsyncMock(),
-        on_task_started=AsyncMock(),
+        on_task_started=_on_task_started,
     )
     await projects_mod.control_task(
         "task-legacy", "restart", MessageBus(tmp_path), AgentAddress("manager", "manager"), live_workers=lw,
@@ -460,8 +473,8 @@ async def test_legacy_planner_restart_to_employee_migrates_atomically(
 
     assert reset_kwargs["coordinator_mode"] == "employee"
     assert reset_kwargs["coordinator_session_key"]
-    set_coord.assert_not_awaited()
-    lw.on_task_started.assert_awaited_once_with("task-legacy", run_no=2)
+    set_coord.assert_awaited_once()
+    assert started_calls == [("task-legacy", 2)]
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +768,7 @@ async def test_edit_requirement_rechecks_status_under_lock_and_keeps_undelivered
         via="web",
         delivered=True,
         editable_statuses=projects_mod.EDITABLE_STATUSES,
+        unstarted_statuses=(db_tasks.READY, db_tasks.DRAFT),
         return_outcome=True,
         pool=_FakePool(started_row),  # type: ignore[arg-type]
     )

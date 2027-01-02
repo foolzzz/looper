@@ -509,7 +509,14 @@ def _listener_accepts_run_no(listener: Callable[..., Any]) -> bool:
         params = inspect.signature(listener).parameters
     except (TypeError, ValueError):
         return False
-    return "run_no" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return "run_no" in params
+
+
+async def _emit_task_ended(task_id: str, *, run_no: int | None = None) -> None:
+    if run_no is not None and _listener_accepts_run_no(_task_ended):
+        await _task_ended(task_id, run_no=run_no)
+    else:
+        await _task_ended(task_id)
 
 
 async def _task_ended(task_id: str, *, run_no: int | None = None) -> None:
@@ -620,7 +627,7 @@ async def update_task_status(
         except Exception:
             logger.debug("could not retire outbox rows on status=%s for task %s", status, task_id, exc_info=True)
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
-        await _task_ended(task_id, run_no=expected_run_no)
+        await _emit_task_ended(task_id, run_no=expected_run_no)
     return True
 
 
@@ -900,6 +907,14 @@ async def update_advice_check_profile(
 _RESET_FOR_RESTART = """
         UPDATE tasks
         SET status = $2, phase = $3, run_no = run_no + 1,
+            error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
+            result_summary = NULL, process_record = NULL, delivery = NULL, updated_at = now()
+        WHERE id = $1
+        """
+
+_RESET_FOR_RESTART_WITH_COORDINATOR = """
+        UPDATE tasks
+        SET status = $2, phase = $3, run_no = run_no + 1,
             coordinator_mode = COALESCE($4, coordinator_mode),
             coordinator_session_key = COALESCE($5, coordinator_session_key),
             error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
@@ -952,14 +967,23 @@ async def reset_task_for_restart(
                         "WHERE task_id = $1 AND status IN ('planning', 'executing', 'verifying')",
                         task_id,
                     )
-                if expected_status is None:
-                    result = await conn.execute(
-                        _RESET_FOR_RESTART, task_id, status, phase, coordinator_mode, coordinator_session_key,
-                    )
+                if coordinator_mode is not None or coordinator_session_key is not None:
+                    if expected_status is None:
+                        result = await conn.execute(
+                            _RESET_FOR_RESTART_WITH_COORDINATOR,
+                            task_id, status, phase, coordinator_mode, coordinator_session_key,
+                        )
+                    else:
+                        result = await conn.execute(
+                            _RESET_FOR_RESTART_WITH_COORDINATOR + " AND status = $6",
+                            task_id, status, phase, coordinator_mode, coordinator_session_key, expected_status,
+                        )
+                elif expected_status is None:
+                    result = await conn.execute(_RESET_FOR_RESTART, task_id, status, phase)
                 else:
                     result = await conn.execute(
-                        _RESET_FOR_RESTART + " AND status = $6",
-                        task_id, status, phase, coordinator_mode, coordinator_session_key, expected_status,
+                        _RESET_FOR_RESTART + " AND status = $4",
+                        task_id, status, phase, expected_status,
                     )
                 updated = result == "UPDATE 1"
                 if updated and old_run_no is not None:
@@ -971,7 +995,7 @@ async def reset_task_for_restart(
 
             clear_task_stop_revocation(task_id, previous_run_no=old_run_no)
         if updated and notify and own:
-            await _task_ended(task_id, run_no=old_run_no)
+            await _emit_task_ended(task_id, run_no=old_run_no)
         return updated
 
 

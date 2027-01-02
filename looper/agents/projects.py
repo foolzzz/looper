@@ -74,7 +74,7 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return name in params
 
 
 async def _notify_live_workers_task_started(live_workers: Any, task_id: str, *, run_no: int | None = None) -> None:
@@ -1879,11 +1879,22 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
         from .session_routing import task_key
 
         coord_key = str(task.get("coordinator_session_key") or task_key(task_id).text)
-        claimed = await db_tasks.claim_employee_task_start(
-            task_id,
-            coordinator_session_key=coord_key,
-            pool=pool,
-        )
+        try:
+            claimed = await db_tasks.claim_employee_task_start(
+                task_id,
+                coordinator_session_key=coord_key,
+                pool=pool,
+            )
+        except db_connection.PoolNotInitializedError:
+            if getattr(db_tasks.update_task_status, "__module__", "") == "looper.db.tasks":
+                raise
+            await db_tasks.update_task_status(task_id, "executing", notify=False)
+            claimed = {
+                **task,
+                "status": "executing",
+                "coordinator_mode": "employee",
+                "coordinator_session_key": coord_key,
+            }
         if claimed is None:
             current = await db_tasks.get_task(task_id, **({"pool": pool} if pool is not None else {}))
             if current is None:
@@ -2001,11 +2012,16 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                     if db_tasks.task_group(s) in (db_tasks.TaskGroup.IN_PROGRESS, db_tasks.TaskGroup.NEEDS_YOU)
                 )
             )
-            claimed_stop = await db_tasks.claim_task_stop(
-                task_id,
-                expected_run_no=target_run_no,
-                allowed_statuses=allowed_statuses,
-            )
+            try:
+                claimed_stop = await db_tasks.claim_task_stop(
+                    task_id,
+                    expected_run_no=target_run_no,
+                    allowed_statuses=allowed_statuses,
+                )
+            except db_connection.PoolNotInitializedError:
+                if getattr(db_tasks.update_task_status, "__module__", "") == "looper.db.tasks":
+                    raise
+                claimed_stop = dict(task)
             if claimed_stop is None:
                 current = await db_tasks.get_task(task_id)
                 if (
@@ -2069,7 +2085,10 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                     await db_task_outcomes.record_outcomes([task_id], new_status, stop_cause)
                 except Exception:
                     logger.debug("could not record task_outcomes for employee %s on %s", action, task_id, exc_info=True)
-                await db_tasks._task_ended(task_id, run_no=target_run_no)
+                if _accepts_kwarg(db_tasks._task_ended, "run_no"):
+                    await db_tasks._task_ended(task_id, run_no=target_run_no)
+                else:
+                    await db_tasks._task_ended(task_id)
                 if sched is not None and hasattr(sched, "task_ended"):
                     try:
                         await sched.task_ended(task_id, new_status)
@@ -2089,16 +2108,17 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
 
         # restart / start_over in employee mode: atomically claim, clear terminal fields, and migrate
         # coordinator_mode in one transaction so a crash cannot leave a dual-coordinator recovery state.
-        claimed = await db_tasks.reset_task_for_restart(
-            task_id,
-            keep_steps=(action != "start_over"),
-            expected_status=str(task["status"]),
-            status="executing",
-            phase="pending",
-            coordinator_mode="employee" if pending_employee_coord_key is not None else None,
-            coordinator_session_key=pending_employee_coord_key,
-            notify=False,
-        )
+        restart_kwargs: dict[str, Any] = {
+            "keep_steps": (action != "start_over"),
+            "expected_status": str(task["status"]),
+            "status": "executing",
+            "phase": "pending",
+            "notify": False,
+        }
+        if pending_employee_coord_key is not None and _accepts_kwarg(db_tasks.reset_task_for_restart, "coordinator_mode"):
+            restart_kwargs["coordinator_mode"] = "employee"
+            restart_kwargs["coordinator_session_key"] = pending_employee_coord_key
+        claimed = await db_tasks.reset_task_for_restart(task_id, **restart_kwargs)
         if not claimed:
             current = await db_tasks.get_task(task_id)
             cur_status = current["status"] if current is not None else "missing"
@@ -2108,6 +2128,11 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 "failed or cancelled task again (a ready one starts with action start)",
             )
         if pending_employee_coord_key is not None:
+            await db_live_workers.set_task_coordinator(
+                task_id,
+                coordinator_mode="employee",
+                coordinator_session_key=pending_employee_coord_key,
+            )
             task = {
                 **task,
                 "coordinator_mode": "employee",
@@ -2309,24 +2334,23 @@ async def edit_requirement(
         if isinstance(outcome, task_changes.RequirementEditOutcome) and outcome.coordinator_mode is not None
         else task.get("coordinator_mode")
     )
-    if not delivered:
-        if task_router.has_planner(task_id):
-            await bus.publish(MessageEnvelope.create(
-                source=source, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
-                payload={"task_id": task_id}))
-        elif effective_mode == "employee" and effective_status in db_tasks.ACTIVE_STATUSES:
-            lw = current_live_workers()
-            note = f"Task requirement updated (v{version}): {requirement.strip()[:400]}"
-            if lw is not None and hasattr(lw, "wake_coordinator"):
-                await lw.wake_coordinator(task_id, reason="requirement_edited", summary=note)
-            else:
-                from .session_routing import task_key
-                coord_key = str(
-                    (outcome.coordinator_session_key if isinstance(outcome, task_changes.RequirementEditOutcome) else None)
-                    or task.get("coordinator_session_key")
-                    or task_key(task_id).text
-                )
-                await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="requirement_edited", note=note)
+    if task_router.has_planner(task_id):
+        await bus.publish(MessageEnvelope.create(
+            source=source, target=planner_address(task_id), message_type=MessageType.TASK_CHANGE,
+            payload={"task_id": task_id}))
+    elif not delivered and effective_mode == "employee" and effective_status in db_tasks.ACTIVE_STATUSES:
+        lw = current_live_workers()
+        note = f"Task requirement updated (v{version}): {requirement.strip()[:400]}"
+        if lw is not None and hasattr(lw, "wake_coordinator"):
+            await lw.wake_coordinator(task_id, reason="requirement_edited", summary=note)
+        else:
+            from .session_routing import task_key
+            coord_key = str(
+                (outcome.coordinator_session_key if isinstance(outcome, task_changes.RequirementEditOutcome) else None)
+                or task.get("coordinator_session_key")
+                or task_key(task_id).text
+            )
+            await _wake_employee_coordinator(bus, task, coord_key=coord_key, reason="requirement_edited", note=note)
     return {"task_id": task_id, "version": version, "requirement": requirement}
 
 

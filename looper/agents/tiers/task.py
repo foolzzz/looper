@@ -1227,6 +1227,8 @@ class TaskRouter:
         else:
             logger.error("task %s cleaned up in memory but stop persistence failed (%s: %s)",
                          task_id, fail_reason, fail_error)
+            if not reply_requested:
+                await self._task_ended(task_id, "stopped")
             _reply_stop({
                 "task_id": task_id,
                 "stopped": False,
