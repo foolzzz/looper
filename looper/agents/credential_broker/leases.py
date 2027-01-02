@@ -12,17 +12,23 @@ Security invariants:
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ...db import credential_broker as db_broker
 
+logger = logging.getLogger(__name__)
+
 BROKER_TOKEN_PREFIX = "lcb_"
 DEFAULT_LEASE_TTL_SECONDS = db_broker.DEFAULT_TTL_SECONDS
 MIN_LEASE_TTL_SECONDS = db_broker.MIN_TTL_SECONDS
 MAX_LEASE_TTL_SECONDS = db_broker.MAX_TTL_SECONDS
+DEFAULT_MAX_ENDED_LEASES = 512
+DEFAULT_ENDED_LEASE_RETENTION_SECONDS = 3600.0
 
 # Allowed upstream request path prefixes per runtime family.
 RUNTIME_PATH_ALLOWLIST: dict[str, tuple[str, ...]] = {
@@ -181,14 +187,36 @@ class IssuedLease:
     token: str = field(repr=False)
 
 
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
 class LeaseStore:
     """Host-side hot lease store with optional PostgreSQL durability and audit logging."""
 
-    def __init__(self, *, pool: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        pool: Any = None,
+        max_ended_leases: int = DEFAULT_MAX_ENDED_LEASES,
+        ended_retention_seconds: float = DEFAULT_ENDED_LEASE_RETENTION_SECONDS,
+    ) -> None:
         self._pool = pool
         self._by_sha256: dict[str, BrokerLease] = {}
         self._by_id: dict[str, BrokerLease] = {}
         self._by_run: dict[str, set[str]] = {}
+        self._ended_by_id: OrderedDict[str, tuple[datetime, BrokerLease]] = OrderedDict()
+        self._ended_by_sha256: dict[str, BrokerLease] = {}
+        self._max_ended_leases = max(0, int(max_ended_leases))
+        self._ended_retention_seconds = max(0.0, float(ended_retention_seconds))
         self._audit_log: list[dict[str, Any]] = []
 
     @property
@@ -196,13 +224,55 @@ class LeaseStore:
         """In-memory ring of recent audit events (useful for diagnostics and tests)."""
         return list(self._audit_log)
 
-    def _remember(self, lease: BrokerLease) -> None:
-        self._by_id[lease.lease_id] = lease
+    def _remember(self, lease: BrokerLease, *, now: datetime | None = None) -> None:
         if lease.state == "active":
+            self._ended_by_id.pop(lease.lease_id, None)
+            self._ended_by_sha256.pop(lease.token_sha256, None)
+            self._by_id[lease.lease_id] = lease
             self._by_sha256[lease.token_sha256] = lease
+            self._by_run.setdefault(lease.run_id, set()).add(lease.lease_id)
         else:
-            self._by_sha256.pop(lease.token_sha256, None)
-        self._by_run.setdefault(lease.run_id, set()).add(lease.lease_id)
+            self._move_to_ended(lease, now=now)
+
+    def _move_to_ended(self, lease: BrokerLease, *, now: datetime | None = None, prune: bool = True) -> None:
+        """Evict a terminal lease from active indexes and keep a bounded recent record."""
+        ended_at = now or lease.revoked_at or datetime.now(timezone.utc)
+        self._by_sha256.pop(lease.token_sha256, None)
+        self._by_id.pop(lease.lease_id, None)
+        run_ids = self._by_run.get(lease.run_id)
+        if run_ids is not None:
+            run_ids.discard(lease.lease_id)
+            if not run_ids:
+                self._by_run.pop(lease.run_id, None)
+        if self._max_ended_leases > 0:
+            self._ended_by_id.pop(lease.lease_id, None)
+            self._ended_by_id[lease.lease_id] = (ended_at, lease)
+            self._ended_by_sha256[lease.token_sha256] = lease
+        if prune:
+            self.prune_ended_leases(now=ended_at)
+
+    def prune_ended_leases(self, *, now: datetime | None = None) -> int:
+        """Expire overdue active leases and prune bounded historical terminal cache."""
+        current = now or datetime.now(timezone.utc)
+        evicted = 0
+        for lease in list(self._by_id.values()):
+            if lease.state != "active" or current >= lease.expires_at:
+                if lease.state == "active":
+                    lease.state = "expired"
+                self._move_to_ended(lease, now=current, prune=False)
+                evicted += 1
+        cutoff = current - timedelta(seconds=self._ended_retention_seconds)
+        while self._ended_by_id:
+            oldest_id, (ended_at, oldest_lease) = next(iter(self._ended_by_id.items()))
+            over_cap = len(self._ended_by_id) > self._max_ended_leases
+            expired_retention = self._ended_retention_seconds > 0 and ended_at < cutoff
+            if not over_cap and not expired_retention:
+                break
+            self._ended_by_id.pop(oldest_id, None)
+            if self._ended_by_sha256.get(oldest_lease.token_sha256) is oldest_lease:
+                self._ended_by_sha256.pop(oldest_lease.token_sha256, None)
+            evicted += 1
+        return evicted
 
     async def _append_audit(
         self,
@@ -323,7 +393,8 @@ class LeaseStore:
             allow_loopback_upstream=allow_loopback_upstream,
             state="active",
         )
-        self._remember(lease)
+        self._remember(lease, now=issued_at)
+        self.prune_ended_leases(now=issued_at)
         await self._append_audit(
             "issued",
             lease_id=lease.lease_id,
@@ -361,8 +432,8 @@ class LeaseStore:
         digest = hash_token(token)
         lease = self._by_sha256.get(digest)
         if lease is None:
-            # Check if it is a known revoked/expired lease in memory.
-            known = next((item for item in self._by_id.values() if item.token_sha256 == digest), None)
+            # Check if it is a known recently revoked/expired lease in bounded cache.
+            known = self._ended_by_sha256.get(digest)
             if known is not None:
                 if known.state == "revoked":
                     await self._append_audit(
@@ -411,7 +482,7 @@ class LeaseStore:
 
         current = now or datetime.now(timezone.utc)
         if lease.state == "revoked":
-            self._by_sha256.pop(digest, None)
+            self._move_to_ended(lease, now=current)
             await self._append_audit(
                 "rejected_invalid_token",
                 lease_id=lease.lease_id,
@@ -431,7 +502,7 @@ class LeaseStore:
 
         if current >= lease.expires_at:
             lease.state = "expired"
-            self._by_sha256.pop(digest, None)
+            self._move_to_ended(lease, now=current)
             await self._append_audit(
                 "rejected_expired",
                 lease_id=lease.lease_id,
@@ -495,7 +566,14 @@ class LeaseStore:
         max_expires_at: datetime | None = None,
         now: datetime | None = None,
     ) -> BrokerLease | None:
-        """Extend expiration for a single active non-expired lease."""
+        """Extend expiration for a single active non-expired lease.
+
+        In durable (DB-backed) mode, persists the new ``expires_at`` first and
+        only updates in-memory expiry / emits the ``renewed`` audit event after
+        the database confirms the update. Transient DB errors propagate without
+        mutating memory so callers can retry within the existing TTL; zero-row
+        updates re-read the DB row to reconcile memory with durable state.
+        """
         current = now or datetime.now(timezone.utc)
         lease = self._by_id.get(lease_id)
         if lease is None or lease.state != "active" or current >= lease.expires_at:
@@ -506,7 +584,45 @@ class LeaseStore:
             new_expiry = max_expires_at
         if new_expiry <= lease.expires_at:
             return None
-        lease.expires_at = new_expiry
+
+        if self._pool is not None:
+            updated = await db_broker.renew_lease(
+                lease_id,
+                expires_at=new_expiry,
+                now=current,
+                pool=self._pool,
+            )
+            if updated is None:
+                row = await db_broker.get_lease_by_id(lease_id, pool=self._pool)
+                if row is None:
+                    lease.state = "expired"
+                    self._move_to_ended(lease, now=current)
+                    return None
+                db_state = str(row.get("state") or "expired")
+                db_exp = _parse_iso_datetime(row.get("expires_at"))
+                if db_state != "active":
+                    lease.state = db_state
+                    if db_state == "revoked":
+                        lease.revoked_at = _parse_iso_datetime(row.get("revoked_at")) or current
+                        if row.get("revoke_reason"):
+                            lease.revoke_reason = str(row["revoke_reason"])
+                    if db_exp is not None:
+                        lease.expires_at = db_exp
+                    self._move_to_ended(lease, now=current)
+                    return None
+                if db_exp is None or db_exp <= current:
+                    lease.state = "expired"
+                    if db_exp is not None:
+                        lease.expires_at = db_exp
+                    self._move_to_ended(lease, now=current)
+                    return None
+                lease.expires_at = db_exp
+                return lease
+            committed_exp = _parse_iso_datetime(updated.get("expires_at")) or new_expiry
+            lease.expires_at = committed_exp
+        else:
+            lease.expires_at = new_expiry
+
         await self._append_audit(
             "renewed",
             lease_id=lease.lease_id,
@@ -514,16 +630,6 @@ class LeaseStore:
             provider_id=lease.provider_id,
             detail={"extend_seconds": bounded},
         )
-        if self._pool is not None:
-            try:
-                await db_broker.renew_lease(
-                    lease_id,
-                    expires_at=lease.expires_at,
-                    now=current,
-                    pool=self._pool,
-                )
-            except Exception:
-                pass
         return lease
 
     async def renew_run(
@@ -538,6 +644,34 @@ class LeaseStore:
         bounded = max(MIN_LEASE_TTL_SECONDS, min(MAX_LEASE_TTL_SECONDS, int(extend_seconds)))
         new_expiry = current + timedelta(seconds=bounded)
         renewed: list[BrokerLease] = []
+        if self._pool is not None:
+            updated_rows = await db_broker.renew_run_leases(
+                run_id,
+                extend_seconds=bounded,
+                now=current,
+                pool=self._pool,
+            )
+            updated_by_id = {str(r["lease_id"]): r for r in updated_rows}
+            for lease_id in list(self._by_run.get(run_id, ())):
+                lease = self._by_id.get(lease_id)
+                if lease is None or lease.state != "active":
+                    continue
+                row = updated_by_id.get(lease_id)
+                if row is None:
+                    continue
+                committed_exp = _parse_iso_datetime(row.get("expires_at")) or new_expiry
+                if committed_exp > lease.expires_at:
+                    lease.expires_at = committed_exp
+                renewed.append(lease)
+                await self._append_audit(
+                    "renewed",
+                    lease_id=lease.lease_id,
+                    run_id=lease.run_id,
+                    provider_id=lease.provider_id,
+                    detail={"extend_seconds": bounded},
+                )
+            return renewed
+
         for lease_id in list(self._by_run.get(run_id, ())):
             lease = self._by_id.get(lease_id)
             if lease is None or lease.state != "active" or current >= lease.expires_at:
@@ -552,16 +686,6 @@ class LeaseStore:
                 provider_id=lease.provider_id,
                 detail={"extend_seconds": bounded},
             )
-        if self._pool is not None:
-            try:
-                await db_broker.renew_run_leases(
-                    run_id,
-                    extend_seconds=bounded,
-                    now=current,
-                    pool=self._pool,
-                )
-            except Exception:
-                pass
         return renewed
 
     async def revoke_lease(
@@ -574,12 +698,15 @@ class LeaseStore:
         """Immediately revoke a single lease and evict it from the hot table."""
         ts = now or datetime.now(timezone.utc)
         lease = self._by_id.get(lease_id)
+        if lease is None:
+            ended_entry = self._ended_by_id.get(lease_id)
+            lease = ended_entry[1] if ended_entry is not None else None
         if lease is not None:
             lease.state = "revoked"
             lease.revoked_at = lease.revoked_at or ts
             if reason:
                 lease.revoke_reason = reason[:256]
-            self._by_sha256.pop(lease.token_sha256, None)
+            self._move_to_ended(lease, now=ts)
             await self._append_audit(
                 "revoked",
                 lease_id=lease.lease_id,
@@ -609,7 +736,7 @@ class LeaseStore:
             lease.revoked_at = ts
             if reason:
                 lease.revoke_reason = reason[:256]
-            self._by_sha256.pop(lease.token_sha256, None)
+            self._move_to_ended(lease, now=ts)
             revoked.append(lease)
             await self._append_audit(
                 "revoked",
@@ -620,6 +747,24 @@ class LeaseStore:
             )
         if self._pool is not None:
             await db_broker.revoke_run_leases(run_id, reason=reason, revoked_at=ts, pool=self._pool)
+        return revoked
+
+    async def revoke_all_active(
+        self,
+        *,
+        reason: str = "broker_shutdown",
+        now: datetime | None = None,
+    ) -> list[BrokerLease]:
+        """Revoke every active lease owned by this store instance (scoped to in-memory IDs)."""
+        ts = now or datetime.now(timezone.utc)
+        revoked: list[BrokerLease] = []
+        for lease_id in list(self._by_id.keys()):
+            try:
+                lease = await self.revoke_lease(lease_id, reason=reason, now=ts)
+                if lease is not None:
+                    revoked.append(lease)
+            except Exception:
+                logger.warning("credential_broker: failed to settle lease %s during %s", lease_id, reason, exc_info=True)
         return revoked
 
     async def record_usage(self, lease: BrokerLease, *, now: datetime | None = None) -> None:
@@ -633,17 +778,22 @@ class LeaseStore:
                 pass
 
     def get_lease(self, lease_id: str) -> BrokerLease | None:
-        return self._by_id.get(lease_id)
+        active = self._by_id.get(lease_id)
+        if active is not None:
+            return active
+        ended_entry = self._ended_by_id.get(lease_id)
+        return ended_entry[1] if ended_entry is not None else None
 
     def active_count(self, *, now: datetime | None = None) -> int:
         current = now or datetime.now(timezone.utc)
+        self.prune_ended_leases(now=current)
         return sum(
             1 for lease in self._by_sha256.values()
             if lease.state == "active" and current < lease.expires_at
         )
 
     def list_in_memory(self, *, state: str | None = None, run_id: str | None = None) -> list[dict[str, Any]]:
-        items = list(self._by_id.values())
+        items = list(self._by_id.values()) + [lease for _, lease in self._ended_by_id.values()]
         if state is not None:
             items = [item for item in items if item.state == state]
         if run_id is not None:

@@ -8,6 +8,7 @@ pre-first-byte 401/429 credential refresh and account rotation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -39,6 +40,11 @@ BROKER_SOCK_NAME = "broker.sock"
 BROKER_META_NAME = "broker.json"
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_RENEWAL_LIFETIME_SECONDS = 4 * 3600
+DEFAULT_FIRST_BYTE_TIMEOUT_S = 120.0
+DEFAULT_STREAM_IDLE_TIMEOUT_S = 300.0
+DEFAULT_WRITE_TIMEOUT_S = 30.0
+DEFAULT_DISCONNECT_CHECK_INTERVAL_S = 0.05
+_DISCONNECTED = object()
 _ROUTE_PREFIX_RE = re.compile(r"^/r/(cbl_[0-9a-f]{12})(/.*)?$")
 _RESP_HOP_HEADERS = frozenset({
     "connection",
@@ -164,6 +170,10 @@ class HostCredentialBrokerServer:
         allow_loopback_upstream: bool = False,
         connect_timeout_s: float = 10.0,
         read_timeout_s: float | None = None,
+        first_byte_timeout_s: float | None = None,
+        stream_idle_timeout_s: float | None = None,
+        write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+        disconnect_check_interval_s: float = DEFAULT_DISCONNECT_CHECK_INTERVAL_S,
     ) -> None:
         self.runtime_root = Path(runtime_root)
         self.broker_dir = self.runtime_root / BROKER_DIR_REL
@@ -176,6 +186,19 @@ class HostCredentialBrokerServer:
         self.allow_loopback_upstream = allow_loopback_upstream
         self.connect_timeout_s = connect_timeout_s
         self.read_timeout_s = read_timeout_s
+        self.first_byte_timeout_s = (
+            float(first_byte_timeout_s)
+            if first_byte_timeout_s is not None
+            else (float(read_timeout_s) if read_timeout_s is not None else DEFAULT_FIRST_BYTE_TIMEOUT_S)
+        )
+        self.stream_idle_timeout_s = (
+            float(stream_idle_timeout_s)
+            if stream_idle_timeout_s is not None
+            else (float(read_timeout_s) if read_timeout_s is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S)
+        )
+        self.write_timeout_s = max(0.01, float(write_timeout_s))
+        self.disconnect_check_interval_s = max(0.01, float(disconnect_check_interval_s))
+        self._degraded_reason: str | None = None
 
         self._tcp_server: asyncio.Server | None = None
         self._uds_server: asyncio.Server | None = None
@@ -207,7 +230,7 @@ class HostCredentialBrokerServer:
         return dict(self._stats)
 
     def status_snapshot(self) -> dict[str, Any]:
-        return {
+        snapshot: dict[str, Any] = {
             "running": self._started,
             "listen_mode": self.listen_mode,
             "loopback_url": self.loopback_url,
@@ -215,17 +238,26 @@ class HostCredentialBrokerServer:
             "active_leases": self.lease_store.active_count(),
             "stats": self.stats,
         }
+        if self._degraded_reason:
+            snapshot["degraded_reason"] = self._degraded_reason
+        return snapshot
 
     async def start(self) -> dict[str, Any]:
         """Start configured UDS and/or Loopback HTTP listeners."""
         if self._started:
             return self.status_snapshot()
+        self._degraded_reason = None
         await asyncio.to_thread(_prepare_broker_dir, self.broker_dir)
+        effective_httpx_read = (
+            self.read_timeout_s
+            if self.read_timeout_s is not None
+            else max(self.first_byte_timeout_s, self.stream_idle_timeout_s)
+        )
         self._client = httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,
             timeout=httpx.Timeout(
-                self.read_timeout_s,
+                effective_httpx_read,
                 connect=self.connect_timeout_s,
                 write=60.0,
                 pool=10.0,
@@ -256,10 +288,16 @@ class HostCredentialBrokerServer:
                     await asyncio.to_thread(_chmod_socket, target_sock)
                     self.uds_path = target_sock
                 else:
-                    logger.warning(
-                        "Skipping UDS listener because socket path exceeds AF_UNIX length limit: %s",
-                        target_sock,
-                    )
+                    msg = f"socket path exceeds AF_UNIX length limit (100 bytes): {target_sock}"
+                    if self.listen_mode == "uds":
+                        raise OSError(f"Cannot start UDS-only credential broker: {msg}")
+                    self._degraded_reason = msg
+                    logger.warning("Skipping UDS listener because %s", msg)
+
+            if self._tcp_server is None and self._uds_server is None:
+                raise RuntimeError(
+                    f"Credential broker failed to bind any listener for listen_mode={self.listen_mode!r}"
+                )
 
             meta = {
                 "pid": os.getpid(),
@@ -276,7 +314,7 @@ class HostCredentialBrokerServer:
         return self.status_snapshot()
 
     async def close(self, grace_s: float = 5.0) -> None:
-        """Stop listeners, cancel in-flight handlers after grace, and clean up socket file."""
+        """Stop listeners, cancel in-flight handlers after grace, settle owned leases, and clean up socket file."""
         self._started = False
         renewal_tasks = self.stop_all_lease_renewals()
         if renewal_tasks:
@@ -294,6 +332,10 @@ class HostCredentialBrokerServer:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await self.lease_store.revoke_all_active(reason="broker_shutdown")
+        except Exception:
+            logger.warning("credential_broker: failed to settle active leases on close", exc_info=True)
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -336,8 +378,10 @@ class HostCredentialBrokerServer:
             return None
 
         async def _loop() -> None:
+            next_sleep = interval
+            retry_sleep = min(5.0, max(0.05, interval * 0.25))
             while self._started:
-                await asyncio.sleep(interval)
+                await asyncio.sleep(next_sleep)
                 if not self._started:
                     return
                 lease = self.lease_store.get_lease(lease_id)
@@ -350,17 +394,29 @@ class HostCredentialBrokerServer:
                     except Exception:
                         return
                 now = datetime.now(timezone.utc)
+                if now >= lease.expires_at:
+                    return
                 max_expires_at = lease.issued_at + timedelta(seconds=cap)
                 if now >= max_expires_at:
                     return
-                renewed = await self.lease_store.renew_lease(
-                    lease_id,
-                    extend_seconds=ttl,
-                    max_expires_at=max_expires_at,
-                    now=now,
-                )
+                try:
+                    renewed = await self.lease_store.renew_lease(
+                        lease_id,
+                        extend_seconds=ttl,
+                        max_expires_at=max_expires_at,
+                        now=now,
+                    )
+                except Exception:
+                    logger.warning(
+                        "credential_broker: transient failure renewing lease %s; retrying within TTL",
+                        lease_id,
+                        exc_info=True,
+                    )
+                    next_sleep = retry_sleep
+                    continue
                 if renewed is None:
                     return
+                next_sleep = interval
 
         task = asyncio.create_task(_loop(), name=f"broker-lease-renew-{lease_id}")
         self._renewal_tasks[lease_id] = task
@@ -419,7 +475,80 @@ class HostCredentialBrokerServer:
         writer.write(conn.send(h11.Response(status_code=status_code, headers=headers)))
         writer.write(conn.send(h11.Data(data=body)))
         writer.write(conn.send(h11.EndOfMessage()))
-        await writer.drain()
+        async with asyncio.timeout(self.write_timeout_s):
+            await writer.drain()
+
+    async def _drain_with_timeout(self, writer: asyncio.StreamWriter) -> None:
+        async with asyncio.timeout(self.write_timeout_s):
+            await writer.drain()
+
+    async def _watch_downstream_disconnect(
+        self,
+        writer: asyncio.StreamWriter,
+        reader: asyncio.StreamReader | None,
+    ) -> None:
+        """Return as soon as the downstream client closes the connection."""
+        reader_task: asyncio.Task[bytes] | None = None
+        if reader is not None:
+            reader_task = asyncio.create_task(reader.read(1))
+        try:
+            while True:
+                if writer.is_closing():
+                    return
+                if reader_task is not None and reader_task.done():
+                    return
+                if reader_task is not None:
+                    done, _ = await asyncio.wait(
+                        {reader_task},
+                        timeout=self.disconnect_check_interval_s,
+                    )
+                    if done:
+                        return
+                else:
+                    await asyncio.sleep(self.disconnect_check_interval_s)
+        finally:
+            if reader_task is not None and not reader_task.done():
+                reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await reader_task
+
+    async def _await_upstream_or_disconnect(
+        self,
+        awaitable: Any,
+        *,
+        timeout_s: float,
+        writer: asyncio.StreamWriter,
+        reader: asyncio.StreamReader | None,
+    ) -> Any:
+        """Await an upstream operation while enforcing an idle deadline and downstream disconnect abort."""
+        if writer.is_closing():
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            return _DISCONNECTED
+        op_task = asyncio.ensure_future(awaitable)
+        disconnect_task = asyncio.create_task(self._watch_downstream_disconnect(writer, reader))
+        try:
+            done, _ = await asyncio.wait(
+                {op_task, disconnect_task},
+                timeout=timeout_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if op_task in done:
+                return op_task.result()
+            if disconnect_task in done:
+                op_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await op_task
+                return _DISCONNECTED
+            op_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await op_task
+            raise TimeoutError(f"upstream stream timed out after {timeout_s}s")
+        finally:
+            if not disconnect_task.done():
+                disconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disconnect_task
 
     async def _handle_connection(
         self,
@@ -556,6 +685,7 @@ class HostCredentialBrokerServer:
             await self._proxy_with_retry(
                 conn=conn,
                 writer=writer,
+                reader=reader,
                 lease=lease,
                 method=method,
                 target_url=target_url,
@@ -584,6 +714,7 @@ class HostCredentialBrokerServer:
         cleaned_headers: list[tuple[bytes, bytes]],
         body: bytes,
         credential: UpstreamCredential,
+        reader: asyncio.StreamReader | None = None,
     ) -> None:
         assert self._client is not None
         active_cred = credential
@@ -597,13 +728,25 @@ class HostCredentialBrokerServer:
                 credential=active_cred,
                 upstream_base_url=lease.upstream_base_url,
             )
+            stream_cm = self._client.stream(
+                method,
+                target_url,
+                headers=out_headers,
+                content=body,
+            )
+            upstream_resp = None
+            headers_sent = False
             try:
-                async with self._client.stream(
-                    method,
-                    target_url,
-                    headers=out_headers,
-                    content=body,
-                ) as upstream_resp:
+                entered = await self._await_upstream_or_disconnect(
+                    stream_cm.__aenter__(),
+                    timeout_s=self.first_byte_timeout_s,
+                    writer=writer,
+                    reader=reader,
+                )
+                if entered is _DISCONNECTED:
+                    return
+                upstream_resp = entered
+                try:
                     status = upstream_resp.status_code
 
                     # Block any upstream 3xx redirect (prevents SSRF redirect chains).
@@ -678,26 +821,55 @@ class HostCredentialBrokerServer:
                     resp_headers.append((b"connection", b"close"))
 
                     writer.write(conn.send(h11.Response(status_code=status, headers=resp_headers)))
-                    await writer.drain()
+                    headers_sent = True
+                    await self._drain_with_timeout(writer)
 
-                    async for chunk in upstream_resp.aiter_raw(chunk_size=None):
+                    chunk_iter = upstream_resp.aiter_raw(chunk_size=None).__aiter__()
+                    while True:
+                        try:
+                            chunk = await self._await_upstream_or_disconnect(
+                                chunk_iter.__anext__(),
+                                timeout_s=self.stream_idle_timeout_s,
+                                writer=writer,
+                                reader=reader,
+                            )
+                        except StopAsyncIteration:
+                            break
+                        if chunk is _DISCONNECTED:
+                            return
                         if not chunk:
                             continue
                         if writer.is_closing():
                             return
                         writer.write(conn.send(h11.Data(data=chunk)))
-                        await writer.drain()
+                        await self._drain_with_timeout(writer)
 
                     writer.write(conn.send(h11.EndOfMessage()))
-                    await writer.drain()
+                    await self._drain_with_timeout(writer)
                     return
+                finally:
+                    await stream_cm.__aexit__(None, None, None)
+            except TimeoutError:
+                if not headers_sent:
+                    self._stats["requests_rejected"] += 1
+                    with contextlib.suppress(Exception):
+                        await self._send_json_error(
+                            conn,
+                            writer,
+                            504,
+                            "broker_upstream_timeout",
+                            "Upstream response timed out",
+                        )
+                return
             except httpx.HTTPError as exc:
-                self._stats["requests_rejected"] += 1
-                await self._send_json_error(
-                    conn,
-                    writer,
-                    502,
-                    "broker_upstream_error",
-                    f"Upstream request failed: {type(exc).__name__}",
-                )
+                if not headers_sent:
+                    self._stats["requests_rejected"] += 1
+                    with contextlib.suppress(Exception):
+                        await self._send_json_error(
+                            conn,
+                            writer,
+                            502,
+                            "broker_upstream_error",
+                            f"Upstream request failed: {type(exc).__name__}",
+                        )
                 return

@@ -282,15 +282,19 @@ class Api:
         return payload
 
     def _events(self, response: Any) -> Iterator[tuple[str, dict[str, Any]]]:
-        event, data = "message", []
+        self.last_stream_event_id: str | None = None
+        self.last_stream_truncated: bool = False
+        event, data, pending_id = "message", [], None
         try:
             with contextlib.closing(response):
                 for raw in response:
                     line = raw.decode("utf-8", "replace").rstrip("\r\n")
                     if not line:
                         if data:
+                            if pending_id is not None:
+                                self.last_stream_event_id = pending_id
                             yield event, _event_data("\n".join(data))
-                        event, data = "message", []
+                        event, data, pending_id = "message", [], None
                     elif not line.startswith(":"):
                         name, _, value = line.partition(":")
                         value = value[1:] if value.startswith(" ") else value
@@ -298,8 +302,10 @@ class Api:
                             event = value
                         elif name == "data":
                             data.append(value)
-                if data:
-                    yield event, _event_data("\n".join(data))
+                        elif name == "id":
+                            pending_id = value
+                if data or pending_id is not None or event != "message":
+                    self.last_stream_truncated = True
         except (OSError, http.client.HTTPException) as exc:
             raise self._unreachable(exc) from None
 
@@ -2786,6 +2792,16 @@ class Generated:
     operator_only: bool = False
 
 
+_TERMINAL_STREAM_EVENTS: frozenset[str] = frozenset({"answer.final", "final", "done", "answer"})
+_FINITE_STREAM_SUFFIXES: tuple[str, ...] = ("/reply_events", "/activity_stream", "/chat/send")
+
+
+def _stream_requires_terminal(operation: Generated, stream_events: tuple[str, ...] = ()) -> bool:
+    if set(stream_events) & _TERMINAL_STREAM_EVENTS:
+        return True
+    return operation.path.endswith(_FINITE_STREAM_SUFFIXES)
+
+
 def generated_operations(document: Mapping[str, Any]) -> list[tuple[str, str, str, str, Generated]]:
     """``(command, sub-command, summary, description, operation)`` for each operation without a hand-written command."""
     servers = document.get("servers")
@@ -2923,8 +2939,13 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
         _use_operator(args, ctx)
     body = request_body(args, operation) if operation.method == "POST" else None
     if operation.response_media_type == "text/event-stream":
+        requires_terminal = _stream_requires_terminal(operation, getattr(args, "_stream_events", ()))
+        saw_terminal = False
+        saw_timeout = False
+        saw_error = False
+        api = ctx.api()
         with contextlib.ExitStack() as cleanup:
-            events = ctx.api().stream(operation.path, body or {})
+            events = api.stream(operation.path, body or {})
             if close := getattr(events, "close", None):
                 cleanup.callback(close)
             for event, data in events:
@@ -2934,6 +2955,28 @@ def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
                     print(json.dumps({"event": event, "data": data}, ensure_ascii=False), flush=True)
                 else:
                     print(f"{event}: {json.dumps(data, ensure_ascii=False)}", flush=True)
+                if event in ("answer.final", "final", "done"):
+                    saw_terminal = True
+                    if event in ("answer.final", "final") and isinstance(data, Mapping) and data.get("outcome") == "failed":
+                        saw_error = True
+                elif event == "timeout":
+                    saw_timeout = True
+                elif event == "error":
+                    saw_error = True
+        truncated = bool(getattr(api, "last_stream_truncated", False))
+        last_id = getattr(api, "last_stream_event_id", None)
+        if saw_error:
+            return EXIT_ERROR
+        if saw_timeout and not saw_terminal:
+            return EXIT_WAIT_TIMEOUT
+        if truncated:
+            suffix = f" (last_event_id={last_id})" if last_id else ""
+            _print_error(f"stream ended with an incomplete frame{suffix}")
+            return EXIT_ERROR
+        if requires_terminal and not saw_terminal:
+            suffix = f" (last_event_id={last_id})" if last_id else ""
+            _print_error(f"stream ended without a terminal event{suffix}")
+            return EXIT_ERROR
         return EXIT_OK
     status, answer = ctx.api().call(operation.method, operation.path, body)
     # API clients cannot pass start=true on task_create directly (client_policy ALLOW_OWN allows

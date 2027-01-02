@@ -16,7 +16,9 @@ from typing import Any
 from ...db import live_workers as db_live_workers
 from ...db import managers as db_managers
 from ...db import projects as db_projects
-from ...db.connection import get_pool
+from ...db import task_archive as db_task_archive
+from ...db import tasks as db_tasks
+from ...db.connection import PoolNotInitializedError, get_pool
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
 from ..live_workers import serialize_worker
@@ -53,9 +55,12 @@ _ACTIVE_WORKER_SUMMARY = _object(
 _PR_STATUS = _object(
     {
         "pr_number": _NULL_INT,
+        "number": _NULL_INT,
         "url": _NULL_STR,
         "ci_status": _NULL_STR,
+        "ci_state": _NULL_STR,
         "title": _NULL_STR,
+        "label": _NULL_STR,
     },
     closed=True,
 )
@@ -111,7 +116,8 @@ _BOARD_ITEM = _object(
         "active_workers": _array(_ACTIVE_WORKER_SUMMARY),
         "active_worker_count": _INT,
         "pr_status": {"type": ["object", "null"], "additionalProperties": True},
-        "diff_changed_files": _INT,
+        "diff_changed_files": _NULL_INT,
+        "diff_commented_files": _INT,
         "open_comment_count": _INT,
         "needs_you": {"type": ["object", "null"], "additionalProperties": True},
         "elapsed_seconds": _INT,
@@ -161,7 +167,8 @@ _TASK_WORKSPACE_RES = _object(
         "work_dir": _NULL_STR,
         "execution_host": _NULL_OPEN_OBJ,
         "pr_status": _NULL_OPEN_OBJ,
-        "diff_changed_files": _INT,
+        "diff_changed_files": _NULL_INT,
+        "diff_commented_files": _INT,
         "open_comment_count": _INT,
         "elapsed_seconds": _INT,
         "cost_usd": _NUM,
@@ -189,6 +196,7 @@ OPERATIONS = (
                 "bot_id": _NULL_STR,
                 "needs_you_only": _BOOL,
                 "include_done": _BOOL,
+                "include_archived": _BOOL,
                 "search": _NULL_STR,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             },
@@ -224,6 +232,20 @@ OPERATIONS = (
 )
 
 
+_IN_PROGRESS_TASK_STATUSES: frozenset[str] = frozenset(
+    status
+    for status, group in db_tasks.STATUS_GROUPS.items()
+    if group is db_tasks.TaskGroup.IN_PROGRESS and status not in ("waiting", "pending")
+)
+_NEEDS_YOU_TASK_STATUSES: frozenset[str] = frozenset(
+    status
+    for status, group in db_tasks.STATUS_GROUPS.items()
+    if group is db_tasks.TaskGroup.NEEDS_YOU
+)
+_PLANNED_TASK_STATUSES: frozenset[str] = frozenset({"draft", db_tasks.READY, "pending", "ready"})
+_DONE_TASK_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "stopped"})
+
+
 def classify_board_column(
     *,
     task_status: str | None = None,
@@ -238,15 +260,15 @@ def classify_board_column(
     t_status = (task_status or "").strip().lower()
     w_status = (work_item_status or "").strip().lower()
 
-    if has_needs_you or w_status == "needs_you" or t_status in ("waiting_user", "awaiting_budget"):
+    if has_needs_you or w_status == "needs_you" or t_status in _NEEDS_YOU_TASK_STATUSES:
         return "needs_you"
-    if t_status in ("running", "init") or active_worker_count > 0 or w_status == "in_progress":
+    if t_status in _IN_PROGRESS_TASK_STATUSES or active_worker_count > 0 or w_status == "in_progress":
         return "in_progress"
     if t_status == "waiting" or w_status == "waiting":
         return "waiting"
-    if t_status in ("draft", "pending", "ready") or w_status == "planned":
+    if t_status in _PLANNED_TASK_STATUSES or w_status == "planned":
         return "planned"
-    if t_status in ("completed", "failed", "cancelled", "stopped") or w_status in ("done", "cancelled"):
+    if t_status in _DONE_TASK_STATUSES or w_status in ("done", "cancelled"):
         return "done"
     return "planned"
 
@@ -255,23 +277,26 @@ def publish_task_board_updated(
     broadcaster: Any,
     *,
     task_id: str | None = None,
+    work_item_id: str | None = None,
     prev_column: str | None = None,
     next_column: str | None = None,
-    needs_you_count: int = 0,
-    active_worker_count: int = 0,
+    needs_you_count: int | None = 0,
+    active_worker_count: int | None = 0,
 ) -> None:
     """Publish a lightweight ``dashboard.task_board.updated`` SSE event for live column transitions."""
     publish_topic = getattr(broadcaster, "publish_topic", None) if broadcaster is not None else None
     if not callable(publish_topic):
         return
-    payload = {
+    payload: dict[str, Any] = {
         "task_id": task_id,
         "prev_column": prev_column,
         "next_column": next_column,
-        "needs_you_count": int(needs_you_count),
-        "active_worker_count": int(active_worker_count),
+        "needs_you_count": int(needs_you_count) if needs_you_count is not None else None,
+        "active_worker_count": int(active_worker_count) if active_worker_count is not None else None,
         "ts": datetime.now(timezone.utc).isoformat(),
     }
+    if work_item_id is not None:
+        payload["work_item_id"] = work_item_id
     try:
         publish_topic(
             "dashboard.task_board.updated",
@@ -280,6 +305,109 @@ def publish_task_board_updated(
         )
     except Exception:
         logger.warning("failed to publish dashboard.task_board.updated event", exc_info=True)
+
+
+async def resolve_work_item_board_projection(
+    item: Mapping[str, Any],
+    *,
+    pool: Any = None,
+) -> dict[str, Any]:
+    """Compute real linked task status, active worker count, and board column for a work item event.
+
+    Falls back to an invalidation-only projection (``next_column=None``,
+    ``active_worker_count=None``) when database lookup fails, rather than
+    fabricating placeholder zeroes or overwriting the linked task's live state.
+    """
+    wi_id = str(item.get("item_id") or "").strip() or None
+    wi_status = str(item.get("status") or "").strip() or None
+    linked_task_id: str | None = None
+    raw_links = item.get("links")
+    if isinstance(raw_links, Sequence) and not isinstance(raw_links, (str, bytes)):
+        for lr in raw_links:
+            if isinstance(lr, Mapping) and lr.get("target_kind") == "task" and lr.get("target_ref"):
+                linked_task_id = str(lr["target_ref"]).strip() or None
+                if linked_task_id:
+                    break
+
+    db = pool
+    if db is None:
+        try:
+            db = get_pool()
+        except PoolNotInitializedError:
+            db = None
+
+    if db is None:
+        return {
+            "task_id": linked_task_id,
+            "work_item_id": wi_id,
+            "next_column": None,
+            "active_worker_count": None,
+        }
+
+    try:
+        async with db.acquire() as conn:
+            if linked_task_id is None and wi_id:
+                row_tid = await conn.fetchval(
+                    "SELECT target_ref FROM work_item_links WHERE item_id = $1 AND target_kind = 'task' LIMIT 1",
+                    wi_id,
+                )
+                if row_tid:
+                    linked_task_id = str(row_tid).strip() or None
+
+            task_status: str | None = None
+            open_gate_count = 0
+            active_dispatch_ids: set[str] = set()
+            if linked_task_id:
+                trow = await conn.fetchrow("SELECT status FROM tasks WHERE id = $1", linked_task_id)
+                if trow is not None:
+                    task_status = str(trow["status"]) if trow.get("status") is not None else None
+                gcount = await conn.fetchval(
+                    "SELECT COUNT(*)::int FROM task_user_gates WHERE task_id = $1 AND state IN ('open', 'discussing')",
+                    linked_task_id,
+                )
+                open_gate_count = int(gcount or 0)
+                wrows = await db_live_workers.list_dispatches(
+                    task_id=linked_task_id,
+                    states=_ACTIVE_WORKER_STATES,
+                    pool=conn,
+                )
+                for wr in wrows:
+                    did = str(wr.get("dispatch_id") or wr.get("id") or "").strip()
+                    if did:
+                        active_dispatch_ids.add(did)
+
+            wi_dispatch_id = str(item.get("worker_dispatch_id") or "").strip()
+            if wi_dispatch_id and wi_dispatch_id not in active_dispatch_ids:
+                wrow = await conn.fetchrow(
+                    "SELECT id FROM live_worker_dispatches WHERE id = $1 AND state = ANY($2::text[])",
+                    wi_dispatch_id,
+                    list(_ACTIVE_WORKER_STATES),
+                )
+                if wrow is not None:
+                    active_dispatch_ids.add(wi_dispatch_id)
+
+            active_count = len(active_dispatch_ids)
+            has_needs_you = (str(wi_status or "").strip().lower() == "needs_you") or open_gate_count > 0
+            next_col = classify_board_column(
+                task_status=task_status,
+                work_item_status=wi_status,
+                has_needs_you=has_needs_you,
+                active_worker_count=active_count,
+            )
+            return {
+                "task_id": linked_task_id,
+                "work_item_id": wi_id,
+                "next_column": next_col,
+                "active_worker_count": active_count,
+            }
+    except Exception:
+        logger.debug("dashboard: failed to resolve board projection for work item %s", wi_id, exc_info=True)
+        return {
+            "task_id": linked_task_id,
+            "work_item_id": wi_id,
+            "next_column": None,
+            "active_worker_count": None,
+        }
 
 
 def _iso(value: Any) -> str | None:
@@ -338,29 +466,52 @@ def _parse_worker_activity(wire: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_pr_status(
+    *,
+    pr_number: Any,
+    url: Any,
+    ci_status: Any,
+    title: Any,
+) -> dict[str, Any]:
+    num = int(pr_number) if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
+    clean_url = str(url).strip() if isinstance(url, str) and url.strip() else None
+    clean_ci = str(ci_status).strip() if isinstance(ci_status, str) and ci_status.strip() else None
+    clean_title = str(title).strip() if isinstance(title, str) and title.strip() else None
+    label = clean_title or (f"PR #{num}" if num is not None else None)
+    return {
+        "pr_number": num,
+        "number": num,
+        "url": clean_url,
+        "ci_status": clean_ci,
+        "ci_state": clean_ci,
+        "title": clean_title,
+        "label": label,
+    }
+
+
 def _extract_pr_status(links: Sequence[Mapping[str, Any]], config: Mapping[str, Any]) -> dict[str, Any] | None:
     for link in links:
         if link.get("target_kind") == "pr":
             meta = _parse_json_obj(link.get("metadata_json"))
             ref = str(link.get("target_ref") or "")
-            pr_num = meta.get("pr_number")
+            pr_num = meta.get("pr_number") if meta.get("pr_number") is not None else meta.get("number")
             if pr_num is None and ref.isdigit():
                 pr_num = int(ref)
-            return {
-                "pr_number": int(pr_num) if isinstance(pr_num, int) else None,
-                "url": meta.get("url") or (ref if ref.startswith("http") else None),
-                "ci_status": meta.get("ci_status") or meta.get("status"),
-                "title": meta.get("title"),
-            }
+            return _format_pr_status(
+                pr_number=pr_num,
+                url=meta.get("url") or (ref if ref.startswith("http") else None),
+                ci_status=meta.get("ci_status") or meta.get("ci_state") or meta.get("status"),
+                title=meta.get("title") or meta.get("label"),
+            )
     pr_meta = config.get("pr") if isinstance(config.get("pr"), Mapping) else None
     if pr_meta:
-        pr_num = pr_meta.get("number") or pr_meta.get("pr_number")
-        return {
-            "pr_number": int(pr_num) if isinstance(pr_num, int) else None,
-            "url": pr_meta.get("url"),
-            "ci_status": pr_meta.get("ci_status") or pr_meta.get("status"),
-            "title": pr_meta.get("title"),
-        }
+        pr_num = pr_meta.get("number") if pr_meta.get("number") is not None else pr_meta.get("pr_number")
+        return _format_pr_status(
+            pr_number=pr_num,
+            url=pr_meta.get("url"),
+            ci_status=pr_meta.get("ci_status") or pr_meta.get("ci_state") or pr_meta.get("status"),
+            title=pr_meta.get("title") or pr_meta.get("label"),
+        )
     return None
 
 
@@ -407,7 +558,7 @@ def _build_needs_you(
     work_item: Mapping[str, Any] | None,
     open_gates: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    if work_item is not None:
+    if work_item is not None and str(work_item.get("status") or "").strip().lower() == "needs_you":
         asks = _parse_json_list(work_item.get("asks_json"))
         answers = _parse_json_list(work_item.get("answers_json"))
         answered_ids = {
@@ -416,37 +567,36 @@ def _build_needs_you(
         pending_asks = [
             a for a in asks if isinstance(a, Mapping) and str(a.get("id") or "") not in answered_ids
         ]
-        if work_item.get("status") == "needs_you" or pending_asks:
-            first_ask = pending_asks[0] if pending_asks else (asks[0] if asks and isinstance(asks[0], Mapping) else {})
-            raw_rec_idx = first_ask.get("recommended_index") if isinstance(first_ask, Mapping) else None
-            rec_idx = int(raw_rec_idx) if isinstance(raw_rec_idx, int) and not isinstance(raw_rec_idx, bool) else None
-            options, rec_key = _normalize_ask_options(
-                first_ask.get("options") if isinstance(first_ask, Mapping) else None,
-                rec_idx,
-            )
-            title = str(work_item.get("title") or first_ask.get("question") or "Needs your decision")
-            question = str(first_ask.get("question") or work_item.get("title") or "Needs your decision")
-            prompt = str(first_ask.get("question") or work_item.get("summary") or "").strip() or None
-            raw_version = work_item.get("version")
-            version = int(raw_version) if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
-            ask_id = str(first_ask.get("id") or "").strip() or None if isinstance(first_ask, Mapping) else None
-            return {
-                "item_id": str(work_item["item_id"]),
-                "step_id": None,
-                "source": "work_item",
-                "version": version,
-                "title": title,
-                "question": question,
-                "prompt": prompt,
-                "ask_id": ask_id,
-                "asks": pending_asks or [a for a in asks if isinstance(a, Mapping)],
-                "options": options,
-                "recommended_index": rec_idx,
-                "recommended_key": rec_key,
-                "multi_select": bool(first_ask.get("multi_select", False)) if isinstance(first_ask, Mapping) else False,
-                "allow_free_text": bool(first_ask.get("allow_free_text", True)) if isinstance(first_ask, Mapping) else True,
-                "since": _iso(work_item.get("needs_you_since") or work_item.get("updated_at")),
-            }
+        first_ask = pending_asks[0] if pending_asks else (asks[0] if asks and isinstance(asks[0], Mapping) else {})
+        raw_rec_idx = first_ask.get("recommended_index") if isinstance(first_ask, Mapping) else None
+        rec_idx = int(raw_rec_idx) if isinstance(raw_rec_idx, int) and not isinstance(raw_rec_idx, bool) else None
+        options, rec_key = _normalize_ask_options(
+            first_ask.get("options") if isinstance(first_ask, Mapping) else None,
+            rec_idx,
+        )
+        title = str(work_item.get("title") or first_ask.get("question") or "Needs your decision")
+        question = str(first_ask.get("question") or work_item.get("title") or "Needs your decision")
+        prompt = str(first_ask.get("question") or work_item.get("summary") or "").strip() or None
+        raw_version = work_item.get("version")
+        version = int(raw_version) if isinstance(raw_version, int) and not isinstance(raw_version, bool) else None
+        ask_id = str(first_ask.get("id") or "").strip() or None if isinstance(first_ask, Mapping) else None
+        return {
+            "item_id": str(work_item["item_id"]),
+            "step_id": None,
+            "source": "work_item",
+            "version": version,
+            "title": title,
+            "question": question,
+            "prompt": prompt,
+            "ask_id": ask_id,
+            "asks": pending_asks or [a for a in asks if isinstance(a, Mapping)],
+            "options": options,
+            "recommended_index": rec_idx,
+            "recommended_key": rec_key,
+            "multi_select": bool(first_ask.get("multi_select", False)) if isinstance(first_ask, Mapping) else False,
+            "allow_free_text": bool(first_ask.get("allow_free_text", True)) if isinstance(first_ask, Mapping) else True,
+            "since": _iso(work_item.get("needs_you_since") or work_item.get("updated_at")),
+        }
     if open_gates:
         gate = open_gates[0]
         topic = str(gate.get("topic") or "Waiting for your reply")
@@ -499,6 +649,7 @@ async def build_task_board(
     bot_id: str | None = None,
     needs_you_only: bool = False,
     include_done: bool = True,
+    include_archived: bool = False,
     search: str | None = None,
     limit: int = 100,
     pool: Any = None,
@@ -512,13 +663,19 @@ async def build_task_board(
     search_lower = search.strip().lower() if isinstance(search, str) and search.strip() else None
 
     async with pool.acquire() as conn:
-        # 1. Projects & managers lookup maps
+        # 1. Projects, managers, and archived task IDs
         proj_rows = await conn.fetch("SELECT id, name FROM projects")
         project_names = {str(r["id"]): str(r["name"] or r["id"]) for r in proj_rows}
         mgr_rows = await conn.fetch("SELECT id, name FROM managers")
         bot_names = {str(r["id"]): str(r["name"] or r["id"]) for r in mgr_rows}
+        archived_task_ids: set[str] = (
+            set()
+            if include_archived or not hasattr(conn, "fetchval")
+            else await db_task_archive.archived_ids(pool=conn)
+        )
 
-        # 2. Tasks
+        # 2. Tasks (keep bounded SQL LIMIT for default queries, then backfill linked tasks before final pagination)
+        candidate_limit = limit if (not needs_you_only and not search_lower) else max(limit, 200)
         t_clauses: list[str] = []
         t_args: list[Any] = []
         if project_filter:
@@ -529,9 +686,12 @@ async def build_task_board(
             t_clauses.append(f"manager_id = ${len(t_args)}")
         if not include_done:
             t_clauses.append("status NOT IN ('completed', 'failed', 'cancelled', 'stopped')")
+        if archived_task_ids:
+            t_args.append(sorted(archived_task_ids))
+            t_clauses.append(f"NOT (id = ANY(${len(t_args)}::text[]))")
         t_where = (" WHERE " + " AND ".join(t_clauses)) if t_clauses else ""
-        t_args.append(limit)
-        task_rows = await conn.fetch(
+        t_args.append(candidate_limit)
+        raw_task_rows = await conn.fetch(
             f"""
             SELECT id, requirement, status, phase, result_summary, error,
                    created_at, updated_at, completed_at, work_dir, workspace_dir,
@@ -543,6 +703,8 @@ async def build_task_board(
             """,
             *t_args,
         )
+        task_rows = [r for r in raw_task_rows if str(r["id"]) not in archived_task_ids]
+        fetched_task_ids = {str(r["id"]) for r in task_rows}
 
         # 3. Work Items
         w_clauses: list[str] = []
@@ -553,10 +715,12 @@ async def build_task_board(
         if bot_filter:
             w_args.append(bot_filter)
             w_clauses.append(f"manager_id = ${len(w_args)}")
-        if not include_done:
+        if needs_you_only:
+            w_clauses.append("status = 'needs_you'")
+        elif not include_done:
             w_clauses.append("status NOT IN ('done', 'cancelled')")
         w_where = (" WHERE " + " AND ".join(w_clauses)) if w_clauses else ""
-        w_args.append(limit)
+        w_args.append(candidate_limit)
         work_item_rows = await conn.fetch(
             f"""
             SELECT item_id, title, summary, status, priority, manager_id, project_id,
@@ -574,6 +738,7 @@ async def build_task_board(
         links_by_item: dict[str, list[dict[str, Any]]] = {}
         item_by_task_id: dict[str, dict[str, Any]] = {}
         linked_item_ids: set[str] = set()
+        archived_linked_item_ids: set[str] = set()
         if work_item_ids:
             link_rows = await conn.fetch(
                 """
@@ -586,12 +751,53 @@ async def build_task_board(
             for lr in link_rows:
                 item_id = str(lr["item_id"])
                 links_by_item.setdefault(item_id, []).append(dict(lr))
+
+        # Backfill tasks referenced by fetched work items that fell outside the initial task window
+        missing_linked_task_ids: list[str] = []
+        seen_missing: set[str] = set()
+        for links in links_by_item.values():
+            for lr in links:
+                if lr["target_kind"] == "task":
+                    tid = str(lr["target_ref"])
+                    if tid not in fetched_task_ids and tid not in archived_task_ids and tid not in seen_missing:
+                        seen_missing.add(tid)
+                        missing_linked_task_ids.append(tid)
+        if missing_linked_task_ids:
+            mt_clauses = ["id = ANY($1::text[])"]
+            mt_args: list[Any] = [missing_linked_task_ids]
+            if project_filter:
+                mt_args.append(project_filter)
+                mt_clauses.append(f"project_id = ${len(mt_args)}")
+            if bot_filter:
+                mt_args.append(bot_filter)
+                mt_clauses.append(f"manager_id = ${len(mt_args)}")
+            if not include_done:
+                mt_clauses.append("status NOT IN ('completed', 'failed', 'cancelled', 'stopped')")
+            extra_rows = await conn.fetch(
+                f"""
+                SELECT id, requirement, status, phase, result_summary, error,
+                       created_at, updated_at, completed_at, work_dir, workspace_dir,
+                       workspace_base, project_id, manager_id, config
+                FROM tasks
+                WHERE {' AND '.join(mt_clauses)}
+                """,
+                *mt_args,
+            )
+            for er in extra_rows:
+                etid = str(er["id"])
+                if etid not in fetched_task_ids and etid not in archived_task_ids:
+                    task_rows.append(er)
+                    fetched_task_ids.add(etid)
+
         work_items_by_id = {str(r["item_id"]): dict(r) for r in work_item_rows}
         for item_id, links in links_by_item.items():
             for lr in links:
                 if lr["target_kind"] == "task":
                     tid = str(lr["target_ref"])
-                    if tid not in item_by_task_id:
+                    if tid in archived_task_ids:
+                        archived_linked_item_ids.add(item_id)
+                        break
+                    if tid in fetched_task_ids and tid not in item_by_task_id:
                         item_by_task_id[tid] = work_items_by_id[item_id]
                         linked_item_ids.add(item_id)
 
@@ -678,9 +884,13 @@ async def build_task_board(
             active_worker_count=len(active_workers),
         )
         wt_key = str(t.get("workspace_dir") or t.get("work_dir") or "").strip()
-        open_comments, diff_files = diff_comments_by_key.get(wt_key, (0, 0))
-        if isinstance(config.get("diff_changed_files"), int):
-            diff_files = max(diff_files, int(config["diff_changed_files"]))
+        open_comments, commented_files = diff_comments_by_key.get(wt_key, (0, 0))
+        raw_changed = config.get("diff_changed_files")
+        diff_changed_files = (
+            int(raw_changed)
+            if isinstance(raw_changed, int) and not isinstance(raw_changed, bool)
+            else None
+        )
 
         proj_id = t.get("project_id")
         mgr_id = str(t.get("manager_id") or "manager")
@@ -704,7 +914,8 @@ async def build_task_board(
             "active_workers": active_workers,
             "active_worker_count": len(active_workers),
             "pr_status": _extract_pr_status(links, config),
-            "diff_changed_files": diff_files,
+            "diff_changed_files": diff_changed_files,
+            "diff_commented_files": commented_files,
             "open_comment_count": open_comments,
             "needs_you": needs_you,
             "elapsed_seconds": _elapsed_seconds(t.get("created_at"), t.get("completed_at"), now),
@@ -712,11 +923,11 @@ async def build_task_board(
             "updated_at": _iso(t.get("updated_at")),
         })
 
-    # Standalone Work Items not linked to any fetched task
+    # Standalone Work Items not linked to any fetched or archived task
     for wr in work_item_rows:
         wi = dict(wr)
         wi_id = str(wi["item_id"])
-        if wi_id in linked_item_ids:
+        if wi_id in linked_item_ids or wi_id in archived_linked_item_ids:
             continue
         links = links_by_item.get(wi_id, [])
         active_workers = []
@@ -748,7 +959,8 @@ async def build_task_board(
             "active_workers": active_workers,
             "active_worker_count": len(active_workers),
             "pr_status": _extract_pr_status(links, {}),
-            "diff_changed_files": 0,
+            "diff_changed_files": None,
+            "diff_commented_files": 0,
             "open_comment_count": 0,
             "needs_you": needs_you,
             "elapsed_seconds": _elapsed_seconds(wi.get("created_at"), wi.get("closed_at"), now),
@@ -815,9 +1027,18 @@ async def build_task_workspace(
                 wi_id,
             )
             links = [dict(r) for r in lrows]
-            if not tid:
+            linked_task_ids = {
+                str(lr["target_ref"]) for lr in links if lr["target_kind"] == "task" and lr.get("target_ref")
+            }
+            if tid:
+                if tid not in linked_task_ids:
+                    raise PublicOpError(
+                        ErrorCode.INVALID,
+                        f"work_item_id {wi_id} is not linked to task_id {tid}",
+                    )
+            else:
                 for lr in links:
-                    if lr["target_kind"] == "task":
+                    if lr["target_kind"] == "task" and lr.get("target_ref"):
                         tid = str(lr["target_ref"])
                         break
 
@@ -831,8 +1052,11 @@ async def build_task_workspace(
                 """,
                 tid,
             )
-            if trow is None and wi is None:
-                raise PublicOpError(ErrorCode.NOT_FOUND, f"task not found: {tid}")
+            if trow is None:
+                if task_id is not None and task_id.strip():
+                    raise PublicOpError(ErrorCode.NOT_FOUND, f"task not found: {tid}")
+                if wi is None:
+                    raise PublicOpError(ErrorCode.NOT_FOUND, f"task not found: {tid}")
             if trow is not None:
                 task = dict(trow)
                 if wi is None:
@@ -890,7 +1114,7 @@ async def build_task_workspace(
         config = _parse_json_obj(task.get("config")) if task else {}
         worktree_key = str((task.get("workspace_dir") or task.get("work_dir")) if task else "").strip() or None
         open_comments = 0
-        diff_files = 0
+        commented_files = 0
         if worktree_key:
             crow = await conn.fetchrow(
                 "SELECT COUNT(*)::int AS open_count, COUNT(DISTINCT file_path)::int AS file_count "
@@ -899,9 +1123,13 @@ async def build_task_workspace(
             )
             if crow:
                 open_comments = int(crow["open_count"] or 0)
-                diff_files = int(crow["file_count"] or 0)
-        if isinstance(config.get("diff_changed_files"), int):
-            diff_files = max(diff_files, int(config["diff_changed_files"]))
+                commented_files = int(crow["file_count"] or 0)
+        raw_changed = config.get("diff_changed_files")
+        diff_changed_files = (
+            int(raw_changed)
+            if isinstance(raw_changed, int) and not isinstance(raw_changed, bool)
+            else None
+        )
 
         execution_host: dict[str, Any] | None = None
         host_ref = config.get("execution_host") or config.get("execution_host_id")
@@ -964,7 +1192,8 @@ async def build_task_workspace(
         "work_dir": str((task.get("work_dir") if task else "") or "").strip() or None,
         "execution_host": execution_host,
         "pr_status": _extract_pr_status(links, config),
-        "diff_changed_files": diff_files,
+        "diff_changed_files": diff_changed_files,
+        "diff_commented_files": commented_files,
         "open_comment_count": open_comments,
         "elapsed_seconds": _elapsed_seconds(
             (task or wi or {}).get("created_at"),
@@ -994,6 +1223,7 @@ async def run(
             bot_id=arguments.get("bot_id"),
             needs_you_only=bool(arguments.get("needs_you_only", False)),
             include_done=bool(arguments.get("include_done", True)),
+            include_archived=bool(arguments.get("include_archived", False)),
             search=arguments.get("search"),
             limit=int(arguments.get("limit") or 100),
         )

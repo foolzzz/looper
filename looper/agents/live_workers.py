@@ -847,6 +847,11 @@ class _LiveHandle:
     last_bot_memory_markdown: str = ""
     pending_bot_memory_markdown: str = ""
 
+    def __post_init__(self) -> None:
+        alive_state = getattr(self.session, "_looper_broker_alive_state", None)
+        if isinstance(alive_state, dict):
+            alive_state["registered"] = True
+
     def record_activity(
         self,
         kind: str,
@@ -2506,12 +2511,21 @@ class LiveWorkerPool:
             from . import credential_broker
 
             dispatch_id = spec.dispatch_id
+            session_alive_state: dict[str, bool] = {"registered": False, "released": False}
+            attached_launch_box: list[Any] = [None]
 
             def _worker_alive() -> bool:
+                if session_alive_state["released"]:
+                    return False
                 handle = self._handles.get(dispatch_id)
                 if handle is None:
-                    return dispatch_id not in self._archived_events
-                return handle.state != "released"
+                    return dispatch_id in self._starting_tasks and dispatch_id not in self._archived_events
+                if handle.state == "released":
+                    return False
+                expected_launch = attached_launch_box[0]
+                if session_alive_state["registered"] and expected_launch is not None and handle.launch is not expected_launch:
+                    return False
+                return True
 
             launch = await credential_broker.attach_broker_route(
                 launch,
@@ -2519,6 +2533,7 @@ class LiveWorkerPool:
                 session_key=spec.task_id or dispatch_id,
                 is_alive=_worker_alive,
             )
+            attached_launch_box[0] = launch
             from .llmrec import LlmrecRoute, control as llmrec_control
 
             agent_id = f"live-{dispatch_id}"
@@ -2559,6 +2574,7 @@ class LiveWorkerPool:
                     session_dir=session_dir,
                 )
             except BaseException:
+                session_alive_state["released"] = True
                 if created_llmrec_route_id is not None:
                     llmrec_control.end_route(created_llmrec_route_id)
                 await credential_broker.release_broker_route(launch, reason="session_start_failed")
@@ -2566,6 +2582,7 @@ class LiveWorkerPool:
             setattr(session, "_looper_launch_settings", settings)
             setattr(session, "_looper_launch", launch)
             setattr(session, "_looper_owned_llmrec_route_id", created_llmrec_route_id)
+            setattr(session, "_looper_broker_alive_state", session_alive_state)
             return session
         except RuntimeUnsupported as exc:
             raise OpError(ErrorCode.UNAVAILABLE, str(exc)) from None
@@ -2579,6 +2596,9 @@ class LiveWorkerPool:
         reason: str = "session_start_failed",
     ) -> None:
         """Clean up a newly built session and any resources it owns when registration does not complete."""
+        alive_state = getattr(session, "_looper_broker_alive_state", None)
+        if isinstance(alive_state, dict):
+            alive_state["released"] = True
         with contextlib.suppress(Exception):
             await session.stop()
         launch = getattr(session, "_looper_launch", None)
@@ -4138,11 +4158,14 @@ class LiveWorkerPool:
                     new_spec = dc_replace(spec, resume_session_id=None)
                     with contextlib.suppress(Exception):
                         await handle.session.stop()
+                    await self._release_replaced_launch(handle, reason="account_failover")
                     new_session = await self._build_session(new_spec, settings_override=new_settings)
-                    handle.session = new_session
-                    handle.session_spec = new_spec
-                    handle.launch_settings = new_settings
-                    handle.launch = getattr(new_session, "_looper_launch", None)
+                    self._attach_replaced_session(
+                        handle,
+                        new_session,
+                        new_spec=new_spec,
+                        new_settings=new_settings,
+                    )
                     if handle.task_id and handle.dispatch_kind == "task":
                         await self._record_task_activity(
                             handle.task_id,
@@ -4190,11 +4213,14 @@ class LiveWorkerPool:
                         new_spec = dc_replace(spec, profile_id=next_settings.profile.id, resume_session_id=None)
                         with contextlib.suppress(Exception):
                             await handle.session.stop()
+                        await self._release_replaced_launch(handle, reason="profile_fallback")
                         new_session = await self._build_session(new_spec, settings_override=next_settings)
-                        handle.session = new_session
-                        handle.session_spec = new_spec
-                        handle.launch_settings = next_settings
-                        handle.launch = getattr(new_session, "_looper_launch", None)
+                        self._attach_replaced_session(
+                            handle,
+                            new_session,
+                            new_spec=new_spec,
+                            new_settings=next_settings,
+                        )
                         with contextlib.suppress(Exception):
                             await db_live_workers.update_dispatch(
                                 handle.dispatch_id,
@@ -4326,7 +4352,39 @@ class LiveWorkerPool:
             await self._finalize_sinks(sinks_to_fail, "Worker turn exited unexpectedly", "failed")
             await self._stop_handle_resources(handle)
 
+    async def _release_replaced_launch(self, handle: _LiveHandle, *, reason: str = "session_replaced") -> None:
+        """Mark the current session instance dead and release its broker lease before swapping."""
+        old_state = getattr(handle.session, "_looper_broker_alive_state", None)
+        if isinstance(old_state, dict):
+            old_state["released"] = True
+        old_launch = handle.launch
+        if old_launch is not None:
+            from . import credential_broker
+
+            handle.launch = None
+            with contextlib.suppress(Exception):
+                await credential_broker.release_broker_route(old_launch, reason=reason)
+
+    @staticmethod
+    def _attach_replaced_session(
+        handle: _LiveHandle,
+        new_session: LiveChatSession,
+        *,
+        new_spec: WorkerSessionSpec,
+        new_settings: Any,
+    ) -> None:
+        handle.session = new_session
+        handle.session_spec = new_spec
+        handle.launch_settings = new_settings
+        handle.launch = getattr(new_session, "_looper_launch", None)
+        new_state = getattr(new_session, "_looper_broker_alive_state", None)
+        if isinstance(new_state, dict):
+            new_state["registered"] = True
+
     async def _stop_handle_resources(self, handle: _LiveHandle) -> None:
+        alive_state = getattr(handle.session, "_looper_broker_alive_state", None)
+        if isinstance(alive_state, dict):
+            alive_state["released"] = True
         try:
             await handle.session.stop()
         except Exception:
@@ -4340,6 +4398,7 @@ class LiveWorkerPool:
                 llmrec_control.end_route(llmrec_route.id)
             with contextlib.suppress(Exception):
                 await credential_broker.release_broker_route(handle.launch, reason="session_stopped")
+            handle.launch = None
         room_ops = getattr(self, "_room_ops", None)
         if room_ops is not None:
             with contextlib.suppress(Exception):
@@ -5332,6 +5391,7 @@ class LiveWorkerPool:
                 try:
                     with contextlib.suppress(Exception):
                         await handle.session.stop()
+                    await self._release_replaced_launch(handle, reason="session_rebuilt")
                     link_id = f"lnk-{uuid.uuid4().hex[:10]}"
                     with contextlib.suppress(Exception):
                         await db_live_workers.append_provider_handle_link(
@@ -5360,10 +5420,12 @@ class LiveWorkerPool:
                         link_id=link_id,
                     )
                     rebuilt_session = await self._build_session(fresh_spec)
-                    handle.session = rebuilt_session
-                    handle.session_spec = fresh_spec
-                    handle.launch_settings = getattr(rebuilt_session, "_looper_launch_settings", None)
-                    handle.launch = getattr(rebuilt_session, "_looper_launch", None)
+                    self._attach_replaced_session(
+                        handle,
+                        rebuilt_session,
+                        new_spec=fresh_spec,
+                        new_settings=getattr(rebuilt_session, "_looper_launch_settings", None),
+                    )
                     new_profile_id = getattr(getattr(handle.launch_settings, "profile", None), "id", None)
                     if prev_profile_id != new_profile_id:
                         logger.info(
