@@ -1,8 +1,0 @@
-### Fixed
-
-- **Planned restart drain coverage for live workers and task conversations**: wire `LiveWorkerPool` and `TaskManagerPool` into `DrainState` (using their drain hooks with defensive fallbacks) and surface extra drain blockers so `restart --drain --no-force` never treats active live workers or task conversations as drained.
-- **Run-scoped employee stop/cancel isolation and restart notifications**: atomically claim employee stop/cancel transitions by `(task_id, expected_run_no)`, wait for in-flight stops before restarting, guard terminal status writes with `expected_run_no`, and propagate `run_no` through task-ended and task-started callbacks.
-- **Single-coordinator recovery and atomic mode migration**: keep Planner and employee startup recovery sets strictly disjoint, re-check `coordinator_mode` and `run_no` before starting a Planner on recovery, and apply employee coordinator migration atomically inside `reset_task_for_restart`.
-- **Planner stop persistence reporting**: retry stop status persistence with a bounded policy while still cleaning up in-memory Planner processes, and report persistence failure explicitly instead of returning `stopped=True` or firing task-ended notifications.
-- **Atomic employee draft start and interleaved requirement edits**: claim `ready`/`draft` tasks atomically before any employee stop/wake side effects so concurrent starts cannot double-stop or double-wake, and re-check task status under the row lock in `edit_requirement` so edits interleaved with task start stay undelivered until consumed.
-- **Bounded startup orphan recovery retries**: retry orphaned live-worker dispatch recovery on startup and record degraded status on persistent failure rather than silently swallowing errors.

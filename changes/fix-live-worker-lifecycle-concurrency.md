@@ -1,3 +1,0 @@
-### Fixed
-
-- **Live worker lifecycle and concurrency safety**: wired `LiveWorkerPool` into planned-restart drain admission and snapshots, isolated task end markers by `run_no`, prevented released cold-starting workers from launching unmanaged turns, bound operator chat sinks to individual queued or steered turns, ensured turn settlement exceptions evict failed handles and notify pending streams, guarded TTL/LRU idle eviction against concurrent wakes with conditional DB updates, reclaimed idle lock table entries automatically, cleaned up newly created recording routes on failed or cancelled dispatch writes, and added instance-scoped self-healing reconciliation for orphaned active dispatch rows.
