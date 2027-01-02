@@ -61,6 +61,20 @@ class RoutingOutcome:
     decision: smart_routing.ComplexityDecision
     fallback_event: dict[str, Any] | None = None
 
+    @property
+    def switches_profile(self) -> bool:
+        """Whether the launcher must replace the baseline profile with ``profile_id``.
+
+        Separates canary/tier routing (``routed``) from effective profile replacement so an
+        open circuit breaker can fall back from a degraded baseline (e.g. fast) to its deep
+        or recorded fallback profile while still reporting ``routed=False``.
+        """
+        return bool(
+            self.profile_id
+            and self.profile_id != self.baseline_profile_id
+            and (self.routed or self.reason == "circuit_breaker_open")
+        )
+
     def to_resolution_dict(self) -> dict[str, Any]:
         return {
             "routed": self.routed,
@@ -183,7 +197,12 @@ def evaluate_routing_sync(
 
     # Stage 3: Circuit breaker enforcement.
     if circuit_status["blocking"]:
-        target = effective_deep if effective_deep is not None else ctx.fallback_profile_id
+        circuit_fallback = circuit_status.get("fallback_profile_id")
+        target = (
+            circuit_fallback
+            if isinstance(circuit_fallback, str) and circuit_fallback
+            else (effective_deep if effective_deep is not None else ctx.fallback_profile_id)
+        )
         if _blocked_upgrade(target):
             target = ctx.fallback_profile_id
         return RoutingOutcome(
@@ -307,7 +326,7 @@ async def resolve_smart_route(
     active_circuit = await db_circuit.get_active_circuit(ctx.project_id, ctx.use_id, pool=pool)
     outcome = evaluate_routing_sync(cfg, ctx, active_circuit=active_circuit)
 
-    if not outcome.routed or outcome.profile_id is None or outcome.profile_id == ctx.fallback_profile_id:
+    if not outcome.switches_profile or outcome.profile_id is None or outcome.profile_id == ctx.fallback_profile_id:
         return outcome
 
     # Stage 6: Compatibility & cross-runtime boundary guard (RFC 0001).
@@ -394,7 +413,7 @@ async def resolve_smart_route(
         )
 
     return RoutingOutcome(
-        routed=True,
+        routed=outcome.routed,
         tier=outcome.tier,
         profile_id=outcome.profile_id,
         baseline_profile_id=ctx.fallback_profile_id,

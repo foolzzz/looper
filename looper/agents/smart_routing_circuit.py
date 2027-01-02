@@ -247,8 +247,15 @@ def circuit_runtime_status(
             "blocking": False,
             "probe_percent": None,
             "cooldown_elapsed": False,
+            "fallback_profile_id": None,
         }
     state = str(record.get("state") or "closed")
+    raw_fallback = record.get("fallback_profile_id")
+    fallback_profile_id = (
+        raw_fallback.strip()
+        if isinstance(raw_fallback, str) and raw_fallback.strip() and raw_fallback.strip() != "baseline"
+        else None
+    )
     cooldown_raw = record.get("cooldown_until")
     now_dt = now or datetime.now(timezone.utc)
     cooldown_elapsed = False
@@ -271,6 +278,7 @@ def circuit_runtime_status(
             "blocking": True,
             "probe_percent": 0,
             "cooldown_elapsed": cooldown_elapsed,
+            "fallback_profile_id": fallback_profile_id,
         }
     if state == "half_open":
         return {
@@ -278,12 +286,14 @@ def circuit_runtime_status(
             "blocking": False,
             "probe_percent": HALF_OPEN_PROBE_PERCENT,
             "cooldown_elapsed": cooldown_elapsed,
+            "fallback_profile_id": fallback_profile_id,
         }
     return {
         "state": "closed",
         "blocking": False,
         "probe_percent": None,
         "cooldown_elapsed": cooldown_elapsed,
+        "fallback_profile_id": fallback_profile_id,
     }
 
 

@@ -692,7 +692,10 @@ class ProxyControl:
                 self._pending_record_ids[route_id] = record_id
             return
         # A replaced resident route may still serve its final handoff turn.
-        replace(route, record_id=record_id).write(path)
+        updated = replace(route, record_id=record_id)
+        updated.write(path)
+        if self._resident.get(route.agent_id) and self._resident[route.agent_id].id == route_id:
+            self._resident[route.agent_id] = updated
 
     def release(self, record_id, *, end_route):
         for path in (self.runtime_root / ROUTES_DIR).glob("*.json"):

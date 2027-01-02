@@ -963,7 +963,7 @@ async def load_agent_settings(
                 ),
                 baseline_profile=settings.profile,
             )
-            if outcome.routed and outcome.profile_id and outcome.profile_id != settings.profile.id:
+            if outcome.switches_profile and outcome.profile_id and outcome.profile_id != settings.profile.id:
                 routed_row = await profile_registry.get_profile(outcome.profile_id)
                 if routed_row is not None:
                     settings = replace(
@@ -971,7 +971,8 @@ async def load_agent_settings(
                         profile=_stored_profile(routed_row),
                         profile_chosen_by=f"smart_routing:{outcome.tier}:{outcome.reason}",
                         smart_routing={
-                            "routed": True,
+                            "routed": outcome.routed,
+                            "profile_switched": True,
                             "tier": outcome.tier,
                             "reason": outcome.reason,
                             "profile_id": outcome.profile_id,
@@ -980,6 +981,7 @@ async def load_agent_settings(
                             "effective_rollout_percent": outcome.effective_rollout_percent,
                             "circuit_state": outcome.circuit_state,
                             "complexity_score": outcome.decision.score,
+                            **({"fallback_event": outcome.fallback_event} if outcome.fallback_event else {}),
                         },
                         profile_error=None,
                         pricing_catalog=(),

@@ -16,7 +16,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -3791,67 +3791,7 @@ class LiveWorkerPool:
             handle.append_event("turn_start", current_prompt[:500], {"turn_seq": handle.turn_seq})
             turn_started_mono = self._clock()
             run_kind = "reviewer" if handle.role_kind == "review" else "worker"
-            record_meta = self._build_record_metadata(handle)
             llm_record_id: int | None = None
-            try:
-                llm_record_id = await db_llm_records.start_record(
-                    agent_id=handle.run_id,
-                    task_id=handle.task_id,
-                    session_id=handle.session.session_id,
-                    input_text=current_prompt,
-                    run_kind=run_kind,
-                    metadata=record_meta,
-                )
-            except Exception:
-                logger.debug("could not start llm_record for live worker %s", handle.dispatch_id, exc_info=True)
-            if llm_record_id is not None and handle.launch is not None:
-                from .llmrec import LlmrecRoute, control as llmrec_control
-
-                llmrec_route = getattr(handle.launch, "llmrec", None)
-                if isinstance(llmrec_route, LlmrecRoute):
-                    llmrec_control.bind(llmrec_route.id, llm_record_id)
-
-            try:
-                from . import session_prompts as _session_prompts
-
-                _prompt_path = handle.session_spec.prompt_file if handle.session_spec is not None else None
-                _sys_text = (
-                    await asyncio.to_thread(_read_prompt_file_bounded, _prompt_path)
-                    if _prompt_path is not None
-                    else None
-                )
-                _rt = (
-                    handle.launch.runtime.type
-                    if handle.launch is not None
-                    else str(record_meta.get("runtime_type") or "") or None
-                )
-                _model = (
-                    getattr(handle.launch, "model", None)
-                    if handle.launch is not None
-                    else record_meta.get("model")
-                )
-                _sp_mode = getattr(handle.launch, "system_prompt_mode", None) if handle.launch is not None else None
-                _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
-                    _rt,
-                    system_prompt_mode=_sp_mode,
-                    native_system_prompt_sent=getattr(handle.session, "_native_system_prompt_sent", None),
-                )
-                await _session_prompts.record_session_prompt_snapshot(
-                    session_key=f"worker:{handle.dispatch_id}",
-                    session_kind="worker",
-                    task_id=handle.task_id,
-                    bot_id=handle.role_key,
-                    agent_id=f"live-worker-{handle.seat_key}",
-                    runtime_type=_rt,
-                    model=str(_model) if _model else None,
-                    delivery_mode=_d_mode,
-                    system_prompt=_sys_text,
-                    system_prompt_sections=_split_worker_prompt_sections(_sys_text) if _sys_text else None,
-                    first_user_prompt=current_prompt if handle.turn_seq == 1 else None,
-                )
-            except Exception:
-                logger.debug("could not record session prompt snapshot for live worker %s", handle.dispatch_id, exc_info=True)
-
             trace_seq = 0
             trace_buf: list[tuple[int, dict[str, Any]]] = []
             last_trace_flush = turn_started_mono
@@ -3893,26 +3833,6 @@ class LiveWorkerPool:
                 pending_tool_starts.clear()
                 if blocks:
                     _push_trace({"type": "assistant", "message": {"content": blocks}})
-
-            if llm_record_id is not None:
-                init_model = (
-                    (record_meta.get("model_choice") or {}).get("model")
-                    or (record_meta.get("profile") or {}).get("model")
-                )
-                _push_trace({
-                    "type": "system",
-                    "subtype": "init",
-                    "model": init_model,
-                    "session_id": handle.session.session_id,
-                    "runtime": handle.session.runtime_type,
-                    "cwd": handle.work_dir,
-                    "seat_key": handle.seat_key,
-                })
-
-            # Notify any attached workbench chat sinks that a turn has started.
-            for sink in list(handle.chat_sinks):
-                with contextlib.suppress(Exception):
-                    await sink.on_turn_started(can_stop=True, can_steer=bool(handle.session.can_steer))
 
             streamed_text = False
             streamed_thinking = False
@@ -4334,42 +4254,402 @@ class LiveWorkerPool:
                     )
                 handle.append_event(ev_kind, text[:1000], {"subtype": event.get("subtype"), "raw_type": etype})
 
-            try:
-                result = await handle.session.run_turn(current_prompt, _on_event)
-            except asyncio.CancelledError:
-                if llm_record_id is not None:
-                    _flush_pending_deltas_to_trace()
-                    cancel_reason = handle.cancel_reason or (
-                        "task_ended" if self._is_task_ended(handle.task_id) else "cancelled"
-                    )
-                    cancel_error = f"cancelled ({cancel_reason})" if cancel_reason != "cancelled" else "cancelled"
-                    if not saw_result_event:
-                        _push_trace({
-                            "type": "result",
-                            "subtype": "error",
-                            "is_error": True,
-                            "num_turns": 1,
-                            "result": cancel_error,
-                        })
-                    await _flush_trace(force=True)
-                    with contextlib.suppress(Exception):
-                        await db_llm_records.finish_record(
-                            llm_record_id,
-                            status="interrupted",
-                            session_id=handle.session.session_id,
-                            duration_ms=max(0, int((self._clock() - turn_started_mono) * 1000)),
-                            model=self._configured_model_for_record(handle, record_meta),
-                            error=cancel_error,
+            def _zero_attempt_telemetry() -> dict[str, Any]:
+                return {
+                    "cache_read_delta": 0,
+                    "total_in_delta": 0,
+                    "out_tok_delta": 0,
+                    "cache_create_delta": 0,
+                    "cost_delta": 0.0,
+                    "active_ms_delta": 0,
+                    "cold_ms": 0,
+                    "wasted_active_ms": 0,
+                    "wasted_turns": 0,
+                    "wasted_cost_usd": 0.0,
+                }
+
+            async def _execute_attempt(
+                attempt_prompt: str,
+                *,
+                parent_record_id: int | None = None,
+                extra_metadata: dict[str, Any] | None = None,
+                record_prompt_snapshot: bool = False,
+                notify_sinks_start: bool = False,
+            ) -> tuple[LiveTurnResult, int | None, dict[str, Any], bool]:
+                nonlocal llm_record_id, trace_seq, last_trace_flush, saw_result_event
+                from . import cost_guard as _cost_guard
+                from .llmrec import LlmrecRoute, control as llmrec_control
+                from .run_usage import Usage as _RunUsage
+                from .runtimes import CostSource as _CostSource
+
+                attempt_started_mono = self._clock()
+                llm_record_id = None
+                trace_seq = 0
+                trace_buf.clear()
+                last_trace_flush = attempt_started_mono
+                saw_result_event = False
+                delta_text_chunks.clear()
+                delta_thinking_chunks.clear()
+                pending_tool_starts.clear()
+
+                launch = getattr(handle, "launch", None)
+                reservation = None
+                if launch is not None:
+                    try:
+                        reservation = await _cost_guard.before_run(
+                            launch=launch,
+                            run_kind=run_kind,
+                            task_id=handle.task_id,
                         )
+                    except (_cost_guard.Denied, _cost_guard.Held) as exc:
+                        err_text = getattr(exc, "reply", None) or str(exc) or "budget limit reached"
+                        return (
+                            LiveTurnResult(outcome="failed", summary=err_text, error=err_text),
+                            None,
+                            _zero_attempt_telemetry(),
+                            True,
+                        )
+
+                record_meta = self._build_record_metadata(handle)
+                if extra_metadata:
+                    record_meta.update(extra_metadata)
+                if reservation is not None:
+                    record_meta.update(reservation.metadata())
+
+                is_subscription = bool(
+                    launch is not None
+                    and getattr(getattr(getattr(launch, "profile", None), "provider", None), "auth", None) == "oauth"
+                )
+                reservation_bound = False
+                bound_llmrec = False
+                attempt_settled = False
+
+                try:
+                    try:
+                        llm_record_id = await db_llm_records.start_record(
+                            agent_id=handle.run_id,
+                            task_id=handle.task_id,
+                            session_id=handle.session.session_id,
+                            input_text=attempt_prompt,
+                            run_kind=run_kind,
+                            parent_record_id=parent_record_id,
+                            metadata=record_meta,
+                        )
+                    except Exception:
+                        logger.debug("could not start llm_record for live worker %s", handle.dispatch_id, exc_info=True)
+                        if reservation is not None:
+                            await _cost_guard.abandon(reservation)
+                            reservation = None
+
+                    if llm_record_id is not None:
+                        if reservation is not None:
+                            await _cost_guard.bind(reservation, llm_record_id)
+                            reservation_bound = True
+                        if launch is not None:
+                            llmrec_route = getattr(launch, "llmrec", None)
+                            if isinstance(llmrec_route, LlmrecRoute):
+                                llmrec_control.bind(llmrec_route.id, llm_record_id)
+                                bound_llmrec = True
+
+                    if record_prompt_snapshot:
+                        try:
+                            from . import session_prompts as _session_prompts
+
+                            _prompt_path = handle.session_spec.prompt_file if handle.session_spec is not None else None
+                            _sys_text = (
+                                await asyncio.to_thread(_read_prompt_file_bounded, _prompt_path)
+                                if _prompt_path is not None
+                                else None
+                            )
+                            _rt = (
+                                launch.runtime.type
+                                if launch is not None
+                                else str(record_meta.get("runtime_type") or "") or None
+                            )
+                            _model = (
+                                getattr(launch, "model", None)
+                                if launch is not None
+                                else record_meta.get("model")
+                            )
+                            _sp_mode = getattr(launch, "system_prompt_mode", None) if launch is not None else None
+                            _d_mode, _ = _session_prompts.resolve_prompt_delivery_mode(
+                                _rt,
+                                system_prompt_mode=_sp_mode,
+                                native_system_prompt_sent=getattr(handle.session, "_native_system_prompt_sent", None),
+                            )
+                            await _session_prompts.record_session_prompt_snapshot(
+                                session_key=f"worker:{handle.dispatch_id}",
+                                session_kind="worker",
+                                task_id=handle.task_id,
+                                bot_id=handle.role_key,
+                                agent_id=f"live-worker-{handle.seat_key}",
+                                runtime_type=_rt,
+                                model=str(_model) if _model else None,
+                                delivery_mode=_d_mode,
+                                system_prompt=_sys_text,
+                                system_prompt_sections=_split_worker_prompt_sections(_sys_text) if _sys_text else None,
+                                first_user_prompt=attempt_prompt if handle.turn_seq == 1 else None,
+                            )
+                        except Exception:
+                            logger.debug("could not record session prompt snapshot for live worker %s", handle.dispatch_id, exc_info=True)
+
+                    if llm_record_id is not None:
+                        init_model = (
+                            (record_meta.get("model_choice") or {}).get("model")
+                            or (record_meta.get("profile") or {}).get("model")
+                        )
+                        _push_trace({
+                            "type": "system",
+                            "subtype": "init",
+                            "model": init_model,
+                            "session_id": handle.session.session_id,
+                            "runtime": handle.session.runtime_type,
+                            "cwd": handle.work_dir,
+                            "seat_key": handle.seat_key,
+                        })
+
+                    if notify_sinks_start:
+                        for sink in list(handle.chat_sinks):
+                            with contextlib.suppress(Exception):
+                                await sink.on_turn_started(can_stop=True, can_steer=bool(handle.session.can_steer))
+
+                    try:
+                        attempt_result = await handle.session.run_turn(attempt_prompt, _on_event)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
+                        attempt_result = LiveTurnResult(
+                            outcome="failed",
+                            summary=f"{type(exc).__name__}: {exc}",
+                            error=str(exc),
+                        )
+
+                    if llm_record_id is not None:
+                        _flush_pending_deltas_to_trace()
+                        if not saw_result_event:
+                            is_err_res = bool(attempt_result.outcome == "failed" or attempt_result.interrupted)
+                            _push_trace({
+                                "type": "result",
+                                "subtype": "error" if is_err_res else "success",
+                                "is_error": is_err_res,
+                                "num_turns": 1,
+                                "result": attempt_result.summary or attempt_result.error or "",
+                            })
+                        await _flush_trace(force=True)
+
+                    wall_turn_ms = max(0, int((self._clock() - attempt_started_mono) * 1000))
+                    turn_duration_ms = (
+                        int(attempt_result.duration_ms)
+                        if int(attempt_result.duration_ms or 0) > 0
+                        else wall_turn_ms
+                    )
+                    cold_ms = max(0, int(attempt_result.cold_start_ms or 0))
+                    active_ms_delta = (
+                        max(0, turn_duration_ms - cold_ms)
+                        if (cold_ms > 0 and turn_duration_ms >= cold_ms)
+                        else max(0, turn_duration_ms)
+                    )
+                    cache_read_delta = max(
+                        0,
+                        int(attempt_result.cache_read_tokens or attempt_result.cached_input_tokens or 0),
+                    )
+                    cache_create_delta = max(0, int(attempt_result.cache_creation_tokens or 0))
+                    total_in_delta = max(0, int(attempt_result.total_input_tokens or 0))
+                    raw_in_delta = (
+                        max(0, int(attempt_result.input_tokens))
+                        if int(attempt_result.input_tokens or 0) > 0
+                        else max(0, total_in_delta - cache_read_delta - cache_create_delta)
+                    )
+                    if total_in_delta == 0 and (raw_in_delta or cache_read_delta or cache_create_delta):
+                        total_in_delta = raw_in_delta + cache_read_delta + cache_create_delta
+                    out_tok_delta = max(0, int(attempt_result.output_tokens or 0))
+
+                    has_tokens = bool(raw_in_delta or out_tok_delta or cache_read_delta or cache_create_delta)
+                    usage_reported = bool(getattr(attempt_result, "usage_reported", False)) or has_tokens
+                    cost_reported = bool(getattr(attempt_result, "cost_reported", False)) or (
+                        attempt_result.cost_usd is not None
+                    )
+                    runtime_cost: float | None = (
+                        max(0.0, float(attempt_result.cost_usd))
+                        if (cost_reported and attempt_result.cost_usd is not None)
+                        else None
+                    )
+                    actual_model = attempt_result.model or (getattr(launch, "model", None) if launch is not None else None)
+                    turn_usage = (
+                        _RunUsage(
+                            input_tokens=raw_in_delta,
+                            output_tokens=out_tok_delta,
+                            cache_read_tokens=cache_read_delta,
+                            cache_creation_tokens=cache_create_delta,
+                        )
+                        if usage_reported
+                        else _RunUsage()
+                    )
+                    cost_source_enum = getattr(launch, "cost_source", None) if launch is not None else None
+                    effective_cost_source = cost_source_enum.value if cost_source_enum is not None else None
+                    price_fn = getattr(launch, "price", None) if launch is not None else None
+
+                    priced_cost: float | None
+                    if cost_source_enum is _CostSource.RUNTIME and runtime_cost is not None:
+                        priced_cost = runtime_cost
+                    elif usage_reported and price_fn is not None and actual_model:
+                        priced_cost = price_fn(actual_model, turn_usage)
+                        if priced_cost is None and runtime_cost is not None:
+                            priced_cost = runtime_cost
+                    elif runtime_cost is not None:
+                        priced_cost = runtime_cost
+                    else:
+                        priced_cost = None
+
+                    cost_delta = max(0.0, float(priced_cost or 0.0))
+                    is_wasted = bool(attempt_result.outcome == "failed" or attempt_result.interrupted)
+                    is_fenced_attempt = bool(handle.fenced or self._handles.get(handle.dispatch_id) is not handle)
+
+                    if llm_record_id is not None:
+                        rec_status = (
+                            "interrupted"
+                            if (attempt_result.interrupted or is_fenced_attempt)
+                            else ("failed" if attempt_result.outcome == "failed" else "completed")
+                        )
+                        finish_fields: dict[str, Any] = {
+                            "status": rec_status,
+                            "output_text": attempt_result.summary or "",
+                            "session_id": attempt_result.session_id or handle.session.session_id,
+                            "input_tokens": raw_in_delta if usage_reported else None,
+                            "output_tokens": out_tok_delta if usage_reported else None,
+                            "cache_read_tokens": cache_read_delta if usage_reported else None,
+                            "cache_creation_tokens": cache_create_delta if usage_reported else None,
+                            "cost_usd": priced_cost,
+                            "cost_source": effective_cost_source,
+                            "duration_ms": turn_duration_ms,
+                            "model": actual_model,
+                            "error": "abandoned and fenced" if is_fenced_attempt else attempt_result.error,
+                        }
+                        try:
+                            await db_llm_records.finish_record(llm_record_id, **finish_fields)
+                        except Exception:
+                            logger.debug("could not finish llm_record %s for live worker %s", llm_record_id, handle.dispatch_id, exc_info=True)
+                            _cost_guard.defer_finish(llm_record_id, finish_fields)
+                        if reservation_bound:
+                            with contextlib.suppress(Exception):
+                                await _cost_guard.finish(
+                                    llm_record_id,
+                                    cost_usd=priced_cost,
+                                    cost_source=effective_cost_source,
+                                    model=actual_model,
+                                    usage=turn_usage if usage_reported else None,
+                                    price=price_fn,
+                                    subscription=is_subscription,
+                                )
+                        if bound_llmrec:
+                            llmrec_control.release(llm_record_id, end_route=False)
+                        attempt_settled = True
+
+                    attempt_telemetry = {
+                        "cache_read_delta": cache_read_delta,
+                        "total_in_delta": total_in_delta,
+                        "out_tok_delta": out_tok_delta,
+                        "cache_create_delta": cache_create_delta,
+                        "cost_delta": cost_delta,
+                        "active_ms_delta": active_ms_delta,
+                        "cold_ms": cold_ms,
+                        "wasted_active_ms": active_ms_delta if is_wasted else 0,
+                        "wasted_turns": 1 if is_wasted else 0,
+                        "wasted_cost_usd": cost_delta if is_wasted else 0.0,
+                    }
+                    return attempt_result, llm_record_id, attempt_telemetry, False
+
+                except asyncio.CancelledError:
+                    if llm_record_id is not None and not attempt_settled:
+                        _flush_pending_deltas_to_trace()
+                        cancel_reason = handle.cancel_reason or (
+                            "task_ended" if self._is_task_ended(handle.task_id) else "cancelled"
+                        )
+                        cancel_error = f"cancelled ({cancel_reason})" if cancel_reason != "cancelled" else "cancelled"
+                        if not saw_result_event:
+                            _push_trace({
+                                "type": "result",
+                                "subtype": "error",
+                                "is_error": True,
+                                "num_turns": 1,
+                                "result": cancel_error,
+                            })
+                        with contextlib.suppress(Exception):
+                            await _flush_trace(force=True)
+                        cancel_model = self._configured_model_for_record(handle, record_meta)
+                        cancel_fields: dict[str, Any] = {
+                            "status": "interrupted",
+                            "session_id": handle.session.session_id,
+                            "duration_ms": max(0, int((self._clock() - attempt_started_mono) * 1000)),
+                            "model": cancel_model,
+                            "error": cancel_error,
+                        }
+                        try:
+                            await db_llm_records.finish_record(llm_record_id, **cancel_fields)
+                        except Exception:
+                            _cost_guard.defer_finish(llm_record_id, cancel_fields)
+                        if reservation_bound:
+                            with contextlib.suppress(Exception):
+                                await _cost_guard.finish(
+                                    llm_record_id,
+                                    cost_usd=None,
+                                    model=cancel_model,
+                                    usage=None,
+                                    price=getattr(launch, "price", None) if launch is not None else None,
+                                    subscription=is_subscription,
+                                )
+                        if bound_llmrec:
+                            llmrec_control.release(llm_record_id, end_route=False)
+                        attempt_settled = True
+                    raise
+                finally:
+                    if reservation is not None and not reservation_bound:
+                        with contextlib.suppress(Exception):
+                            await _cost_guard.abandon(reservation)
+                    if llm_record_id is not None and not attempt_settled:
+                        fallback_model = self._configured_model_for_record(handle, record_meta)
+                        fallback_fields: dict[str, Any] = {
+                            "status": "failed",
+                            "session_id": handle.session.session_id,
+                            "duration_ms": max(0, int((self._clock() - attempt_started_mono) * 1000)),
+                            "model": fallback_model,
+                            "error": "attempt exited before settlement",
+                        }
+                        try:
+                            await db_llm_records.finish_record(llm_record_id, **fallback_fields)
+                        except Exception:
+                            _cost_guard.defer_finish(llm_record_id, fallback_fields)
+                        if reservation_bound:
+                            with contextlib.suppress(Exception):
+                                await _cost_guard.finish(
+                                    llm_record_id,
+                                    cost_usd=None,
+                                    model=fallback_model,
+                                    usage=None,
+                                    price=getattr(launch, "price", None) if launch is not None else None,
+                                    subscription=is_subscription,
+                                )
+                        if bound_llmrec:
+                            llmrec_control.release(llm_record_id, end_route=False)
+                        attempt_settled = True
+
+            try:
+                result, attempt1_record_id, turn_telemetry, budget_blocked = await _execute_attempt(
+                    current_prompt,
+                    record_prompt_snapshot=True,
+                    notify_sinks_start=True,
+                )
+            except asyncio.CancelledError:
                 return
-            except Exception as exc:
-                logger.warning("live worker %s (%s) turn failed", handle.dispatch_id, handle.seat_key, exc_info=True)
-                result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
+
+            final_record_id = attempt1_record_id
 
             # Automatic one-shot recovery when resuming a saved worker provider session fails
             # OR when an active worker session hits a context-window overflow error.
             overflow_lost = bool(
-                result.outcome == "failed"
+                not budget_blocked
+                and result.outcome == "failed"
                 and not result.interrupted
                 and _session_continuation.is_context_overflow_error(result.error or result.summary)
                 and handle.session_spec is not None
@@ -4380,7 +4660,8 @@ class LiveWorkerPool:
                 )
             )
             resume_lost_worker = bool(
-                getattr(result, "session_lost", False)
+                not budget_blocked
+                and getattr(result, "session_lost", False)
                 and not result.interrupted
                 and handle.session_spec is not None
                 and handle.session_spec.resume_session_id
@@ -4400,41 +4681,22 @@ class LiveWorkerPool:
                     replace_reason,
                     lost_sid,
                 )
-                with contextlib.suppress(Exception):
-                    await handle.session.stop()
-                link_id = f"lnk-{uuid.uuid4().hex[:10]}"
-                with contextlib.suppress(Exception):
-                    await db_live_workers.append_provider_handle_link(
-                        handle.dispatch_id,
-                        {
-                            "link_id": link_id,
-                            "runtime": handle.session.runtime_type,
-                            "native_session_id": lost_sid,
-                            "replace_reason": replace_reason,
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                        },
-                    )
-                fresh_spec = WorkerSessionSpec(
-                    dispatch_id=handle.session_spec.dispatch_id,
-                    task_id=handle.session_spec.task_id,
-                    seat_key=handle.session_spec.seat_key,
-                    role_kind=handle.session_spec.role_kind,
-                    role_key=handle.session_spec.role_key,
-                    work_dir=handle.session_spec.work_dir,
-                    prompt_file=handle.session_spec.prompt_file,
-                    prompt_signature=handle.session_spec.prompt_signature,
-                    profile_id=handle.session_spec.profile_id,
-                    project_id=handle.session_spec.project_id,
-                    resume_session_id=None,
-                    mcp_token=handle.session_spec.mcp_token,
-                    specialist_id=handle.session_spec.specialist_id,
-                    memory_version_used=handle.session_spec.memory_version_used,
-                    knowledge=handle.session_spec.knowledge,
-                    routing_text=handle.session_spec.routing_text,
-                    routing_phase=handle.session_spec.routing_phase,
-                    routing_is_readonly=handle.session_spec.routing_is_readonly,
-                )
                 try:
+                    with contextlib.suppress(Exception):
+                        await handle.session.stop()
+                    link_id = f"lnk-{uuid.uuid4().hex[:10]}"
+                    with contextlib.suppress(Exception):
+                        await db_live_workers.append_provider_handle_link(
+                            handle.dispatch_id,
+                            {
+                                "link_id": link_id,
+                                "runtime": handle.session.runtime_type,
+                                "native_session_id": lost_sid,
+                                "replace_reason": replace_reason,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            },
+                        )
+                    fresh_spec = replace(handle.session_spec, resume_session_id=None)
                     existing_for_catchup = await db_live_workers.get_dispatch(handle.dispatch_id) or {"id": handle.dispatch_id}
                     why_reason = (
                         f"provider session {lost_sid} exceeded context window"
@@ -4454,7 +4716,40 @@ class LiveWorkerPool:
                     handle.launch_settings = getattr(rebuilt_session, "_looper_launch_settings", None)
                     handle.launch = getattr(rebuilt_session, "_looper_launch", None)
                     retry_prompt = f"{bundle.prompt}\n\n{current_prompt}" if bundle is not None else current_prompt
-                    result = await handle.session.run_turn(retry_prompt, _on_event)
+                    result, attempt2_record_id, retry_telemetry, retry_budget_blocked = await _execute_attempt(
+                        retry_prompt,
+                        parent_record_id=attempt1_record_id,
+                        extra_metadata={
+                            "retry_reason": replace_reason,
+                            "replaced_session_id": lost_sid,
+                            "continuation_link_id": link_id,
+                        },
+                        record_prompt_snapshot=False,
+                        notify_sinks_start=False,
+                    )
+                    if attempt2_record_id is not None:
+                        final_record_id = attempt2_record_id
+                    if retry_budget_blocked:
+                        budget_blocked = True
+                    for k in (
+                        "cache_read_delta",
+                        "total_in_delta",
+                        "out_tok_delta",
+                        "cache_create_delta",
+                        "active_ms_delta",
+                        "cold_ms",
+                        "wasted_active_ms",
+                        "wasted_turns",
+                    ):
+                        turn_telemetry[k] += retry_telemetry[k]
+                    turn_telemetry["cost_delta"] = round(
+                        turn_telemetry["cost_delta"] + retry_telemetry["cost_delta"], 10
+                    )
+                    turn_telemetry["wasted_cost_usd"] = round(
+                        turn_telemetry["wasted_cost_usd"] + retry_telemetry["wasted_cost_usd"], 10
+                    )
+                except asyncio.CancelledError:
+                    return
                 except Exception as exc:
                     logger.warning("live worker %s (%s) continuation retry failed", handle.dispatch_id, handle.seat_key, exc_info=True)
                     result = LiveTurnResult(outcome="failed", summary=f"{type(exc).__name__}: {exc}", error=str(exc))
@@ -4467,105 +4762,27 @@ class LiveWorkerPool:
                     user_text=current_prompt,
                     assistant_text=result.summary or None,
                     raw_events=journal_raw_events,
-                    record_id=llm_record_id,
+                    record_id=final_record_id,
                 )
 
-            if llm_record_id is not None:
-                _flush_pending_deltas_to_trace()
-                if not saw_result_event:
-                    is_err_res = bool(result.outcome == "failed" or result.interrupted)
-                    _push_trace({
-                        "type": "result",
-                        "subtype": "error" if is_err_res else "success",
-                        "is_error": is_err_res,
-                        "num_turns": 1,
-                        "result": result.summary or result.error or "",
-                    })
-                await _flush_trace(force=True)
-
-            wall_turn_ms = max(0, int((self._clock() - turn_started_mono) * 1000))
-            turn_duration_ms = int(result.duration_ms) if int(result.duration_ms or 0) > 0 else wall_turn_ms
-            cold_ms = max(0, int(result.cold_start_ms or 0))
-            active_ms_delta = max(0, turn_duration_ms - cold_ms) if (cold_ms > 0 and turn_duration_ms >= cold_ms) else max(0, turn_duration_ms)
-            cache_read_delta = max(0, int(result.cache_read_tokens or result.cached_input_tokens or 0))
-            cache_create_delta = max(0, int(result.cache_creation_tokens or 0))
-            total_in_delta = max(0, int(result.total_input_tokens or 0))
-            raw_in_delta = (
-                max(0, int(result.input_tokens))
-                if int(result.input_tokens or 0) > 0
-                else max(0, total_in_delta - cache_read_delta - cache_create_delta)
-            )
-            if total_in_delta == 0 and (raw_in_delta or cache_read_delta or cache_create_delta):
-                total_in_delta = raw_in_delta + cache_read_delta + cache_create_delta
-            out_tok_delta = max(0, int(result.output_tokens or 0))
-            from .run_usage import Usage as _RunUsage
-
-            launch = getattr(handle, "launch", None)
-            actual_model = result.model or (getattr(launch, "model", None) if launch is not None else None)
-            has_tokens = bool(raw_in_delta or out_tok_delta or cache_read_delta or cache_create_delta)
-            turn_usage = (
-                _RunUsage(
-                    input_tokens=raw_in_delta,
-                    output_tokens=out_tok_delta,
-                    cache_read_tokens=cache_read_delta,
-                    cache_creation_tokens=cache_create_delta,
-                )
-                if has_tokens
-                else _RunUsage()
-            )
-            effective_cost_source = (
-                launch.cost_source.value
-                if (launch is not None and getattr(launch, "cost_source", None) is not None)
-                else None
-            )
-            price_fn = getattr(launch, "price", None) if launch is not None else None
-            if price_fn is not None and actual_model:
-                if has_tokens:
-                    priced_cost: float | None = price_fn(actual_model, turn_usage)
-                else:
-                    mp = price_fn.model_price(actual_model) if hasattr(price_fn, "model_price") else None
-                    priced_cost = 0.0 if (mp is not None and getattr(mp, "complete", False)) else None
-            else:
-                raw_cost = float(result.cost_usd or 0.0)
-                priced_cost = raw_cost if raw_cost > 0 else None
-            cost_delta = max(0.0, float(priced_cost or 0.0))
-            is_wasted = bool(result.outcome == "failed" or result.interrupted)
+            cache_read_delta = turn_telemetry["cache_read_delta"]
+            total_in_delta = turn_telemetry["total_in_delta"]
+            out_tok_delta = turn_telemetry["out_tok_delta"]
+            cache_create_delta = turn_telemetry["cache_create_delta"]
+            cost_delta = turn_telemetry["cost_delta"]
+            active_ms_delta = turn_telemetry["active_ms_delta"]
+            cold_ms = turn_telemetry["cold_ms"]
+            wasted_active_ms_delta = turn_telemetry["wasted_active_ms"]
+            wasted_turns_delta = turn_telemetry["wasted_turns"]
+            wasted_cost_delta = turn_telemetry["wasted_cost_usd"]
             is_fenced = bool(handle.fenced or self._handles.get(handle.dispatch_id) is not handle)
-
-            if llm_record_id is not None:
-                rec_status = (
-                    "interrupted"
-                    if (result.interrupted or is_fenced)
-                    else ("failed" if result.outcome == "failed" else "completed")
-                )
-                try:
-                    await db_llm_records.finish_record(
-                        llm_record_id,
-                        status=rec_status,
-                        output_text=result.summary or "",
-                        session_id=result.session_id or handle.session.session_id,
-                        input_tokens=raw_in_delta,
-                        output_tokens=out_tok_delta,
-                        cache_read_tokens=cache_read_delta,
-                        cache_creation_tokens=cache_create_delta,
-                        cost_usd=priced_cost,
-                        cost_source=effective_cost_source,
-                        duration_ms=turn_duration_ms,
-                        model=actual_model,
-                        error="abandoned and fenced" if is_fenced else result.error,
-                    )
-                except Exception:
-                    logger.debug("could not finish llm_record %s for live worker %s", llm_record_id, handle.dispatch_id, exc_info=True)
-                from .llmrec import control as llmrec_control
-
-                llmrec_control.release(llm_record_id, end_route=False)
 
             if is_fenced:
                 return
 
             auth_failure = (
                 _classify_live_auth_failure(result.error, result.summary)
-                if (result.outcome == "failed" and not result.interrupted)
+                if (not budget_blocked and result.outcome == "failed" and not result.interrupted)
                 else None
             )
             if auth_failure is not None:
@@ -4574,7 +4791,7 @@ class LiveWorkerPool:
                     auth_failure,
                     tried_pool_accounts=tried_pool_accounts,
                     tried_profiles=tried_profiles,
-                    record_id=llm_record_id,
+                    record_id=final_record_id,
                 )
                 if recovered:
                     continue
@@ -4629,15 +4846,15 @@ class LiveWorkerPool:
                     "cost_usd": round(prev_cost + cost_delta, 6),
                     "active_ms": prev_active + active_ms_delta,
                     "cold_start_ms": prev_cold + cold_ms,
-                    "wasted_active_ms": prev_wasted_ms + (active_ms_delta if is_wasted else 0),
-                    "wasted_turns": prev_wasted_turns + (1 if is_wasted else 0),
-                    "wasted_cost_usd": round(prev_wasted_cost + (cost_delta if is_wasted else 0.0), 6),
+                    "wasted_active_ms": prev_wasted_ms + wasted_active_ms_delta,
+                    "wasted_turns": prev_wasted_turns + wasted_turns_delta,
+                    "wasted_cost_usd": round(prev_wasted_cost + wasted_cost_delta, 6),
                     "last_outcome": result.outcome,
                     "last_summary": summary,
                     "files_modified": files,
                 }
 
-                if handle.pending_prompts and self._is_task_ended(handle.task_id):
+                if handle.pending_prompts and (budget_blocked or self._is_task_ended(handle.task_id)):
                     handle.pending_prompts.clear()
 
                 if handle.pending_prompts:

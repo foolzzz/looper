@@ -1075,6 +1075,39 @@ def shell_command(command: str) -> str:
     return command
 
 
+def codex_total_usage(usage: Mapping[str, Any]) -> Usage:
+    """Normalize Codex cumulative/turn token counts into non-inclusive ``Usage``.
+
+    Codex's ``input_tokens`` / ``inputTokens`` include cached and cache-write tokens, which
+    Looper counts separately. Returns an all-None ``Usage()`` when no recognized counts exist.
+    """
+    if not isinstance(usage, Mapping) or not usage:
+        return Usage()
+
+    def _opt_count(*keys: str) -> int | None:
+        for key in keys:
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+        return None
+
+    raw_in = _opt_count("input_tokens", "inputTokens")
+    raw_out = _opt_count("output_tokens", "outputTokens")
+    cached = _opt_count("cached_input_tokens", "cachedInputTokens", "cache_read_input_tokens", "cacheReadInputTokens")
+    written = _opt_count("cache_write_input_tokens", "cacheWriteInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens")
+    if raw_in is None and raw_out is None and cached is None and written is None:
+        return Usage()
+    cached_val = cached or 0
+    written_val = written or 0
+    non_cached_in = max((raw_in or 0) - cached_val - written_val, 0) if raw_in is not None else None
+    return Usage(
+        input_tokens=non_cached_in,
+        output_tokens=raw_out,
+        cache_read_tokens=cached_val if (cached is not None or raw_in is not None) else None,
+        cache_creation_tokens=written_val if (written is not None or raw_in is not None) else None,
+    )
+
+
 def _codex_usage(usage: Mapping[str, Any]) -> dict[str, int]:
     """Codex's token counts in Claude Code's ``modelUsage`` terms: its ``input_tokens`` include the cached ones,
     which Claude Code counts apart; its ``output_tokens`` include the reasoning ones."""
@@ -1138,9 +1171,12 @@ class CodexStream:
             # Keep evidence even when a partial message is not ready to render.
             return events or [{"type": "system", "subtype": "codex_item", **self._base(), "item": dict(item)}]
         if kind == "turn.completed":
-            usage = raw.get("usage") if isinstance(raw.get("usage"), Mapping) else {}
+            raw_usage = raw.get("usage")
+            if not isinstance(raw_usage, Mapping) or not raw_usage:
+                return [{"type": "result", "subtype": "success", "is_error": False, "result": self._last_text,
+                         **self._base()}]
             result = {"type": "result", "subtype": "success", "is_error": False, "result": self._last_text,
-                      **self._base(), "modelUsage": {self.model or "codex": _codex_usage(usage)}}
+                      **self._base(), "modelUsage": {self.model or "codex": _codex_usage(raw_usage)}}
             totals = reported_totals(result)
             own = totals.since(self.before)
             self.before = totals

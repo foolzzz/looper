@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..claude_cli import ResidentClaude
+from ..run_usage import Usage
 from . import ADAPTERS, Capability
 from .acp_resident import AcpResidentSession, FallbackAcpResidentSession
 from .channel import DeliveryResult
+from .codex import codex_total_usage
 from .codex_steer import CodexAppServerSession
 
 logger = logging.getLogger(__name__)
@@ -206,7 +208,9 @@ class LiveTurnResult:
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
     total_input_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float | None = None
+    usage_reported: bool = False
+    cost_reported: bool = False
     duration_ms: int = 0
     cold_start_ms: int = 0
     model: str | None = None
@@ -227,6 +231,18 @@ class LiveTurnResult:
                 0,
                 int(self.input_tokens) + int(self.cached_input_tokens) + int(self.cache_creation_tokens),
             )
+        if (
+            self.input_tokens
+            or self.output_tokens
+            or self.cached_input_tokens
+            or self.cache_read_tokens
+            or self.cache_creation_tokens
+            or self.total_input_tokens
+        ):
+            self.usage_reported = True
+        if self.cost_usd is not None:
+            self.cost_usd = float(self.cost_usd)
+            self.cost_reported = True
 
 
 class LiveChatSession(Protocol):
@@ -262,18 +278,32 @@ def _extract_tokens(event: Mapping[str, Any]) -> tuple[int, int]:
     return metrics["cached_input_tokens"], metrics["total_input_tokens"]
 
 
-def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract normalized token counts, cost, duration, and model from a runtime event."""
-    out: dict[str, Any] = {
+def _new_usage_acc() -> dict[str, Any]:
+    return {
         "input_tokens": 0,
         "output_tokens": 0,
         "cached_input_tokens": 0,
         "cache_creation_tokens": 0,
         "total_input_tokens": 0,
-        "cost_usd": 0.0,
+        "cost_usd": None,
+        "usage_reported": False,
+        "cost_reported": False,
         "duration_ms": 0,
         "model": None,
     }
+
+
+def _opt_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return None
+
+
+def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized token counts, cost, duration, and model from a runtime event."""
+    out = _new_usage_acc()
     raw_model = event.get("model")
     if not isinstance(raw_model, str) or not raw_model.strip():
         msg = event.get("message")
@@ -284,14 +314,15 @@ def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
 
     for dur_key in ("duration_ms", "durationMs", "duration_api_ms"):
         raw_dur = event.get(dur_key)
-        if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0:
             out["duration_ms"] = int(raw_dur)
             break
 
     for cost_key in ("total_cost_usd", "cost_usd", "costUsd"):
         raw_cost = event.get(cost_key)
-        if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost >= 0:
             out["cost_usd"] = float(raw_cost)
+            out["cost_reported"] = True
             break
 
     usage = event.get("usage")
@@ -302,55 +333,114 @@ def _extract_usage_metrics(event: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(usage, Mapping):
         return out
 
-    cached = int(
-        usage.get("cache_read_input_tokens")
-        or usage.get("cache_read_tokens")
-        or usage.get("cached_input_tokens")
-        or usage.get("cachedInputTokens")
-        or usage.get("cachedReadTokens")
-        or 0
-    )
-    raw_in = int(usage.get("input_tokens") or usage.get("inputTokens") or 0)
-    raw_out = int(usage.get("output_tokens") or usage.get("outputTokens") or 0)
-    cache_create = int(
-        usage.get("cache_creation_input_tokens")
-        or usage.get("cache_creation_tokens")
-        or usage.get("cache_write_input_tokens")
-        or usage.get("cacheWriteInputTokens")
-        or usage.get("cachedWriteTokens")
-        or 0
-    )
-    if out["cost_usd"] == 0.0:
+    if not out["cost_reported"]:
         for cost_key in ("cost_usd", "total_cost_usd", "costUsd"):
             raw_cost = usage.get(cost_key)
-            if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost >= 0:
                 out["cost_usd"] = float(raw_cost)
+                out["cost_reported"] = True
                 break
-    total = raw_in + cached + cache_create if raw_in and cached and raw_in < cached else max(raw_in, raw_in + cache_create)
-    if cached > total:
-        total = cached + raw_in
+
+    if event.get("subtype") == "codex_usage" and event.get("usage_scope") != "turn_delta":
+        normalized = codex_total_usage(usage)
+        if normalized != Usage():
+            in_tok = normalized.input_tokens or 0
+            out_tok = normalized.output_tokens or 0
+            cached = normalized.cache_read_tokens or 0
+            cc_tok = normalized.cache_creation_tokens or 0
+            out["input_tokens"] = max(0, in_tok)
+            out["output_tokens"] = max(0, out_tok)
+            out["cached_input_tokens"] = max(0, cached)
+            out["cache_creation_tokens"] = max(0, cc_tok)
+            out["total_input_tokens"] = max(0, in_tok + cached + cc_tok)
+            out["usage_reported"] = True
+        return out
+
+    cached_opt = _opt_int(
+        usage,
+        "cache_read_input_tokens",
+        "cache_read_tokens",
+        "cached_input_tokens",
+        "cachedInputTokens",
+        "cachedReadTokens",
+    )
+    raw_in_opt = _opt_int(usage, "input_tokens", "inputTokens")
+    raw_out_opt = _opt_int(usage, "output_tokens", "outputTokens")
+    cache_create_opt = _opt_int(
+        usage,
+        "cache_creation_input_tokens",
+        "cache_creation_tokens",
+        "cache_write_input_tokens",
+        "cacheWriteInputTokens",
+        "cachedWriteTokens",
+    )
+    if (
+        cached_opt is None
+        and raw_in_opt is None
+        and raw_out_opt is None
+        and cache_create_opt is None
+    ):
+        return out
+
+    cached = cached_opt or 0
+    raw_in = raw_in_opt or 0
+    raw_out = raw_out_opt or 0
+    cache_create = cache_create_opt or 0
+    total = raw_in + cached + cache_create
     out["input_tokens"] = max(0, raw_in)
     out["output_tokens"] = max(0, raw_out)
     out["cached_input_tokens"] = max(0, cached)
     out["cache_creation_tokens"] = max(0, cache_create)
     out["total_input_tokens"] = max(0, total)
+    out["usage_reported"] = True
     return out
 
 
 def _merge_usage(acc: dict[str, Any], metrics: Mapping[str, Any]) -> None:
-    if metrics["total_input_tokens"] > 0:
+    if metrics.get("usage_reported"):
+        acc["usage_reported"] = True
         acc["cached_input_tokens"] = max(acc["cached_input_tokens"], int(metrics["cached_input_tokens"]))
         acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], int(metrics["cache_creation_tokens"]))
         acc["total_input_tokens"] = max(acc["total_input_tokens"], int(metrics["total_input_tokens"]))
         acc["input_tokens"] = max(acc["input_tokens"], int(metrics["input_tokens"]))
-    if metrics["output_tokens"] > 0:
         acc["output_tokens"] = max(acc["output_tokens"], int(metrics["output_tokens"]))
-    if metrics["cost_usd"] > 0:
-        acc["cost_usd"] = max(acc["cost_usd"], float(metrics["cost_usd"]))
+    if metrics.get("cost_reported") and metrics.get("cost_usd") is not None:
+        val = float(metrics["cost_usd"])
+        acc["cost_reported"] = True
+        acc["cost_usd"] = val if acc["cost_usd"] is None else max(float(acc["cost_usd"]), val)
     if metrics["duration_ms"] > 0:
         acc["duration_ms"] = max(acc["duration_ms"], int(metrics["duration_ms"]))
     if metrics["model"]:
         acc["model"] = metrics["model"]
+
+
+def _merge_turn_usage_obj(acc: dict[str, Any], turn_usage: Any) -> None:
+    if turn_usage is None:
+        return
+    cached_raw = getattr(turn_usage, "cache_read_input_tokens", None)
+    if cached_raw is None:
+        cached_raw = getattr(turn_usage, "cache_read_tokens", None)
+    in_raw = getattr(turn_usage, "input_tokens", None)
+    out_raw = getattr(turn_usage, "output_tokens", None)
+    cc_raw = getattr(turn_usage, "cache_creation_input_tokens", None)
+    if cc_raw is None:
+        cc_raw = getattr(turn_usage, "cache_creation_tokens", None)
+    if any(v is not None for v in (cached_raw, in_raw, out_raw, cc_raw)):
+        cached = int(cached_raw or 0)
+        in_tok = int(in_raw or 0)
+        out_tok = int(out_raw or 0)
+        cc_tok = int(cc_raw or 0)
+        acc["usage_reported"] = True
+        acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
+        acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
+        acc["input_tokens"] = max(acc["input_tokens"], in_tok)
+        acc["output_tokens"] = max(acc["output_tokens"], out_tok)
+        acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
+    cost_raw = getattr(turn_usage, "cost_usd", None)
+    if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool) and cost_raw >= 0:
+        val = float(cost_raw)
+        acc["cost_reported"] = True
+        acc["cost_usd"] = val if acc["cost_usd"] is None else max(float(acc["cost_usd"]), val)
 
 
 def _extract_result_text(event: Mapping[str, Any]) -> str:
@@ -414,16 +504,7 @@ class ClaudeLiveSession:
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
         turn_t0 = time.monotonic()
-        acc: dict[str, Any] = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_creation_tokens": 0,
-            "total_input_tokens": 0,
-            "cost_usd": 0.0,
-            "duration_ms": 0,
-            "model": None,
-        }
+        acc = _new_usage_acc()
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
@@ -452,18 +533,7 @@ class ClaudeLiveSession:
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
         _merge_usage(acc, _extract_usage_metrics(result_event))
-        if turn.usage is not None:
-            cached = int(getattr(turn.usage, "cache_read_input_tokens", 0) or getattr(turn.usage, "cache_read_tokens", 0) or 0)
-            in_tok = int(getattr(turn.usage, "input_tokens", 0) or 0)
-            out_tok = int(getattr(turn.usage, "output_tokens", 0) or 0)
-            cc_tok = int(getattr(turn.usage, "cache_creation_input_tokens", 0) or getattr(turn.usage, "cache_creation_tokens", 0) or 0)
-            cost_val = float(getattr(turn.usage, "cost_usd", 0.0) or 0.0)
-            acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
-            acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
-            acc["input_tokens"] = max(acc["input_tokens"], in_tok)
-            acc["output_tokens"] = max(acc["output_tokens"], out_tok)
-            acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
-            acc["cost_usd"] = max(acc["cost_usd"], cost_val)
+        _merge_turn_usage_obj(acc, getattr(turn, "usage", None))
         session_started = getattr(turn, "session_started", True)
         exit_code = getattr(turn, "exit_code", None)
         no_result_failure = turn.result_event is None and turn.stopped is None and (
@@ -489,6 +559,8 @@ class ClaudeLiveSession:
             cache_creation_tokens=acc["cache_creation_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
+            usage_reported=acc["usage_reported"],
+            cost_reported=acc["cost_reported"],
             duration_ms=acc["duration_ms"] or wall_ms,
             cold_start_ms=cold_start_ms,
             model=acc["model"],
@@ -533,6 +605,7 @@ class CodexLiveSession:
         self._active_emitter: _LiveEventEmitter | None = None
         self._started_once: bool = False
         self._pending_cold_start_ms: int = 0
+        self._cumulative_baseline: Usage = Usage()
 
     @property
     def session_id(self) -> str | None:
@@ -558,16 +631,10 @@ class CodexLiveSession:
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
         turn_t0 = time.monotonic()
-        acc: dict[str, Any] = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_creation_tokens": 0,
-            "total_input_tokens": 0,
-            "cost_usd": 0.0,
-            "duration_ms": 0,
-            "model": None,
-        }
+        acc = _new_usage_acc()
+        authoritative_usage: Usage | None = None
+        fallback_usage: Usage | None = None
+        turn_raw_cumulative: Usage | None = None
         last_text = ""
         is_error = False
         err_msg: str | None = None
@@ -577,14 +644,37 @@ class CodexLiveSession:
 
         try:
             async for event in self._app.run_turn(prompt):
-                _merge_usage(acc, _extract_usage_metrics(event))
-                if event.get("type") == "assistant":
+                etype = event.get("type")
+                if etype == "usage" and isinstance(event.get("usage"), Mapping):
+                    u = Usage.from_dict(dict(event["usage"]))
+                    if u != Usage():
+                        authoritative_usage = u
+                    if isinstance(event.get("model"), str) and event["model"].strip():
+                        acc["model"] = event["model"].strip()
+                elif etype == "system" and event.get("subtype") == "codex_usage" and isinstance(event.get("usage"), Mapping):
+                    if event.get("usage_scope") == "turn_delta":
+                        metrics = _extract_usage_metrics(event)
+                        if metrics["usage_reported"]:
+                            fallback_usage = Usage(
+                                input_tokens=metrics["input_tokens"],
+                                output_tokens=metrics["output_tokens"],
+                                cache_read_tokens=metrics["cached_input_tokens"],
+                                cache_creation_tokens=metrics["cache_creation_tokens"],
+                            )
+                    else:
+                        cum = codex_total_usage(event["usage"])
+                        if cum != Usage():
+                            turn_raw_cumulative = cum
+                            fallback_usage = cum.since(self._cumulative_baseline)
+                else:
+                    _merge_usage(acc, _extract_usage_metrics(event))
+                if etype == "assistant":
                     msg = event.get("message")
                     if isinstance(msg, Mapping):
                         for block in msg.get("content") or ():
                             if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                                 last_text = block["text"]
-                elif event.get("type") == "result":
+                elif etype == "result":
                     is_error = bool(event.get("is_error"))
                     if res_text := _extract_result_text(event):
                         last_text = res_text
@@ -597,6 +687,20 @@ class CodexLiveSession:
         finally:
             if self._active_emitter is emitter:
                 self._active_emitter = None
+            if turn_raw_cumulative is not None:
+                self._cumulative_baseline = turn_raw_cumulative
+        final_usage = authoritative_usage if authoritative_usage is not None else fallback_usage
+        if final_usage is not None:
+            in_tok = max(0, int(final_usage.input_tokens or 0))
+            out_tok = max(0, int(final_usage.output_tokens or 0))
+            cached = max(0, int(final_usage.cache_read_tokens or 0))
+            cc_tok = max(0, int(final_usage.cache_creation_tokens or 0))
+            acc["input_tokens"] = in_tok
+            acc["output_tokens"] = out_tok
+            acc["cached_input_tokens"] = cached
+            acc["cache_creation_tokens"] = cc_tok
+            acc["total_input_tokens"] = in_tok + cached + cc_tok
+            acc["usage_reported"] = True
         wall_ms = max(0, int((time.monotonic() - turn_t0) * 1000))
         return LiveTurnResult(
             outcome="failed" if is_error else "succeeded",
@@ -609,6 +713,8 @@ class CodexLiveSession:
             cache_creation_tokens=acc["cache_creation_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
+            usage_reported=acc["usage_reported"],
+            cost_reported=acc["cost_reported"],
             duration_ms=acc["duration_ms"] or wall_ms,
             cold_start_ms=cold_start_ms,
             model=acc["model"],
@@ -711,16 +817,7 @@ class AcpLiveSession:
                 session_lost=True,
             )
         turn_t0 = time.monotonic()
-        acc: dict[str, Any] = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_creation_tokens": 0,
-            "total_input_tokens": 0,
-            "cost_usd": 0.0,
-            "duration_ms": 0,
-            "model": None,
-        }
+        acc = _new_usage_acc()
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
@@ -749,19 +846,7 @@ class AcpLiveSession:
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
         _merge_usage(acc, _extract_usage_metrics(result_event))
-        turn_usage = getattr(turn, "usage", None)
-        if turn_usage is not None:
-            cached = int(getattr(turn_usage, "cache_read_input_tokens", 0) or getattr(turn_usage, "cache_read_tokens", 0) or 0)
-            in_tok = int(getattr(turn_usage, "input_tokens", 0) or 0)
-            out_tok = int(getattr(turn_usage, "output_tokens", 0) or 0)
-            cc_tok = int(getattr(turn_usage, "cache_creation_input_tokens", 0) or getattr(turn_usage, "cache_creation_tokens", 0) or 0)
-            cost_val = float(getattr(turn_usage, "cost_usd", 0.0) or 0.0)
-            acc["cached_input_tokens"] = max(acc["cached_input_tokens"], cached)
-            acc["cache_creation_tokens"] = max(acc["cache_creation_tokens"], cc_tok)
-            acc["input_tokens"] = max(acc["input_tokens"], in_tok)
-            acc["output_tokens"] = max(acc["output_tokens"], out_tok)
-            acc["total_input_tokens"] = max(acc["total_input_tokens"], in_tok + cached + cc_tok)
-            acc["cost_usd"] = max(acc["cost_usd"], cost_val)
+        _merge_turn_usage_obj(acc, getattr(turn, "usage", None))
         session_started = getattr(turn, "session_started", True)
         exit_code = getattr(turn, "exit_code", None)
         acp_after = self._acp
@@ -796,6 +881,8 @@ class AcpLiveSession:
             cache_creation_tokens=acc["cache_creation_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
+            usage_reported=acc["usage_reported"],
+            cost_reported=acc["cost_reported"],
             duration_ms=acc["duration_ms"] or wall_ms,
             cold_start_ms=cold_start_ms,
             model=acc["model"],
@@ -880,16 +967,7 @@ class ResidentFallbackLiveSession:
         cold_start_ms = self._pending_cold_start_ms
         self._pending_cold_start_ms = 0
         turn_t0 = time.monotonic()
-        acc: dict[str, Any] = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_creation_tokens": 0,
-            "total_input_tokens": 0,
-            "cost_usd": 0.0,
-            "duration_ms": 0,
-            "model": None,
-        }
+        acc = _new_usage_acc()
         last_text = ""
         emitter = _LiveEventEmitter(on_event, runtime_type=self.runtime_type)
         self._active_emitter = emitter
@@ -918,6 +996,7 @@ class ResidentFallbackLiveSession:
         if isinstance(result_event.get("session_id"), str) and result_event["session_id"]:
             self._session_id = result_event["session_id"]
         _merge_usage(acc, _extract_usage_metrics(result_event))
+        _merge_turn_usage_obj(acc, getattr(turn, "usage", None))
         session_started = getattr(turn, "session_started", True)
         exit_code = getattr(turn, "exit_code", None)
         no_result_failure = turn.result_event is None and turn.stopped is None and (
@@ -943,6 +1022,8 @@ class ResidentFallbackLiveSession:
             cache_creation_tokens=acc["cache_creation_tokens"],
             total_input_tokens=acc["total_input_tokens"],
             cost_usd=acc["cost_usd"],
+            usage_reported=acc["usage_reported"],
+            cost_reported=acc["cost_reported"],
             duration_ms=acc["duration_ms"] or wall_ms,
             cold_start_ms=cold_start_ms,
             model=acc["model"],
