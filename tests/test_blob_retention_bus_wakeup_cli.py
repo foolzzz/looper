@@ -592,10 +592,7 @@ def test_cli_create_on_remote_host_sends_and_requires_server_confirmation(capsys
     assert out["result"]["execution_host"] == "devbox-1"
 
 
-def test_task_execution_target_reads_config_and_tasks_create_schema_accepts_execution_host(monkeypatch):
-    op = api_v1.find("POST", "/api/v1/tasks/create")
-    assert "execution_host" in op.request["properties"]
-
+def test_task_execution_target_reads_config_execution_host(monkeypatch):
     seen: list[str | None] = []
 
     async def fake_resolve(*, on_host=None, task_host_id=None, **kwargs):

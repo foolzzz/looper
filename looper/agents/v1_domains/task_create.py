@@ -71,8 +71,7 @@ REQUEST = {**_object({
     "profile_overrides": _object({role: _STR
                                   for role in projects.TASK_PROFILE_ROLES}, [], closed=True),
     "advisor_profile_id": {"type": ["string", "null"], "minLength": 1},
-    "workspace_mode": WORKSPACE_MODE, "base": {"type": "string", "maxLength": projects.BASE_MAX_CHARS},
-    "execution_host": {"type": "string", "minLength": 1}},
+    "workspace_mode": WORKSPACE_MODE, "base": {"type": "string", "maxLength": projects.BASE_MAX_CHARS}},
     ["requirement"], closed=True), "oneOf": [{"required": ["project_id"]}, {"required": ["project"]}]}
 RESULTS = {}
 OPERATIONS = (Operation(
@@ -80,10 +79,7 @@ OPERATIONS = (Operation(
     "Create a ready task in an existing or new project. Full configuration is preserved; "
     "a client creating a new project must confirm in the same session.",
     REQUEST, _object({"task_id": _STR, "status": _STR, "created_at": _STR,
-                      "project_id": _STR, "workspace": WORKSPACE_CHECK,
-                      "execution_host": _NULL_STR},
-                     ["task_id", "status", "created_at", "project_id", "workspace"]),
-    risk="write", confirms=True,
+                      "project_id": _STR, "workspace": WORKSPACE_CHECK}), risk="write", confirms=True,
     audit_operator=False),
     Operation("tasks.create_draft", "POST", "/api/v1/tasks/create_draft",
               "Create a draft task in an existing project.",
@@ -306,14 +302,12 @@ async def run(server, operation, arguments, principal, headers):
     target_manager_id = await _resolve_v1_manager_id(arguments)
     effective_arguments = dict(arguments)
     effective_config = dict(arguments.get("config") or {})
-    confirmed_host: str | None = None
-    requested_host = arguments.get("execution_host")
+    requested_host = effective_config.get("execution_host") or effective_config.get("execution_host_id")
     if isinstance(requested_host, str) and requested_host.strip():
         from .. import remote_exec
 
         resolved_target = await remote_exec.resolve_execution_host(on_host=requested_host.strip())
-        confirmed_host = resolved_target.name
-        effective_config["execution_host"] = confirmed_host
+        effective_config["execution_host"] = resolved_target.name
         effective_arguments["config"] = effective_config
     result = await answered(projects.create_task_core(
         effective_arguments, profiles=chosen, task_fields={
@@ -332,8 +326,5 @@ async def run(server, operation, arguments, principal, headers):
             or {role: profile["id"] for role, profile in profiles.items()} != {
                 **chosen, **(stored.get("workflow") or {}).get("profiles", {})}):
         raise OpError(ErrorCode.UNAVAILABLE, "the created task could not be verified; refresh tasks before retrying")
-    response = {"task_id": stored["id"], "status": stored["status"], "created_at": stored["created_at"],
-                "project_id": stored["project_id"], "workspace": result["workspace"]}
-    if confirmed_host is not None:
-        response["execution_host"] = confirmed_host
-    return response
+    return {"task_id": stored["id"], "status": stored["status"], "created_at": stored["created_at"],
+            "project_id": stored["project_id"], "workspace": result["workspace"]}
